@@ -35,7 +35,7 @@ pub(crate) fn has_mark(id: &str) -> bool {
 
 fn drawn(ink: &str, glyph: &'static Icon, size: f32, k: &Kit) -> El {
     icon(glyph, size)
-        .color(crate::theme::parse(ink).unwrap_or(k.c.text_base))
+        .color(crate::theme::parse(ink).unwrap_or(k.c.icon_base))
         .a11y_hidden()
 }
 

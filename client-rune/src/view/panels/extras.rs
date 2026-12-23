@@ -613,7 +613,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
             .shrink(),
     );
     if !narrow {
-        chip = chip.child(crate::view::menu_chevron(open, 16.0).color(ink));
+        chip = chip.child(crate::view::menu_chevron(open, 16.0).color(k.c.icon_base));
     }
     chip = chip
         .min_w(0.0)
@@ -856,7 +856,7 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
     } else if index > 0 {
         k.c.text_accent
     } else {
-        k.c.text_weak
+        k.c.icon_base
     };
     let hover_ink = if enabled {
         super::super::icons::action_hover_ink(k, ink)

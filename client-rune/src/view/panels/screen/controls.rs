@@ -42,7 +42,7 @@ fn menu_trigger(
         btn = crate::theme::chosen(k, btn);
     }
     if let Some(glyph) = glyph {
-        btn = btn.child(icon(glyph, 14.0).color(k.c.text_muted).a11y_hidden());
+        btn = btn.child(icon(glyph, 14.0).color(k.c.icon_base).a11y_hidden());
     }
     btn = btn
         .child(
@@ -57,7 +57,7 @@ fn menu_trigger(
         )
         .child(
             icon(&icons::CHEVRON_DOWN, 13.0)
-                .color(k.c.text_muted)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         );
     let btn = if disabled {
@@ -103,7 +103,7 @@ fn toggle_chip_with_icon(
                 .color(if active {
                     k.c.text_accent
                 } else {
-                    k.c.text_muted
+                    k.c.icon_base
                 })
                 .a11y_hidden(),
         );
@@ -223,7 +223,7 @@ pub(super) fn stats_pill(s: &State, k: &Kit) -> Option<El> {
         } else {
             &icons::VOLUME
         };
-        pill = pill.child(icon(audio_icon, 13.0).color(k.c.text_muted).a11y_hidden());
+        pill = pill.child(icon(audio_icon, 13.0).color(k.c.icon_base).a11y_hidden());
     }
     let pill = pill.child(
         text(summary)

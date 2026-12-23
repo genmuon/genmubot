@@ -38,7 +38,7 @@ pub(super) fn scope(k: &Kit, shared: bool) -> El {
         .center_y()
         .gap(5.0)
         .px(8.0)
-        .child(icon(icon_id, 14.0).color(k.c.text_muted))
+        .child(icon(icon_id, 14.0).color(k.c.icon_base))
         .child(
             text(tr(caption))
                 .key("model-scope")

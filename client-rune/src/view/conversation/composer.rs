@@ -1129,12 +1129,10 @@ pub(super) fn composer(
     let fold_settings = disclose && options;
     let show_settings = show_controls && (!fold_settings || options_open);
     let tools_open = s.panel.as_deref() == Some("composer-tools");
-    let tools_ink = if clay {
+    let tools_ink = if tools_open {
         k.c.text_accent
-    } else if tools_open {
-        k.c.text_base
     } else {
-        k.c.text_weak
+        k.c.icon_base
     };
     s.motion.mark_mounted_anchor("composer-plus");
     let controls = row()
@@ -1256,7 +1254,7 @@ pub(super) fn composer(
             } else if plan_active {
                 k.c.text_accent
             } else {
-                k.c.text_weak
+                k.c.icon_base
             };
             let hover_ink = if enabled && !plan_active {
                 icons::action_hover_ink(k, ink)
@@ -1346,7 +1344,7 @@ pub(super) fn composer(
     } else if dictating {
         k.c.text_accent
     } else {
-        k.c.text_weak
+        k.c.icon_base
     };
     let voice_hover = if voice_enabled && !dictating {
         icons::action_hover_ink(k, voice_ink)
@@ -1439,7 +1437,7 @@ pub(super) fn composer(
             )
             .child(
                 crate::view::menu_chevron(s.panel.as_deref() == Some(SEND_MENU), 13.0)
-                    .color(k.c.text_muted),
+                    .color(k.c.icon_base),
             )
             .on_press(|s: &mut State| {
                 if s.running && composer_send_enabled(s) && s.composer.preedit().is_none() {
@@ -1480,7 +1478,7 @@ pub(super) fn composer(
             rune::icon(glyph, glyph_size).color(if stopping || active {
                 k.c.submit_icon
             } else {
-                k.c.text_faint
+                k.c.icon_base
             })
         })
         .a11y_hidden();
@@ -1636,7 +1634,7 @@ pub(super) fn composer(
                     .center_y()
                     .child(
                         rune::icon(&icons::MAP, 14.0)
-                            .color(k.c.text_accent)
+                            .color(k.c.icon_base)
                             .a11y_hidden(),
                     )
                     .child(

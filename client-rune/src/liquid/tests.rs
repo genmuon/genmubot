@@ -146,7 +146,10 @@ fn ids_are_stable_weighted_and_do_not_collide() {
 fn the_tint_setting_dims_dark_glass_and_milks_light_glass() {
     let size = [300.0, 200.0];
     assert!(lens(1.0, true, false, size).tint_amount > lens(0.0, true, false, size).tint_amount);
-    assert_eq!(milk(1.0, true), 0.0, "dark glass has no milk");
+    assert!(
+        milk(1.0, true) < milk(0.0, false),
+        "dark glass has only a veil"
+    );
     assert!(milk(1.0, false) > milk(0.0, false));
     assert_eq!(
         lens(0.3, false, false, size).bevel,
@@ -180,7 +183,8 @@ fn paint(tint: f32, colors: bool) -> Paint {
         srgb: true,
         tint,
         dark: false,
-        colors: colors.then_some((rgb(0xff0000), rgb(0x0000ff))),
+        colors: colors.then_some([rgb(0xff0000), rgb(0x0000ff)]),
+        dim: rgb(0x4a5878),
         accent: rgb(0x6f50f2),
     }
 }
@@ -228,8 +232,9 @@ fn milk_covers_the_bezel_and_hover_draws_a_flowing_accent_edge() {
             ..slot
         };
         let mut out = Vec::new();
-        paint(0.3, false).over(&menu, [0.0, 0.0], false, &mut out);
+        paint(0.3, true).over(&menu, [0.0, 0.0], false, &mut out);
         assert_eq!(out[0].fill[3], crate::theme::overlay_opacity(0.3));
+        assert_eq!(out.len(), 1, "a menu is one colour");
     }
     let lit = |edge: &[Instance]| edge.iter().skip(2).map(|i| i.clip[2]).fold(0.0, f32::max);
     assert!(
@@ -530,7 +535,7 @@ fn scrolling_reuses_only_the_pane_and_refreshes_live_light() {
     };
     crate::fixtures::animated_long_chat(&mut state);
     state.glass_mode = "flow".into();
-    state.glass_colors = vec!["#c63535".into()];
+    state.colour_theme = "#c63535".into();
     state.chat_ui_fingerprint = Some((1, 1));
     let mut rt = Runtime::new(
         state,

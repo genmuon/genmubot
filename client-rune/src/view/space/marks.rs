@@ -18,7 +18,7 @@ impl Mark {
     pub(crate) fn el(self, size: f32, k: &Kit) -> El {
         let Some(ink) = self.ink else {
             return rune::icon(self.body, size)
-                .color(k.c.text_weak)
+                .color(k.c.icon_base)
                 .a11y_hidden();
         };
         let ink = crate::theme::parse(ink).unwrap_or(k.c.text_weak);

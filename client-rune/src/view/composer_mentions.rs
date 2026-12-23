@@ -684,7 +684,7 @@ fn chip(
                 .font(font(k, 12.0, 500.0))
                 .color(k.c.text_muted),
         )
-        .child(rune::icon(&icons::X, 14.0).color(k.c.text_muted))
+        .child(rune::icon(&icons::X, 14.0).color(k.c.icon_base))
         .on_press(remove)
 }
 

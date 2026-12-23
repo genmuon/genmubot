@@ -39,10 +39,7 @@ const LOOK_KEYS: &[&str] = &[
     "theme",
     "themeMode",
     "glassMode",
-    "flowPalette",
-    "glassColors",
-    "glassSolid",
-    "glassClay",
+    "colourTheme",
     "glassTint",
 ];
 
@@ -219,12 +216,12 @@ impl Preferences {
             .unwrap_or_else(|| Value::Object(Map::new()))
     }
 
-    /// An older primary cannot store a preset. Only reuse the local choice for its own workbench.
-    pub fn local_flow_palette(&self, scope: &PreferenceScope) -> Option<&str> {
+    /// An older primary cannot store a theme. Only reuse the local choice for its own workbench.
+    pub fn local_colour_theme(&self, scope: &PreferenceScope) -> Option<&str> {
         if !scope.valid() || self.values.get("navigationScope") != Some(&scope.value()) {
             return None;
         }
-        self.values.get("look")?.get("flowPalette")?.as_str()
+        self.values.get("look")?.get("colourTheme")?.as_str()
     }
 
     /// Save a whole UI snapshot: its navigation for `scope`, and its look for this device.
@@ -233,7 +230,7 @@ impl Preferences {
         if !valid_look(&look) || look.as_object().is_none_or(Map::is_empty) {
             look = self.look();
             if self.values.get("navigationScope") != Some(&scope.value()) {
-                look.as_object_mut().map(|o| o.remove("flowPalette"));
+                look.as_object_mut().map(|o| o.remove("colourTheme"));
             }
         }
         self.write(scope, &navigation_preferences(snapshot), look)
@@ -755,18 +752,15 @@ mod tests {
             .unwrap()
             .save_snapshot(
                 &a,
-                &serde_json::json!({"flowPalette":"mulberry","glassColors":["#3a4fd1"]}),
+                &serde_json::json!({"colourTheme":"mulberry","glassTint":40}),
             )
             .unwrap();
         let mut profile = Preferences::load(Some(home.path())).unwrap();
-        assert_eq!(profile.local_flow_palette(&a), Some("mulberry"));
-        assert_eq!(profile.local_flow_palette(&b), None);
-        assert_eq!(
-            profile.look()["glassColors"],
-            serde_json::json!(["#3a4fd1"])
-        );
+        assert_eq!(profile.local_colour_theme(&a), Some("mulberry"));
+        assert_eq!(profile.local_colour_theme(&b), None);
+        assert_eq!(profile.look()["glassTint"], 40);
         profile.save_snapshot(&b, &serde_json::json!({})).unwrap();
-        assert_eq!(profile.local_flow_palette(&b), None);
+        assert_eq!(profile.local_colour_theme(&b), None);
     }
 
     #[test]
@@ -781,7 +775,7 @@ mod tests {
         profile
             .save_snapshot(
                 &a,
-                &serde_json::json!({"selected":"bot","glassMode":"clay","glassClay":"mint",
+                &serde_json::json!({"selected":"bot","glassMode":"clay","glassTint":40,
                     "themeMode":"dark","theme":"dark","fontSize":16,"drafts":{"bot":"private"}}),
             )
             .unwrap();
@@ -795,7 +789,7 @@ mod tests {
         let loaded = Preferences::load(Some(home.path())).unwrap();
         assert_eq!(
             loaded.look(),
-            serde_json::json!({"glassMode":"clay","glassClay":"mint","themeMode":"dark","theme":"dark"})
+            serde_json::json!({"glassMode":"clay","glassTint":40,"themeMode":"dark","theme":"dark"})
         );
         assert_eq!(
             loaded.navigation(&b),

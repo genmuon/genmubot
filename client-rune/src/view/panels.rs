@@ -1233,7 +1233,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         "appearance" => appearance(
             s,
             k,
-            (width <= 1040.0).then_some(pane_width - 2.0 * body_inset),
+            pane_width - 2.0 * body_inset - super::parts::SCROLL_ROOM,
             !mobile,
         ),
         "providers" => providers(s, k, mobile),

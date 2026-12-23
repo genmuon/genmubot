@@ -1239,7 +1239,7 @@ mod tests {
         for (width, height) in [(390., 844.), (1180., 800.), (3440., 1380.)] {
             let state = State {
                 glass_mode: "flow".into(),
-                glass_colors: vec!["#c63535".into()],
+                colour_theme: "#c63535".into(),
                 ..State::default()
             };
             let mut rt = Runtime::new(
@@ -1276,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_flow_still_wakes_the_glass_compositor_without_drawing_a_glow() {
+    fn the_first_themes_flow_lights_the_page_and_wakes_the_glass_compositor() {
         let state = State {
             glass_mode: "flow".into(),
             ..State::default()
@@ -1292,7 +1292,7 @@ mod tests {
         rt.frame(0.);
         rt.settle_all();
         rt.frame(0.);
-        assert!(rt.find("aurora-0").is_none());
+        assert!(rt.find("aurora-0").is_some() && rt.find("aurora-1").is_some());
         assert!(!rt.live_pending());
         rt.state.motion.step(1. / HZ, true);
         assert!(rt.live_pending());

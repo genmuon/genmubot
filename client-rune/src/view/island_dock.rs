@@ -1797,15 +1797,15 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
             ) =>
         {
             rune::icon(&super::panels::icons::FOLDER, size)
-                .color(k.c.text_base)
+                .color(k.c.icon_base)
                 .group_color(k.c.text_accent)
         }
         USAGE => super::panels::usage::widget_mark(_s, k, size),
         COLLAB => rune::icon(&icons::USERS, size)
-            .color(k.c.text_base)
+            .color(k.c.icon_base)
             .group_color(k.c.text_accent),
         BOT => rune::icon(&super::panels::icons::BOT, size)
-            .color(k.c.text_base)
+            .color(k.c.icon_base)
             .group_color(k.c.text_accent),
         _ if item.emoji.is_empty()
             && let Some(kind) = item.connector =>
@@ -1824,7 +1824,7 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
             },
             size,
         )
-        .color(k.c.text_base)
+        .color(k.c.icon_base)
         .group_color(k.c.text_accent),
         _ => text(item.emoji)
             .font(font(k, size, 400.0))
@@ -2736,7 +2736,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             &icons::PLUS,
             16.0,
             1.8,
-            [k.c.text_muted, k.c.text_accent],
+            [k.c.icon_base, k.c.text_accent],
             false,
         ),
         None,
@@ -3337,7 +3337,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 &super::panels::icons::MAIL,
                 20.0,
                 1.8,
-                [k.c.text_base, k.c.text_accent],
+                [k.c.icon_base, k.c.text_accent],
                 false,
             ),
             tr("邮箱"),
@@ -3478,7 +3478,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                         glyph,
                         16.0,
                         1.8,
-                        [k.c.text_muted, k.c.text_accent],
+                        [k.c.icon_base, k.c.text_accent],
                         false,
                     ))
                 } else {
@@ -3834,7 +3834,7 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
     let target = panels::settings_line()
         .h(44.)
         .gap(8.)
-        .child(rune::icon(&icons::PIN, 16.).color(k.c.text_muted))
+        .child(rune::icon(&icons::PIN, 16.).color(k.c.icon_base))
         .child(
             text(name)
                 .key("name")
@@ -5832,7 +5832,7 @@ mod tests {
         let mut s = workbench();
         s.fixture = true;
         s.theme_mode = "dark".into();
-        s.glass_colors = vec!["#3a4fd1".into()];
+        s.colour_theme = "#3a4fd1".into();
         let mut rt = Runtime::new(s, crate::view::view, (1440., 860.), Env::new(false, 1.));
         for on in [false, true] {
             rt.set_system_increased_contrast(on);

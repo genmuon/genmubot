@@ -471,7 +471,7 @@ fn hiding_the_preferred_model_sends_a_complete_choice_payload_and_clears_prefere
 fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks() {
     use rune::render::{KIND_BACKDROP_BLUR, KIND_EFFECT};
     let mut s = provider_state();
-    s.glass_colors = vec!["#ff0055".into()];
+    s.colour_theme = "#ff0055".into();
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.clicks(&["provider-toggle-codex", "provider-preferred-codex-trigger"]);
     for look in ["solid", "clay"] {

@@ -47,7 +47,7 @@ fn build(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El {
     } else {
         el().size(side, side).center().child(
             rune::icon(&icons::COPY, 15.0)
-                .color(k.c.text_faint)
+                .color(k.c.icon_base)
                 .group_color(k.c.text_accent),
         )
     };

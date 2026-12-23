@@ -113,6 +113,6 @@ pub fn mark_at(id: &str, k: &Kit, size: f32) -> El {
         "zhipu" => icon(&V_ZAI, size).color(k.c.text_base),
         "ollama" => icon(&V_OLLAMA, size).color(k.c.text_base),
         "lmstudio" => icon(&V_LMSTUDIO, size).color(k.c.text_base),
-        _ => icon(&crate::view::icons::PLUS, size).color(k.c.text_muted),
+        _ => icon(&crate::view::icons::PLUS, size).color(k.c.icon_base),
     }
 }

@@ -284,7 +284,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                 .max_lines(1)
                 .truncate(),
         )
-        .child(rune::icon(&super::icons::CHEVRON_RIGHT, 14.).color(k.c.text_muted))
+        .child(rune::icon(&super::icons::CHEVRON_RIGHT, 14.).color(k.c.icon_base))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             dismiss(s);
             super::sidebar::reveal_chat(s);

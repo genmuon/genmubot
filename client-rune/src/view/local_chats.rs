@@ -830,7 +830,7 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
             rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 13.0).color(if copied {
                 k.c.success.fg
             } else {
-                k.c.text_muted
+                k.c.icon_base
             }),
         )
         .child(
@@ -926,7 +926,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
         .gap(5.0)
         .center_y()
         .radius(crate::theme::radius::MD)
-        .child(rune::icon(&icons::UPLOAD, 13.0).color(k.c.text_muted))
+        .child(rune::icon(&icons::UPLOAD, 13.0).color(k.c.icon_base))
         .child(
             text(tr("选择导出文件"))
                 .font(crate::theme::font(k, 12.0, 500.0))
@@ -968,7 +968,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 .center_y()
                 .radius(crate::theme::radius::SM)
                 .fill(crate::theme::well_fill(k))
-                .child(rune::icon(&super::panels::icons::FILE_TEXT, 13.0).color(k.c.text_muted))
+                .child(rune::icon(&super::panels::icons::FILE_TEXT, 13.0).color(k.c.icon_base))
                 .child(
                     text(label)
                         .font(crate::theme::font(k, 12.0, 400.0))
@@ -992,7 +992,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                         .size(20.0, 20.0)
                         .center()
                         .radius(crate::theme::radius::SM)
-                        .child(rune::icon(&icons::X, 13.0).color(k.c.text_muted));
+                        .child(rune::icon(&icons::X, 13.0).color(k.c.icon_base));
                     if blocked {
                         remove_btn.opacity(0.45)
                     } else {

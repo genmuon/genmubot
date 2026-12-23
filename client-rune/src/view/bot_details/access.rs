@@ -65,7 +65,7 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
     } else if open {
         k.c.text_accent
     } else {
-        k.c.text_weak
+        k.c.icon_base
     };
     let hover_ink = if disabled || mode == "never" {
         ink
@@ -1163,7 +1163,7 @@ fn ssh_target_row(
                 .center_y()
                 .child(
                     rune::icon(&panels::icons::SHIELD_CHECK, 14.0)
-                        .color(k.c.text_muted)
+                        .color(k.c.icon_base)
                         .a11y_hidden(),
                 )
                 .child(

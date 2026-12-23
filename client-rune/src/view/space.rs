@@ -2226,7 +2226,7 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
     let font = crate::theme::font(k, 15.0, 600.0);
     let chevron = || {
         rune::icon(&icons::CHEVRON_RIGHT, 13.0)
-            .color(k.c.text_muted)
+            .color(k.c.icon_base)
             .a11y_hidden()
     };
     let above = match depth.checked_sub(2) {
@@ -2681,7 +2681,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                         .focusable(true)
                         .child(
                             rune::icon(&super::panels::icons::FOLDER, 16.0)
-                                .color(k.c.text_weak)
+                                .color(k.c.icon_base)
                                 .a11y_hidden(),
                         )
                         .child(
@@ -3966,7 +3966,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                         .filter_map(Value::as_str)
                         .collect();
                     let lead = rune::icon(&HISTORY, 20.0)
-                        .color(k.c.text_weak)
+                        .color(k.c.icon_base)
                         .a11y_hidden();
                     let look = (path.to_owned(), id.clone());
                     pressable(

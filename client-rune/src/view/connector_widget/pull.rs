@@ -1186,7 +1186,7 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
             .min_w(0.0)
             .gap(6.0)
             .center_y()
-            .child(rune::icon(&super::super::panels::icons::BOT, 14.0).color(k.c.text_accent))
+            .child(rune::icon(&super::super::panels::icons::BOT, 14.0).color(k.c.icon_base))
             .child(
                 text(caption)
                     .font(font(k, 12.0, 500.0))
@@ -2368,7 +2368,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::theme::hover_fill(k))
                 .focus_halo(k, crate::theme::radius::MD)
-                .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.text_accent))
+                .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.icon_base))
                 .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())));
         }
         list = list.child(line);

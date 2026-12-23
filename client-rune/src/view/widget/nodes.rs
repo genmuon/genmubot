@@ -945,7 +945,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
             source = source.child(self::logo(cx, logo, false, None));
         }
         if let Some(glyph) = str_of(node, "icon").and_then(glyph) {
-            source = source.child(rune::icon(glyph, 14.0).color(k.c.text_muted));
+            source = source.child(rune::icon(glyph, 14.0).color(k.c.icon_base));
         }
         if let Some(words) = str_of(node, "source") {
             source = source.child(
@@ -1086,7 +1086,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .children(mark.map(|glyph| rune::icon(glyph, 14.0).color(k.c.text_muted)))
+                .children(mark.map(|glyph| rune::icon(glyph, 14.0).color(k.c.icon_base)))
                 .child(
                     text(source.to_owned())
                         .font(font(k, 12.0, 400.0))
@@ -1481,13 +1481,13 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     }
     if let Some(glyph) = str_of(node, "icon").and_then(glyph) {
         e = e.child(if inert {
-            rune::icon(glyph, 16.0).color(k.c.text_muted)
+            rune::icon(glyph, 16.0).color(k.c.icon_base)
         } else {
             super::super::icons::hover_glyph(
                 glyph,
                 16.0,
                 1.8,
-                [k.c.text_muted, k.c.text_accent],
+                [k.c.icon_base, k.c.text_accent],
                 false,
             )
         });

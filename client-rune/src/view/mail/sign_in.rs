@@ -43,7 +43,7 @@ pub(super) fn logo(provider: &str, k: &Kit) -> El {
         crate::view::panels::connections::brand_mark_sized(provider, 16.0, k)
     } else {
         rune::icon(&crate::view::panels::icons::MAIL, 16.0)
-            .color(k.c.text_weak)
+            .color(k.c.icon_base)
             .a11y_hidden()
     }
 }
@@ -148,7 +148,7 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 let line = base
                     .child(
                         rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
-                            .color(k.c.text_muted)
+                            .color(k.c.icon_base)
                             .a11y_hidden(),
                     )
                     .key(format!("mail-provider-{id}"))

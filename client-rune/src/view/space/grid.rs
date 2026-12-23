@@ -989,7 +989,7 @@ fn head(s: &State, k: &Kit, data: &Rows, field: &Field) -> El {
         .center_y()
         .child(
             rune::icon(glyph(&field.kind), 14.0)
-                .color(k.c.text_weak)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         )
         .child(

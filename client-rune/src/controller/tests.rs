@@ -3955,7 +3955,7 @@ fn the_startup_update_gate_draws_the_look_this_device_saved_last() {
     let profile = tempfile::tempdir().unwrap();
     let mut chosen = State {
         glass_mode: "clay".into(),
-        glass_clay: "milk".into(),
+        colour_theme: "coral".into(),
         theme_mode: "dark".into(),
         dark: true,
         ..State::default()
@@ -3977,8 +3977,8 @@ fn the_startup_update_gate_draws_the_look_this_device_saved_last() {
     let default = crate::theme::with_system(&state, false).c.page;
     restore_look(&mut state, profile.path());
     assert_eq!(
-        (state.glass_mode.as_str(), state.glass_clay.as_str()),
-        ("clay", "milk")
+        (state.glass_mode.as_str(), state.colour_theme.as_str()),
+        ("clay", "coral")
     );
     assert_eq!(state.theme_mode, "dark");
     assert_eq!(
@@ -6116,41 +6116,21 @@ fn cold_start_snapshot_dismisses_and_clears_disk_on_interactive_login_or_sign_ou
 }
 
 #[test]
-fn setup_only_replaces_the_colours_explicitly_picked_on_this_device() {
+fn setup_only_replaces_the_theme_explicitly_picked_on_this_device() {
     for setup in [true, false] {
-        for pick_buttons in [false, true] {
-            for pick_glass in [false, true] {
-                let (mut state, _, events) = connected();
-                state.bridge.as_mut().unwrap().carry_setup_preferences = setup;
-                state.flow_palette = "ocean".into();
-                state.glass_colors = vec!["#112233".into()];
-                if pick_buttons {
-                    state.onboarding.look_edits.insert("flowPalette");
-                }
-                if pick_glass {
-                    state.onboarding.look_edits.insert("glassColors");
-                }
-                events
-                    .send(restored_preferences(
-                        0,
-                        json!({
-                            "flowPalette":"olive","glassColors":["#609090","#abcd01"]
-                        }),
-                    ))
-                    .unwrap();
-                poll_once(&mut state);
-                assert_eq!(
-                    state.flow_palette,
-                    if pick_buttons { "ocean" } else { "olive" }
-                );
-                if pick_glass {
-                    assert_eq!(state.glass_colors, ["#112233"]);
-                } else {
-                    assert_eq!(state.glass_colors, ["#609090", "#abcd01"]);
-                }
-                assert!(crate::theme::flow_light(&state).is_some());
-                assert!(state.onboarding.look_edits.is_empty());
+        for picked in [false, true] {
+            let (mut state, _, events) = connected();
+            state.bridge.as_mut().unwrap().carry_setup_preferences = setup;
+            state.colour_theme = "ocean".into();
+            if picked {
+                state.onboarding.look_edits.insert("colourTheme");
             }
+            events
+                .send(restored_preferences(0, json!({"colourTheme":"olive"})))
+                .unwrap();
+            poll_once(&mut state);
+            assert_eq!(state.colour_theme, if picked { "ocean" } else { "olive" });
+            assert!(state.onboarding.look_edits.is_empty());
         }
     }
 }
@@ -6163,36 +6143,28 @@ fn untouched_setup_rows_keep_the_workbench_appearance() {
         .send(restored_preferences(
             0,
             json!({
-                "glassMode":"clay", "glassClay":"mint", "glassSolid":"#10175f", "themeMode":"dark",
-                "flowPalette":"teal", "glassTint":85, "glassColors":["#6e8a6a"]
+                "glassMode":"clay", "themeMode":"dark", "colourTheme":"pine", "glassTint":85
             }),
         ))
         .unwrap();
     poll_once(&mut state);
     assert_eq!(state.glass_mode, "clay");
-    assert_eq!(state.glass_clay, "mint");
-    assert_eq!(state.glass_solid, "#10175f");
     assert_eq!(state.theme_mode, "dark");
-    assert_eq!(state.flow_palette, "teal");
+    assert_eq!(state.colour_theme, "pine");
     assert_eq!(state.glass_tint, 85.0);
-    assert_eq!(state.glass_colors, ["#6e8a6a"]);
 }
 
 #[test]
 fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     let (mut state, commands, events) = connected();
     state.glass_mode = "flow".into();
-    state.flow_palette = "mulberry".into();
-    state.onboarding.look_edits.extend([
-        "flowPalette",
-        "glassColors",
-        "themeMode",
-        "theme",
-        "glassTint",
-    ]);
+    state.colour_theme = "mulberry".into();
+    state
+        .onboarding
+        .look_edits
+        .extend(["colourTheme", "themeMode", "theme", "glassTint"]);
     state.theme_mode = "dark".into();
     state.dark = true;
-    state.glass_colors = vec!["#1a2b3c".into(), "#c23b3b".into()];
     state.glass_tint = 65.0;
     state.developer = true;
     state.bridge.as_mut().unwrap().carry_setup_preferences = true;
@@ -6203,10 +6175,9 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     poll_once(&mut state);
 
     assert_eq!(state.glass_mode, "flow");
-    assert_eq!(state.flow_palette, "mulberry");
+    assert_eq!(state.colour_theme, "mulberry");
     assert_eq!(state.theme_mode, "dark");
     assert!(state.dark);
-    assert_eq!(state.glass_colors, ["#1a2b3c", "#c23b3b"]);
     assert_eq!(state.glass_tint, 65.0);
     assert!(state.developer);
     assert!(
@@ -6214,9 +6185,8 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
             cmd,
             Command::Preferences { value, .. }
                 if value["themeMode"] == "dark"
-                    && value["flowPalette"] == "mulberry"
+                    && value["colourTheme"] == "mulberry"
                     && value["glassTint"] == 65.0
-                    && value["glassColors"] == json!(["#1a2b3c", "#c23b3b"])
         )),
         "carried onboarding appearance must be flushed back to backend preferences"
     );

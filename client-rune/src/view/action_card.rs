@@ -50,7 +50,7 @@ impl Ending {
 pub(crate) fn result_mark(ending: Ending, k: &Kit) -> El {
     let (glyph, color) = match ending {
         Ending::Done => (&super::icons::CHECK, k.c.success.fg),
-        Ending::Stopped => (&super::icons::X, k.c.text_muted),
+        Ending::Stopped => (&super::icons::X, k.c.icon_base),
         Ending::Failed => (&super::icons::X, crate::theme::danger(k)),
     };
     rune::icon(glyph, 14.0)

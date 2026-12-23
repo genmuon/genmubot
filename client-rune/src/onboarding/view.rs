@@ -443,9 +443,9 @@ pub(super) fn hello(code: &str) -> &'static str {
 /// once, so it greets and reads in the language chosen before Continue leads to sign-in.
 pub(super) const LANGUAGE_SELECT: &str = "onboarding-language";
 
-/// A greeting, language and colour choices, then Continue.
+/// A greeting, the language, then Continue.
 /// The open list goes into `layer`, over the page.
-pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
+pub(super) fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     use genmubot_client_core::i18n::{LANGUAGES, current};
     let now = current();
     let names: Vec<String> = LANGUAGES
@@ -473,20 +473,6 @@ pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>)
             },
         ));
     }
-    let button_label = tr("按键颜色");
-    let label_font = crate::theme::font(k, 15.0, 500.0);
-    let swatches = crate::view::tabs::swatch_strip_width(crate::theme::FLOW_PALETTES.len());
-    // Two insets, the palette icon and two gaps share the row with the label.
-    let label_space = width - 2.0 * 12.0 - 16.0 - 2.0 * 8.0 - swatches;
-    let button_label = if rune::text::measure(&button_label, &[], label_font, None)
-        .0
-        .ceil()
-        > label_space
-    {
-        tr("颜色")
-    } else {
-        button_label
-    };
     let field = row()
         .key("onboarding-language-trigger")
         .role("combobox")
@@ -508,7 +494,7 @@ pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>)
             Color::TRANSPARENT
         })
         .hover(crate::theme::hover_fill(k))
-        .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.text_muted))
+        .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.icon_base))
         .child(
             text(shown)
                 .font(crate::theme::font(k, 15.0, 500.0))
@@ -526,7 +512,7 @@ pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>)
                 },
                 16.0,
             )
-            .color(k.c.text_muted),
+            .color(k.c.icon_base),
         )
         .on_press(|s: &mut State| crate::view::toggle_select(s, LANGUAGE_SELECT));
     col()
@@ -556,33 +542,7 @@ pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>)
                         .color(k.c.text_muted),
                 ),
         )
-        .child(
-            crate::theme::card(k)
-                .child(field)
-                .child(crate::theme::hairline(k))
-                .child(
-                    row()
-                        .w_full()
-                        .min_h(44.0)
-                        .px(12.0)
-                        .py(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            icon(&crate::view::panels::icons::PALETTE, 16.0).color(k.c.text_muted),
-                        )
-                        .child(
-                            text(button_label)
-                                .key("onboarding-palette-label")
-                                .font(label_font)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .max_lines(1),
-                        )
-                        .child(crate::view::panels::appearance::palette_bar(s, k)),
-                ),
-        )
+        .child(crate::theme::card(k).child(field))
         .child(primary(
             k,
             "onboarding-language-continue",
@@ -893,7 +853,7 @@ pub(super) fn choice_card(
         .map(|(line, _)| line)
         .or(below.as_ref())
         .map_or_else(|| name.clone(), |line| format!("{name}, {line}"));
-    let (ink, muted, accent) = (k.c.text_base, k.c.text_muted, k.c.text_accent);
+    let (ink, muted, glyph) = (k.c.text_base, k.c.text_muted, k.c.icon_base);
     let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
@@ -913,7 +873,7 @@ pub(super) fn choice_card(
                         .radius(crate::theme::radius::MD)
                         .fill(wash)
                         .center()
-                        .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(accent))
+                        .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(glyph))
                         .a11y_hidden(),
                 )
                 .child(
@@ -936,7 +896,7 @@ pub(super) fn choice_card(
                 .children(trailing.map(|(_, element)| element))
                 .child(
                     icon(&crate::view::icons::CHEVRON_RIGHT, 16.0)
-                        .color(muted)
+                        .color(glyph)
                         .a11y_hidden(),
                 )
         })
@@ -967,7 +927,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     let custom_allowed = crate::capabilities::node_custom_vendors(s);
     let mark = |id: &str| {
         if id == "custom" {
-            icon(&view::icons::GLOBE, 16.0).color(k.c.text_base)
+            icon(&view::icons::GLOBE, 16.0).color(k.c.icon_base)
         } else {
             provider_mark(id, k)
         }
@@ -2203,8 +2163,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 .child(crate::view::panels::appearance::colour_controls(
                     s,
                     k,
-                    Some(inner(look_width)),
-                    false,
+                    inner(look_width),
                 ))
                 // Like every other step: the main action first, the way back under it.
                 .child(primary(
@@ -2292,12 +2251,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         );
     }
     let card = if language {
-        base().child(language_card(
-            s,
-            k,
-            inner(standard_width),
-            &mut select_layer,
-        ))
+        base().child(language_card(s, k, &mut select_layer))
     } else if quiet && let Some(result) = completion(s, k) {
         result
     } else if o.phase == Phase::Bot {
@@ -2420,7 +2374,7 @@ pub(super) fn team_heading(k: &Kit, heading: &str, busy: bool) -> El {
                 .hover(crate::theme::hover_fill(k))
                 .focus_halo(k, crate::theme::radius::SM)
                 .center()
-                .child(icon(&crate::view::panels::icons::CHEVRON_LEFT, 16.0).color(k.c.text_muted))
+                .child(icon(&crate::view::panels::icons::CHEVRON_LEFT, 16.0).color(k.c.icon_base))
                 .on_press(|s: &mut State| {
                     if !s.onboarding.busy {
                         s.onboarding.leave_team();

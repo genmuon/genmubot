@@ -2654,7 +2654,7 @@ fn repositories(s: &State, k: &Kit) -> El {
                 .key(format!("connection-repository-{name}"))
                 .gap(8.0)
                 .center_y()
-                .child(rune::icon(&glyphs::GITHUB, 14.0).color(k.c.text_muted))
+                .child(rune::icon(&glyphs::GITHUB, 14.0).color(k.c.icon_base))
                 .child(copy(name, k).grow(1.0).min_w(0.0).max_lines(1))
         }),
     )

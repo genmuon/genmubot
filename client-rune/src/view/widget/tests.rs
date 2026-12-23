@@ -236,7 +236,7 @@ fn the_look_changes_on_a_click_and_every_other_genmubot_request_waits_for_a_yes(
     finish(
         &mut s,
         refused,
-        Err("挂件只能改深浅色、玻璃样式、字号和界面大小".into()),
+        Err("挂件只能改深浅色、主题、质感、字号和界面大小".into()),
     );
     assert_eq!(s.theme_mode, "light");
 

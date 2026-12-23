@@ -114,15 +114,31 @@ the same sidebar and workbench state. Its conversations live in the right panel,
 name in Overview. A narrow window opens the same list directly from the right panel key.
 The conversation field and other selects share the same 32pt trigger and menu rows.
 
-Flow keeps the reading area clear. The two corners use the colours chosen in Appearance
-(`theme::flow_light`). Their brightness gently varies on the existing paint clock. With
-reduced motion, both lights stay at their resting strength. With no colours chosen the
-page stays plain. Standalone prompts use the theme's paper so that small dialogs do not
+One colour theme sets every colour of the interface (`theme::THEMES`). A theme is a paper and an
+accent; `Tones` derives the page, sheets, words, icons, keys, switches and page light from the
+two, at the same lightness in every theme. The light mode (system, dark, light) and the texture
+(Flow, Solid, Clay) are separate choices and work with every theme. The owner's own colour makes
+a whole theme the same way. Do not add a colour setting for one part of the interface.
+
+Every resting icon is `k.c.icon_base`; `icon_muted` and `icon_faint` are the same colour. An icon
+changes colour only with its state: chosen, success, warning, danger, or on a filled key. Brand
+marks keep their own colours.
+
+Flow keeps the reading area clear. The two corners use the theme's lights (`theme::flow_light`);
+every theme has some, silver in Graphite, because glass needs light to show through it. Their
+brightness gently varies on the existing paint clock. With reduced motion, both lights stay at
+their resting strength.
+
+Glass is clear in the middle and holds the light in two corners. Its edge is white where the light
+falls and fainter where it leaves (`theme::glass_edge`), and dark glass takes the hue of the
+theme's night paper (`ColourTheme::glass_dim`). Shadows take the theme's ink. Do not spread a
+colour over the whole sheet: it hides the glass and reads as painted card.
+Menus and hover cards are one colour, without the two lights. Standalone prompts use the theme's paper so that small dialogs do not
 repeat the desktop wallpaper or lights. The avatar picker keeps each preview at the
 chosen angle, leaving idle spins to the conversation.
 
-The accent follows the colour chosen in Appearance, teal until one is chosen. Primary keys use
-`theme::primary_fill`, a step deeper than the accent in light and lighter in dark.
+Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
+dark.
 
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so

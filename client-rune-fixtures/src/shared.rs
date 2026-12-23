@@ -87,19 +87,13 @@ pub fn chat(s: &mut State) {
     if let Ok(theme) = std::env::var("GENMUBOT_SCENE_THEME") {
         s.theme_mode = theme;
     }
-    // GENMUBOT_SCENE_GLASS=#f5c84b,#5fd3c6: the flow colours, to see what follows them.
-    if let Ok(colours) = std::env::var("GENMUBOT_SCENE_GLASS") {
-        s.glass_colors = colours.split(',').map(str::to_owned).collect();
+    // GENMUBOT_SCENE_COLOUR=ocean|#7a26d9: a theme by its id, or one made from a colour.
+    if let Ok(theme) = std::env::var("GENMUBOT_SCENE_COLOUR") {
+        s.colour_theme = theme;
     }
-    // GENMUBOT_SCENE_SOLID=#3d3652: the solid look on that paper.
-    if let Ok(paper) = std::env::var("GENMUBOT_SCENE_SOLID") {
-        s.glass_mode = "solid".into();
-        s.glass_solid = paper;
-    }
-    // GENMUBOT_SCENE_CLAY=sky|sakura|mint|milk|wisteria: the clay look in that colour.
-    if let Ok(clay) = std::env::var("GENMUBOT_SCENE_CLAY") {
-        s.glass_mode = "clay".into();
-        s.glass_clay = clay;
+    // GENMUBOT_SCENE_TEXTURE=flow|solid|clay.
+    if let Ok(texture) = std::env::var("GENMUBOT_SCENE_TEXTURE") {
+        s.glass_mode = texture;
     }
     s.developer = std::env::var_os("GENMUBOT_SCENE_DEVELOPER").is_some();
     s.ready = true;

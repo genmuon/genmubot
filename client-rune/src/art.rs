@@ -347,7 +347,7 @@ fn face(s: &State, k: &rune_kit::Kit, emoji: Option<&str>, size: f32, role: &str
         .center()
         .child(
             rune::icon(&crate::view::icons::USER, (size * 0.5).round())
-                .color(k.c.text_accent)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         ),
     }

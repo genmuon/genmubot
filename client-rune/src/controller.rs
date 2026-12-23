@@ -2154,7 +2154,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    let mut saved = json!({"selected":state.help_return.as_ref().or(state.selected.as_ref()),"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder});
+    let mut saved = json!({"selected":state.help_return.as_ref().or(state.selected.as_ref()),"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"colourTheme":state.colour_theme,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder});
     // One more key above is more than the macro takes.
     saved["chatSide"] = json!(state.chat_side_saved);
     saved
@@ -2388,10 +2388,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.language.hash(&mut h);
     state.developer.hash(&mut h);
     state.glass_mode.hash(&mut h);
-    state.flow_palette.hash(&mut h);
-    state.glass_colors.hash(&mut h);
-    state.glass_solid.hash(&mut h);
-    state.glass_clay.hash(&mut h);
+    state.colour_theme.hash(&mut h);
     state.glass_tint.to_bits().hash(&mut h);
     state.font_size.to_bits().hash(&mut h);
     state.ui_size.to_bits().hash(&mut h);
@@ -2693,7 +2690,6 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 connection: connection.clone(),
             };
             if bridge.workbench.as_ref() != Some(&workbench) {
-                state.previous_button_palette = None;
                 let adopt_preview = bridge.workbench.is_none()
                     && state.snapshot_preview
                     && state.snapshot_scope.as_ref() == Some(&workbench.scope);
@@ -6938,22 +6934,8 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
     if let Some(value) = value.get("glassMode") {
         state.glass_mode = value.as_str().unwrap_or("flow").into();
     }
-    if let Some(value) = value.get("flowPalette") {
-        state.flow_palette = value.as_str().unwrap_or("auto").into();
-    }
-    if let Some(value) = value.get("glassColors") {
-        state.glass_colors = value
-            .as_list()
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .take(2)
-            .collect();
-    }
-    if let Some(value) = value.get("glassSolid") {
-        state.glass_solid = value.as_str().unwrap_or("#ffffff").into();
-    }
-    if let Some(value) = value.get("glassClay") {
-        state.glass_clay = value.as_str().unwrap_or("sky").into();
+    if let Some(value) = value.get("colourTheme") {
+        state.colour_theme = value.as_str().unwrap_or("teal").into();
     }
     if let Some(value) = value.get("glassTint") {
         state.glass_tint = value.as_f64().unwrap_or(30.0).clamp(0.0, 100.0) as f32;

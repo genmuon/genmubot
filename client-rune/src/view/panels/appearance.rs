@@ -5,8 +5,11 @@ use super::{
 };
 use crate::theme::FocusHalo as _;
 use crate::view::{icons, tabs};
-use crate::{model::State, theme::parse as hex};
-use rune::{Align, Color, Drag, El, Phase, Side, TextEdit, col, el, row};
+use crate::{
+    model::State,
+    theme::{ColourTheme, THEMES, parse as hex},
+};
+use rune::{Align, Color, Drag, El, GridTrack, Phase, Side, TextEdit, col, el, row, text};
 use rune_kit::{ControlSize, Kit, TextInput};
 
 fn group(k: &Kit) -> El {
@@ -15,8 +18,8 @@ fn group(k: &Kit) -> El {
 const ROW_INSET: f32 = 10.0;
 const ROW_GAP: f32 = 12.0;
 
-fn control_width(k: &Kit, name: &str, width: Option<f32>) -> f32 {
-    (width.unwrap_or(f32::INFINITY) - 2.0 * ROW_INSET - ROW_GAP - label_width(k, name)).min(280.0)
+fn control_width(k: &Kit, name: &str, width: f32) -> f32 {
+    (width - 2.0 * ROW_INSET - ROW_GAP - label_width(k, name)).min(280.0)
 }
 
 fn label_width(k: &Kit, name: &str) -> f32 {
@@ -69,88 +72,170 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
     group(k).key("appearance-bar-buttons").child(picks)
 }
 
-/// The same button colours on the welcome screen and in Flow settings.
-pub(crate) fn palette_bar(s: &State, k: &Kit) -> El {
-    let selected = crate::theme::button_palette(s).id;
-    let follows = crate::theme::follows_glass(s);
-    let mut bar = choices(k, "flow-palette", "按键颜色");
-    for palette in crate::theme::FLOW_PALETTES {
-        let id = palette.id;
-        bar = bar.child(crate::view::tabs::swatch(
-            k,
-            "flow-palette",
-            &format!("palette-{id}"),
-            &tr(palette.name),
-            palette.swatch(k.dark),
-            !follows && selected == id,
-            move |s| {
-                s.flow_palette = id.into();
-                s.onboarding.edited_look("flowPalette");
-            },
-        ));
-    }
-    bar
+fn choose_theme(s: &mut State, id: &str) {
+    s.colour_theme = id.to_owned();
+    s.onboarding.edited_look("colourTheme");
 }
 
-fn palette_row(s: &State, k: &Kit, width: Option<f32>) -> El {
-    let count = crate::theme::FLOW_PALETTES.len();
-    let minimum = tabs::swatch_strip_width(count + 1);
-    let name = tr("跟随主题");
-    let room = control_width(k, "按键颜色", width);
-    let follows = crate::theme::follows_glass(s);
-    let toggle = |s: &mut State| {
-        if crate::theme::follows_glass(s) {
-            s.flow_palette = s.previous_button_palette.take().unwrap_or("theme").into();
-        } else {
-            s.previous_button_palette = Some(crate::theme::button_palette(s).id);
-            s.flow_palette = "theme".into();
+/// A theme as it will look: its paper and ink, its key, and its other colours as a fan of dots,
+/// the first on top and each next one showing from behind it.
+fn theme_face(theme: ColourTheme, k: &Kit) -> El {
+    let t = theme.tones(k.dark);
+    const DOT: f32 = 10.0;
+    const RING: f32 = 1.5;
+    const STEP: f32 = 8.5;
+    let [near, far] = theme.light_tones();
+    let colours = [t.ink, t.label, t.control, t.icon, near, far, t.layer_03];
+    // A ring of the paper keeps two dots apart. Painted from the last, so the first ends on top.
+    let dots = colours.into_iter().enumerate().rev().map(|(i, colour)| {
+        el().absolute(i as f32 * STEP - RING, -RING)
+            .size(DOT + 2.0 * RING, DOT + 2.0 * RING)
+            .radius(crate::theme::radius::PILL)
+            .fill(t.page)
+            .child(
+                el().absolute(RING, RING)
+                    .size(DOT, DOT)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(colour),
+            )
+    });
+    col()
+        .w_full()
+        .h(56.0)
+        .radius(crate::theme::radius::MD)
+        .fill(t.page)
+        .border(0.5, k.c.border_base)
+        .padding(8.0)
+        .justify_between()
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Aa")
+                        .font(crate::theme::font(k, 15.0, 600.0))
+                        .color(t.ink),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el().size(24.0, 12.0)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(t.action),
+                ),
+        )
+        .child(el().w_full().h(DOT).children(dots))
+        .a11y_hidden()
+}
+
+fn theme_card(k: &Kit, key: String, name: &str, face: El, chosen: bool) -> El {
+    let ring = if chosen {
+        k.c.border_focus
+    } else {
+        Color::TRANSPARENT
+    };
+    let words = crate::theme::font(k, 12.0, if chosen { 600.0 } else { 400.0 });
+    col()
+        .key(key)
+        .role("radio")
+        .label(tr(name))
+        .checked(chosen)
+        .focusable(true)
+        .focus_selected(chosen)
+        .focus_halo(k, crate::theme::radius::MD)
+        .min_w(0.0)
+        .gap(6.0)
+        .press_scale(0.97)
+        .child(face.outline(1.5, 1.5, ring).hover_group())
+        .child(
+            text(tr(name))
+                .font(words)
+                .color(if chosen { k.c.text_base } else { k.c.text_weak })
+                .max_lines(1)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// Wisteria shows once a redeem code has given it to the account.
+fn themes(s: &State) -> impl Iterator<Item = ColourTheme> {
+    THEMES.into_iter().filter(|theme| {
+        theme.id != "wisteria" || crate::view::quota::owns(s, &format!("theme:{}", theme.id))
+    })
+}
+
+const THEME_MIN: f32 = 80.0;
+const THEME_GAP: f32 = 8.0;
+
+/// Every theme as a card, and the owner's own colour last. One choice changes paper, words,
+/// icons, keys and lights together.
+fn theme_grid(s: &State, k: &Kit, width: f32) -> El {
+    let chosen = crate::theme::chosen_theme(s);
+    let room = width - 2.0 * ROW_INSET;
+    let columns = (((room + THEME_GAP) / (THEME_MIN + THEME_GAP)) as usize).clamp(3, 6);
+    let own = chosen.id == "custom";
+    let own_face = if own {
+        theme_face(chosen, k)
+    } else {
+        el().w_full()
+            .h(56.0)
+            .radius(crate::theme::radius::MD)
+            .border(0.5, k.c.border_base)
+            .linear_gradient(
+                135_f32.to_radians(),
+                [30.0, 90.0, 160.0, 230.0, 290.0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, hue)| {
+                        let colour = hex(&from_hsv([hue / 360.0, 0.45, 0.85])).unwrap();
+                        (i as f32 * 0.25, colour)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .a11y_hidden()
+    };
+    let initial = if own {
+        s.colour_theme.as_str()
+    } else {
+        "#3a4fd1"
+    }
+    .to_owned();
+    let open = move |s: &mut State| {
+        if s.edits.remove(CUSTOM).is_none() {
+            let [hue, sat, _] = hsv(&initial).unwrap_or_default();
+            s.picker_hs = [hue, sat];
+            s.edits.insert(CUSTOM.into(), TextEdit::new(&initial));
         }
-        s.onboarding.edited_look("flowPalette");
     };
-    let follow = if room
-        >= tabs::swatch_strip_width(count) + tabs::text_width(k, [name.as_str()].into_iter())
-    {
-        choice_on(
-            k,
-            "flow-palette",
-            "palette-follow",
-            &name,
-            follows,
-            false,
-            toggle,
-        )
-    } else {
-        tabs::named(
-            s,
-            k,
-            "flow-palette",
-            "palette-follow",
-            &name,
-            &icons::HYPERLINK,
-            true,
-            follows,
-            false,
-            toggle,
-        )
-    };
-    let bar = palette_bar(s, k).child(follow);
-    if room >= minimum {
-        setting_row("按键颜色", bar, k)
-    } else {
-        let available = control_width(k, "颜色", width) + 18.0;
-        let bar = if available < minimum {
-            bar.w(available.max(48.0)).scroll_x()
-        } else {
-            bar
-        };
-        setting_row("颜色", bar, k).px(5.0).gap(4.0)
-    }
+    el().key("theme-grid")
+        .role("radiogroup")
+        .label(tr("主题"))
+        .focus_group()
+        .tab_always(true)
+        .w_full()
+        .px(ROW_INSET)
+        .py(10.0)
+        .gap(THEME_GAP)
+        .grid_columns(&vec![GridTrack::new(0.0, 1.0); columns])
+        .children(themes(s).map(|theme| {
+            theme_card(
+                k,
+                format!("colour-theme-{}", theme.id),
+                theme.name,
+                theme_face(theme, k),
+                chosen.id == theme.id,
+            )
+            .on_press(move |s: &mut State| {
+                close_colour_card(s);
+                choose_theme(s, theme.id);
+            })
+        }))
+        .child(theme_card(k, "colour-picker".into(), "自定义", own_face, own).on_press(open))
 }
 
-fn mode_row(s: &State, k: &Kit, width: Option<f32>, material: bool) -> El {
+fn mode_row(s: &State, k: &Kit, width: f32, material: bool) -> El {
     let (title, strip, prefix, selected, options) = if material {
         (
-            "主题",
+            "质感",
             "glass-material",
             "glass-mode",
             &s.glass_mode,
@@ -175,7 +260,7 @@ fn mode_row(s: &State, k: &Kit, width: Option<f32>, material: bool) -> El {
     };
     let room = control_width(k, title, width);
     let natural = tabs::text_width(k, options.iter().map(|(_, name, _)| name.as_str()));
-    let tight = room < tabs::swatch_strip_width(options.len());
+    let tight = room < tabs::closed_strip_width(options.len());
     let label = if tight && !material { "外观" } else { title };
     let mut bar = choices(k, strip, title);
     for (mode, name, icon) in options {
@@ -215,64 +300,42 @@ fn mode_row(s: &State, k: &Kit, width: Option<f32>, material: bool) -> El {
     if tight { row.px(5.0).gap(4.0) } else { row }
 }
 
-/// Shared theme, dark/light mode, colour swatches, custom palette trigger and glass opacity card.
-pub(crate) fn colour_controls(
-    s: &State,
-    k: &Kit,
-    compact_width: Option<f32>,
-    show_palette: bool,
-) -> El {
+/// The theme cards, light or dark, the texture and the glass opacity, `width` across.
+pub(crate) fn colour_controls(s: &State, k: &Kit, width: f32) -> El {
     let hidden = (s.glass_mode == "flow" && crate::theme::system_opaque(s)).then(|| {
         note("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景", k)
             .px(10.0)
             .pb(6.0)
             .key("appearance-glass-note")
     });
-    // The theme first; light or dark is a choice only the flowing theme has.
-    let mut colours = group(k)
-        .child(mode_row(s, k, compact_width, true).key("appearance-glass-row"))
-        .children(hidden)
-        .child(divider(k).key("appearance-glass-div"));
-    if s.glass_mode == "flow" {
-        colours = colours
-            .child(mode_row(s, k, compact_width, false).key("appearance-theme-row"))
-            .child(divider(k).key("appearance-theme-div"));
+    let colours = group(k)
+        .child(theme_grid(s, k, width))
+        .child(divider(k).key("appearance-theme-div"))
+        .child(mode_row(s, k, width, false).key("appearance-theme-row"))
+        .child(divider(k).key("appearance-glass-div"))
+        .child(mode_row(s, k, width, true).key("appearance-glass-row"))
+        .children(hidden);
+    if s.glass_mode != "flow" {
+        return colours;
     }
-    match s.glass_mode.as_str() {
-        "solid" => colours = colours.child(swatches(s, k, "solid", compact_width)),
-        "clay" => colours = colours.child(swatches(s, k, "clay", compact_width)),
-        _ => {
-            if show_palette {
-                colours = colours
-                    .child(palette_row(s, k, compact_width).key("appearance-palette-row"))
-                    .child(divider(k).key("appearance-palette-div"));
-            }
-            colours = colours
-                .child(swatches(s, k, "flow-0", compact_width))
-                .child(divider(k).key("appearance-flow-div-1"))
-                .child(swatches(s, k, "flow-1", compact_width))
-                .child(divider(k).key("appearance-flow-div-2"))
-                .child(
-                    slider(
-                        k,
-                        "glass-tint",
-                        "玻璃透明度",
-                        s.glass_tint,
-                        0.0..=100.0,
-                        5.0,
-                        compact_width,
-                        |s| &mut s.glass_tint,
-                    )
-                    .key("appearance-glass-tint-row"),
-                );
-        }
-    }
-    colours
+    colours.child(divider(k).key("appearance-flow-div")).child(
+        slider(
+            k,
+            "glass-tint",
+            "玻璃透明度",
+            s.glass_tint,
+            0.0..=100.0,
+            5.0,
+            width,
+            |s| &mut s.glass_tint,
+        )
+        .key("appearance-glass-tint-row"),
+    )
 }
 
 /// `bar`: the window has desktop shortcuts (a phone has tabs instead).
-pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bool) -> El {
-    let colours = colour_controls(s, k, compact_width, true);
+pub(super) fn appearance(s: &State, k: &Kit, width: f32, bar: bool) -> El {
+    let colours = colour_controls(s, k, width);
     let section = |title: &str, card: El| {
         col()
             .w_full()
@@ -297,7 +360,7 @@ pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bo
                     s.font_size,
                     12.0..=18.0,
                     1.0,
-                    compact_width,
+                    width,
                     |s| &mut s.font_size,
                 ))
                 .child(divider(k))
@@ -308,319 +371,31 @@ pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bo
                     s.ui_size_held.unwrap_or(s.ui_size),
                     crate::model::UI_SIZE_MIN..=crate::model::UI_SIZE_MAX,
                     crate::model::UI_SIZE_STEP,
-                    compact_width,
+                    width,
                     |s| &mut s.ui_size,
                 )),
         ))
 }
 
-// The house palette's colours (UI spec, Colour): primary, info, success, warning, accent,
-// danger, muted.
-const FLOW_PALETTE: [(&str, &str); 7] = [
-    ("#3a4fd1", "靛蓝"),
-    ("#4c93c9", "天蓝"),
-    ("#6e8a6a", "鼠尾草"),
-    ("#e0a23a", "琥珀"),
-    ("#e2664b", "珊瑚"),
-    ("#c23b3b", "绯红"),
-    ("#6b6f76", "石板"),
-];
-// Papers from the same ramps: paper-50, stone-200, graphite-900, indigo-900, sage-900.
-const SOLID_PALETTE: [(&str, &str); 7] = [
-    ("#ffffff", "白"),
-    ("#f3f1ec", "米白"),
-    ("#dad6cd", "浅灰"),
-    ("#1f1e1c", "石墨"),
-    ("#000000", "黑"),
-    ("#10175f", "藏青"),
-    ("#1a2817", "墨绿"),
-];
-// The first column is the stored hue; the displayed colour is preferences.ts CLAY.*.ink.
-const CLAY_PALETTE: [(&str, &str); 4] = [
-    ("sky", "天青"),
-    ("sakura", "樱粉"),
-    ("mint", "薄荷"),
-    ("milk", "奶灰"),
-];
-
-/// Clay hues a redeem code gives for keeps, as `theme:<hue>`: each shows once the account has it.
-const CLAY_KEPT: [(&str, &str); 1] = [("wisteria", "藤紫")];
-
-/// A kept hue's name, for whoever was given it.
-pub fn kept_clay(hue: &str) -> Option<&'static str> {
-    CLAY_KEPT
-        .iter()
-        .find(|(kept, _)| *kept == hue)
-        .map(|(_, name)| *name)
+/// A kept theme's name, for whoever was given it by a redeem code (`theme:<id>`).
+pub fn kept_clay(id: &str) -> Option<&'static str> {
+    (id == "wisteria").then(|| crate::theme::colour_theme_of(id).name)
 }
 
-/// The ink a clay hue is shown by (theme.rs holds the whole family).
-pub fn clay_ink(hue: &str) -> Option<&'static str> {
-    Some(match hue {
-        "sky" => "#2f6797",
-        "sakura" => "#9c3f55",
-        "mint" => "#2c6e52",
-        "milk" => "#57534d",
-        "wisteria" => "#6b5393",
-        _ => return None,
-    })
+/// The colour a kept theme is shown by.
+pub fn clay_ink(id: &str) -> Option<&'static str> {
+    (id == "wisteria").then_some("#6b5393")
 }
 
-fn choose_swatch(s: &mut State, slot: &str, colour: &str) {
-    match slot {
-        "solid" => s.glass_solid = colour.to_owned(),
-        "clay" => s.glass_clay = colour.to_owned(),
-        "flow-0" if colour.is_empty() => s.glass_colors.clear(),
-        "flow-0" => {
-            if s.glass_colors.is_empty() {
-                s.glass_colors.push(colour.to_owned());
-            } else {
-                s.glass_colors[0] = colour.to_owned();
-            }
-        }
-        "flow-1" if colour.is_empty() => s.glass_colors.truncate(1),
-        "flow-1" if !s.glass_colors.is_empty() => {
-            s.glass_colors.truncate(1);
-            s.glass_colors.push(colour.to_owned());
-        }
-        _ => return,
-    }
-    s.onboarding.edited_look(match slot {
-        "solid" => "glassSolid",
-        "clay" => "glassClay",
-        _ => "glassColors",
-    });
-}
-
-fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) -> El {
-    let kept = |hue: &str| crate::view::quota::owns(s, &format!("theme:{hue}"));
-    let clay: Vec<_> = CLAY_PALETTE
-        .iter()
-        .chain(CLAY_KEPT.iter().filter(|(hue, _)| kept(hue)))
-        .copied()
-        .collect();
-    let (name, palette, blank, current) = match slot {
-        "solid" => ("颜色", &SOLID_PALETTE[..], None, s.glass_solid.as_str()),
-        "clay" => ("颜色", &clay[..], None, s.glass_clay.as_str()),
-        "flow-1" => (
-            "第二种颜色",
-            &FLOW_PALETTE[..],
-            Some("不用第二种"),
-            s.glass_colors.get(1).map(String::as_str).unwrap_or(""),
-        ),
-        _ => (
-            "玻璃颜色",
-            &FLOW_PALETTE[..],
-            Some("默认"),
-            s.glass_colors.first().map(String::as_str).unwrap_or(""),
-        ),
-    };
-    let custom = slot != "clay";
-    let disabled = slot == "flow-1" && s.glass_colors.is_empty();
-    // Fit the blank, presets and picker on the same line, with square hit areas.
-    let count = (palette.len() + usize::from(blank.is_some()) + usize::from(custom)) as f32;
-    let side = 20.0;
-    let mut room = control_width(k, name, compact_width);
-    // Keep both glass palettes aligned. Use numbered labels only where the full pair cannot fit.
-    let mut label = tr(name);
-    if slot.starts_with("flow-") {
-        room = room.min(control_width(
-            k,
-            if slot == "flow-0" {
-                "第二种颜色"
-            } else {
-                "玻璃颜色"
-            },
-            compact_width,
-        ));
-        if room < count * side + (count - 1.0) * 3.0 {
-            let first = format!("{} 1", tr("颜色"));
-            let second = format!("{} 2", tr("颜色"));
-            room = control_width(k, &first, compact_width).min(control_width(
-                k,
-                &second,
-                compact_width,
-            ));
-            label = if slot == "flow-0" { first } else { second };
-        }
-    }
-    let tight = room < count * side + (count - 1.0) * 4.0;
-    if tight {
-        room += 2.0 * (ROW_INSET - 4.0) + ROW_GAP - 4.0;
-    }
-    let gap = ((room - count * side) / (count - 1.0))
-        .floor()
-        .clamp(3.0, 6.0);
-    let dot = || el().size(side, side).radius(side / 2.0);
-    let mut choices = row()
-        .key(format!("swatches-{slot}"))
-        .role("group")
-        .label(tr(name))
-        .gap(gap)
-        .center_y();
-    if let Some(label) = blank {
-        let mut swatch = dot()
-            .key(format!("swatch-{slot}-blank"))
-            .role("button")
-            .label(tr(label))
-            .checked(current.is_empty())
-            .focusable(!disabled)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .disabled(disabled)
-            .center()
-            .border(0.5, k.c.border_muted)
-            .on_press(move |s: &mut State| {
-                close_colour_card(s);
-                choose_swatch(s, slot, "");
-            });
-        swatch = if slot == "flow-0" {
-            // No colour: the page's own plain ground.
-            swatch.fill(k.c.page)
-        } else {
-            // `.glass-swatch.none`: a 2pt diagonal drawn as hard stops across the circle.
-            let half = 1.0 / (side * std::f32::consts::SQRT_2);
-            let ink = k.c.text_muted;
-            let clear = ink.alpha(0.0);
-            swatch.linear_gradient(
-                135_f32.to_radians(),
-                [
-                    (0.0, clear),
-                    (0.5 - half, clear),
-                    (0.5 - half, ink),
-                    (0.5 + half, ink),
-                    (0.5 + half, clear),
-                    (1.0, clear),
-                ],
-            )
-        };
-        swatch = swatch_state(swatch, k, side, current.is_empty(), disabled);
-        choices = choices.child(swatch);
-    }
-    for &(colour, label) in palette {
-        let shown = clay_ink(colour).unwrap_or(colour);
-        let active = current.eq_ignore_ascii_case(colour);
-        let swatch = dot()
-            .key(format!("swatch-{slot}-{colour}"))
-            .role("button")
-            .label(tr(label))
-            .checked(active)
-            .focusable(!disabled)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .disabled(disabled)
-            .fill(hex(shown).unwrap_or(k.c.bg_accent))
-            .border(0.5, k.c.border_muted)
-            .on_press(move |s: &mut State| {
-                if !(slot == "flow-1" && s.glass_colors.is_empty()) {
-                    close_colour_card(s);
-                    choose_swatch(s, slot, colour);
-                }
-            });
-        choices = choices.child(swatch_state(swatch, k, side, active, disabled));
-    }
-    let custom_key = format!("custom-{slot}");
-    let selected = hex(current);
-    let custom_colour = selected.filter(|_| {
-        !palette
-            .iter()
-            .any(|(colour, _)| current.eq_ignore_ascii_case(colour))
-    });
-    if custom {
-        let key = custom_key.clone();
-        let initial = if selected.is_some() {
-            current
-        } else {
-            FLOW_PALETTE[0].0
-        }
-        .to_owned();
-        let mut picker = dot()
-            .key(format!("colour-picker-{slot}"))
-            .role("button")
-            .label(format!("{}：{}", tr(name), tr("自定义")))
-            .checked(custom_colour.is_some())
-            .focusable(!disabled)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .disabled(disabled)
-            .border(0.5, k.c.border_muted)
-            .on_press(move |s: &mut State| {
-                if s.edits.remove(&key).is_none() {
-                    for other in SLOTS {
-                        s.edits.remove(&format!("custom-{other}"));
-                    }
-                    let [h, sat, _] = hsv(&initial).unwrap_or_default();
-                    s.picker_hs = [h, sat];
-                    s.edits.insert(key.clone(), TextEdit::new(&initial));
-                }
-            });
-        picker = if let Some(colour) = custom_colour {
-            picker.fill(colour)
-        } else {
-            picker.linear_gradient(
-                135_f32.to_radians(),
-                [
-                    (0.0, hex("#c23b3b").unwrap()),
-                    (0.25, hex("#e0a23a").unwrap()),
-                    (0.50, hex("#6e8a6a").unwrap()),
-                    (0.75, hex("#4c93c9").unwrap()),
-                    (1.0, hex("#3a4fd1").unwrap()),
-                ],
-            )
-        };
-        choices = choices.child(swatch_state(
-            picker,
-            k,
-            side,
-            custom_colour.is_some(),
-            disabled,
-        ));
-    }
-    let choices = if count * side + (count - 1.0) * gap > room {
-        // Leave the selection and focus rings inside the scroll clip.
-        choices
-            .shrink()
-            .min_w(0.0)
-            .w(room.max(48.0))
-            .padding(4.0)
-            .scroll_x()
-    } else {
-        choices
-    };
-    let row = setting_row(&label, choices, k).key(format!("swatch-row-{slot}"));
-    if tight { row.px(4.0).gap(4.0) } else { row }
-}
-
-/// Active ring, disabled dim, and subtle hover ring on circular colour swatches.
-fn swatch_state(swatch: El, k: &Kit, side: f32, active: bool, disabled: bool) -> El {
-    let swatch = if active {
-        swatch.outline(1.5, 2.0, k.c.text_base)
-    } else {
-        swatch
-    };
-    if disabled {
-        return swatch.dim(0.35);
-    }
-    let swatch = swatch.press_scale(0.94);
-    if active {
-        return swatch;
-    }
-    swatch.hover_group().child(
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .radius(side / 2.0)
-            .outline(1.5, 2.0, k.c.border_strong)
-            .group_opacity(0.0, 1.0)
-            .a11y_hidden(),
-    )
-}
-
-const SLOTS: [&str; 3] = ["solid", "flow-0", "flow-1"];
+/// The open colour card's edit.
+const CUSTOM: &str = "custom-theme";
 
 pub fn close_colour_card(s: &mut State) {
-    for slot in SLOTS {
-        s.edits.remove(&format!("custom-{slot}"));
-    }
+    s.edits.remove(CUSTOM);
 }
 
 pub(crate) fn has_open_colour_card(s: &State) -> bool {
-    open_slot(s).is_some()
+    s.edits.contains_key(CUSTOM)
 }
 
 const FIELD: [f32; 2] = [220.0, 140.0];
@@ -655,12 +430,6 @@ fn from_hsv([h, s, v]: [f32; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn open_slot(s: &State) -> Option<&'static str> {
-    SLOTS
-        .into_iter()
-        .find(|slot| s.edits.contains_key(&format!("custom-{slot}")))
-}
-
 fn picker_hsv(text: &str, [hue, saturation]: [f32; 2]) -> [f32; 3] {
     let [h, sat, v] = hsv(text).unwrap_or([0.75, 0.67, 0.95]);
     if v == 0.0 {
@@ -672,10 +441,9 @@ fn picker_hsv(text: &str, [hue, saturation]: [f32; 2]) -> [f32; 3] {
     }
 }
 
-/// Moves one part of the open colour and shows it on the glass right away.
-fn drag_colour(s: &mut State, slot: &'static str, d: &Drag, hue: bool) {
-    let key = format!("custom-{slot}");
-    let Some(edit) = s.edits.get_mut(&key) else {
+/// Moves one part of the open colour and shows the theme it makes right away.
+fn drag_colour(s: &mut State, d: &Drag, hue: bool) {
+    let Some(edit) = s.edits.get_mut(CUSTOM) else {
         return;
     };
     let [mut h, mut sat, mut v] = picker_hsv(&edit.text, s.picker_hs);
@@ -689,7 +457,7 @@ fn drag_colour(s: &mut State, slot: &'static str, d: &Drag, hue: bool) {
     s.picker_hs = [h, sat];
     *edit = TextEdit::new(from_hsv([h, sat, v]));
     let colour = edit.text.clone();
-    choose_swatch(s, slot, &colour);
+    choose_theme(s, &colour);
 }
 
 fn knob(x: f32, y: f32) -> El {
@@ -701,13 +469,11 @@ fn knob(x: f32, y: f32) -> El {
         .a11y_hidden()
 }
 
-/// The custom colour card, floating by the swatch that opened it.
+/// The custom colour card, floating by the theme card that opened it.
 pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
-    let Some(slot) = open_slot(s) else {
+    let Some(edit) = s.edits.get(CUSTOM) else {
         return Vec::new();
     };
-    let key = format!("custom-{slot}");
-    let edit = &s.edits[&key];
     let valid = hex(&edit.text).is_some();
     let [h, sat, v] = picker_hsv(&edit.text, s.picker_hs);
     let [w, fh] = FIELD;
@@ -742,7 +508,7 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .child(knob(sat * w, (1.0 - v) * fh))
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if d.phase != Phase::Up {
-                drag_colour(s, slot, d, false);
+                drag_colour(s, d, false);
                 tx.instant();
             }
         });
@@ -765,11 +531,10 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .child(knob(h * w, 7.0))
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if d.phase != Phase::Up {
-                drag_colour(s, slot, d, true);
+                drag_colour(s, d, true);
                 tx.instant();
             }
         });
-    let edit_key = key.clone();
     let entry = row()
         .w(w)
         .gap(8.0)
@@ -787,34 +552,31 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
                 TextInput::new(edit)
                     .label(tr("自定义"))
                     .width(None)
-                    .on_edit(move |s: &mut State| s.edits.get_mut(&edit_key).unwrap())
-                    .on_submit(move |s: &mut State, _| apply_custom(s, slot))
+                    .on_edit(move |s: &mut State| s.edits.get_mut(CUSTOM).unwrap())
+                    .on_submit(|s: &mut State, _| apply_custom(s))
                     .plain()
                     .build(k),
                 edit.focused,
             )
             .grow(1.0)
             .min_w(0.0)
-            .key(key),
+            .key(CUSTOM),
         )
         .child(
             crate::theme::Button::new(tr("应用"))
                 .control_size(ControlSize::Mini)
                 .disabled(!valid)
-                .on_press(move |s: &mut State| apply_custom(s, slot))
+                .on_press(apply_custom)
                 .build(k)
-                .key(format!("apply-custom-{slot}")),
+                .key("apply-custom"),
         );
-    let close = move |s: &mut State| {
-        s.edits.remove(&format!("custom-{slot}"));
-    };
     vec![
         // Clicking anywhere else puts the card away, as a popover does.
         el().key("colour-card-scrim")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .on_press(close)
+            .on_press(close_colour_card)
             .a11y_hidden(),
         crate::theme::surface(
             col()
@@ -830,24 +592,15 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .key("colour-card")
         .role("dialog")
         .label(tr("自定义"))
-        .anchored(
-            format!("colour-picker-{slot}"),
-            Side::Bottom,
-            Align::Center,
-            8.0,
-        ),
+        .anchored("colour-picker", Side::Bottom, Align::Center, 8.0),
     ]
 }
 
-fn apply_custom(s: &mut State, slot: &str) {
-    if slot == "flow-1" && s.glass_colors.is_empty() {
-        return;
-    }
-    let key = format!("custom-{slot}");
-    if let Some(edit) = s.edits.get(&key).filter(|edit| hex(&edit.text).is_some()) {
+fn apply_custom(s: &mut State) {
+    if let Some(edit) = s.edits.get(CUSTOM).filter(|edit| hex(&edit.text).is_some()) {
         let colour = edit.text.to_ascii_lowercase();
-        choose_swatch(s, slot, &colour);
-        s.edits.remove(&key);
+        choose_theme(s, &colour);
+        close_colour_card(s);
     }
 }
 
@@ -859,7 +612,7 @@ fn slider(
     value: f32,
     range: std::ops::RangeInclusive<f32>,
     step: f32,
-    compact_width: Option<f32>,
+    compact_width: f32,
     get: fn(&mut State) -> &mut f32,
 ) -> El {
     let (min, max) = range.into_inner();
@@ -953,7 +706,7 @@ mod tests {
         let k = crate::theme::kit(s.dark);
         el().w_full()
             .h_full()
-            .child(appearance(s, &k, None, true).w_full())
+            .child(appearance(s, &k, 820.0, true).w_full())
             .children(colour_card(s, &k))
     }
 
@@ -981,25 +734,16 @@ mod tests {
                 .any(|item| item.focused && item.key.as_deref() == Some(key))
         };
         press(&mut rt, rune::Key::Tab);
-        assert!(focused(&rt, "glass-mode-flow"));
+        assert!(focused(&rt, "colour-theme-teal"));
+        press(&mut rt, rune::Key::Right);
+        assert_eq!(rt.state.colour_theme, "ocean");
         press(&mut rt, rune::Key::Tab);
         assert!(focused(&rt, "theme-system"));
         press(&mut rt, rune::Key::Right);
         assert_eq!(rt.state.theme_mode, "dark");
         press(&mut rt, rune::Key::Tab);
-        assert!(focused(&rt, "palette-follow"));
-        press(&mut rt, rune::Key::Left);
-        assert_eq!(rt.state.flow_palette, "ocean");
-        // The theme group is one stop: Right moves its selection, not the focus out of it.
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (820.0, 1500.0),
-            Env::new(false, 1.0),
-        );
-        rt.set_full_keyboard_access(false);
-        rt.frame(0.0);
-        press(&mut rt, rune::Key::Tab);
+        assert!(focused(&rt, "glass-mode-flow"));
+        // Each group is one stop: Right moves its selection, not the focus out of it.
         press(&mut rt, rune::Key::Right);
         assert_eq!(rt.state.glass_mode, "solid");
     }
@@ -1046,10 +790,10 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "colour-picker-flow-0");
+        tap(&mut rt, "colour-picker");
         assert!(rt.find("colour-card").is_some());
         tap(&mut rt, "colour-card-scrim");
-        assert!(!rt.state.edits.contains_key("custom-flow-0"));
+        assert!(!rt.state.edits.contains_key(CUSTOM));
     }
 
     #[test]
@@ -1061,24 +805,19 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "colour-picker-flow-0");
-        assert_eq!(rt.state.edits["custom-flow-0"].text, "#3a4fd1");
-        rt.update(|s, _| {
-            s.edits
-                .get_mut("custom-flow-0")
-                .unwrap()
-                .replace_text("#1A2B3C")
-        });
+        tap(&mut rt, "colour-picker");
+        assert_eq!(rt.state.edits[CUSTOM].text, "#3a4fd1");
+        rt.update(|s, _| s.edits.get_mut(CUSTOM).unwrap().replace_text("#1A2B3C"));
         rt.frame(0.0);
-        tap(&mut rt, "apply-custom-flow-0");
-        assert_eq!(rt.state.glass_colors, ["#1a2b3c"]);
-        assert!(!rt.state.edits.contains_key("custom-flow-0"));
-        tap(&mut rt, "colour-picker-flow-0");
-        assert_eq!(rt.state.edits["custom-flow-0"].text, "#1a2b3c");
+        tap(&mut rt, "apply-custom");
+        assert_eq!(rt.state.colour_theme, "#1a2b3c");
+        assert!(!rt.state.edits.contains_key(CUSTOM));
+        tap(&mut rt, "colour-picker");
+        assert_eq!(rt.state.edits[CUSTOM].text, "#1a2b3c");
     }
 
     #[test]
-    fn flow_colours_have_independent_slots_and_clearing_first_disables_second() {
+    fn one_theme_covers_every_texture_and_light_mode() {
         let mut rt = Runtime::new(
             State::default(),
             view,
@@ -1086,134 +825,58 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "swatch-flow-0-#4c93c9");
-        tap(&mut rt, "swatch-flow-1-#c23b3b");
-        for (slot, colour) in [("flow-0", "#4c93c9"), ("flow-1", "#c23b3b")] {
-            tap(&mut rt, &format!("colour-picker-{slot}"));
-            assert_eq!(rt.state.edits[&format!("custom-{slot}")].text, colour);
-            tap(&mut rt, &format!("apply-custom-{slot}"));
-            assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-        }
-        tap(&mut rt, "swatch-flow-0-#6e8a6a");
-        assert_eq!(rt.state.glass_colors, ["#6e8a6a", "#c23b3b"]);
-        tap(&mut rt, "swatch-flow-0-blank");
-        tap(&mut rt, "swatch-flow-1-#c23b3b");
-        assert!(rt.state.glass_colors.is_empty());
-    }
-
-    #[test]
-    fn flow_buttons_and_both_glass_colours_can_be_changed_independently() {
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (820.0, 1500.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        assert!(rt.find("palette-custom").is_none());
-        for p in crate::theme::FLOW_PALETTES {
-            tap(&mut rt, &format!("palette-{}", p.id));
-            assert!(rt.find("swatches-flow-0").is_some());
-            assert!(rt.find("swatches-flow-1").is_some());
-            tap(&mut rt, "swatch-flow-0-#4c93c9");
-            tap(&mut rt, "swatch-flow-1-#c23b3b");
-            assert_eq!(rt.state.flow_palette, p.id);
-            let light = crate::theme::flow_light(&rt.state).unwrap();
-            for next in crate::theme::FLOW_PALETTES {
-                tap(&mut rt, &format!("palette-{}", next.id));
-                assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-                assert_eq!(crate::theme::flow_light(&rt.state), Some(light));
+        for theme in THEMES.into_iter().filter(|theme| theme.id != "wisteria") {
+            tap(&mut rt, &format!("colour-theme-{}", theme.id));
+            assert_eq!(rt.state.colour_theme, theme.id);
+            for texture in ["solid", "clay", "flow"] {
+                tap(&mut rt, &format!("glass-mode-{texture}"));
+                assert_eq!(rt.state.colour_theme, theme.id, "{texture} keeps the theme");
+                assert_eq!(rt.find("glass-tint").is_some(), texture == "flow");
                 for dark in [false, true] {
-                    assert_eq!(
-                        crate::theme::with_system(&rt.state, dark).c.bg_accent,
-                        next.swatch(dark)
-                    );
+                    let k = crate::theme::with_system(&rt.state, dark);
+                    assert_eq!(k.c.bg_accent, theme.tones(dark).control);
                 }
             }
-            tap(&mut rt, "swatch-flow-0-blank");
-            assert!(rt.state.glass_colors.is_empty());
-            assert_eq!(rt.state.flow_palette, "ocean");
         }
-        for mode in ["solid", "clay"] {
-            tap(&mut rt, &format!("glass-mode-{mode}"));
-            assert!(rt.find("flow-palette").is_none());
-        }
-        tap(&mut rt, "glass-mode-flow");
-        assert_eq!(rt.state.flow_palette, "ocean");
-        assert!(rt.find("swatches-flow-0").is_some());
     }
 
     #[test]
-    fn following_the_theme_tracks_only_the_first_glass_colour() {
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (820.0, 1500.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        tap(&mut rt, "palette-follow");
-        assert!(crate::theme::follows_glass(&rt.state));
-        tap(&mut rt, "palette-mulberry");
-        tap(&mut rt, "swatch-flow-0-#4c93c9");
-        tap(&mut rt, "swatch-flow-1-#c23b3b");
-        let accent = |s: &State| crate::theme::for_state(s).c.bg_accent;
-        let fixed = accent(&rt.state);
-        tap(&mut rt, "palette-follow");
-        assert_eq!(accent(&rt.state), hex("#4c93c9").unwrap());
-        tap(&mut rt, "swatch-flow-1-#6e8a6a");
-        assert_eq!(accent(&rt.state), hex("#4c93c9").unwrap());
-        tap(&mut rt, "swatch-flow-0-#e0a23a");
-        assert_eq!(accent(&rt.state), hex("#e0a23a").unwrap());
-        tap(&mut rt, "palette-follow");
-        assert_eq!(accent(&rt.state), fixed);
-        assert_eq!(rt.state.glass_colors, ["#e0a23a", "#6e8a6a"]);
-        tap(&mut rt, "palette-follow");
-        tap(&mut rt, "swatch-flow-0-blank");
-        assert_eq!(
-            accent(&rt.state),
-            crate::theme::FLOW_PALETTES[0].swatch(false)
-        );
-        tap(&mut rt, "swatch-flow-0-#c23b3b");
-        assert_eq!(accent(&rt.state), hex("#c23b3b").unwrap());
-        tap(&mut rt, "palette-ocean");
-        tap(&mut rt, "swatch-flow-0-#e0a23a");
-        assert_eq!(
-            accent(&rt.state),
-            crate::theme::FLOW_PALETTES[3].swatch(false)
-        );
-        assert_eq!(rt.state.glass_colors, ["#e0a23a"]);
-    }
-
-    #[test]
-    fn default_buttons_follow_only_the_primary_swatch_in_every_light_mode() {
-        let mut s = State::default();
-        assert!(crate::theme::follows_glass(&s));
-        for id in ["auto", "theme", "custom"] {
-            s.flow_palette = id.into();
-            for first in FLOW_PALETTE.iter().map(|(v, _)| *v).chain(["#7A26D9"]) {
-                for second in FLOW_PALETTE.iter().map(|(v, _)| *v).chain([""]) {
-                    choose_swatch(&mut s, "flow-0", first);
-                    choose_swatch(&mut s, "flow-1", second);
-                    for dark in [true, false] {
-                        let k = crate::theme::with_system(&s, dark);
-                        assert_eq!(k.c.bg_accent, hex(first).unwrap());
-                        assert_eq!(k.dark, dark);
-                    }
-                }
-            }
-            choose_swatch(&mut s, "flow-0", "");
-            for dark in [true, false] {
-                assert_eq!(
-                    crate::theme::with_system(&s, dark).c.bg_accent,
-                    crate::theme::FLOW_PALETTES[0].swatch(dark)
+    fn theme_cards_share_equal_columns_at_every_width() {
+        for width in [280.0, 320.0, 366.0, 520.0, 820.0] {
+            let mut rt = Runtime::new(
+                State::default(),
+                |s, cx| {
+                    let k = crate::theme::kit(s.dark);
+                    theme_grid(s, &k, cx.window_size().0)
+                },
+                (width, 900.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let cards: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    let key = e.key.as_deref();
+                    key.is_some_and(|key| {
+                        key.starts_with("colour-theme-") || key == "colour-picker"
+                    })
+                })
+                .map(|e| e.rect)
+                .collect();
+            assert_eq!(cards.len(), THEMES.len());
+            for [x, _, w, _] in &cards {
+                assert!(
+                    (w - cards[0][2]).abs() < 1.0 && *w >= 60.0,
+                    "{width} {cards:?}"
                 );
+                assert!(*x >= 0.0 && x + w <= width, "{width} {cards:?}");
             }
         }
     }
 
     #[test]
-    fn the_theme_row_says_when_a_system_setting_hides_the_glass() {
+    fn the_texture_row_says_when_a_system_setting_hides_the_glass() {
         let mut rt = Runtime::new(
             State::default(),
             |s, cx| {
@@ -1233,7 +896,7 @@ mod tests {
         rt.set_system_reduced_transparency(true);
         assert!(said(&mut rt));
         tap(&mut rt, "glass-mode-solid");
-        assert!(!said(&mut rt), "a solid theme looks as chosen");
+        assert!(!said(&mut rt), "the solid texture looks as chosen");
         tap(&mut rt, "glass-mode-flow");
         assert!(said(&mut rt));
         rt.set_system_reduced_transparency(false);
@@ -1241,46 +904,11 @@ mod tests {
     }
 
     #[test]
-    fn each_material_remembers_its_own_preset_when_reselected() {
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (820.0, 1500.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        tap(&mut rt, "theme-dark");
-        tap(&mut rt, "swatch-flow-0-#c23b3b");
-        tap(&mut rt, "swatch-flow-1-#e0a23a");
-        for (mode, choices) in [("solid", &SOLID_PALETTE[..]), ("clay", &CLAY_PALETTE[..])] {
-            let key = format!("glass-mode-{mode}");
-            tap(&mut rt, &key);
-            for (colour, _) in choices {
-                tap(&mut rt, &format!("swatch-{mode}-{colour}"));
-                let expected = crate::theme::for_state(&rt.state);
-                for leave in [false, true] {
-                    if leave {
-                        tap(&mut rt, "glass-mode-flow");
-                    }
-                    tap(&mut rt, &key);
-                    let k = crate::theme::for_state(&rt.state);
-                    assert_eq!(k.c.page, expected.c.page, "{mode} {colour}");
-                    assert_eq!(k.c.bg_accent, expected.c.bg_accent);
-                }
-            }
-        }
-        tap(&mut rt, "glass-mode-flow");
-        assert_eq!(rt.state.theme_mode, "dark");
-        assert_eq!(rt.state.glass_colors, ["#c23b3b", "#e0a23a"]);
-    }
-
-    #[test]
     fn starting_on_white_or_black_preserves_the_hue_chosen_before_saturation() {
         for paper in ["#ffffff", "#000000", "#808080"] {
             let mut rt = Runtime::new(
                 State {
-                    glass_mode: "solid".into(),
-                    glass_solid: paper.into(),
+                    colour_theme: paper.into(),
                     ..Default::default()
                 },
                 view,
@@ -1288,55 +916,35 @@ mod tests {
                 Env::new(false, 1.0),
             );
             rt.frame(0.0);
-            tap(&mut rt, "colour-picker-solid");
+            tap(&mut rt, "colour-picker");
             tap(&mut rt, "colour-hue");
-            assert_eq!(rt.state.glass_solid, paper);
+            assert_eq!(rt.state.colour_theme, paper);
             tap(&mut rt, "colour-field");
-            let [hue, sat, v] = hsv(&rt.state.glass_solid).unwrap();
+            let [hue, sat, v] = hsv(&rt.state.colour_theme).unwrap();
             assert!(
                 (hue - 0.5).abs() < 0.02 && sat > 0.45 && v > 0.45,
                 "{paper} {:?}",
-                rt.state.glass_solid
+                rt.state.colour_theme
             );
         }
     }
 
     #[test]
-    fn material_switch_keeps_flow_colours_and_clay_uses_named_hues() {
-        let state = State {
-            glass_colors: vec!["#4c93c9".into(), "#c23b3b".into()],
-            ..State::default()
-        };
-        let mut rt = Runtime::new(state, view, (820.0, 1500.0), Env::new(false, 1.0));
+    fn a_theme_the_account_keeps_joins_the_others() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
         rt.frame(0.0);
-        tap(&mut rt, "glass-mode-solid");
-        assert_eq!(rt.state.glass_solid, "#ffffff");
-        tap(&mut rt, "swatch-solid-#10175f");
-        assert_eq!(rt.state.glass_solid, "#10175f");
-        tap(&mut rt, "glass-mode-clay");
-        tap(&mut rt, "swatch-clay-sakura");
-        assert_eq!(rt.state.glass_clay, "sakura");
-        assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-    }
-
-    #[test]
-    fn a_clay_hue_the_account_keeps_joins_the_palette() {
-        let state = State {
-            glass_mode: "clay".into(),
-            ..State::default()
-        };
-        let mut rt = Runtime::new(state, view, (820.0, 1500.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("swatch-clay-sky").is_some());
-        assert!(rt.find("swatch-clay-wisteria").is_none());
+        assert!(rt.find("colour-theme-ocean").is_some());
+        assert!(rt.find("colour-theme-wisteria").is_none());
         rt.update(|s, _| {
             s.boot = serde_json::json!({"entitlements":{"items":["theme:wisteria"]}});
         });
-        tap(&mut rt, "swatch-clay-wisteria");
-        assert_eq!(rt.state.glass_clay, "wisteria");
-        let kit = crate::theme::for_state(&rt.state);
-        assert_eq!(kit.c.layer_01, hex("#f5f2fb").unwrap());
-        assert_eq!(kit.c.page, hex("#f2f0f7").unwrap());
+        tap(&mut rt, "colour-theme-wisteria");
+        assert_eq!(rt.state.colour_theme, "wisteria");
     }
 
     #[test]

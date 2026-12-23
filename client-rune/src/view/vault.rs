@@ -1837,7 +1837,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                         },
                         16.0,
                     )
-                    .color(k.c.text_accent)
+                    .color(k.c.icon_base)
                     .a11y_hidden(),
                 )
                 .child(
@@ -2091,7 +2091,7 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
                         .gap(5.0)
                         .child(
                             rune::icon(kind.glyph(), 14.0)
-                                .color(k.c.text_muted)
+                                .color(k.c.icon_base)
                                 .a11y_hidden(),
                         )
                         .child(
@@ -2849,7 +2849,7 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
         .center()
         .radius(theme::radius::MD)
         .fill(k.c.bg_accent.alpha(0.12))
-        .child(rune::icon(kind.glyph(), 16.0).color(k.c.text_accent))
+        .child(rune::icon(kind.glyph(), 16.0).color(k.c.icon_base))
         .a11y_hidden();
     let label = item
         .subtitle

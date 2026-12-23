@@ -916,24 +916,17 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
         )
 }
 
-fn skill_lead(
-    k: &Kit,
-    title: String,
-    description: &str,
-    enabled: bool,
-    active_icon: rune::Color,
-    inactive_icon: rune::Color,
-) -> (El, El) {
+fn skill_lead(k: &Kit, title: String, description: &str, enabled: bool) -> (El, El) {
     let icon_box = el()
         .size(32.0, 32.0)
         .radius(crate::theme::radius::MD)
         .fill(k.c.layer_02)
         .center()
-        .child(rune::icon(&icons::ZAP, 16.0).color(if enabled {
-            active_icon
-        } else {
-            inactive_icon
-        }));
+        .child(
+            rune::icon(&icons::ZAP, 16.0)
+                .color(k.c.icon_base)
+                .opacity(if enabled { 1.0 } else { 0.5 }),
+        );
     let body = col()
         .min_w(0.0)
         .grow(1.0)
@@ -1074,14 +1067,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     .key(format!("shared-skill-delete-confirm-{name}")),
             )
     });
-    let (icon_box, body) = skill_lead(
-        k,
-        title,
-        description,
-        enabled,
-        k.c.text_accent,
-        k.c.text_muted,
-    );
+    let (icon_box, body) = skill_lead(k, title, description, enabled);
     crate::theme::card(k)
         .key(format!("shared-skill-{name}"))
         .grow(1.0)
@@ -1121,14 +1107,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let enabled = skill["enabled"].as_bool().unwrap_or(true);
     let can_mutate = !s.busy && !bot.is_empty() && !stem.is_empty();
     let open_path = path.clone();
-    let (icon_box, body) = skill_lead(
-        k,
-        name.clone(),
-        description,
-        enabled,
-        k.c.text_weak,
-        k.c.text_faint,
-    );
+    let (icon_box, body) = skill_lead(k, name.clone(), description, enabled);
     let open = crate::view::list_row::pressable(k, false)
         .key(format!("skill-open-{path}"))
         .role("button")

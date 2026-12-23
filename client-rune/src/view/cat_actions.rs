@@ -310,7 +310,7 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
         let glyph_ink = if accent {
             k.c.text_accent
         } else {
-            k.c.text_weak
+            k.c.icon_base
         };
         let radius = if accent {
             crate::theme::radius::MD

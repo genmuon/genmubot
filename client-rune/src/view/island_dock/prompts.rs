@@ -424,7 +424,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
         .child(rune::icon(&icons::ARROW_UP, 15.0).color(if ready {
             k.c.submit_fg
         } else {
-            k.c.text_weak
+            k.c.icon_base
         }));
     let send_key = if ready {
         send_key

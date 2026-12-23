@@ -638,7 +638,7 @@ impl<'a> DetailRows<'a> {
     }
 
     fn icon_parts(self, glyph: &'static rune::Icon, title: String, detail: Option<El>) -> Parts {
-        let mark = rune::icon(glyph, 20.0).color(self.k.c.text_base);
+        let mark = rune::icon(glyph, 20.0).color(self.k.c.icon_base);
         self.parts(mark, title, detail)
     }
 

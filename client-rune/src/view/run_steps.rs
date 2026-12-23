@@ -288,7 +288,7 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
     let failed = step["status"] == "failed";
     let mark = match step["status"].as_str() {
         Some("done") => rune::icon(&icons::CHECK, 14.0)
-            .color(k.c.text_muted)
+            .color(k.c.icon_base)
             .a11y_hidden(),
         Some("failed") => rune::icon(&icons::CIRCLE_ALERT, 14.0)
             .color(k.c.danger.fg)

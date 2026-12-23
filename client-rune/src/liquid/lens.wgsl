@@ -173,7 +173,8 @@ fn shade(i: Inst, px: vec2f) -> vec4f {
     let line = gauss(depth - 0.1, 0.6);
     let glow = gauss(depth - 1.4, 2.4);
     let spec = line * (0.9 * pow(facing, 2.5) + 0.5 * pow(away, 2.5)) + glow * 0.1 * pow(facing, 4.0);
-    let inner = gauss(tt - 0.32, 0.18) * away * away * 0.06;
+    // On a panel this band is as wide as a hand: keep it to small pieces, where it is a glint.
+    let inner = gauss(tt - 0.32, 0.18) * away * away * 0.06 * min(24.0 / bevel, 1.0);
     // Vary the hairline with the light direction.
     let edge = gauss(depth - 0.3, 0.45) * 0.12 * (pow(facing, 2.0) + 0.3 * pow(away, 2.0));
     let light = (0.004 + fres + spec + inner + edge) * presence * rimk;

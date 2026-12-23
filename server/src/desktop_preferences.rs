@@ -78,6 +78,18 @@ pub fn repository_selection(value: &Value) -> bool {
     })
 }
 
+/// The themes everyone has. A redeem code gives wisteria; which account has it is the picker's
+/// to ask, so it is stored like the others.
+pub fn free_theme(value: &Value) -> bool {
+    choice(
+        value,
+        &[
+            "teal", "ocean", "indigo", "mulberry", "sakura", "coral", "amber", "olive", "pine",
+            "graphite",
+        ],
+    )
+}
+
 fn valid(key: &str, value: &Value) -> bool {
     match key {
         "theme" => choice(value, &["dark", "light"]),
@@ -89,6 +101,7 @@ fn valid(key: &str, value: &Value) -> bool {
         "send" => choice(value, &["enter", "mod"]),
         "avatarsOwner" | "avatarsBot" | "notificationPreview" => value.is_boolean(),
         "glassMode" => choice(value, &["flow", "solid", "clay"]),
+        // The colours chosen one by one before themes: apps not yet updated still send them.
         "flowPalette" => choice(
             value,
             &[
@@ -99,9 +112,8 @@ fn valid(key: &str, value: &Value) -> bool {
             .as_array()
             .is_some_and(|colors| colors.len() <= 2 && colors.iter().all(color)),
         "glassSolid" => color(value),
-        // Wisteria is a hue a redeem code gives. Which account has it is the picker's to ask;
-        // here it is one more colour the theme can draw.
         "glassClay" => choice(value, &["sky", "sakura", "mint", "milk", "wisteria"]),
+        "colourTheme" => color(value) || value == "wisteria" || free_theme(value),
         "glassTint" => number(value, 0.0, 100.0),
         "fontSize" => number(value, 12.0, 18.0),
         "uiSize" => number(value, 80.0, 130.0),
@@ -237,15 +249,16 @@ fn snapshot(db: &Connection) -> ApiResult {
     let mut preferences = stored(db)?;
     // This is the existing Bot-language setting, not a second copy in our JSON.
     preferences["language"] = json!(settings::language(db).map_or("zh", |(code, _)| code));
-    // Older clients reject the entire record if it contains an unknown key. Keep the
-    // preset beside their preferences and advertise support even on the first read.
-    let palette = preferences
-        .as_object_mut()
-        .unwrap()
-        .remove("flowPalette")
-        .unwrap_or(json!("auto"));
+    // Older clients reject the entire record if it contains an unknown key. Keep the newer
+    // choices beside their preferences and advertise support even on the first read.
+    let mut beside = |key: &str, unset: &str| {
+        let saved = preferences.as_object_mut().unwrap().remove(key);
+        saved.unwrap_or(json!(unset))
+    };
+    let palette = beside("flowPalette", "auto");
+    let theme = beside("colourTheme", "teal");
     Ok(Json(
-        json!({"preferences": preferences, "flowPalette": palette}),
+        json!({"preferences": preferences, "flowPalette": palette, "colourTheme": theme}),
     ))
 }
 
@@ -354,7 +367,7 @@ mod tests {
         let a = fixture();
         assert_eq!(
             read(State(a.clone()), HeaderMap::new()).await.unwrap().0,
-            json!({"flowPalette":"auto","preferences":{"language":"zh"}})
+            json!({"colourTheme":"teal","flowPalette":"auto","preferences":{"language":"zh"}})
         );
         assert_eq!(
             a.db.lock()
@@ -380,7 +393,7 @@ mod tests {
         assert_eq!(
             changed,
             json!({
-                "flowPalette":"auto","preferences":{"themeMode":"dark","notify":"on","language":"ja"}
+                "colourTheme":"teal","flowPalette":"auto","preferences":{"themeMode":"dark","notify":"on","language":"ja"}
             })
         );
         {
@@ -418,7 +431,20 @@ mod tests {
                 .await
                 .is_err()
         );
+        for id in ["ocean", "graphite", "wisteria", "#7a26d9"] {
+            let reply = patch(State(a.clone()), Json(json!({"colourTheme":id})))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(reply["colourTheme"], id);
+            assert!(reply["preferences"].get("colourTheme").is_none());
+        }
+        for id in ["lavender", "#7a26", "red;x"] {
+            let refused = patch(State(a.clone()), Json(json!({"colourTheme":id}))).await;
+            assert!(refused.is_err(), "{id}");
+        }
         let saved = read(State(a), HeaderMap::new()).await.unwrap().0;
+        assert_eq!(saved["colourTheme"], "#7a26d9");
         assert_eq!(saved["flowPalette"], "ocean");
         assert_eq!(saved["preferences"]["glassColors"], glass);
     }
@@ -455,7 +481,7 @@ mod tests {
             );
             assert_eq!(
                 read(State(a.clone()), HeaderMap::new()).await.unwrap().0,
-                json!({"flowPalette":"auto","preferences":{"language":"zh","fontSize":16}})
+                json!({"colourTheme":"teal","flowPalette":"auto","preferences":{"language":"zh","fontSize":16}})
             );
         }
     }
@@ -600,7 +626,7 @@ mod tests {
         assert_eq!(
             read(State(a), HeaderMap::new()).await.unwrap().0,
             json!({
-                "flowPalette":"auto","preferences":{"language":"zh","notify":"on","fontSize":16}
+                "colourTheme":"teal","flowPalette":"auto","preferences":{"language":"zh","notify":"on","fontSize":16}
             })
         );
     }
@@ -647,7 +673,7 @@ mod tests {
         .is_err());
         assert_eq!(
             read(State(a), HeaderMap::new()).await.unwrap().0,
-            json!({"flowPalette":"auto","preferences":{"language":"en"}})
+            json!({"colourTheme":"teal","flowPalette":"auto","preferences":{"language":"en"}})
         );
     }
 }

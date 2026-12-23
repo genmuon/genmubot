@@ -11,10 +11,7 @@ const WORKBENCH_PREFERENCE_KEYS: &[&str] = &[
     "avatarsOwner",
     "avatarsBot",
     "glassMode",
-    "flowPalette",
-    "glassColors",
-    "glassSolid",
-    "glassClay",
+    "colourTheme",
     "glassTint",
     "clearSidebar",
     "fontSize",
@@ -105,10 +102,14 @@ fn decode(response: Value) -> Reply {
     let preferences = response
         .get("preferences")
         .ok_or("无法读取主服务器的工作台设置。")?;
-    checked_preferences(preferences)?;
     let mut result = preferences.clone();
-    if let Some(id) = response.get("flowPalette") {
-        result["flowPalette"] = id.clone();
+    // The colours older apps saved one by one; a theme replaced them.
+    if let Some(saved) = result.as_object_mut() {
+        saved.retain(|key, _| !["glassColors", "glassSolid", "glassClay"].contains(&key.as_str()));
+    }
+    checked_preferences(&result)?;
+    if let Some(id) = response.get("colourTheme") {
+        result["colourTheme"] = id.clone();
     }
     Ok(result)
 }
@@ -165,19 +166,21 @@ mod tests {
     }
 
     #[test]
-    fn palettes_do_not_require_older_primaries_to_accept_a_new_key() {
-        let old = decode(json!({"preferences":{"glassColors":["#3a4fd1"]}})).unwrap();
-        assert!(!old.as_object().unwrap().contains_key("flowPalette"));
-        let current = decode(json!({"preferences":old,"flowPalette":"teal"})).unwrap();
+    fn a_theme_replaces_the_old_colours_and_older_primaries_need_not_take_its_key() {
+        let old = decode(json!({"flowPalette":"olive","preferences":{
+            "glassColors":["#3a4fd1"],"glassSolid":"#ffffff","glassClay":"mint","glassTint":40}}))
+        .unwrap();
+        assert_eq!(old, json!({"glassTint":40}));
+        let current = decode(json!({"preferences":old,"colourTheme":"pine"})).unwrap();
         assert_eq!(
             workbench_preference_delta(Some(&old), &current),
-            json!({"flowPalette":"teal"})
+            json!({"colourTheme":"pine"})
         );
     }
 
     #[test]
     fn composer_height_is_a_primary_layout_delta_including_reset_to_default() {
-        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 26);
+        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 23);
         assert_eq!(
             workbench_preferences(&json!({"composerHeight":240,"drafts":{}})),
             json!({"composerHeight":240})

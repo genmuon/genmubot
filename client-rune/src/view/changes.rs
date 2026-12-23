@@ -511,7 +511,7 @@ fn pull(k: &Kit, key: &str, url: &str) -> Option<El> {
         .px(6.0)
         .gap(7.0)
         .center_y()
-        .child(rune::icon(&icons::GITHUB, 14.0).color(k.c.text_muted))
+        .child(rune::icon(&icons::GITHUB, 14.0).color(k.c.icon_base))
         .child(
             text(caption)
                 .font(font(k, 13.0, 500.0))
@@ -1303,7 +1303,7 @@ pub(super) fn total(k: &Kit, m: &Value) -> El {
                     row()
                         .gap(3.0)
                         .center_y()
-                        .child(rune::icon(icon, 13.0).color(k.c.text_muted))
+                        .child(rune::icon(icon, 13.0).color(k.c.icon_base))
                         .child(
                             text(count.to_string())
                                 .font(font(k, 12.0, 500.0))
@@ -1435,7 +1435,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
                 .fill(k.c.text_base.alpha(0.06))
                 .hover(crate::theme::hover_fill(k))
                 .focus_halo(k, crate::theme::radius::PILL)
-                .child(rune::icon(&icons::GITHUB, 13.0).color(k.c.text_weak))
+                .child(rune::icon(&icons::GITHUB, 13.0).color(k.c.icon_base))
                 .child(
                     text(tr("查看 PR"))
                         .font(font(k, 12.0, 500.0))
@@ -1557,7 +1557,7 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
         .fill(k.c.text_base.alpha(0.06))
         .hover(crate::theme::hover_fill(k))
         .focus_halo(k, crate::theme::radius::PILL)
-        .child(rune::icon(icon, 13.0).color(k.c.text_weak).a11y_hidden())
+        .child(rune::icon(icon, 13.0).color(k.c.icon_base).a11y_hidden())
         .child(
             text(summary_label)
                 .font(font(k, 12.0, 500.0))
@@ -1765,7 +1765,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
                     .fill(k.c.text_base.alpha(0.06))
                     .hover(crate::theme::hover_fill(k))
                     .focus_halo(k, crate::theme::radius::PILL)
-                    .child(rune::icon(&icons::CODE, 13.0).color(k.c.text_weak))
+                    .child(rune::icon(&icons::CODE, 13.0).color(k.c.icon_base))
                     .child(
                         text(tr("代码"))
                             .font(font(k, 12.0, 500.0))

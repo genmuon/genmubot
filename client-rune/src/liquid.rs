@@ -133,7 +133,6 @@ fn lens(tint: f32, dark: bool, clear: bool, size: [f32; 2]) -> LensParams {
         // Light from the upper left, so only that corner and its opposite catch it.
         light_angle: -2.36,
         // Dark glass dims what it shows, as iOS's clear glass does, so white text needs no milk.
-        tint: rune_fx::rgb(0x4a5878),
         tint_amount: if dark {
             (0.55 + 0.55 * tint).min(1.0) * if clear { CLEAR } else { 1.0 }
         } else {
@@ -146,7 +145,7 @@ fn lens(tint: f32, dark: bool, clear: bool, size: [f32; 2]) -> LensParams {
 /// How bright the light catching the glass's edge is. On dark glass the same white glints
 /// and pulls the eye off what the glass holds, so there it is only a hint of an edge.
 fn rim(dark: bool) -> f32 {
-    if dark { 0.3 } else { 1.0 }
+    if dark { 0.45 } else { 1.0 }
 }
 
 /// The glass a held tab lifts into (`view::lens`): clear, no milk or frost, deep enough to
@@ -168,9 +167,10 @@ fn drop(dark: bool, size: [f32; 2], column: bool) -> LensParams {
     }
 }
 
-/// The Flow tint above a lens. Dark glass dims the backdrop in the lens itself.
+/// The paper-white body above a lens. Dark glass dims the backdrop in the lens itself, and a
+/// thin veil then lifts it off the page.
 fn milk(tint: f32, dark: bool) -> f32 {
-    if dark { 0.0 } else { 0.2 + 0.6 * tint }
+    if dark { 0.12 } else { 0.2 + 0.6 * tint }
 }
 
 /// What the frame paints over each glass slot, under its content.
@@ -181,12 +181,21 @@ struct Paint {
     srgb: bool,
     tint: f32,
     dark: bool,
-    /// The flow colours (Glass.css --liquid-tint), none before any is chosen.
-    colors: Option<(rune::Color, rune::Color)>,
+    /// The flow colours (Glass.css --liquid-tint), none where the glass cannot be drawn.
+    colors: Option<[rune::Color; 2]>,
+    /// What dark glass multiplies the page by.
+    dim: rune::Color,
     accent: rune::Color,
 }
 
 impl Paint {
+    fn dimmed(&self, mut glass: LensParams) -> LensParams {
+        if self.dark {
+            glass.tint = rune_fx::Rgb([self.dim.r, self.dim.g, self.dim.b]);
+        }
+        glass
+    }
+
     /// Let the lens shade the whole silhouette. A rectangular veil, inset or
     /// shadow over either half would draw a seam through the extended label.
     fn rail_lens(
@@ -255,9 +264,10 @@ impl Paint {
         // the bezel showed the lens's refraction band as a ring around every panel.
         let [x, _, w, h] = slot.rect;
         let id = surface_id(mark_of(slot));
+        let menu = matches!(id, 9 | 10 | 12 | 128 | 129 | 132);
         let (color, alpha) = if opaque_fallback {
             (self.sheet, 1.0)
-        } else if matches!(id, 9 | 10 | 12 | 128 | 129 | 132) {
+        } else if menu {
             // Menu and hover text sits on top of other text. Keep the glass edge but
             // veil the content underneath, as on the detached widget's status strip.
             (self.neutral, crate::theme::overlay_opacity(self.tint))
@@ -276,27 +286,26 @@ impl Paint {
             uv,
             ..base
         };
-        if let Some((a, b)) = self.colors {
-            if self.dark {
-                // Light caught in two corners: spread over a dark sheet, a warm colour turns to mud.
-                out.push(gradient(
-                    self.premul(a, 0.16),
-                    [0.0, 0.0, w * 1.1, h * 0.8],
-                    0.62,
-                ));
-                out.push(gradient(
-                    self.premul(b, 0.12),
-                    [w, h, w * 1.1, h * 0.8],
-                    0.62,
-                ));
+        // A menu is a short list to choose from: one colour, so nothing competes with its rows.
+        if let Some([a, b]) = self.colors.filter(|_| !menu && !crate::theme::clear(id)) {
+            // Light caught in two corners, the middle left clear: spread over the whole sheet a
+            // colour hides the glass and reads as painted card.
+            let (near, far) = if self.dark {
+                (0.22, 0.16)
             } else {
-                let d = std::f32::consts::FRAC_1_SQRT_2;
-                let span = (d * (w + h)).max(1e-3);
-                out.push(Instance {
-                    border: self.premul(b, 0.16),
-                    ..gradient(self.premul(a, 0.16), [d / span, d / span, 0.0, 0.0], 1.0)
-                });
-            }
+                (0.30, 0.24)
+            };
+            let reach = [w * 1.2, h * 0.7];
+            out.push(gradient(
+                self.premul(a, near),
+                [0.0, 0.0, reach[0], reach[1]],
+                0.8,
+            ));
+            out.push(gradient(
+                self.premul(b, far),
+                [w, h, reach[0], reach[1]],
+                0.8,
+            ));
         }
         // Glass.css: the module under the pointer draws a 1pt accent edge (0.35)
         // whose light runs left to right, one loop in six seconds.
@@ -445,21 +454,13 @@ impl Compositor<State> for Liquid {
             return;
         }
         let kit = crate::theme::with_system(&f.rt.state, f.rt.env().system_dark);
-        // An outgoing Flow layer can still be fading out after a theme switch.
+        // An outgoing Flow layer can still be fading out after a texture switch.
         let can_backdrop = optical && target_supports_backdrop(f.target.texture());
-        let dark = if !can_backdrop {
-            kit.dark
-        } else {
-            match f.rt.state.theme_mode.as_str() {
-                "dark" => true,
-                "light" => false,
-                _ => f.rt.env().system_dark,
-            }
-        };
+        let dark = kit.dark;
         let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);
         // The fill rides right after its slot, so the frame's content still paints over it.
         let sheet = crate::theme::sheet(&f.rt.state, &kit);
-        let neutral = crate::theme::sheet_base(dark);
+        let neutral = crate::theme::neutral_25(&kit);
         let srgb = f.srgb_blend();
         let paint = Paint {
             neutral,
@@ -467,10 +468,8 @@ impl Compositor<State> for Liquid {
             srgb,
             tint,
             dark,
-            colors: can_backdrop
-                .then(|| crate::theme::flow_light(&f.rt.state))
-                .flatten()
-                .map(|[a, b, _]| (a, b)),
+            colors: can_backdrop.then(|| crate::theme::flow_light(&f.rt.state)),
+            dim: crate::theme::chosen_theme(&f.rt.state).glass_dim(),
             accent: kit.c.bg_accent,
         };
         let mut instances = Vec::with_capacity(raw_instances.len() + mounted * 12);
@@ -590,10 +589,12 @@ impl Compositor<State> for Liquid {
                 Fx::lens(match surface_id(mark) {
                     crate::view::lens::GLASS => drop(dark, [w, h], false),
                     crate::view::lens::NAV_GLASS => drop(dark, [w, h], true),
-                    BOOKMARK_RAIL => {
-                        paint.rail_lens(lens(tint, dark, clear, [w, h]), i, tab.as_ref())
-                    }
-                    _ => lens(tint, dark, clear, [w, h]),
+                    BOOKMARK_RAIL => paint.rail_lens(
+                        paint.dimmed(lens(tint, dark, clear, [w, h])),
+                        i,
+                        tab.as_ref(),
+                    ),
+                    _ => paint.dimmed(lens(tint, dark, clear, [w, h])),
                 })
                 .on(Shape::rounded(x, y, w, h, r))
                 .at(1.0)

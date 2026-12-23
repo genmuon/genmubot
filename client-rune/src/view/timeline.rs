@@ -209,7 +209,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
             .fill(crate::theme::well_fill(k))
             .child(
                 rune::icon(&super::icons::ARCHIVE, 13.0)
-                    .color(k.c.text_muted)
+                    .color(k.c.icon_base)
                     .a11y_hidden(),
             )
             .child(
@@ -1493,7 +1493,7 @@ pub(super) fn message_row_indexed(
                 .border(0.5, k.c.border_base)
                 .child(
                     rune::icon(&icons::BOOKMARK, 14.0)
-                        .color(k.c.text_accent)
+                        .color(k.c.icon_base)
                         .a11y_hidden(),
                 );
             if writable {
@@ -1926,7 +1926,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 .gap(6.0)
                 .shrink()
                 .center_y()
-                .child(rune::icon(&panels::icons::FILE_TEXT, 16.0).color(k.c.text_muted))
+                .child(rune::icon(&panels::icons::FILE_TEXT, 16.0).color(k.c.icon_base))
                 .child(caption)
                 .on_press(move |s: &mut State| {
                     if preview {
@@ -1968,7 +1968,6 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 /// A key of the bar over a message: its glyph alone, a round tint under the pointer. It records
 /// where it is, so the menu it opens hangs from it.
 fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El {
-    let clay = crate::theme::is_clay(k);
     let anchor = key.clone();
     super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
@@ -1984,8 +1983,8 @@ fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El
         .press(k.c.pressed)
         .child(
             rune::icon(icons::for_button(glyph, true), 14.0)
-                .color(if clay { k.c.text_accent } else { k.c.text_weak })
-                .group_color(if clay { k.c.text_accent } else { k.c.text_base }),
+                .color(k.c.icon_base)
+                .group_color(k.c.text_accent),
         )
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             s.motion.record_anchor(&anchor, rect);
@@ -2611,7 +2610,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .gap(10.0)
                     .center_y()
                     .child(app_mark(
-                        rune::icon(&super::icons::TERMINAL, 16.0).color(k.c.text_base),
+                        rune::icon(&super::icons::TERMINAL, 16.0).color(k.c.icon_base),
                         k,
                     ))
                     .child(header_copy),
@@ -2995,7 +2994,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     }
     let card = ActionCard {
         key: format!("action-{id}"),
-        app: app.unwrap_or_else(|| app_mark(rune::icon(&QUESTION, 20.0).color(k.c.text_muted), k)),
+        app: app.unwrap_or_else(|| app_mark(rune::icon(&QUESTION, 20.0).color(k.c.icon_base), k)),
         title: title.unwrap_or_else(|| {
             text(tr("需要你的批准"))
                 .font(font(k, 13.0, 600.0))
@@ -3528,7 +3527,7 @@ fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
         .press_scale(0.96)
         .child(
             rune::icon(&icons::PAW, 13.0)
-                .color(k.c.text_weak)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         )
         .child(

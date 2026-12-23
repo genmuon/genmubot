@@ -473,7 +473,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                 Some(
                     rune::icon(&icons::PIN, 14.0)
                         .key(pin_key)
-                        .color(k.c.text_accent)
+                        .color(k.c.icon_base)
                         .a11y_hidden(),
                 )
             } else if index != 0 && team {
@@ -481,7 +481,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                     &icons::USER,
                     16.0,
                     1.8,
-                    [k.c.text_base, k.c.text_accent],
+                    [k.c.icon_base, k.c.text_accent],
                     false,
                 ))
             } else {

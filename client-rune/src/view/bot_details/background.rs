@@ -204,7 +204,7 @@ fn with_notes(
     let why = if crate::theme::system_opaque(s) {
         Some("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景")
     } else if s.glass_mode == "solid" {
-        Some("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题")
+        Some("纯色质感下不显示聊天背景，可在外观设置中切换为流光或软陶")
     } else {
         None
     };
@@ -400,7 +400,7 @@ mod tests {
                 rt.set_system_increased_contrast(on);
                 rt.frame(0.0);
                 let notes =
-                    ["受系统的对比度或透明度设置影响", "纯色主题下不显示聊天背景"].map(|note| {
+                    ["受系统的对比度或透明度设置影响", "纯色质感下不显示聊天背景"].map(|note| {
                         rt.elements()
                             .iter()
                             .any(|e| e.text.as_deref().is_some_and(|text| text.starts_with(note)))

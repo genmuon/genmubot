@@ -228,7 +228,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         let avatar_el = match bot_value {
             Some(bot) => crate::art::avatar(s, bot, 16.0, k.dark),
             None => rune::icon(&super::super::panels::icons::BOT, 14.0)
-                .color(k.c.text_muted)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         };
         row()

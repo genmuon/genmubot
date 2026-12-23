@@ -118,12 +118,12 @@ pub(super) const READS: [(&str, &str, &str); 23] = [
     ),
 ];
 
-/// Of the look, what a widget may set: colours stay with the picker, which knows what the
-/// account bought.
+/// Of the look, what a widget may set. A theme the account was given, and a colour of the
+/// owner's own, stay with the picker.
 const LOOK: [&str; 6] = [
     "themeMode",
+    "colourTheme",
     "glassMode",
-    "glassClay",
     "glassTint",
     "fontSize",
     "uiSize",
@@ -374,16 +374,13 @@ pub async fn write(
     }
     if path == genmubot_widget::LOOK {
         let fields = request.body.as_ref().and_then(Value::as_object);
-        // Of the clay hues, the four everyone has: a redeem code gives the others.
         if fields.is_none_or(|fields| {
             fields.keys().any(|field| !LOOK.contains(&field.as_str()))
-                || fields.get("glassClay").is_some_and(|hue| {
-                    !["sky", "sakura", "mint", "milk"]
-                        .iter()
-                        .any(|free| hue == free)
-                })
+                || fields
+                    .get("colourTheme")
+                    .is_some_and(|theme| !crate::desktop_preferences::free_theme(theme))
         }) {
-            return Err(bad("挂件只能改深浅色、玻璃样式、字号和界面大小"));
+            return Err(bad("挂件只能改深浅色、主题、质感、字号和界面大小"));
         }
     } else if a.hooks.policy().read_only(a) {
         return Err(ApiError(

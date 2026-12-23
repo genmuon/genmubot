@@ -1171,9 +1171,9 @@ fn return_answers_a_question_that_can_be_undone_and_escape_backs_out_one_step() 
         s.closing_thread = None;
     });
     rt.clicks(&["settings-entry", "owner-menu-settings"]);
-    set_ed(&mut rt, "custom-solid", "#123456");
+    set_ed(&mut rt, "custom-theme", "#123456");
     key(&mut rt, Key::Escape);
-    assert!(rt.state.panel.is_some() && !rt.state.edits.contains_key("custom-solid"));
+    assert!(rt.state.panel.is_some() && !rt.state.edits.contains_key("custom-theme"));
     key(&mut rt, Key::Escape);
     assert!(rt.state.panel.is_none());
 }
@@ -1771,6 +1771,33 @@ fn an_attachment_only_owner_message_opens_and_downloads_its_original_file() {
 }
 
 #[test]
+fn the_opacity_row_stays_inside_its_card_on_a_phone() {
+    let mut s = state();
+    s.panel = Some("appearance".into());
+    s.glass_mode = "flow".into();
+    s.ed("settings-mobile-reading", "on");
+    let rt = runtime(s, (390.0, 844.0));
+    let right = |found: &dyn Fn(&rune::ElementInfo) -> bool| {
+        rt.elements()
+            .iter()
+            .filter(|e| found(e))
+            .map(|e| e.rect[0] + e.rect[2])
+            .fold(0.0, f32::max)
+    };
+    let end = crate::theme::tr("不透明");
+    let words = right(&|e| e.text.as_deref() == Some(end.as_str()));
+    let cards = right(&|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("colour-theme-"))
+    });
+    assert!(
+        cards > 0.0 && (words - cards).abs() < 1.0,
+        "{words} {cards}"
+    );
+}
+
+#[test]
 fn ask_bot_shows_its_picker_once_ticked_and_the_bar_asks_only_the_bot_picked() {
     let mut s = state();
     s.panel = Some("appearance".into());
@@ -1786,6 +1813,8 @@ fn ask_bot_shows_its_picker_once_ticked_and_the_bar_asks_only_the_bot_picked() {
     assert_eq!(rt.state.selection_bar, ["translate", "bot:beta"]);
 
     rt.upd(|s| s.panel = None);
+    // Long enough after the last press not to count as its second click.
+    rt.frame(1.0);
     // A double-click takes one Chinese character, too few for the bar: a drag takes the line.
     let [x, y, w, h] = rt
         .elements()

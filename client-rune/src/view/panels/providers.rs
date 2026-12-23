@@ -1018,7 +1018,7 @@ fn list_row(
         .child(copy)
         .child(
             rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
-                .color(k.c.text_faint)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         );
     crate::theme::focus_ring(k, line, crate::theme::radius::MD)
