@@ -1653,6 +1653,60 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
     }
 }
 
+/// A bar of 2 or 3pt is a line too, and in the accent itself it is as faint.
+#[test]
+fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
+    type Scene = (&'static str, fn(&mut State), fn(&mut Runtime<State>));
+    // Where the bar stands, and how it comes on screen.
+    let scenes: [Scene; 4] = [
+        (
+            "/composer-reply/",
+            |s| s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":"Plan"})],
+            |rt| {
+                hover(rt, "message-bubble");
+                rt.tap_key("message-reply-7");
+            },
+        ),
+        // Beside a block under the pointer.
+        ("/page-text/", |s| fixtures::space_page(s, false), |_| {}),
+        (
+            "/page-toc-",
+            |s| fixtures::space_page(s, false),
+            |rt| rt.tap_key("page-toc-1"),
+        ),
+        (
+            "/chat-scroll",
+            |s| {
+                let steps = json!({"t":"steps","p":{"items":["One","Two","Three"],"current":1}});
+                let card = json!({"t":"card","p":{"title":"Plan"},"c":[steps]});
+                let text = format!("```genmubot-card\n{card}\n```");
+                s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":text})];
+            },
+            |_| {},
+        ),
+    ];
+    for (place, scene, act) in scenes {
+        let mut s = state();
+        scene(&mut s);
+        s.theme_mode = "dark".into();
+        s.glass_colors = vec!["#3a4fd1".into()];
+        let mut rt = runtime(s, (1900.0, 1000.0));
+        act(&mut rt);
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            settle_rt(&mut rt);
+            let accent = crate::theme::for_state(&rt.state).c.bg_accent;
+            let faint = rt.elements().iter().any(|e| {
+                e.path.contains(place)
+                    && e.rect[2].min(e.rect[3]) <= 3.0
+                    && e.fill.a > 0.3
+                    && e.fill.alpha(1.0) == accent
+            });
+            assert_eq!(faint, !on, "{place}");
+        }
+    }
+}
+
 /// Both mix their own faint ink, which the palette cannot reach.
 #[test]
 fn increased_contrast_draws_empty_stars_and_the_scroll_thumb_in_full() {

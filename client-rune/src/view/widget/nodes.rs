@@ -1705,7 +1705,7 @@ fn steps(cx: &Cx, node: &Value) -> El {
             .fill(if !shown {
                 Color::TRANSPARENT
             } else if on {
-                k.c.bg_accent
+                crate::theme::accent_line(k, k.c.bg_accent)
             } else {
                 k.c.text_muted.alpha(0.22)
             })

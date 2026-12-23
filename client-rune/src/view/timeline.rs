@@ -2566,7 +2566,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
         .child(
             el().size(2.0, 32.0)
                 .radius(crate::theme::radius::PILL)
-                .fill(k.c.bg_accent)
+                .fill(crate::theme::accent_line(k, k.c.bg_accent))
                 .a11y_hidden(),
         )
         .child(

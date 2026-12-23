@@ -974,7 +974,10 @@ pub(super) fn chat(
                 .pin(Some(10.0), Some(10.0), Some(10.0), Some(10.0))
                 .center()
                 .radius(crate::theme::radius::LG)
-                .border(1.0, k.c.text_accent.alpha(0.55))
+                .border(
+                    1.0,
+                    crate::theme::accent_line(k, k.c.text_accent.alpha(0.55)),
+                )
                 .fill(k.c.text_accent.alpha(0.04))
                 .transition(rune::Transition::opacity())
                 .child(

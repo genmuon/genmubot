@@ -572,7 +572,7 @@ fn the_accent_fill_is_never_ink() {
 
 /// See-through, the accent is 1.6:1 on the paper, so with increased contrast such a line gives
 /// way to one that reaches 3:1 (`theme::accent_line`, `theme::control_line`). Known limit: as
-/// above, only a `bg_accent` written inside the call is seen.
+/// above, only an accent written inside the call is seen.
 #[test]
 fn a_see_through_line_in_the_accent_gives_way_to_increased_contrast() {
     let call = regex::Regex::new(r"\.(border|outline)\(").unwrap();
@@ -585,7 +585,7 @@ fn a_see_through_line_in_the_accent_gives_way_to_increased_contrast() {
                 continue;
             };
             let arg = &code[open + 1..close];
-            if arg.contains("bg_accent.alpha(") && !arg.contains("_line(k, ") {
+            if arg.contains("_accent.alpha(") && !arg.contains("_line(") {
                 off.push(format!("{name}:{}", code[..m.start()].lines().count()));
             }
         }
