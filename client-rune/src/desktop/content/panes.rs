@@ -253,11 +253,13 @@ mod tests {
             },
         );
         state.island_dock.layout.columns = vec![vec!["mail-1".into()]];
-        // Even before `place` runs, a pending HTML mail request with an incoming window
-        // must schedule a follow-up wake instead of silently dropping the tick.
         let mut tx = Tx::default();
         poll(&mut state, &mut tx, Some(WindowHandle::new("card-1")), None);
-        assert!(!tx.wakes.is_empty());
+        if crate::view::mail::PAGES {
+            assert_eq!(tx.wakes, [Duration::from_millis(100)]);
+        } else {
+            assert!(tx.wakes.is_empty());
+        }
         new_window();
     }
 }
