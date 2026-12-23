@@ -146,7 +146,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     }
 }
 
-fn new_bot_avatar(s: &State, k: &Kit) -> Option<El> {
+fn new_bot_avatar(s: &State, k: &Kit) -> Option<Question> {
     if !s.new_bot_look.editing() {
         return None;
     }
@@ -1958,49 +1958,67 @@ pub(in crate::view) fn dialog_sheet(
         )
 }
 
+/// What a page shows in its own place, and whether that is an editor.
+pub(in crate::view) type Question = (El, bool);
+
 /// A page that asks its question, or opens its editor, in its own place rather than in a second
-/// dialog over it. The page stays underneath, unseen, so it is where it was once that closes.
-/// Always the same wrapper: the page keeps its scroll position when a question comes and goes.
-pub(in crate::view) fn asking(page: El, question: Option<El>) -> El {
+/// dialog over it. A question is a raised card and the page fades behind it, so what it is about
+/// stays in view; an editor takes the whole page. The page keeps its scroll position either way,
+/// as the wrapper is always the same.
+pub(in crate::view) fn asking(page: El, question: Option<Question>) -> El {
     let page = col()
         .key("page-asking")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(page)
-        .opacity(if question.is_some() { 0.0 } else { 1.0 });
+        .opacity(match &question {
+            None => 1.0,
+            Some((_, false)) => 0.35,
+            Some((_, true)) => 0.0,
+        });
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(page)
-        .children(question)
+        .children(question.map(|(content, _)| content))
 }
 
-/// What [`asking`] shows instead of the page: as tall as it needs, or the whole page for an
-/// editor.
+/// What [`asking`] shows: a card as tall as it needs, or the whole page for an editor.
 pub(in crate::view) fn question(
     s: &State,
+    k: &Kit,
     key: &'static str,
     content: El,
     (width, editor): (f32, bool),
     close: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut face = col().role("dialog").w(width).max_w_full().max_h_full();
-    if editor {
-        face = face.h_full();
-    }
-    row()
+) -> Question {
+    let face = if editor {
+        col().h_full().child(content)
+    } else {
+        crate::theme::surface(
+            col().child(content.clip_rounded(crate::theme::glass_radius(s))),
+            s,
+            k,
+            7,
+        )
+    };
+    let layer = row()
         .key(key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         // An editor brings its own inset.
         .px(if editor { 0.0 } else { 14.0 })
         .center()
         .child(
-            face.child(content)
+            face.role("dialog")
+                .w(width)
+                .max_w_full()
+                .max_h_full()
                 .transition(super::motion::dialog_fade(s))
                 .modal(true, close),
-        )
+        );
+    (layer, editor)
 }
 
 /// A small Dialog over the open one.

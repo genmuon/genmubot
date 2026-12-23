@@ -491,7 +491,9 @@ pub(crate) fn reset(s: &mut State) {
 pub(crate) fn header_actions(s: &State, k: &Kit) -> El {
     let form_open = s.routines.form.is_some();
     let no_bots = eligible_bots(s).is_empty();
-    let can_create = s.ready && !s.busy && !no_bots;
+    // A question on the page has the only filled key.
+    let off = !s.ready || s.busy || s.routines.confirm_delete.is_some();
+    let can_create = !off && !no_bots;
     let mut actions = row().gap(4.0).center_y();
     if !form_open {
         let mut create = super::small_primary(k, "routines-new", "+ 新建", !can_create, |s| {
@@ -506,7 +508,7 @@ pub(crate) fn header_actions(s: &State, k: &Kit) -> El {
             &icons::REFRESH,
             28.0,
             k,
-            !s.ready || s.busy,
+            off,
             refresh,
         ));
     }
@@ -565,7 +567,7 @@ pub(in crate::view) fn fix_button(
     .key(key)
 }
 
-pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn question(s: &State, k: &Kit) -> Option<super::Question> {
     let (rid, bot_id, name) = s.routines.confirm_delete.clone()?;
     let dialog = confirm_dialog::Confirm::ask(
         k,
@@ -591,6 +593,7 @@ pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
     );
     Some(super::question(
         s,
+        k,
         "routines-delete-dialog",
         dialog,
         (400.0, false),
@@ -1518,6 +1521,11 @@ mod tests {
         tap(&mut rt, "routines-delete-r-daily");
         assert!(rt.state.actions.is_empty());
         assert!(rt.find("routines-delete-confirm").is_some());
+        // The page behind the question is still drawn, but a press there only puts the question away.
+        tap(&mut rt, "routines-run-r-daily");
+        assert!(rt.state.actions.is_empty());
+        assert!(rt.find("routines-delete-confirm").is_none());
+        tap(&mut rt, "routines-delete-r-daily");
         tap(&mut rt, "routines-delete-confirm");
         assert!(rt.state.actions.iter().any(|a| matches!(
             a,
