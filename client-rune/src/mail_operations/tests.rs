@@ -449,7 +449,7 @@ fn two_mailboxes_keep_transient_credentials_and_completion_ownership_separate() 
     );
     state.clear_transient();
     assert!(state.login.password.text.is_empty());
-    assert!(state.inactive_ui.is_empty());
+    assert!(state.uis.len() <= 1 && !state.uis.contains_key("mail-1"));
 }
 
 #[test]
@@ -1407,7 +1407,7 @@ fn successful_relogin_clears_old_letter_before_another_account_reuses_its_uid() 
     assert!(
         matches!(app.mail.confirmation, Some(Confirmation::MakeBot(ref scope)) if scope.address.as_deref() == Some("account-b@example.invalid"))
     );
-    assert!(app.mail.ui.offer_bot.is_none());
+    assert!(app.mail.offer_bot.is_none());
     app.mail.confirmation = None;
     // An already completed read from A also cannot repopulate B's same UID.
     super::runtime::apply(
@@ -1437,20 +1437,20 @@ fn successful_relogin_clears_old_letter_before_another_account_reuses_its_uid() 
 #[test]
 fn successful_relogin_preserves_only_the_settings_entry_mode() {
     let mut state = state();
-    state.ui.settings_page = true;
-    state.ui.settings = true;
-    state.ui.writing = true;
-    state.ui.login.password = rune::TextEdit::new("synthetic-old-secret").secure();
+    state.settings_page = true;
+    state.settings = true;
+    state.writing = true;
+    state.login.password = rune::TextEdit::new("synthetic-old-secret").secure();
     super::runtime::apply(
         &mut state,
         Some(&scope()),
         super::runtime::Kind::Login,
         Outcome::Islands(vec![json!({"id":"mail-1","kind":"mail"})]),
     );
-    assert!(state.ui.settings_page);
-    assert!(!state.ui.settings);
-    assert!(!state.ui.writing);
-    assert!(state.ui.login.password.text.is_empty());
+    assert!(state.settings_page);
+    assert!(!state.settings);
+    assert!(!state.writing);
+    assert!(state.login.password.text.is_empty());
     assert!(matches!(
         state.actions.front(),
         Some(MailAction::ReadStatus(_))
@@ -1656,7 +1656,7 @@ fn a_bots_mail_preview_preserves_the_readers_selection() {
             "request":{"method":"GET","path":"/mail-1/messages/1"}}));
     }
     assert!(state.actions.is_empty());
-    assert!(state.ui.notice.is_none());
+    assert!(state.notice.is_none());
     assert!(state.mailbox().unwrap().selected.contains("1"));
 }
 
@@ -1796,14 +1796,14 @@ fn owner_logout_requires_current_bound_confirmation_and_retains_local_drafts() {
 #[test]
 fn settings_logout_reopens_status_without_reading_mail() {
     let mut state = state();
-    state.ui.settings_page = true;
+    state.settings_page = true;
     super::runtime::apply(
         &mut state,
         Some(&scope()),
         super::runtime::Kind::Mutation,
         Outcome::LoggedOut(vec![json!({"id":"mail-1","kind":"mail"})]),
     );
-    assert!(state.ui.settings_page);
+    assert!(state.settings_page);
     assert!(
         matches!(state.actions.front(), Some(MailAction::ReadStatus(scope)) if scope.island == "mail-1" && scope.address.is_none())
     );
@@ -1950,7 +1950,7 @@ fn the_assistant_button_reads_status_again_before_opening_or_offering() {
             opens
         );
         assert_eq!(
-            matches!(state.ui.confirmation, Some(Confirmation::MakeBot(_))),
+            matches!(state.confirmation, Some(Confirmation::MakeBot(_))),
             !opens
         );
     }
@@ -2053,18 +2053,18 @@ fn notices_expire_in_every_docked_mailbox_not_only_the_active_one() {
         ..Default::default()
     };
     other.notice_shown = Some(("已保存".into(), past));
-    state.inactive_ui.insert("other".into(), other);
+    state.uis.insert("other".into(), other);
     let mut fresh = MailUi {
         notice: Some("新的".into()),
         ..Default::default()
     };
     fresh.notice_shown = None;
-    state.inactive_ui.insert("fresh".into(), fresh);
+    state.uis.insert("fresh".into(), fresh);
 
     let (cleared, next) = state.expire_notice();
     assert!(cleared);
-    assert!(state.inactive_ui["other"].notice.is_none());
-    assert_eq!(state.inactive_ui["fresh"].notice.as_deref(), Some("新的"));
+    assert!(state.uis["other"].notice.is_none());
+    assert_eq!(state.uis["fresh"].notice.as_deref(), Some("新的"));
     assert!(next.is_some_and(|next| next <= std::time::Duration::from_secs(3)));
 }
 
@@ -2166,7 +2166,7 @@ fn space_files_stay_in_the_selected_draft_and_recheck_the_account_before_reading
         .unwrap()
         .attachments = true;
     state.drafts.insert("mail-1".into(), Compose::new(draft()));
-    state.ui.writing = true;
+    state.writing = true;
     for _ in 0..2 {
         state.attach_space_file("company/guide.txt".into(), "guide.txt".into(), 3);
     }
@@ -2230,7 +2230,7 @@ fn attached_files_go_with_the_letter_and_stay_within_the_limits() {
     // Not while the draft is left behind a letter, nor on a primary from before attachments.
     state.attach(vec![file.clone()]);
     assert!(state.compose().unwrap().files.is_empty());
-    state.ui.writing = true;
+    state.writing = true;
     state.attach(vec![file.clone()]);
     assert!(state.compose().unwrap().files.is_empty());
     assert_eq!(state.error.as_deref(), Some(ATTACHMENTS_NEED_UPDATE));
@@ -2533,7 +2533,7 @@ fn reply_card_mail_draft_follows_only_the_requested_letter_and_current_grant() {
                 assert_eq!(draft.text.text, "Proposal");
                 assert_eq!(draft.to.text, "sender@example.invalid");
                 assert_eq!(draft.reply_to.as_deref(), Some("1"));
-                assert!(s.ui.writing);
+                assert!(s.writing);
             }
             "draft" => assert_eq!(s.compose().unwrap().text.text, "My draft"),
             _ => assert!(s.compose().is_none(), "{change}"),

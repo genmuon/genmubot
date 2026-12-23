@@ -1591,7 +1591,7 @@ pub fn shelf_references(s: &mut State) {
     shelf(s);
     view::island_dock::glance::fixture(s, "fixture-github", true);
     if let Some(scope) = s.mail.scope_for("fixture-mail") {
-        s.mail.ui.recent_exports.push_front((
+        s.mail.recent_exports.push_front((
             crate::mail_operations::MailRef {
                 island: scope.island,
                 folder: scope.folder,
@@ -1946,8 +1946,8 @@ pub fn mail_grants(s: &mut State) {
     let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
     b.status.as_mut().unwrap().bots = Some(allowed);
     s.panel = Some("mail".into());
-    s.mail.ui.settings_page = true;
-    s.mail.ui.grants_open = true;
+    s.mail.settings_page = true;
+    s.mail.grants_open = true;
 }
 
 /// The card writing a reply.

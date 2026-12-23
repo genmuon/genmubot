@@ -265,11 +265,8 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), 
                     return Err(closed());
                 }
                 if !s.mail.busy_for(account) {
-                    let previous = s.mail.current.clone();
-                    s.mail.activate(Some(account.to_owned()));
-                    s.mail.ui.settings_page = false;
-                    s.mail.open(account.to_owned());
-                    s.mail.activate(previous);
+                    s.mail.ui_mut(account).settings_page = false;
+                    s.mail.open_for(account);
                 }
                 return Err(tr("邮箱正在连接，请稍后再点一次。"));
             };

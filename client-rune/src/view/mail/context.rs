@@ -14,7 +14,7 @@ impl Owner {
             state.mail.cancel_assistant();
         }
         state.mail.activate(self.island.clone());
-        state.mail.ui.settings_page = self.settings;
+        state.mail.current_ui_mut().settings_page = self.settings;
     }
 }
 
@@ -78,7 +78,7 @@ impl<'a> View<'a> {
     pub fn new(state: &'a State, id: Option<String>, settings: bool, fallback: &'a MailUi) -> Self {
         let ui = match id.as_deref() {
             Some(id) => state.mail.ui_for(id).unwrap_or(fallback),
-            None => &state.mail.ui,
+            None => &state.mail.unbound_ui,
         };
         let busy = if settings {
             state.mail.busy
@@ -139,10 +139,9 @@ impl<'a> View<'a> {
     ) -> impl Fn(&mut State, [f32; 4], &mut rune::Tx) + 'static {
         let owner = self.owner.clone();
         move |state, rect, tx| {
-            let previous = state.mail.current.clone();
-            state.mail.activate(owner.island.clone());
+            let previous = std::mem::replace(&mut state.mail.current, owner.island.clone());
             f(state, rect, tx);
-            state.mail.activate(previous);
+            state.mail.current = previous;
         }
     }
     /// Hover is not a choice of mailbox: it reaches this pane's own state and leaves the
@@ -153,10 +152,9 @@ impl<'a> View<'a> {
     ) -> impl Fn(&mut State, bool, &mut rune::Tx) + 'static {
         let owner = self.owner.clone();
         move |state, inside, _| {
-            let previous = state.mail.current.clone();
-            state.mail.activate(owner.island.clone());
+            let previous = std::mem::replace(&mut state.mail.current, owner.island.clone());
             f(state, inside);
-            state.mail.activate(previous);
+            state.mail.current = previous;
         }
     }
     pub fn secondary(

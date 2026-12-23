@@ -1516,7 +1516,7 @@ fn a_microsoft_sign_in_is_asked_about_without_its_mailbox_looking_busy() {
             ..Default::default()
         },
     );
-    mail.ui.microsoft = Some(MicrosoftWait {
+    mail.microsoft = Some(MicrosoftWait {
         scope: mail.scope().unwrap(),
         url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
             .parse()
@@ -1547,18 +1547,18 @@ fn a_microsoft_sign_in_is_asked_about_without_its_mailbox_looking_busy() {
     assert!(mail.in_flight.is_some(), "a due sign-in is asked about");
     assert!(!mail.busy && !mail.busy_for("mail-1"));
     settle(&mut mail);
-    assert!(mail.ui.microsoft.is_some(), "still out in the browser");
+    assert!(mail.microsoft.is_some(), "still out in the browser");
     crate::mail_operations::poll(&mut mail, &mut rune::Tx::default());
     assert!(
         mail.in_flight.is_none(),
         "and not asked again before its turn"
     );
 
-    mail.ui.microsoft.as_mut().unwrap().next = Instant::now();
+    mail.microsoft.as_mut().unwrap().next = Instant::now();
     crate::mail_operations::poll(&mut mail, &mut rune::Tx::default());
     assert!(mail.in_flight.is_some() && !mail.busy);
     settle(&mut mail);
-    assert!(mail.ui.microsoft.is_none(), "back signed in");
+    assert!(mail.microsoft.is_none(), "back signed in");
     let requests = asked.join().unwrap();
     let paths: Vec<_> = requests
         .iter()

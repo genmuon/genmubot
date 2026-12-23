@@ -68,10 +68,7 @@ pub(super) fn warm(s: &mut State, id: &str) {
         } else if b.needs_refresh || b.page().is_none() || b.behind {
             // Refresh a list only. Do not open a message, switch the active
             // mailbox, clear a selection or interrupt a draft.
-            let previous = s.mail.current.clone();
-            s.mail.activate(Some(pane.to_owned()));
-            s.mail.refresh();
-            s.mail.activate(previous);
+            s.mail.refresh_for(pane);
         }
     } else if island(s, pane).and_then(connector_widget::kind).is_some() {
         connector_widget::read(s);
