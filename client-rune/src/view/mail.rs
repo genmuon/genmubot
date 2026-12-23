@@ -1600,7 +1600,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             .child(note(format!("-- \n{signature}"), k).font(crate::theme::font(k, 12.0, 400.0)));
     }
     editor = editor.child(super::parts::scrollbar(k, document));
-    if d.text.focused && !leaving && !keep_formatting {
+    if d.text.focused && !blocked && !keep_formatting {
         editor = editor.outline(1.0, 0.0, k.c.bg_accent.alpha(0.55));
     }
     if !d.files.is_empty() {

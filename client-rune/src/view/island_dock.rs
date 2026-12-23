@@ -5409,6 +5409,64 @@ mod tests {
     }
 
     #[test]
+    fn a_widget_dialog_takes_every_word_while_something_else_is_saved() {
+        for (keys, sends) in [
+            (&["island-add"][..], true),
+            (&["island-more-one", "island-ask"], true),
+            (&["island-more-one", "island-rename"], false),
+        ] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.bots = vec![json!({"id": "main", "name": "Main", "main": true})];
+            super::super::widget::fixture_load(&mut s, "one", "widget({})", json!({}));
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            for key in keys {
+                rt.settle_all();
+                rt.frame(0.0);
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+            }
+            let key = |rt: &mut Runtime<State>, key| {
+                rt.key(rune::KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(0.0);
+            };
+            let out = |rt: &Runtime<State>| {
+                rt.state.actions.iter().any(|action| match action {
+                    Action::Send { .. } => sends,
+                    Action::Scoped { action, .. } => {
+                        !sends && matches!(**action, Action::EditIsland { .. })
+                    }
+                    Action::EditIsland { .. } => !sends,
+                    _ => false,
+                })
+            };
+            assert!(rt.state.island_dock.input.focused, "{keys:?}");
+            rt.ime(rune::Ime::Commit("一".into()));
+            rt.frame(0.0);
+            rt.state.busy = true;
+            rt.frame(0.0);
+            key(&mut rt, rune::Key::Text(" ".into()));
+            rt.ime(rune::Ime::Commit("二".into()));
+            rt.frame(0.0);
+            // Return waits with the words in place.
+            key(&mut rt, rune::Key::Enter);
+            let words = rt.state.island_dock.input.text.clone();
+            assert!(words.ends_with("一 二"), "{keys:?}: {words}");
+            assert!(rt.state.island_dock.popup.is_some(), "{keys:?}");
+            assert!(!out(&rt), "{keys:?}");
+            rt.state.busy = false;
+            rt.frame(0.0);
+            key(&mut rt, rune::Key::Enter);
+            assert!(out(&rt), "{keys:?}");
+        }
+    }
+
+    #[test]
     fn hot_widget_copy_changes_the_menu_and_short_label_but_keeps_submitted_prompts() {
         use genmubot_client_core::i18n;
         use prompts::{Prompt, TEMPLATES, snapshot};
@@ -6247,64 +6305,6 @@ mod tests {
                 .any(|action| matches!(action, Action::Send { .. }))
         );
         assert_ne!(super::panels::active_page(&rt.state), Some("account"));
-    }
-
-    #[test]
-    fn a_widget_dialog_takes_every_word_while_something_else_is_saved() {
-        for (keys, sends) in [
-            (&["island-add"][..], true),
-            (&["island-more-one", "island-ask"], true),
-            (&["island-more-one", "island-rename"], false),
-        ] {
-            let mut s = workbench();
-            s.fixture = true;
-            s.bots = vec![json!({"id": "main", "name": "Main", "main": true})];
-            super::super::widget::fixture_load(&mut s, "one", "widget({})", json!({}));
-            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
-            for key in keys {
-                rt.settle_all();
-                rt.frame(0.0);
-                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(0.0);
-            }
-            let key = |rt: &mut Runtime<State>, key| {
-                rt.key(rune::KeyEvent {
-                    key,
-                    mods: rune::Mods::default(),
-                });
-                rt.frame(0.0);
-            };
-            let out = |rt: &Runtime<State>| {
-                rt.state.actions.iter().any(|action| match action {
-                    Action::Send { .. } => sends,
-                    Action::Scoped { action, .. } => {
-                        !sends && matches!(**action, Action::EditIsland { .. })
-                    }
-                    Action::EditIsland { .. } => !sends,
-                    _ => false,
-                })
-            };
-            assert!(rt.state.island_dock.input.focused, "{keys:?}");
-            rt.ime(rune::Ime::Commit("一".into()));
-            rt.frame(0.0);
-            rt.state.busy = true;
-            rt.frame(0.0);
-            key(&mut rt, rune::Key::Text(" ".into()));
-            rt.ime(rune::Ime::Commit("二".into()));
-            rt.frame(0.0);
-            // Return waits with the words in place.
-            key(&mut rt, rune::Key::Enter);
-            let words = rt.state.island_dock.input.text.clone();
-            assert!(words.ends_with("一 二"), "{keys:?}: {words}");
-            assert!(rt.state.island_dock.popup.is_some(), "{keys:?}");
-            assert!(!out(&rt), "{keys:?}");
-            rt.state.busy = false;
-            rt.frame(0.0);
-            key(&mut rt, rune::Key::Enter);
-            assert!(out(&rt), "{keys:?}");
-        }
     }
 
     #[test]
