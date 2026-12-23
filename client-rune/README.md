@@ -121,6 +121,9 @@ page stays plain. Standalone prompts use the theme's paper so that small dialogs
 repeat the desktop wallpaper or lights. The avatar picker keeps each preview at the
 chosen angle, leaving idle spins to the conversation.
 
+The accent follows the colour chosen in Appearance, teal until one is chosen. Primary keys use
+`theme::primary_fill`, a step deeper than the accent in light and lighter in dark.
+
 First-run pages also stay plain. Genmubot UI rules out the generic violet-to-pink wash,
 the Inter typeface and slanted interface type. The regression test in `src/scale_tests.rs`
 (`the_generic_ai_look_stays_out`) enforces this.
@@ -128,12 +131,14 @@ the Inter typeface and slanted interface type. The regression test in `src/scale
 Sizes written into a view come from Genmubot UI's scales, and `src/scale_tests.rs` fails on one
 that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15, 16 inside a
 key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a named constant
-with the reason beside it (an emoji's glyph, a bookmark's 30pt, the composer's 34pt keys). The
-first-run pages set their own type. Everything focusable wears `theme::focus_ring`; the same
-file fails on a function that makes something focusable without it.
+with the reason beside it (an emoji's glyph, the composer's 34pt keys). The first-run pages set
+their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32.
+Everything focusable wears `theme::focus_ring`; the same file fails on a function that makes
+something focusable without it.
 
-One piece each: tabs are `view/tabs.rs` (26pt capsules, `compact` for a narrow pane), a text
-link is `link_capsule` in `view.rs`, a pressable row is `view/list_row.rs`. A dismiss key
+One piece each: tabs are `view/tabs.rs` (24pt capsules in a 28pt sunken track, as wide as their
+words, `compact` for a narrow pane), a text link is `link_capsule` in `view.rs`, a pressable
+row is `view/list_row.rs`. A dismiss key
 (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.
