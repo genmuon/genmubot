@@ -124,14 +124,34 @@ pub(super) fn answer(
             cx.handle = Some(&handle);
             return part(&cx, node, &root);
         }
+        // Beside a single line the key takes no height. Beside more it would leave a bare
+        // column under itself, so there it stands where a title would.
+        if !one_line(node) {
+            return col()
+                .w_full()
+                .gap(GAP * 1.5)
+                .child(handle.self_start())
+                .child(content(&cx).w_full());
+        }
         cx.room = (room - 36.).max(80.);
         return row()
             .w_full()
             .gap(GAP)
+            .center_y()
             .child(content(&cx).grow(1.).min_w(0.).w(0.))
             .child(handle);
     }
     content(&cx)
+}
+
+/// One figure or one short part, whatever wraps it.
+fn one_line(node: &Value) -> bool {
+    match (node["t"].as_str(), node.list("c")) {
+        (Some("card" | "stack" | "rows" | "columns" | "spread" | "grid"), [only]) => one_line(only),
+        (Some("pairs"), _) => props(node).list("items").len() == 1,
+        (Some("stat" | "text" | "badge" | "link" | "progress" | "row"), _) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -245,7 +265,7 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     // there a slider's result would change its layout under the hand that moves it.
     if rows.is_empty()
         && let Some(figures) = stat_pairs(node)
-        && let Some(line) = glance(cx, &figures)
+        && let Some(line) = glance(cx, &figures, 10.)
     {
         rows.push(line);
         return;
@@ -290,6 +310,7 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     match kind {
         "columns" | "grid" | "input" | "filter" | "stat" | "text" => line = line.py(4.),
         "steps" | "ring" | "progress" | "bars" | "line" => line = line.py(8.),
+        "details" if props(node)["value"] == true => line = line.pb(8.),
         _ => {}
     }
     rows.push(line.child(part(&inset, node, path).grow(1.).min_w(0.)));
@@ -428,7 +449,9 @@ fn lead(value: &str) -> usize {
     let end = value.rfind(digits).map_or(value.len(), |at| {
         at + value[at..].chars().next().map_or(0, char::len_utf8)
     });
-    if value[end..].trim().chars().count() <= 4 {
+    // `Room 1205 west` is an address, not a figure and its unit.
+    let named = value[..end].chars().filter(|c| c.is_alphabetic()).count() > 3;
+    if !named && value[end..].trim().chars().count() <= 4 {
         end
     } else {
         value.len()
@@ -503,7 +526,7 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
             ..*cx
         };
         let head = name.map(|name| band(cx.k).child(group_name(cx.k, name).role("heading")));
-        let lines = glance(cx, items).map_or_else(
+        let lines = glance(cx, items, SIDE).map_or_else(
             || {
                 let lines = pair_lines(&inset, items).into_iter();
                 lines.map(|line| line_of().child(line)).collect()
@@ -522,7 +545,7 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
         }));
     }
     if let Some(figures) = stat_pairs(node) {
-        return glance(cx, &figures).map(|figures| frame(cx.k, None, vec![figures]));
+        return glance(cx, &figures, SIDE).map(|figures| frame(cx.k, None, vec![figures]));
     }
     let group = named_pairs(node)?;
     (!group.1.is_empty()).then(|| list(&group))
@@ -595,14 +618,14 @@ fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
 }
 
 /// Two to four short figures side by side, large. `None` when any is words, a date or a time,
-/// or does not fit its share of the card.
-fn glance(cx: &Cx, items: &[Value]) -> Option<El> {
+/// or does not fit its share of the card. `side` is the inset of the lines it stands over.
+fn glance(cx: &Cx, items: &[Value], side: f32) -> Option<El> {
     let k = cx.k;
     if !(2..=4).contains(&items.len()) {
         return None;
     }
     let each = cx.room / items.len() as f32;
-    let room = each - 2. * SIDE;
+    let room = each - 2. * side;
     let mut cells = Vec::new();
     for pair in items {
         let label = pair[0].as_str().unwrap_or_default();
@@ -629,7 +652,7 @@ fn glance(cx: &Cx, items: &[Value]) -> Option<El> {
                 .grow(1.)
                 .w(0.)
                 .min_w(0.)
-                .px(SIDE)
+                .px(side)
                 .gap(4.)
                 .role("group")
                 .label(format!("{name}: {value} {note}").trim_end().to_owned())
@@ -2094,22 +2117,40 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         + str_of(node, "tag").map_or(0., |tag| wide(tag, small) + 24.)
         + 48. * ends.clone().count() as f32;
     let left = cx.room - taken - wide(words, title_face) - 8.;
+    // On a phone a long title and all it carries do not share a line: the rest goes under it
+    // before the title turns into a column of single characters.
+    let apart = asides
+        .iter()
+        .map(|(words, face, _)| wide(words, *face) + 8.);
+    let apart = apart.sum::<f32>().min(cx.room * 0.38);
+    let under = reply && left < apart && cx.room - taken - apart < 120.;
     let title = text(words.to_owned())
         .font(title_face)
         .color(k.c.text_base)
         .shrink();
-    let line = row()
-        .grow(1.)
-        .shrink()
-        .min_w(0.)
-        .gap(8.)
-        .center_y()
-        .child(if reply {
-            title.wrap_anywhere()
-        } else {
-            title.max_lines(if asides.is_empty() { 2 } else { 1 })
-        })
-        .children(tag);
+    let title = if reply {
+        title.wrap_anywhere()
+    } else {
+        title.max_lines(if asides.is_empty() { 2 } else { 1 })
+    };
+    let line = if under {
+        col().gap(2.)
+    } else {
+        row().gap(8.).center_y()
+    };
+    let mut line = line.grow(1.).shrink().min_w(0.).child(title);
+    let tag = if under {
+        let said = asides.drain(..).map(|(words, face, ink)| {
+            let said = text(words.to_owned()).font(face).color(ink);
+            said.shrink().min_w(0.).wrap_anywhere()
+        });
+        let rest = row().w_full().gaps(2., 8.).flex_wrap().center_y();
+        line = line.child(rest.children(tag).children(said));
+        None
+    } else {
+        tag
+    };
+    let line = line.children(tag);
     // Beside a long title the rest keeps to a column of its own and turns there.
     let aside = (!asides.is_empty()).then(|| {
         let said = asides.into_iter().map(|(words, face, ink)| {
@@ -2582,6 +2623,26 @@ fn caption_width(k: &Kit, label: &str) -> f32 {
         .ceil()
         .max(88.)
 }
+/// The captions of a card's sliders and fields share one width, so their controls start in one
+/// line; a caption without room for that keeps its own.
+fn caption_column(cx: &Cx, label: &str, minimum: f32) -> f32 {
+    fn widest(k: &Kit, node: &Value) -> f32 {
+        let own = match node["t"].as_str() {
+            Some("slider" | "input") => str_of(node, "label").map_or(0., |l| caption_width(k, l)),
+            _ => 0.,
+        };
+        node.list("c")
+            .iter()
+            .map(|c| widest(k, c))
+            .fold(own, f32::max)
+    }
+    let shared = cx.reply.map_or(0., |(root, _)| widest(cx.k, root));
+    if shared + GAP + minimum <= cx.room && shared <= cx.room * 0.4 {
+        shared
+    } else {
+        caption_width(cx.k, label)
+    }
+}
 fn captioned(cx: &Cx, title: Option<&str>, field: El, minimum: f32) -> El {
     let Some(label) = title.filter(|label| !label.trim().is_empty()) else {
         return field;
@@ -2592,7 +2653,7 @@ fn captioned(cx: &Cx, title: Option<&str>, field: El, minimum: f32) -> El {
         .color(cx.k.c.text_base)
         .wrap_anywhere()
         .a11y_hidden();
-    let caption = caption_width(cx.k, label);
+    let caption = caption_column(cx, label, minimum);
     if cx.room >= caption + GAP + minimum {
         return row()
             .w_full()
@@ -2910,7 +2971,7 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
         0.
     };
     let caption = if inline {
-        caption_width(k, label.unwrap_or_default())
+        caption_column(cx, label.unwrap_or_default(), 120. + GAP + figures)
     } else {
         0.
     };
@@ -4318,6 +4379,7 @@ mod tests {
             "3（未完",
             "4 (a (b))",
             "5（）",
+            "12 Long Road, Room 1205 W",
         ] {
             assert_eq!(split(whole), of(whole, ""));
         }
@@ -4778,6 +4840,68 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("widget-fold-r").is_none());
         assert!(texts(&rt).contains(&"Visible".to_owned()));
+    }
+
+    #[test]
+    fn a_narrow_card_keeps_titles_readable_and_its_controls_in_line() {
+        struct App(Value, f32);
+        let shown = |card: Value, room: f32| {
+            let mut rt = rune::Runtime::new(
+                App(card, room),
+                |app: &App, _: &mut rune::Cx<App>| {
+                    let k = crate::theme::kit(false);
+                    let s = State::default();
+                    let pin = el().size(28., 28.).key("pin");
+                    let root = Arc::new(app.0.clone());
+                    answer(&s, &k, (&root, ""), "", "r", app.1, Some(pin)).w(app.1)
+                },
+                (room, 900.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt
+        };
+        let words = |rt: &rune::Runtime<App>, words: &str| {
+            let all = rt.elements();
+            all.iter()
+                .find(|e| e.text.as_deref() == Some(words))
+                .unwrap_or_else(|| panic!("{words}: {all:?}"))
+                .rect
+        };
+        let title = "A task with a very long title that runs into all it carries";
+        let rows = json!({"t":"card","p":{"title":"Tasks"},"c":[{"t":"rows","p":{},"c":[
+            {"t":"row","p":{"title":title,"tag":"Finance","meta":"a long note that also asks for its place","value":"$12,000.00"}}
+        ]}]});
+        let rt = shown(rows.clone(), 280.);
+        let (name, note) = (
+            words(&rt, title),
+            words(&rt, "a long note that also asks for its place"),
+        );
+        assert!(
+            name[2] > 110. && note[1] >= name[1] + name[3],
+            "{name:?} {note:?}"
+        );
+        let rt = shown(rows, 560.);
+        assert!(words(&rt, "a long note that also asks for its place")[0] > words(&rt, title)[0]);
+
+        // The key stands beside one line and over several.
+        let pairs =
+            |items: Value| json!({"t":"card","p":{},"c":[{"t":"pairs","p":{"items":items}}]});
+        let rt = shown(pairs(json!([["Visits", "48"]])), 400.);
+        assert!(rt.find("pin").unwrap().0 > words(&rt, "48")[0]);
+        let rt = shown(pairs(json!([["Order", "A-1"], ["State", "Sent"]])), 400.);
+        assert!(rt.find("pin").unwrap().1 < words(&rt, "Order")[1]);
+
+        let slider = |name: &str, label: &str| json!({"t":"slider","p":{"name":name,"label":label,"min":0,"max":10,"value":5}});
+        let card = json!({"t":"card","p":{"title":"Plan"},"c":[slider("a", "Daily spend"), slider("b", "Price")]});
+        let rt = shown(card, 560.);
+        let all = rt.elements();
+        let starts: Vec<_> = all
+            .iter()
+            .filter(|e| e.role == "slider")
+            .map(|e| e.rect[0])
+            .collect();
+        assert!(starts.len() == 2 && starts[0] == starts[1], "{starts:?}");
     }
 
     #[test]
