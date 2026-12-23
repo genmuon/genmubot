@@ -1468,7 +1468,7 @@ pub fn loading(k: &Kit) -> El {
     col()
         .key("reading")
         .role("status")
-        .label(tr("加载中"))
+        .label(tr("正在读取"))
         .w_full()
         .padding(10.0)
         .gap(14.0)
