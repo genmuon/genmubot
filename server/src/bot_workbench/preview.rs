@@ -54,7 +54,8 @@ impl AssistantPreview {
                 }
                 let index = event["index"].as_i64()?;
                 let text = text["text"].as_str().unwrap_or_default();
-                let text = &text[..text.floor_char_boundary(TEXT_BYTES)];
+                let limit = preview_slice_limit(text);
+                let text = &text[..text.floor_char_boundary(limit)];
                 Some(&self.block.insert((index, text.into())).1)
             }
             "content_block_delta" if event["delta"]["type"] == "text_delta" => {
@@ -63,7 +64,14 @@ impl AssistantPreview {
                     return None;
                 }
                 let delta = event["delta"]["text"].as_str()?;
-                let end = delta.floor_char_boundary(TEXT_BYTES - text.len());
+                let limit = if preview_slice_limit(text) > TEXT_BYTES
+                    || preview_slice_limit(delta) > TEXT_BYTES
+                {
+                    genmubot_widget::reply::MAX_BYTES
+                } else {
+                    TEXT_BYTES
+                };
+                let end = delta.floor_char_boundary(limit.saturating_sub(text.len()));
                 if end == 0 {
                     return None;
                 }
@@ -350,8 +358,17 @@ impl ListPreviews {
     }
 }
 
+fn preview_slice_limit(text: &str) -> usize {
+    if text.contains("genmubot-") || text.contains("](tone:") {
+        genmubot_widget::reply::MAX_BYTES
+    } else {
+        TEXT_BYTES
+    }
+}
+
 fn one_line(text: &str) -> Option<String> {
-    let text = text[..text.floor_char_boundary(TEXT_BYTES)].trim();
+    let limit = preview_slice_limit(text);
+    let text = text[..text.floor_char_boundary(limit)].trim();
     if routines::SILENT.starts_with(text) {
         return None;
     }
@@ -536,6 +553,44 @@ mod tests {
         assert_eq!(
             listed["bots"][0]["last_message_preview"],
             "Earlier real reply"
+        );
+    }
+
+    #[test]
+    fn one_line_projects_large_untitled_cards_tone_spans_and_strips_cat_actions() {
+        let mut rows = Vec::new();
+        for i in 0..80 {
+            rows.push(json!([
+                format!("Metric {i:02}"),
+                format!("Value {}", i * 100)
+            ]));
+        }
+        let untitled_card = format!(
+            "```genmubot-card\n{}\n```",
+            json!([{"t": "pairs", "p": {"items": rows}}])
+        );
+        assert!(untitled_card.len() > TEXT_BYTES + 500);
+        let projected = one_line(&untitled_card).expect("untitled >1 KiB card should project");
+        assert!(projected.contains("Metric 00"), "{projected}");
+        assert!(projected.contains("Value 0"), "{projected}");
+        assert!(!projected.contains("genmubot-card"), "{projected}");
+        assert!(!projected.contains("\"t\""), "{projected}");
+
+        let long_intro = "前情分析说明。".repeat(80);
+        let with_tone_past_1kb = format!("{long_intro}核心指标 [增长 42%](tone:success) 已确认。");
+        assert!(with_tone_past_1kb.find("](tone:").unwrap() > TEXT_BYTES);
+        let full_plain = bot_config::plain_reply(&with_tone_past_1kb);
+        assert!(full_plain.contains("核心指标 增长 42% 已确认。"));
+        assert!(!full_plain.contains("tone:success"));
+        assert!(one_line("[增长 42%](tone:success)").unwrap().eq("增长 42%"));
+
+        let cat_reply = format!(
+            "{}\n```genmubot-cat-actions\n[{{\"kind\":\"open\",\"target\":\"models\",\"label\":\"打开模型\"}}]\n```",
+            "喵，模型配置在设置里。"
+        );
+        assert_eq!(
+            one_line(&cat_reply).as_deref(),
+            Some("喵，模型配置在设置里。")
         );
     }
 }

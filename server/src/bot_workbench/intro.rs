@@ -188,10 +188,25 @@ impl Source {
             #[serde(default)]
             titles: BTreeMap<char, String>,
         }
-        if reply.len() > 2048 || !reply.trim_start().starts_with('{') {
+        if reply.len() > 2048 {
             return None;
         }
-        let answer: Answer = serde_json::from_str(reply).ok()?;
+        let trimmed = reply.trim();
+        let json = trimmed
+            .strip_prefix("```")
+            .and_then(|rest| rest.strip_suffix("```"))
+            .and_then(|inner| {
+                let rest = inner
+                    .strip_prefix("json")
+                    .or_else(|| inner.strip_prefix("JSON"))
+                    .unwrap_or(inner);
+                (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest.trim())
+            })
+            .unwrap_or(trimmed);
+        if !json.starts_with('{') {
+            return None;
+        }
+        let answer: Answer = serde_json::from_str(json).ok()?;
         let valid = |text: &str| {
             safe_line(text)
                 && !text.contains(['#', '*', ':', '：', ';', '；'])
@@ -597,6 +612,23 @@ mod tests {
         assert!(input.parse(r#"["Some text"]"#).is_none());
         assert!(input
             .parse(r#"{"intro":"Some text","more":true}"#)
+            .is_none());
+        assert_eq!(
+            input
+                .parse(
+                    "```json\n{\"intro\":\"整理设计规范。\",\"titles\":{\"A\":\"界面检查\"}}\n```"
+                )
+                .unwrap(),
+            json!({"intro":"整理设计规范。", "recent":["界面检查"]})
+        );
+        assert_eq!(
+            input
+                .parse("```\n{\"intro\":\"整理设计规范。\"}\n```")
+                .unwrap(),
+            json!({"intro":"整理设计规范。", "recent":[]})
+        );
+        assert!(input
+            .parse("```python\n{\"intro\":\"整理设计规范。\"}\n```")
             .is_none());
         assert!(serde_json::from_str::<Request>(r#"{"thread":"u-member"}"#).is_err());
     }

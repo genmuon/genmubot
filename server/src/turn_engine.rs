@@ -973,24 +973,32 @@ impl TurnInput {
     /// runners (which persist full session history and carry notes across folds), it rides once per
     /// session and again whenever it changes. External CLIs that report no compaction receive it on
     /// every turn.
-    pub(crate) fn connector_directory<'d>(
+    pub(crate) fn connector_directory(
         &self,
         c: &Connection,
         bot: &str,
         task: &str,
         engine: &str,
         api_session: bool,
-        directory: Option<&'d str>,
-    ) -> Option<&'d str> {
+        directory: Option<&str>,
+    ) -> Option<String> {
         use sha2::Digest;
-        let text = directory?;
+        let raw = directory?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let wrapped = if raw.starts_with("<connectors>\n") && raw.ends_with("\n</connectors>") {
+            raw.to_owned()
+        } else {
+            format!("<connectors>\n{raw}\n</connectors>")
+        };
         let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
         let key = if thread.is_empty() {
             format!("connectors_seen:{bot}")
         } else {
             format!("connectors_seen:{bot}#{thread}")
         };
-        let hash = format!("{:x}", sha2::Sha256::digest(text));
+        let hash = format!("{:x}", sha2::Sha256::digest(wrapped.as_bytes()));
         let tracks_connectors = api_session || matches!(engine, "claude" | "codex" | "gemini");
         // The disk snapshot stays while the session still holds what it was told: it is resumed,
         // the engine has not compacted it since, and no takeover started over.
@@ -1005,7 +1013,7 @@ impl TurnInput {
         }
         // Unsaved, it is simply told again next turn.
         let _ = settings::set(c, &key, &hash);
-        Some(text)
+        Some(wrapped)
     }
 
     pub(crate) fn render(
@@ -2114,19 +2122,12 @@ pub(crate) fn claim_and_plan_turn(
     if plan_mode {
         prompt = format!("{}{prompt}", bot_workbench::PLAN_MODE_PROMPT);
     }
-    let asked = if compact_mode {
-        prompt
-    } else {
-        match cat::is(&c, bot) {
-            Ok(true) => {
-                if let Some(account) = a.hooks.policy().account(a) {
-                    let _ = cat::paint(&c, &account);
-                }
-                format!("{}{prompt}", cat::status(a, &c))
-            }
-            _ => prompt,
+    if !compact_mode && cat::is(&c, bot).unwrap_or(false) {
+        if let Some(account) = a.hooks.policy().account(a) {
+            let _ = cat::paint(&c, &account);
         }
-    };
+    }
+    let asked = prompt;
     let backup = if matches!(mention_check, Ok(false)) && personal_backups(a, computer.is_some()) {
         std::mem::take(&mut meta.backup_order)
     } else {
@@ -2659,7 +2660,7 @@ async fn run_turn_engine_loop(
         }
         now.prompt = &body;
         now.resume_id = plan.resume_id.as_deref();
-        let (prompt, mut directory);
+        let (prompt, mut directory, told_directory);
         if !prepared.compact_mode {
             if runner::project_tools_unavailable(now.provider, now.managed_project.is_some()) {
                 prompt = format!(
@@ -2675,7 +2676,7 @@ async fn run_turn_engine_loop(
                 now.connector_directory = Some(&directory);
             }
             // Known limit: a run that then loses its tools (`runner_notice`) still counts it as told.
-            now.connector_directory = input.connector_directory(
+            told_directory = input.connector_directory(
                 &a.db(),
                 bot,
                 id,
@@ -2683,6 +2684,7 @@ async fn run_turn_engine_loop(
                 plan.api_session,
                 now.connector_directory,
             );
+            now.connector_directory = told_directory.as_deref();
         }
         if *stop_rx.borrow() {
             result = Err(runner::STOPPED.to_owned());
@@ -4031,5 +4033,65 @@ mod tests {
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn connector_directory_wraps_connectors_tag_and_survives_bridge_compaction_without_crowding_summary(
+    ) {
+        let (a, _dir) = fixture_bot_with_notes();
+        a.db()
+            .execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('t-conn','b','请核对本周发版回归测试结果','completed','t-conn')",
+                [],
+            )
+            .unwrap();
+        let raw_dir = format!(
+            "{}\n\n{}",
+            hooks::SERVER_WORKSPACE_REQUIRED,
+            bot_tools::connector_prompt(&a, "b", "t-conn", Some(vec!["github".into()]))
+        );
+        let c = a.db();
+        let disk = memory::NoteDiskPaths::from_conn(&a, &c, "b")
+            .unwrap()
+            .load();
+        let input = TurnInput::capture(&a, &c, "b", "t-conn", Some(disk), false);
+        let wrapped = input
+            .connector_directory(&c, "b", "t-conn", "claude", true, Some(&raw_dir))
+            .expect("initial turn must emit wrapped connector directory");
+        assert!(wrapped.starts_with("<connectors>\n"), "{wrapped}");
+        assert!(wrapped.ends_with("\n</connectors>"), "{wrapped}");
+        assert!(wrapped.contains(hooks::SERVER_WORKSPACE_REQUIRED));
+        assert!(wrapped.contains("本次任务可用的连接器（服务 ID）："));
+
+        // Simulate runner prompt assembly (`{directory}\n\n{prompt}`) and Gemini history folding.
+        let turn1_body = input.render(
+            &a,
+            "gemini",
+            "请核对本周发版回归测试结果",
+            None,
+            false,
+            false,
+        );
+        let turn1_prompt = format!("{wrapped}\n\n{turn1_body}");
+        let mut contents = vec![
+            json!({"role": "user", "parts": [{"text": turn1_prompt}]}),
+            json!({"role": "model", "parts": [{"text": "已核对 PR #1。"}]}),
+            json!({"role": "user", "parts": [{"text": "再看下第二个仓库"}]}),
+            json!({"role": "model", "parts": [{"text": "第二个仓库也绿了。"}]}),
+            json!({"role": "user", "parts": [{"text": "生成汇总卡片"}]}),
+            json!({"role": "model", "parts": [{"text": "好的。"}]}),
+        ];
+        crate::bridge_shared::fold_saved_gemini_contents(&mut contents, 1);
+        let summary_user = contents[0]["parts"][0]["text"].as_str().unwrap();
+        // `<connectors>` is preserved intact once in the folded summary turn.
+        assert_eq!(summary_user.matches("<connectors>\n").count(), 1);
+        assert!(summary_user.contains(hooks::SERVER_WORKSPACE_REQUIRED));
+        assert!(summary_user.contains("本次任务可用的连接器（服务 ID）："));
+        // Turn 1's 180-byte folded summary line captures the real user ask, not connector boilerplate.
+        assert!(
+            summary_user.contains("请核对本周发版回归测试结果"),
+            "folded Turn 1 user ask was crowded out: {summary_user}"
+        );
     }
 }

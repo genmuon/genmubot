@@ -256,14 +256,23 @@ pub fn display_text(v: &Value) -> Option<String> {
             return Some(s.into());
         }
     }
-    if let Some(a) = v.pointer("/message/content").and_then(Value::as_array) {
-        let text = a
-            .iter()
-            .filter_map(|v| v.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !text.is_empty() {
-            return Some(text);
+    if let Some(content) = v.pointer("/message/content") {
+        if let Some(s) = content.as_str() {
+            // What the owner wrote comes as a string too.
+            if v["type"] == "assistant" && !s.is_empty() {
+                return Some(s.into());
+            }
+        } else if let Some(a) = content.as_array() {
+            let text = a
+                .iter()
+                .filter(|v| v["type"] == "text")
+                .filter_map(|v| v.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                return Some(text);
+            }
         }
     }
     None
@@ -918,19 +927,51 @@ pub(crate) fn enrich_batched(
     }
     Ok(bot)
 }
+pub(crate) fn strip_cat_actions(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("genmubot-cat-actions") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut skipping: Option<(char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(fence) = skipping {
+            if genmubot_widget::reply::fence_closes(line, fence) {
+                skipping = None;
+            }
+            continue;
+        }
+        if let Some((marker, count)) = genmubot_widget::reply::fence_opens(line) {
+            let (start, _) = genmubot_widget::reply::spaced(line);
+            let info = start[count..].trim();
+            if info == "genmubot-cat-actions"
+                || info
+                    .strip_prefix("genmubot-cat-actions")
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            {
+                skipping = Some((marker, count));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// A Bot's reply as one line of words: a card in it reads as its text, never as JSON.
 /// Only for what a Bot wrote. A person's own message keeps a fence it quotes.
 pub fn plain_reply(text: &str) -> String {
     let preview = text
         .split_once("```genmubot-plan")
         .map_or(text, |(intro, _)| intro);
-    plain(&genmubot_widget::reply::readable(preview))
+    let stripped = strip_cat_actions(preview);
+    plain(&genmubot_widget::reply::readable(&stripped))
 }
 /// A reply as one line of words, without its Markdown marks.
 // Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.
 pub fn plain(text: &str) -> String {
+    let stripped = strip_cat_actions(text);
     let mut words = Vec::new();
-    for line in text.lines().map(str::trim) {
+    for line in stripped.lines().map(str::trim) {
         let ruler = line.contains('-') && line.chars().all(|c| "|-: ".contains(c));
         if line.is_empty() || line.starts_with("```") || ruler {
             continue;
@@ -2628,3 +2669,56 @@ pub fn managed_project(a: &App, c: &Connection, bot: &str, project: &str) -> Opt
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod plain_and_display_tests {
+    use super::*;
+
+    #[test]
+    fn display_text_supports_string_content_filters_text_blocks_and_joins_with_newlines() {
+        let string_msg = json!({
+            "type": "assistant",
+            "message": { "content": "Direct string reply" }
+        });
+        assert_eq!(
+            display_text(&string_msg).as_deref(),
+            Some("Direct string reply")
+        );
+        let owner = json!({"type": "user", "message": {"role": "user", "content": "more"}});
+        assert_eq!(display_text(&owner), None);
+
+        let mixed_blocks = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "thinking", "text": "internal thought must not leak" },
+                    { "type": "text", "text": "Conclusion above card." },
+                    { "type": "tool_use", "name": "bash", "text": "ignored tool field" },
+                    { "type": "text", "text": "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Summary\"},\"c\":[\"42 items\"]}\n```" }
+                ]
+            }
+        });
+        let extracted = display_text(&mixed_blocks).unwrap();
+        assert!(!extracted.contains("internal thought"));
+        assert!(!extracted.contains("ignored tool field"));
+        assert!(extracted.contains("Conclusion above card.\n```genmubot-card"));
+        let projected = plain_reply(&extracted);
+        assert_eq!(projected, "Conclusion above card. Summary 42 items");
+        assert!(!projected.contains("genmubot-card"));
+    }
+
+    #[test]
+    fn plain_and_plain_reply_strip_cat_actions_fences_completely() {
+        let with_chips = "喵，去模型设置里填上就行。\n\n```genmubot-cat-actions\n[{\"kind\":\"open\",\"target\":\"models\",\"label\":\"打开模型设置\"}]\n```";
+        assert_eq!(plain_reply(with_chips), "喵，去模型设置里填上就行。");
+        assert_eq!(plain(with_chips), "喵，去模型设置里填上就行。");
+
+        // Unclosed fence mid-stream still strips trailing raw JSON.
+        let streaming = "先点这里试试喵。\n~~~genmubot-cat-actions\n[{\"kind\":\"try_main\",\"prompt\":\"帮我整理";
+        assert_eq!(plain_reply(streaming), "先点这里试试喵。");
+        assert_eq!(plain(streaming), "先点这里试试喵。");
+
+        // Normal code blocks quoted by users stay readable in `plain`.
+        assert_eq!(plain("```rust\nlet x = 1;\n```"), "let x = 1;");
+    }
+}

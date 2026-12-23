@@ -106,7 +106,7 @@ fn result_text(reply: &str) -> Result<String, ApiError> {
         .unwrap_or(reply);
     let Answer { memory } = serde_json::from_str(json.trim()).map_err(|_| bad(INVALID))?;
     if memory.trim().is_empty()
-        || memory.len() > NEAR_LIMIT
+        || memory.len() > PROMPT_LIMIT
         || memory.contains('\0')
         || crate::chat_secrets::contains(memory.as_bytes())
     {
@@ -180,7 +180,12 @@ mod tests {
         ] {
             assert!(result_text(bad).is_err());
         }
-        assert!(result_text(&json!({"memory":"字".repeat(2049)}).to_string()).is_err());
+        // Responses slightly over the 6 KiB prompt target but within the 8 KiB prompt window
+        // succeed instead of failing compaction outright.
+        assert!(result_text(&json!({"memory":"字".repeat(2049)}).to_string()).is_ok());
+        assert!(result_text(&json!({"memory":"a".repeat(PROMPT_LIMIT)}).to_string()).is_ok());
+        assert!(result_text(&json!({"memory":"a".repeat(PROMPT_LIMIT + 1)}).to_string()).is_err());
+        assert!(result_text(&json!({"memory":"字".repeat(2731)}).to_string()).is_err());
     }
 
     #[test]

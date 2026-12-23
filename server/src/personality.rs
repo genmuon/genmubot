@@ -123,6 +123,11 @@ fn span(text: &str) -> Option<(usize, usize, &str)> {
     Some((start, end, id))
 }
 
+/// Byte range `start..end` of the managed personality block in `text`, if present.
+pub(crate) fn block_span(text: &str) -> Option<(usize, usize)> {
+    span(text).map(|(start, end, _)| (start, end))
+}
+
 /// The choice `text` carries; none for no block or one this version doesn't know.
 pub fn current(text: &str) -> Option<&'static str> {
     let (_, _, id) = span(text)?;
@@ -179,34 +184,65 @@ pub struct Pick {
 pub async fn set(
     State(a): State<App>,
     Path(bot): Path<String>,
+    headers: HeaderMap,
     Json(pick): Json<Pick>,
 ) -> ApiResult {
-    let id = pick.personality.as_deref();
-    if id.is_some_and(|id| !ALL.iter().any(|(known, _)| *known == id)) {
+    let id = pick.personality;
+    if id
+        .as_deref()
+        .is_some_and(|id| !ALL.iter().any(|(known, _)| *known == id))
+    {
         return Err(bad("未知的性格"));
     }
-    let c = a.db.lock().unwrap();
-    let path = memory::hidden(&c, &bot, true)?;
-    if a.hooks.execution().returning(&a, &c, &bot)? {
-        return Err(conflict(bot_workbench::WORK_COPYING));
+    let policy = a.hooks.policy();
+    memory::check_bot_allowed(&a, &headers, &bot)?;
+    if policy.shared(&a) && !policy.admin(&headers) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
     }
-    let language = settings::language(&c).map_or("zh", |(code, _)| code);
-    // Updating one block requires the complete existing persona, including user edits.
-    let existing = attachments::read_text_no_follow(&path, memory::BOT_LIMIT as u64)
-        .ok_or_else(|| bad("无法读取这个文件"))?;
-    let text = apply(&existing, id, language);
-    if text.len() > memory::BOT_LIMIT {
-        return Err(bad("记忆最大 64 KB"));
-    }
-    memory::save_file(&path, &text).map_err(|_| bad("没能保存记忆文件"))?;
-    if existing != text {
-        let _ =
-            memory::snapshot_if_changed(&c, &format!("bot:{bot}:AGENTS.md"), &existing, "owner");
-    }
-    // A session already going is told to read it again, as after an edit by hand.
-    memory::record_owner_edit(&c, &bot, "AGENTS.md")?;
-    let reply = bot_workbench::bot(&a, &c, &bot)?;
-    drop(c);
+    let app_bg = a.clone();
+    let reply = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let space_key = format!("bots/{bot}/persona");
+        // Flush any pending collaborative Space persona edits outside `db.lock()` first.
+        if let Some(session) = app_bg.space.live.get(&space_key) {
+            session.flush();
+        }
+        let (path, language) = {
+            let c = app_bg.db.lock().unwrap();
+            let path = memory::hidden(&c, &bot, true)?;
+            if app_bg.hooks.execution().returning(&app_bg, &c, &bot)? {
+                return Err(conflict(bot_workbench::WORK_COPYING));
+            }
+            let language = settings::language(&c).map_or("zh", |(code, _)| code);
+            (path, language)
+        };
+        // Updating one block requires the complete existing persona, including user edits.
+        let existing = attachments::read_text_no_follow(&path, memory::BOT_LIMIT as u64)
+            .ok_or_else(|| bad("无法读取这个文件"))?;
+        let text = apply(&existing, id.as_deref(), language);
+        if text.len() > memory::BOT_LIMIT {
+            return Err(bad("记忆最大 64 KB"));
+        }
+        memory::save_file(&path, &text).map_err(|_| bad("没能保存记忆文件"))?;
+        // An open page takes the new block in beside words the file does not have yet: typed
+        // since the flush above, or too long to save.
+        if let Some(session) = app_bg.space.live.get(&space_key) {
+            session.flush();
+        }
+        let c = app_bg.db.lock().unwrap();
+        if existing != text {
+            let _ = memory::snapshot_if_changed(
+                &c,
+                &format!("bot:{bot}:AGENTS.md"),
+                &existing,
+                "owner",
+            );
+        }
+        // A session already going is told to read it again, as after an edit by hand.
+        memory::record_owner_edit(&c, &bot, "AGENTS.md")?;
+        bot_workbench::bot(&app_bg, &c, &bot)
+    })
+    .await
+    .map_err(|_| bad("没能保存记忆文件"))??;
     a.sync.bump_bots();
     Ok(Json(reply))
 }
@@ -283,21 +319,39 @@ mod tests {
                 personality: Some(id.into()),
             })
         };
-        let Json(bot) = set(State(a.clone()), Path("b".into()), pick("careful"))
-            .await
-            .unwrap();
+        let Json(bot) = set(
+            State(a.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            pick("careful"),
+        )
+        .await
+        .unwrap();
         assert_eq!(bot["personality"], "careful");
         let Json(bot) = set(
             State(a.clone()),
             Path("b".into()),
+            HeaderMap::new(),
             Json(Pick { personality: None }),
         )
         .await
         .unwrap();
         assert_eq!(bot["personality"], Value::Null);
-        let refused = set(State(a.clone()), Path("cat".into()), pick("brief")).await;
+        let refused = set(
+            State(a.clone()),
+            Path("cat".into()),
+            HeaderMap::new(),
+            pick("brief"),
+        )
+        .await;
         assert_eq!(refused.unwrap_err().0, StatusCode::NOT_FOUND);
-        let unknown = set(State(a.clone()), Path("b".into()), pick("moody")).await;
+        let unknown = set(
+            State(a.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            pick("moody"),
+        )
+        .await;
         assert_eq!(unknown.unwrap_err().0, StatusCode::BAD_REQUEST);
         let persona = std::fs::read_to_string(d.path().join("cat/AGENTS.md")).unwrap();
         assert_eq!(current(&persona), Some("plain"));
@@ -305,13 +359,207 @@ mod tests {
         let persona = d.path().join("b/AGENTS.md");
         for original in [vec![b'a'; memory::BOT_LIMIT + 1], vec![0xff]] {
             std::fs::write(&persona, &original).unwrap();
-            let refused = set(State(a.clone()), Path("b".into()), pick("brief")).await;
+            let refused = set(
+                State(a.clone()),
+                Path("b".into()),
+                HeaderMap::new(),
+                pick("brief"),
+            )
+            .await;
             assert_eq!(refused.unwrap_err().0, StatusCode::BAD_REQUEST);
             assert_eq!(std::fs::read(&persona).unwrap(), original);
         }
         std::fs::remove_file(&persona).unwrap();
-        let missing = set(State(a.clone()), Path("b".into()), pick("brief")).await;
+        let missing = set(
+            State(a.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            pick("brief"),
+        )
+        .await;
         assert_eq!(missing.unwrap_err().0, StatusCode::BAD_REQUEST);
         assert!(!persona.exists());
+    }
+
+    #[tokio::test]
+    async fn set_syncs_open_live_persona_session_and_enforces_team_admin_policy() {
+        use genmubot_collab::live::Replica;
+
+        struct SharedHooks;
+        impl crate::hooks::LifecycleHooks for SharedHooks {}
+        impl crate::hooks::EnrichmentHooks for SharedHooks {}
+        impl crate::hooks::ExecutionHooks for SharedHooks {}
+        impl crate::hooks::VaultHooks for SharedHooks {}
+        impl crate::hooks::PolicyHooks for SharedHooks {
+            fn shared(&self, _a: &App) -> bool {
+                true
+            }
+            fn admin(&self, headers: &HeaderMap) -> bool {
+                headers.get("x-test-admin").is_some()
+            }
+            fn central_headers<'a>(
+                &self,
+                headers: &'a HeaderMap,
+            ) -> Option<crate::hooks::CentralHeaders<'a>> {
+                Some(crate::hooks::CentralHeaders {
+                    bot: headers
+                        .get(crate::hooks::CENTRAL_BOT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    main: "",
+                    private: true,
+                    approver: false,
+                })
+            }
+        }
+        impl crate::hooks::ServerHooks for SharedHooks {
+            fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+                Arc::new(SharedHooks)
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let project = d.path().join("b");
+        bot_config::seed_workspace(&project, "zh").unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','b','codex',?1)",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut a = app(c);
+
+        // Open a live collaborative session on `bots/b/persona` and stage an unsaved edit.
+        let (key, kind, store, writable) =
+            crate::space::document(&a, &a.db.lock().unwrap(), "bots/b/persona").unwrap();
+        let session = a
+            .space
+            .live
+            .open(&key, kind, store, writable, &a.db)
+            .unwrap();
+        let viewer = crate::space::live::Viewer::new(None, "c1", "owner").unwrap();
+        let mut replica = Replica::join(&session.join(&viewer)).unwrap();
+        let base_text = session.text().unwrap();
+        let unsaved = format!("{base_text}\n- Always cite exact commit hashes.\n");
+        replica.set(&unsaved).unwrap();
+        let post = serde_json::from_value(replica.outgoing(None).unwrap()).unwrap();
+        let _ = session.post(&viewer, post).unwrap();
+        assert!(session
+            .text()
+            .unwrap()
+            .contains("Always cite exact commit hashes."));
+
+        // Switch personality to `brief`: unsaved edit is flushed & preserved, and live session updates immediately.
+        let Json(updated) = set(
+            State(a.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            Json(Pick {
+                personality: Some("brief".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["personality"], "brief");
+        let live_after = session.text().unwrap();
+        assert!(live_after.contains("Always cite exact commit hashes."));
+        assert_eq!(current(&live_after), Some("brief"));
+
+        // Subsequent live tick/flush must not revert `brief` back to `plain`.
+        crate::space::live::tick_now(&session);
+        a.space.live.flush();
+        let on_disk = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(on_disk.contains("Always cite exact commit hashes."));
+        assert_eq!(current(&on_disk), Some("brief"));
+
+        // Words the file never got, here a page too long to save, stay in the open page.
+        let mut replica = Replica::join(&session.join(&viewer)).unwrap();
+        let long = format!("{live_after}\nTYPED {}\n", "x".repeat(memory::BOT_LIMIT));
+        replica.set(&long).unwrap();
+        let post = serde_json::from_value(replica.outgoing(None).unwrap()).unwrap();
+        let _ = session.post(&viewer, post).unwrap();
+        for pick in ["careful", "brief"] {
+            let _ = set(
+                State(a.clone()),
+                Path("b".into()),
+                HeaderMap::new(),
+                Json(Pick {
+                    personality: Some(pick.into()),
+                }),
+            )
+            .await
+            .unwrap();
+            let live = session.text().unwrap();
+            assert!(live.contains("TYPED xxx"));
+            assert_eq!(current(&live), Some(pick));
+        }
+
+        // Shared team workbench guards: non-admin rejected, wrong-bot rejected, admin allowed.
+        a.hooks = Arc::new(SharedHooks);
+        let member_err = set(
+            State(a.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            Json(Pick {
+                personality: Some("careful".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(member_err.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            current(&std::fs::read_to_string(project.join("AGENTS.md")).unwrap()),
+            Some("brief")
+        );
+
+        let mut wrong_bot_headers = HeaderMap::new();
+        wrong_bot_headers.insert("x-test-admin", "1".parse().unwrap());
+        wrong_bot_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "other".parse().unwrap());
+        let wrong_bot_err = set(
+            State(a.clone()),
+            Path("b".into()),
+            wrong_bot_headers,
+            Json(Pick {
+                personality: Some("careful".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_bot_err.0, StatusCode::NOT_FOUND);
+
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert("x-test-admin", "1".parse().unwrap());
+        admin_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "b".parse().unwrap());
+        let Json(admin_ok) = set(
+            State(a),
+            Path("b".into()),
+            admin_headers,
+            Json(Pick {
+                personality: Some("careful".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin_ok["personality"], "careful");
     }
 }

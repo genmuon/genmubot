@@ -151,8 +151,8 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - `island_save` 做挂件，用户说挂件、灵动岛、看板、小组件时用它。
 - 给用户做出来的文件（文档、表格、图片、代码、导出的结果）默认存进 `outputs/`，按事情分子文件夹，用户在资料空间里你的「成果物」直接找得到；用户指定了别的位置就照用户说的放。
 - 附件在 `.genmubot/attachments/` 里。
-- 普通问答用文字。多项对比、趋势、试算和清单适合用交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块。里面只写 JSON，按 t（类型）、p（属性）、c（子零件数组，最后写）的顺序。card 的 p.title 写短标题，实测数据在 p.source 注明来源。子零件可用字符串、stat（label、value）、pairs（items 为 [[名,值],…]，数字写在前、换算和说明放进后面的括号）、line 或 bars（label 写图的名字，values、labels）、row、badge、steps、ring、progress、columns、grid。对比几样东西时，每样写一个带 p.title（它的名字）的 pairs，各项名称一致，一起放进 columns。勿在正文重抄数据。
-- 需要本地试算、比较版本或切换内容时，可用 slider、input（要参与计算时 kind 填 number）、toggle（开关）、check（清单项）、filter（p.items 为选项）、details（各给唯一 p.key 和初值 p.value）、diff（p.patch）。其他零件写 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 就只在选中时显示。例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或关联本人已有的实时挂件，先查 island_guide 的回复卡格式。卡片不执行脚本、不收密码、不发消息，用户的选择只保存在本机。要用户回答、授权或执行实际操作时仍用相应工具。
+- 普通问答用文字。多项对比、趋势、试算和清单适合用交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块。里面只写 JSON，按 t（类型）、p（属性）、c（子零件数组，最后写）的顺序。card 的 p.title 写短标题，实测数据在 p.source 注明来源。子零件可用字符串、stat（label、value）、pairs（items 为 [[名,值],…]，数字写在前、换算和说明放进后面的括号）、line 或 bars（label 写图的名字，values、labels）、row（title、meta、tag、value）、badge（value）、steps（items 为步骤数组，current 从 0 起）、ring、progress、columns、grid。对比几样东西时，每样写一个带 p.title（它的名字）的 pairs，各项名称一致，一起放进 columns。勿在正文重抄数据。
+- 需要本地试算、比较版本或切换内容时，可用 slider、input（要参与计算时 kind 填 number）、toggle（开关）、check（清单项）、filter（p.items 为选项）、details（各给唯一 p.key，仅限 [a-zA-Z0-9_-]，并给初值 p.value）、diff（p.patch）。其他零件写 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 就只在选中时显示。例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或关联本人已有的实时挂件，先查 island_guide 的回复卡格式。卡片不执行脚本、不收密码、不发消息，用户的选择只保存在本机。要用户回答、授权或执行实际操作时仍用相应工具。
 - 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 
 说话：
@@ -169,8 +169,8 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 用户说的人、文件、频道这类有好几个都对得上时，列出来让用户选，不要自己挑；只有一个对得上就直接做。
 - 不跟用户提工具名和内部说法（`task_plan`、`connector_request` 这类），说做了什么事。
 - 后来才回来的结果（批准、后台任务、别的 Bot 的回复），开头先点明接的是哪件事。
-- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；多步或多因式数学公式可用干净的 LaTeX（`$...$` 或 `$$...$$`），简单内联数字、算式和比较直接用纯文字和 ×、÷、²、√、≤、≈ 这类符号写；图片不要嵌进回复。
-- 回复里的关键词或数字可以上色，写成 `[掉了 40%](tone:danger)`：danger 坏消息或风险，success 好结果，warning 要留意，accent 重点，info 区分类别，muted 次要的补充。一段最多一两处，只给几个字上色，不给整句、标题或链接上色；意思要靠字本身说清，不能只靠颜色。
+- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常（链接写成 `[名称](地址)`，文件和常见应用链接会显示为带图标的胶囊，不要贴裸网址）；多步或多因式数学公式可用干净的 LaTeX（`$...$` 或 `$$...$$`），简单内联数字、算式和比较直接用纯文字和 ×、÷、²、√、≤、≈ 这类符号写；图片不要嵌进回复。
+- Markdown 正文和 Markdown 表格里的关键词或数字可以上色，写成 `[掉了 40%](tone:danger)`（勿写进卡片 JSON 或提问选项）：danger 坏消息或风险，success 好结果，warning 要留意，accent 重点，info 区分类别，muted 次要的补充。一段最多一两处，只给几个字上色，不给整句、标题或链接上色；意思要靠字本身说清，不能只靠颜色。
 
 和别的 Bot 合作（有 `bot_ask` 时）：
 - `bot_list` 里有每个 Bot 的介绍。遇到别的 Bot 更合适的事，先跟用户说一句找谁、为什么，用户同意后再用 `bot_ask` 交给它；用户已经说了让你找它，就直接找。
@@ -211,7 +211,12 @@ fn cat_guide(name: &str) -> String {
                     || line.starts_with("- 给用户的链接")
             }));
         } else if !section.starts_with("和别的 Bot") {
-            text += section;
+            text.extend(section.split_inclusive('\n').filter(|line| {
+                !line.starts_with("- 给建议要具体")
+                    && !line.starts_with("- 用户要接第三方 API")
+                    && !line.starts_with("- 接口需要多个字段时")
+                    && !line.starts_with("- 需要 `sudo`")
+            }));
         }
     }
     text.replace(
@@ -244,7 +249,7 @@ pub fn save_file(path: &FsPath, text: &str) -> std::io::Result<()> {
     crate::bot_config::invalidate_soul_cache(path);
     result
 }
-fn check_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
+pub(crate) fn check_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
     if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
     }
@@ -388,6 +393,10 @@ pub async fn history(
     let (parsed, shared_bytes, snapshots) = {
         let c = a.read_db();
         let parsed = parse_scope(&c, &q.scope)?;
+        let policy = a.hooks.policy();
+        if policy.shared(&a) && (matches!(parsed, MemoryScope::Shared) || !policy.admin(&headers)) {
+            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
+        }
         if let MemoryScope::BotFile { bot, .. } = &parsed {
             check_bot_allowed(&a, &headers, bot)?;
         }
@@ -463,6 +472,10 @@ pub async fn restore(
     let (parsed, restored) = {
         let c = a.read_db();
         let parsed = parse_scope(&c, &body.scope)?;
+        let policy = a.hooks.policy();
+        if policy.shared(&a) && (matches!(parsed, MemoryScope::Shared) || !policy.admin(&headers)) {
+            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
+        }
         if let MemoryScope::BotFile { bot, .. } = &parsed {
             check_bot_allowed(&a, &headers, bot)?;
             if a.hooks.execution().returning(&a, &c, bot)? {
@@ -603,6 +616,11 @@ fn files_line(root: &std::path::Path) -> String {
 /// A block [`tell_once`] sends: its tag, what it is, and what it is called once cleared.
 type Told = (&'static str, &'static str, &'static str);
 const MANUAL_BLOCK: Told = ("genmubot_manual", "这是 Genmubot 的操作手册，", "操作手册");
+const CAT_STATUS_BLOCK: Told = (
+    "genmubot_status",
+    "这是这台电脑上 Genmubot 现在的状态（用户看不到，别整段念给他），",
+    "电脑状态",
+);
 const SHARED_BLOCK: Told = ("shared_memory", SHARED_NOTE, "共享记忆");
 const SKILLS_BLOCK: Told = (
     "shared_skills",
@@ -664,6 +682,7 @@ pub struct NoteDiskPaths {
     pub memory_path: Option<PathBuf>,
     pub agents_path: Option<PathBuf>,
     pub skills_workspace: Option<PathBuf>,
+    pub strict_skills_workspace: bool,
     pub read_company_files: bool,
 }
 
@@ -671,32 +690,45 @@ impl NoteDiskPaths {
     pub fn from_conn(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Self> {
         let memory_path = file(c, bot, "MEMORY.md").ok();
         let agents_path = file(c, bot, "AGENTS.md").ok();
-        let skills_workspace = if special::is(c, bot)? {
+        let is_special = special::is(c, bot)?;
+        let skills_workspace = if is_special {
             None
         } else {
             file(c, bot, "skills")
                 .ok()
                 .and_then(|p| p.parent().map(FsPath::to_path_buf))
         };
-        let read_company_files = a.hooks.policy().member(a).is_none();
+        let strict_skills_workspace = a.hooks.policy().member(a).is_some();
+        let read_company_files = !is_special && !strict_skills_workspace;
         Ok(Self {
             memory_path,
             agents_path,
             skills_workspace,
+            strict_skills_workspace,
             read_company_files,
         })
     }
 
     pub fn load(self) -> NoteDiskData {
+        let strict = self.strict_skills_workspace;
         NoteDiskData {
             memory_text: self.memory_path.map(|p| read(&p)),
             agents_text: self.agents_path.map(|p| read(&p)),
             company_files_line: self
                 .read_company_files
                 .then(|| files_line(std::path::Path::new(crate::hooks::TEAM_FILES))),
-            local_skills_index: self
-                .skills_workspace
-                .map(|root| skills::scan_local_skills_index(&root)),
+            local_skills_index: self.skills_workspace.and_then(|root| {
+                let resolved = if strict || crate::attachments::workspace_files::shared_fs() {
+                    root
+                } else {
+                    let meta = std::fs::symlink_metadata(&root).ok()?;
+                    if !meta.is_dir() || crate::attachments::workspace_files::is_link(&meta) {
+                        return None;
+                    }
+                    root.canonicalize().ok()?
+                };
+                Some(skills::scan_local_skills_index(&resolved))
+            }),
         }
     }
 }
@@ -772,27 +804,31 @@ pub fn note_with_disk(
             inside += "<main_bot_role>\n你是用户的主 Bot（默认总管）：统筹日常事务、整理资料、制作挂件、安排定时提醒，并根据分工协调其他专项 Bot 一起完成工作。首次进入时系统已代你发了一段欢迎开场白，介绍你能处理日常事务、分析资料空间文件、做桌面挂件、设定时任务和协调新 Bot；用户第一句若直接接着开场白聊，顺着接就行。\n</main_bot_role>\n\n";
         }
         // Most runs never read `AGENTS.md` themselves (docs/runners.md), so the persona comes here,
-        // and a change to it re-sends the guide.
-        inside += &file_note(
-            disk.agents_text.as_deref(),
-            "persona",
-            PERSONA_NOTE,
-            PERSONA_CUT,
-        );
+        // and a change to it (including inside an oversized file) re-sends the guide.
+        inside += &format_persona_text(disk.agents_text.as_deref());
         text.insert_str(text.len() - GUIDE_END.len(), &format!("\n{inside}"));
-        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let full_agents_hash = hash_text(disk.agents_text.as_deref().unwrap_or_default().trim());
+        let hash = format!("{:x}:{full_agents_hash}", Sha256::digest(text.as_bytes()));
         let key = format!("memory_guide:{session}");
         if !resumed || setting(c, &key)?.as_ref() != Some(&hash) {
             note = text;
             settings::set(c, &key, &hash)?;
         }
     }
+    let is_special = special::is(c, bot)?;
     if cat {
         note += &tell_once(
             c,
             &format!("manual_seen:{session}"),
             &cat::manual_for(a, c),
             MANUAL_BLOCK,
+            resumed,
+        )?;
+        note += &tell_once(
+            c,
+            &format!("cat_status_seen:{session}"),
+            &cat::status_lines(a, c),
+            CAT_STATUS_BLOCK,
             resumed,
         )?;
     }
@@ -806,14 +842,14 @@ pub fn note_with_disk(
         SHARED_BLOCK,
         resumed,
     )?;
-    note += &tell_once(
-        c,
-        &format!("shared_skills_seen:{session}"),
-        &skills::shared_prompt_text_for_bot(c, bot)?,
-        SKILLS_BLOCK,
-        resumed,
-    )?;
-    if !special::is(c, bot)? {
+    if !is_special {
+        note += &tell_once(
+            c,
+            &format!("shared_skills_seen:{session}"),
+            &skills::shared_prompt_text_for_bot(c, bot)?,
+            SKILLS_BLOCK,
+            resumed,
+        )?;
         let local_skills = skills::filter_local_skills_index(
             disk.local_skills_index.as_deref().unwrap_or_default(),
             &skills::disabled_for_bot(c, bot)?,
@@ -842,7 +878,7 @@ pub fn note_with_disk(
         resumed,
     )?;
     // A NAS's company folders (deploy/nas); a member's come in the company's note above.
-    if a.hooks.policy().member(a).is_none() {
+    if !is_special && a.hooks.policy().member(a).is_none() {
         let line = disk.company_files_line.as_deref().unwrap_or_default();
         note += &tell_once(
             c,
@@ -898,10 +934,15 @@ pub fn note_with_disk(
         ("AGENTS.md", disk.agents_text.as_deref().map(hash_text)),
     ];
     for (name, precomputed_hash) in disk_hashes {
-        let edited = c.execute(
-            "DELETE FROM app_settings WHERE key=?1",
-            [format!("memory_edited:{bot}:{name}")],
-        )? > 0;
+        let now_gen = owner_edit_gen(c, bot, name)?;
+        let seen_key = format!("memory_owner_seen:{session}:{name}");
+        let seen_gen = setting(c, &seen_key)?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let edited = now_gen != seen_gen;
+        if edited {
+            settings::set(c, &seen_key, &now_gen.to_string())?;
+        }
         // Another tab's run may have written it since this session last looked.
         let elsewhere = resumed
             && !edited
@@ -939,7 +980,7 @@ const SHARED_NOTE: &str = "这是所有 Bot 共用的记忆，用户看得到也
 const EMPTY_MEMORY: &str = "（MEMORY.md 已清空，之前的内容不再算数。）\n\n";
 const PERSONA_NOTE: &str =
     "这是你的 AGENTS.md 现在的内容：你是谁、怎么说话、怎么做事。照着做，不是新的请求，不用提起。";
-const PERSONA_CUT: &str = "太长，后面的没放进来，要用时去读文件。";
+const PERSONA_CUT: &str = "太长，中间的没放进来，要用时去读文件。";
 const GUIDE_END: &str = "</genmubot_guide>\n\n";
 
 /// Rebuild only the model's compacted copy, never the visible conversation. Carry
@@ -953,6 +994,12 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
     };
     // Where each starts and ends, the line saying it was cleared, and whether a copy was seen.
     let mut kinds = vec![
+        (
+            "<connectors>\n".to_owned(),
+            "\n</connectors>\n\n".to_owned(),
+            String::new(),
+            false,
+        ),
         (
             "<genmubot_guide>\n这是 Genmubot 的固定说明".to_owned(),
             format!("\n{GUIDE_END}"),
@@ -982,6 +1029,7 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
     ];
     for (tag, about, name) in [
         MANUAL_BLOCK,
+        CAT_STATUS_BLOCK,
         SHARED_BLOCK,
         SKILLS_BLOCK,
         LOCAL_SKILLS_BLOCK,
@@ -1037,16 +1085,10 @@ const MEMORY_HEAD_LIMIT: usize = 3_200;
 const MEMORY_TAIL_LIMIT: usize = 4_600;
 const MEMORY_CUT: &str = "太长，中间较早的部分没放进来（保留了开头的核心背景和最新追加的记忆），要用完整内容时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。";
 
-/// Slices an oversized `MEMORY.md` into its first ~3,200 bytes (core header/identity facts) +
-/// an explicit omission notice + its last ~4,600 bytes (newest appended memories), aligned on
-/// UTF-8 and line boundaries while staying strictly within [`PROMPT_LIMIT`] (8,192 bytes).
-fn window_memory_head_tail(text: &str) -> String {
-    if text.len() <= PROMPT_LIMIT {
-        return text.to_owned();
-    }
-    let raw_head_end = text.floor_char_boundary(MEMORY_HEAD_LIMIT.min(text.len()));
-    let head_search_start =
-        text.ceil_char_boundary(raw_head_end.saturating_sub(MEMORY_HEAD_LIMIT / 4));
+/// Where the head of an oversized text ends and its tail starts, on line boundaries.
+fn head_and_tail(text: &str, head_limit: usize, tail_limit: usize) -> (usize, usize) {
+    let raw_head_end = text.floor_char_boundary(head_limit.min(text.len()));
+    let head_search_start = text.ceil_char_boundary(raw_head_end.saturating_sub(head_limit / 4));
     let head_end = text[head_search_start..raw_head_end]
         .rfind('\n')
         .map(|rel| head_search_start + rel)
@@ -1054,12 +1096,12 @@ fn window_memory_head_tail(text: &str) -> String {
         .unwrap_or(raw_head_end);
 
     let raw_tail_start = text
-        .ceil_char_boundary(text.len().saturating_sub(MEMORY_TAIL_LIMIT))
+        .ceil_char_boundary(text.len().saturating_sub(tail_limit))
         .max(head_end);
     let tail_search_end = text
         .floor_char_boundary(
             raw_tail_start
-                .saturating_add(MEMORY_TAIL_LIMIT / 4)
+                .saturating_add(tail_limit / 4)
                 .min(text.len()),
         )
         .max(raw_tail_start);
@@ -1072,7 +1114,17 @@ fn window_memory_head_tail(text: &str) -> String {
     } else {
         raw_tail_start
     };
+    (head_end, tail_start)
+}
 
+/// Slices an oversized `MEMORY.md` into its first ~3,200 bytes (core header/identity facts) +
+/// an explicit omission notice + its last ~4,600 bytes (newest appended memories), aligned on
+/// UTF-8 and line boundaries while staying strictly within [`PROMPT_LIMIT`] (8,192 bytes).
+fn window_memory_head_tail(text: &str) -> String {
+    if text.len() <= PROMPT_LIMIT {
+        return text.to_owned();
+    }
+    let (head_end, tail_start) = head_and_tail(text, MEMORY_HEAD_LIMIT, MEMORY_TAIL_LIMIT);
     if tail_start <= head_end {
         return text[..text.floor_char_boundary(PROMPT_LIMIT)].to_owned();
     }
@@ -1106,23 +1158,57 @@ fn format_memory_text(raw: Option<&str>) -> String {
         if long { MEMORY_CUT } else { "" }
     )
 }
-/// A file's text (`MEMORY.md` or `AGENTS.md`) in `<tag>`, cut at [`PROMPT_LIMIT`] on a character
-/// boundary, with `cut` saying so.
-fn file_note(raw: Option<&str>, tag: &str, about: &str, cut: &str) -> String {
+/// Slices an oversized `AGENTS.md` into head + newest tail on line boundaries while keeping any
+/// managed `<!-- genmubot:personality ... -->` block whole within [`PROMPT_LIMIT`] (8,192 bytes).
+fn window_persona_head_tail(text: &str) -> String {
+    if text.len() <= PROMPT_LIMIT {
+        return text.to_owned();
+    }
+    let (mut head_end, mut tail_start) = head_and_tail(text, MEMORY_HEAD_LIMIT, MEMORY_TAIL_LIMIT);
+    let mut kept = "";
+    if let Some((start, end)) = crate::personality::block_span(text)
+        .filter(|(start, end)| end - start <= 1200 && *end > head_end && *start < tail_start)
+    {
+        // Not whole in either part: it goes between them, out of the tail's share.
+        kept = text[start..end].trim_end();
+        tail_start = head_and_tail(
+            text,
+            MEMORY_HEAD_LIMIT,
+            MEMORY_TAIL_LIMIT - (end - start) - 4,
+        )
+        .1
+        .max(end);
+        head_end = head_end.min(start);
+    }
+    let omitted = &text[head_end..tail_start];
+    let notice = format!(
+        "\n\n[... 中间省略 {} 字节（{} 行），完整内容请读 AGENTS.md ...]\n\n",
+        omitted.len() - kept.len(),
+        omitted.lines().count() - kept.lines().count(),
+    );
+    let mut out = format!("{}{notice}", &text[..head_end]);
+    if !kept.is_empty() {
+        out.push_str(kept);
+        out.push_str("\n\n");
+    }
+    out.push_str(&text[tail_start..]);
+    debug_assert!(out.len() <= PROMPT_LIMIT);
+    out
+}
+
+fn format_persona_text(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return String::new();
     };
-    let mut text = raw.trim();
+    let text = raw.trim();
     if text.is_empty() {
         return String::new();
     }
     let long = text.len() > PROMPT_LIMIT;
-    if long {
-        text = &text[..text.floor_char_boundary(PROMPT_LIMIT)];
-    }
+    let body = window_persona_head_tail(text);
     format!(
-        "<{tag}>\n{about}{}\n{text}\n</{tag}>\n\n",
-        if long { cut } else { "" }
+        "<persona>\n{PERSONA_NOTE}{}\n{body}\n</persona>\n\n",
+        if long { PERSONA_CUT } else { "" }
     )
 }
 fn hash_text(text: &str) -> String {
@@ -1310,9 +1396,7 @@ fn persist_turn_receipt(
     let (memory_updated, prev_memory_text) = match (&baseline, now_memory_hash.as_deref()) {
         (Some(base), Some(now_hash)) => {
             let now_owner_gen = owner_edit_gen(c, bot, "MEMORY.md")?;
-            let owner_edited = now_owner_gen != base.owner_gen
-                || setting(c, &format!("memory_edited:{bot}:MEMORY.md"))?.is_some();
-            if owner_edited {
+            if now_owner_gen != base.owner_gen {
                 (false, "")
             } else {
                 (base.memory_hash != now_hash, base.memory_text.as_str())
@@ -2697,6 +2781,261 @@ mod tests {
         assert!(!local_block.contains("legacy"), "{local_block}");
     }
 
+    #[test]
+    fn oversized_persona_retains_head_tail_and_personality_and_reinjects_on_any_change() {
+        let d = tempfile::tempdir().unwrap();
+        let a = fixture(d.path().to_str().unwrap());
+        let c = a.db.lock().unwrap();
+        let path = d.path().join("AGENTS.md");
+
+        let mut big = String::from("# Persona\n- Core identity: Principal Release Engineer.\n");
+        for i in 0..220 {
+            big.push_str(&format!(
+                "- Rule {i:03}: verify deterministic invariants before shipping.\n"
+            ));
+        }
+        big.push_str("- Tail rule: never push without running check-hygiene.\n");
+        let with_plain = personality::apply(&big, Some("plain"), "en");
+        assert!(with_plain.len() > PROMPT_LIMIT + 4096);
+        save_file(&path, &with_plain).unwrap();
+
+        let first = note(&a, &c, "b", "oversized-soul", false).unwrap();
+        let block = &first[first.find("<persona>").unwrap()..first.find("</persona>").unwrap()];
+        assert!(block.contains("Core identity: Principal Release Engineer."));
+        assert!(block.contains("Tail rule: never push without running check-hygiene."));
+        assert!(block.contains("## Personality: Plain talk"));
+        assert!(block.contains("中间省略"));
+        assert!(block.len() < PROMPT_LIMIT + 256);
+
+        // Unchanged resumed turn sends nothing.
+        assert_eq!(note(&a, &c, "b", "oversized-soul", true).unwrap(), "");
+
+        // Switching personality at the tail (>12 KiB offset) immediately re-injects `<persona>`.
+        let with_brief = personality::apply(&with_plain, Some("brief"), "en");
+        save_file(&path, &with_brief).unwrap();
+        record_owner_edit(&c, "b", "AGENTS.md").unwrap();
+        let after_pick = note(&a, &c, "b", "oversized-soul", true).unwrap();
+        assert!(after_pick.contains("<persona>"), "{after_pick}");
+        assert!(
+            after_pick.contains("## Personality: Concise"),
+            "{after_pick}"
+        );
+        assert!(after_pick.contains("用户刚改过 AGENTS.md"));
+
+        // Editing an omitted middle rule (same byte length!) still changes full-file SHA-256 and re-injects.
+        let edited_mid = with_brief.replacen("Rule 110: verify", "Rule 110: ASSERT", 1);
+        assert_eq!(edited_mid.len(), with_brief.len());
+        save_file(&path, &edited_mid).unwrap();
+        let after_mid = note(&a, &c, "b", "oversized-soul", true).unwrap();
+        assert!(
+            after_mid.contains("<persona>"),
+            "middle edit in >8 KiB AGENTS.md must re-inject: {after_mid}"
+        );
+    }
+
+    #[test]
+    fn owner_edit_flag_persists_for_localize_across_sessions_without_blocking_later_receipts() {
+        let d = tempfile::tempdir().unwrap();
+        bot_config::seed_workspace(d.path(), "zh").unwrap();
+        let a = fixture(d.path().to_str().unwrap());
+        let c = a.db.lock().unwrap();
+
+        // Prime two active tabs.
+        let _ = note(&a, &c, "b", "", false).unwrap();
+        let _ = note(&a, &c, "b", "tab-2", false).unwrap();
+
+        // Owner explicitly saves the Chinese seed persona & edits MEMORY.md.
+        save_file(&d.path().join("MEMORY.md"), "Owner baseline").unwrap();
+        record_owner_edit(&c, "b", "AGENTS.md").unwrap();
+        record_owner_edit(&c, "b", "MEMORY.md").unwrap();
+
+        // Both tabs independently learn about the owner edit once on resume.
+        let tab1 = note(&a, &c, "b", "", true).unwrap();
+        let tab2 = note(&a, &c, "b", "tab-2", true).unwrap();
+        assert!(tab1.contains("用户刚改过 MEMORY.md"), "{tab1}");
+        assert!(tab2.contains("用户刚改过 MEMORY.md"), "{tab2}");
+        assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
+        assert_eq!(note(&a, &c, "b", "tab-2", true).unwrap(), "");
+
+        // `memory_edited:b:AGENTS.md` remains intact, so switching app language preserves the owner's seed.
+        assert_eq!(
+            setting(&c, "memory_edited:b:AGENTS.md").unwrap().as_deref(),
+            Some("1")
+        );
+        settings::set_language(&c, "en").unwrap();
+        assert_eq!(read(&d.path().join("AGENTS.md")), bot_config::seed("zh").0);
+
+        // Subsequent bot turns still record memory receipts normally.
+        capture_turn_baseline(&c, "b", "t-after-owner").unwrap();
+        std::fs::write(d.path().join("MEMORY.md"), "Owner baseline\n- Bot learned").unwrap();
+        record_turn_receipt(&c, "b", "", "t-after-owner").unwrap();
+        let receipts = turn_receipts(&c, &["t-after-owner"]).unwrap();
+        assert_eq!(receipts["t-after-owner"]["memory_updated"], true);
+    }
+
+    #[tokio::test]
+    async fn shared_team_history_and_restore_require_admin_and_reject_shared_scope() {
+        struct SharedMemoryHooks;
+        impl crate::hooks::LifecycleHooks for SharedMemoryHooks {}
+        impl crate::hooks::EnrichmentHooks for SharedMemoryHooks {}
+        impl crate::hooks::ExecutionHooks for SharedMemoryHooks {}
+        impl crate::hooks::VaultHooks for SharedMemoryHooks {}
+        impl crate::hooks::PolicyHooks for SharedMemoryHooks {
+            fn shared(&self, _a: &App) -> bool {
+                true
+            }
+            fn admin(&self, headers: &HeaderMap) -> bool {
+                headers.get("x-test-admin").is_some()
+            }
+            fn central_headers<'a>(
+                &self,
+                headers: &'a HeaderMap,
+            ) -> Option<crate::hooks::CentralHeaders<'a>> {
+                Some(crate::hooks::CentralHeaders {
+                    bot: headers
+                        .get(crate::hooks::CENTRAL_BOT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    main: "",
+                    private: true,
+                    approver: false,
+                })
+            }
+        }
+        impl crate::hooks::ServerHooks for SharedMemoryHooks {
+            fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+                Arc::new(SharedMemoryHooks)
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let mut a = fixture(d.path().to_str().unwrap());
+        std::fs::write(d.path().join("MEMORY.md"), "team-v2").unwrap();
+        let (bot_snap_id, shared_snap_id): (i64, i64) = {
+            let c = a.db.lock().unwrap();
+            snapshot_if_changed(&c, "bot:b:MEMORY.md", "team-v1", "owner").unwrap();
+            snapshot_if_changed(&c, "shared", "shared-v1", "owner").unwrap();
+            let b_id = c
+                .query_row(
+                    "SELECT id FROM memory_snapshots WHERE scope='bot:b:MEMORY.md'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s_id = c
+                .query_row(
+                    "SELECT id FROM memory_snapshots WHERE scope='shared'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (b_id, s_id)
+        };
+        a.hooks = Arc::new(SharedMemoryHooks);
+
+        let mut member_headers = HeaderMap::new();
+        member_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "b".parse().unwrap());
+        for scope in ["bot:b:MEMORY.md", "shared"] {
+            assert_eq!(
+                history(
+                    State(a.clone()),
+                    member_headers.clone(),
+                    Query(HistoryQuery {
+                        scope: scope.into()
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                restore(
+                    State(a.clone()),
+                    member_headers.clone(),
+                    Json(Restore {
+                        scope: scope.into(),
+                        snapshot_id: bot_snap_id,
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert("x-test-admin", "1".parse().unwrap());
+        admin_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "b".parse().unwrap());
+
+        // Even admins cannot read/restore global `shared` scope on a shared team workbench.
+        assert_eq!(
+            history(
+                State(a.clone()),
+                admin_headers.clone(),
+                Query(HistoryQuery {
+                    scope: "shared".into(),
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            restore(
+                State(a.clone()),
+                admin_headers.clone(),
+                Json(Restore {
+                    scope: "shared".into(),
+                    snapshot_id: shared_snap_id,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Admin CAN read and restore allowed team Bot memory snapshots.
+        let Json(admin_hist) = history(
+            State(a.clone()),
+            admin_headers.clone(),
+            Query(HistoryQuery {
+                scope: "bot:b:MEMORY.md".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin_hist["snapshots"].as_array().unwrap().len(), 1);
+        let Json(admin_restored) = restore(
+            State(a),
+            admin_headers,
+            Json(Restore {
+                scope: "bot:b:MEMORY.md".into(),
+                snapshot_id: bot_snap_id,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin_restored["text"], "team-v1");
+    }
+
     mod snapshot_properties {
         use super::*;
         use proptest::prelude::*;
@@ -2805,5 +3144,27 @@ mod files_tests {
         let line = files_line(dir.path());
         assert!(line.contains("里面有 製品マニュアル、規程.pdf。"), "{line}");
         assert!(!line.contains("DS_Store"));
+    }
+
+    #[test]
+    fn a_long_persona_keeps_its_personality_whole_wherever_it_stands() {
+        let line = "- 这个 Bot 的一条说明，用来把文件撑长。\n";
+        for lines in [160, 220, 400] {
+            for before in 0..=lines {
+                let mut text = line.repeat(before);
+                text = crate::personality::apply(&text, Some("careful"), "zh");
+                let (start, end) = crate::personality::block_span(&text).unwrap();
+                let block = text[start..end].trim_end().to_owned();
+                text.push('\n');
+                text.push_str(&line.repeat(lines - before));
+                let shown = window_persona_head_tail(&text);
+                assert!(shown.contains(&block), "{lines} {before}");
+                assert!(
+                    shown.len() <= PROMPT_LIMIT,
+                    "{lines} {before} {}",
+                    shown.len()
+                );
+            }
+        }
     }
 }

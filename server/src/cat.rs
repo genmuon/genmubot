@@ -1181,6 +1181,13 @@ fn failure_category(raw_data: &str) -> &'static str {
 }
 
 pub fn status(a: &App, c: &Connection) -> String {
+    format!(
+        "（以下是 Genmubot 自动附上的这台电脑的状态，用户看不到，别整段念给他。）\n{}\n\n",
+        status_lines(a, c)
+    )
+}
+
+pub(crate) fn status_lines(a: &App, c: &Connection) -> String {
     let mut lines = vec![format!(
         "Genmubot {}，{}-{}。模式：{}。GenmuID：{}。",
         env!("CARGO_PKG_VERSION"),
@@ -1229,9 +1236,12 @@ pub fn status(a: &App, c: &Connection) -> String {
     let bot_count: i64 = c
         .query_row(
             "SELECT COUNT(*) FROM bots b
+             LEFT JOIN bot_metadata m ON m.bot_id=b.id
              WHERE b.id IS NOT ?1
+               AND m.deleted_at IS NULL
+               AND b.provider<>?2
                AND NOT EXISTS (SELECT 1 FROM room_members rm WHERE rm.room_id=b.id)",
-            [&cat_id],
+            params![&cat_id, crate::rooms::PROVIDER],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -1335,10 +1345,7 @@ pub fn status(a: &App, c: &Connection) -> String {
             }
         }
     }
-    format!(
-        "（以下是 Genmubot 自动附上的这台电脑的状态，用户看不到，别整段念给他。）\n{}\n\n",
-        lines.join("\n")
-    )
+    lines.join("\n")
 }
 /// Playful reactions get an instant answer without calling a model.
 pub fn purr(
@@ -1390,3 +1397,174 @@ pub fn purr(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod status_and_tool_isolation_tests {
+    use super::*;
+
+    fn test_fixture() -> (App, tempfile::TempDir) {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('m','m','codex','/');
+             INSERT INTO bot_metadata(bot_id,is_main) VALUES('m',1);",
+        )
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut a = app(c);
+        a.workspace_root = Arc::new(d.path().join("bot-workspaces"));
+        a.catalog_override = Some(json!([{
+            "id": "codex",
+            "name": "Codex",
+            "binary": "codex",
+            "enabled": true,
+            "installed": true,
+            "installable": true,
+        }]));
+        (a, d)
+    }
+
+    #[tokio::test]
+    async fn status_excludes_soft_deleted_and_room_bots_and_deduplicates_per_session() {
+        let (a, _d) = test_fixture();
+        let cat_id = claim(
+            State(a.clone()),
+            Json(Claim {
+                name: "小猫".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES
+                ('del','Deleted Bot','codex','/tmp'),
+                ('empty-room','Team Room','room','/tmp');
+             INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('del','2026-02-01T00:00:00Z');
+             INSERT INTO shared_skills(name,content,enabled) VALUES('secret-skill','# Private steps',1);",
+        )
+        .unwrap();
+
+        let s = status(&a, &c);
+        assert!(s.contains("自建 Bot 1 个"), "{s}");
+
+        let disk = memory::NoteDiskData {
+            memory_text: None,
+            agents_text: Some(PERSONA.to_owned()),
+            company_files_line: Some("公司资料（只读）：/files，里面有 财务.xlsx。".into()),
+            local_skills_index: Some("- **leak** (`skills/leak.md`): nope".into()),
+        };
+        let first = memory::note_with_disk(&a, &c, &cat_id, "", false, &disk).unwrap();
+        assert!(first.contains("<genmubot_status>"), "{first}");
+        assert!(first.contains("自建 Bot 1 个"), "{first}");
+        // Kitty must never receive user shared skills, local skills, or out-of-sandbox company files.
+        assert!(!first.contains("<shared_skills>"), "{first}");
+        assert!(!first.contains("secret-skill"), "{first}");
+        assert!(!first.contains("<company_files>"), "{first}");
+        assert!(!first.contains("财务.xlsx"), "{first}");
+        assert!(!first.contains("<local_skills>"), "{first}");
+        // Guide lines teaching secret/command/plan ask_user must be omitted for Kitty.
+        assert!(!first.contains("`secret`"), "{first}");
+        assert!(!first.contains("`secret_fields`"), "{first}");
+        assert!(!first.contains("`command`"), "{first}");
+        assert!(!first.contains("给建议要具体"), "{first}");
+
+        // Resumed turn with identical status omits `<genmubot_status>`.
+        let second = memory::note_with_disk(&a, &c, &cat_id, "", true, &disk).unwrap();
+        assert!(!second.contains("<genmubot_status>"), "{second}");
+
+        // Adding an active bot updates status hash and re-delivers `<genmubot_status>`.
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b2','Helper','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        let third = memory::note_with_disk(&a, &c, &cat_id, "", true, &disk).unwrap();
+        assert!(third.contains("<genmubot_status>"), "{third}");
+        assert!(third.contains("自建 Bot 2 个"), "{third}");
+    }
+
+    #[tokio::test]
+    async fn cat_ask_user_schema_is_plain_only_and_executor_blocks_secret_and_command_cards() {
+        let cat_tools = bot_tools::cat_definitions();
+        let ask = cat_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ask_user")
+            .unwrap();
+        let props = ask
+            .pointer("/inputSchema/properties/questions/items/properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(props.contains_key("question"));
+        assert!(props.contains_key("options"));
+        assert!(props.contains_key("multiple"));
+        for forbidden in ["secret", "secret_fields", "command", "cwd"] {
+            assert!(
+                !props.contains_key(forbidden),
+                "cat ask_user schema must omit {forbidden}"
+            );
+        }
+
+        let (a, _d) = test_fixture();
+        let cat_id = claim(
+            State(a.clone()),
+            Json(Claim {
+                name: "小猫".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            let c = a.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('tc',?1,'hi','running','kc')",
+                [&cat_id],
+            )
+            .unwrap();
+        }
+        let exec = bot_tools::executor(
+            a.clone(),
+            cat_id,
+            "tc".into(),
+            runner::Access::Workspace,
+            Some(vec![]),
+            false,
+            None,
+        );
+
+        let secret_err = exec(
+            "ask_user".into(),
+            json!({"questions": [{"question": "Enter API key", "options": [], "secret": "OPENAI_API_KEY"}]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(secret_err.contains("模型供应商"), "{secret_err}");
+
+        let cmd_err = exec(
+            "ask_user".into(),
+            json!({"questions": [{"question": "Run setup", "options": [], "command": "echo hi"}]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(cmd_err.contains("终端命令"), "{cmd_err}");
+
+        let plain_ok = exec(
+            "ask_user".into(),
+            json!({"questions": [{"question": "你在用电脑还是手机？", "options": ["电脑", "手机"]}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_ok["status"], "asked");
+    }
+}
