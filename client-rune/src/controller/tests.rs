@@ -6006,6 +6006,68 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
 }
 
 #[test]
+fn connecting_moves_nothing_a_saved_start_already_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = pref_scope("owner-a", "primary-a");
+    prepare_snapshot_profile(dir.path(), &scope);
+    let mut prev = State {
+        language: genmubot_client_core::i18n::current().to_owned(),
+        boot: json!({"owner": "owner-a", "primary": "primary-a"}),
+        bots: vec![json!({"id": "alpha", "name": "Alpha"})],
+        islands: vec![json!({"id": "i1", "name": "Mail", "kind": "mail"})],
+        selected: Some("alpha".into()),
+        font_size: 17.0,
+        composer_height: Some(120.0),
+        avatars_bot: false,
+        folded_groups: ["g1".to_owned()].into_iter().collect(),
+        ..State::default()
+    };
+    prev.ui_size += crate::model::UI_SIZE_STEP;
+    prev.usage.wide = !prev.usage.wide;
+    prev.chat_side_saved.open = true;
+    prev.chat_side_saved.size[0] = 444.0;
+    prev.composer = TextEdit::new("Unsent");
+    let settings = saved(&prev);
+    genmubot_client_core::Preferences::load(Some(dir.path()))
+        .unwrap()
+        .save_snapshot(&scope, &settings)
+        .unwrap();
+    assert!(crate::snapshot::save(dir.path(), &prev, &scope));
+    forget_snapshot_language(dir.path());
+
+    let (mut state, _commands, events) = connected();
+    state.onboarding = crate::onboarding::Onboarding::desktop();
+    let bridge = state.bridge.as_mut().unwrap();
+    bridge.profile = Some(dir.path().to_path_buf());
+    bridge.session = None;
+    bridge.workbench = None;
+    bridge.preferences_loaded = false;
+    state.language = prev.language.clone();
+    restore_snapshot(&mut state, dir.path());
+    assert!(state.drafts.is_empty());
+    let mut layout = settings.clone();
+    layout["drafts"] = json!({});
+    assert_eq!(saved(&state), layout);
+    // The panel beside the chat is there from the first measured frame, not after the Bots.
+    state.popouts.width.set(Some(1600.0));
+    crate::view::remember_chat_side(&mut state);
+    assert!(state.chat_side);
+    assert_eq!(state.chat_side_width, 444.0);
+
+    events.send(Event::Connected(5)).unwrap();
+    events
+        .send(prefs_ev(5, "owner-a", "primary-a", settings.clone()))
+        .unwrap();
+    poll_once(&mut state);
+    assert!(state.snapshot_preview && state.chat_side);
+    assert_eq!(saved(&state)["drafts"]["alpha"], "Unsent");
+    let mut after = saved(&state);
+    after["drafts"] = json!({});
+    layout["chatSide"] = after["chatSide"].clone();
+    assert_eq!(after, layout);
+}
+
+#[test]
 fn cold_start_snapshot_wipes_on_scope_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let scope = pref_scope("owner-a", "primary-a");
@@ -6343,4 +6405,180 @@ fn optimistic_send_clears_composer_immediately_and_restores_all_draft_state_on_f
         Some(&reply_quote)
     );
     assert_eq!(state.error.as_deref(), Some("HTTP 502 Bad Gateway"));
+}
+
+#[test]
+fn follow_entry_uses_select_bot_in_and_normalizes_chat_only_private_thread_on_prepare() {
+    let (mut state, receive, events) = connected();
+    state.ready = true;
+    state.bots = vec![
+        json!({"id": "alpha", "name": "Alpha"}),
+        json!({"id": "team-bot", "name": "TeamBot", "team": {"role": "member"}}),
+    ];
+    state.selected = Some("alpha".into());
+    state
+        .drafts
+        .insert("team-bot".into(), "saved private draft".into());
+    state
+        .thread_of
+        .insert("team-bot".into(), "u-alice-old-tab".into());
+    while receive.try_recv().is_ok() {}
+
+    state.follow_entry(
+        &crate::model::SearchHit {
+            entry_id: 88,
+            bot_id: "team-bot".into(),
+            text: "Found answer".into(),
+            from: "bot".into(),
+            thread: Some("u-alice".into()),
+        },
+        None,
+    );
+    let select_actions: Vec<_> = state
+        .actions
+        .iter()
+        .map(|a| match a {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        })
+        .filter(|a| matches!(a, Action::SelectBot(..) | Action::SelectThread(..)))
+        .collect();
+    assert_eq!(
+        select_actions.len(),
+        1,
+        "switching bots in follow_entry must dispatch only SelectBot, not SelectBot + SelectThread"
+    );
+    assert!(matches!(
+        select_actions[0],
+        Action::SelectBot(id, thread, _)
+            if id == "team-bot" && thread.as_deref() == Some("u-alice")
+    ));
+    poll_once(&mut state);
+
+    let view = state.chat_view;
+    events
+        .send(Event::ChatPrepared {
+            view,
+            bot: "team-bot".into(),
+            thread: Some("u-alice".into()),
+            prepared: prepared_fixture(json!({
+                "bot_id": "team-bot",
+                "private_thread": "u-alice",
+                "threads": [],
+                "entries": [
+                    {"id": 87, "task_id": "t88", "kind": "user_message", "content": "Question"},
+                    {"id": 88, "task_id": "t88", "kind": "task_event", "event": {"kind": "output", "data": {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "id": "a88", "text": "Found answer"}
+                    }}}
+                ]
+            })),
+        })
+        .unwrap();
+    poll_once(&mut state);
+
+    assert_eq!(state.selected.as_deref(), Some("team-bot"));
+    assert_eq!(state.thread, None);
+    assert!(!state.recovering_main_chat);
+    assert_eq!(state.draft_key(), "team-bot");
+    assert_eq!(state.composer.text, "saved private draft");
+    assert!(state.search.location.is_none());
+    assert_eq!(state.search.highlight.map(|(id, _)| id), Some(88));
+}
+
+#[test]
+fn turn_edit_stashes_and_restores_draft_attachments_and_repos_and_preserves_focus() {
+    let (mut state, receive, events) = connected();
+    state.ready = true;
+    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    state.selected = Some("alpha".into());
+    state.attachment_ready.insert("alpha".into());
+
+    let scope = state.composition_scope().unwrap();
+    let orig_snap = crate::composition::DraftBook::default()
+        .capture(scope, "Original prompt", &[])
+        .unwrap();
+    state.retry_sources.insert("turn-1".into(), orig_snap);
+
+    state.draft_attachments.insert(
+        "alpha".into(),
+        vec![json!({"id": "att-next", "filename": "next-report.pdf"})],
+    );
+    state
+        .draft_repositories
+        .insert("alpha".into(), vec!["org/next-repo".into()]);
+    state.composer = TextEdit::new("Next unsent draft");
+    state.composer.focused = true;
+
+    // 1. Entering turn edit stashes attachments & repos and preserves focus.
+    state.begin_edit_turn("turn-1");
+    assert!(state.editing_current_turn());
+    assert_eq!(state.composer.text, "Original prompt");
+    assert!(state.composer.focused);
+    assert!(state.selected_attachments().is_empty());
+    assert!(state.selected_repositories().is_empty());
+
+    // 2. Cancelling turn edit restores draft text, attachments, repos, and focus.
+    state.cancel_edit_turn();
+    assert!(!state.editing_current_turn());
+    assert_eq!(state.composer.text, "Next unsent draft");
+    assert!(state.composer.focused);
+    assert_eq!(state.selected_attachments().len(), 1);
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
+
+    // 3. Re-enter turn edit and submit: edited turn sends without staged attachments/repos,
+    //    and next-message draft attachments/repos are immediately restored.
+    while receive.try_recv().is_ok() {}
+    state.begin_edit_turn("turn-1");
+    state.composer = TextEdit::new("Revised prompt");
+    state.composer.focused = true;
+    state.queue_send();
+    poll_once(&mut state);
+
+    let sent_op = receive
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            Command::Send {
+                operation,
+                attachment_ids,
+                snapshot,
+                ..
+            } => {
+                assert!(
+                    attachment_ids.is_empty(),
+                    "staged next-message attachments must not leak into edited turn"
+                );
+                assert_eq!(snapshot.replaces.as_deref(), Some("turn-1"));
+                assert!(
+                    !snapshot.original_text.contains("org/next-repo"),
+                    "staged next-message repositories must not leak into edited turn"
+                );
+                Some(operation)
+            }
+            _ => None,
+        })
+        .expect("dispatched edited turn Command::Send");
+
+    assert!(!state.editing_current_turn());
+    assert_eq!(state.composer.text, "Next unsent draft");
+    assert_eq!(state.selected_attachments().len(), 1);
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
+
+    // 4. Even if the send fails and rolls back into turn-edit mode, stashed media stays isolated.
+    events
+        .send(Event::Finished {
+            operation: sent_op,
+            reply: Err("HTTP 503".into()),
+        })
+        .unwrap();
+    poll_once(&mut state);
+    assert!(state.editing_current_turn());
+    assert_eq!(state.composer.text, "Revised prompt");
+    assert!(state.selected_attachments().is_empty());
+    assert!(state.selected_repositories().is_empty());
+    state.cancel_edit_turn();
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
 }

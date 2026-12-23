@@ -177,6 +177,9 @@ pub(crate) struct StartupSnapshot {
     pub thread: Option<String>,
     pub threads: Vec<Value>,
     pub messages: Vec<Value>,
+    /// The workbench settings, so text sizes and the dock stand as they will once connected.
+    #[serde(default)]
+    pub preferences: Value,
 }
 
 pub(crate) fn snapshot_path(profile: &Path) -> PathBuf {
@@ -616,6 +619,7 @@ fn sanitize_snapshot_in_place(snap: &mut StartupSnapshot) {
     snap.islands = snap.islands.iter().filter_map(sanitize_island).collect();
     snap.threads = snap.threads.iter().filter_map(sanitize_thread).collect();
     snap.messages = sanitize_messages(&snap.messages);
+    snap.preferences = genmubot_client_core::workbench_preferences(&snap.preferences);
 }
 
 fn build_snapshot(state: &State, scope: &PreferenceScope, now: u64) -> StartupSnapshot {
@@ -637,6 +641,7 @@ fn build_snapshot(state: &State, scope: &PreferenceScope, now: u64) -> StartupSn
         thread: state.thread.clone(),
         threads: state.threads.iter().filter_map(sanitize_thread).collect(),
         messages: sanitize_messages(&state.messages),
+        preferences: crate::controller::shared_preferences(state),
     }
 }
 
@@ -733,6 +738,9 @@ pub(crate) fn fingerprint(state: &State, scope: &PreferenceScope) -> u64 {
         msg["role"].as_str().hash(&mut h);
         msg["text"].as_str().hash(&mut h);
     }
+    crate::controller::shared_preferences(state)
+        .to_string()
+        .hash(&mut h);
     h.finish()
 }
 

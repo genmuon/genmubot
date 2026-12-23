@@ -726,8 +726,7 @@ fn nav_identity(s: &State, k: &Kit, bot: &Value) -> El {
             .color(k.c.text_base)
             .min_w(0.0)
             .wrap_anywhere()
-            .max_lines(2)
-            .truncate(),
+            .max_lines(2),
     );
     if bot["main"] == true {
         meta =

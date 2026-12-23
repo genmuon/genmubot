@@ -19,26 +19,14 @@ def valid_notes(before, after, version):
     new = json.loads(after)
     if after != (json.dumps(new, ensure_ascii=False, indent=2) + "\n").encode():
         return False
-    old_summaries = dict(old.pop("summaries", {}))
-    new_summaries = dict(new.pop("summaries", {}))
     if (
         version in old
         or version in old["dates"]
-        or version in old_summaries
         or new.get("next") != []
-        or "next" in new_summaries
     ):
         return False
     day = new["dates"].pop(version)
     if date.fromisoformat(day).isoformat() != day:
-        return False
-    summary = new_summaries.pop(version, None)
-    pending_summary = old_summaries.pop("next", None)
-    if (
-        not bump.valid_summary(summary)
-        or (pending_summary is not None and pending_summary != summary)
-        or old_summaries != new_summaries
-    ):
         return False
     lines = new.pop(version)
     old.pop("quiet", None)

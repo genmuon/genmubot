@@ -132,7 +132,7 @@ pub(crate) struct Cards {
     widget_menu: Option<(String, String)>,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
-    pub(super) width: std::cell::Cell<Option<f32>>,
+    pub(crate) width: std::cell::Cell<Option<f32>>,
 }
 
 struct Host {
@@ -140,7 +140,6 @@ struct Host {
     window: WindowHandle,
     owner: Option<WindowHandle>,
     full: bool,
-    active: bool,
     over_main: bool,
 }
 
@@ -201,17 +200,13 @@ impl Cards {
             .find(|h| Some(h.window.key()) == key)
     }
 
-    /// Independent cards can sit beside the conversation or on a second display.
+    /// Independent cards can sit beside the conversation or on a second display. Whether one has
+    /// the keyboard does not matter: an app that starts behind others shows its card too.
     pub(super) fn shades_main(&self) -> bool {
         [self.panel.as_ref(), self.stage.as_ref()]
             .into_iter()
             .flatten()
-            .any(|h| {
-                h.owner.is_none()
-                    && h.over_main
-                    && !h.window.is_closed()
-                    && (h.active || self.child(Some(h.window.key())).is_some())
-            })
+            .any(|h| h.owner.is_none() && h.over_main && !h.window.is_closed())
     }
 
     pub(super) fn child(&self, key: Option<&str>) -> Option<&WindowHandle> {
@@ -228,7 +223,7 @@ impl Cards {
 }
 
 fn overlaps_main(card: Option<rune::WindowPlacement>, main: Option<rune::WindowPlacement>) -> bool {
-    // Some compositors do not expose positions. Focus still gates the dimmer there.
+    // Some compositors do not expose positions.
     let (Some(card), Some(main)) = (card, main) else {
         return true;
     };
@@ -244,12 +239,11 @@ fn overlaps_main(card: Option<rune::WindowPlacement>, main: Option<rune::WindowP
 
 /// Keep a child in front of its own parent without pinning it above unrelated apps.
 fn focused(s: &mut State, active: bool, tx: &mut Tx) {
-    if let Some(host) = s.popouts.by_key_mut(tx.window_key()) {
-        host.active = active;
-        if active && host.owner.is_none() {
-            host.over_main =
-                overlaps_main(host.window.placement(), crate::desktop::main_placement());
-        }
+    if active
+        && let Some(host) = s.popouts.by_key_mut(tx.window_key())
+        && host.owner.is_none()
+    {
+        host.over_main = overlaps_main(host.window.placement(), crate::desktop::main_placement());
     }
     if !active {
         dismiss_window_menu(s, tx.window_key());
@@ -263,6 +257,16 @@ fn focused(s: &mut State, active: bool, tx: &mut Tx) {
         if let Some(dialog) = s.popouts.child(Some(child.key())) {
             dialog.raise();
         }
+    }
+}
+
+/// The release notes keep the workbench waiting, so a click on it brings them back in front.
+pub(crate) fn main_focused(s: &State) {
+    if update::news_visible(s)
+        && let Some(host) = &s.popouts.panel
+        && host.owner.is_none()
+    {
+        host.window.focus();
     }
 }
 
@@ -339,7 +343,6 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
     }
     // Sample native bounds only on focus or movement, never in the paint loop.
     if let Some(host) = s.popouts.by_key_mut(tx.window_key())
-        && host.active
         && host.owner.is_none()
     {
         let overlap = overlaps_main(Some(frame), crate::desktop::main_placement());
@@ -782,6 +785,7 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
                 owner.focus();
             }
         });
+    let mut frame = None;
     if let Some(anchor) = anchor {
         let scale = anchor.scale;
         let (aw, ah) = anchor.logical_content_size();
@@ -806,12 +810,15 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
                 bounds,
             )
         });
-        spec = spec.window_placement(rune::WindowPlacement {
+        let placement = rune::WindowPlacement {
             position,
+            content_position: position,
             content_size,
             scale,
             ..Default::default()
-        });
+        };
+        frame = Some(placement);
+        spec = spec.window_placement(placement);
     }
     Host {
         // Keep the original size key even when the next page has a different width.
@@ -822,8 +829,7 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         window: tx.open_shared_window(spec),
         owner: owner.cloned(),
         full: false,
-        active: false,
-        over_main: false,
+        over_main: overlaps_main(frame, crate::desktop::main_placement()),
     }
 }
 
@@ -1365,6 +1371,33 @@ mod tests {
         rt.with_window(&key, escape).unwrap();
         rt.frame(0.);
         assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("popout-shade").is_none());
+    }
+
+    #[test]
+    fn release_notes_soften_the_workbench_before_any_click() {
+        let mut rt = runtime(|s| {
+            s.release_notes = Some((
+                "1.0.0".into(),
+                vec![serde_json::json!({"zh":"一","ja":"一","en":"One"})],
+            ));
+        });
+        let key = check(&mut rt, "release-notes-ack");
+        // The updater starts the app behind whatever is in front: no window has the keyboard.
+        rt.window_focus(false);
+        rt.with_window(&key, |w| {
+            w.window_focus(false);
+            w.frame(0.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.find("popout-shade").is_some());
+        rt.window_focus(true);
+        rt.frame(0.);
+        assert!(rt.find("popout-shade").is_some());
+        rt.update(|s, _| s.release_notes = None);
+        rt.frame(0.);
+        rt.frame(0.);
         assert!(rt.find("popout-shade").is_none());
     }
 

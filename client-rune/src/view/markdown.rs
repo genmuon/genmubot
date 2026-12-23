@@ -476,8 +476,8 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
         return source.into();
     }
     let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
-    let mark = |label: &str| -> String {
-        label
+    let superscript = |digits: &str| -> String {
+        digits
             .chars()
             .map(|c| match c.to_digit(10) {
                 Some(n) => ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][n as usize],
@@ -485,7 +485,39 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
             })
             .collect()
     };
-    let mut out = source.to_owned();
+    let is_digits = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
+    let mut used_numbers = std::collections::HashSet::<usize>::new();
+    for event in Parser::new_ext(source, options) {
+        match event {
+            Event::FootnoteReference(label) | Event::Start(Tag::FootnoteDefinition(label))
+                if is_digits(&label) =>
+            {
+                if let Ok(n) = label.parse::<usize>() {
+                    used_numbers.insert(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut assigned = HashMap::<String, String>::new();
+    let mut next_number = 1usize;
+    let mut mark = |label: &str| -> String {
+        if is_digits(label) {
+            return superscript(label);
+        }
+        let key = label.to_lowercase();
+        if let Some(existing) = assigned.get(&key) {
+            return existing.clone();
+        }
+        while used_numbers.contains(&next_number) {
+            next_number += 1;
+        }
+        let shown = superscript(&next_number.to_string());
+        used_numbers.insert(next_number);
+        next_number += 1;
+        assigned.insert(key, shown.clone());
+        shown
+    };
     let said: Vec<_> = Parser::new_ext(source, options)
         .into_offset_iter()
         .filter_map(|(event, range)| match event {
@@ -498,6 +530,10 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
             _ => None,
         })
         .collect();
+    if said.is_empty() {
+        return source.into();
+    }
+    let mut out = source.to_owned();
     for (range, words) in said.into_iter().rev() {
         out.replace_range(range, &words);
     }
@@ -642,6 +678,30 @@ pub(super) fn reply(
     cat_actions: bool,
     message_key: Option<&str>,
 ) -> El {
+    reply_with_card(
+        s,
+        source,
+        streaming,
+        k,
+        from,
+        cat_actions,
+        message_key.map(|key| (key, None)),
+    )
+}
+
+pub(super) fn reply_with_card(
+    s: &State,
+    source: &str,
+    streaming: bool,
+    k: &Kit,
+    from: Option<&str>,
+    cat_actions: bool,
+    target: Option<(&str, Option<usize>)>,
+) -> El {
+    let (message_key, highlighted_card) = match target {
+        Some((key, card)) => (Some(key), card),
+        None => (None, None),
+    };
     draw(
         s,
         source,
@@ -652,6 +712,7 @@ pub(super) fn reply(
             from,
             cat_actions,
             message_key,
+            highlighted_card,
         },
     )
 }
@@ -832,18 +893,102 @@ const APP_HOSTS: &[(&str, &str)] = &[
     ("mail.google.com", "gmail"),
 ];
 
+fn is_table_line_at(source: &str, offset: usize) -> bool {
+    let start = source[..offset.min(source.len())]
+        .rfind('\n')
+        .map_or(0, |idx| idx + 1);
+    let end = source[start..]
+        .find('\n')
+        .map_or(source.len(), |len| start + len);
+    let trimmed = source[start..end].trim();
+    let trimmed = trimmed.strip_prefix('>').map_or(trimmed, str::trim_start);
+    trimmed.starts_with('|') && trimmed[1..].contains('|')
+}
+
+fn has_bare_url_in_text(text: &str, url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(url) {
+        let start = from + pos;
+        let end = start + url.len();
+        let after = text[end..].chars().next();
+        let exact_end = after.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '。' | '，' | '、' | '）'
+                )
+        });
+        if exact_end {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// The mark a reply's link wears as a chip: what kind of file it opens, or whose page it is.
 /// `None` stays an ordinary link: any other page, and an address written out in full.
 fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
     use super::panels::icons as panel;
-    let written = [format!("]({url}"), format!("](<{url}")];
-    let mut named = source
-        .lines()
-        .filter(|line| written.iter().any(|link| line.contains(link)))
-        .peekable();
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+    if !source.contains(']') {
+        return None;
+    }
     // Known limit: Rune sizes a table's columns without a chip's padding, so a chip there
-    // would break inside its name. Links in a table stay as they were.
-    if named.peek().is_none() || named.any(|line| line.contains('|')) {
+    // would break inside its name. Links in a table stay as they were, and a link whose visible
+    // span text equals the raw URL itself keeps its own words instead of wearing a chip.
+    let mut in_table = 0usize;
+    let mut link_depth = 0usize;
+    let mut target_link: Option<(LinkType, String)> = None;
+    let mut has_named = false;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(_)) => in_table += 1,
+            Event::End(TagEnd::Table) => in_table = in_table.saturating_sub(1),
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                link_depth += 1;
+                if dest_url.as_ref() == url {
+                    if in_table > 0 || is_table_line_at(source, range.start) {
+                        return None;
+                    }
+                    target_link = Some((link_type, String::new()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+                if let Some((link_type, label)) = target_link.take() {
+                    let clean = label.trim();
+                    if matches!(link_type, LinkType::Autolink | LinkType::Email)
+                        || clean == url
+                        || clean.trim_matches(['<', '>']) == url
+                    {
+                        return None;
+                    }
+                    if !clean.is_empty() {
+                        has_named = true;
+                    }
+                }
+            }
+            Event::Text(part) | Event::Code(part) => {
+                if let Some((_, label)) = target_link.as_mut() {
+                    for ch in part.chars().filter(|&c| c != '\u{200b}') {
+                        label.push(ch);
+                    }
+                } else if link_depth == 0 && has_bare_url_in_text(&part, url) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_named {
         return None;
     }
     if ["genmubot-space:", super::COMPANY_LINK]
@@ -914,6 +1059,7 @@ enum Prose<'a> {
         from: Option<&'a str>,
         cat_actions: bool,
         message_key: Option<&'a str>,
+        highlighted_card: Option<usize>,
     },
 }
 
@@ -980,13 +1126,14 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
 }
 
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
-    let (reply, from, cat_actions, message_key) = match prose {
+    let (reply, from, cat_actions, message_key, highlighted_card) = match prose {
         Prose::Reply {
             from,
             cat_actions,
             message_key,
-        } => (true, from, cat_actions, message_key),
-        Prose::Plain | Prose::Typed => (false, None, false, None),
+            highlighted_card,
+        } => (true, from, cat_actions, message_key, highlighted_card),
+        Prose::Plain | Prose::Typed => (false, None, false, None, None),
     };
     let style = style(size, k, reply);
     let style_hash = {
@@ -1150,7 +1297,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         md.link_pill(move |url| {
                             link_mark(url, &source).map(|mark| (chip.icon(mark), None))
                         })
-                        .link_pill_key(style_hash)
+                        .link_pill_key((style_hash, *source_hash))
                     } else {
                         md
                     };
@@ -1211,14 +1358,20 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     ordinal,
                 );
                 card_ordinal += 1;
-                if let Some(card) =
-                    super::widget::reply_card(s, k, code.source(), streaming, &id, from)
-                {
+                if let Some(card) = super::widget::reply_card_highlighted(
+                    s,
+                    k,
+                    code.source(),
+                    streaming,
+                    &id,
+                    from,
+                    highlighted_card == Some(ordinal),
+                ) {
                     card.key(format!("reply-card-{ordinal}"))
                 } else if streaming {
                     el()
                 } else if s.developer {
-                    code.markdown(s, k, message_key, streaming)
+                    code.markdown(s, k, message_key, streaming, room)
                 } else {
                     // The card's own summary or title, and always that it is missing.
                     let said = genmubot_widget::reply::fallback(code.source());
@@ -1236,7 +1389,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             }
             // A fence whose first line is still arriving is not yet a code block, or a card.
             Segment::Code(code) if streaming && code.source().is_empty() => el(),
-            Segment::Code(code) => code.markdown(s, k, message_key, streaming),
+            Segment::Code(code) => code.markdown(s, k, message_key, streaming, room),
         });
     }
     body
@@ -1593,8 +1746,10 @@ mod tests {
     fn markdown_code_block_wires_wrap_and_collapse_state() {
         use rune::{Env, Runtime};
 
+        let initial = State::default();
+        initial.widgets.reply_room.set(160.0);
         let mut rt = Runtime::new(
-            State::default(),
+            initial,
             |s, _| {
                 let long_code = (1..=24)
                     .map(|i| format!("println!(\"line {i}\");"))
@@ -1867,6 +2022,106 @@ mod tests {
             let _ = reply(&state, &md, true, &kit, None, false, None);
         }
         assert_eq!(markdown_render_misses(), after_first + 5);
+    }
+
+    #[test]
+    fn named_footnotes_pipe_prose_chips_raw_url_spans_and_said_vs_reply_room_work() {
+        use rune::{Env, Runtime};
+
+        // Non-digit footnotes map to sequential superscripts without fusing into prose.
+        assert_eq!(
+            with_plain_notes(
+                "增长 20%[^source]，另见[^note]与[^source]。\n\n[^source]: 财报。\n[^note]: 附录。"
+            ),
+            "增长 20%¹，另见²与¹。\n\n\n¹ 财报。\n\n² 附录。"
+        );
+        assert_eq!(
+            with_plain_notes("第一项[^1]与补充[^extra]。\n\n[^1]: 一。\n[^extra]: 二。"),
+            "第一项¹与补充²。\n\n\n¹ 一。\n\n² 二。"
+        );
+
+        // Prose containing `|` still gets link chips, whereas actual tables and raw-URL labels do not.
+        let file = super::super::panels::icons::FILE_TEXT.name;
+        assert_eq!(
+            link_mark(
+                "src/main.rs:12",
+                "Run `cat a | wc -l` or A | B in [main.rs](src/main.rs:12)."
+            )
+            .map(|i| i.name),
+            Some(file)
+        );
+        assert_eq!(
+            link_mark(
+                "https://github.com/o/r/pull/12",
+                "Status: pass | fail — see [PR #12](https://github.com/o/r/pull/12)"
+            )
+            .map(|i| i.name),
+            Some("github")
+        );
+        assert!(
+            link_mark(
+                "https://github.com/o/r/pull/12",
+                "See [https://github.com/o/r/pull/12](https://github.com/o/r/pull/12)"
+            )
+            .is_none()
+        );
+        assert!(link_mark("outputs/plan.md", "See [outputs/plan.md](outputs/plan.md)").is_none());
+        assert!(
+            link_mark(
+                "outputs/plan.md",
+                "Name | File\n--- | ---\nApp | [plan](outputs/plan.md)"
+            )
+            .is_none()
+        );
+
+        // `said` passes the narrower user bubble width (`said_room`), while `reply` passes `reply_room`.
+        let k = crate::theme::kit(false);
+        let cell = rune::text::measure("0", &[], super::super::code_block::mono(&k), None).0;
+        let mut s = State::default();
+        s.widgets.reply_room.set(500.0);
+        let user_room = super::super::timeline::said_room(&s);
+        assert!(user_room > 100.0 && user_room < 500.0);
+        let mid_cells = (((user_room - 20.0 + 480.0) * 0.5) / cell).round() as usize;
+        let snippet = format!("```rust\n{}\n```", "x".repeat(mid_cells));
+
+        s.composer.text = snippet.clone();
+
+        let mut user_rt = Runtime::new(
+            s,
+            |s, _| said(s, &s.composer.text, &crate::theme::kit(false)),
+            (600.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        user_rt.frame(0.0);
+        assert!(
+            user_rt.find("code-wrap-0").is_some(),
+            "line wider than said_room should offer wrap in user bubble"
+        );
+
+        let mut bot_state = State::default();
+        bot_state.widgets.reply_room.set(500.0);
+        bot_state.composer.text = snippet;
+        let mut bot_rt = Runtime::new(
+            bot_state,
+            |s, _| {
+                reply(
+                    s,
+                    &s.composer.text,
+                    false,
+                    &crate::theme::kit(false),
+                    None,
+                    false,
+                    None,
+                )
+            },
+            (600.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        bot_rt.frame(0.0);
+        assert!(
+            bot_rt.find("code-wrap-0").is_none(),
+            "same line fitting inside reply_room should not offer wrap in bot reply"
+        );
     }
 
     proptest::proptest! {

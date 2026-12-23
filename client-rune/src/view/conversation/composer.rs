@@ -777,6 +777,30 @@ pub(super) fn offline_trouble(s: &State) -> Option<String> {
     }
 }
 
+/// The column the composer stands in, with its margins.
+pub(super) fn composer_column(s: &State, narrow: bool, pad_left: f32) -> El {
+    col()
+        .w_full()
+        .max_w(chat_column(s))
+        .self_center()
+        .pl(if narrow { 2.0 } else { pad_left })
+        .pr(if narrow {
+            2.0
+        } else {
+            20.0 + super::timeline::owner_gutter(s)
+        })
+}
+
+/// A line in that column exactly as wide as the composer: what pops up above it stays over it.
+pub(super) fn over_composer(narrow: bool) -> El {
+    let line = row().w_full().min_w(0.0);
+    if narrow {
+        line
+    } else {
+        line.max_w(super::timeline::REPLY_WIDTH)
+    }
+}
+
 pub(super) fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
     let rendered = rune::memo::layout_size("composer-input").map_or(lowest, |size| size[1]);
     let zoom = crate::theme::zoom(s);
@@ -1520,17 +1544,8 @@ pub(super) fn composer(
         )
         .children(settings);
     s.motion.mark_mounted_anchor("composer");
-    let mut zone = col()
+    let mut zone = composer_column(s, narrow, pad_left)
         .key("composer-zone")
-        .w_full()
-        .max_w(chat_column(s))
-        .self_center()
-        .pl(if narrow { 2.0 } else { pad_left })
-        .pr(if narrow {
-            2.0
-        } else {
-            20.0 + super::timeline::owner_gutter(s)
-        })
         .pb(4.0);
     if execution_unavailable {
         zone = zone.child(
@@ -1583,9 +1598,11 @@ pub(super) fn composer(
     }
     if let Some(notice) = &s.notice {
         zone = zone.child(
-            super::parts::toast_plain(k, "notice-toast", notice, |s| s.notice = None)
-                .self_center()
-                .mb(6.0),
+            over_composer(narrow).justify_center().mb(6.0).child(
+                super::parts::toast_plain(k, "notice-toast", notice, |s| s.notice = None)
+                    .shrink()
+                    .min_w(0.0),
+            ),
         );
     }
     // Keep the chat toast until a settings page renders the same error, or the offline bar /
@@ -1601,9 +1618,11 @@ pub(super) fn composer(
         && !shown_in_attachment_banner(error)
     {
         zone = zone.child(
-            super::parts::problem_toast(s, k, "error-toast", error, |s| s.error = None)
-                .self_center()
-                .mb(6.0),
+            over_composer(narrow).justify_center().mb(6.0).child(
+                super::parts::problem_toast(s, k, "error-toast", error, |s| s.error = None)
+                    .shrink()
+                    .min_w(0.0),
+            ),
         );
     }
     if let Some(menu) = mentions::menu(s, k).or_else(|| mentions::slash_menu(s, k)) {
