@@ -290,7 +290,7 @@ impl CodeBlock {
             k.c.text_base.alpha(0.05)
         };
         let mono = mono(k);
-        let ink = if clay { k.c.text_accent } else { k.c.text_weak };
+        let ink = k.c.text_weak;
         let copied = self.source.clone();
         let done = self.copied;
         let line_count = self.lines;
@@ -398,7 +398,7 @@ impl CodeBlock {
                             },
                             16.0,
                         )
-                        .color(ink),
+                        .color(k.c.icon_base),
                     )
                     .child(
                         text(tr(if done { "已复制" } else { "复制" }))

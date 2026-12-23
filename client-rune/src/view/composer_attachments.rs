@@ -489,7 +489,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                 .gap(4.0)
                 .center_y()
                 .radius(crate::theme::radius::MD)
-                .child(rune::icon(&icons::GITHUB, 14.0).color(k.c.text_base))
+                .child(rune::icon(&icons::GITHUB, 14.0).color(k.c.icon_base))
                 .child(
                     text(name)
                         .font(font(k, 12.0, 500.0))
@@ -665,7 +665,7 @@ fn chip(
             .shrink()
             .gap(4.0)
             .center_y()
-            .child(rune::icon(&panels::icons::FILE_TEXT, 14.0).color(k.c.text_muted))
+            .child(rune::icon(&panels::icons::FILE_TEXT, 14.0).color(k.c.icon_base))
             .child(
                 text(name)
                     .font(font(k, 12.0, 400.0))

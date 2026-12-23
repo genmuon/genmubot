@@ -970,7 +970,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(
                     rune::icon(&icons::CIRCLE_ALERT, 14.0)
-                        .color(k.c.text_muted)
+                        .color(k.c.icon_base)
                         .a11y_hidden(),
                 )
                 .child(

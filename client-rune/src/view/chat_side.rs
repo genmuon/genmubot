@@ -705,7 +705,7 @@ fn named(
             glyph,
             16.0,
             1.8,
-            [k.c.text_muted, k.c.text_accent],
+            [k.c.icon_base, k.c.text_accent],
             false,
         ))
         .child(
@@ -910,7 +910,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                     &icons::BOOKMARK,
                     16.0,
                     1.8,
-                    [k.c.text_muted, k.c.text_accent],
+                    [k.c.icon_base, k.c.text_accent],
                     false,
                 ))
                 .child(
@@ -1047,7 +1047,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         }
         avatars = avatars.child(icons_row).child(
             rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(k.c.text_muted)
+                .color(k.c.icon_base)
                 .a11y_hidden(),
         );
         body = body.child(crate::theme::card(k).child(avatars));

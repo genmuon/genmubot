@@ -2015,33 +2015,33 @@ fn complete_ui_snapshot_saves_scoped_navigation_and_only_patches_the_primary_del
 }
 
 #[test]
-fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_keys() {
+fn first_frame_theme_edits_reach_the_primary_but_legacy_servers_keep_their_keys() {
     for supported in [true, false] {
         let owner = Owner::new();
         let session = owner.api.session().unwrap();
         let scope = pref_scope("owner", "mac");
         let reply = |id: &str| {
-            let mut response = json!({"preferences":{"glassColors":["#609090"]}});
+            let mut response = json!({"preferences":{"glassTint":40.0}});
             if supported {
-                response["flowPalette"] = json!(id);
+                response["colourTheme"] = json!(id);
             }
             response
         };
-        let mut responses = vec![(200, reply("auto"))];
+        let mut responses = vec![(200, reply("teal"))];
         if supported {
             responses.push((200, reply("ocean")));
         }
         let script = scripted(&owner, responses);
         let mut ctx = PrefsCtx::new(owner.api.clone(), owner.api.desktop_preferences().unwrap());
         let mut state = crate::model::State {
-            glass_colors: vec!["#112233".into()],
+            glass_tint: 75.0,
             ..Default::default()
         };
-        // Restore the primary before the first save, just as an untouched glass row does.
+        // Restore the primary before the first save, just as an untouched slider does.
         let mut restored = ctx.shared.clone();
-        restored["flowPalette"] = json!("ocean");
+        restored["colourTheme"] = json!("ocean");
         super::super::apply_preferences(&mut state, session, restored);
-        assert_eq!(state.glass_colors, ["#609090"]);
+        assert_eq!(state.glass_tint, 40.0);
         let mut pending = None;
         stage_preferences(
             &mut pending,
@@ -2055,12 +2055,12 @@ fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_key
         ctx.save(session, &scope, value).unwrap();
         let requests = script.join().unwrap();
         if supported {
-            assert_eq!(requests[1].body, json!({"flowPalette":"ocean"}));
-            assert_eq!(ctx.shared["flowPalette"], "ocean");
+            assert_eq!(requests[1].body, json!({"colourTheme":"ocean"}));
+            assert_eq!(ctx.shared["colourTheme"], "ocean");
         } else {
             assert!(owner.listener.accept().is_err());
         }
-        assert_eq!(ctx.reload().local_flow_palette(&scope), Some("ocean"));
+        assert_eq!(ctx.reload().local_colour_theme(&scope), Some("ocean"));
     }
 }
 
@@ -2069,14 +2069,10 @@ fn first_frame_carries_only_the_edited_appearance_values_to_the_primary() {
     let owner = Owner::new();
     let session = owner.api.session().unwrap();
     let scope = pref_scope("owner", "mac");
-    let mut ctx = PrefsCtx::new(
-        owner.api.clone(),
-        json!({"flowPalette":"auto","glassClay":"milk"}),
-    );
+    let mut ctx = PrefsCtx::new(owner.api.clone(), json!({"colourTheme":"pine"}));
     let state = crate::model::State {
         glass_mode: "solid".into(),
-        glass_solid: "#10175f".into(),
-        glass_clay: "milk".into(),
+        colour_theme: "pine".into(),
         glass_tint: 65.0,
         theme_mode: "light".into(),
         ..Default::default()
@@ -2091,38 +2087,36 @@ fn first_frame_carries_only_the_edited_appearance_values_to_the_primary() {
         Instant::now(),
     );
     let (_, value, _) = pending.unwrap();
-    let expected =
-        json!({"glassMode":"solid","glassSolid":"#10175f","glassTint":65.0,"themeMode":"light"});
+    let expected = json!({"glassMode":"solid","glassTint":65.0,"themeMode":"light"});
     assert_eq!(
         genmubot_client_core::workbench_preference_delta(ctx.baseline.as_ref(), &value),
         expected
     );
     let script = scripted(
         &owner,
-        vec![(200, json!({"preferences":expected,"flowPalette":"auto"}))],
+        vec![(200, json!({"preferences":expected,"colourTheme":"pine"}))],
     );
     ctx.save(session, &scope, value).unwrap();
     assert_eq!(script.join().unwrap()[0].body, expected);
 }
 
 #[test]
-fn glass_edits_never_send_the_cached_button_choice() {
+fn a_glass_edit_never_sends_the_cached_theme() {
     let owner = Owner::new();
     let session = owner.api.session().unwrap();
     let scope = pref_scope("owner", "mac");
     let mut state = crate::model::State {
-        flow_palette: "olive".into(),
+        colour_theme: "olive".into(),
         ..Default::default()
     };
     let mut ctx = PrefsCtx::new(
         owner.api.clone(),
         genmubot_client_core::workbench_preferences(&super::super::saved(&state)),
     );
-    // Another device has changed the button colour since this frame was loaded.
-    let reply =
-        json!({"preferences":{"glassColors":["#112233","#609090"]},"flowPalette":"mulberry"});
+    // Another device has changed the theme since this frame was loaded.
+    let reply = json!({"preferences":{"glassTint":65.0},"colourTheme":"mulberry"});
     let script = scripted(&owner, vec![(200, reply)]);
-    state.glass_colors = vec!["#112233".into(), "#609090".into()];
+    state.glass_tint = 65.0;
     let mut pending = None;
     stage_preferences(
         &mut pending,
@@ -2135,11 +2129,8 @@ fn glass_edits_never_send_the_cached_button_choice() {
     let (_, value, _) = pending.unwrap();
     ctx.save(session, &scope, value).unwrap();
     let requests = script.join().unwrap();
-    assert_eq!(
-        requests[0].body,
-        json!({"glassColors":["#112233","#609090"]})
-    );
-    assert_eq!(ctx.shared["flowPalette"], "mulberry");
+    assert_eq!(requests[0].body, json!({"glassTint":65.0}));
+    assert_eq!(ctx.shared["colourTheme"], "mulberry");
 }
 
 #[test]

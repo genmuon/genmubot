@@ -1561,7 +1561,7 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
     for size in [(320.0, 640.0), (1180.0, 800.0)] {
         let mut s = state();
         s.threads = vec![json!({"id":"saved","title":"本周计划"})];
-        s.glass_colors = vec!["#ff0055".into()];
+        s.colour_theme = "#ff0055".into();
         let mut rt = runtime(s, size);
         rt.tap_key("chat-side-toggle");
         if size.0 > 320.0 {
@@ -1582,15 +1582,15 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
         } else {
             assert_eq!(rect(&rt, "thread-saved")[3], menu::SHEET_ROW);
         }
-        for (mode, paper) in [
-            ("solid", "#dbe6f1"),
-            ("solid", "#272739"),
-            ("clay", "#272739"),
-            ("flow", "#272739"),
+        for (mode, theme) in [
+            ("solid", "ocean"),
+            ("solid", "graphite"),
+            ("clay", "graphite"),
+            ("flow", "graphite"),
         ] {
             rt.upd(|s| {
                 s.glass_mode = mode.into();
-                s.glass_solid = paper.into();
+                s.colour_theme = theme.into();
             });
             settle_rt(&mut rt);
             let check = |rt: &Runtime<State>| {
@@ -1631,7 +1631,7 @@ fn the_systems_contrast_and_transparency_settings_replace_the_glass_while_they_a
     use rune::render::KIND_EFFECT;
     for size in [(390.0, 844.0), (1180.0, 800.0)] {
         let mut s = state();
-        s.glass_colors = vec!["#ff0055".into()];
+        s.colour_theme = "#ff0055".into();
         s.backend_session = Some(7);
         s.bots[0]["background"] = json!("0123456789abcdef");
         let read = background::next_read(&mut s).unwrap();
@@ -1725,7 +1725,7 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
         let mut s = state();
         scene(&mut s);
         s.theme_mode = "dark".into();
-        s.glass_colors = vec!["#3a4fd1".into()];
+        s.colour_theme = "indigo".into();
         let mut rt = runtime(s, (1180.0, 800.0));
         let k = crate::theme::for_state(&rt.state);
         let accent = k.c.bg_accent.premul_srgb(1.0);
@@ -1778,7 +1778,7 @@ fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
         let mut s = state();
         scene(&mut s);
         s.theme_mode = "dark".into();
-        s.glass_colors = vec!["#3a4fd1".into()];
+        s.colour_theme = "indigo".into();
         let mut rt = runtime(s, (1900.0, 1000.0));
         act(&mut rt);
         for on in [false, true] {

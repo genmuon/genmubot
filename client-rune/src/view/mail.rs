@@ -456,7 +456,7 @@ fn file_mark(name: &str, k: &Kit) -> El {
     .and_then(crate::theme::parse);
     let mark = el().size(26.0, 30.0).a11y_hidden().child(
         rune::icon(&super::icons::FILE, FILE_MARK)
-            .color(hue.map_or(k.c.text_weak, |hue| hue.alpha(0.7)))
+            .color(hue.map_or(k.c.icon_base, |hue| hue.alpha(0.7)))
             .pin(Some(-2.0), Some(0.0), None, None),
     );
     let Some(hue) = hue else {
@@ -780,7 +780,7 @@ fn foot(s: &View<'_>, k: &Kit, width: f32) -> Option<El> {
 
 /// The letter being carried: a small chip under the pointer, above everything else.
 pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
-    let plain = |glyph| rune::icon(glyph, 15.0).color(k.c.text_accent);
+    let plain = |glyph| rune::icon(glyph, 15.0).color(k.c.icon_base);
     let ((point, subject), lead) = s
         .mail
         .drag_chip

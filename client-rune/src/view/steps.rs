@@ -53,7 +53,7 @@ pub(crate) fn token(
         rune::icon(icon, if docked { 14.0 } else { 16.0 }).color(if lit {
             k.c.submit_icon
         } else {
-            k.c.text_muted
+            k.c.icon_base
         }),
     )
 }

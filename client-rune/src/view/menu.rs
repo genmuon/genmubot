@@ -348,7 +348,9 @@ impl<S: 'static> Menu<S> {
                     } else {
                         k.c.text_accent
                     };
-                    let glyph = |g: &'static Icon| rune::icon(g, 16.0).color(ink).group_color(over);
+                    let glyph_ink = if danger { ink } else { k.c.icon_base };
+                    let glyph =
+                        |g: &'static Icon| rune::icon(g, 16.0).color(glyph_ink).group_color(over);
                     let stacked = stacks(k, cap, &label, &detail);
                     let height = item_height(row_height, &detail, stacked);
                     let line = item_line(
@@ -361,7 +363,7 @@ impl<S: 'static> Menu<S> {
                             if disabled {
                                 rune::icon(g, 16.0).color(ink)
                             } else {
-                                super::icons::hover_glyph(g, 16.0, 1.8, [ink, over], false)
+                                super::icons::hover_glyph(g, 16.0, 1.8, [glyph_ink, over], false)
                             }
                         })),
                         trailing.map(glyph),

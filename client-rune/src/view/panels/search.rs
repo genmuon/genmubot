@@ -904,7 +904,7 @@ fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> E
         row()
             .size(24.0, 24.0)
             .center()
-            .child(rune::icon(glyph, 16.0).color(k.c.text_weak))
+            .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
             .a11y_hidden()
     };
 
@@ -996,16 +996,16 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         Some(bot) if hit.kind != "shared_memory" => format!("{bot}\u{2003}{base_name}"),
         _ => base_name,
     };
-    let (glyph, tint) = match hit.kind.as_str() {
-        "skill" => (&icons::ZAP, k.c.text_accent),
-        "persona" => (&icons::USER, k.c.text_weak),
-        "shared_memory" => (&super::icons::USERS_GROUP, k.c.text_accent),
-        _ => (&super::icons::FILE_TEXT, k.c.text_weak),
+    let glyph = match hit.kind.as_str() {
+        "skill" => &icons::ZAP,
+        "persona" => &icons::USER,
+        "shared_memory" => &super::icons::USERS_GROUP,
+        _ => &super::icons::FILE_TEXT,
     };
     let lead = row()
         .size(24.0, 24.0)
         .center()
-        .child(rune::icon(glyph, 16.0).color(tint))
+        .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
         .a11y_hidden();
 
     let badge = row()

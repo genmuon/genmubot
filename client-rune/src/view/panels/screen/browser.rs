@@ -218,11 +218,7 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
             .radius(crate::theme::radius::SM)
             .fill(crate::theme::tint(k))
             .border(1.0, crate::theme::separator(k))
-            .child(
-                icon(&icons::GLOBE, 14.0)
-                    .color(k.c.text_muted)
-                    .a11y_hidden(),
-            )
+            .child(icon(&icons::GLOBE, 14.0).color(k.c.icon_base).a11y_hidden())
             .child(
                 text(shown_url)
                     .font(crate::theme::font(k, 12.0, 400.0))

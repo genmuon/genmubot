@@ -881,7 +881,7 @@ pub(crate) fn window<S: 'static>(
 }
 
 fn glyph_of(k: &Kit, glyph: &'static rune::Icon) -> El {
-    rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden()
+    rune::icon(glyph, 14.0).color(k.c.icon_base).a11y_hidden()
 }
 
 pub(crate) fn run(s: &mut State, tx: &mut rune::Tx, id: &str, words: &str, from: Option<String>) {

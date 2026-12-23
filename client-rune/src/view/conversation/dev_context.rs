@@ -447,7 +447,7 @@ pub(super) fn dev_context_pills(
             } else {
                 format!("{about}\n{}", tr("查看代码变更"))
             })
-            .child(rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden())
+            .child(rune::icon(glyph, 14.0).color(k.c.icon_base).a11y_hidden())
             .child(
                 text(shown)
                     .key("dev-repo-name")

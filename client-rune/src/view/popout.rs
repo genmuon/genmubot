@@ -1021,7 +1021,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // would repeat the wallpaper and the corner lights behind its controls.
     let canvas = if standalone_prompt && crate::theme::uses_glass(s) {
         canvas
-            .fill(crate::theme::sheet_base(k.dark))
+            .fill(crate::theme::sheet(s, &k))
             .child(crate::theme::page_probe(s).key("page"))
     } else {
         crate::theme::desktop_canvas(canvas, s, &k, size)
@@ -1418,7 +1418,7 @@ mod tests {
                 .insert("custom-solid".into(), rune::TextEdit::new("#123456"));
         }
         for (setup, card) in [
-            (settings as fn(&mut State), "colour-card"),
+            (settings as fn(&mut State), "theme-grid"),
             (
                 |s| {
                     fixtures::shelf(s);
@@ -1906,7 +1906,7 @@ mod tests {
             fixtures::chat_gallery(s);
             crate::view::chat_side::open(s);
             s.glass_mode = "flow".into();
-            s.glass_colors = vec!["#c63535".into()];
+            s.colour_theme = "#c63535".into();
             let bot = s
                 .bots
                 .iter()

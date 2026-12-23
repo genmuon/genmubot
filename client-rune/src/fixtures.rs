@@ -333,6 +333,8 @@ pub fn settings(s: &mut State) {
             seed_provider_edge_limits(s);
         }
         s.panel = Some(panel);
+        // On a phone, the page rather than the settings list.
+        ed(s, "settings-mobile-reading", "on");
     }
     // GENMUBOT_SCENE_PROVIDER=codex|openrouter|…, to show that provider's settings; on a
     // phone it also opens the page past the settings list, and an empty one shows its list.

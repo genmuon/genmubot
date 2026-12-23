@@ -20,7 +20,7 @@ fn compare_rune_offscreen() {
         if scroll {
             if lit {
                 fixtures::animated_long_chat(&mut state);
-                state.glass_colors = vec!["#c63535".into(), "#576ab1".into()];
+                state.colour_theme = "#c63535".into();
             } else {
                 fixtures::long_chat(&mut state);
             }

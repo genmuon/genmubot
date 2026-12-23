@@ -2696,7 +2696,7 @@ mod tests {
         let mut rt = runtime();
         rt.update(|s, tx| {
             crate::fixtures::github_widget(s);
-            s.glass_colors = vec!["#8494FF".into(), "#FF8484".into()];
+            s.colour_theme = "#8494FF".into();
             open(s, "fixture-github", tx);
             open(s, BOT, tx);
         });
@@ -2777,7 +2777,7 @@ mod tests {
     fn widget_and_card_windows_follow_the_systems_contrast_and_transparency_settings() {
         let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
         rt.update(|s, tx| {
-            s.glass_colors = vec!["#8494FF".into()];
+            s.colour_theme = "#8494FF".into();
             s.panel = Some("appearance".into());
             popout::poll(s, 0., tx);
         });
@@ -2913,7 +2913,7 @@ mod tests {
             rt.with_window(&settings, |w| {
                 w.frame(0.);
                 assert!(w.find("settings-page-appearance").is_some());
-                assert!(w.find("colour-card").is_some());
+                assert!(w.find("theme-grid").is_some());
                 assert!(w.find("workbench-menu").is_none());
             })
             .unwrap();

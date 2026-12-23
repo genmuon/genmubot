@@ -641,7 +641,7 @@ fn updates(s: &State, k: &Kit, p: &Value, narrow: bool) -> El {
             .child(caption(k, tr("对话记录")).self_center())
             .child(
                 rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                    .color(k.c.text_muted)
+                    .color(k.c.icon_base)
                     .self_center()
                     .a11y_hidden(),
             ),

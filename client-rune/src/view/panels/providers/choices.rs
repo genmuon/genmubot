@@ -528,7 +528,7 @@ pub(super) fn choices(
                         .truncate()
                         .shrink(),
                 )
-                .child(crate::view::menu_chevron(open, 14.0).color(k.c.text_faint));
+                .child(crate::view::menu_chevron(open, 14.0).color(k.c.icon_base));
             let header = crate::theme::focus_ring(k, header, crate::theme::radius::MD);
             let mut section = col().w_full().child(header);
             if open {

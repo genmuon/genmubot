@@ -101,7 +101,7 @@ fn rail_glyph(k: &Kit, icon: &'static rune::Icon, selected: bool) -> El {
     let ink = if selected {
         k.c.text_accent
     } else {
-        k.c.text_base
+        k.c.icon_base
     };
     icons::hover_glyph(icon, 15., 1.8, [ink, k.c.text_accent], selected)
 }
@@ -256,7 +256,7 @@ pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
                         .color(if copied {
                             k.c.success.fg
                         } else {
-                            k.c.text_muted
+                            k.c.icon_base
                         })
                         .a11y_hidden(),
                 )
@@ -1195,7 +1195,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                     .child(
                         rune::icon(&icons::USERS, 15.0)
                             .key("team-group-icon")
-                            .color(k.c.text_accent)
+                            .color(k.c.icon_base)
                             .a11y_hidden(),
                     )
                     .child(
@@ -2619,8 +2619,14 @@ fn tab(
             row()
                 .size(24.0, 24.0)
                 .child(
-                    icons::hover_glyph(glyph, 24.0, 1.8, [ink, k.c.text_accent], selected)
-                        .a11y_hidden(),
+                    icons::hover_glyph(
+                        glyph,
+                        24.0,
+                        1.8,
+                        [if selected { ink } else { k.c.icon_base }, k.c.text_accent],
+                        selected,
+                    )
+                    .a11y_hidden(),
                 )
                 .children(mark.map(|mark| mark.absolute(18.0, -4.0))),
         )

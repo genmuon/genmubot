@@ -1014,11 +1014,12 @@ async fn a_widget_changes_in_genmubot_only_what_the_list_names() {
     assert_eq!(done["reply"]["preferences"]["themeMode"], "dark");
     let (_, read) = call(&a, "GET", "/api/desktop/preferences", json!({})).await;
     assert_eq!(read["preferences"]["fontSize"], 15);
-    // Colours are the picker's, which knows what the account bought; so is the redeemed hue.
+    // A colour of the owner's own and the redeemed theme are the picker's.
     for body in [
         Some(json!({"glassColors": ["#ff0000"]})),
         Some(json!({"glassSolid": "#ff0000"})),
-        Some(json!({"glassClay": "wisteria"})),
+        Some(json!({"colourTheme": "wisteria"})),
+        Some(json!({"colourTheme": "#ff0000"})),
         Some(json!({"themeMode": "light", "developerMode": "on"})),
         Some(json!(["themeMode"])),
         None,
@@ -1030,14 +1031,14 @@ async fn a_widget_changes_in_genmubot_only_what_the_list_names() {
             (refused.0, refused.1.as_str()),
             (
                 StatusCode::BAD_REQUEST,
-                "挂件只能改深浅色、玻璃样式、字号和界面大小"
+                "挂件只能改深浅色、主题、质感、字号和界面大小"
             ),
             "{body:?}"
         );
     }
     let (_, read) = call(&a, "GET", "/api/desktop/preferences", json!({})).await;
     assert_eq!(read["preferences"]["themeMode"], "dark");
-    assert_eq!(read["preferences"]["glassClay"], Value::Null);
+    assert_eq!(read["colourTheme"], "teal");
 
     // Another listed change goes through the app's own handler and its own checks.
     let Json(done) = ask("PATCH", "/settings", Some(json!({"currency": "JPY"})))

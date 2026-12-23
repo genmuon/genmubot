@@ -619,7 +619,7 @@ pub(in crate::view) fn drag_chip(s: &State, k: &Kit) -> Option<El> {
     let ink = if drag.workbench.is_some_and(|at| links::over_rail(s, at)) {
         k.c.text_accent
     } else {
-        k.c.text_muted
+        k.c.icon_base
     };
     Some(
         theme::surface(

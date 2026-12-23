@@ -706,8 +706,7 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     crate::theme::reset_theme_cache_for_test();
     let s = State {
         glass_mode: "flow".into(),
-        flow_palette: "theme".into(),
-        glass_colors: vec!["#5b78fa".into(), "#e2664b".into()],
+        colour_theme: "indigo".into(),
         ..State::default()
     };
     let t_cold_start = Instant::now();
@@ -732,8 +731,7 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     let s_dark = State {
         theme_mode: "dark".into(),
         glass_mode: "flow".into(),
-        flow_palette: "theme".into(),
-        glass_colors: vec!["#5b78fa".into(), "#e2664b".into()],
+        colour_theme: "indigo".into(),
         ..State::default()
     };
     let k_dark = crate::theme::with_system(&s_dark, false);

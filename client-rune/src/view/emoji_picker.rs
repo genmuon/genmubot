@@ -330,7 +330,7 @@ fn glyph(selected: &str, k: &Kit, item: Item, host: Option<Target>) -> El {
     if variant {
         button = button.child(
             rune::icon(&icons::CHEVRON_DOWN, VARIANT_MARK)
-                .color(k.c.text_muted)
+                .color(k.c.icon_base)
                 .absolute(34.0, 26.0)
                 .a11y_hidden(),
         );

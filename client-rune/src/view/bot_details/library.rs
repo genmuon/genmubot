@@ -113,7 +113,7 @@ pub(super) fn take_preview(s: &mut State) -> bool {
 }
 
 fn glyph(k: &Kit, icon: &'static rune::Icon) -> El {
-    rune::icon(icon, 20.0).color(k.c.text_weak).a11y_hidden()
+    rune::icon(icon, 20.0).color(k.c.icon_base).a11y_hidden()
 }
 
 fn download(
@@ -305,7 +305,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                 .hover(crate::theme::hover_fill(k))
                 .child(
                     rune::icon(&super::super::panels::icons::CHEVRON_LEFT, 16.0)
-                        .color(k.c.text_weak),
+                        .color(k.c.icon_base),
                 )
                 .child(
                     text(folder.to_owned())

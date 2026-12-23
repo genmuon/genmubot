@@ -103,7 +103,7 @@ pub(in crate::view) fn folders_menu(s: &State, k: &Kit) -> Option<crate::view::m
             k,
             format!("mail-other-{}", folder.name),
             title,
-            Some(rune::icon(folder_icon(folder.role.as_deref()), 16.0).color(k.c.text_base)),
+            Some(rune::icon(folder_icon(folder.role.as_deref()), 16.0).color(k.c.icon_base)),
             None,
             false,
             Some(chosen),

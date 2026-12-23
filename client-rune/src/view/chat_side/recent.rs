@@ -121,7 +121,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             .focusable(true)
             .disabled(!s.ready || s.busy)
             .label(label)
-            .child(rune::icon(&icons::GRID2_X2, 16.).color(k.c.text_muted))
+            .child(rune::icon(&icons::GRID2_X2, 16.).color(k.c.icon_base))
             .child(name.grow(1.).min_w(0.))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 jump_to_entry(s, tx, &hit, Some(ordinal));

@@ -121,7 +121,10 @@ fn a_first_run_picks_the_language_before_the_sign_in_card() {
     assert!(onboarding.take_request().is_none());
     let mut rt = team_runtime(onboarding);
     assert!(rt.find("onboarding-email").is_none());
-    press(&mut rt, "palette-mulberry");
+    // The language alone: the look step has the themes.
+    for choice in ["theme-grid", "colour-theme-teal"] {
+        assert!(rt.find(choice).is_none(), "{choice}");
+    }
     // The current language sits in a select_menu glass popover holding all fifteen.
     assert!(rt.find("option2").is_none());
     assert!(rt.find("onboarding-language-content").is_none());
@@ -138,8 +141,7 @@ fn a_first_run_picks_the_language_before_the_sign_in_card() {
     assert!(rt.find("onboarding-language-continue").unwrap().1 < 760.0);
     press(&mut rt, "onboarding-language-continue");
     assert!(rt.find("onboarding-email").is_some());
-    assert_eq!(rt.state.flow_palette, "mulberry");
-    assert!(rt.find("flow-palette").is_none());
+    assert!(rt.state.onboarding.look_edits.is_empty());
 }
 
 #[test]
@@ -3405,63 +3407,7 @@ fn oss_local_only_session_bypasses_genmu_login_and_completes_directly() {
 }
 
 #[test]
-fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
-    let mut onboarding = Onboarding::fixture("language");
-    onboarding.language_first = true;
-    let mut rt = state_runtime(
-        State {
-            fixture: true,
-            onboarding,
-            ..State::default()
-        },
-        (360.0, 780.0),
-    );
-    let top = rt.find("onboarding-language-trigger").unwrap().1;
-    let bottom = rt.find("onboarding-language-continue").unwrap().1;
-    assert!(rt.find("palette-follow").is_none());
-    assert!(crate::theme::follows_glass(&rt.state));
-    assert!(rt.state.onboarding.look_edits.is_empty());
-    let label = rt.find("onboarding-palette-label").unwrap();
-    for p in crate::theme::FLOW_PALETTES {
-        let key = format!("palette-{}", p.id);
-        let at = rt.find(&key).unwrap();
-        assert!(at.1 > top && at.1 < bottom && at.0 < 360.0);
-        assert!(at.0 > label.0 && (at.1 - label.1).abs() <= 1.0);
-        press(&mut rt, &key);
-        assert!(!crate::theme::follows_glass(&rt.state));
-        assert!(rt.state.onboarding.look_edits.contains("flowPalette"));
-        assert_eq!(rt.state.flow_palette, p.id);
-        assert_eq!(
-            crate::theme::with_system(&rt.state, false).c.bg_accent,
-            p.swatch(false)
-        );
-        assert!(rt.find("onboarding-language-content").is_none());
-    }
-    press(&mut rt, "onboarding-language-continue");
-    assert!(rt.find("flow-palette").is_none());
-    assert_eq!(rt.state.flow_palette, "ocean");
-    rt.state
-        .onboarding
-        .session(Some(8), Ok(json!({"configured":true})), false);
-    assert!(rt.state.onboarding.look_edits.contains("flowPalette"));
-    for step in [
-        "login",
-        "verify",
-        "servers",
-        "models-choice",
-        "models",
-        "look",
-        "bot-details",
-    ] {
-        rt.update(|s, _| s.onboarding = Onboarding::fixture(step));
-        redraw(&mut rt);
-        assert!(rt.find("flow-palette").is_none(), "{step}");
-        assert_eq!(rt.state.flow_palette, "ocean");
-    }
-}
-
-#[test]
-fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
+fn setup_shows_every_theme_and_the_opacity_row_at_every_width() {
     for width in [320.0, 360.0, 390.0, 430.0, 528.0, 740.0, 1180.0] {
         let mut rt = state_runtime(
             State {
@@ -3471,46 +3417,32 @@ fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
             },
             (width, 844.0),
         );
-        for (mode, slot, count) in [
-            ("flow", "flow-0", 9),
-            ("flow", "flow-1", 9),
-            ("solid", "solid", 8),
-            ("clay", "clay", 4),
-        ] {
+        for mode in ["flow", "solid", "clay"] {
             rt.update(|s, _| s.glass_mode = mode.into());
             redraw(&mut rt);
-            let prefix = format!("swatch-{slot}-");
-            let picker = format!("colour-picker-{slot}");
-            let dots: Vec<_> = rt
+            let cards: Vec<_> = rt
                 .elements()
                 .into_iter()
                 .filter(|e| {
-                    e.key
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with(&prefix) || id == picker)
+                    let key = e.key.as_deref();
+                    key.is_some_and(|id| id.starts_with("colour-theme-") || id == "colour-picker")
                 })
                 .map(|e| e.rect)
                 .collect();
-            let [_, y, _, h] = rt.presented(&format!("swatch-row-{slot}")).unwrap().0;
-            let mid = |r: [f32; 4]| r[1] + r[3] * 0.5;
-            assert!(
-                (mid(dots[0]) - y - h * 0.5).abs() <= 1.0,
-                "{slot}/{width} must share the label row"
-            );
-            if slot == "flow-0" {
-                let slider = rt.presented("glass-tint").unwrap().0;
-                let row = rt.presented("appearance-glass-tint-row").unwrap().0;
-                assert!((mid(slider) - mid(row)).abs() <= 1.0, "opacity at {width}");
-            }
-            assert_eq!(dots.len(), count, "{slot}/{width}");
-            for [x, y, w, h] in &dots {
+            assert_eq!(cards.len(), 11, "{mode}/{width}");
+            for [x, _, w, _] in &cards {
                 assert!(
-                    *w >= 20.0
-                        && (w - h).abs() <= 1.0
-                        && (y - dots[0][1]).abs() < 1.0
-                        && x + w <= width - CARD_MARGIN,
-                    "{slot}/{width} {dots:?}"
+                    *w >= 60.0 && *x >= CARD_MARGIN && x + w <= width - CARD_MARGIN,
+                    "{mode}/{width} {cards:?}"
                 );
+            }
+            if mode == "flow" {
+                let mid = |key: &str| {
+                    let [_, y, _, h] = rt.presented(key).unwrap().0;
+                    y + h * 0.5
+                };
+                let apart = (mid("glass-tint") - mid("appearance-glass-tint-row")).abs();
+                assert!(apart <= 1.0, "opacity at {width}");
             }
         }
     }
@@ -3546,7 +3478,7 @@ fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot()
     use rune::{Env, Runtime};
     let state = State {
         fixture: true,
-        flow_palette: "olive".into(),
+        colour_theme: "olive".into(),
         onboarding: Onboarding {
             session: Some(7),
             phase: Phase::Look,
@@ -3591,30 +3523,15 @@ fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot()
     assert!(rt.find("theme-dark").is_some());
     assert!(rt.find("glass-tint").is_some());
 
-    // Only the first screen sets the button colour. The glass is still editable here.
-    assert!(rt.find("flow-palette").is_none());
-    assert!(rt.find("swatches-flow-0").is_some());
-    assert!(rt.find("swatches-flow-1").is_some());
+    // Every theme and the owner's own colour.
+    assert!(rt.find("theme-grid").is_some());
     press(&mut rt, "theme-dark");
     assert_eq!(rt.state.theme_mode, "dark");
     assert!(rt.state.dark);
 
-    press(&mut rt, "swatch-flow-0-#4c93c9");
-    press(&mut rt, "swatch-flow-1-#c23b3b");
-    assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-    assert!(rt.state.onboarding.look_edits.contains("glassColors"));
-    assert_eq!(rt.state.flow_palette, "olive");
-    press(&mut rt, "colour-picker-flow-0");
-    rt.update(|s, _| {
-        s.edits
-            .get_mut("custom-flow-0")
-            .unwrap()
-            .replace_text("#1A2B3C")
-    });
-    rt.frame(0.0);
-    press(&mut rt, "apply-custom-flow-0");
-    assert_eq!(rt.state.glass_colors, ["#1a2b3c", "#c23b3b"]);
-    assert_eq!(rt.state.flow_palette, "olive");
+    press(&mut rt, "colour-theme-coral");
+    assert_eq!(rt.state.colour_theme, "coral");
+    assert!(rt.state.onboarding.look_edits.contains("colourTheme"));
 
     // Glass transparency slider responds immediately.
     let before_tint = rt.state.glass_tint;
@@ -3630,30 +3547,29 @@ fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot()
     press(&mut rt, "glass-mode-solid");
     assert_eq!(rt.state.glass_mode, "solid");
     assert!(!glass_form(&rt));
-    press(&mut rt, "swatch-solid-#10175f");
-    assert_eq!(rt.state.glass_solid, "#10175f");
+    assert_eq!(rt.state.colour_theme, "coral", "a texture keeps the theme");
 
     // Custom HSV colour picker opens during onboarding without waiting for quota caches.
-    press(&mut rt, "colour-picker-solid");
+    press(&mut rt, "colour-picker");
     assert!(rt.find("colour-card").is_some());
     rt.update(|s, _| {
         s.edits
-            .get_mut("custom-solid")
+            .get_mut("custom-theme")
             .unwrap()
             .replace_text("#1A2B3C")
     });
     rt.frame(0.0);
-    press(&mut rt, "apply-custom-solid");
-    assert_eq!(rt.state.glass_solid, "#1a2b3c");
+    press(&mut rt, "apply-custom");
+    assert_eq!(rt.state.colour_theme, "#1a2b3c");
     assert!(rt.find("colour-card").is_none());
 
     // Clicking outside (scrim) or Escape dismisses the open colour picker, then themes switch cleanly.
-    press(&mut rt, "colour-picker-solid");
+    press(&mut rt, "colour-picker");
     assert!(rt.find("colour-card").is_some());
     press(&mut rt, "colour-card-scrim");
     assert!(rt.find("colour-card").is_none());
 
-    press(&mut rt, "colour-picker-solid");
+    press(&mut rt, "colour-picker");
     assert!(rt.find("colour-card").is_some());
     let mut tx = rune::Tx::default();
     assert!(crate::view::window_key(
@@ -3670,17 +3586,13 @@ fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot()
     press(&mut rt, "glass-mode-clay");
     assert_eq!(rt.state.glass_mode, "clay");
     assert!(!glass_form(&rt));
-    press(&mut rt, "swatch-clay-sakura");
-    assert_eq!(rt.state.glass_clay, "sakura");
     assert_eq!(
         rt.state.onboarding.look_edits,
         [
             "theme",
             "themeMode",
             "glassMode",
-            "glassColors",
-            "glassClay",
-            "glassSolid",
+            "colourTheme",
             "glassTint"
         ]
         .into()
@@ -3720,8 +3632,7 @@ mod localization_tests {
                         crate::view::panels::appearance::colour_controls(
                             s,
                             &crate::theme::for_state(s),
-                            Some(cx.window_size().0),
-                            true,
+                            cx.window_size().0,
                         )
                     },
                     (width, 780.0),
@@ -3729,11 +3640,8 @@ mod localization_tests {
                 );
                 rt.frame(0.0);
                 for (row, control) in [
-                    ("appearance-palette-row", "flow-palette"),
                     ("appearance-glass-row", "glass-material"),
                     ("appearance-theme-row", "appearance-theme"),
-                    ("swatch-row-flow-0", "swatch-flow-0-blank"),
-                    ("swatch-row-flow-1", "swatch-flow-1-blank"),
                     ("appearance-glass-tint-row", "glass-tint"),
                 ] {
                     let mid = |id: &str| {
@@ -3748,56 +3656,6 @@ mod localization_tests {
         }
         set_language("zh");
         assert!(wrapped.is_empty(), "{wrapped:?}");
-    }
-
-    #[test]
-    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
-    fn the_first_four_colours_fit_on_one_line_in_every_language() {
-        use genmubot_client_core::i18n::{LANGUAGES, set_language};
-        for (lang, _) in LANGUAGES {
-            set_language(lang);
-            for width in [320.0, 360.0, 390.0, 1180.0] {
-                let mut onboarding = Onboarding::fixture("language");
-                onboarding.language_first = true;
-                let mut rt = rune::Runtime::new(
-                    State {
-                        fixture: true,
-                        onboarding,
-                        ..Default::default()
-                    },
-                    |s, cx| view(s, &crate::theme::for_state(s), true, cx.window_size()).unwrap(),
-                    (width, 780.0),
-                    rune::Env::new(false, 1.0),
-                );
-                rt.frame(0.0);
-                let elems = rt.elements();
-                let label = elems
-                    .iter()
-                    .find(|e| e.key.as_deref() == Some("onboarding-palette-label"))
-                    .unwrap();
-                let [x, y, w, h] = label.rect;
-                let font = crate::theme::font(&crate::theme::kit(false), 15.0, 500.0);
-                let shown = label.text.as_deref().unwrap();
-                assert!(shown == tr("按键颜色") || shown == tr("颜色"));
-                assert!(
-                    rune::text::measure(shown, &[], font, None).0 <= w + 1.0,
-                    "{lang}/{width} {shown:?} {w}"
-                );
-                let mut end = x + w;
-                for p in crate::theme::FLOW_PALETTES {
-                    let (cx, cy) = rt.find(&format!("palette-{}", p.id)).unwrap();
-                    assert!(
-                        cx > end
-                            && (cy - y - h * 0.5).abs() < 1.0
-                            && cx + 9.0 < width - CARD_MARGIN,
-                        "{lang}/{width} {}",
-                        p.id
-                    );
-                    end = cx;
-                }
-            }
-        }
-        set_language("zh");
     }
 
     #[test]
@@ -4004,8 +3862,6 @@ mod localization_tests {
                         for (row, control) in [
                             ("appearance-glass-row", "glass-material"),
                             ("appearance-theme-row", "appearance-theme"),
-                            ("swatch-row-flow-0", "swatch-flow-0-blank"),
-                            ("swatch-row-flow-1", "swatch-flow-1-blank"),
                             ("appearance-glass-tint-row", "glass-tint"),
                         ] {
                             let mid = |key: &str| {
@@ -4091,6 +3947,8 @@ mod localization_tests {
                                 | "onboarding-hello"
                                 | "page"
                                 | "aurora"
+                                | "aurora-0"
+                                | "aurora-1"
                                 | "scroll-bar"
                                 | "press-strip"
                                 | "press-hover"

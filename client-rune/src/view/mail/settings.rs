@@ -121,7 +121,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 },
                 k,
             ))
-            .child(crate::view::menu_chevron(expanded, 14.0).color(k.c.text_muted));
+            .child(crate::view::menu_chevron(expanded, 14.0).color(k.c.icon_base));
         let mut account = group(k).child(heading);
         if expanded {
             account = account.child(crate::theme::hairline(k));

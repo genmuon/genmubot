@@ -45,7 +45,7 @@ impl Look {
 /// Ghost: ink-2 at 6% at rest, a raised key under the pointer. Secondary: a
 /// raised key at rest. Both tint their glyph under the pointer. Pressed, the key sinks a
 /// point (it shrinks about its bottom edge, as a keycap does). Disabled: --ui-opacity-disabled,
-/// no key, no hover and no press. Clay: a tinted square with the clay ink.
+/// no key, no hover and no press. Clay: a tinted square.
 pub fn icon_key(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -239,10 +239,10 @@ fn icon_key_in_radius<S: 'static>(
     hook: impl FnOnce(El) -> El,
 ) -> El {
     let clay = crate::theme::is_clay(k);
-    let ink = if clay || look.accent {
+    let ink = if look.accent {
         k.c.text_accent
     } else {
-        k.c.text_weak
+        k.c.icon_base
     };
     let over = super::icons::action_hover_ink(k, ink);
     let px = if size <= 24.0 {
@@ -417,11 +417,7 @@ mod tests {
             let mut rt = Runtime::new(state, keys, (200.0, 80.0), Env::new(false, 1.0));
             move_to(&mut rt, (192.0, 72.0));
             let k = crate::theme::with_system(&rt.state, false);
-            let rest = if mode == "clay" {
-                k.c.text_accent
-            } else {
-                k.c.text_weak
-            };
+            let rest = k.c.icon_base;
             let over = super::super::icons::action_hover_ink(&k, rest);
             assert_ne!(rest, over);
             for key in ["on", "duotone", "off"] {

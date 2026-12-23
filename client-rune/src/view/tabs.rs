@@ -36,8 +36,8 @@ pub(in crate::view) fn motion() -> rune::Spring {
 /// matching `mail::foot_row`'s fixed closed button so the glyph never shifts during expansion.
 const CLOSED_WIDTH: f32 = 30.0;
 
-/// The space for a row of swatches before the first layout.
-pub(crate) fn swatch_strip_width(count: usize) -> f32 {
+/// The space for a row of collapsed tabs before the first layout.
+pub(crate) fn closed_strip_width(count: usize) -> f32 {
     2.0 * INSET + count as f32 * CLOSED_WIDTH + count.saturating_sub(1) as f32 * GAP
 }
 
@@ -314,8 +314,14 @@ fn tab_tx<S: 'static>(
             .motion(motion)
             .a11y_hidden()
             .child(
-                super::icons::hover_glyph(glyph, 14.0, 2.0, [ink, k.c.text_accent], selected)
-                    .transition(rune::Transition::none()),
+                super::icons::hover_glyph(
+                    glyph,
+                    14.0,
+                    2.0,
+                    [if selected { ink } else { k.c.icon_base }, k.c.text_accent],
+                    selected,
+                )
+                .transition(rune::Transition::none()),
             );
         let words = text(name.to_owned())
             .key(format!("{key}-words"))
@@ -361,41 +367,6 @@ fn tab_tx<S: 'static>(
     tab_body(
         k, strip, key, name, content, written, width, selected, disabled, choose,
     )
-}
-
-/// A swatch shares its track, focus and keyboard handling with the text tabs.
-pub(in crate::view) fn swatch(
-    k: &Kit,
-    strip: &str,
-    key: &str,
-    name: &str,
-    colour: rune::Color,
-    selected: bool,
-    choose: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut dot = rune::el()
-        .size(18.0, 18.0)
-        .radius(crate::theme::radius::PILL)
-        .fill(colour)
-        .center()
-        .a11y_hidden();
-    if selected {
-        dot = dot.child(rune::icon(k.glyph.check, 14.0).color(k.c.submit_fg));
-    }
-    held(strip, key, false, choose, |choose| {
-        tab_body(
-            k,
-            strip,
-            key,
-            name,
-            dot,
-            false,
-            Some(CLOSED_WIDTH),
-            selected,
-            false,
-            move |s, _| choose(s),
-        )
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

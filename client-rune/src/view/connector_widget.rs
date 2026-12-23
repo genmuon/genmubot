@@ -321,7 +321,7 @@ pub(super) fn team_mark(item: &Value, k: &Kit) -> Option<El> {
 pub(super) fn team_icon(kind: &str, k: &Kit) -> Option<El> {
     team(kind).then(|| {
         rune::icon(&super::panels::icons::USERS_GROUP, 13.0)
-            .color(k.c.text_accent)
+            .color(k.c.icon_base)
             .role("img")
             .label(tr("团队连接器"))
     })

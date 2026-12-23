@@ -130,11 +130,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
         .press(k.c.pressed)
         .child(
             rune::icon(&icons::GLOBE, 14.0)
-                .color(if held {
-                    k.c.text_accent
-                } else {
-                    k.c.text_muted
-                })
+                .color(if held { k.c.text_accent } else { k.c.icon_base })
                 .a11y_hidden(),
         )
         .child(
@@ -1150,7 +1146,7 @@ fn starter(
         .press(k.c.pressed)
         .children(icon.map(|glyph| {
             rune::icon(glyph, 13.0)
-                .color(k.c.text_weak)
+                .color(k.c.icon_base)
                 .a11y_hidden()
                 .opacity(if loading { 0.0 } else { 1.0 })
         }));

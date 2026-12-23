@@ -2713,10 +2713,10 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             let mut restored = self.prefs.navigation(&current.scope);
             if let (Some(restored), Some(shared)) = (restored.as_object_mut(), shared.as_object()) {
                 restored.extend(shared.clone());
-                if !shared.contains_key("flowPalette")
-                    && let Some(palette) = self.prefs.local_flow_palette(&current.scope)
+                if !shared.contains_key("colourTheme")
+                    && let Some(theme) = self.prefs.local_colour_theme(&current.scope)
                 {
-                    restored.insert("flowPalette".into(), json!(palette));
+                    restored.insert("colourTheme".into(), json!(theme));
                 }
             }
             if let Some(owner_bar) = self.prefs.look().get("ownerBar").cloned()
@@ -4905,10 +4905,7 @@ fn stage_preferences(
             "theme",
             "themeMode",
             "glassMode",
-            "flowPalette",
-            "glassColors",
-            "glassSolid",
-            "glassClay",
+            "colourTheme",
             "glassTint",
         ] {
             initial[key] = shared.get(key).unwrap_or(&defaults[key]).clone();
@@ -5021,8 +5018,8 @@ fn save_preferences(
                 !genmubot_client_core::workbench_preference_equal(shared, value)
             })
         });
-        if shared.get("flowPalette").is_none() {
-            changes.remove("flowPalette");
+        if shared.get("colourTheme").is_none() {
+            changes.remove("colourTheme");
         }
     }
     if delta.as_object().is_some_and(|delta| !delta.is_empty()) {

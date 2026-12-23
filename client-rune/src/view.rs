@@ -1490,7 +1490,7 @@ pub fn empty_state(s: &State, k: &Kit, glyph: &'static rune::Icon, title: &str, 
                 .size(32.0, 32.0)
                 .radius(crate::theme::radius::MD)
                 .center()
-                .child(rune::icon(glyph, 24.0).color(k.c.text_accent))
+                .child(rune::icon(glyph, 24.0).color(k.c.icon_base))
                 .a11y_hidden(),
         )
         .child(
@@ -1622,9 +1622,10 @@ pub fn nav_row(
     } else {
         k.c.text_base
     };
+    let glyph_ink = if current { ink } else { k.c.icon_base };
     let over = icons::action_hover_ink(k, ink);
     let over = if over == ink { k.c.text_weak } else { over };
-    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [ink, over], current).instant_changes();
+    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [glyph_ink, over], current).instant_changes();
     let entry = row()
         .key(key)
         .label(title)
@@ -1757,7 +1758,7 @@ pub(crate) fn select_trigger(
     .focus_halo(k, crate::theme::radius::MD)
     .hover(crate::theme::key_hover(k))
     .child(value.grow(1.0).min_w(0.0))
-    .child(menu_chevron(open, 14.0).key("chevron").color(k.c.text_weak))
+    .child(menu_chevron(open, 14.0).key("chevron").color(k.c.icon_base))
     .on_press(toggle);
     if disabled { field.opacity(0.45) } else { field }
 }
@@ -2016,7 +2017,7 @@ fn link_capsule(
 /// Disclosure.css: the chevron (stroke 2.4) turns a quarter round as the body opens.
 pub fn disclosure_chevron(k: &Kit, open: bool) -> El {
     rune::icon(icons::stroked(&icons::CHEVRON_RIGHT, 2.4), 14.0)
-        .color(k.c.text_muted)
+        .color(k.c.icon_base)
         .animated_changes()
         .transition(rune::Transition::none())
         .rotate(if open {

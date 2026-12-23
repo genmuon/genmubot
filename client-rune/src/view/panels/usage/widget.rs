@@ -50,7 +50,7 @@ pub(in crate::view) fn widget_mark(s: &State, k: &Kit, size: f32) -> El {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = s;
     rune::icon(&icons::CHART_COLUMN, size)
-        .color(k.c.text_base)
+        .color(k.c.icon_base)
         .group_color(k.c.text_accent)
 }
 
