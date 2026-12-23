@@ -1668,7 +1668,7 @@ mod tests {
             ("page.pdf", shape),
             ("columns.pdf", columns),
             ("turned.pdf", turned),
-            // One sentence over two lines: 請求書の日付は / 十二月です。
+            // One Japanese sentence that wraps onto a second line.
             (
                 "wrapped.pdf",
                 japanese(
