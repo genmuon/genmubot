@@ -580,7 +580,13 @@ pub(crate) fn primary_computer(s: &State, path: &str) -> String {
 fn primary_label(s: &State, machine: Option<&str>) -> String {
     if let Some(team) = s.team() {
         let (me, status, owned) = active_company_records(s);
+        // A server can be replaced while the previous directory is still on screen.
         let name = owned
+            .filter(|t| {
+                team["server_host_id"]
+                    .as_str()
+                    .is_none_or(|id| t["host"]["id"] == id)
+            })
             .and_then(|t| t["host"]["name"].as_str())
             .or_else(|| team["server_name"].as_str())
             .or_else(|| me.and_then(|m| m["server_name"].as_str()))

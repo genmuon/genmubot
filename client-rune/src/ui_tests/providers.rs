@@ -2432,16 +2432,18 @@ fn primary_computer_filters_container_names_and_scopes_aliases_by_team() {
         assert_eq!(primary_computer(&s, path), tr("主服务器"));
         assert_eq!(s.work_computers(path).next().unwrap().1, "Studio-PC");
     }
-    s.boot = json!({"team":{"company":"a","server_name":"Office NAS"}});
+    s.boot = json!({"team":{"company":"a","server_host_id":"first","server_name":"Office NAS"}});
     assert_eq!(primary_computer(&s, path), "Office NAS");
     s.panel_cache.insert(
         panels::OWNED_TEAMS.into(),
         json!({"teams":[
             {"id":"b","host":{"name":"Branch"}},
-            {"id":"a","host":{"name":"  Shared NAS  "}}
+            {"id":"a","host":{"id":"first","name":"  Shared NAS  "}}
         ]}),
     );
     assert_eq!(primary_computer(&s, path), "Shared NAS");
+    s.boot["team"] = json!({"company":"a","server_host_id":"second","server_name":"New NAS"});
+    assert_eq!(primary_computer(&s, path), "New NAS");
     s.boot["team"] = json!({"company":"b"});
     assert_eq!(primary_computer(&s, path), "Branch");
     s.boot["team"] = json!({"company":"c"});
