@@ -2164,6 +2164,11 @@ fn saved(state: &State) -> Value {
     saved
 }
 
+/// The settings that belong to the workbench, as they stand.
+pub(crate) fn shared_preferences(state: &State) -> Value {
+    genmubot_client_core::workbench_preferences(&saved(state))
+}
+
 /// The look this device last drew, for screens shown before the primary answers (the startup
 /// update gate). The primary's preferences replace it once they load.
 pub fn restore_look(state: &mut State, profile: &std::path::Path) {
@@ -2186,6 +2191,17 @@ pub fn restore_snapshot(state: &mut State, profile: &std::path::Path) {
     let Some(snap) = crate::snapshot::load(profile, state.hooks.as_ref()) else {
         return;
     };
+    // Everything that decides where things stand, so connecting moves nothing. Unsent words and
+    // mail wait for the server to confirm whose they are.
+    let mut view = shared_preferences(state);
+    let navigation = genmubot_client_core::Preferences::load(Some(profile))
+        .map(|prefs| prefs.navigation(&snap.scope))
+        .unwrap_or_default();
+    for part in [snap.preferences, navigation] {
+        if let (Some(view), Value::Object(part)) = (view.as_object_mut(), part) {
+            view.extend(part);
+        }
+    }
     state.boot = snap.boot;
     state.bots = snap.bots;
     state.groups = snap.groups;
@@ -2200,6 +2216,12 @@ pub fn restore_snapshot(state: &mut State, profile: &std::path::Path) {
     state.bots_loaded = false;
     state.settled = false;
     state.chat_loading = false;
+    apply_layout(state, &view);
+    if let Ok(saved) = serde_json::from_value(view["chatSide"].clone()) {
+        state.chat_side_saved = saved;
+        state.chat_side_restore = true;
+    }
+    restore_look(state, profile);
 }
 
 fn wipe_snapshot_preview(state: &mut State) {
@@ -6578,6 +6600,44 @@ pub(crate) fn apply_thread_closed(
     true
 }
 
+/// Where things stand and how they look: sizes, panes, bookmarks, cards and folds.
+fn apply_layout(state: &mut State, value: &Value) {
+    let mut shared = genmubot_client_core::workbench_preferences(&saved(&State::default()));
+    if let (Some(shared), Some(values)) = (
+        shared.as_object_mut(),
+        genmubot_client_core::workbench_preferences(value).as_object(),
+    ) {
+        shared.extend(values.clone());
+    }
+    apply_shared_preferences(state, &shared);
+    state.island_dock.restore_layouts(&value["dockLayouts"]);
+    state.island_dock.glance.restore(&value["shelfPreferences"]);
+    state.replies = crate::view::widget::Replies::restore(&value["replyCards"]);
+    state.island_dock.restore_windows(&value["desktopWidgets"]);
+    state.selection_bar = match value["selectionBar"].as_array() {
+        Some(picks) => crate::view::selection_bar::one_ask(
+            picks
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| id.len() <= 200)
+                .map(str::to_owned)
+                .take(20)
+                .collect(),
+        ),
+        None => crate::view::selection_bar::defaults(),
+    };
+    // A new name: every device kept `usageWide` false while narrow was the default.
+    state.usage.wide = value["usageNarrow"] != true;
+    state.folded_groups = value
+        .list("foldedGroups")
+        .iter()
+        .filter_map(Value::as_nonempty_str)
+        .filter(|id| id.len() <= 200)
+        .take(200)
+        .map(str::to_owned)
+        .collect();
+}
+
 fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     // poll already validated this session and handled any change of workbench or server.
     // Bind restored mail before the first poll can mistake it for an old session.
@@ -6594,18 +6654,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
         .collect();
     state.selection_explicitly_cleared = value["selectionCleared"] == true;
-    let mut shared = genmubot_client_core::workbench_preferences(&saved(&State::default()));
-    if let (Some(shared), Some(values)) = (
-        shared.as_object_mut(),
-        genmubot_client_core::workbench_preferences(&value).as_object(),
-    ) {
-        shared.extend(values.clone());
-    }
-    apply_shared_preferences(state, &shared);
-    state.island_dock.restore_layouts(&value["dockLayouts"]);
-    state.island_dock.glance.restore(&value["shelfPreferences"]);
-    state.replies = crate::view::widget::Replies::restore(&value["replyCards"]);
-    state.island_dock.restore_windows(&value["desktopWidgets"]);
+    apply_layout(state, &value);
     state.drafts = value["drafts"]
         .as_object()
         .map(|m| {
@@ -6635,28 +6684,6 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     if let Some(hidden) = value.get("usageEdgeHidden") {
         restore_usage_edge_hidden(state, hidden);
     }
-    state.selection_bar = match value["selectionBar"].as_array() {
-        Some(picks) => crate::view::selection_bar::one_ask(
-            picks
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|id| id.len() <= 200)
-                .map(str::to_owned)
-                .take(20)
-                .collect(),
-        ),
-        None => crate::view::selection_bar::defaults(),
-    };
-    // A new name: every device kept `usageWide` false while narrow was the default.
-    state.usage.wide = value["usageNarrow"] != true;
-    state.folded_groups = value
-        .list("foldedGroups")
-        .iter()
-        .filter_map(Value::as_nonempty_str)
-        .filter(|id| id.len() <= 200)
-        .take(200)
-        .map(str::to_owned)
-        .collect();
     state.thread_of = value["threadOf"]
         .as_object()
         .into_iter()

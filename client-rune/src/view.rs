@@ -21,6 +21,8 @@ pub(crate) mod popout;
 pub(crate) use changes::{github_ci_read, github_preview_answered};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use popout::file_dialog;
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_imports))]
+pub(crate) use popout::main_focused;
 pub(crate) mod chat_drop;
 mod chat_side;
 pub(crate) use chat_side::remember as remember_chat_side;
@@ -1257,7 +1259,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
                 .modal(panel != panels::screen::PAGE, dismiss_sheet),
         );
-    } else if s.popouts.shades_main() && !cx.window_focused() {
+    } else if s.popouts.shades_main() && (!cx.window_focused() || update::news_visible(s)) {
         window = window.child(panels::modal_shade(
             s,
             &k,
