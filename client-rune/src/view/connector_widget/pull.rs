@@ -1623,9 +1623,11 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         (head, base) if !head.is_empty() && !base.is_empty() => format!("{head} → {base}"),
         _ => String::new(),
     };
-    let change = t(
-        "{0} 个文件 · +{1} −{2}",
-        &[&count("files"), &count("additions"), &count("deletions")],
+    let change = format!(
+        "{}\u{2003}+{} −{}",
+        t("{0} 个文件", &[&count("files")]),
+        count("additions"),
+        count("deletions")
     );
     let mut rows = Vec::new();
     let author = said("author");
@@ -1744,7 +1746,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
     if handoff && let Some((bot_id, thread_id)) = target_handoff_bot(s, pull, pull_data) {
         let quote_name = format!("{} #{}", pull.repo, pull.number);
         let quote_text = format!(
-            "{}#{} · {}:{}\n\n```diff\n{}\n```",
+            "{}#{} {}:{}\n\n```diff\n{}\n```",
             pull.repo, pull.number, target.path, target.line, target.excerpt
         );
         actions = actions.child(super::super::panels::small_primary(

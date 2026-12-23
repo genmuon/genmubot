@@ -2027,7 +2027,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
         ]})),
     );
     // A row says the one most pressing thing about its PR; the rest is in the PR's card.
-    assert_shows(&rt, &["合成更新", "#17", "检查失败 ·"]);
+    assert_shows(&rt, &["合成更新", "#17", "检查失败"]);
     assert_hides(&rt, &["分支落后", "审阅未报告", "org/unauthorized"]);
     let cards = super::connector_widget::cards(&rt.state, "github");
     let parts = |kind: &'static str| {

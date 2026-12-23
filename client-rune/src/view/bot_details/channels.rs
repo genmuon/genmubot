@@ -478,7 +478,7 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
                 _ => linked.str_nonempty("name").map(str::to_owned),
             };
             let label = match detail {
-                Some(handle) => format!("{} · {handle}", tr("已连接")),
+                Some(handle) => format!("{}\u{2003}{handle}", tr("已连接")),
                 None => tr("已连接"),
             };
             status_line(label, Some(Tone::Success), k)

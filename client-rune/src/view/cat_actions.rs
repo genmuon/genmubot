@@ -295,8 +295,8 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
                     .unwrap_or_else(|| tr("主 Bot"));
                 let send = genmubot_client_core::i18n::t("交给 {0}", &[&name]);
                 (
-                    &super::icons::SPARKLES,
-                    format!("{send} · {prompt}"),
+                    &super::panels::icons::BOT,
+                    format!("{send}\u{2003}{prompt}"),
                     Some(target),
                 )
             }

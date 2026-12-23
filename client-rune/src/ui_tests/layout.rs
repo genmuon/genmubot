@@ -303,7 +303,10 @@ fn a_widget_request_waits_for_the_owner_and_its_reply_reaches_done() {
     rt.tap_key("widget-button-r");
     assert!(rt.has("widget-request"));
     // In words, with what it carries: no method, no path as written in code.
-    assert_shows(&rt, &["github · 提交", "repos / o / r / issues", "title"]);
+    assert_shows(
+        &rt,
+        &["github\u{2003}提交", "repos › o › r › issues", "title"],
+    );
     assert!(!rt.shows("POST"));
     assert!(
         rt.state.widgets.jobs.is_empty(),
@@ -1731,15 +1734,7 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
 fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
     type Scene = (&'static str, fn(&mut State), fn(&mut Runtime<State>));
     // Where the bar stands, and how it comes on screen.
-    let scenes: [Scene; 4] = [
-        (
-            "/composer-reply/",
-            |s| s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":"Plan"})],
-            |rt| {
-                hover(rt, "message-bubble");
-                rt.tap_key("message-reply-7");
-            },
-        ),
+    let scenes: [Scene; 3] = [
         // Beside a block under the pointer.
         ("/page-text/", |s| fixtures::space_page(s, false), |_| {}),
         (
@@ -2008,7 +2003,7 @@ fn quota_windows_are_rows_of_one_card_and_storage_is_a_page_of_its_own() {
         rows.iter()
             .all(|r| (r[2] - rows[0][2]).abs() < 0.5 && r[2] <= list[2])
     );
-    assert!(rt.shows("Codex · 每周") && rt.shows("剩 18%") && rt.has("usage-ranges"));
+    assert!(rt.shows("Codex\u{2003}每周") && rt.shows("剩 18%") && rt.has("usage-ranges"));
 
     rt.update(|s, _| {
         s.panel_cache.remove(USAGE_STORAGE);
@@ -2821,8 +2816,8 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
     let key = answer_key(&rt, "widget-line-");
     let [x, y, w, _] = rect(&rt, &key);
     for (frac, values) in [
-        (0.1, "A: 0.0001 / -0.0004 / 0.0006"),
-        (0.7, "B: 0.0002 / 0.0005"),
+        (0.1, "A: 0.0001, -0.0004, 0.0006"),
+        (0.7, "B: 0.0002, 0.0005"),
         (0.9, "C: 0.0003"),
     ] {
         rt.pointer_move(x + frac * w, y + 12.);

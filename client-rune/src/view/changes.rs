@@ -802,7 +802,7 @@ fn github_ci(s: &State, k: &Kit, key: &str, task: &str, url: &str) -> Option<El>
     let label = if loaded.is_some_and(Value::is_object) {
         tr("刷新")
     } else if s.developer {
-        format!("PR · {}", tr("检查结果"))
+        tr("检查结果")
     } else {
         tr("预览")
     };
@@ -842,7 +842,7 @@ fn ci_details(k: &Kit, loaded: &Value, mut result: El) -> El {
         if let Some(name) = item["name"].as_str() {
             result = result.child(ci_line(
                 k,
-                &format!("{name} · {}", ci_status(&item["status"])),
+                &format!("{name}\u{2003}{}", ci_status(&item["status"])),
             ));
         }
     }
@@ -854,12 +854,12 @@ fn ci_details(k: &Kit, loaded: &Value, mut result: El) -> El {
             if job["status"] == "failed" {
                 result = result.child(ci_line(
                     k,
-                    &format!("{name} · {}", ci_status(&job["status"])),
+                    &format!("{name}\u{2003}{}", ci_status(&job["status"])),
                 ));
             }
             for step in job.list("failed_steps") {
                 if let Some(step) = step["name"].as_str() {
-                    result = result.child(ci_line(k, &format!("{name} · {step}")));
+                    result = result.child(ci_line(k, &format!("{name}\u{2003}{step}")));
                 }
             }
         }
@@ -885,7 +885,7 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         || status.clone(),
         |code| {
             format!(
-                "{status} · {}",
+                "{status}\u{2003}{}",
                 genmubot_client_core::i18n::t("退出码 {0}", &[&code.to_string()])
             )
         },
@@ -1648,7 +1648,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let failed = failed_checks(&m["result"]);
     let label = failed
         .as_ref()
-        .map_or_else(|| title.clone(), |failed| format!("{title} · {failed}"));
+        .map_or_else(|| title.clone(), |failed| format!("{title}, {failed}"));
     let summary = row()
         .w_full()
         .min_w(0.0)

@@ -109,10 +109,10 @@ pub(in crate::view) fn widget_rows(s: &State) -> Vec<(String, String, String)> {
             let title = if label.is_empty() || label == provider {
                 provider
             } else {
-                format!("{provider} · {label}")
+                format!("{provider}\u{2003}{label}")
             };
             let detail = match &computer {
-                Some(name) if !reset.is_empty() => format!("{reset} · {name}"),
+                Some(name) if !reset.is_empty() => format!("{reset}\u{2003}{name}"),
                 Some(name) => name.clone(),
                 None => reset,
             };

@@ -566,7 +566,7 @@ fn computer_name(name: &str, online: bool) -> String {
     if online {
         name.to_owned()
     } else {
-        format!("{name} · {}", tr("离线"))
+        format!("{name}\u{2003}{}", tr("离线"))
     }
 }
 

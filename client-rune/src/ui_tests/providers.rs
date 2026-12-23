@@ -409,7 +409,7 @@ fn the_computer_select_reports_work_connections_even_without_a_computer_helper()
     let mut rt = runtime(s, (1180.0, 800.0));
     // The computers stand in one select; its list names each, an offline one saying so.
     rt.tap_key("providers-computer-trigger");
-    assert_texts(&rt, &["Studio", "Laptop · 离线", "Legacy"]);
+    assert_texts(&rt, &["Studio", "Laptop\u{2003}离线", "Legacy"]);
     rt.upd(|s| {
         s.panel_cache.get_mut("/computers").unwrap()["computers"][2]["work_online"] = json!(true)
     });
@@ -540,7 +540,7 @@ fn antigravity_legacy_grouped_preferred_displays_in_dropdown_and_clears_when_bas
     ]}],"vendors":[],"presets":[]}));
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.tap_key("provider-toggle-antigravity");
-    assert!(rt.has_text("Gemini 4 Neon · 高"));
+    assert!(rt.has_text("Gemini 4 Neon\u{2003}高"));
     // Hiding an unrelated model preserves the saved legacy preference.
     rt.tap_key("provider-visible-antigravity-gemini-3.8-flash");
     let (id, op, _, b) = last_provider_op(&rt);
@@ -990,7 +990,7 @@ fn opencode_free_model_check_and_console_account_are_separate_on_windows() {
     s.ed("providers-open", "opencode");
     let mut rt = runtime(s, (1180.0, 800.0));
     // The account is the header's subtitle; the free-model check failure is its own line.
-    assert!(rt.has_text("已安装 · OpenCode Console") && rt.has_text("合成免费模型检查失败"));
+    assert!(rt.has_text("已安装\u{2003}OpenCode Console") && rt.has_text("合成免费模型检查失败"));
     assert!(rt.no("provider-login-opencode"));
     rt.tap_key("provider-check-opencode");
     assert!(matches!(rt.state.actions.as_slice(),
@@ -1408,7 +1408,7 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         rt.tap_key("chat-side-toggle");
         assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
         assert!(has_key_in(&rt, "run-steps-task-1-2", "chat-side/"));
-        assert!(rt.shows("正在处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        assert!(rt.shows("正在处理\u{2003}用时 1 分 12 秒\u{2003}3 步\u{2003}1 步失败"));
         assert_eq!((0..3).filter(|&i| step(&rt, i).is_some()).count(), 1);
         assert!(step(&rt, 2).is_some() && rt.shows("调用 github GET /repos/a/b"));
         assert!(!rt.shows("cargo test") && !rt.shows("1 failed"));
@@ -1438,7 +1438,7 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         assert!(rt.shows("运行 last line") && !rt.shows("first line") && !rt.shows("line error"));
         assert_eq!(rect(&rt, "run-steps-task-1-4")[3], height);
         rt.upd(|s| s.messages[0]["activity"]["bots"] = json!([{"status":"waiting"}]));
-        assert!(rt.shows("等待用户处理 · 用时 1 分 12 秒 · 5 步 · 2 步失败"));
+        assert!(rt.shows("等待用户处理\u{2003}用时 1 分 12 秒\u{2003}5 步\u{2003}2 步失败"));
         rt.tap_key("plan-task-1");
         assert!(step(&rt, 0).is_some() && rt.shows("first line") && rt.shows("line error"));
         // Completion folds even an explicitly expanded list. History remains available.
@@ -1451,7 +1451,7 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         settle_rt(&mut rt);
         rt.hidden(&["thinking-task-1", "plan-task-1"]);
         assert!(has_key_in(&rt, "plan-done-task-1", "chat-side/"));
-        assert!(rt.shows("用时 1 分 12 秒 · 5 步 · 2 步失败"));
+        assert!(rt.shows("用时 1 分 12 秒\u{2003}5 步\u{2003}2 步失败"));
         assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
         rt.tap_key("plan-done-task-1");
         assert!((0..5).all(|i| step(&rt, i).is_some()));
@@ -1633,7 +1633,9 @@ fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     // Live steps stay folded by default in non-developer mode and show a friendly activity summary.
     assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
     assert!(rt.find("run-steps-task-1-0").is_none());
-    assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+    assert!(
+        rt.shows("正在处理\u{2003}调用 github\u{2003}用时 1 分 12 秒\u{2003}3 步\u{2003}1 步失败")
+    );
     assert!(!rt.shows("cargo test --all"));
     assert!(!rt.shows("stderr stack trace"));
 

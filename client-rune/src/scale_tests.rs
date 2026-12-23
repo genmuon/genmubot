@@ -464,6 +464,26 @@ fn the_generic_ai_look_stays_out() {
         if text.contains("\"Inter\"") || text.contains("Inter Variable") {
             found.push(format!("{name}: the Inter typeface"));
         }
+        // Facts side by side stand a wide space apart; the exceptions read a server's or a card's text.
+        let parses = [
+            "desktop/",
+            "view/source_card.rs",
+            "fixtures",
+            "app_spec",
+            "ui_tests/",
+        ];
+        for (at, code) in text.lines().enumerate() {
+            let code = code.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            if code.contains(" · ") && !parses.iter().any(|skip| name.starts_with(skip)) {
+                found.push(format!("{name}:{}: facts joined with a dot", at + 1));
+            }
+            if code.contains("icons::SPARKLES") {
+                found.push(format!("{name}:{}: the sparkles mark", at + 1));
+            }
+        }
         if text.contains("FontStyle::Italic") || text.contains(".italic(") {
             found.push(format!("{name}: slanted interface type"));
         }

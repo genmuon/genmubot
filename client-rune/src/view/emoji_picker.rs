@@ -494,10 +494,7 @@ fn body(
             .find(|(id, _, _)| *id == group)
             .map_or("全部", |(_, label, _)| label))
     } else {
-        genmubot_client_core::i18n::t(
-            "搜索结果 · {0}",
-            &[&items(s, host.as_ref()).len().to_string()],
-        )
+        tr("搜索结果")
     };
     let mut caption = row().w_full().min_h(24.0).center_y().gap(8.0).child(
         text(heading)

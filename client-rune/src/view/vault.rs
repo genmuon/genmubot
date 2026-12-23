@@ -2266,10 +2266,10 @@ fn ssh_authorizations(s: &State, k: &Kit, scope: Scope<'_>, draft: &Draft) -> Op
                                 })
                                 .filter_map(|(_, bot)| bot["name"].as_str())
                                 .collect::<Vec<_>>()
-                                .join(" · ");
+                                .join(", ");
                             let bots = if bots.is_empty() { tr("无") } else { bots };
                             Some(
-                                text(format!("{name} · {bots}"))
+                                text(format!("{name}\u{2003}{bots}"))
                                     .font(font(k, 12.0, 400.0))
                                     .color(k.c.text_weak)
                                     .wrap_anywhere(),
@@ -2570,8 +2570,8 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
     let key = format!("{VIEW_FIELD}{field}");
     let value = s.edits.get(&key)?;
     let label = match field {
-        "in_port" => format!("{} · {}", tr("收信服务器"), tr(label)),
-        "out_port" => format!("{} · {}", tr("发信服务器"), tr(label)),
+        "in_port" => format!("{} {}", tr("收信服务器"), tr(label)),
+        "out_port" => format!("{} {}", tr("发信服务器"), tr(label)),
         "private_key" => format!("{} (.p8)", tr("私钥")),
         _ if field.starts_with("extra-") => label.to_owned(),
         _ => tr(label),

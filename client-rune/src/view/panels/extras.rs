@@ -54,11 +54,15 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
         .gap(5.0)
         .child(super::list(k, rows))
         .child(
-            text(tr("字体：SIL OFL 1.1 · 图标：Solar Icons（CC-BY-4.0）"))
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .px(10.0)
-                .pb(4.0),
+            text(format!(
+                "{}\n{}",
+                tr("字体：SIL OFL 1.1"),
+                tr("图标：Solar Icons（CC-BY-4.0）")
+            ))
+            .font(crate::theme::font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .px(10.0)
+            .pb(4.0),
         )
         .child(history(s, k))
 }
@@ -107,14 +111,13 @@ fn history(s: &State, k: &Kit) -> El {
         return section;
     }
     let open = s.edits.contains_key(OLDER);
-    let count = older.len();
     section.child(crate::view::disclosure(
         k,
         "about-history-older",
         text(tr("更早的版本"))
             .font(crate::theme::font(k, 13.0, 500.0))
             .color(k.c.text_base),
-        Some(count.to_string()),
+        None,
         open,
         |s| {
             s.toggle_edit_flag(OLDER);
@@ -571,7 +574,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         && !unavailable
         && let Some(effort) = explicit.or(default)
     {
-        caption.push_str(" · ");
+        caption.push('\u{2003}');
         caption.push_str(&effort_name(Some(effort)));
     }
     let open =
@@ -840,7 +843,7 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
     let index = step.as_ref().map_or(0, |(index, ..)| *index);
     let shown = step.map_or_else(
         || tr("速度"),
-        |(_, label, ..)| format!("{} · {label}", tr("速度")),
+        |(_, label, ..)| format!("{}, {label}", tr("速度")),
     );
     let help = if !has_speeds {
         tr("当前模型不支持速度调节")

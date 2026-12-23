@@ -1740,7 +1740,7 @@ fn a_history_card_is_titled_with_its_file() {
         .iter()
         .find(|e| e.key.as_deref() == Some("space-card-title"))
         .and_then(|e| e.text.clone());
-    assert_eq!(title.as_deref(), Some("历史 · 周报.md"));
+    assert_eq!(title.as_deref(), Some("历史\u{2003}周报.md"));
 }
 
 #[test]

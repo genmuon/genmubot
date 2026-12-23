@@ -191,7 +191,7 @@ pub(super) fn stats_pill(s: &State, k: &Kit) -> Option<El> {
         if parts.is_empty() {
             tr("连接状态")
         } else {
-            parts.join(" · ")
+            parts.join("\u{2003}")
         }
     } else if let Some(rtt) = s.screen.rtt_ms {
         format!("{rtt} ms")
@@ -404,7 +404,7 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
 pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
     if let Some(upload) = &s.screen.upload {
         let (name, pct) = upload.snapshot();
-        let label = t("正在发送 {0} · {1}%", &[&name, &pct.to_string()]);
+        let label = format!("{}\u{2003}{pct}%", t("正在发送 {0}", &[&name]));
         return Some(
             row()
                 .key("screen-upload-progress")
@@ -616,7 +616,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                         super::select_quality(s, preset);
                     },
                 )
-                .detail(tr(preset.detail()))
+                .detail(preset.detail())
                 .checked(s.screen.quality == preset);
         }
         layer.extend(hung_menu(s, k, QUALITY_MENU, &tr("画质"), menu, 220.0));
@@ -628,7 +628,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             let chosen = selected.map_or(d.primary, |sel| sel == id.as_str());
             let title = t("屏幕 {0}", &[&(i + 1).to_string()]);
             let detail = match (d.name.is_empty(), d.width > 0 && d.height > 0) {
-                (false, true) => format!("{} · {}×{}", d.name, d.width, d.height),
+                (false, true) => format!("{}\u{2003}{}×{}", d.name, d.width, d.height),
                 (false, false) => d.name.clone(),
                 (true, true) => format!("{}×{}", d.width, d.height),
                 (true, false) => String::new(),

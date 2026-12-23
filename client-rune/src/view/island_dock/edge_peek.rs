@@ -301,7 +301,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             let label = if item.detail.is_empty() {
                 item.title.clone()
             } else {
-                format!("{} · {}", item.title, item.detail)
+                format!("{}, {}", item.title, item.detail)
             };
             list = list.child(
                 col()

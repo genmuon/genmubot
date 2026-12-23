@@ -52,7 +52,7 @@ pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
     .detail(if cfg!(any(target_os = "ios", target_os = "android")) {
         tr("当前任务完成后再发送")
     } else {
-        format!("{} · Alt+Enter", tr("当前任务完成后再发送"))
+        format!("{}\u{2003}Alt+Enter", tr("当前任务完成后再发送"))
     })
     .icon(&super::panels::icons::FILE_TEXT)
     .disabled(!send || s.queued_messages.is_none())
@@ -155,7 +155,7 @@ fn queued_row_label(text: &str, attachments: &[Value], has_attachments: bool) ->
     match (text_empty, attachment_label) {
         (true, Some(label)) => label,
         (true, None) => tr("附件"),
-        (false, Some(label)) => format!("{text} · {label}"),
+        (false, Some(label)) => format!("{text}\u{2003}{label}"),
         (false, None) => text.to_owned(),
     }
 }
@@ -410,14 +410,14 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         let label = queued_row_label(expected, attachments, message.has_attachments);
         let look = look.disabled(disabled || message.receiving);
         let label = if message.receiving {
-            format!("{} · {label}", tr("正在发送"))
+            format!("{}\u{2003}{label}", tr("正在发送"))
         } else if message.held {
-            format!("{} · {label}", tr("已暂停"))
+            format!("{}\u{2003}{label}", tr("已暂停"))
         } else if s.follow_up == Some(true)
             && message.follow_up.is_some()
             && message.follow_up == s.supplement_task
         {
-            format!("{} · {label}", tr("待补充"))
+            format!("{}\u{2003}{label}", tr("待补充"))
         } else {
             label
         };
@@ -517,7 +517,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             !pending.attachment_ids.is_empty(),
         );
         list = list.child(
-            queue_row("pending-send", format!("{} · {label}", tr("正在发送"))).on_mount(
+            queue_row("pending-send", format!("{}\u{2003}{label}", tr("正在发送"))).on_mount(
                 |_: &mut State, tx| {
                     tx.scroll_to_bottom_instant("composer-queue-scroll");
                     tx.live_only();
@@ -791,7 +791,7 @@ pub(super) fn composer(
             .w_full()
             .justify_center()
             .padding(12.0)
-            .child(text(format!("{} · {}", tr("归档"), tr("只读"))).color(k.c.text_muted));
+            .child(text(format!("{}\u{2003}{}", tr("归档"), tr("只读"))).color(k.c.text_muted));
     }
     // A message going up as a file is sent as it was when Send was pressed.
     let enabled = s.ready && s.selected.is_some() && !s.long_send_active();
@@ -1482,7 +1482,7 @@ pub(super) fn composer(
         .is_some_and(|bot| s.send_waits_for_computer(bot))
     {
         zone = zone.child(
-            text(format!("{} · {}", tr("工作电脑"), tr("正在处理")))
+            text(format!("{}\u{2003}{}", tr("工作电脑"), tr("正在处理")))
                 .key("composer-computer-status")
                 .role("status")
                 .px(16.0)

@@ -145,7 +145,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
     let mut body = row()
         .key(format!("glance-row-{row_id}"))
         .role("button")
-        .label(format!("{} · {}", entry.title, entry.detail))
+        .label(format!("{}, {}", entry.title, entry.detail))
         .focusable(true)
         .tab_index(tab_stop(s))
         .preserve_focus_on_press(KEEPS_FOCUS)

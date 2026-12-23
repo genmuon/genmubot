@@ -264,7 +264,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
     let header = row()
         .key(format!("bot-intro-header-{id}"))
         .role("button")
-        .label(format!("{} · {}", name, tr("打开聊天")))
+        .label(format!("{}, {}", name, tr("打开聊天")))
         .focusable(true)
         .focus_halo(k, crate::theme::radius::MD)
         .hover(crate::theme::hover_fill(k))

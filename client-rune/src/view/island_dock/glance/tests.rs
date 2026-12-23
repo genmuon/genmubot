@@ -2407,7 +2407,7 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
         rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
         for state in ["collapsed", "expanded", "collapsed"] {
             settle(&mut rt);
-            let stack = format!("工作邮箱, 1 封未读邮件 · 2 个书签, {state}");
+            let stack = format!("工作邮箱, 1 封未读邮件, 2 个书签, {state}");
             assert_eq!(spoken(&rt, INBOX), stack);
             click(&mut rt, INBOX);
         }
@@ -2941,13 +2941,13 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
     let reply = rt.state.selected_references().reply.unwrap();
     let daily = reply.card.as_deref().unwrap();
     assert_eq!(daily.title, "Per day");
-    assert!(daily.meta.starts_with('5') && daily.meta.ends_with(" · Extra spend"));
+    assert!(daily.meta.starts_with('5') && daily.meta.ends_with("\u{2003}Extra spend"));
     assert_eq!(reply.name.as_deref(), Some("Extra spend"));
     assert!(reply.text.contains("Per day: 5"));
     assert_eq!(reply.sources.len(), 1);
     let total = &reply.sources[0];
     assert_eq!(total.card.title, "Total");
-    assert_eq!(total.card.meta, "150 USD · Extra spend");
+    assert_eq!(total.card.meta, "150 USD\u{2003}Extra spend");
     assert_eq!(total.name, "Extra spend");
     assert!(total.text.contains("Total: 150 USD"));
     assert_eq!(

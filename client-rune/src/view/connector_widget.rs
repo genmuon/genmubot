@@ -2678,7 +2678,7 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ");
+        .join("\u{2003}");
         let title = event
             .str_nonempty("title")
             .map_or_else(|| tr("（无标题）"), str::to_owned);
@@ -2704,11 +2704,11 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
                 Some(date) => {
                     let wk = weekday_label(date.weekday());
                     let label = if date == today {
-                        format!("{} · {wk}", tr("今天"))
+                        format!("{}\u{2003}{wk}", tr("今天"))
                     } else if date == tomorrow {
-                        format!("{} · {wk}", tr("明天"))
+                        format!("{}\u{2003}{wk}", tr("明天"))
                     } else {
-                        format!("{} · {wk}", date.format("%m-%d"))
+                        format!("{}\u{2003}{wk}", date.format("%m-%d"))
                     };
                     (label, Some(date.format("%Y-%m-%d").to_string()))
                 }
@@ -2736,7 +2736,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             .h(28.0)
             .center()
             .child(
-                text(format!("{} · {}", tr("今天"), week_range_label(0)))
+                text(format!("{}\u{2003}{}", tr("今天"), week_range_label(0)))
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_base)
                     .truncate(),

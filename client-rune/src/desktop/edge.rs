@@ -203,7 +203,7 @@ fn window(row: &Value, name: &str) -> Option<(u8, String, String)> {
     let label = row["label"].as_str().unwrap_or_default().trim();
     let tip = if label.is_empty() {
         format!(
-            "{name} · {}",
+            "{name}\u{2003}{}",
             genmubot_client_core::i18n::t("剩 {0}%", &[&left.to_string()])
         )
     } else {
@@ -285,7 +285,7 @@ pub(crate) fn rings(board: &Value) -> Vec<Ring> {
                     };
                     let display_label = match pool {
                         Some(pool_name) if row_count > 1 && !label.is_empty() => {
-                            format!("{pool_name} · {label}")
+                            format!("{pool_name}\u{2003}{label}")
                         }
                         Some(pool_name) => pool_name.to_owned(),
                         None if !label.is_empty() => label.to_owned(),
@@ -1416,7 +1416,7 @@ fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
             info = info.child(header);
         }
         let title = if ring.name.is_none() && ring.title != ring.display_label {
-            format!("{} · {}", ring.title, ring.display_label)
+            format!("{}\u{2003}{}", ring.title, ring.display_label)
         } else {
             ring.title.clone()
         };

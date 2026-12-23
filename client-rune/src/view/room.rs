@@ -442,7 +442,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 )
             } else if editing && room.members.len() == FEWEST {
                 format!(
-                    "{} / {} · {}",
+                    "{} / {}\u{2003}{}",
                     room.members.len(),
                     MOST,
                     genmubot_client_core::i18n::t("至少保留 {0} 位", &[&FEWEST.to_string()])
@@ -613,7 +613,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     crate::theme::Button::new(tr(if !choosing && (!editing || room.needs_lead) {
                         "下一步"
                     } else if editing && choosing && !room.needs_lead {
-                        "确定"
+                        "选择"
                     } else if editing {
                         "保存"
                     } else {

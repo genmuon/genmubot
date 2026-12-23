@@ -267,7 +267,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
         let arrows = room - text_width - 18.0 >= natural - 36.0;
         let key_width = text_width + if arrows { 18.0 } else { 0.0 };
         room -= key_width;
-        let name = format!("{} · {}", tr("计量单位"), label);
+        let name = format!("{}, {}", tr("计量单位"), label);
         crate::theme::Button::new(label.clone())
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
@@ -1015,7 +1015,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         };
         let label = tr(title);
         let figure = format!(
-            "{} / {} · {}%",
+            "{} / {}\u{2003}{}%",
             currency.amount(spent, 2),
             currency.amount(limit, 2),
             pct
@@ -1261,7 +1261,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
             .px(10.0)
             .py(6.0)
             .role("button")
-            .label(format!("{} · {count} · {}", tr("今天"), tr("按 Bot")))
+            .label(format!("{}, {count}, {}", tr("今天"), tr("按 Bot")))
             .expanded(open)
             .focusable(true)
             .w_full()
@@ -1305,32 +1305,6 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
             });
         card = card.child(button);
         if !open {
-            if total > 0 {
-                let mut parts = [0_u64; 4];
-                for (i, bot) in rows.iter().enumerate() {
-                    parts[i.min(3)] += number(bot, "tokens");
-                }
-                card = card.child(
-                    row()
-                        .key("usage-today-meter")
-                        .w_full()
-                        .px(10.0)
-                        .mb(8.0)
-                        .h(5.0)
-                        .gap(2.0)
-                        .a11y_hidden()
-                        .children(parts.into_iter().enumerate().filter(|(_, n)| *n > 0).map(
-                            |(i, n)| {
-                                el().key(format!("usage-today-segment-{i}"))
-                                    .grow(n as f32)
-                                    .h_full()
-                                    .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
-                                    .radius(crate::theme::radius::PILL)
-                                    .fill(tone(i))
-                            },
-                        )),
-                );
-            }
             return Some(card);
         }
     } else {
@@ -1419,7 +1393,7 @@ fn limit_group(group: &Value, k: &Kit) -> El {
             let remaining = t("剩 {0}%", &[&left.to_string()]);
             // When it resets rides on the window's own line, not one of its own.
             let label = match value.str_nonempty("reset") {
-                Some(reset) => format!("{label} · {reset}"),
+                Some(reset) => format!("{label}\u{2003}{reset}"),
                 None => label.to_owned(),
             };
             col()
@@ -1507,7 +1481,7 @@ fn limit_list_with(
             .unwrap_or(k.c.bg_accent);
         let (left, low) = left_of(window, k);
         let title = if several {
-            format!("{name} · {label}")
+            format!("{name}\u{2003}{label}")
         } else {
             name.to_owned()
         };
@@ -1912,9 +1886,6 @@ fn table_row(
         line = line.hover(crate::theme::hover_fill(k));
     }
     for (i, value) in cells.iter().enumerate() {
-        if i > 0 {
-            line = line.child(crate::theme::column_rule(k, 0.0));
-        }
         let role = if header {
             "columnheader"
         } else if i == 0 {

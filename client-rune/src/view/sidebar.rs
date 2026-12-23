@@ -1250,11 +1250,11 @@ pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
         .unwrap_or_else(|| super::timeline::approvals::connector(s, connector));
     let doing = super::timeline::approvals::doing(request["method"].as_str().unwrap_or(""), path);
     if let Some(account) = action.str_nonempty("connector_account") {
-        format!("{name} · {doing} · {account}")
+        format!("{name}\u{2003}{doing}\u{2003}{account}")
     } else if name.is_empty() {
         doing
     } else {
-        format!("{name} · {doing}")
+        format!("{name}\u{2003}{doing}")
     }
 }
 
@@ -1513,7 +1513,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                 super::panels::small_primary(
                                     k,
                                     "waiting-batch-confirm",
-                                    "确认",
+                                    "全部批准",
                                     disabled,
                                     |s| {
                                         let Some((mode, items)) = s.waiting_batch_confirm.take()
@@ -1532,7 +1532,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                 super::panels::small_action(
                                     k,
                                     "waiting-batch-confirm",
-                                    "确认",
+                                    "全部拒绝",
                                     disabled,
                                     |s| {
                                         let Some((mode, items)) = s.waiting_batch_confirm.take()
@@ -2082,7 +2082,10 @@ pub(super) fn bot_subtitle(bot: &Value) -> String {
             _ => "等待需求",
         });
         return if let Some(title) = plan.str_nonempty("title") {
-            format!("{phase} · {}", crate::presentation::redact_text(title, &[]))
+            format!(
+                "{phase}\u{2003}{}",
+                crate::presentation::redact_text(title, &[])
+            )
         } else {
             phase
         };

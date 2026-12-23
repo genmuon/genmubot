@@ -155,7 +155,7 @@ fn mode_row(s: &State, k: &Kit, width: Option<f32>, material: bool) -> El {
             "glass-mode",
             &s.glass_mode,
             [
-                ("flow", tr("流光"), &icons::SPARKLES),
+                ("flow", tr("流光"), &super::icons::PALETTE),
                 ("solid", tr("纯色"), &icons::SQUARE),
                 ("clay", tr("软陶"), &super::icons::BOXES),
             ],

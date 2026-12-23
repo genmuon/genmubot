@@ -892,7 +892,7 @@ pub(super) fn choice_card(
         .as_ref()
         .map(|(line, _)| line)
         .or(below.as_ref())
-        .map_or_else(|| name.clone(), |line| format!("{name} · {line}"));
+        .map_or_else(|| name.clone(), |line| format!("{name}, {line}"));
     let (ink, muted, accent) = (k.c.text_base, k.c.text_muted, k.c.text_accent);
     let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
@@ -1148,7 +1148,7 @@ fn model_row(
 ) -> Option<El> {
     let id = item["id"].as_str()?.to_owned();
     let name = if platform == "windows" && id == "opencode" {
-        "OpenCode · DeepSeek V4.1 Flash Free".to_owned()
+        "OpenCode\u{2003}DeepSeek V4.1 Flash Free".to_owned()
     } else {
         item["name"].as_str().unwrap_or(&id).to_owned()
     };
@@ -1696,7 +1696,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 .child(primary(
                     k,
                     "onboarding-auth",
-                    &tr("登录 / 注册"),
+                    &tr("登录或注册"),
                     busy || invalid,
                     |s| s.onboarding.submit_email(),
                 ))
@@ -1892,7 +1892,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 } else if name.is_empty() || name == "Genmubot" {
                     tr("主服务器")
                 } else {
-                    format!("{} · {name}", tr("主服务器"))
+                    format!("{}\u{2003}{name}", tr("主服务器"))
                 };
                 let glyph = if personal && host["cloud"] != true {
                     &crate::view::icons::MONITOR_BOLD
@@ -2250,7 +2250,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 pill_button(
                     k,
                     &format!("onboarding-relogin-{number}"),
-                    &format!("{} · {name}", tr("重新登录")),
+                    &format!("{}\u{2003}{name}", tr("重新登录")),
                     locked,
                     move |s| {
                         s.account_request = Some(crate::model::AccountRequest::Relogin(number))
@@ -2479,9 +2479,8 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
     let hooks = crate::hooks::default_hooks();
     let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
     let submit = when(!busy && ready, |s| s.onboarding.team_submit());
-    // A field filled in (from a team link, say) has lost its placeholder, so every field keeps its
-    // name above it; always drawn, so the card does not grow on the first keystroke. The field
-    // already carries the name for screen readers.
+    // Each field is named above it, once: a name inside it would go as soon as it is filled in. The
+    // field already carries the name for screen readers.
     let named = |name: &str, field: El| {
         col()
             .w_full()
@@ -2495,12 +2494,13 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
     card.gap(5.5)
         .child(named(
             &company,
-            input(
+            input_with(
                 k,
                 "onboarding-team-company",
                 &company,
                 &f.company,
                 |o| &mut o.team.company,
+                |field| field.placeholder(""),
                 submit,
             ),
         ))
@@ -2514,12 +2514,13 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         .child(crate::theme::hairline(k))
         .child(named(
             &user,
-            input(
+            input_with(
                 k,
                 "onboarding-team-user",
                 &user,
                 &f.user,
                 |o| &mut o.team.user,
+                |field| field.placeholder(""),
                 submit,
             ),
         ))
@@ -2533,12 +2534,13 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         .child(crate::theme::hairline(k))
         .child(named(
             &password,
-            input(
+            input_with(
                 k,
                 "onboarding-team-password",
                 &password,
                 &f.password,
                 |o| &mut o.team.password,
+                |field| field.placeholder(""),
                 submit,
             ),
         ))

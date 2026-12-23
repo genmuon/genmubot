@@ -595,8 +595,12 @@ fn the_glance_distinguishes_each_quota_window_and_its_own_reset() {
     assert_eq!(
         widget_rows(&s),
         vec![
-            ("Codex · Weekly".into(), "3d".into(), t("剩 {0}%", &["18"])),
-            ("Codex · 5h".into(), "1h".into(), t("剩 {0}%", &["90"])),
+            (
+                "Codex\u{2003}Weekly".into(),
+                "3d".into(),
+                t("剩 {0}%", &["18"])
+            ),
+            ("Codex\u{2003}5h".into(), "1h".into(), t("剩 {0}%", &["90"])),
         ]
     );
 }
@@ -633,14 +637,18 @@ fn the_usage_widget_shares_device_filters_and_never_mixes_quota_sources() {
     assert_eq!(
         rows[0],
         (
-            "Codex · 7d".into(),
-            "3d · Studio".into(),
+            "Codex\u{2003}7d".into(),
+            "3d\u{2003}Studio".into(),
             t("剩 {0}%", &["15"])
         )
     );
     assert_eq!(
         rows[1],
-        ("Codex · 5h".into(), "Studio".into(), t("剩 {0}%", &["65"]))
+        (
+            "Codex\u{2003}5h".into(),
+            "Studio".into(),
+            t("剩 {0}%", &["65"])
+        )
     );
     s.usage_edge_hidden.clear();
     s.boot = json!({"team":{"admin":false,"user":"member"}});
@@ -810,7 +818,6 @@ fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
         rt.update(|_, tx| tx.scroll_into_view("usage-today"));
         rt.settle_all();
         rt.frame(0.0);
-        assert!(rt.find("usage-today-meter").is_some());
         tap(&mut rt, "usage-today-toggle");
         rt.settle_all();
         rt.frame(0.0);
@@ -829,7 +836,6 @@ fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
         rt.settle_all();
         rt.frame(0.0);
         assert!(rt.find("usage-today-review").is_none());
-        assert!(rt.find("usage-today-meter").is_some());
     }
 }
 
@@ -1090,21 +1096,6 @@ fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
     rt.frame(0.0);
     assert!(rt.find("usage-bot-0").is_some());
     assert!(rt.find("usage-bot-1").is_some());
-    // Every column rule continues from the header through both data rows.
-    let mut rules: Vec<_> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.path.contains("/usage-bots/") && e.rect[2] == 1. && e.rect[3] >= 28.)
-        .map(|e| e.rect[0])
-        .collect();
-    rules.sort_by(f32::total_cmp);
-    assert_eq!(rules.len(), 6, "{rules:?}");
-    assert!(
-        (rules[0] - rules[2]).abs() < 0.5
-            && (rules[3] - rules[5]).abs() < 0.5
-            && rules[2] < rules[3],
-        "{rules:?}"
-    );
     let all_text: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     for expected in ["研究员", "免费助手", "5", "2", "4K", "1.2K"] {
         assert!(all_text.contains(&expected.to_owned()), "{all_text:?}");

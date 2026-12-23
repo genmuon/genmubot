@@ -184,7 +184,7 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                 );
             if let Some(idx) = i.checked_sub(1) {
                 node.role("button")
-                    .label(format!("{name} · {assignment}"))
+                    .label(format!("{name}, {assignment}"))
                     .focusable(true)
                     .focus_halo(k, radius::MD)
                     .radius(radius::MD)

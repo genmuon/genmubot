@@ -364,7 +364,7 @@ pub fn choices(
                                 rows.push(Choice {
                                     id: format!("model:{vendor}:{id}"),
                                     title: name.into(),
-                                    source: format!("{} · {label}", t("模型")),
+                                    source: format!("{}\u{2003}{label}", t("模型")),
                                     kind: ChoiceKind::Model(ModelMention {
                                         provider: provider.into(),
                                         vendor: Some(vendor.into()),

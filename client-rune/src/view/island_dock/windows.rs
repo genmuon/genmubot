@@ -1207,7 +1207,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .map(meeting_line);
     let mut label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
     if let Some(meeting) = &meeting {
-        label = format!("{label} · {meeting}");
+        label = format!("{label}, {}", meeting.replace('\u{2003}', ", "));
     }
     // The bookmarks in a stack are icons of their own here. The pill has the name beside its icon.
     let bookmarks: Vec<_> = glance::sort_groups(s).into_iter().flatten().collect();
@@ -1293,11 +1293,11 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             .into_iter()
             .next()
             .map(|(head, detail, end)| {
-                let short = head.split(" · ").next().unwrap_or(&head);
+                let short = head.split("\u{2003}").next().unwrap_or(&head);
                 if !end.is_empty() {
-                    format!("{short} · {end}")
+                    format!("{short}\u{2003}{end}")
                 } else if !detail.is_empty() {
-                    format!("{short} · {detail}")
+                    format!("{short}\u{2003}{detail}")
                 } else {
                     head
                 }
@@ -3567,18 +3567,18 @@ mod tests {
                     event(long, 7, 37),
                     event("Lunch", 16, 60),
                 ],
-                format!("{} · {long}", soon("7")),
+                format!("{}\u{2003}{long}", soon("7")),
             ),
             (
                 vec![standup.clone(), focus, event("Lunch", 16, 60)],
-                format!("{} · Focus time", tr("进行中")),
+                format!("{}\u{2003}Focus time", tr("进行中")),
             ),
             // One gives way to the other without a change in the time that is shown.
-            (vec![standup], format!("{} · Standup", tr("进行中"))),
+            (vec![standup], format!("{}\u{2003}Standup", tr("进行中"))),
             // An invitation brings whatever text its sender put in.
             (
                 vec![event("Release\nreview ", 3, 5)],
-                format!("{} · Release review", soon("3")),
+                format!("{}\u{2003}Release review", soon("3")),
             ),
             (vec![event(" ", 4, 5)], soon("4")),
         ] {
@@ -3595,7 +3595,11 @@ mod tests {
                 };
                 let (name, face) = (part("widget-name"), part("widget-face"));
                 assert_eq!(name.text.as_deref(), Some(line.as_str()));
-                assert!(face.label.unwrap().ends_with(&line));
+                assert!(
+                    face.label
+                        .unwrap()
+                        .ends_with(&line.replace('\u{2003}', ", "))
+                );
                 // The pill cuts a long title. Its tooltip has the rest.
                 assert!(name.rect[0] + name.rect[2] <= Mode::Island.size().0);
                 assert!(!line.contains(long) || name.help == Some(line));
@@ -4506,7 +4510,7 @@ mod tests {
         rt.with_window(&island_key, |w| {
             w.frame(0.0);
             let expected = format!(
-                "Codex · {}",
+                "Codex\u{2003}{}",
                 genmubot_client_core::i18n::t("剩 {0}%", &["18"])
             );
             assert!(

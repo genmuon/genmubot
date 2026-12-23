@@ -208,7 +208,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
             .radius(crate::theme::radius::PILL)
             .fill(crate::theme::well_fill(k))
             .child(
-                rune::icon(&super::icons::SPARKLES, 13.0)
+                rune::icon(&super::icons::ARCHIVE, 13.0)
                     .color(k.c.text_muted)
                     .a11y_hidden(),
             )
@@ -1719,7 +1719,7 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
                 &format!("receipt-memory-{msg_id}"),
                 &tr("已更新记忆"),
                 k.c.text_weak,
-                Some(&icons::SPARKLES),
+                Some(&icons::BOOKMARK),
             )
             .on_press(move |s: &mut State| super::space::reveal(s, &path)),
         );
@@ -1731,7 +1731,7 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
                 &format!("receipt-shared-{msg_id}"),
                 &tr("已更新共享记忆"),
                 k.c.text_weak,
-                Some(&icons::SPARKLES),
+                Some(&icons::BOOKMARK),
             )
             .on_press(|s: &mut State| super::space::reveal(s, "shared")),
         );
@@ -1751,7 +1751,7 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
                     &format!("receipt-skill-{msg_id}-{skill_idx}"),
                     &label,
                     k.c.text_weak,
-                    Some(&icons::SPARKLES),
+                    Some(&icons::ZAP),
                 )
                 .on_press(move |s: &mut State| super::space::show(s, &path)),
             );
@@ -2576,7 +2576,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
         .child(
             el().size(2.0, 32.0)
                 .radius(crate::theme::radius::PILL)
-                .fill(crate::theme::accent_line(k, k.c.bg_accent))
+                .fill(crate::theme::separator(k))
                 .a11y_hidden(),
         )
         .child(

@@ -321,7 +321,7 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
     if whole {
         shown.extend(place(request));
         // A tool's own name is in the verb.
-        let place = value(request, "path").trim_matches('/').replace('/', " / ");
+        let place = value(request, "path").trim_matches('/').replace('/', " › ");
         if value(request, "method") != "TOOL" && !place.is_empty() {
             shown.push((0, tr("位置"), place));
         }
@@ -378,7 +378,7 @@ fn leaves(action: &Value) -> Vec<(String, String, Value)> {
             if name.is_empty() {
                 key
             } else {
-                format!("{name} · {key}")
+                format!("{name}\u{2003}{key}")
             }
         };
         match value {
@@ -599,7 +599,7 @@ impl<'a> DetailRows<'a> {
         caption: &str,
         val: impl std::fmt::Display,
     ) {
-        self.line(key, format!("{} · {val}", tr(caption)));
+        self.line(key, format!("{}\u{2003}{val}", tr(caption)));
     }
 
     fn opt_dot(&mut self, key: impl rune::memo::IntoMemoKey, caption: &str, val: &str) {
@@ -689,7 +689,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             }
         }
         return rows.company_parts(
-            format!("{} · {}", tr("公司空间"), tr(operation)),
+            format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
             "approval-target",
             value(change, "path"),
         );
@@ -716,7 +716,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             })
         {
             detail = Some(
-                label(format!("{} · {target}", tr("SSH 服务器")), k)
+                label(format!("{}\u{2003}{target}", tr("SSH 服务器")), k)
                     .key("approval-deployment-target"),
             );
             rows.dot("approval-deployment-address", "服务器地址", address);
@@ -733,7 +733,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 if operation["operation"] == "command" {
                     rows.copy(
                         "approval-ssh-command",
-                        format!("SSH · {}", value(operation, "command")),
+                        format!("SSH\u{2003}{}", value(operation, "command")),
                     );
                 } else {
                     rows.line("approval-ssh-operation", tr("上传"));
@@ -748,12 +748,12 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                     if let Some(destination) = operation["replace"].as_str() {
                         rows.copy(
                             "approval-ssh-replace",
-                            format!("{} · {destination}", tr("替换")),
+                            format!("{}\u{2003}{destination}", tr("替换")),
                         );
                     }
                     rows.copy(
                         "approval-ssh-digest",
-                        format!("SHA-256 · {}", value(&request["body"], "file_sha256")),
+                        format!("SHA-256\u{2003}{}", value(&request["body"], "file_sha256")),
                     );
                 }
             }
@@ -1490,7 +1490,7 @@ fn report(body: &Value, k: &Kit) -> El {
         .map(|key| value(body, key))
         .filter(|fact| !fact.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ");
+        .join("\u{2003}");
     let mut rows = DetailRows::new(k);
     rows.copy("approval-report-summary", value(body, "summary"));
     rows.line("approval-report-facts", facts);
@@ -1569,7 +1569,7 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
                 "邮箱尚未打开。"
             })
         });
-    let sender = label(format!("{} · {sender}", tr("发件人")), k).key("approval-mail-sender");
+    let sender = label(format!("{}\u{2003}{sender}", tr("发件人")), k).key("approval-mail-sender");
     let sender = if let Some(scope) = read {
         col()
             .w_full()
@@ -1660,8 +1660,8 @@ fn mail_target(mailbox: Option<&Mailbox>, folder: Option<&str>, name: &str, id: 
         .and_then(|message| message.subject.as_deref())
         .filter(|subject| !subject.is_empty());
     match subject {
-        Some(subject) => format!("{name} · #{id} · {subject}"),
-        None => format!("{name} · #{id}"),
+        Some(subject) => format!("{name}\u{2003}#{id}\u{2003}{subject}"),
+        None => format!("{name}\u{2003}#{id}"),
     }
 }
 
@@ -1677,7 +1677,7 @@ struct MailChange {
 
 impl MailChange {
     fn view(self, k: &Kit) -> El {
-        let mut account = label(format!("{} · {}", self.address, self.folder), k);
+        let mut account = label(format!("{}\u{2003}{}", self.address, self.folder), k);
         if !self.reads.is_empty() {
             let reads = self.reads;
             // Drawn-layout callbacks only run for a new node or a changed rect.
@@ -1804,7 +1804,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         if changes.is_empty() {
             tr("修改邮件")
         } else {
-            changes.join(" · ")
+            changes.join("\u{2003}")
         }
     };
     let subject = |subject: Option<&str>| {

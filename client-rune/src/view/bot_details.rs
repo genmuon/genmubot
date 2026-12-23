@@ -544,14 +544,14 @@ fn error(s: &State, path: &str, k: &Kit) -> Option<El> {
 /// The categories shown in the Bot settings navigator.
 fn settings_pages() -> [(Tab, &'static str, &'static rune::Icon); 6] {
     use super::{
-        icons::{SEND, SPARKLES},
+        icons::{BOOKMARK, SEND},
         panels::icons as glyphs,
     };
     [
         (Tab::Profile, "bot-tab-profile", &glyphs::BOT),
         (Tab::Access, "bot-tab-access", &glyphs::SHIELD_CHECK),
         (Tab::Channels, "bot-tab-channels", &SEND),
-        (Tab::Memory, "bot-tab-memory", &SPARKLES),
+        (Tab::Memory, "bot-tab-memory", &BOOKMARK),
         (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
         (Tab::Routines, "bot-tab-routines", &glyphs::CALENDAR_CLOCK),
     ]

@@ -144,7 +144,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                         primary(
                             k,
                             "new-bot-avatar-done",
-                            "确定",
+                            "选择",
                             disabled || !s.new_bot_look.valid(),
                             |s| s.new_bot_look.finish_edit(),
                         ),
@@ -2376,7 +2376,7 @@ fn new_bot_group(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
             continue;
         };
         let label = if choices.iter().any(|(_, label)| label == name) {
-            format!("{name} · {id}")
+            format!("{name}\u{2003}{id}")
         } else {
             name.to_owned()
         };

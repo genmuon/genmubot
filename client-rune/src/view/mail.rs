@@ -3067,7 +3067,7 @@ fn quote_mails_to_chat(s: &mut State, island: &str, ids: &[String]) {
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join("\u{2003}");
         if !meta.is_empty() {
             lines.push(meta);
         }
@@ -3140,7 +3140,7 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
         .clone()
         .filter(|subject| !subject.is_empty())
         .unwrap_or_else(|| tr("（无主题）"));
-    let label = format!("{who} · {subject}");
+    let label = format!("{who}, {subject}");
     let chip_subject = subject.clone();
     let line = list_line(
         k,

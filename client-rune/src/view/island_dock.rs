@@ -2531,7 +2531,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         ]
         .into_iter()
         .flatten()
-        .reduce(|badge, stack| format!("{badge} · {stack}"));
+        .reduce(|badge, stack| format!("{badge}, {stack}"));
         let mut key = if narrow {
             // A horizontal scroller uses the unbounded text width for its hit area
             // even when max_w clips the label. Give both the same shaped width.
@@ -2931,7 +2931,7 @@ fn meeting_line((minutes, event): (i64, &Value)) -> String {
     if title.is_empty() {
         time
     } else {
-        format!("{time} · {title}")
+        format!("{time}\u{2003}{title}")
     }
 }
 
@@ -3244,7 +3244,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     };
     let entry = |key, mark: El, name: String, brief: &str, verb: &str, enabled| {
         let label = tr(verb);
-        let hint = format!("{name} · {label}");
+        let hint = format!("{name}, {label}");
         let small = font(k, 12.0, 550.0);
         let ink = if enabled {
             k.c.text_accent
@@ -3325,7 +3325,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
         };
         if connector::team(kind) || connector::addable(s, kind) {
             let name = if connector::team(kind) {
-                format!("{} · {name}", tr("团队"))
+                format!("{}\u{2003}{name}", tr("团队"))
             } else {
                 name
             };
@@ -3351,7 +3351,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 action(format!("island-connect-{kind}"), false)
                     .opacity(1.0)
                     .w_full()
-                    .label(format!("{name} · {note}"))
+                    .label(format!("{name}, {note}"))
                     .child(mark().opacity(0.55))
                     .child(
                         col()
@@ -3460,15 +3460,11 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
         .gap(8.0)
         .child(super::grouped(k, rows))
         .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(rune::icon(&icons::SPARKLES, 14.0).color(k.c.text_muted))
-                .child(
-                    text(tr("模板"))
-                        .font(font(k, 12.0, 550.0))
-                        .color(k.c.text_muted),
-                ),
+            row().center_y().gap(6.0).child(
+                text(tr("模板"))
+                    .font(font(k, 12.0, 550.0))
+                    .color(k.c.text_muted),
+            ),
         )
         .child(super::grouped(k, templates))
         .child(prompts::ask(s, k, "想要什么挂件？"));
@@ -3794,16 +3790,13 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
         )
         .help_when_descendant_truncated("name", name, None);
     let body = panels::list(k, vec![target]).key("island-unpin-target");
+    let action = tr(if saved {
+        "移除书签"
+    } else {
+        "取消固定"
+    });
     let dialog = super::confirm_dialog::Confirm::body(
-        (
-            &tr(if saved {
-                "移除书签"
-            } else {
-                "取消固定"
-            }),
-            body,
-            &tr("确认"),
-        ),
+        (&action, body, &action),
         ("island-popup-close", "island-delete-confirm"),
         (false, s.busy, !s.ready),
     )
@@ -5953,7 +5946,7 @@ mod tests {
         let (quote, edit) = (tr("引用到对话"), tr("让 AI 改"));
         let author = "W".repeat(30);
         for (id, covered, archived, words) in [
-            ("one", false, false, Some(format!("{edit} · {author}"))),
+            ("one", false, false, Some(format!("{edit}\u{2003}{author}"))),
             ("one", true, false, None),
             ("two", false, false, Some(edit.clone())),
             ("pinned", false, false, None),
@@ -5962,7 +5955,7 @@ mod tests {
             // The conversation in view takes nothing, that of another Bot does.
             ("calendar", false, true, None),
             ("two", false, true, None),
-            ("one", false, true, Some(format!("{edit} · {author}"))),
+            ("one", false, true, Some(format!("{edit}\u{2003}{author}"))),
         ] {
             let mut s = workbench();
             s.fixture = true;
