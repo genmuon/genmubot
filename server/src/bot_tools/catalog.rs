@@ -204,7 +204,7 @@ pub fn definitions_with_provider(
                 "arguments":{"type":"object","description":"工具参数"}
             }
         })),
-        tool("task_plan", "三步以上任务用它展示并更新完整步骤清单（同一时间仅一步 in_progress，全部完成后标为 completed）。", json!({
+        tool("task_plan", "复杂多步任务需要展示进度时，用它展示并更新完整步骤清单（同一时间仅一步 in_progress，全部完成后标为 completed）。", json!({
             "type":"object",
             "required":["steps"],
             "additionalProperties":false,

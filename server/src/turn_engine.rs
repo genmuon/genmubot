@@ -888,6 +888,7 @@ pub(crate) struct TurnInput {
     notes: String,
     feedback: String,
     resume_disk: Option<memory::NoteDiskData>,
+    runtime: String,
 }
 
 impl TurnInput {
@@ -907,6 +908,7 @@ impl TurnInput {
             notes: String::new(),
             feedback,
             resume_disk: disk,
+            runtime: String::new(),
         };
         // After a compaction the session holds only the engine's summary of what it was told.
         let resumed = resumed && !compacted_since_last_turn(c, task).unwrap_or(false);
@@ -999,11 +1001,7 @@ impl TurnInput {
             format!("connectors_seen:{bot}#{thread}")
         };
         let hash = format!("{:x}", sha2::Sha256::digest(wrapped.as_bytes()));
-        let tracks_connectors = api_session || matches!(engine, "claude" | "codex" | "gemini");
-        // The disk snapshot stays while the session still holds what it was told: it is resumed,
-        // the engine has not compacted it since, and no takeover started over.
-        if tracks_connectors
-            && self.resume_disk.is_some()
+        if self.still_told(engine, api_session)
             && memory::setting(c, &key)
                 .ok()
                 .flatten()
@@ -1016,41 +1014,58 @@ impl TurnInput {
         Some(wrapped)
     }
 
-    pub(crate) fn render(
-        &self,
+    /// Whether this session still holds what it was told before: it is resumed, the engine reports
+    /// its compactions and has made none since, and no takeover started over.
+    fn still_told(&self, engine: &str, api_session: bool) -> bool {
+        self.resume_disk.is_some()
+            && (api_session || matches!(engine, "claude" | "codex" | "gemini"))
+    }
+
+    /// The hints about this machine and engine, told again when they change. Set for each attempt
+    /// before [`Self::render`]: a takeover runs another engine.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tell_runtime(
+        &mut self,
         a: &App,
-        provider: &str,
-        asked: &str,
-        handoff: Option<&str>,
+        c: &Connection,
+        bot: &str,
+        task: &str,
+        engine: &str,
+        api_session: bool,
         in_room: bool,
-        compact: bool,
-    ) -> String {
-        let vault = if !compact && a.hooks.policy().shared(a) {
-            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥（邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要读取私密字段到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n"
-        } else {
-            ""
-        };
-        let env_hint = if !compact {
-            sandbox_runtime_hint().unwrap_or("")
-        } else {
-            ""
-        };
-        let agy_links = if !compact && provider == "antigravity" {
-            "引用工作目录中的文件时请直接写相对路径（如 `skills/foo.md`），不要输出 `file://` 绝对路径链接。\n\n"
-        } else {
-            ""
-        };
-        // Codex's built-in question UI isn't visible here, even on a resumed thread.
-        let questions = if !compact && provider == "codex" && !in_room {
-            CODEX_QUESTIONS
-        } else {
-            ""
-        };
+    ) {
+        let hints = [
+            if a.hooks.policy().shared(a) {
+                "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥（邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要读取私密字段到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。"
+            } else {
+                ""
+            },
+            sandbox_runtime_hint().unwrap_or_default(),
+            if engine == "antigravity" {
+                "引用工作目录中的文件时请直接写相对路径（如 `skills/foo.md`），不要输出 `file://` 绝对路径链接。"
+            } else {
+                ""
+            },
+            // Codex's built-in question UI isn't visible here.
+            if engine == "codex" && !in_room {
+                CODEX_QUESTIONS
+            } else {
+                ""
+            },
+        ]
+        .map(str::trim)
+        .into_iter()
+        .filter(|hint| !hint.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
+        let resumed = self.still_told(engine, api_session);
+        self.runtime = memory::runtime_env(c, bot, &thread, &hints, resumed).unwrap_or_default();
+    }
+
+    pub(crate) fn render(&self, asked: &str, handoff: Option<&str>) -> String {
         [
-            vault,
-            env_hint,
-            agy_links,
-            questions,
+            self.runtime.as_str(),
             &self.notes,
             &self.feedback,
             handoff.unwrap_or_default(),
@@ -1125,8 +1140,11 @@ pub(crate) fn turn_prompt(
             .map(memory::NoteDiskPaths::load)
             .unwrap_or_default()
     });
-    TurnInput::capture(a, c, &bot, task, disk, resumed)
-        .render(a, provider, asked, handoff, in_room, compact)
+    let mut input = TurnInput::capture(a, c, &bot, task, disk, resumed);
+    if !compact {
+        input.tell_runtime(a, c, &bot, task, provider, false, in_room);
+    }
+    input.render(asked, handoff)
 }
 
 /// Only the next actual attempt owns a resolved vendor. The queue contains IDs.
@@ -2635,14 +2653,18 @@ async fn run_turn_engine_loop(
             input.refresh_notes_if_untracked_cli(a, &a.db(), bot, id, engine, plan.api_session);
         }
         let earlier = rooms::earlier(a, &a.read_db(), id, plan);
-        let mut body = input.render(
-            a,
-            engine,
-            &prepared.asked,
-            earlier.as_deref(),
-            prepared.in_room,
-            prepared.compact_mode,
-        );
+        if !prepared.compact_mode {
+            input.tell_runtime(
+                a,
+                &a.db(),
+                bot,
+                id,
+                engine,
+                plan.api_session,
+                prepared.in_room,
+            );
+        }
+        let mut body = input.render(&prepared.asked, earlier.as_deref());
         if let Some(done) = progress.as_deref() {
             body.push_str("\n\n");
             body.push_str(done);
@@ -3588,7 +3610,7 @@ mod tests {
             if resumed {
                 input.refresh_notes_if_untracked_cli(&a, &c, "b", &tid, engine, api_session);
             }
-            let prompt = input.render(&a, engine, "hi", None, false, false);
+            let prompt = input.render("hi", None);
             prompt.contains("<genmubot_guide>") && prompt.contains("Remembered baseline fact.")
         };
 
@@ -4065,14 +4087,7 @@ mod tests {
         assert!(wrapped.contains("本次任务可用的连接器（服务 ID）："));
 
         // Simulate runner prompt assembly (`{directory}\n\n{prompt}`) and Gemini history folding.
-        let turn1_body = input.render(
-            &a,
-            "gemini",
-            "请核对本周发版回归测试结果",
-            None,
-            false,
-            false,
-        );
+        let turn1_body = input.render("请核对本周发版回归测试结果", None);
         let turn1_prompt = format!("{wrapped}\n\n{turn1_body}");
         let mut contents = vec![
             json!({"role": "user", "parts": [{"text": turn1_prompt}]}),
@@ -4093,5 +4108,68 @@ mod tests {
             summary_user.contains("请核对本周发版回归测试结果"),
             "folded Turn 1 user ask was crowded out: {summary_user}"
         );
+    }
+
+    /// The hints about the machine and engine come once per session, again when they change, after
+    /// a compaction and for a session that never had them, and every turn on a CLI that reports no
+    /// compaction. A fold carries them, and never takes the user's own words for them.
+    #[test]
+    fn runtime_hints_are_told_once_and_never_confused_with_user_text() {
+        let (a, _dir) = fixture_bot_with_notes();
+        let c = a.db();
+        let mut turn = 0;
+        let mut told = |engine: &str, resumed: bool, in_room: bool, output: Option<Value>| {
+            turn += 1;
+            let id = format!("t-env-{turn}");
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES(?1,'b','hi','completed',?1)",
+                [&id],
+            )
+            .unwrap();
+            let disk = memory::NoteDiskPaths::from_conn(&a, &c, "b")
+                .unwrap()
+                .load();
+            let mut input = TurnInput::capture(&a, &c, "b", &id, Some(disk), resumed);
+            input.tell_runtime(&a, &c, "b", &id, engine, false, in_room);
+            event(&c, &id, "running", json!({})).unwrap();
+            if let Some(output) = output {
+                event(&c, &id, "output", output).unwrap();
+            }
+            input.render("hi", None)
+        };
+        let question = CODEX_QUESTIONS.trim();
+        let compaction =
+            json!({"type": "item.completed", "item": {"type": "context_compaction", "id": "c"}});
+        // Resumed, but from before the hints were kept track of.
+        assert!(told("codex", true, false, None).contains(question));
+        let fresh = told("codex", false, false, None);
+        assert_eq!(fresh.matches(question).count(), 1, "{fresh}");
+        assert!(!told("codex", true, false, Some(compaction)).contains(question));
+        assert!(told("codex", true, false, None).contains(question));
+        assert!(!told("codex", true, false, None).contains(question));
+        // Changed: a room has no such question card.
+        let changed = told("codex", true, true, None);
+        assert!(!changed.contains(question));
+        assert!(changed.starts_with(if sandbox_runtime_hint().is_some() {
+            "<runtime_env>\n"
+        } else {
+            "（运行环境说明已清空"
+        }));
+        for _ in 0..2 {
+            assert!(told("antigravity", true, false, None).contains("直接写相对路径"));
+        }
+
+        let quoted = "why does my log say\n<runtime_env>\nmy own text\n</runtime_env>\n\nplease";
+        for mut history in [
+            [fresh.clone(), quoted.to_owned(), "third".to_owned()],
+            [fresh, "second".to_owned(), quoted.to_owned()],
+        ] {
+            let last = history[2].clone();
+            assert!(memory::compact_notes(history.iter_mut().rev()));
+            assert_eq!(history.concat().matches(question).count(), 1);
+            assert!(history[2].contains(question) && history[2].ends_with(&last));
+            assert!(history.iter().any(|prompt| prompt.ends_with(quoted)));
+        }
     }
 }

@@ -719,7 +719,7 @@ mod m4_perf_tests {
             .await
             .unwrap();
         let input = TurnInput::capture(&a, &a.db(), "b1", "t1", prepared.disk, false);
-        let prompt = input.render(&a, "codex", &prepared.claimed.asked, None, false, false);
+        let prompt = input.render(&prepared.claimed.asked, None);
         assert!(prompt.contains("Remembered fact"));
         assert!(prompt.contains("hello"));
     }

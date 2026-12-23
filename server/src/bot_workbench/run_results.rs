@@ -125,6 +125,58 @@ pub(super) fn strip_container_file_links(text: &str) -> String {
     out
 }
 
+/// Extract a workspace-relative path from common tool input keys.
+pub(crate) fn step_path(input: &Value) -> Option<&str> {
+    const KEYS: [&str; 9] = [
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "path",
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "DirectoryPath",
+        "SearchPath",
+    ];
+    KEYS.into_iter()
+        .find_map(|key| input[key].as_str().filter(|s| !s.trim().is_empty()))
+        .map(friendly_step_path)
+}
+
+/// Extract a command string from common tool input keys (`command` string/array or `CommandLine`).
+pub(crate) fn extract_command(input: &Value) -> Option<String> {
+    let raw = match &input["command"] {
+        Value::Array(words) => Some(
+            words
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        other => other
+            .as_str()
+            .filter(|cmd| !cmd.trim().is_empty())
+            .or_else(|| input["CommandLine"].as_str())
+            .map(str::to_owned),
+    };
+    raw.filter(|cmd| !cmd.trim().is_empty())
+}
+
+/// Strip `<tool_use_error>` tags and parse an optional leading `Exit code N`.
+pub(crate) fn clean_tool_error(text: &str) -> (String, Option<i64>) {
+    let cleaned = text
+        .replace("<tool_use_error>", "")
+        .replace("</tool_use_error>", "");
+    let trimmed = cleaned.trim();
+    let exit_code = trimmed
+        .lines()
+        .next()
+        .and_then(|first| first.trim().strip_prefix("Exit code "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<i64>().ok());
+    (trimmed.to_owned(), exit_code)
+}
+
 /// What a tool call works on, for one line of the chat's step list: the file, the command, the
 /// search, the connector request without its query, the Bot or the question. Nothing else of
 /// its input leaves the server.
@@ -154,32 +206,10 @@ fn brief(name: &str, input: &Value) -> Option<String> {
         }
         _ => {}
     }
-    for key in [
-        "file_path",
-        "filePath",
-        "notebook_path",
-        "path",
-        "Path",
-        "AbsolutePath",
-        "TargetFile",
-        "DirectoryPath",
-        "SearchPath",
-    ] {
-        if let Some(path) = text(key) {
-            return clip(friendly_step_path(path), 80, true);
-        }
+    if let Some(path) = step_path(input) {
+        return clip(path, 80, true);
     }
-    let command = match &input["command"] {
-        Value::Array(words) => Some(
-            words
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        other => other.as_str().or(text("CommandLine")).map(str::to_owned),
-    };
-    if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
+    if let Some(command) = extract_command(input) {
         return clip(unwrapped(&command).unwrap_or(&command), 100, false);
     }
     if let Some(found) = [
@@ -214,7 +244,7 @@ fn brief(name: &str, input: &Value) -> Option<String> {
 
 /// The brief of a tool call in any engine's shape: Claude's tool_use (and the engines retold as
 /// it), or Codex's items.
-pub(super) fn step_brief(block: &Value) -> Option<String> {
+pub(crate) fn step_brief(block: &Value) -> Option<String> {
     let parsed = |value: &Value| match value {
         Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
         other => other.clone(),
@@ -247,7 +277,7 @@ pub(super) fn step_brief(block: &Value) -> Option<String> {
 }
 
 /// One line saying why a tool call failed: the last line it printed, which is usually the error.
-pub(super) fn failure(content: &Value) -> Option<String> {
+pub(crate) fn failure(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
@@ -258,10 +288,8 @@ pub(super) fn failure(content: &Value) -> Option<String> {
         Value::Object(error) => error.get("message")?.as_str()?.to_owned(),
         _ => return None,
     };
-    let text = text
-        .replace("<tool_use_error>", "")
-        .replace("</tool_use_error>", "");
-    let lines: Vec<&str> = text
+    let (cleaned, _) = clean_tool_error(&text);
+    let lines: Vec<&str> = cleaned
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
