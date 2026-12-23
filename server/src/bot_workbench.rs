@@ -1033,11 +1033,17 @@ fn attach_queue(
         messages::supplement_target(c, bot, thread, viewer)?
     };
     // The running engine, not the selected vendor or a locally installed CLI,
-    // knows whether it can checkpoint. Read just its first output by task cursor.
+    // knows whether it can checkpoint. Read the latest init/thread.started after
+    // any fallback event so failover updates step_follow_up immediately.
     let step_follow_up = match target.as_deref().filter(|_| !room) {
         Some(task) => c.prepare_cached(
-            "SELECT json_extract(data,'$.step_follow_up') IS 1 AND (json_extract(data,'$.subtype') IS 'init' OR json_extract(data,'$.type') IS 'thread.started')
-             FROM events WHERE task_id=?1 AND kind='output' ORDER BY id LIMIT 1"
+            "SELECT json_extract(data,'$.step_follow_up') IS 1
+             FROM events
+             WHERE task_id=?1
+               AND kind='output'
+               AND id > COALESCE((SELECT MAX(id) FROM events WHERE task_id=?1 AND kind='fallback'), 0)
+               AND (json_extract(data,'$.subtype') IS 'init' OR json_extract(data,'$.type') IS 'thread.started')
+             ORDER BY id DESC LIMIT 1"
         )?.query_row([task], |row|row.get::<_,bool>(0)).optional()?.unwrap_or(false),
         None => false,
     };
@@ -1658,4 +1664,79 @@ fn slim_output(data: Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod attach_queue_tests {
+    use super::*;
+
+    #[test]
+    fn attach_queue_reflects_backup_step_follow_up_after_fallback() {
+        let (a, _dir) = crate::tests::with_bot();
+        let c = a.db();
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('t1','b','hi','running','t1');
+             INSERT INTO task_execution_prompts(task_id,prompt)
+             VALUES('t1','hi');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m1','b','r1','t1','{\"text\":\"hi\"}','fresh','','user');",
+        )
+        .unwrap();
+
+        let check = || {
+            let mut out = json!({});
+            attach_queue(&mut out, &c, "b", "", None, false).unwrap();
+            assert_eq!(out["supplement_task"], "t1");
+            out["follow_up"].as_bool().unwrap()
+        };
+
+        // Primary Claude emits init with step_follow_up = true.
+        insert_event(
+            &c,
+            "t1",
+            "output",
+            &json!({"type":"system","subtype":"init","session_id":"s1","step_follow_up":true}),
+        )
+        .unwrap();
+        assert!(check());
+
+        // Failover event invalidates the primary's capability until the backup emits init.
+        insert_event(
+            &c,
+            "t1",
+            "fallback",
+            &json!({"from":"claude","to":"gemini","reason":"upstream_error"}),
+        )
+        .unwrap();
+        assert!(!check());
+
+        // Backup engine emits init without step_follow_up.
+        insert_event(
+            &c,
+            "t1",
+            "output",
+            &json!({"type":"system","subtype":"init","session_id":"s2","step_follow_up":false}),
+        )
+        .unwrap();
+        assert!(!check());
+
+        // Second failover to Codex emits thread.started with step_follow_up = true.
+        insert_event(
+            &c,
+            "t1",
+            "fallback",
+            &json!({"from":"gemini","to":"codex","reason":"limited"}),
+        )
+        .unwrap();
+        assert!(!check());
+        insert_event(
+            &c,
+            "t1",
+            "output",
+            &json!({"type":"thread.started","thread_id":"th-1","step_follow_up":true}),
+        )
+        .unwrap();
+        assert!(check());
+    }
 }

@@ -217,6 +217,21 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
             .iter()
             .any(|code| crate::has_http_status_indicator(&lower, code))
 }
+fn failure_detail(v: &Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["result", "error", "errors", "message"] {
+        if let Some(field) = v.get(key).filter(|val| !val.is_null()) {
+            match field {
+                Value::String(text) if text.is_empty() => {}
+                Value::String(text) => parts.push(text.clone()),
+                Value::Array(items) if items.is_empty() => {}
+                _ => parts.push(field.to_string()),
+            }
+        }
+    }
+    parts.join("\n")
+}
+
 impl StreamSummary {
     fn observe_failure(&mut self, detail: &str) {
         self.limited |= limit_hit(detail);
@@ -236,7 +251,8 @@ impl StreamSummary {
             || ["error", "turn.failed"].contains(&v["type"].as_str().unwrap_or(""))
             || (v["type"] == "result" && v["subtype"] != "success");
         if failure {
-            self.observe_failure(&v.to_string());
+            let detail = failure_detail(v);
+            self.observe_failure(&detail);
             if v["permission_denials"]
                 .as_array()
                 .is_some_and(|denials| !denials.is_empty())
@@ -287,6 +303,8 @@ struct Retell {
     text: String,
     /// Antigravity's tool steps already told, which update more than once.
     tools: Vec<u64>,
+    /// Antigravity's tool steps whose terminal DONE/ERROR result was already emitted.
+    tools_done: std::collections::HashSet<u64>,
     message: Option<String>,
     messages: usize,
     last: String,
@@ -502,8 +520,10 @@ impl Retell {
                     out.push(tool_event);
                 }
                 match step["state"].as_str() {
-                    Some("DONE") => out.push(Self::tool_result(&id, &info["output"], false)),
-                    Some("ERROR") => {
+                    Some("DONE") if self.tools_done.insert(index) => {
+                        out.push(Self::tool_result(&id, &info["output"], false))
+                    }
+                    Some("ERROR") if self.tools_done.insert(index) => {
                         out.push(Self::tool_result(&id, &info["error"]["message"], true))
                     }
                     _ => {}
@@ -589,10 +609,11 @@ impl Retell {
     }
     /// OpenCode never says it is done; a last step that stopped by itself, with no error, is.
     fn end(&mut self, provider: &str) -> Vec<Vec<u8>> {
-        if provider != "opencode" || self.ended || self.session.is_none() {
+        if provider != "opencode" || self.ended || (self.session.is_none() && self.error.is_none())
+        {
             return Vec::new();
         }
-        let success = self.stopped && self.error.is_none();
+        let success = self.session.is_some() && self.stopped && self.error.is_none();
         vec![self.result(success).to_string().into_bytes()]
     }
 }
@@ -957,11 +978,16 @@ pub fn answered(line: &Value) -> bool {
         _ => false,
     }
 }
+struct PendingWrite {
+    bytes: Vec<u8>,
+    offset: usize,
+    follow_up: bool,
+}
 /// Claude acknowledges stdin messages by replaying their UUID. Keep these
 /// envelopes out of history; the workbench owns the original user messages.
 pub(super) struct ClaudeInput {
     stdin: Option<tokio::process::ChildStdin>,
-    initial: Option<String>,
+    pending_write: Option<PendingWrite>,
     updates: crate::tool_proxy::TurnInput,
     ready: bool,
     /// A forked run takes messages sent during it only once the model [`answered`], so a fork
@@ -975,39 +1001,78 @@ impl ClaudeInput {
         initial: String,
         wait_for_answer: bool,
     ) -> Self {
+        let bytes = Self::format_message(&uuid::Uuid::new_v4().to_string(), initial);
         Self {
             stdin: Some(stdin),
-            initial: Some(initial),
+            pending_write: Some(PendingWrite {
+                bytes,
+                offset: 0,
+                follow_up: false,
+            }),
             updates: crate::tool_proxy::TurnInput::new(Some(proxy)),
             ready: false,
             wait_for_answer,
         }
     }
-    async fn send(&mut self, id: &str, text: String) -> Result<(), String> {
+    fn format_message(id: &str, text: String) -> Vec<u8> {
         let message = json!({"type":"user","uuid":id,"parent_tool_use_id":null,
             "message":{"role":"user","content":text}});
-        self.stdin
-            .as_mut()
-            .ok_or("Claude input closed")?
-            .write_all(format!("{message}\n").as_bytes())
-            .await
-            .map_err(|_| "Claude input closed".to_owned())
+        format!("{message}\n").into_bytes()
+    }
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+        self.pending_write = None;
     }
     async fn read<R: AsyncRead + Unpin>(
         &mut self,
         output: &mut R,
         buf: &mut [u8],
     ) -> Result<usize, String> {
-        if let Some(prompt) = self.initial.take() {
-            self.send(&uuid::Uuid::new_v4().to_string(), prompt).await?;
-        }
         loop {
-            tokio::select! {
-                line = output.read(buf) => return line.map_err(|_|"CLI output read failed".to_owned()),
-                input = self.updates.next(), if self.ready && self.stdin.is_some() => {
-                    if self.send(&input.receipt, input.text).await.is_err() {
-                        self.stdin = None;
-                        self.updates.finish(false).await;
+            if self.stdin.is_none() {
+                self.pending_write = None;
+            }
+            if let (Some(stdin), Some(pending)) = (self.stdin.as_mut(), self.pending_write.as_mut())
+            {
+                // Drive stdin writes concurrently with stdout reads so >64 KiB prompts cannot
+                // deadlock and early EPIPE still drains startup error JSON to EOF.
+                tokio::select! {
+                    line = output.read(buf) => {
+                        return line.map_err(|_| "CLI output read failed".to_owned());
+                    }
+                    written = stdin.write(&pending.bytes[pending.offset..]) => {
+                        match written {
+                            Ok(0) | Err(_) => {
+                                let follow_up = pending.follow_up;
+                                self.stdin = None;
+                                self.pending_write = None;
+                                if follow_up {
+                                    self.updates.finish(false).await;
+                                }
+                            }
+                            Ok(n) => {
+                                let done = {
+                                    pending.offset += n;
+                                    pending.offset >= pending.bytes.len()
+                                };
+                                if done {
+                                    self.pending_write = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    line = output.read(buf) => {
+                        return line.map_err(|_| "CLI output read failed".to_owned());
+                    }
+                    input = self.updates.next(), if self.ready && self.stdin.is_some() => {
+                        self.pending_write = Some(PendingWrite {
+                            bytes: Self::format_message(&input.receipt, input.text),
+                            offset: 0,
+                            follow_up: true,
+                        });
                     }
                 }
             }
@@ -1017,6 +1082,8 @@ impl ClaudeInput {
 /// Where each finished line of a CLI's output goes, within the limits.
 struct Sink {
     claude: Option<ClaudeInput>,
+    /// A Claude result held until a late follow-up is replayed or the output ends.
+    deferred_result: Option<Vec<u8>>,
     summary: StreamSummary,
     kind: &'static str,
     tx: mpsc::Sender<(String, Value)>,
@@ -1072,6 +1139,7 @@ impl Sink {
             .flatten();
         if let Some(value) = &mut value {
             if self.provider == "claude" && value["type"] == "user" && value["isReplay"] == true {
+                let mut accepted_deferred = None;
                 if let Some(claude) = &mut self.claude {
                     if claude
                         .updates
@@ -1079,6 +1147,14 @@ impl Sink {
                         .is_some_and(|id| value["uuid"] == id)
                     {
                         claude.updates.finish(true).await;
+                        accepted_deferred = self.deferred_result.take();
+                    }
+                }
+                if let Some(deferred) = accepted_deferred {
+                    if let Ok(deferred_val) = serde_json::from_slice::<Value>(&deferred) {
+                        if let Some(usage) = terminal_usage(&deferred_val) {
+                            self.send(("output".into(), usage)).await;
+                        }
                     }
                 }
                 return;
@@ -1096,12 +1172,11 @@ impl Sink {
                 claude.ready |= answered(value);
                 if value["type"] == "result" {
                     // Claude can finish the original answer just as input arrives.
-                    // EOF drains accepted input. Do not end before its reply.
-                    claude.stdin.take();
-                    if claude.updates.pending().is_some() && value["subtype"] == "success" {
-                        if let Some(usage) = terminal_usage(value) {
-                            self.send(("output".into(), usage)).await;
-                        }
+                    // EOF drains accepted input. Do not end before its reply. An error is held
+                    // too: Claude still runs input it has already read after a failed request.
+                    claude.close_stdin();
+                    if claude.updates.pending().is_some() {
+                        self.deferred_result = Some(line);
                         return;
                     }
                 }
@@ -1205,6 +1280,7 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
 ) -> Result<StreamSummary, String> {
     let mut sink = Sink {
         claude,
+        deferred_result: None,
         ended,
         summary: StreamSummary::default(),
         kind,
@@ -1261,6 +1337,12 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
         for told in retell.end(&provider) {
             sink.take(told, false).await;
         }
+    }
+    if let Some(claude) = &mut sink.claude {
+        claude.updates.finish(false).await;
+    }
+    if let Some(deferred) = sink.deferred_result.take() {
+        sink.take(deferred, false).await;
     }
     // What the end itself said counts as one more line.
     sink.line_done(read + 1, kept).await;
@@ -1546,6 +1628,7 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
         denials_shown: Default::default(),
         bundle: None,
         claude: None,
+        deferred_result: None,
         ended: None,
     };
     let terminal = json!({
@@ -2061,5 +2144,472 @@ mod rejection_properties {
         );
         assert_eq!(summary.restriction, Some(CLAUDE_CLI_OUTDATED));
         assert!(!summary.upstream_error);
+    }
+
+    #[test]
+    fn claude_overload_result_with_empty_permission_denials_sets_upstream_error() {
+        let mut summary = StreamSummary::default();
+        summary.observe(
+            "claude",
+            &json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "529 overloaded_error",
+                "permission_denials": [],
+            }),
+        );
+        assert!(summary.failed);
+        assert!(summary.upstream_error);
+        assert_eq!(summary.restriction, None);
+
+        // Non-empty permission_denials still records TOOL_DENIED.
+        let mut denied = StreamSummary::default();
+        denied.observe(
+            "claude",
+            &json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "API Error: 503 Service Unavailable",
+                "permission_denials": [{"tool_name": "Bash"}],
+            }),
+        );
+        assert!(denied.upstream_error);
+        assert_eq!(denied.restriction, Some(TOOL_DENIED));
+    }
+
+    #[tokio::test]
+    async fn opencode_emits_error_result_before_session_id() {
+        let input = format!(
+            "{}\n",
+            json!({"type":"error","error":{"message":"HTTP 503 Service Unavailable"}})
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let summary = pump(
+            input.as_bytes(),
+            "output",
+            tx,
+            "opencode".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(summary.failed);
+        assert!(summary.upstream_error);
+        assert!(!summary.terminal_success);
+        let mut results = Vec::new();
+        while let Some((_, event)) = rx.recv().await {
+            if event["type"] == "result" {
+                results.push(event);
+            }
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["is_error"], true);
+        assert_eq!(results[0]["subtype"], "error_during_execution");
+        assert_eq!(results[0]["result"], "HTTP 503 Service Unavailable");
+        assert!(results[0]["session_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn antigravity_deduplicates_repeated_tool_done_and_error_frames() {
+        let frames = [
+            json!({"event":"init","conversation_id":"conv-1"}),
+            json!({"event":"step_update","step_update":{
+                "step_index":1,"step_type":"tool","state":"RUNNING",
+                "tool_name":"Read","tool_info":{"parameters":{"path":"a.rs"}}
+            }}),
+            json!({"event":"step_update","step_update":{
+                "step_index":1,"step_type":"tool","state":"DONE",
+                "tool_name":"Read","tool_info":{"parameters":{"path":"a.rs"},"output":"ok"}
+            }}),
+            json!({"event":"step_update","step_update":{
+                "step_index":1,"step_type":"tool","state":"DONE",
+                "tool_name":"Read","tool_info":{"parameters":{"path":"a.rs"},"output":"ok"}
+            }}),
+            json!({"event":"step_update","step_update":{
+                "step_index":2,"step_type":"tool","state":"ERROR",
+                "tool_name":"Bash","tool_info":{"parameters":{"cmd":"false"},"error":{"message":"boom"}}
+            }}),
+            json!({"event":"step_update","step_update":{
+                "step_index":2,"step_type":"tool","state":"ERROR",
+                "tool_name":"Bash","tool_info":{"parameters":{"cmd":"false"},"error":{"message":"boom"}}
+            }}),
+            json!({"event":"result","result":{"status":"SUCCESS"}}),
+        ];
+        let input: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let (tx, mut rx) = mpsc::channel(32);
+        let summary = pump(
+            input.as_bytes(),
+            "output",
+            tx,
+            "antigravity".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(summary.terminal_success);
+        let mut tool_results = Vec::new();
+        while let Some((_, event)) = rx.recv().await {
+            if event["type"] == "user" {
+                for block in event["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        tool_results.push((
+                            block["tool_use_id"].as_str().unwrap().to_owned(),
+                            block["is_error"].as_bool().unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            tool_results,
+            vec![
+                ("agy-tool-1".to_owned(), false),
+                ("agy-tool-2".to_owned(), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_stdin_epipe_still_drains_stdout_error_json() {
+        use std::process::Stdio;
+        let (lease, _calls) = crate::tool_proxy::tests::live_input().await;
+        // Child immediately closes stdin and exits so initial stdin write hits EPIPE.
+        let mut child = tokio::process::Command::new("python3")
+            .args(["-c", "import os; os.close(0)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let _ = child.wait().await;
+
+        let input = ClaudeInput::new(lease.config().clone(), stdin, "x".repeat(2048), false);
+        let err_line = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "API Error: 529 overloaded_error",
+            "permission_denials": [],
+        });
+        let raw = format!("{err_line}\n");
+        let (tx, mut rx) = mpsc::channel(16);
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pump_noting(
+                raw.as_bytes(),
+                "output",
+                tx,
+                "claude".into(),
+                vec![],
+                None,
+                None,
+                Some(input),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(summary.failed);
+        assert!(summary.upstream_error);
+        let mut saw_result = false;
+        while let Some((_, event)) = rx.recv().await {
+            if event["type"] == "result" && event["is_error"] == true {
+                saw_result = true;
+            }
+        }
+        assert!(saw_result);
+    }
+
+    #[tokio::test]
+    async fn large_initial_prompt_does_not_deadlock_when_stdout_fills_before_stdin_read() {
+        use std::process::Stdio;
+        let (lease, _calls) = crate::tool_proxy::tests::live_input().await;
+        // Write >128 KiB to stdout BEFORE reading a >128 KiB initial prompt from stdin.
+        let script = r#"
+import json, sys
+for i in range(40):
+    print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":"y"*4096}]}}), flush=True)
+line = sys.stdin.readline()
+msg = json.loads(line)
+print(json.dumps({"type":"result","subtype":"success","result":f"len={len(msg['message']['content'])}"}), flush=True)
+"#;
+        let mut child = tokio::process::Command::new("python3")
+            .args(["-u", "-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let big_prompt = "p".repeat(140_000);
+        let input = ClaudeInput::new(lease.config().clone(), stdin, big_prompt, false);
+        let (tx, mut rx) = mpsc::channel(128);
+        let pump_task = tokio::spawn(pump_noting(
+            stdout,
+            "output",
+            tx,
+            "claude".into(),
+            vec![],
+            None,
+            None,
+            Some(input),
+        ));
+        let mut last_result = None;
+        let drain = tokio::spawn(async move {
+            while let Some((_, event)) = rx.recv().await {
+                if event["type"] == "result" {
+                    last_result = event["result"].as_str().map(str::to_owned);
+                }
+            }
+            last_result
+        });
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), pump_task)
+            .await
+            .expect("pump_noting deadlocked on >64 KiB pipes")
+            .unwrap()
+            .unwrap();
+        assert!(summary.terminal_success);
+        assert_eq!(drain.await.unwrap().as_deref(), Some("len=140000"));
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn claude_eof_recovers_deferred_result_and_declines_unaccepted_follow_up() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let long = std::time::Duration::from_secs(5);
+        let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+        let mut child = tokio::process::Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                "import sys; sys.stdin.readline(); print('ready', flush=True); sys.stdin.readline(); print('got_follow_up', flush=True)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+        let input = ClaudeInput::new(
+            lease.config().clone(),
+            child.stdin.take().unwrap(),
+            "first".into(),
+            false,
+        );
+        let (mut out_writer, out_reader) = tokio::io::duplex(4096);
+        let (tx, mut events) = mpsc::channel(32);
+        let pump_task = tokio::spawn(pump_noting(
+            out_reader,
+            "output",
+            tx,
+            "claude".into(),
+            vec![],
+            None,
+            None,
+            Some(input),
+        ));
+
+        let mut line = String::new();
+        tokio::time::timeout(long, child_stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+
+        // Trigger follow-up send after init.
+        let init = json!({"type":"system","subtype":"init","session_id":"sess-1"});
+        out_writer
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(long, calls.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            json!({"wait":true})
+        );
+        line.clear();
+        tokio::time::timeout(long, child_stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), "got_follow_up");
+
+        // Emit a successful result without isReplay, then close stdout (EOF).
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "initial reply",
+            "session_id": "sess-1",
+            "usage": {"input_tokens": 11, "output_tokens": 7},
+        });
+        out_writer
+            .write_all(format!("{result}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(out_writer);
+
+        assert_eq!(
+            tokio::time::timeout(long, calls.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            json!({"declined":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8"})
+        );
+        let summary = tokio::time::timeout(long, pump_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(summary.terminal_success);
+        let mut results = Vec::new();
+        while let Some((_, event)) = events.recv().await {
+            if event["type"] == "result" {
+                results.push(event);
+            }
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["result"], "initial reply");
+        assert_eq!(results[0]["session_id"], "sess-1");
+        assert_eq!(results[0]["usage"]["input_tokens"], 11);
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn claude_error_result_waits_to_learn_whether_the_follow_up_ran() {
+        for replayed in [false, true] {
+            error_result_with_a_pending_follow_up(replayed).await;
+        }
+    }
+
+    async fn error_result_with_a_pending_follow_up(replayed: bool) {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let long = std::time::Duration::from_secs(5);
+        let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+        let mut child = tokio::process::Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                "import sys; sys.stdin.readline(); print('ready', flush=True); sys.stdin.readline(); print('got_follow_up', flush=True)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+        let input = ClaudeInput::new(
+            lease.config().clone(),
+            child.stdin.take().unwrap(),
+            "first".into(),
+            false,
+        );
+        let (mut out_writer, out_reader) = tokio::io::duplex(4096);
+        let (tx, mut events) = mpsc::channel(32);
+        let pump_task = tokio::spawn(pump_noting(
+            out_reader,
+            "output",
+            tx,
+            "claude".into(),
+            vec![],
+            None,
+            None,
+            Some(input),
+        ));
+
+        let mut line = String::new();
+        tokio::time::timeout(long, child_stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+
+        let init = json!({"type":"system","subtype":"init","session_id":"sess-err"});
+        out_writer
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(long, calls.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            json!({"wait":true})
+        );
+        line.clear();
+        tokio::time::timeout(long, child_stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), "got_follow_up");
+
+        // Claude may already hold the follow-up when the request fails.
+        let err_result = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "529 overloaded_error",
+            "permission_denials": [],
+        });
+        out_writer
+            .write_all(format!("{err_result}\n").as_bytes())
+            .await
+            .unwrap();
+        let receipt = "674f1c80-e5d2-4331-88f9-bfc23a1d6cf8";
+        if replayed {
+            let replay = json!({"type":"user","isReplay":true,"uuid":receipt});
+            let recovered = json!({"type":"result","subtype":"success","is_error":false,
+                "result":"follow-up reply"});
+            out_writer
+                .write_all(format!("{replay}\n{recovered}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(out_writer);
+        let outcome = if replayed { "received" } else { "declined" };
+        assert_eq!(
+            tokio::time::timeout(long, calls.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            json!({(outcome):receipt})
+        );
+
+        let summary = tokio::time::timeout(long, pump_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.failed, !replayed);
+        assert_eq!(summary.upstream_error, !replayed);
+        assert_eq!(summary.terminal_success, replayed);
+        let mut results = Vec::new();
+        while let Some((_, event)) = events.recv().await {
+            if event["type"] == "result" {
+                results.push(event["result"].clone());
+            }
+        }
+        let kept = if replayed {
+            "follow-up reply"
+        } else {
+            "529 overloaded_error"
+        };
+        assert_eq!(results, [kept]);
+        assert!(calls.try_recv().is_err());
+        let _ = child.wait().await;
     }
 }
