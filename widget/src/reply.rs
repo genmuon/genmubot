@@ -188,6 +188,11 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
         }
         "text" | "badge" | "empty" => out.extend(s("value").map(str::to_owned)),
         "bars" | "line" => {
+            out.extend(
+                s("label")
+                    .or_else(|| s("title"))
+                    .map(|t| format!("**{t}**")),
+            );
             let labels = list(&p["labels"]);
             let values = list(&p["values"]);
             let series = values.first().is_some_and(Value::is_array);
@@ -243,6 +248,11 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
             out.push(line);
         }
         "pairs" => {
+            out.extend(
+                s("title")
+                    .or_else(|| s("label"))
+                    .map(|t| format!("**{t}**")),
+            );
             for pair in list(&p["items"]) {
                 out.push(format!(
                     "- {}: {}",
@@ -1048,6 +1058,12 @@ pub fn resolve<'a>(root: &'a Value, edits: Option<&Value>, history: bool) -> Cow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_pairs_keep_their_name_in_words() {
+        let card = parse(r#"{"t":"pairs","p":{"title":"Android","items":[["Installs",52]]}}"#);
+        assert_eq!(markdown(&card.unwrap()), "**Android**\n- Installs: 52");
+    }
 
     #[test]
     fn partial_children_are_real_json_and_unchanged_by_the_next_token() {

@@ -140,6 +140,9 @@ The card parser in `widget/src/reply.rs` accepts up to 256 KiB, 400 parts, 12 ne
 Chat cards use the width available in the bubble, up to 520 points. The title wraps at the top and the source follows the content. In a pinned pane the title stays in the header if it fits. Renaming the pane keeps the original title above the content.
 
 - Use the same form layout for inputs, totals, lists, charts, progress and steps. Adjacent fields share a divided settings list. The app aligns amounts on the right and stacks long values or options when space runs out.
+- To compare things, give each its own `pairs` with a `p.title` (its name) and the same labels, side by side in `columns`. They are drawn as one table: a column for each name and a line for each label. On a narrow screen each label stands over its line of figures. Without room for that, or when fewer than half the labels are shared, each name heads its own list.
+- Two to four short figures in a `pairs` of their own stand large, side by side: use them for the totals above a table. Dates, times and words, or figures too long for their share, are drawn as a list.
+- Write a figure first and its conversion or remark in brackets after it, as in `$156.69 (about ¥25,305)`. The card sets the bracketed words smaller, under the figure.
 - For a line chart supply up to four series, indexed from the first tick. A shorter series ends at its last observation. A lone point appears as a dot beside other series or as a value on its own. Dense axes keep their endpoints. Hover over a bar or a point to read its value.
 - The first available destination is the primary action. Copy and reset are secondary. On titled forms the automatic reset sits next to the pin. Untitled forms and pinned snapshots keep it in the action row.
 

@@ -518,6 +518,41 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
     pin_handle(s, k, id, source, root, owner, None)
 }
 
+/// The title a reply's card stands under, which is also the key that keeps it.
+pub(super) fn titled(root: &Value) -> Option<&str> {
+    (root["t"] == "card")
+        .then(|| root["p"]["title"].as_nonempty_str())
+        .flatten()
+}
+
+/// The look of a card's title: an icon and its words on the wash a reply's links wear.
+pub(super) fn title_chip(k: &Kit, title: &str, glyph: &'static rune::Icon, on: bool) -> El {
+    let ink = k.c.text_accent;
+    row()
+        .min_w(0.)
+        .shrink()
+        .min_h(28.)
+        .px(8.)
+        .py(4.)
+        .gap(6.)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .fill(if on {
+            crate::theme::chosen_fill(k)
+        } else {
+            ink.alpha(0.1)
+        })
+        .child(rune::icon(glyph, 14.).color(ink))
+        .child(
+            text(title.to_owned())
+                .font(font(k, 13., 500.))
+                .color(ink)
+                .min_w(0.)
+                .shrink()
+                .wrap_anywhere(),
+        )
+}
+
 // Both entry points use the original reply identity. Dragging or reopening a recent
 // card must never create a second snapshot, timer or desktop window.
 fn pin_handle(
@@ -555,39 +590,56 @@ fn pin_handle(
     } else {
         &icons::PIN
     };
-    let button = crate::view::icon_key::icon_key_tx(
-        recent.map_or_else(
-            || format!("answer-pin-{id}"),
-            |(entry, ordinal)| format!("chat-side-pin-{entry}-{ordinal}"),
-        ),
-        label,
-        glyph,
-        if recent.is_some() { 24. } else { 28. },
-        k,
-        if pinned {
-            crate::view::icon_key::Look::accent()
-        } else {
-            Default::default()
-        },
-        move |s, tx| {
-            if session != s.backend_session
-                || view != s.chat_view
-                || !s.ready
-                || island_dock::ends_answer_drag(s, &open, tx)
-            {
-                return;
-            }
-            if pin.as_deref().is_none_or(|p| pin_card(s, p)) {
-                if recent.is_some() {
-                    if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
-                        crate::view::panels::close(s);
-                    }
-                    crate::view::chat_side::close_overlay(s);
-                }
-                island_dock::show_related(s, &open, tx);
-            }
-        },
+    let key = recent.map_or_else(
+        || format!("answer-pin-{id}"),
+        |(entry, ordinal)| format!("chat-side-pin-{entry}-{ordinal}"),
     );
+    let press = move |s: &mut State, tx: &mut rune::Tx| {
+        if session != s.backend_session
+            || view != s.chat_view
+            || !s.ready
+            || island_dock::ends_answer_drag(s, &open, tx)
+        {
+            return;
+        }
+        if pin.as_deref().is_none_or(|p| pin_card(s, p)) {
+            if recent.is_some() {
+                if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
+                    crate::view::panels::close(s);
+                }
+                crate::view::chat_side::close_overlay(s);
+            }
+            island_dock::show_related(s, &open, tx);
+        }
+    };
+    let button = match titled(root).filter(|_| recent.is_none()) {
+        Some(title) => {
+            let chip = title_chip(k, title, glyph, pinned)
+                .key(key)
+                .role("button")
+                .label(format!("{title}: {label}"))
+                .focusable(true)
+                .focus_halo(k, crate::theme::radius::MD)
+                .hover(crate::theme::hover_fill(k))
+                .help(label.clone())
+                .on_press(press);
+            let chip = crate::view::icon_key::keeps_typing(chip, crate::view::quota::PHONE);
+            crate::view::icon_key::say_name(chip, label)
+        }
+        None => crate::view::icon_key::icon_key_tx(
+            key,
+            label,
+            glyph,
+            if recent.is_some() { 24. } else { 28. },
+            k,
+            if pinned {
+                crate::view::icon_key::Look::accent()
+            } else {
+                Default::default()
+            },
+            press,
+        ),
+    };
     island_dock::answer_handle(s, button, target, new)
 }
 
