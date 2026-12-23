@@ -120,28 +120,23 @@ pub(crate) fn display_thread_for_bot(
     raw_thread
 }
 
-fn extract_output_text(data: &str) -> Option<String> {
-    if let Some(spoken) = crate::search::spoken(data) {
-        if !spoken.trim().is_empty() {
-            return Some(spoken);
-        }
+fn check_thread_write_access(
+    a: &App,
+    headers: &axum::http::HeaderMap,
+    bot: &str,
+    main: &str,
+    author: Option<&str>,
+    admin: bool,
+    thread: &str,
+) -> Result<(), ApiError> {
+    let policy = a.hooks.policy();
+    if !policy.central_can_see_thread(a, headers, thread) {
+        return Err(unknown("找不到这条消息"));
     }
-    let v: Value = serde_json::from_str(data).ok()?;
-    if v["type"] == "assistant" {
-        if let Some(text) = v.pointer("/message/content").and_then(Value::as_str) {
-            if !text.trim().is_empty() {
-                return Some(genmubot_widget::reply::readable(text).into_owned());
-            }
-        }
+    if policy.shared(a) && policy.central_archived_main(thread, main) {
+        return Err(conflict("这段主对话已经归档"));
     }
-    if v["type"] == "result" && !super::output_failed(&v) {
-        if let Some(text) = crate::runner::final_reply("claude", &v) {
-            if !text.trim().is_empty() {
-                return Some(crate::search::readable_reply(text));
-            }
-        }
-    }
-    None
+    policy.central_watch_only(a, (author, admin), bot, thread)
 }
 
 pub async fn list(
@@ -195,21 +190,11 @@ pub async fn list(
 mod run_model;
 
 fn reply_text(v: &Value) -> Option<String> {
-    if super::output_failed(v) || v["truncated"] == true {
+    if !execution::output_is_visible(v) {
         return None;
     }
     if v["type"] == "assistant" {
-        let content = &v["message"]["content"];
-        let text = match content.as_str() {
-            Some(text) => text.to_owned(),
-            None => content
-                .as_array()?
-                .iter()
-                .filter(|p| p["type"] == "text")
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
+        let text = execution::assistant_text_content(&v["message"]["content"], false);
         return (!text.trim().is_empty()).then_some(text);
     }
     if v["type"] == "result" && v["subtype"] != "success" {
@@ -360,14 +345,13 @@ pub async fn add(
              LEFT JOIN bot_messages bm ON bm.task_id = ce.task_id
              LEFT JOIN events e ON e.id = ce.event_id
              WHERE ce.id = ?1 AND ce.bot_id = ?2
-               AND (ce.kind <> 'user_message'
-                    OR ((COALESCE(bm.origin, 'user') <> 'notice' OR COALESCE(ce.content, '') <> '')
-                        AND (bm.payload IS NULL OR json_extract(bm.payload, '$.hidden') IS NULL)))
+               AND {}
                AND (e.kind IS NOT 'output'
                     OR (json_extract(e.data, '$.type') IS NOT 'stream_event'
                         AND (json_extract(e.data, '$.type') IS NOT 'system'
                              OR json_extract(e.data, '$.subtype') IS NOT 'thinking_tokens')))",
-            threads::entry_shown("ce.task_id", "ce.bot_id")
+            threads::entry_shown("ce.task_id", "ce.bot_id"),
+            execution::VISIBLE_USER_ENTRY_SQL
         );
         struct EntryRow {
             kind: String,
@@ -400,32 +384,18 @@ pub async fn add(
         else {
             return Err(unknown("找不到这条消息"));
         };
-        if !a
-            .hooks
-            .policy()
-            .central_can_see_thread(&a, &headers, &thread)
-        {
-            return Err(unknown("找不到这条消息"));
-        }
-        if a.hooks.policy().shared(&a) && a.hooks.policy().central_archived_main(&thread, &main) {
-            return Err(conflict("这段主对话已经归档"));
-        }
-        a.hooks
-            .policy()
-            .central_watch_only(&a, (author.as_deref(), admin), &bot, &thread)?;
+        check_thread_write_access(&a, &headers, &bot, &main, author.as_deref(), admin, &thread)?;
         let (from, raw_text) = if kind == "user_message" {
-            let display = payload
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| {
-                    v.get("display_content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|s| !s.trim().is_empty());
-            ("user", display.or(content).unwrap_or_default())
+            (
+                "user",
+                execution::user_message_text(payload.as_deref(), content),
+            )
         } else if kind == "task_event" && event_kind.as_deref() == Some("output") {
-            let Some(spoken) = event_data.as_deref().and_then(extract_output_text) else {
+            let Some(spoken) = event_data
+                .as_deref()
+                .and_then(execution::extract_output_text)
+                .map(execution::OutputText::into_text)
+            else {
                 return Err(unknown("找不到这条消息"));
             };
             ("bot", spoken)
@@ -477,20 +447,7 @@ pub async fn remove(
             )
             .optional()?;
         if let Some(ref thread) = existing_thread {
-            if !a
-                .hooks
-                .policy()
-                .central_can_see_thread(&a, &headers, thread)
-            {
-                return Err(unknown("找不到这条消息"));
-            }
-            if a.hooks.policy().shared(&a) && a.hooks.policy().central_archived_main(thread, &main)
-            {
-                return Err(conflict("这段主对话已经归档"));
-            }
-            a.hooks
-                .policy()
-                .central_watch_only(&a, (author.as_deref(), admin), &bot, thread)?;
+            check_thread_write_access(&a, &headers, &bot, &main, author.as_deref(), admin, thread)?;
         }
         let changed = c.execute(
             "DELETE FROM message_bookmarks WHERE bot_id=?1 AND user=?2 AND entry_id=?3",

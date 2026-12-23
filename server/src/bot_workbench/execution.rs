@@ -31,6 +31,108 @@ const HANDOFF_TOOL_SUMMARY_MAX: usize = 480;
 /// Maximum character length for a single file path, query, or command argument in a tool summary.
 const HANDOFF_TOOL_ARG_CHARS: usize = 80;
 
+/// SQL predicate excluding settled quiet/room turns with no visible chat entry.
+pub(super) fn settled_empty_sql(t: &str, m: &str) -> String {
+    format!("NOT ({m}.origin IN ('quiet','room') AND {t}.status='completed' AND NOT EXISTS(SELECT 1 FROM bot_chat_entries e WHERE e.task_id={t}.id))")
+}
+/// SQL predicate for a live follow-up whose parent turn has not been forgotten.
+pub(super) fn active_follow_up_sql(m: &str) -> String {
+    format!("COALESCE({m}.continuation_reason,'')='follow_up' AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=json_extract({m}.payload,'$.follow_up'))")
+}
+/// SQL expression returning a turn's `display_content` override when non-empty, else `prompt`.
+pub(super) fn display_prompt_sql(t: &str, m: &str) -> String {
+    format!("COALESCE(NULLIF(TRIM(json_extract({m}.payload,'$.display_content')),''),{t}.prompt)")
+}
+/// Shared SQL predicate filtering hidden and blank-notice user entries in chat views.
+pub(super) const VISIBLE_USER_ENTRY_SQL: &str = "(ce.kind <> 'user_message'
+    OR ((COALESCE(bm.origin, 'user') <> 'notice' OR COALESCE(ce.content, '') <> '')
+        AND (bm.payload IS NULL OR json_extract(bm.payload, '$.hidden') IS NULL)))";
+
+pub(super) fn output_is_visible(v: &Value) -> bool {
+    !super::output_failed(v) && v["truncated"] != true
+}
+
+/// Extract plain text from an assistant message `content` field (string or `text` blocks).
+pub(super) fn assistant_text_content(content: &Value, trim_blocks: bool) -> String {
+    match content {
+        Value::String(s) if trim_blocks => s.trim().to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .map(|t| if trim_blocks { t.trim() } else { t })
+            .filter(|t| !trim_blocks || !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub(super) enum OutputText {
+    Spoken(String),
+    ResultFallback(String),
+}
+
+impl OutputText {
+    pub(super) fn into_text(self) -> String {
+        match self {
+            Self::Spoken(t) | Self::ResultFallback(t) => t,
+        }
+    }
+}
+
+/// Extract readable bot output text, distinguishing spoken replies from terminal `result`
+/// fallbacks so callers like Markdown export can deduplicate per task.
+pub(super) fn extract_output_text(data: &str) -> Option<OutputText> {
+    if let Some(spoken) = crate::search::spoken(data).filter(|s| !s.trim().is_empty()) {
+        return Some(OutputText::Spoken(spoken));
+    }
+    let v: Value = serde_json::from_str(data).ok()?;
+    if v["type"] == "assistant" {
+        let text = v.pointer("/message/content").and_then(Value::as_str)?;
+        return (!text.trim().is_empty())
+            .then(|| OutputText::Spoken(genmubot_widget::reply::readable(text).into_owned()));
+    }
+    if v["type"] == "result" && !super::output_failed(&v) {
+        let text = crate::runner::final_reply("claude", &v)?;
+        return (!text.trim().is_empty())
+            .then(|| OutputText::ResultFallback(crate::search::readable_reply(text)));
+    }
+    None
+}
+
+/// Resolve a user chat entry's display text from its payload override or fallback content.
+pub(super) fn user_message_text(payload: Option<&str>, content: Option<String>) -> String {
+    payload
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v["display_content"].as_str().map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+        .or(content)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SummaryKind {
+    Normal,
+    Compact,
+    Handoff,
+}
+
+pub(super) fn classify_summary_kind(origin: &str, status: &str) -> Option<SummaryKind> {
+    match origin {
+        "compact" => (status == "completed").then_some(SummaryKind::Compact),
+        "handoff" => (status == "completed").then_some(SummaryKind::Handoff),
+        _ => Some(SummaryKind::Normal),
+    }
+}
+
+pub(super) fn scrub_trimmed(text: &str) -> String {
+    crate::upgrade::without_secrets(text.trim())
+        .trim()
+        .to_owned()
+}
+
 /// A turn its owner deleted, which the Bot is to forget. One sent again after it failed only left
 /// the chat (`messages::retried`): the Bot goes on in the session that holds it, until the turn
 /// sent in its place is deleted too (`super::unretry`).
@@ -297,24 +399,9 @@ fn handoff_reply_inner(
         };
         match v["type"].as_str() {
             // A sub-agent's words are not the Bot's reply.
-            Some("assistant")
-                if !super::output_failed(&v)
-                    && v["truncated"] != true
-                    && v["parent_tool_use_id"].is_null() =>
-            {
+            Some("assistant") if output_is_visible(&v) && v["parent_tool_use_id"].is_null() => {
                 if let Some(content) = v.pointer("/message/content") {
-                    let text = match content {
-                        Value::String(s) => s.trim().to_owned(),
-                        Value::Array(blocks) => blocks
-                            .iter()
-                            .filter(|b| b["type"] == "text")
-                            .filter_map(|b| b["text"].as_str())
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
-                    };
+                    let text = assistant_text_content(content, true);
                     if !text.is_empty() {
                         if !saw_ask {
                             pre_ask.push(text.clone());
@@ -596,6 +683,11 @@ fn collect_tool_call_entries(
         return;
     };
     let text = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty());
+    let format_arg = |raw: &str, max: usize, tail: bool| match sanitize_handoff_arg(raw, max, tail)
+    {
+        Some(arg) => format!("{name}({arg})"),
+        None => name.clone(),
+    };
 
     if let Some(paths) = input["paths"].as_array() {
         let mut added = false;
@@ -619,11 +711,11 @@ fn collect_tool_call_entries(
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        let item = match sanitize_handoff_arg(&combined, HANDOFF_TOOL_ARG_CHARS, false) {
-            Some(arg) => format!("{name}({arg})"),
-            None => name,
-        };
-        push_unique_call(calls, seen, item);
+        push_unique_call(
+            calls,
+            seen,
+            format_arg(&combined, HANDOFF_TOOL_ARG_CHARS, false),
+        );
         return;
     }
 
@@ -636,11 +728,11 @@ fn collect_tool_call_entries(
         "TargetFile",
     ] {
         if let Some(raw_path) = text(key) {
-            let item = match sanitize_handoff_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true) {
-                Some(arg) => format!("{name}({arg})"),
-                None => name,
-            };
-            push_unique_call(calls, seen, item);
+            push_unique_call(
+                calls,
+                seen,
+                format_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true),
+            );
             return;
         }
     }
@@ -668,10 +760,7 @@ fn collect_tool_call_entries(
                 _ => name,
             }
         } else {
-            match sanitize_handoff_arg(unwrapped, HANDOFF_TOOL_ARG_CHARS, false) {
-                Some(arg) => format!("{name}({arg})"),
-                None => name,
-            }
+            format_arg(unwrapped, HANDOFF_TOOL_ARG_CHARS, false)
         };
         push_unique_call(calls, seen, item);
         return;
@@ -880,8 +969,7 @@ fn handed_off(
                      ELSE COALESCE(NULLIF(p.prompt,''),t.prompt) END,
                 x.provider,m.origin,t.status,
                 m.author IS (SELECT author FROM bot_messages WHERE task_id=?2) AS same_author,
-                m.continuation_reason IS 'follow_up' AND NOT EXISTS(SELECT 1 FROM forgotten_turns f
-                    WHERE f.task_id=json_extract(m.payload,'$.follow_up')) AS follow_up,
+                {} AS follow_up,
                 {} AS derived,
                 json_type(m.payload,'$.halted') IS NOT NULL AND NOT {note_gone} AS noted
          FROM tasks t JOIN task_context x ON x.task_id=t.id
@@ -889,10 +977,11 @@ fn handed_off(
          LEFT JOIN task_execution_prompts p ON p.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
          AND t.status NOT IN ('queued','running') AND m.origin<>'notice'
          AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-         AND NOT (m.origin IN ('quiet','room') AND t.status='completed'
-             AND NOT EXISTS(SELECT 1 FROM bot_chat_entries e WHERE e.task_id=t.id))
+         AND {}
          AND {}={} ORDER BY t.created_at DESC,t.rowid DESC LIMIT 100",
+        active_follow_up_sql("m"),
         derived("t", "m"),
+        settled_empty_sql("t", "m"),
         super::threads::of("t.id"),
         super::threads::of("?2"),
     ))?;
@@ -1003,17 +1092,15 @@ fn handed_off(
             // Dynamically split remaining budget between prompt and reply so short prompts
             // leave more room for long replies (and vice versa), preserving head and tail.
             let avail = left.saturating_sub(render("", "").len() + 6);
+            let half = avail / 2;
             let (prompt_budget, reply_budget) = if follow_up {
                 (avail, 0)
+            } else if prompt.len() <= half {
+                (prompt.len(), avail - prompt.len())
+            } else if reply.len() <= half {
+                (avail - reply.len(), reply.len())
             } else {
-                let half = avail / 2;
-                if prompt.len() <= half {
-                    (prompt.len(), avail - prompt.len())
-                } else if reply.len() <= half {
-                    (avail - reply.len(), reply.len())
-                } else {
-                    (half, avail - half)
-                }
+                (half, avail - half)
             };
             turns.push(render(
                 &compact_tool_output(&prompt, prompt_budget),

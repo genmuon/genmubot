@@ -23,7 +23,7 @@ impl AssistantPreview {
 
     /// Observe only the assistant text events that can appear in the conversation.
     pub fn observe(&mut self, output: &Value) -> bool {
-        if output["truncated"] == true || output_failed(output) {
+        if !execution::output_is_visible(output) {
             return false;
         }
         let line = match output["type"].as_str() {
@@ -232,7 +232,7 @@ impl ListPreviews {
         }
         let output = output_data
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-            .filter(|output| output["truncated"] != true && !output_failed(output))?;
+            .filter(execution::output_is_visible)?;
         if output["type"] == "stream_event" {
             let event = event_id?;
             return self.by_event.get(&event).cloned();

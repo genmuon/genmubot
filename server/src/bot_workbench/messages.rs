@@ -18,10 +18,9 @@ pub const COMPACT_CONTEXT_PROMPT: &str = "【压缩上下文（只读）】请�
    - **待办与下一步**：尚未完成或等待确认的事项。\n\
 3. 保留所有后续继续工作必需的精确细节（路径、错误信息、约束、用户偏好），删去冗余寒暄与重复过程，尽量控制在 1500 字以内。";
 
-/// Whether `task_id` was sent in per-turn `"plan"` (read-only planning) mode.
-pub fn turn_plan_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
+fn message_flag(c: &rusqlite::Connection, task_id: &str, expr: &str) -> bool {
     c.query_row(
-        "SELECT COALESCE(json_extract(payload, '$.mode') = 'plan', 0) FROM bot_messages WHERE task_id = ?1",
+        &format!("SELECT COALESCE({expr}, 0) FROM bot_messages WHERE task_id = ?1"),
         [task_id],
         |r| r.get::<_, bool>(0),
     )
@@ -31,17 +30,38 @@ pub fn turn_plan_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether `task_id` was sent in per-turn `"plan"` (read-only planning) mode.
+pub fn turn_plan_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
+    message_flag(c, task_id, "json_extract(payload, '$.mode') = 'plan'")
+}
+
 /// Whether `task_id` is an in-place context compaction turn (`origin = 'compact'`).
 pub fn turn_compact_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
-    c.query_row(
-        "SELECT COALESCE(origin = 'compact', 0) FROM bot_messages WHERE task_id = ?1",
-        [task_id],
-        |r| r.get::<_, bool>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+    message_flag(c, task_id, "origin = 'compact'")
+}
+
+pub(super) fn check_accepting(a: &App) -> Result<(), ApiError> {
+    if a.shutting_down.load(Ordering::SeqCst) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "服务器正在关闭".into(),
+        ));
+    }
+    a.require_admission()?;
+    a.hooks.policy().require_policy(a)
+}
+
+pub(super) fn personal_node_author(a: &App, headers: &HeaderMap) -> Option<String> {
+    let policy = a.hooks.policy();
+    (policy.in_team(a) && !policy.shared(a) && policy.moves_bots(a, headers))
+        .then(|| {
+            headers
+                .get(crate::hooks::TEAM_USER_HEADER)?
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        })
+        .flatten()
 }
 
 pub(super) fn compose_prompt(
@@ -138,7 +158,7 @@ pub fn insert_from_room(
     author: Option<&(String, String)>,
     room: Option<(&str, i64)>,
 ) -> Result<String, ApiError> {
-    insert(
+    Ok(insert(
         a,
         c,
         NewMessage {
@@ -152,16 +172,10 @@ pub fn insert_from_room(
             room,
             author,
         },
-    )
-    .and_then(|message| {
-        Ok(c.query_row(
-            "SELECT task_id FROM bot_messages WHERE id=?1",
-            [message],
-            |r| r.get(0),
-        )?)
-    })
+    )?
+    .1)
 }
-fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<String, ApiError> {
+fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<(String, String), ApiError> {
     if a.hooks.execution().purging(a, m.bot) {
         return Err(ApiError(StatusCode::CONFLICT, super::WORK_PURGING.into()));
     }
@@ -196,7 +210,7 @@ fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<String, ApiE
         "queued",
         json!({"message":"Bot message saved"}),
     )?;
-    Ok(message_id)
+    Ok((message_id, task_id))
 }
 /// Only an explicit takeover or a direct answer may stop the current command.
 /// Other tabs, workflows, and another member's tasks always finish first.
@@ -347,7 +361,7 @@ pub fn room_turn_told(
 ) -> Result<String, ApiError> {
     let coordinated = rooms::mode(tx, room)? == rooms::MODE_COMMANDER;
     let worker = coordinated && rooms::coordination::lead(tx, room)? != bot;
-    let message = insert(
+    let (message, task) = insert(
         a,
         tx,
         NewMessage {
@@ -372,15 +386,10 @@ pub fn room_turn_told(
         rooms::thread(room)
     };
     tx.execute(
-        "INSERT INTO thread_tasks(task_id,thread_id) SELECT task_id,?2 FROM bot_messages WHERE id=?1",
-        params![message, thread],
+        "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+        params![task, thread],
     )?;
     if coordinated && !worker {
-        let task: String = tx.query_row(
-            "SELECT task_id FROM bot_messages WHERE id=?1",
-            [&message],
-            |r| r.get(0),
-        )?;
         rooms::coordination::preparing(tx, room, bot, &task)?;
     }
     Ok(message)
@@ -396,7 +405,7 @@ pub fn remark(
     recipient: Option<&(String, String)>,
 ) -> Result<(), ApiError> {
     let tx = c.transaction()?;
-    let id = insert(
+    let (_, task) = insert(
         a,
         &tx,
         NewMessage {
@@ -411,10 +420,6 @@ pub fn remark(
             author: recipient,
         },
     )?;
-    let task: String =
-        tx.query_row("SELECT task_id FROM bot_messages WHERE id=?1", [&id], |r| {
-            r.get(0)
-        })?;
     tx.execute("INSERT OR IGNORE INTO thread_tasks(task_id,thread_id) SELECT ?1,x.thread_id FROM bot_chat_entries ce JOIN thread_tasks x ON x.task_id=ce.task_id WHERE ce.id=?2", params![task, about])?;
     event(
         &tx,
@@ -495,18 +500,11 @@ pub fn enqueue_greeting(
     thread: &str,
 ) -> Result<String, ApiError> {
     let tx = c.transaction()?;
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM bot_messages WHERE bot_id=?1 AND request_id='greet'",
-            [bot],
-            |r| r.get(0),
-        )
-        .optional()?
-    {
+    if let Some(id) = find_message_id(&tx, bot, "greet")? {
         return Ok(id);
     }
     threads::validate(&tx, bot, thread)?;
-    let id = insert(
+    let (id, task) = insert(
         a,
         &tx,
         NewMessage {
@@ -526,10 +524,6 @@ pub fn enqueue_greeting(
         },
     )?;
     if !thread.is_empty() {
-        let task: String =
-            tx.query_row("SELECT task_id FROM bot_messages WHERE id=?1", [&id], |r| {
-                r.get(0)
-            })?;
         threads::place(&tx, bot, thread, &task)?;
     }
     tx.commit()?;
@@ -612,22 +606,28 @@ pub fn enqueue_approval_result(
     Ok(id)
 }
 
+fn find_message_id(
+    c: &Connection,
+    bot: &str,
+    request_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT id FROM bot_messages WHERE bot_id=?1 AND request_id=?2",
+        params![bot, request_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 fn enqueue_message(
     a: &crate::App,
     c: &Connection,
     message: NewMessage<'_>,
 ) -> Result<String, ApiError> {
-    if let Some(id) = c
-        .query_row(
-            "SELECT id FROM bot_messages WHERE bot_id=?1 AND request_id=?2",
-            params![message.bot, message.request_id],
-            |r| r.get(0),
-        )
-        .optional()?
-    {
+    if let Some(id) = find_message_id(c, message.bot, message.request_id)? {
         return Ok(id);
     }
-    insert(a, c, message)
+    Ok(insert(a, c, message)?.0)
 }
 /// Retry of a turn that failed, was cut off or was stopped: it leaves the chat for the message
 /// sent in its place, in the same transaction. Unlike a deleted turn it is not forgotten: the mark
@@ -652,10 +652,36 @@ pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rus
 }
 // Server-added delivery state isn't part of the original request. Explicit queue
 // choices, by contrast, distinguish two requests with the same id.
-fn remove_delivery_state(fields: &mut serde_json::Map<String, Value>) {
+fn strip_server_payload(fields: &mut serde_json::Map<String, Value>, for_replay: bool) {
+    fields.remove("widget_context");
     fields.remove("queued_prompt");
     if fields.remove("follow_up").is_some() {
         fields.remove("queue");
+    }
+    let extra: &[&str] = if for_replay {
+        &[
+            "personal_node_author",
+            "workbench_guest",
+            "handed_off",
+            "retried",
+            "halted",
+            "cut",
+        ]
+    } else {
+        &["retry_of", "retry_mentions"]
+    };
+    for key in extra {
+        fields.remove(*key);
+    }
+    if for_replay {
+        for (src, dst) in [
+            ("queued_original_content", "content"),
+            ("retry_mentions", "mentions"),
+        ] {
+            if let Some(original) = fields.remove(src) {
+                fields.insert(dst.into(), original);
+            }
+        }
     }
 }
 
@@ -682,10 +708,7 @@ fn recover_widget_mentions(
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .ok_or_else(mismatch)?;
     if let Some(fields) = original.as_object_mut() {
-        fields.remove("widget_context");
-        fields.remove("retry_of");
-        fields.remove("retry_mentions");
-        remove_delivery_state(fields);
+        strip_server_payload(fields, false);
     }
     let mut request = payload.clone();
     request.as_object_mut().unwrap().remove("retry_of");
@@ -766,12 +789,17 @@ pub async fn send_route(
     let admin = a.hooks.policy().admin(&headers);
     let author = a.hooks.policy().author(&a, &headers);
     let guest = a.hooks.policy().workbench_guest(&a, &headers);
-    let personal_node_author = (a.hooks.policy().in_team(&a)
-        && !a.hooks.policy().shared(&a)
-        && a.hooks.policy().moves_bots(&a, &headers))
-    .then(|| headers.get(crate::hooks::TEAM_USER_HEADER)?.to_str().ok())
-    .flatten();
-    send_as(a, bot_id, m, author, admin, personal_node_author, guest).await
+    let personal_node_author = personal_node_author(&a, &headers);
+    send_as(
+        a,
+        bot_id,
+        m,
+        author,
+        admin,
+        personal_node_author.as_deref(),
+        guest,
+    )
+    .await
 }
 async fn send_as(
     a: App,
@@ -841,14 +869,7 @@ async fn send_as(
     let message_id = {
         let mut c = a.db.lock().unwrap();
         let tx = c.transaction()?;
-        if a.shutting_down.load(Ordering::SeqCst) {
-            return Err(ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "服务器正在关闭".into(),
-            ));
-        }
-        a.require_admission()?;
-        a.hooks.policy().require_policy(&a)?;
+        check_accepting(&a)?;
         let bot = bot(&a, &tx, &bot_id)?;
         room = bot["provider"] == rooms::PROVIDER;
         if room && bot["room_mode"] != rooms::MODE_COMMANDER {
@@ -972,20 +993,7 @@ async fn send_as(
             let mut previous: Value = serde_json::from_str(&previous).unwrap_or_default();
             let queued = previous["queue"] == true;
             if let Some(fields) = previous.as_object_mut() {
-                fields.remove("widget_context");
-                remove_delivery_state(fields);
-                fields.remove("personal_node_author");
-                fields.remove("workbench_guest");
-                fields.remove("handed_off");
-                fields.remove("retried");
-                fields.remove("halted");
-                fields.remove("cut");
-                if let Some(original) = fields.remove("queued_original_content") {
-                    fields.insert("content".into(), original);
-                }
-                if let Some(original) = fields.remove("retry_mentions") {
-                    fields.insert("mentions".into(), original);
-                }
+                strip_server_payload(fields, true);
             }
             if !same_sender || previous != payload || thread_of(&tx, &previous_task)? != m.thread {
                 return Err(conflict("这个请求 ID 已用于别的消息"));
@@ -1144,7 +1152,7 @@ async fn send_as(
             }
             payload["workbench_guest"] = guest.into();
         }
-        let id = insert(
+        let (id, task) = insert(
             &a,
             &tx,
             NewMessage {
@@ -1159,10 +1167,6 @@ async fn send_as(
                 author: author.as_ref(),
             },
         )?;
-        let task: String =
-            tx.query_row("SELECT task_id FROM bot_messages WHERE id=?1", [&id], |r| {
-                r.get(0)
-            })?;
         super::threads::place(&tx, &bot_id, &m.thread, &task)?;
         // A turn sent with files stays, as it did when the app deleted the old turn itself.
         if let Some(old) = m
