@@ -60,7 +60,11 @@ fn bookmark_user(a: &App, headers: &axum::http::HeaderMap) -> String {
         .unwrap_or_default()
 }
 
-fn effective_main(a: &App, bot: &str, headers: &axum::http::HeaderMap) -> rusqlite::Result<String> {
+pub(crate) fn effective_main(
+    a: &App,
+    bot: &str,
+    headers: &axum::http::HeaderMap,
+) -> rusqlite::Result<String> {
     if !a.hooks.policy().shared(a) {
         return Ok(String::new());
     }
@@ -72,16 +76,33 @@ fn effective_main(a: &App, bot: &str, headers: &axum::http::HeaderMap) -> rusqli
     }
 }
 
-fn display_thread(
+pub(crate) fn display_thread_for_bot(
     a: &App,
     headers: &axum::http::HeaderMap,
+    bot: &str,
     main: &str,
     raw_thread: String,
 ) -> String {
-    if !a.hooks.policy().shared(a) {
+    let policy = a.hooks.policy();
+    if !policy.shared(a) {
         return raw_thread;
     }
-    let has_own = a.hooks.policy().central_own(a, headers).is_some();
+    let own = if policy.admin(headers) {
+        None
+    } else {
+        policy.central_own(a, headers).or_else(|| {
+            if !policy.central_private_enabled(headers) {
+                return None;
+            }
+            let (user, _) = policy.author(a, headers)?;
+            let t = policy.central_private_thread(&user, bot);
+            (!t.is_empty()).then_some(t)
+        })
+    };
+    if own.as_deref() == Some(raw_thread.as_str()) {
+        return String::new();
+    }
+    let has_own = own.is_some();
     if !main.is_empty() {
         if raw_thread == main {
             return if has_own {
@@ -158,7 +179,7 @@ pub async fn list(
         {
             continue;
         }
-        let thread = display_thread(&a, &headers, &main, thread);
+        let thread = display_thread_for_bot(&a, &headers, &bot, &main, thread);
         bookmarks.push(json!({
             "entry_id": entry_id,
             "thread": thread,
@@ -278,6 +299,7 @@ pub async fn recent_cards(
          LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
          WHERE e.kind='output' AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
            AND bm.origin NOT IN ('setup','compact','notice')
+           AND json_extract(bm.payload,'$.hidden') IS NULL
          ORDER BY e.id DESC",
         threads::entry_tab("tt.thread_id", "ce.bot_id")
     ))?;
@@ -304,7 +326,7 @@ pub async fn recent_cards(
             continue;
         };
         let Some(text) = reply_text(&v) else { continue };
-        let thread = display_thread(&a, &headers, &main, thread);
+        let thread = display_thread_for_bot(&a, &headers, &bot, &main, thread);
         let entry_id: i64 = row.get(0)?;
         let created_at = row.get::<_, String>(1)?;
         for (ordinal, title) in card_titles(&text).take(RECENT_CARDS - cards.len()) {
@@ -426,7 +448,7 @@ pub async fn add(
         (thread, from, preview, created_at)
     };
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &raw_thread);
-    let shown_thread = display_thread(&a, &headers, &main, raw_thread);
+    let shown_thread = display_thread_for_bot(&a, &headers, &bot, &main, raw_thread);
     Ok(Json(json!({
         "entry_id": body.entry_id,
         "thread": shown_thread,
@@ -964,5 +986,51 @@ mod tests {
             "preview must scrub secrets: {preview}"
         );
         assert!(preview.contains("[密钥 "));
+    }
+
+    #[tokio::test]
+    async fn recent_cards_excludes_hidden_tasks() {
+        let (a, _dir) = crate::tests::with_bot();
+        {
+            let c = a.db.lock().unwrap();
+            for (task, payload, title) in [
+                ("t-vis", json!({}), "Visible card"),
+                ("t-hid", json!({"hidden": true}), "Hidden internal card"),
+            ] {
+                c.execute(
+                    "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)",
+                    [task],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+                     VALUES(?1,'b',?1,?1,?2,'new','','user')",
+                    params![task, payload.to_string()],
+                )
+                .unwrap();
+                let card = format!(
+                    "```genmubot-card\n{}\n```",
+                    json!({"t":"card","p":{"title":title},"c":["ok"]})
+                );
+                let ev =
+                    json!({"type":"item.completed","item":{"type":"agent_message","text":card}});
+                c.execute(
+                    "INSERT INTO events(task_id,kind,data) VALUES(?1,'output',?2)",
+                    params![task, ev.to_string()],
+                )
+                .unwrap();
+                super::super::append_event(&c, c.last_insert_rowid(), false).unwrap();
+            }
+        }
+        let Json(page) = recent_cards(State(a), Path("b".into()), axum::http::HeaderMap::new())
+            .await
+            .unwrap();
+        let titles: Vec<&str> = page["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Visible card"]);
     }
 }

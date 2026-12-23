@@ -1352,6 +1352,20 @@ impl Scope {
                 {
                     return Err("cwd can only be used with command".into());
                 }
+                if asks_for_key || asks_for_command {
+                    let is_special = {
+                        let c = self.app.db.lock().unwrap();
+                        special::is(&c, &self.bot).map_err(|_| "Could not read bot")?
+                    };
+                    if is_special {
+                        return Err(if asks_for_key {
+                            "小猫没有自己的密钥保险箱，不能弹出密钥输入框；请引导用户到「设置 → 模型供应商」填写模型密钥，或切换到需要该密钥的目标 Bot 对话中配置。"
+                        } else {
+                            "小猫不能发起终端命令执行卡片；请用文字说明操作步骤，或引导用户切换到目标 Bot 处理。"
+                        }
+                        .into());
+                    }
+                }
                 if questions
                     .iter()
                     .any(|q| q.secret.is_some() && q.command.is_some())

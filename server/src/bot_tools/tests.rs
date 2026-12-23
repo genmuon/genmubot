@@ -931,18 +931,35 @@ fn tool_texts_never_confirm_twice_or_invite_frequent_checks() {
     }
     for (tools, routines) in &lists {
         let ask = text(tools, "ask_user", "/description").unwrap();
-        assert!(ask.contains("没有批准卡片"), "{ask}");
-        assert!(ask.contains("不要先用它再问一遍"), "{ask}");
         assert!(!ask.contains("要发送、发布、删除或付款之前"), "{ask}");
-        assert_eq!(
-            text(
-                tools,
-                "ask_user",
-                "/inputSchema/properties/questions/items/properties/secret_fields/items/type"
-            )
-            .as_deref(),
-            Some("string")
-        );
+        if *routines {
+            assert!(ask.contains("没有批准卡片"), "{ask}");
+            assert!(ask.contains("不要先用它再问一遍"), "{ask}");
+            assert_eq!(
+                text(
+                    tools,
+                    "ask_user",
+                    "/inputSchema/properties/questions/items/properties/secret_fields/items/type"
+                )
+                .as_deref(),
+                Some("string")
+            );
+        } else {
+            for omitted in ["secret", "secret_fields", "command", "cwd"] {
+                let ptr = format!("/inputSchema/properties/questions/items/properties/{omitted}");
+                assert!(
+                    tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["name"] == "ask_user")
+                        .unwrap()
+                        .pointer(&ptr)
+                        .is_none(),
+                    "cat ask_user must omit {omitted}"
+                );
+            }
+        }
         let quiet = text(tools, "routine_create", QUIET);
         assert_eq!(quiet.is_some(), *routines);
         let quiet = quiet.unwrap_or_default();

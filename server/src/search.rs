@@ -9,7 +9,7 @@ use axum::{
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 
 /// How many hits, and how much of each: characters before the word, then in all.
@@ -178,14 +178,14 @@ pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
     let row: Option<(Option<String>, Option<i64>)> = c
         .prepare_cached(
             "SELECT ce.kind,
-                    CASE WHEN json_extract(bm.payload,'$.hidden') IS NULL
-                         THEN COALESCE(json_extract(bm.payload,'$.display_content'), ce.content)
-                         ELSE NULL END,
+                    COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
                     e.kind,
                     e.data,
-                    bm.rowid
+                    bm.rowid,
+                    (bm.payload IS NOT NULL AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
+                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
              FROM bot_chat_entries ce
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id AND ce.kind='user_message'
+             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
              WHERE ce.id=?1",
         )?
@@ -195,10 +195,13 @@ pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
             let event_kind: Option<String> = r.get(2)?;
             let event_data: Option<String> = r.get(3)?;
             let msg_rowid: Option<i64> = r.get(4)?;
-            Ok((
-                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref()),
-                msg_rowid,
-            ))
+            let excluded: bool = r.get(5)?;
+            let text = if excluded {
+                None
+            } else {
+                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref())
+            };
+            Ok((text, msg_rowid))
         })
         .optional()?;
     let (text, msg_rowid) = row.unwrap_or((None, None));
@@ -281,13 +284,13 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
         let mut stmt = tx.prepare(
             "SELECT ce.id,
                     ce.kind,
-                    CASE WHEN json_extract(bm.payload,'$.hidden') IS NULL
-                         THEN COALESCE(json_extract(bm.payload,'$.display_content'), ce.content)
-                         ELSE NULL END,
+                    COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
                     e.kind,
-                    e.data
+                    e.data,
+                    (bm.payload IS NOT NULL AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
+                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
              FROM bot_chat_entries ce
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id AND ce.kind='user_message'
+             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
              WHERE ce.id>?1
              ORDER BY ce.id ASC
@@ -301,8 +304,12 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
             let content: Option<String> = r.get(2)?;
             let event_kind: Option<String> = r.get(3)?;
             let event_data: Option<String> = r.get(4)?;
-            let text =
-                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref());
+            let excluded: bool = r.get(5)?;
+            let text = if excluded {
+                None
+            } else {
+                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref())
+            };
             upsert_fts(&tx, id, text.as_deref())?;
             cursor = id;
             used += 1;
@@ -318,12 +325,12 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
         let rem = limit - used;
         let mut stmt = tx.prepare(
             "SELECT bm.rowid,
+                    bm.task_id,
                     ce.id,
-                    CASE WHEN json_extract(bm.payload,'$.hidden') IS NULL
-                         THEN COALESCE(json_extract(bm.payload,'$.display_content'), ce.content)
-                         ELSE NULL END,
-                    (json_extract(bm.payload,'$.display_content') IS NOT NULL
-                     OR json_extract(bm.payload,'$.hidden') IS NOT NULL)
+                    COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
+                    json_extract(bm.payload,'$.display_content') IS NOT NULL,
+                    json_extract(bm.payload,'$.hidden') IS NOT NULL
+                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=bm.task_id),'') LIKE 'bg:%'
              FROM bot_messages bm
              LEFT JOIN bot_chat_entries ce ON ce.task_id=bm.task_id AND ce.kind='user_message'
              WHERE bm.rowid>?1
@@ -335,10 +342,19 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
         let mut msg_cursor = last_message_rowid;
         while let Some(r) = rows.next()? {
             let rowid: i64 = r.get(0)?;
-            let entry_id: Option<i64> = r.get(1)?;
-            let content: Option<String> = r.get(2)?;
-            let needs_reindex: bool = r.get(3)?;
-            if let Some(id) = entry_id.filter(|&id| id <= last_entry_id && needs_reindex) {
+            let task_id: String = r.get(1)?;
+            let entry_id: Option<i64> = r.get(2)?;
+            let content: Option<String> = r.get(3)?;
+            let has_display: bool = r.get(4)?;
+            let excluded: bool = r.get(5)?;
+            if excluded {
+                tx.prepare_cached(
+                    "DELETE FROM chat_search_fts WHERE rowid IN (
+                         SELECT id FROM bot_chat_entries WHERE task_id=?1 AND id<=?2
+                     )",
+                )?
+                .execute(rusqlite::params![task_id, last_entry_id])?;
+            } else if let Some(id) = entry_id.filter(|&id| id <= last_entry_id && has_display) {
                 upsert_fts(&tx, id, content.as_deref())?;
             }
             msg_cursor = rowid;
@@ -407,8 +423,12 @@ pub fn spoken(data: &str) -> Option<String> {
 }
 
 pub(crate) fn readable_reply(text: String) -> String {
-    match genmubot_widget::reply::readable(&text) {
-        std::borrow::Cow::Borrowed(_) => text,
+    let stripped = bot_config::strip_cat_actions(&text);
+    match genmubot_widget::reply::readable(&stripped) {
+        std::borrow::Cow::Borrowed(_) => match stripped {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(owned) => owned,
+        },
         std::borrow::Cow::Owned(plain) => plain,
     }
 }
@@ -488,6 +508,7 @@ struct Scope<'a> {
     bot: Option<&'a str>,
     task: Option<&'a str>,
     thread: Option<&'a str>,
+    viewer: Option<(&'a App, &'a HeaderMap)>,
 }
 
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
@@ -516,6 +537,7 @@ pub fn recall(
         bot: alone.then_some(bot),
         task: Some(task),
         thread: thread.as_deref(),
+        viewer: None,
     };
     let hits = scan(c, q, &scope, &RECALLED).map_err(failed)?;
     let hits: Vec<Value> = hits
@@ -535,18 +557,39 @@ fn collect_hits(
     mut rows: rusqlite::Rows<'_>,
     q: &str,
     window: &Window,
+    viewer: Option<(&App, &HeaderMap)>,
+    main_cache: &mut HashMap<String, String>,
     hits: &mut Vec<Value>,
     seen: &mut HashSet<i64>,
 ) -> rusqlite::Result<()> {
     if hits.len() >= window.hits {
         return Ok(());
     }
+    let shared_viewer = viewer.filter(|(a, _)| a.hooks.policy().shared(a));
     while let Some(r) = rows.next()? {
         let entry_id: i64 = r.get(0)?;
         if seen.contains(&entry_id) {
             continue;
         }
         let bot: String = r.get(1)?;
+        let raw_thread: String = r.get(7)?;
+        let shown_thread = if let Some((app, headers)) = shared_viewer {
+            let policy = app.hooks.policy();
+            if !policy.central_can_see_thread(app, headers, &raw_thread)
+                || !crate::bot_pulls::thread_visible_for_pulls(app, headers, &bot, &raw_thread)
+            {
+                continue;
+            }
+            let main = main_cache.entry(bot.clone()).or_insert_with(|| {
+                crate::bot_workbench::bookmarks::effective_main(app, &bot, headers)
+                    .unwrap_or_default()
+            });
+            crate::bot_workbench::bookmarks::display_thread_for_bot(
+                app, headers, &bot, main, raw_thread,
+            )
+        } else {
+            raw_thread
+        };
         let event: Option<String> = r.get(5)?;
         let text = match (&event, r.get::<_, Option<String>>(6)?) {
             (Some(kind), Some(data)) if kind == "output" => spoken(&data),
@@ -565,7 +608,7 @@ fn collect_hits(
             "from": if user { "user" } else { "bot" },
             "text": text,
             "created_at": r.get::<_, String>(4)?,
-            "thread": r.get::<_, String>(7)?,
+            "thread": shown_thread,
         }));
         if hits.len() >= window.hits {
             break;
@@ -594,6 +637,7 @@ fn scan_with_sync(
     };
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
+    let mut main_cache = HashMap::new();
     let mut search = |fts: Option<String>, hits: &mut Vec<Value>| {
         let (source, order, predicate, term, output) = if let Some(expr) = fts {
             (
@@ -629,12 +673,13 @@ fn scan_with_sync(
                     CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name
              FROM {source}
              JOIN bots b ON b.id=ce.bot_id
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id AND ce.kind='user_message'
+             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
              LEFT JOIN bot_metadata m ON m.bot_id=ce.bot_id
              WHERE {predicate} {bot_filter}
                AND m.deleted_at IS NULL
-               AND (ce.kind<>'user_message' OR json_extract(bm.payload,'$.hidden') IS NULL)
+               AND (bm.payload IS NULL OR json_extract(bm.payload,'$.hidden') IS NULL)
+               AND {thread} NOT LIKE 'bg:%'
                AND (?4 IS NULL OR ce.task_id<>?4)
                AND (?5 IS NULL OR {thread}=?5)
              ORDER BY {order} DESC"
@@ -647,7 +692,15 @@ fn scan_with_sync(
             scope.thread,
             crate::rooms::PROVIDER,
         ])?;
-        collect_hits(rows, q, window, hits, &mut seen)
+        collect_hits(
+            rows,
+            q,
+            window,
+            scope.viewer,
+            &mut main_cache,
+            hits,
+            &mut seen,
+        )
     };
     if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
         search(Some(expr), &mut hits)?;
@@ -1071,9 +1124,12 @@ pub async fn search(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or("all");
+    let policy = a.hooks.policy();
+    let shared = policy.shared(&a);
+    let is_admin = policy.admin(&headers);
     let want_chat = matches!(scope_name, "all" | "chat");
-    let want_space = matches!(scope_name, "all" | "space");
-    let want_memory = matches!(scope_name, "all" | "memory");
+    let want_space = matches!(scope_name, "all" | "space") && (!shared || is_admin);
+    let want_memory = matches!(scope_name, "all" | "memory") && (!shared || is_admin);
     let want_widgets = matches!(scope_name, "all" | "widgets");
     let mut bot_id = s
         .bot_id
@@ -1081,12 +1137,12 @@ pub async fn search(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
-    if a.hooks.policy().shared(&a) {
+    if shared {
         if let Some(id) = bot_id.as_deref() {
-            if !a.hooks.policy().central_bot_allowed(&headers, id) {
+            if !policy.central_bot_allowed(&headers, id) {
                 return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
             }
-        } else if let Some(pinned) = a.hooks.policy().central_bot_header(&headers) {
+        } else if let Some(pinned) = policy.central_bot_header(&headers) {
             bot_id = Some(pinned.to_owned());
         }
     }
@@ -1104,6 +1160,7 @@ pub async fn search(
                 let hits = if want_chat {
                     let scope = Scope {
                         bot: bot_id.as_deref(),
+                        viewer: Some((&app_bg, &headers)),
                         ..Default::default()
                     };
                     scan_with_sync(&c, &q, &scope, &LISTED, fts_ready)?
@@ -1710,6 +1767,292 @@ mod tests {
             .map(|x| x["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["bots/a/outputs/result.md"]);
+    }
+
+    #[test]
+    fn hidden_assistant_outputs_bg_threads_and_cat_actions_never_leak_into_search() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+
+        // 1. Assistant output on a hidden task is excluded from both FTS and LIKE fallback.
+        let hid_reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"隐藏任务的机器回复密钥"}});
+        c.execute_batch(&format!(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('th','b','隐藏提问','completed','kh');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+               VALUES('mh','b','rh','th','{{\"hidden\":true}}','fresh','');
+             INSERT INTO events(id,task_id,kind,data) VALUES(1,'th','output','{}');",
+            hid_reply.to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        bot_workbench::record(&c, "th", 1).unwrap();
+
+        // 2. Background run thread `bg:*` user & assistant entries are excluded.
+        let bg_reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"后台线程内部日志"}});
+        c.execute_batch(&format!(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('tbg','b','后台线程内部指令','completed','kbg');
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES('tbg','bg:run-1');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+               VALUES('mbg','b','rbg','tbg','{{}}','fresh','');
+             INSERT INTO events(id,task_id,kind,data) VALUES(2,'tbg','output','{}');",
+            bg_reply.to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        bot_workbench::record(&c, "tbg", 2).unwrap();
+
+        // 3. `genmubot-cat-actions` block is stripped from indexed tokens and snippets.
+        let cat_reply = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": "喵，到设置页修改。\n\n```genmubot-cat-actions\n[{\"kind\":\"open\",\"target\":\"developer_mode\",\"label\":\"独特动作胶囊词\"}]\n```"
+            }
+        });
+        c.execute_batch(&format!(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('tcat','b','怎么开','completed','kcat');
+             INSERT INTO events(id,task_id,kind,data) VALUES(3,'tcat','output','{}');",
+            cat_reply.to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        bot_workbench::record(&c, "tcat", 3).unwrap();
+
+        assert!(sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
+        for fts in [false, true] {
+            let run = |q| scan_with_sync(&c, q, &Scope::default(), &LISTED, fts).unwrap();
+            assert!(run("隐藏任务的机器回复").is_empty(), "fts={fts}");
+            assert!(run("后台线程内部").is_empty(), "fts={fts}");
+            assert!(run("独特动作胶囊词").is_empty(), "fts={fts}");
+            assert!(run("genmubot-cat-actions").is_empty(), "fts={fts}");
+            let visible = run("设置页修改");
+            assert_eq!(visible.len(), 1, "fts={fts}");
+            assert_eq!(visible[0]["text"], "喵，到设置页修改。");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_team_search_isolates_private_threads_maps_display_thread_and_gates_memory_and_space(
+    ) {
+        struct TeamSearchHooks;
+        impl crate::hooks::LifecycleHooks for TeamSearchHooks {}
+        impl crate::hooks::EnrichmentHooks for TeamSearchHooks {}
+        impl crate::hooks::ExecutionHooks for TeamSearchHooks {}
+        impl crate::hooks::VaultHooks for TeamSearchHooks {}
+        impl crate::hooks::PolicyHooks for TeamSearchHooks {
+            fn shared(&self, _a: &App) -> bool {
+                true
+            }
+            fn admin(&self, headers: &HeaderMap) -> bool {
+                headers.get("x-test-admin").is_some()
+            }
+            fn author(&self, _a: &App, headers: &HeaderMap) -> Option<(String, String)> {
+                let user = headers
+                    .get(crate::hooks::TEAM_USER_HEADER)?
+                    .to_str()
+                    .ok()?
+                    .to_owned();
+                Some((user.clone(), user))
+            }
+            fn central_headers<'a>(
+                &self,
+                headers: &'a HeaderMap,
+            ) -> Option<crate::hooks::CentralHeaders<'a>> {
+                Some(crate::hooks::CentralHeaders {
+                    bot: headers
+                        .get(crate::hooks::CENTRAL_BOT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    main: "main-1",
+                    private: true,
+                    approver: false,
+                })
+            }
+            fn central_private_thread(&self, user: &str, bot: &str) -> String {
+                format!("u-{user}-{bot}")
+            }
+            fn central_own(&self, _a: &App, headers: &HeaderMap) -> Option<String> {
+                if self.admin(headers) {
+                    return None;
+                }
+                let user = headers.get(crate::hooks::TEAM_USER_HEADER)?.to_str().ok()?;
+                let bot = headers
+                    .get(crate::hooks::CENTRAL_BOT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("b");
+                Some(format!("u-{user}-{bot}"))
+            }
+            fn central_thread_matches(
+                &self,
+                thread: &str,
+                query: crate::hooks::CentralThreadQuery<'_>,
+            ) -> bool {
+                match query {
+                    crate::hooks::CentralThreadQuery::CanSee { headers, .. } => {
+                        if self.admin(headers) {
+                            return true;
+                        }
+                        let Some(user) = headers
+                            .get(crate::hooks::TEAM_USER_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                        else {
+                            return false;
+                        };
+                        thread == "main-1"
+                            || thread == format!("u-{user}-b")
+                            || thread.starts_with(&format!("u-{user}-b-"))
+                    }
+                    crate::hooks::CentralThreadQuery::MemberVisible {
+                        user,
+                        bot,
+                        main,
+                        private,
+                    } => {
+                        thread == main
+                            || (private
+                                && (thread == format!("u-{user}-{bot}")
+                                    || thread.starts_with(&format!("u-{user}-{bot}-"))))
+                    }
+                    _ => false,
+                }
+            }
+        }
+        impl crate::hooks::ServerHooks for TeamSearchHooks {
+            fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+                Arc::new(TeamSearchHooks)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let space_root = dir.path().join("Genmubot");
+        let company_root = dir.path().join("company");
+        let bot_ws = dir.path().join("ws_b");
+        std::fs::create_dir_all(&space_root).unwrap();
+        std::fs::create_dir_all(&company_root).unwrap();
+        std::fs::create_dir_all(bot_ws.join("outputs")).unwrap();
+        std::fs::write(space_root.join("secret.md"), "Quartz team space doc").unwrap();
+        std::fs::write(bot_ws.join("outputs/report.md"), "Quartz output doc").unwrap();
+        std::fs::write(bot_ws.join("MEMORY.md"), "Quartz bot memory secret").unwrap();
+        std::fs::write(bot_ws.join("AGENTS.md"), "Quartz persona secret").unwrap();
+
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        crate::settings::set(&c, crate::memory::SHARED, "Quartz shared memory").unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','TeamBot','codex','{}');
+             INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b','{}');
+             INSERT INTO bot_threads(id,bot_id) VALUES('main-1','b'),('u-alice-b','b'),('u-alice-b-2','b'),('u-bob-b','b');",
+            bot_ws.display(),
+            bot_ws.display(),
+        ))
+        .unwrap();
+
+        let add_turn = |c: &Connection, ev_id: i64, tid: &str, thread: &str, text: &str| {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b',?2,'completed',?1)",
+                rusqlite::params![tid, text],
+            )
+            .unwrap();
+            if !thread.is_empty() {
+                c.execute(
+                    "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                    rusqlite::params![tid, thread],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO events(id,task_id,kind,data) VALUES(?1,?2,'output','{}')",
+                rusqlite::params![ev_id, tid],
+            )
+            .unwrap();
+            bot_workbench::record(c, tid, ev_id).unwrap();
+        };
+
+        // Older visible hits for Alice: shared main, primary private `u-alice-b`, extra tab `u-alice-b-2`.
+        add_turn(&c, 1, "t-shared", "main-1", "Quartz shared announcement");
+        add_turn(&c, 2, "t-alice-own", "u-alice-b", "Quartz alice own note");
+        add_turn(&c, 3, "t-alice-tab", "u-alice-b-2", "Quartz alice tab note");
+        // 35 newer hits in Bob's private thread must NOT leak or starve Alice's 30-hit window.
+        for i in 0..35 {
+            add_turn(
+                &c,
+                10 + i,
+                &format!("t-bob-{i}"),
+                "u-bob-b",
+                &format!("Quartz bob secret {i}"),
+            );
+        }
+
+        let mut app = crate::app(c);
+        app.space = Arc::new(space::Hub::new(space_root, company_root));
+        app.hooks = Arc::new(TeamSearchHooks);
+
+        let mut alice_headers = HeaderMap::new();
+        alice_headers.insert(crate::hooks::TEAM_USER_HEADER, "alice".parse().unwrap());
+        alice_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "b".parse().unwrap());
+
+        let Json(alice_res) = search(
+            State(app.clone()),
+            alice_headers,
+            Query(Search {
+                q: "Quartz".into(),
+                scope: Some("all".into()),
+                bot_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(alice_res["memory"], json!([]));
+        assert_eq!(alice_res["space"], json!([]));
+        let alice_hits = alice_res["hits"].as_array().unwrap();
+        assert_eq!(alice_hits.len(), 3, "{alice_res}");
+        assert!(alice_hits
+            .iter()
+            .all(|h| !h["text"].as_str().unwrap().contains("bob secret")));
+        // Newest-first: extra tab -> `"u-alice-b-2"`, own private -> `""`, shared main -> `":shared"`.
+        assert_eq!(alice_hits[0]["thread"], "u-alice-b-2");
+        assert_eq!(alice_hits[1]["thread"], "");
+        assert_eq!(alice_hits[2]["thread"], crate::hooks::CENTRAL_SHARED_THREAD);
+
+        // Admin sees memory, space outputs, and Bob's private thread hits, with `main-1` mapped to `""`.
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert("x-test-admin", "1".parse().unwrap());
+        admin_headers.insert(crate::hooks::TEAM_USER_HEADER, "boss".parse().unwrap());
+        admin_headers.insert(crate::hooks::CENTRAL_BOT_HEADER, "b".parse().unwrap());
+
+        let Json(admin_res) = search(
+            State(app),
+            admin_headers,
+            Query(Search {
+                q: "Quartz".into(),
+                scope: Some("all".into()),
+                bot_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!admin_res["memory"].as_array().unwrap().is_empty());
+        assert!(!admin_res["space"].as_array().unwrap().is_empty());
+        let admin_hits = admin_res["hits"].as_array().unwrap();
+        assert_eq!(admin_hits.len(), LISTED.hits);
+        assert!(admin_hits.iter().any(|h| h["thread"] == "u-bob-b"));
     }
 
     mod fts_properties {

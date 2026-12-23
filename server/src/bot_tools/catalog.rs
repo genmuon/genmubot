@@ -4,8 +4,8 @@ use super::*;
 // Returned on demand by `island_guide`, avoiding unconditional prompt bloat on unrelated turns.
 const ISLAND_GUIDE: &str = r#"新建或修改挂件。每个挂件在书签栏里有一个书签（手机上在「挂件」页），用户点开后显示在对话旁边。用户说挂件、灵动岛、看板、小组件时用它，保存后立刻出现。
 
-对话里的 genmubot-card 回复卡可单独使用。只输出 JSON，不要调用 island_save 来保存普通回答。先写简短的文字结论，正文不重复数据。用 {"t":"card","p":{"title":"标题","source":"来源"},"c":[...]}，子零件也按 t、p、c 的顺序写，字符串直接显示。每个交互控件给唯一 p.key（字母数字、减号或下划线），切换、输入、勾选只在这台设备上生效。
-- 比较用 columns、pairs、line、bars。slider 的 p 含 label/min/max/step/value；input 用 label/value/kind(text、number 或 multiline)；toggle（开关）、check（清单项，勾选后划掉）、details 用 label 和布尔 value，details 展开才显示 c；filter 用 items 字符串数组和选中的 value。其他零件用 p.when={"field":"范围","eq":"本周"} 随选择显示，开关不写 eq 表示打开时显示。steps 用 items 字符串数组和从 0 起的 current。diff 的 p.patch 是简短的统一差异文本。
+对话里的 genmubot-card 回复卡可单独使用。只输出 JSON，不要调用 island_save 来保存普通回答。先写简短的文字结论，正文不重复数据。用 {"t":"card","p":{"title":"标题","source":"来源"},"c":[...]}，子零件也按 t、p、c 的顺序写，字符串直接显示（卡片 JSON 内写纯文本，勿写 [字](tone:...)）。每个交互控件给唯一 p.key（仅限 [a-zA-Z0-9_-]），切换、输入、勾选只在这台设备上生效。
+- 比较几样东西时在 columns 里并排摆多个带 p.title（列名）且标签一致的 pairs（数字写在前、换算和说明放后面括号）；line、bars 用 p.label 写图的名字，配 values 和 labels；row 用 title/meta/tag/value，badge 用 value（可配 tone）。slider 的 p 含 label/min/max/step/value；input 用 label/value/kind(text、number 或 multiline)；toggle（开关）、check（清单项，勾选后划掉）、details 用 label 和布尔 value，details 展开才显示 c；filter 用 items 字符串数组和选中的 value。其他零件用 p.when={"field":"范围","eq":"本周"} 随选择显示，开关不写 eq 表示打开时显示。steps 用 items 字符串数组和从 0 起的 current。diff 的 p.patch 是简短的统一差异文本。
 - stat、row、text、badge、ring、progress 的 p.value 可写 {"field":"输入名","mul":30,"add":0,"digits":0,"suffix":" USD"}，mul 和 add 也可填另一个数字字段名；不写 digits 时最多显示两位小数、带千分位（年份、编号不要用它计算）。line、bars 的 values 或 draw 的坐标也能这样联动。draw 必须给 p.label 文字说明、width/height 和 shapes，形状同挂件，颜色用主题名，最多 128 个形状和 512 个折线点。
 - button 最多两个，只能用 p.action 指定原生动作，名称由应用提供。copy 复制当前内容，reset 还原初值。github 还需 repo（组织/仓库）和 number（PR 编号）；mail 打开原信，reply 打开拟回复，均需 mailbox、address（从 /accounts 同一项取 id 和 address）、folder、id（邮件 ID），reply 可用 field 指向显示中的 input。用 filter 切换原文、译文和草稿。只能用真实标识，不能猜测、发信或更改远端数据。
 - 服务器、广告组、账单和版本等用真实数据做快照。确有同一 Bot 的已授权动态挂件时，在 card 的 p.live 写挂件 ID，或使用 button 的 p.action="widget" 加 p.widget 指向它。历史回答不改。只有用户要求持续更新或复杂交互才沿用下面的挂件程序和审批流程。没有授权的数据不编造，不能用回复卡绕过 ask_user 或批准。
@@ -60,12 +60,42 @@ pub fn island_guide() -> String {
         .replace("{genmubot_changes}", &islands::own::changes())
 }
 
-fn ask_user_tool() -> Value {
-    let mut question = json!({
+fn ask_user_schema(question_props: Value) -> Value {
+    json!({
+        "type":"object",
+        "required":["questions"],
+        "additionalProperties":false,
+        "properties":{"questions":{
+            "type":"array",
+            "minItems":1,
+            "items":{
+                "type":"object",
+                "required":["question","options"],
+                "additionalProperties":false,
+                "properties":question_props
+            }
+        }}
+    })
+}
+
+fn plain_question_properties() -> Value {
+    json!({
         "question":{"type":"string"},
         "options":{"type":"array","items":{"type":"string"},"description":"2~5 个简短选项"},
         "multiple":{"type":"boolean","description":"可多选时为 true"}
-    });
+    })
+}
+
+fn cat_ask_user_tool() -> Value {
+    tool(
+        "ask_user",
+        "向用户弹出选项或简短问答卡提问（多个问题合并为一次调用；不可索取密钥或执行终端命令）。",
+        ask_user_schema(plain_question_properties()),
+    )
+}
+
+fn ask_user_tool() -> Value {
+    let mut question = plain_question_properties();
     let ask_user = "向用户弹出选择或输入框提问（问题合并为一次调用，勿用纯文本提问或让用户贴密钥）。对没有批准卡片的发送、发布、删除或付款先用它确认；有批准卡的写操作直接提交，不要先用它再问一遍。";
     let secret_desc = if cfg!(windows) {
         "密钥变量名（如 WEATHER_API_KEY，PowerShell 按环境变量读取）；需多个密钥时放在同一次调用的 questions 中一并索取（勿与普通问题混用），options 传 []，值不进对话。"
@@ -79,25 +109,7 @@ fn ask_user_tool() -> Value {
     });
     question["command"] = json!({"type":"string","description":"需用户本机终端执行的命令；单独提问且 options 传 []，勿与 secret 同用。"});
     question["cwd"] = json!({"type":"string","description":"command 的本机绝对目录"});
-    tool(
-        "ask_user",
-        ask_user,
-        json!({
-            "type":"object",
-            "required":["questions"],
-            "additionalProperties":false,
-            "properties":{"questions":{
-                "type":"array",
-                "minItems":1,
-                "items":{
-                    "type":"object",
-                    "required":["question","options"],
-                    "additionalProperties":false,
-                    "properties":question
-                }
-            }}
-        }),
-    )
+    tool("ask_user", ask_user, ask_user_schema(question))
 }
 
 /// `team` controls whether workspace collaboration and Space tools are exposed.
@@ -421,7 +433,8 @@ pub fn describe_company_space_tools(tools: &mut Value, write: bool) {
 }
 
 fn describe_company_scope(tool: &mut Value) {
-    let mut description = "company 为公司空间（链接写 <genmubot-space:company/路径>）。".to_owned();
+    let mut description =
+        "company 为公司空间（链接写 [名字](<genmubot-space:company/路径>)）。".to_owned();
     if matches!(
         tool["name"].as_str(),
         Some("space_write" | "table_edit" | "space_delete" | "space_move")
@@ -456,7 +469,7 @@ pub fn lookup_manual() -> Value {
 
 /// The slim toolset given to the cat: manual lookup, bug reporting, and structured questions only.
 pub fn cat_definitions() -> Value {
-    json!([ask_user_tool(), lookup_manual(), report_problem()])
+    json!([cat_ask_user_tool(), lookup_manual(), report_problem()])
 }
 
 /// The cat's alone: `definitions` is every bot's list, and no other bot may file a report.
