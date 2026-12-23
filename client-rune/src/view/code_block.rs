@@ -12,7 +12,8 @@ use super::*;
 
 type StateAction<S> = Rc<dyn Fn(&mut S)>;
 
-const MAX_DIFF_HIGHLIGHT_BYTES: usize = 64 * 1024;
+/// Larger sources stay plain: they are coloured on the UI thread.
+const MAX_HIGHLIGHT_BYTES: usize = 64 * 1024;
 const SYNTAX_THEME_CACHE_CAP: usize = 8;
 const DIFF_SPAN_CACHE_CAP: usize = 64;
 const DIFF_SPAN_CACHE_MAX_BYTES: usize = 512 * 1024;
@@ -52,6 +53,12 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static DIFF_SPAN_CACHE: RefCell<BoundedCache<DiffSpanKey, DiffSpanEntry>> =
         RefCell::new(BoundedCache::new(DIFF_SPAN_CACHE_CAP, DIFF_SPAN_CACHE_MAX_BYTES));
+}
+
+/// Drops the code kept for drawing. rune-kit's own span caches can only be trimmed.
+pub(super) fn clear_cache() {
+    DIFF_SPAN_CACHE.with(|cache| cache.borrow_mut().clear());
+    rune_kit::syntax::trim_unused();
 }
 
 fn cached_syntax_theme(k: &Kit) -> SyntaxTheme {
@@ -141,9 +148,6 @@ fn highlight_diff(source: &str, muted: Color, added: Color, removed: Color) -> V
 }
 
 fn highlight_diff_cached(source: &str, k: &Kit, streaming: bool) -> Rc<[ColorSpan]> {
-    if source.len() > MAX_DIFF_HIGHLIGHT_BYTES {
-        return Rc::from([]);
-    }
     let muted = k.c.text_muted;
     let added = k.c.success.fg;
     let removed = crate::theme::danger(k);
@@ -178,7 +182,7 @@ fn highlight_color_spans(
     k: &Kit,
     streaming: bool,
 ) -> Rc<[ColorSpan]> {
-    if source.is_empty() {
+    if source.is_empty() || source.len() > MAX_HIGHLIGHT_BYTES {
         return Rc::from([]);
     }
     let lang = lang_token(language);
@@ -188,7 +192,8 @@ fn highlight_color_spans(
     if lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch") {
         return highlight_diff_cached(source, k, streaming);
     }
-    if !rune_kit::syntax::known(lang) {
+    // Labels like `prompt` or `email` hold prose, whose words must not be coloured as code.
+    if rune_highlights::Lang::from_name(lang).is_none_or(|l| l == rune_highlights::Lang::PLAIN) {
         return Rc::from([]);
     }
     let theme = cached_syntax_theme(k);
@@ -1190,6 +1195,23 @@ mod tests {
         // Unknown or empty languages fall back cleanly with zero spans.
         assert!(highlight_color_spans("plaintext", "hello world 123", &dark, false).is_empty());
         assert!(highlight_color_spans("", "fn main() {}", &dark, false).is_empty());
+        // A label that names no language holds prose, even where it reads like code.
+        for label in ["prompt", "email", "tree", "文本", "text"] {
+            for streaming in [false, true] {
+                let prose = "Hi, don't stop: if you return it for a week, 3 of them match.";
+                assert!(highlight_color_spans(label, prose, &dark, streaming).is_empty());
+            }
+        }
+        // Past the limit code stays plain, whatever its language.
+        for (lang, line) in [("rust", "let a = 1;\n"), ("diff", "+added\n")] {
+            let long = line.repeat(MAX_HIGHLIGHT_BYTES / line.len() + 1);
+            assert!(!highlight_color_spans(lang, line, &dark, false).is_empty());
+            assert!(highlight_color_spans(lang, &long, &dark, false).is_empty());
+        }
+        let patch = highlight_color_spans("diff", "+added\n", &dark, false);
+        clear_cache();
+        let again = highlight_color_spans("diff", "+added\n", &dark, false);
+        assert!(!Rc::ptr_eq(&patch, &again));
     }
 
     #[test]

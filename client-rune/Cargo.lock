@@ -1137,6 +1137,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-fx",
+ "rune-highlights",
  "rune-kit",
  "rune-mac",
  "rune-motion",
