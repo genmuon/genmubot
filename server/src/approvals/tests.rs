@@ -1300,6 +1300,80 @@ fn the_approval_mode_decides_which_writes_wait() {
     assert!(!waived(&a, &c, "t", &merge).unwrap());
 }
 
+#[test]
+fn ssh_and_company_rules_ask_in_every_approval_mode() {
+    struct Team;
+    impl hooks::PolicyHooks for Team {
+        fn in_team(&self, _: &App) -> bool {
+            true
+        }
+        fn shared(&self, _: &App) -> bool {
+            true
+        }
+        fn caps(&self, _: &App) -> Option<Arc<hooks::Caps>> {
+            Some(Arc::new(hooks::Caps {
+                connectors: [("github".into(), hooks::Gate::Ask)].into(),
+                ..Default::default()
+            }))
+        }
+    }
+    impl hooks::ServerHooks for Team {
+        fn policy(&self) -> &dyn hooks::PolicyHooks {
+            self
+        }
+        fn lifecycle(&self) -> &dyn hooks::LifecycleHooks {
+            &hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn hooks::EnrichmentHooks {
+            &hooks::NoopServerHooks
+        }
+        fn execution(&self) -> &dyn hooks::ExecutionHooks {
+            &hooks::NoopServerHooks
+        }
+        fn vault(&self) -> &dyn hooks::VaultHooks {
+            &hooks::NoopServerHooks
+        }
+        fn fork_fresh(&self) -> Arc<dyn hooks::ServerHooks> {
+            Arc::new(Team)
+        }
+    }
+
+    let own = fixture();
+    let mut team = fixture();
+    team.hooks = Arc::new(Team);
+    let ask = |connector: &str, path: &str, body: Value| -> ConnectorRequest {
+        serde_json::from_value(
+            json!({"connector":connector,"method":"POST","path":path,"body":body}),
+        )
+        .unwrap()
+    };
+    let ssh = bot_tools::deployment::CONNECTOR;
+    let import = bot_tools::deployment::IMPORT_ROUTE;
+    let custom = "custom-0123456789ab";
+    assert!(crate::connectors::added(custom));
+    for mode in ["ask", "auto", "never"] {
+        for (a, request, reason) in [
+            (&own, ask(ssh, import, json!({})), "ssh_import"),
+            (
+                &own,
+                ask(ssh, "/ssh", json!({"production": true})),
+                "production_ssh",
+            ),
+            (&team, ask(custom, "/", json!({})), "team_custom"),
+            (&team, ask("github", "/", json!({})), "company"),
+        ] {
+            let c = a.db.lock().unwrap();
+            set_mode(&c, "b", mode).unwrap();
+            let why = why_asked(a, &c, "t", &request).unwrap();
+            assert_eq!(why, Some(json!({"reason": reason})), "{mode}");
+        }
+    }
+    // The same command to a server that isn't production follows the mode, Never ask by now.
+    let c = own.db.lock().unwrap();
+    let plain = ask(ssh, "/ssh", json!({"production": false}));
+    assert!(waived(&own, &c, "t", &plain).unwrap());
+}
+
 fn seed_pull_follow_up(c: &Connection, bot: &str, task: &str, payload: Value) {
     c.execute(
         "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)

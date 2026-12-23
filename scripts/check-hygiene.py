@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify OSS repository privacy, open-core boundary, license headers, and comment hygiene (SEC-A5-01..05)."""
+"""Verify OSS repository privacy, open-core boundary, license headers, comment hygiene (SEC-A5-01..05), and the tests named in docs/properties.md."""
 import argparse
 import os
 from pathlib import Path
@@ -147,6 +147,26 @@ def check_comments(files):
     return failures
 
 
+def check_rule_list(files):
+    """Every test the list of invariants names in its last column is still in the code."""
+    rules = ROOT / "docs/properties.md"
+    if rules not in files:
+        return []
+    tests = set()
+    for path in files:
+        if path.suffix in {".rs", ".py"}:
+            tests.update(re.findall(r"\b(?:fn|def) (\w+)", path.read_text(encoding="utf-8")))
+    failures = []
+    for idx, line in enumerate(rules.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.startswith("|"):
+            continue
+        named = re.findall(r"`(?:\w+::)*(\w+_\w+)`", line.rstrip("| ").rsplit("|", 1)[-1])
+        failures.extend(
+            f"docs/properties.md:{idx}: no test named {name}" for name in named if name not in tests
+        )
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -163,6 +183,7 @@ def main():
     failures.extend(check_erp_and_internal_leaks(files))
     failures.extend(check_licenses(files))
     failures.extend(check_comments(files))
+    failures.extend(check_rule_list(files))
     if args.check_emails is not None:
         failures.extend(
             f"SEC-A5-01 (non-noreply email): {item}" for item in check_emails(args.check_emails)
