@@ -25,7 +25,9 @@ pub use shell::{
     redact_bearer_and_oauth_tokens, run_shell_command, scrub_secrets, strip_sensitive_env,
     zeroize_bytes, zeroize_string, ShellCommandOutput, SENSITIVE_ENV_VARS,
 };
-pub(crate) use shell::{shell_parameters, CommandReply, WorkspaceTools, SHELL_DESCRIPTION};
+pub(crate) use shell::{
+    shell_parameters, CommandReply, ShellSandbox, WorkspaceTools, SHELL_DESCRIPTION,
+};
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
@@ -725,20 +727,25 @@ pub fn format_subagent_report(outcomes: &[(String, Result<String, String>)]) -> 
     (sections.join("\n\n"), ok_count == 0)
 }
 
-/// Only a contiguous prefix of known local reads may run together. The caller
-/// resolves tool aliases first so a connector with the same name stays ordered.
+pub(crate) const PARALLEL_READ_BATCH_LIMIT: usize = 6;
+
+/// Only a contiguous prefix of independent read-only calls (local fs reads, web reads,
+/// or read-only MCP lookups) may run concurrently. The caller resolves tool aliases first
+/// so a mutating connector with the same name stays ordered.
 pub(crate) fn independent_reads<'a, T>(
     calls: &'a [T],
-    local_name: impl Fn(&'a T) -> Option<&'a str>,
+    read_name: impl Fn(&'a T) -> Option<&'a str>,
 ) -> &'a [T] {
     let count = calls
         .iter()
-        .take(4)
+        .take(PARALLEL_READ_BATCH_LIMIT)
         .take_while(|call| {
-            matches!(
-                local_name(call),
-                Some("read_file" | "list_files" | "grep_search")
-            )
+            read_name(call).is_some_and(|name| {
+                matches!(
+                    name,
+                    "read_file" | "list_files" | "grep_search" | "fetch_url" | "web_search"
+                ) || crate::tool_proxy::is_read_only_mcp_tool(name)
+            })
         })
         .count();
     &calls[..count]

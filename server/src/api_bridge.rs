@@ -7,7 +7,9 @@
 mod responses;
 
 use crate::bridge_extras::progress::{self, ModelCall};
-use crate::bridge_extras::{classify_reqwest_error, read_response_capped, zeroize_string};
+use crate::bridge_extras::{
+    classify_reqwest_error, read_response_capped, zeroize_string, ShellSandbox,
+};
 #[cfg(test)]
 use crate::bridge_extras::{
     is_sensitive_env_key, strip_sensitive_env, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX,
@@ -17,9 +19,9 @@ use crate::bridge_shared::{
     self, assistant_event_blocks, compact_turns_emergency, extract_upstream_error_message,
     load_turn_session, read_bridge_launch, run_agent_turn_loop, save_turn_session,
     scrub_with_env_secrets, scrub_with_secrets, truncate_utf8, AdapterStep, AdapterToolCall,
-    AdapterToolReply, AsyncWriterSink, BridgeToolset, BuiltinOutput, BuiltinSchemaStyle, CallError,
-    ContentBlock, EventSink, LocalBoxFuture, LoopOpts, NoopEventSink, ProviderAdapter, SseDecoder,
-    Step, StepOutcome, StreamBlockEmitter, ToolResultBlock, Turn, UsageTotals,
+    AdapterToolReply, AsyncWriterSink, BridgeToolset, BuiltinOutput, CallError, ContentBlock,
+    EventSink, LocalBoxFuture, LoopOpts, NoopEventSink, ProviderAdapter, SseDecoder, Step,
+    StepOutcome, StreamBlockEmitter, ToolResultBlock, Turn, UsageTotals,
 };
 #[cfg(test)]
 use crate::bridge_shared::{
@@ -27,6 +29,7 @@ use crate::bridge_shared::{
     step_summary_text, summarize_folded_steps, summarize_folded_turns, BridgeToolDef, ReadFileOpts,
     MAX_EDIT_FILE_BYTES, MAX_SSE_LINE_BYTES,
 };
+use crate::gemini_bridge::{self, AuthState as GeminiAuth, GeminiCompat, VendorKind};
 use crate::runner::{valid_session_id, Access};
 use crate::tool_proxy::ProxyConfig;
 use serde_json::{json, Value};
@@ -71,6 +74,7 @@ pub enum Protocol {
     Anthropic,
     OpenAi,
     Responses,
+    Gemini,
 }
 
 impl Protocol {
@@ -79,6 +83,7 @@ impl Protocol {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Responses => "responses",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -87,15 +92,34 @@ impl Protocol {
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::OpenAi),
             "responses" => Some(Self::Responses),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct InProcessConfig {
+    pub(crate) protocol: Protocol,
+    pub(crate) fallback_protocols: Vec<Protocol>,
+    pub(crate) gemini_vendor: Option<VendorKind>,
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) access: Access,
+    pub(crate) offline_commands: bool,
+    pub(crate) no_builtin_tools: bool,
+    pub(crate) effort: Option<String>,
+    pub(crate) resume: Option<String>,
+    pub(crate) lease: Option<PathBuf>,
+    pub(crate) sessions_dir: Option<PathBuf>,
+    pub(crate) blocked_loopback_ports: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
 struct Config {
     protocol: Protocol,
     fallback_protocols: Vec<Protocol>,
+    gemini_vendor: Option<VendorKind>,
     base_url: String,
     model: String,
     access: Access,
@@ -107,6 +131,27 @@ struct Config {
     sessions_dir: Option<PathBuf>,
     key_file: Option<PathBuf>,
     blocked_loopback_ports: Vec<u16>,
+}
+
+impl From<InProcessConfig> for Config {
+    fn from(c: InProcessConfig) -> Self {
+        Self {
+            protocol: c.protocol,
+            fallback_protocols: c.fallback_protocols,
+            gemini_vendor: c.gemini_vendor,
+            base_url: c.base_url,
+            model: c.model,
+            access: c.access,
+            offline_commands: c.offline_commands,
+            no_builtin_tools: c.no_builtin_tools,
+            effort: c.effort,
+            resume: c.resume,
+            lease: c.lease,
+            sessions_dir: c.sessions_dir,
+            key_file: None,
+            blocked_loopback_ports: c.blocked_loopback_ports,
+        }
+    }
 }
 
 pub fn is_localhost_name(host: &str) -> bool {
@@ -203,6 +248,7 @@ impl Config {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut protocol = None;
         let mut fallback_protocols = Vec::new();
+        let mut gemini_vendor = None;
         let mut base_url = None;
         let mut model = None;
         let mut access = None;
@@ -234,6 +280,10 @@ impl Config {
                     } else {
                         fallback_protocols.push(parsed);
                     }
+                }
+                "--vendor" => {
+                    let v = next(&mut i)?;
+                    gemini_vendor = Some(VendorKind::parse(&v)?);
                 }
                 "--base-url" => base_url = Some(next(&mut i)?),
                 "--model" => model = Some(next(&mut i)?),
@@ -297,6 +347,7 @@ impl Config {
         Ok(Self {
             protocol,
             fallback_protocols,
+            gemini_vendor,
             base_url,
             model,
             access,
@@ -381,7 +432,7 @@ pub fn resolve_tool_path(workspace: &Path, raw: &str, access: Access) -> Result<
 struct ToolContext {
     toolset: BridgeToolset,
     api_key: String,
-    extra_secrets: Vec<String>,
+    extra_secrets: Mutex<Vec<String>>,
 }
 
 impl std::ops::Deref for ToolContext {
@@ -395,7 +446,7 @@ impl std::ops::Deref for ToolContext {
 impl Drop for ToolContext {
     fn drop(&mut self) {
         zeroize_string(&mut self.api_key);
-        for secret in &mut self.extra_secrets {
+        for secret in self.extra_secrets.get_mut().unwrap().iter_mut() {
             zeroize_string(secret);
         }
     }
@@ -420,7 +471,9 @@ impl ToolContext {
             api_key,
             lease_config,
             lease,
+            None,
             0,
+            None,
         )
         .await
     }
@@ -434,7 +487,9 @@ impl ToolContext {
         api_key: String,
         lease_config: Option<ProxyConfig>,
         lease: Option<&Path>,
+        shell_sandbox: Option<ShellSandbox>,
         subagent_depth: u8,
+        warn_prefix: Option<&str>,
     ) -> Self {
         let toolset = BridgeToolset::init(
             workspace,
@@ -442,27 +497,36 @@ impl ToolContext {
             offline_commands,
             no_builtin_tools,
             subagent_depth,
-            BuiltinSchemaStyle::Api,
             lease_config,
             lease,
-            None,
+            shell_sandbox,
+            warn_prefix,
         )
         .await;
         Self {
             toolset,
             api_key,
-            extra_secrets: crate::bridge_extras::web_search_secret_values(),
+            extra_secrets: Mutex::new(crate::bridge_extras::web_search_secret_values()),
         }
     }
 
+    fn set_extra_secrets(&self, secrets: Vec<String>) {
+        let mut guard = self.extra_secrets.lock().unwrap();
+        for s in guard.iter_mut() {
+            zeroize_string(s);
+        }
+        *guard = secrets;
+    }
+
     fn scrub(&self, raw: &str) -> String {
-        scrub_with_secrets(raw, &self.api_key, &self.extra_secrets)
+        let extra = self.extra_secrets.lock().unwrap();
+        scrub_with_secrets(raw, &self.api_key, &extra)
     }
 
     fn anthropic_tools(&self) -> Vec<Value> {
         self.toolset
-            .active_tools()
-            .into_iter()
+            .tools
+            .iter()
             .map(|t| {
                 json!({
                     "name": t.name,
@@ -477,13 +541,14 @@ impl ToolContext {
         match protocol {
             Protocol::Anthropic => self.anthropic_tools(),
             Protocol::OpenAi | Protocol::Responses => self.openai_tools(protocol),
+            Protocol::Gemini => gemini_bridge::gemini_declarations(&self.toolset),
         }
     }
 
     fn openai_tools(&self, protocol: Protocol) -> Vec<Value> {
         self.toolset
-            .active_tools()
-            .into_iter()
+            .tools
+            .iter()
             .map(|t| {
                 let mut def = json!({"name": t.name, "description": t.description, "parameters": t.parameters});
                 if protocol == Protocol::Responses {
@@ -513,7 +578,7 @@ impl ToolContext {
 
         let result = self
             .toolset
-            .run_builtin(name, input, BuiltinSchemaStyle::Api)
+            .run_builtin(name, input)
             .await
             .and_then(|out| self.format_builtin_output(out));
         match result {
@@ -559,7 +624,6 @@ impl ToolContext {
             BuiltinOutput::EditFile { path, replacements } => {
                 Ok(format!("Replaced {replacements} occurrence(s) in {path}"))
             }
-            BuiltinOutput::ActivateTools(text) => Ok(text),
             BuiltinOutput::Command(CommandReply::State(info)) => Ok(info.to_string()),
             BuiltinOutput::Command(CommandReply::Finished(output)) => {
                 let mut combined = String::new();
@@ -611,7 +675,7 @@ impl ToolContext {
     #[cfg(all(test, unix))]
     async fn tool_run_command(&self, input: &Value) -> Result<String, String> {
         self.toolset
-            .run_builtin("run_command", input, BuiltinSchemaStyle::Api)
+            .run_builtin("run_command", input)
             .await
             .and_then(|out| self.format_builtin_output(out))
     }
@@ -633,13 +697,7 @@ fn builtin_tool_defs_with_options(
     no_builtin_tools: bool,
     subagent_depth: u8,
 ) -> Vec<BridgeToolDef> {
-    BridgeToolset::builtin_defs(
-        access,
-        offline_commands,
-        no_builtin_tools,
-        subagent_depth,
-        BuiltinSchemaStyle::Api,
-    )
+    BridgeToolset::builtin_defs(access, offline_commands, no_builtin_tools, subagent_depth)
 }
 
 fn format_mcp_value(value: &Value) -> String {
@@ -667,16 +725,20 @@ pub fn scrub_text(raw: &str, api_key: &str) -> String {
     scrub_with_env_secrets(raw, api_key)
 }
 
-fn extract_error_message(body: &str, api_key: &str) -> String {
-    let extra = crate::bridge_extras::web_search_secret_values();
+fn extract_error_message_with_secrets(body: &str, api_key: &str, extra: &[String]) -> String {
     extract_upstream_error_message(
         body,
         api_key,
-        &extra,
+        extra,
         MAX_ERROR_MSG_BYTES,
         false,
         Some("Upstream request failed"),
     )
+}
+
+fn extract_error_message(body: &str, api_key: &str) -> String {
+    let extra = crate::bridge_extras::web_search_secret_values();
+    extract_error_message_with_secrets(body, api_key, &extra)
 }
 
 /// An overload or internal fault in the middle of a stream is replayed once, like a dropped
@@ -745,6 +807,7 @@ fn is_adaptive_effort_api_model(protocol: Protocol, model: &str) -> bool {
                         | "o4-mini"
                 )
         }
+        Protocol::Gemini => false,
     }
 }
 
@@ -755,6 +818,14 @@ fn resolve_effective_api_effort(
     active_prompt: &str,
     has_attachments: bool,
 ) -> Option<String> {
+    if protocol == Protocol::Gemini {
+        return gemini_bridge::resolve_effective_gemini_effort(
+            model,
+            configured,
+            active_prompt,
+            has_attachments,
+        );
+    }
     if let Some(level) = configured {
         return Some(level.to_owned());
     }
@@ -938,11 +1009,13 @@ fn build_anthropic_messages_with_boundary(
                         }));
                     }
                     ContentBlock::RedactedThinking { .. } => {}
-                    ContentBlock::Text { text } if !text.is_empty() => {
+                    ContentBlock::Text { text, .. } if !text.is_empty() => {
                         content.push(json!({"type": "text", "text": text}));
                     }
                     ContentBlock::Text { .. } => {}
-                    ContentBlock::ToolUse { id, name, input } => {
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
                         has_tool_use = true;
                         content.push(json!({
                             "type": "tool_use",
@@ -1056,8 +1129,10 @@ fn build_openai_messages(
                         }
                     }
                     ContentBlock::RedactedThinking { .. } => {}
-                    ContentBlock::Text { text } => text_parts.push_str(text),
-                    ContentBlock::ToolUse { id, name, input } => {
+                    ContentBlock::Text { text, .. } => text_parts.push_str(text),
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
                         tool_calls.push(json!({
                             "id": id,
                             "type": "function",
@@ -1519,8 +1594,9 @@ fn choose_anthropic_400_fallback(
 
 // The provider decides which optional feature can be dropped from the next request.
 // Context-length failures go straight to history compaction without changing those options.
-async fn send_sse<Compat, Meta>(
+pub(crate) async fn send_sse<Compat, Meta>(
     api_key: &str,
+    extra_secrets: &[String],
     compat: &mut Compat,
     call: &mut ModelCall,
     build: impl Fn(&Compat) -> (reqwest::RequestBuilder, Meta),
@@ -1558,7 +1634,7 @@ async fn send_sse<Compat, Meta>(
         let text = String::from_utf8_lossy(&bytes);
         if status == reqwest::StatusCode::BAD_REQUEST {
             if crate::bridge_extras::is_context_length_error(&text) {
-                let detail = extract_error_message(&text, api_key);
+                let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
                 return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
             }
             if retries < 5 && fallback(compat, meta, &text) {
@@ -1576,7 +1652,7 @@ async fn send_sse<Compat, Meta>(
                 return Err(CallError::Other(format!("API Error: 429 {reason}")));
             }
         }
-        let detail = extract_error_message(&text, api_key);
+        let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(CallError::NotFound(format!("API Error: 404 {detail}")));
         }
@@ -1605,8 +1681,10 @@ async fn call_anthropic(
 ) -> Result<(ApiStepOutcome, Vec<Value>), CallError> {
     let url = anthropic_messages_url(&config.base_url);
 
+    let extra_secrets = crate::bridge_extras::web_search_secret_values();
     let mut response = send_sse(
         api_key,
+        &extra_secrets,
         compat,
         call,
         |compat| {
@@ -1930,7 +2008,10 @@ async fn call_anthropic(
             }
             AnthropicBlockAcc::Text(text) => {
                 if !text.is_empty() {
-                    outcome.blocks.push(ContentBlock::Text { text });
+                    outcome.blocks.push(ContentBlock::Text {
+                        text,
+                        thought_signature: None,
+                    });
                 }
             }
             AnthropicBlockAcc::ToolUse {
@@ -1985,8 +2066,10 @@ async fn call_openai(
         == Some("api.openai.com");
     let cache_key = openai_prompt_cache_key(&config.model, system);
 
+    let extra_secrets = crate::bridge_extras::web_search_secret_values();
     let mut response = send_sse(
         api_key,
+        &extra_secrets,
         compat,
         call,
         |compat| {
@@ -2246,7 +2329,10 @@ async fn call_openai(
         });
     }
     if !text_buf.is_empty() {
-        outcome.blocks.push(ContentBlock::Text { text: text_buf });
+        outcome.blocks.push(ContentBlock::Text {
+            text: text_buf,
+            thought_signature: None,
+        });
     }
     let first_call = outcome.blocks.len();
     for (_, tc) in tool_calls {
@@ -2274,30 +2360,17 @@ struct ApiAdapter<'a> {
     workspace: &'a Path,
     api_key: &'a str,
     client: &'a reqwest::Client,
+    gemini_auth: Option<Arc<tokio::sync::Mutex<GeminiAuth>>>,
     tool_ctx: ToolContext,
     system: String,
     tools: Vec<Value>,
-    tools_revision: usize,
     prefix_bytes: usize,
     subagent_depth: u8,
     active_attachments: Vec<crate::bridge_extras::InlineAttachment>,
     turns: Vec<Turn>,
     anthropic_compat: AnthropicCompat,
     openai_compat: OpenAiCompat,
-}
-
-impl ApiAdapter<'_> {
-    fn sync_active_tools(&mut self) {
-        let rev = self.tool_ctx.active_group_revision();
-        if rev != self.tools_revision {
-            self.tools_revision = rev;
-            self.tools = self.tool_ctx.wire_tools(self.config.protocol);
-            self.prefix_bytes = self
-                .system
-                .len()
-                .saturating_add(crate::bridge_extras::json_entries_bytes(&self.tools));
-        }
-    }
+    gemini_compat: GeminiCompat,
 }
 
 impl ProviderAdapter for ApiAdapter<'_> {
@@ -2306,7 +2379,6 @@ impl ProviderAdapter for ApiAdapter<'_> {
     type BatchReadOutput = (String, bool);
 
     fn compact_for_budget(&mut self, budget_tokens: u64) {
-        self.sync_active_tools();
         let effective_budget = resolve_compaction_budget_tokens(budget_tokens);
         bridge_shared::compact_turns_for_budget(
             &mut self.turns,
@@ -2317,7 +2389,6 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn compact_emergency(&mut self) -> bool {
-        self.sync_active_tools();
         // Some relays count max_tokens against the window or word an output cap like a
         // context error, so the request after compaction asks for the default.
         self.anthropic_compat.long_output = false;
@@ -2331,13 +2402,12 @@ impl ProviderAdapter for ApiAdapter<'_> {
         model_call: &'b mut ModelCall,
         sink: &'b mut dyn EventSink,
     ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
-        // The chat types this call's reply under this id and merges the assistant event into it.
-        // Known limit: a silent replay of an interrupted stream reuses the id. If the replay's
-        // blocks land at other indexes than the first attempt typed (for example it adds or
-        // drops a reasoning block), the typed text at the other indexes stays in the bubble.
-        let msg_id = format!("api-{}", iteration + 1);
+        let msg_id = if self.config.protocol == Protocol::Gemini {
+            format!("gemini-{}", iteration + 1)
+        } else {
+            format!("api-{}", iteration + 1)
+        };
         Box::pin(async move {
-            self.sync_active_tools();
             let max_tokens_cap = (self.subagent_depth > 0).then_some(SUBAGENT_MAX_TOKENS);
             // Only negotiate while every request was an initial HTTP 404. An
             // option retry, interrupted stream or tool call locks the format.
@@ -2380,6 +2450,36 @@ impl ProviderAdapter for ApiAdapter<'_> {
                         )
                         .await
                     }
+                    Protocol::Gemini => {
+                        let auth = self
+                            .gemini_auth
+                            .as_ref()
+                            .ok_or_else(|| CallError::Other("Missing Gemini auth state".into()))?;
+                        match gemini_bridge::call_gemini(
+                            self.client,
+                            auth,
+                            &self.config.model,
+                            &self.system,
+                            &self.turns,
+                            &self.active_attachments,
+                            &self.tools,
+                            self.config.effort.as_deref(),
+                            max_tokens_cap,
+                            &mut self.gemini_compat,
+                            model_call,
+                            &msg_id,
+                            &self.tool_ctx.toolset,
+                            sink,
+                        )
+                        .await
+                        {
+                            Ok((outcome, content, secrets)) => {
+                                self.tool_ctx.set_extra_secrets(secrets);
+                                Ok((outcome, content))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
                 };
                 negotiate &= model_call.requests == before + 1;
                 if let (true, Err(CallError::NotFound(_)), Some(protocol)) =
@@ -2405,22 +2505,32 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect();
             let assistant_message = (!content.is_empty()).then(|| {
-                json!({
-                    "id": msg_id,
-                    "content": content,
-                })
+                if self.config.protocol == Protocol::Gemini {
+                    json!({
+                        "id": msg_id,
+                        "role": "assistant",
+                        "content": content,
+                    })
+                } else {
+                    json!({
+                        "id": msg_id,
+                        "content": content,
+                    })
+                }
             });
             let mut malformed = outcome.malformed_tools;
             let tool_calls = outcome
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, name, input } => Some(AdapterToolCall {
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => Some(AdapterToolCall {
                         id: id.clone(),
                         name: name.clone(),
                         input: input.clone(),
@@ -2443,7 +2553,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn format_call_error(&self, raw_err: &str) -> String {
-        truncate_utf8(&scrub_text(raw_err, self.api_key), MAX_ERROR_MSG_BYTES)
+        truncate_utf8(&self.tool_ctx.scrub(raw_err), MAX_ERROR_MSG_BYTES)
     }
 
     fn check_final_turn(
@@ -2484,8 +2594,8 @@ impl ProviderAdapter for ApiAdapter<'_> {
         }
     }
 
-    fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
-        self.tool_ctx.can_batch_builtin_read(call)
+    fn can_batch_read(&self, call: &AdapterToolCall) -> Option<String> {
+        self.tool_ctx.can_batch_read(call)
     }
 
     fn run_batch_builtin_read<'b>(
@@ -2528,10 +2638,15 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 self.workspace,
                 self.api_key,
                 self.client,
+                self.gemini_auth.clone(),
                 &self.tool_ctx,
                 tasks,
             )
             .await;
+            if let Some(auth) = &self.gemini_auth {
+                let secrets = auth.lock().await.secrets_to_scrub();
+                self.tool_ctx.set_extra_secrets(secrets);
+            }
             (
                 AdapterToolReply::from_text(&call.id, content, is_error),
                 sub_usage,
@@ -2589,7 +2704,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     ) -> LocalBoxFuture<'b, Result<bool, String>> {
         Box::pin(async move {
             let sessions_dir = self.config.sessions_dir.as_deref();
-            let added = progress::follow_up(
+            progress::follow_up(
                 self.tool_ctx.proxy.as_ref(),
                 &mut self.turns,
                 |user| Turn {
@@ -2600,20 +2715,16 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 },
                 |history| save_turn_session(sessions_dir, session_id, history, MAX_SAVED_TURNS),
             )
-            .await?;
-            if added {
-                if let Some(last) = self.turns.last() {
-                    self.tool_ctx
-                        .auto_activate_from_texts(std::iter::once(last.user.as_str()));
-                    self.sync_active_tools();
-                }
-            }
-            Ok(added)
+            .await
         })
     }
 
     fn scrub_final_text(&self, text: &str) -> String {
-        text.to_owned()
+        if self.config.protocol == Protocol::Gemini {
+            self.tool_ctx.scrub(text)
+        } else {
+            text.to_owned()
+        }
     }
 
     fn max_turns_error(&self, max_iterations: usize, _scrubbed_final: &str) -> (String, String) {
@@ -2639,17 +2750,27 @@ async fn run_spawn_subagent(
     workspace: &Path,
     api_key: &str,
     client: &reqwest::Client,
+    gemini_auth: Option<Arc<tokio::sync::Mutex<GeminiAuth>>>,
     tool_ctx: &ToolContext,
     tasks: Vec<crate::bridge_extras::SubagentTask>,
 ) -> (String, bool, UsageTotals) {
-    let scout_model = subagent_scout_model_api(
-        &parent_config.base_url,
-        parent_config.protocol,
-        &parent_config.model,
-    );
+    let scout_model = if parent_config.protocol == Protocol::Gemini {
+        gemini_bridge::subagent_scout_model_gemini(
+            parent_config.gemini_vendor.unwrap_or(VendorKind::Google),
+            &parent_config.base_url,
+            &parent_config.model,
+        )
+    } else {
+        subagent_scout_model_api(
+            &parent_config.base_url,
+            parent_config.protocol,
+            &parent_config.model,
+        )
+    };
     let fallback_config = Config {
         protocol: parent_config.protocol,
         fallback_protocols: Vec::new(),
+        gemini_vendor: parent_config.gemini_vendor,
         base_url: parent_config.base_url.clone(),
         model: parent_config.model.clone(),
         access: Access::ReadOnly,
@@ -2678,6 +2799,7 @@ async fn run_spawn_subagent(
             let primary_cfg = primary_config.clone();
             let fallback_cfg = fallback_config.clone();
             let ws = workspace.to_path_buf();
+            let auth_clone = gemini_auth.clone();
             async move {
                 let mut noop = NoopEventSink;
                 let first = execute_run_inner(
@@ -2686,7 +2808,9 @@ async fn run_spawn_subagent(
                     &prompt,
                     api_key,
                     None,
+                    None,
                     client,
+                    auth_clone.clone(),
                     &mut noop,
                     1,
                     crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
@@ -2705,7 +2829,9 @@ async fn run_spawn_subagent(
                                 &prompt,
                                 api_key,
                                 None,
+                                None,
                                 client,
+                                auth_clone,
                                 &mut noop_retry,
                                 1,
                                 crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
@@ -2726,7 +2852,122 @@ async fn run_spawn_subagent(
     .await
 }
 
-async fn execute_run<W: AsyncWrite + Unpin>(
+async fn resolve_http_client(base_url: &str) -> Result<Option<reqwest::Client>, String> {
+    let parsed_url =
+        reqwest::Url::parse(base_url).map_err(|_| "Invalid --base-url: must be a valid URL")?;
+    let is_loopback = is_loopback_base_url(base_url);
+    match parsed_url.host_str() {
+        Some(host) if is_loopback && is_localhost_name(host) => {
+            let port = parsed_url
+                .port_or_known_default()
+                .ok_or("Invalid --base-url: missing port for localhost")?;
+            let addrs = verify_localhost_addrs(host, port).await?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(host, &addrs)
+                .build()
+                .map_err(|_| "Failed to create HTTP client")?;
+            Ok(Some(client))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Runs the unified API/Gemini bridge directly in-process using the process-wide pooled HTTP
+/// client, avoiding subprocess fork+exec, runtime startup, and cold TLS handshakes.
+pub(crate) async fn execute_in_process<W: AsyncWrite + Unpin + Send>(
+    in_proc: InProcessConfig,
+    workspace: &Path,
+    prompt: &str,
+    credential: String,
+    lease_config: Option<ProxyConfig>,
+    shell_sandbox: Option<ShellSandbox>,
+    out: &mut W,
+) -> Result<(), String> {
+    let mut sink = AsyncWriterSink(out);
+    execute_in_process_sink(
+        in_proc,
+        workspace,
+        prompt,
+        credential,
+        lease_config,
+        shell_sandbox,
+        &mut sink,
+    )
+    .await
+}
+
+pub(crate) async fn execute_in_process_sink(
+    in_proc: InProcessConfig,
+    workspace: &Path,
+    prompt: &str,
+    credential: String,
+    lease_config: Option<ProxyConfig>,
+    shell_sandbox: Option<ShellSandbox>,
+    sink: &mut dyn EventSink,
+) -> Result<(), String> {
+    let cred = bridge_shared::SecretString(credential);
+    let mut config: Config = in_proc.into();
+    if config.protocol == Protocol::Gemini {
+        config.model = gemini_bridge::normalize_model_id(&config.model);
+        if !gemini_bridge::valid_model_id(&config.model) {
+            return Err("Invalid Gemini model ID".into());
+        }
+        if config.base_url.trim().is_empty() {
+            config.base_url = config
+                .gemini_vendor
+                .unwrap_or(VendorKind::Google)
+                .default_base_url()
+                .to_owned();
+        }
+    } else {
+        config.base_url = validate_base_url(&config.base_url)?;
+        validate_credential_policy(&config.base_url, cred.as_str())?;
+        validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+    }
+
+    let pinned = resolve_http_client(&config.base_url).await?;
+    let is_loopback = is_loopback_base_url(&config.base_url);
+    let client = match pinned.as_ref() {
+        Some(c) => c,
+        None if is_loopback => crate::http_client::no_proxy_no_redirect(),
+        None => crate::http_client::no_redirect(),
+    };
+    let gemini_auth = if config.protocol == Protocol::Gemini {
+        Some(Arc::new(tokio::sync::Mutex::new(GeminiAuth::new(
+            config.gemini_vendor.unwrap_or(VendorKind::Google),
+            config.base_url.clone(),
+            cred.as_str().to_owned(),
+        )?)))
+    } else {
+        None
+    };
+
+    execute_run_inner(
+        &config,
+        workspace,
+        prompt,
+        if config.protocol == Protocol::Gemini {
+            ""
+        } else {
+            cred.as_str()
+        },
+        lease_config,
+        shell_sandbox,
+        client,
+        gemini_auth,
+        sink,
+        0,
+        MAX_ITERATIONS,
+        true,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn execute_run<W: AsyncWrite + Unpin + Send>(
     config: &Config,
     workspace: &Path,
     prompt: &str,
@@ -2736,13 +2977,28 @@ async fn execute_run<W: AsyncWrite + Unpin>(
     out: &mut W,
 ) -> Result<(), String> {
     let mut sink = AsyncWriterSink(out);
+    let gemini_auth = if config.protocol == Protocol::Gemini {
+        Some(Arc::new(tokio::sync::Mutex::new(GeminiAuth::new(
+            config.gemini_vendor.unwrap_or(VendorKind::Google),
+            config.base_url.clone(),
+            api_key.to_owned(),
+        )?)))
+    } else {
+        None
+    };
     execute_run_inner(
         config,
         workspace,
         prompt,
-        api_key,
+        if config.protocol == Protocol::Gemini {
+            ""
+        } else {
+            api_key
+        },
         lease_config,
+        None,
         client,
+        gemini_auth,
         &mut sink,
         0,
         MAX_ITERATIONS,
@@ -2760,7 +3016,9 @@ fn execute_run_inner<'a>(
     prompt: &'a str,
     api_key: &'a str,
     lease_config: Option<ProxyConfig>,
+    shell_sandbox: Option<ShellSandbox>,
     client: &'a reqwest::Client,
+    gemini_auth: Option<Arc<tokio::sync::Mutex<GeminiAuth>>>,
     sink: &'a mut dyn EventSink,
     subagent_depth: u8,
     max_iterations: usize,
@@ -2768,8 +3026,13 @@ fn execute_run_inner<'a>(
     usage_acc: Option<Arc<Mutex<UsageTotals>>>,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
-        validate_credential_policy(&config.base_url, api_key)?;
-        validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+        let is_gemini = config.protocol == Protocol::Gemini;
+        if !is_gemini {
+            validate_credential_policy(&config.base_url, api_key)?;
+            validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+        } else if !gemini_bridge::valid_model_id(&config.model) {
+            return Err("Invalid Gemini model ID".into());
+        }
         let session_id = config
             .resume
             .clone()
@@ -2788,9 +3051,15 @@ fn execute_run_inner<'a>(
             api_key.to_owned(),
             lease_config,
             config.lease.as_deref(),
+            shell_sandbox,
             subagent_depth,
+            is_gemini.then_some("gemini-bridge"),
         )
         .await;
+        if let Some(auth) = &gemini_auth {
+            let secrets = auth.lock().await.secrets_to_scrub();
+            tool_ctx.set_extra_secrets(secrets);
+        }
         let can_follow_up = config.sessions_dir.is_some() && tool_ctx.can_follow_up;
         let system = system_prompt(
             config.access,
@@ -2811,8 +3080,6 @@ fn execute_run_inner<'a>(
             steps: Vec::new(),
             has_inline_attachments: !active_attachments.is_empty(),
         });
-        tool_ctx.auto_activate_from_texts(turns.iter().map(|t| t.user.as_str()));
-        let tools_revision = tool_ctx.active_group_revision();
         let tools = tool_ctx.wire_tools(config.protocol);
         let prefix_bytes = system
             .len()
@@ -2836,16 +3103,17 @@ fn execute_run_inner<'a>(
             workspace,
             api_key,
             client,
+            gemini_auth,
             tool_ctx,
             system,
             tools,
-            tools_revision,
             prefix_bytes,
             subagent_depth,
             active_attachments,
             turns,
             anthropic_compat: AnthropicCompat::default(),
             openai_compat: OpenAiCompat::default(),
+            gemini_compat: GeminiCompat::default(),
         };
         run_agent_turn_loop(
             &mut adapter,
@@ -2857,7 +3125,7 @@ fn execute_run_inner<'a>(
                 persist_session,
                 no_builtin_tools: config.no_builtin_tools,
                 can_follow_up,
-                api_bridge_init_flag: true,
+                api_bridge_init_flag: !is_gemini,
                 usage_acc,
             },
             sink,
@@ -2878,28 +3146,14 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    validate_credential_policy(&config.base_url, launch.credential.as_str())?;
-    validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+    if config.protocol != Protocol::Gemini {
+        validate_credential_policy(&config.base_url, launch.credential.as_str())?;
+        validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+    }
 
     let workspace = std::env::current_dir()?;
-    let parsed_url = reqwest::Url::parse(&config.base_url)?;
+    let pinned_client = resolve_http_client(&config.base_url).await?;
     let is_loopback = is_loopback_base_url(&config.base_url);
-    let pinned_client = match parsed_url.host_str() {
-        Some(host) if is_loopback && is_localhost_name(host) => {
-            let port = parsed_url
-                .port_or_known_default()
-                .ok_or("Invalid --base-url: missing port for localhost")?;
-            let addrs = verify_localhost_addrs(host, port).await?;
-            Some(
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resolve_to_addrs(host, &addrs)
-                    .build()?,
-            )
-        }
-        _ => None,
-    };
     let client = match pinned_client.as_ref() {
         Some(c) => c,
         None if is_loopback => crate::http_client::no_proxy_no_redirect(),

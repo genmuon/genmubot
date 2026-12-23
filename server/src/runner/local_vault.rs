@@ -361,6 +361,42 @@ pub(super) fn command(
     }
 }
 
+/// Builds an OS sandbox wrapper (Seatbelt / Bubblewrap) for child shell commands spawned by an
+/// in-process unified API/Gemini bridge turn on restricted local access tiers.
+pub(super) fn make_shell_sandbox(
+    boundary: Option<Boundary>,
+    vault_root: Option<&Path>,
+    project: &Path,
+    write_project: bool,
+    shared: Vec<PathBuf>,
+    hidden: Vec<PathBuf>,
+    api_ports: Vec<u16>,
+) -> Option<crate::bridge_extras::ShellSandbox> {
+    let boundary = boundary.filter(|b| !b.is_native())?;
+    let root = vault_root?.to_path_buf();
+    let project = project.to_path_buf();
+    Some(std::sync::Arc::new(move |program: PathBuf| {
+        let shared_refs: Vec<&Path> = shared.iter().map(PathBuf::as_path).collect();
+        command(
+            Some(boundary),
+            program,
+            Some(&root),
+            None,
+            None,
+            Some(Writes {
+                state_dirs: Vec::new(),
+                state_prefixes: Vec::new(),
+                project: &project,
+                write_project,
+                shared: shared_refs,
+                hidden: &hidden,
+                readable_files: Vec::new(),
+                api_ports: api_ports.clone(),
+            }),
+        )
+    }))
+}
+
 fn bubblewrap(
     program: PathBuf,
     root: &Path,

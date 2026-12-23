@@ -24,11 +24,11 @@ pub(crate) const MAX_GREP_DEPTH: usize = 16;
 pub(crate) const MAX_GREP_FILES: usize = 5_000;
 pub(crate) const MAX_GREP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_GREP_DURATION: Duration = Duration::from_secs(10);
-pub(crate) const COMPACT_TOOL_RESULT_THRESHOLD_BYTES: usize = 600;
-pub(crate) const WORKING_CONTEXT_BUDGET_CAP_TOKENS: u64 = 64_000;
+pub(crate) const COMPACT_TOOL_RESULT_THRESHOLD_BYTES: usize = 4_096;
+pub(crate) const WORKING_CONTEXT_BUDGET_CAP_TOKENS: u64 = 200_000;
 
-/// Caps the automatic in-loop working-set compaction budget to 64k tokens so 200k-1M context
-/// models maintain a cache-friendly working set while explicit unit-test budgets remain honored.
+/// Caps the automatic in-loop working-set compaction budget to 200k tokens while scaling
+/// proportionally to smaller model context windows (e.g. 32k/64k/128k).
 pub(crate) fn resolve_compaction_budget_tokens(model_context_window: u64) -> u64 {
     if model_context_window == 0 {
         WORKING_CONTEXT_BUDGET_CAP_TOKENS
@@ -84,12 +84,6 @@ pub(crate) fn decode_pkcs8_pem_bytes(pem: &str) -> Result<Vec<u8>, &'static str>
         .map_err(|_| "Invalid base64 in private key")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BuiltinSchemaStyle {
-    Api,
-    Gemini,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltinToolSpec {
     pub(crate) name: &'static str,
@@ -115,17 +109,8 @@ pub(crate) fn builtin_tool_specs(
     access: Access,
     offline_commands: bool,
     subagent_depth: u8,
-    style: BuiltinSchemaStyle,
 ) -> Vec<BuiltinToolSpec> {
     let allow_web = access != Access::ReadOnly && !offline_commands;
-    let is_api = style == BuiltinSchemaStyle::Api;
-    let bounded = |desc: &str, min: Option<u64>, max: Option<u64>| {
-        if is_api {
-            int_prop(desc, min, max)
-        } else {
-            int_prop(desc, None, None)
-        }
-    };
     let mut specs = vec![
         BuiltinToolSpec {
             name: "read_file",
@@ -133,9 +118,9 @@ pub(crate) fn builtin_tool_specs(
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": if is_api { "File path relative to workspace" } else { "File path relative to workspace root" } },
-                    "offset": bounded(if is_api { "1-based starting line number" } else { "Optional 1-based starting line number" }, Some(1), None),
-                    "limit": bounded(if is_api { "Maximum number of lines to return" } else { "Optional maximum number of lines to return" }, Some(1), None)
+                    "path": { "type": "string", "description": "File path relative to workspace" },
+                    "offset": int_prop("1-based starting line number", Some(1), None),
+                    "limit": int_prop("Maximum number of lines to return", Some(1), None)
                 },
                 "required": ["path"]
             }),
@@ -146,36 +131,23 @@ pub(crate) fn builtin_tool_specs(
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": if is_api { "Directory path relative to workspace (defaults to '.')" } else { "Optional directory path relative to workspace root" } },
-                    "max_depth": bounded(if is_api { "Maximum recursion depth (default 3)" } else { "Maximum traversal depth (default 4, max 8)" }, Some(1), Some(10))
+                    "path": { "type": "string", "description": "Directory path relative to workspace (defaults to '.')" },
+                    "max_depth": int_prop("Maximum recursion depth (default 3)", Some(1), Some(10))
                 }
             }),
         },
         BuiltinToolSpec {
             name: "grep_search",
-            description: "Search for a literal substring across workspace text files (skips .git, bounded matches).".into(),
-            parameters: if is_api {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "Substring to search for" },
-                        "path": { "type": "string", "description": "Directory or file path relative to workspace (defaults to '.')" },
-                        "case_insensitive": { "type": "boolean", "description": "Case-insensitive search" }
-                    },
-                    "required": ["pattern"]
-                })
-            } else {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "Substring to search for" },
-                        "path": { "type": "string", "description": "Optional file or directory path relative to workspace root" },
-                        "case_sensitive": { "type": "boolean", "description": "Whether search is case sensitive (default true)" },
-                        "max_matches": { "type": "integer", "description": "Maximum number of matching lines to return (default 50, max 200)" }
-                    },
-                    "required": ["pattern"]
-                })
-            },
+            description: "Search for a literal substring across workspace text files (skips .git, node_modules, and target; bounded matches).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Substring to search for" },
+                    "path": { "type": "string", "description": "Directory or file path relative to workspace (defaults to '.')" },
+                    "case_insensitive": { "type": "boolean", "description": "Case-insensitive search" }
+                },
+                "required": ["pattern"]
+            }),
         },
     ];
     if allow_web {
@@ -187,7 +159,7 @@ pub(crate) fn builtin_tool_specs(
                     "type": "object",
                     "properties": {
                         "url": { "type": "string", "description": "Public http:// or https:// URL to fetch" },
-                        "max_chars": bounded("Maximum bytes of text to return (default 16000, max 32000)", Some(1), Some(32000))
+                        "max_chars": int_prop("Maximum bytes of text to return (default 16000, max 32000)", Some(1), Some(32000))
                     },
                     "required": ["url"]
                 }),
@@ -199,7 +171,7 @@ pub(crate) fn builtin_tool_specs(
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Search query (max 400 characters)" },
-                        "max_results": bounded("Maximum number of results to return (default 5, max 10)", Some(1), Some(10))
+                        "max_results": int_prop("Maximum number of results to return (default 5, max 10)", Some(1), Some(10))
                     },
                     "required": ["query"]
                 }),
@@ -379,8 +351,6 @@ pub(crate) struct ReadFileOpts {
 }
 
 pub(crate) struct ReadFileOutcome {
-    pub(crate) raw_path: String,
-    pub(crate) total_lines: usize,
     pub(crate) content: String,
 }
 
@@ -482,11 +452,7 @@ pub(crate) fn read_file_sync(
         out
     };
 
-    Ok(ReadFileOutcome {
-        raw_path: raw_path.to_owned(),
-        total_lines,
-        content,
-    })
+    Ok(ReadFileOutcome { content })
 }
 
 #[allow(clippy::too_many_arguments)]

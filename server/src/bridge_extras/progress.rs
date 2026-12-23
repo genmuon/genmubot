@@ -264,6 +264,7 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// A Gemini response as text for an excerpt, without the hint a failed round
 /// added to it. A tool's own `hint` field is kept.
+#[cfg(test)]
 pub(crate) fn without_hint(response: &Value) -> String {
     match (response, response["hint"].as_str()) {
         (Value::Object(fields), Some(REVISE | CHANGE)) => {

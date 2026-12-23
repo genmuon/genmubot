@@ -4846,3 +4846,52 @@ async fn official_claude_code_forks_before_the_deleted_reply() {
     assert!(asked.lock().unwrap().iter().all(|(keyed, _)| *keyed));
     server.abort();
 }
+
+#[test]
+fn in_process_bridge_eligibility_matches_local_personal_api_and_gemini_runs() {
+    let a = crate::solo_app();
+    let choice = ModelChoice::default();
+    let profile = a.profile.computer_cli();
+    let base = account_launch(&a, &choice, "claude", None, None);
+
+    assert!(in_process_bridge_eligible(
+        &base,
+        Route::Api(crate::api_bridge::Protocol::Anthropic)
+    ));
+    assert!(in_process_bridge_eligible(
+        &base,
+        Route::Api(crate::api_bridge::Protocol::OpenAi)
+    ));
+    assert!(in_process_bridge_eligible(
+        &base,
+        Route::Api(crate::api_bridge::Protocol::Responses)
+    ));
+    assert!(in_process_bridge_eligible(&base, Route::Gemini));
+    assert!(!in_process_bridge_eligible(&base, Route::Cli));
+
+    let with_run = account_launch(&a, &choice, "claude", None, Some("run-1"));
+    assert!(!in_process_bridge_eligible(
+        &with_run,
+        Route::Api(crate::api_bridge::Protocol::Anthropic)
+    ));
+    assert!(!in_process_bridge_eligible(&with_run, Route::Gemini));
+
+    let mut with_vault_keys = account_launch(&a, &choice, "claude", None, None);
+    with_vault_keys
+        .vault_keys
+        .insert("KEY".into(), "VAL".into());
+    assert!(!in_process_bridge_eligible(
+        &with_vault_keys,
+        Route::Api(crate::api_bridge::Protocol::Anthropic)
+    ));
+
+    let mut with_desktop_profile = account_launch(&a, &choice, "gemini", None, None);
+    with_desktop_profile.scoped_desktop_profile = Some(ScopedDesktopProfile::Machine {
+        profile: &profile,
+        codex_auth_store: None,
+    });
+    assert!(!in_process_bridge_eligible(
+        &with_desktop_profile,
+        Route::Gemini
+    ));
+}

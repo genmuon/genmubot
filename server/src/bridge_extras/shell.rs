@@ -251,11 +251,15 @@ pub(crate) enum CommandReply {
     Finished(ShellCommandOutput),
 }
 
+pub(crate) type ShellSandbox =
+    std::sync::Arc<dyn Fn(PathBuf) -> (PathBuf, Vec<std::ffi::OsString>) + Send + Sync>;
+
 type CommandJob = tokio::task::JoinHandle<Result<ShellCommandOutput, String>>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceTools {
     pub files: FileVersions,
+    pub shell_sandbox: Option<ShellSandbox>,
     jobs: tokio::sync::Mutex<HashMap<uuid::Uuid, CommandJob>>,
 }
 
@@ -335,8 +339,17 @@ impl WorkspaceTools {
         if !dir.is_dir() {
             return Err("workdir is not a directory".into());
         }
-        let run =
-            async move { run_shell_command(&cmd, &dir, Duration::from_secs(60), 128 * 1024).await };
+        let sandbox = self.shell_sandbox.clone();
+        let run = async move {
+            run_shell_command_sandboxed(
+                &cmd,
+                &dir,
+                Duration::from_secs(60),
+                128 * 1024,
+                sandbox.as_ref(),
+            )
+            .await
+        };
         let Some(wait) = wait else {
             return run.await.map(CommandReply::Finished);
         };
@@ -370,6 +383,16 @@ pub async fn run_shell_command(
     timeout: Duration,
     max_stream_half_bytes: usize,
 ) -> Result<ShellCommandOutput, String> {
+    run_shell_command_sandboxed(cmd_str, workdir, timeout, max_stream_half_bytes, None).await
+}
+
+async fn run_shell_command_sandboxed(
+    cmd_str: &str,
+    workdir: &Path,
+    timeout: Duration,
+    max_stream_half_bytes: usize,
+    shell_sandbox: Option<&ShellSandbox>,
+) -> Result<ShellCommandOutput, String> {
     let mut command = if cfg!(windows) {
         let mut c = tokio::process::Command::new("cmd");
         c.args(["/C", cmd_str]);
@@ -377,7 +400,14 @@ pub async fn run_shell_command(
         c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         c
     } else {
-        let mut c = tokio::process::Command::new("/bin/sh");
+        let mut c = if let Some(wrap) = shell_sandbox {
+            let (program, prefix) = wrap(PathBuf::from("/bin/sh"));
+            let mut c = tokio::process::Command::new(program);
+            c.args(prefix);
+            c
+        } else {
+            tokio::process::Command::new("/bin/sh")
+        };
         c.args(["-c", cmd_str]);
         #[cfg(unix)]
         {

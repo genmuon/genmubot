@@ -1756,6 +1756,220 @@ async fn cut_args(
     Ok(true)
 }
 
+/// Local personal API and Gemini runs execute in-process as a Tokio task on the shared pooled
+/// HTTP client (with Seatbelt/Bubblewrap applied directly to `/bin/sh` child commands on
+/// restricted access tiers), avoiding fork+exec, runtime startup, and cold TLS handshakes.
+pub(crate) fn in_process_bridge_eligible(launch: &Launch<'_>, route: Route) -> bool {
+    matches!(route, Route::Api(_) | Route::Gemini)
+        && launch.run.is_none()
+        && launch.scoped_desktop_profile.is_none()
+        && launch.vault_keys.is_empty()
+        && !launch.app.hooks.policy().in_team(launch.app)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_in_process_bridge(
+    launch: Launch<'_>,
+    route: Route,
+    project: PathBuf,
+    mut prompt: Cow<'_, str>,
+    resume: Option<&str>,
+    vault_root: Option<PathBuf>,
+    vault_boundary: Option<local_vault::Boundary>,
+    sessions_dir: Option<PathBuf>,
+    walls: Walls,
+    team_opencode: bool,
+    team_policy: Option<std::sync::Arc<crate::hooks::Caps>>,
+    auth: TurnAuth<'_>,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    let provider = launch.provider;
+    let vendor = match route {
+        Route::Api(_) => launch.vendor.ok_or("No API vendor configured")?,
+        Route::Gemini => launch
+            .vendor
+            .ok_or(crate::providers::GEMINI_SOURCE_REQUIRED)?,
+        Route::Cli => unreachable!("in-process bridge only handles API and Gemini routes"),
+    };
+    if let Some(directory) = launch
+        .connector_directory
+        .filter(|_| launch.lease.is_some())
+    {
+        prompt = Cow::Owned(format!("{directory}\n\n{prompt}"));
+    }
+    if let Some(id) = resume {
+        if !valid_session_id(id) {
+            return Err("Invalid native session ID".into());
+        }
+    }
+
+    let (protocol, fallback_protocols, gemini_vendor, base_url, model, blocked_loopback_ports) =
+        match route {
+            Route::Api(protocol) => {
+                let raw_model = launch
+                    .choice
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or("No model selected for API vendor")?;
+                let model = if provider == "opencode" {
+                    raw_model.strip_prefix("opencode/").unwrap_or(raw_model)
+                } else {
+                    raw_model
+                };
+                let mut blocked_ports = loopback_ports(launch.origins);
+                let default_port = crate::port();
+                if !blocked_ports.contains(&default_port) {
+                    blocked_ports.push(default_port);
+                }
+                crate::api_bridge::validate_loopback_target(&vendor.base_url, &blocked_ports)?;
+                (
+                    protocol,
+                    vendor.protocols.iter().skip(1).copied().collect(),
+                    None,
+                    vendor.base_url.clone(),
+                    model.to_owned(),
+                    blocked_ports,
+                )
+            }
+            Route::Gemini => {
+                let raw_model = launch
+                    .choice
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or("Missing required Gemini model")?;
+                let gv = crate::gemini_bridge::VendorKind::parse(&vendor.id)?;
+                let base_url = if vendor.base_url.trim().is_empty() {
+                    gv.default_base_url().to_owned()
+                } else {
+                    vendor.base_url.trim().trim_end_matches('/').to_owned()
+                };
+                (
+                    Protocol::Gemini,
+                    Vec::new(),
+                    Some(gv),
+                    base_url,
+                    crate::gemini_bridge::normalize_model_id(raw_model),
+                    Vec::new(),
+                )
+            }
+            Route::Cli => unreachable!(),
+        };
+
+    let lease_config = launch
+        .lease
+        .map(crate::tool_proxy::ProxyConfig::from_lease)
+        .transpose()?;
+    let shell_sandbox = local_vault::make_shell_sandbox(
+        vault_boundary,
+        vault_root.as_deref(),
+        &project,
+        launch.access == Access::Workspace,
+        walls.writable().cloned().collect(),
+        walls.paths.clone(),
+        loopback_ports(launch.origins),
+    );
+    let in_proc = crate::api_bridge::InProcessConfig {
+        protocol,
+        fallback_protocols,
+        gemini_vendor,
+        base_url,
+        model,
+        access: launch.access,
+        offline_commands: (walls.offline && launch.access != Access::Full) || team_opencode,
+        no_builtin_tools: launch.review,
+        effort: launch.choice.effort.clone(),
+        resume: resume.map(str::to_owned),
+        lease: None,
+        sessions_dir,
+        blocked_loopback_ports,
+    };
+
+    if *stop.borrow() {
+        return Err("Stopped before launch".into());
+    }
+    let kind = if launch.team_desktop {
+        "desktop"
+    } else {
+        "local"
+    };
+    let _ = tx
+        .send((
+            EXECUTION.into(),
+            json!({
+                "node": {"kind": kind},
+                "access": launch.access.as_str(),
+                "workspace_read_only": false,
+                "network": if team_opencode {
+                    "blocked"
+                } else {
+                    command_network("gemini", launch.access, walls.offline)
+                },
+                "sudo": false,
+            }),
+        ))
+        .await;
+    #[cfg(unix)]
+    let _awake = KeepAwake(if cfg!(target_os = "macos") && launch.keep_awake {
+        Command::new("caffeinate")
+            .arg("-i")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()
+    } else {
+        None
+    });
+
+    let redact: Vec<String> = launch
+        .redact
+        .into_iter()
+        .chain([vendor.key.clone()])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (mut out_writer, out_reader) = tokio::io::duplex(64 * 1024);
+    let out_task = tokio::spawn(pump(
+        out_reader,
+        "output",
+        tx.clone(),
+        provider.into(),
+        redact,
+        None,
+    ));
+    let err_task = tokio::spawn(async { Ok(StreamSummary::default()) });
+    let policy_changed = launch
+        .app
+        .hooks
+        .policy()
+        .policy_changed(launch.app, team_policy);
+    let credential = vendor.key.clone();
+    let outcome = tokio::select! {
+        res = crate::api_bridge::execute_in_process(
+            in_proc,
+            &project,
+            &prompt,
+            credential,
+            lease_config,
+            shell_sandbox,
+            &mut out_writer,
+        ) => res,
+        _ = stop.changed() => Err(STOPPED.into()),
+        _ = policy_changed => Err(crate::hooks::TEAM_POLICY_CHANGED.into()),
+        _ = tokio::time::sleep(RUN_LIMIT) => Err("Runner exceeded the 12 hour execution limit".into()),
+    };
+    #[cfg(unix)]
+    drop(_awake);
+    drop(out_writer);
+    drop(tx);
+    finish_streams(out_task, err_task, outcome, auth)
+        .await
+        .map(|_| ())
+}
+
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
@@ -2022,6 +2236,26 @@ async fn run_cold(
     if launch.review {
         walls.paths.extend(owner_homes(&project, &launch));
         walls.offline = true;
+    }
+    if in_process_bridge_eligible(&launch, route) {
+        let sessions_dir = local_api_sessions.or(gemini_sessions);
+        return run_in_process_bridge(
+            launch,
+            route,
+            project,
+            prompt,
+            resume,
+            vault_root,
+            vault_boundary,
+            sessions_dir,
+            walls,
+            team_opencode,
+            team_policy,
+            auth,
+            stop,
+            tx,
+        )
+        .await;
     }
     let mut settings = None;
     let mut bridge_stdin: Option<String> = None;
