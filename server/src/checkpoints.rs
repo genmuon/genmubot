@@ -1545,7 +1545,8 @@ pub async fn revert_route(
         if all_reverted_paths.is_empty() {
             return Err(conflict("一个文件都没能撤回"));
         }
-        for (chat, thread) in chats_of(&a.db.lock().unwrap(), &plan)? {
+        let chats = chats_of(&a.db.lock().unwrap(), &plan)?;
+        for (chat, thread) in chats {
             crate::sync_hub::bump_chat_for_thread(&a, &chat, &thread);
         }
         a.sync.bump_bots();
