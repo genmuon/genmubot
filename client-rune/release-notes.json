@@ -1,6 +1,7 @@
 {
   "next": [],
   "dates": {
+    "1.0.16": "2026-12-23",
     "1.0.15": "2026-12-22",
     "1.0.14": "2026-12-21",
     "1.0.13": "2026-12-21",
@@ -19,6 +20,23 @@
     "1.0.0": "2026-12-11"
   },
   "summaries": {
+    "1.0.16": {
+      "de": "Öffne das Aufgabenboard unter „Zusammenarbeit“ und sieh im Chat, welcher Bot gerade welches Modell nutzt",
+      "en": "Open the task board from Collaborations and see which Bot and model are at work in your chat",
+      "es": "Abre el tablero de tareas desde «Colaboraciones» y consulta en el chat qué modelo está usando cada Bot",
+      "fr": "Ouvrez le tableau des tâches depuis « Collaborations » et voyez dans le chat quel modèle utilise chaque Bot",
+      "id": "Buka papan tugas dari daftar Kolaborasi dan lihat model yang digunakan setiap Bot di obrolan",
+      "it": "Apri la bacheca delle attività da «Collaborazioni» e verifica nella chat quale modello sta usando ciascun Bot",
+      "ja": "共同作業一覧からタスクボードを開けるようになり、作業中の Bot と使用モデルを会話画面で確認できます",
+      "ko": "협업 목록에서 작업 보드를 열고 대화에서 작업 중인 Bot과 사용 모델을 확인하세요",
+      "nl": "Open het takenbord vanuit Samenwerkingen en zie in de chat welke Bot welk model gebruikt",
+      "pl": "Otwórz tablicę zadań z listy „Współpraca” i sprawdź na czacie, z jakiego modelu korzysta każdy bot",
+      "pt": "Abra o quadro de tarefas em “Colaborações” e veja no chat qual modelo cada Bot está usando",
+      "ru": "Откройте доску задач в разделе «Совместная работа» и узнайте прямо в чате, какой бот какую модель использует",
+      "tr": "Görev panosunu İş birlikleri listesinden açın ve hangi Botun hangi modeli kullandığını sohbette görün",
+      "zh": "从协作列表打开任务看板，在对话里看清哪个 Bot 正在用什么模型",
+      "zh-Hant": "從協作清單開啟任務看板，在對話中查看哪個 Bot 正在使用哪個模型"
+    },
     "1.0.15": {
       "de": "Die Bots starten nach deiner Freigabe des Plans. Auf dem Board siehst du den Fortschritt",
       "en": "Review a plan before your Bots start work and follow their progress on the board",
@@ -292,6 +310,98 @@
       "id": "Rilis resmi Genmubot 1.0 menghadirkan tampilan penyedia baru, kartu memori, dan estafet terminal"
     }
   },
+  "1.0.16": [
+    {
+      "kind": "feature",
+      "de": "Zusammenarbeit: Öffne eine Zusammenarbeit über die Seitenleiste oder das Desktop-Widget. Wenn Aufgaben laufen oder auf Abnahme warten, siehst du zuerst das Aufgabenboard. Unter „Chatverlauf“ findest du die Nachrichten.",
+      "en": "Collaborations: Open a collaboration from the sidebar or desktop widget. When work is underway or ready for review, the task board opens first. Select Chat history to see the messages.",
+      "es": "Colaboraciones: Abre una colaboración desde la barra lateral o el widget de escritorio. Si hay tareas en curso o pendientes de revisión, verás primero el tablero de tareas. Selecciona «Historial de chat» para leer los mensajes.",
+      "fr": "Collaborations: Ouvrez une collaboration depuis la barre latérale ou le widget de bureau. Si des tâches sont en cours ou en attente de validation, le tableau des tâches s’affiche en premier. Sélectionnez « Historique du chat » pour lire les messages.",
+      "id": "Kolaborasi: Buka kolaborasi dari bilah samping atau widget desktop. Jika ada tugas yang sedang berjalan atau menunggu persetujuan, papan tugas akan muncul lebih dulu. Pilih “Riwayat obrolan” untuk membaca pesan.",
+      "it": "Collaborazioni: Apri una collaborazione dalla barra laterale o dal widget sul desktop. Se ci sono attività in corso o in attesa di approvazione, vedrai prima la bacheca delle attività. Seleziona «Cronologia chat» per leggere i messaggi.",
+      "ja": "共同作業一覧：サイドバーやデスクトップのウィジェットから共同作業を開けます。進行中や確認待ちのタスクがあると、最初にタスクボードが開きます。メッセージを見るには「会話履歴」を選んでください。",
+      "ko": "협업 목록: 사이드바나 데스크톱 위젯에서 협업을 열 수 있습니다. 진행 중이거나 검토를 기다리는 작업이 있으면 작업 보드가 먼저 열립니다. 메시지를 보려면 ‘대화 기록’을 선택하세요.",
+      "nl": "Samenwerkingen: Open een samenwerking via de zijbalk of een bureaubladwidget. Als er taken lopen of op goedkeuring wachten, zie je eerst het takenbord. Kies ‘Chatgeschiedenis’ om de berichten te lezen.",
+      "pl": "Współpraca: Otwórz współpracę z paska bocznego lub widżetu na pulpicie. Jeśli zadania są w toku lub czekają na akceptację, najpierw zobaczysz tablicę zadań. Aby przeczytać wiadomości, wybierz „Historia czatu”.",
+      "pt": "Colaborações: Abra uma colaboração pela barra lateral ou pelo widget da área de trabalho. Se houver tarefas em andamento ou aguardando aprovação, você verá primeiro o quadro de tarefas. Selecione “Histórico do chat” para ler as mensagens.",
+      "ru": "Совместная работа: Откройте список на боковой панели или в виджете на рабочем столе. Если задачи в работе или ждут проверки, сначала откроется доска задач. Чтобы прочитать сообщения, нажмите «История чата».",
+      "tr": "İş birlikleri: Bir iş birliğini kenar çubuğundan veya masaüstü widget’ından açın. Devam eden ya da onay bekleyen görevler varsa önce görev panosu açılır. Mesajları görmek için “Sohbet geçmişi”ni seçin.",
+      "zh": "协作列表：从侧边栏或桌面挂件打开协作。任务正在进行或等待验收时，会先显示任务看板。点「对话记录」即可查看消息。",
+      "zh-Hant": "協作清單：從側邊欄或桌面小工具開啟協作。任務進行中或等待驗收時，會先顯示任務看板。點選「對話記錄」即可查看訊息。"
+    },
+    {
+      "kind": "improvement",
+      "de": "Aufgabenfortschritt: Während ein Bot arbeitet, stehen sein Name und das aktuelle Modell unter der Antwort. Unter „Aufgabenverlauf“ in der Chat-Seitenleiste siehst du die Schritte, die Dauer und die Toolaufrufe.",
+      "en": "Task activity: While a Bot works, its name and current model appear below the reply. Open Task activity in the chat sidebar to see steps, elapsed time and tool calls.",
+      "es": "Progreso de la tarea: Mientras el Bot trabaja, su nombre y el modelo que usa aparecen debajo de la respuesta. Abre «Progreso de la tarea» en la barra lateral del chat para ver los pasos, el tiempo transcurrido y las llamadas a herramientas.",
+      "fr": "Suivi de la tâche: Pendant que le Bot travaille, son nom et le modèle utilisé apparaissent sous sa réponse. Dans la barre latérale du chat, ouvrez « Suivi de la tâche » pour consulter les étapes, le temps écoulé et les appels aux outils.",
+      "id": "Progres tugas: Saat Bot bekerja, nama Bot dan model yang digunakannya muncul di bawah balasan. Buka “Progres tugas” di bilah samping obrolan untuk melihat langkah kerja, waktu yang telah berlalu, dan pemanggilan alat.",
+      "it": "Avanzamento attività: Mentre il Bot lavora, sotto la risposta compaiono il suo nome e il modello in uso. Apri «Avanzamento attività» nella barra laterale della chat per vedere i passaggi, il tempo trascorso e le chiamate agli strumenti.",
+      "ja": "タスクの進捗：作業中は返信の下に Bot 名と使用中のモデルが表示されます。会話のサイドバーで「タスクの進捗」を開くと、手順や経過時間、ツールの呼び出しを確認できます。",
+      "ko": "작업 진행 상황: Bot이 작업하는 동안 답변 아래에 Bot 이름과 현재 모델이 표시됩니다. 대화 사이드바에서 ‘작업 진행 상황’을 열면 단계, 경과 시간, 도구 호출을 확인할 수 있습니다.",
+      "nl": "Taakvoortgang: Terwijl een Bot werkt, zie je onder het antwoord de naam van de Bot en het huidige model. Open ‘Taakvoortgang’ in de zijbalk van de chat voor de stappen, de verstreken tijd en de aangeroepen hulpmiddelen.",
+      "pl": "Postęp zadania: Gdy bot pracuje, pod odpowiedzią widać jego nazwę i aktualny model. Otwórz „Postęp zadania” na pasku bocznym czatu, aby sprawdzić etapy pracy, czas trwania i wywołania narzędzi.",
+      "pt": "Andamento da tarefa: Enquanto o Bot trabalha, o nome dele e o modelo em uso aparecem abaixo da resposta. Abra “Andamento da tarefa” na barra lateral do chat para ver as etapas, o tempo decorrido e as chamadas de ferramentas.",
+      "ru": "Ход задачи: Пока бот работает, под ответом видны его имя и текущая модель. В разделе «Ход задачи» на боковой панели чата можно посмотреть этапы работы, затраченное время и вызовы инструментов.",
+      "tr": "Görev ilerlemesi: Bot çalışırken yanıtın altında Botun adı ve kullandığı model görünür. Adımları, geçen süreyi ve araç çağrılarını görmek için sohbetin kenar çubuğunda “Görev ilerlemesi”ni açın.",
+      "zh": "任务进度：Bot 工作时，回复下方会显示它的名字和当前模型。打开对话侧栏的「任务过程」，可以查看步骤、用时和工具调用。",
+      "zh-Hant": "任務進度：Bot 工作時，回覆下方會顯示它的名稱和目前使用的模型。開啟對話側邊欄的「任務進度」，即可查看步驟、耗時和工具呼叫。"
+    },
+    {
+      "kind": "improvement",
+      "de": "Eingabefeld: Wenn du die Chat-Seitenleiste öffnest, kannst du direkt weitertippen. Mit der Leertaste gibst du keine offenen Anfragen mehr versehentlich frei.",
+      "en": "Message box: Keep typing after opening the chat sidebar. Pressing Space no longer approves a pending request by accident.",
+      "es": "Campo de texto: Puedes seguir escribiendo al abrir la barra lateral del chat. Al pulsar la barra espaciadora ya no se aprueban por error las solicitudes pendientes.",
+      "fr": "Zone de saisie: Vous pouvez continuer à écrire après avoir ouvert la barre latérale du chat. La barre d’espace ne valide plus par erreur une demande en attente.",
+      "id": "Kolom pesan: Anda bisa langsung melanjutkan mengetik setelah membuka bilah samping obrolan. Menekan spasi tidak akan lagi membuat Anda tanpa sengaja menyetujui permintaan yang masih menunggu persetujuan.",
+      "it": "Campo di testo: Puoi continuare a scrivere dopo aver aperto la barra laterale della chat. Premendo la barra spaziatrice non rischi più di approvare per errore una richiesta in sospeso.",
+      "ja": "入力欄：会話のサイドバーを開いても、そのまま入力を続けられます。スペースキーで保留中のリクエストを誤って承認することもありません。",
+      "ko": "입력창: 대화 사이드바를 열어도 계속 입력할 수 있습니다. 스페이스바를 눌러 대기 중인 요청을 실수로 승인하는 일이 없습니다.",
+      "nl": "Tekstinvoer: Je kunt meteen verder typen nadat je de zijbalk van de chat hebt geopend. Met de spatiebalk keur je niet meer per ongeluk een openstaand verzoek goed.",
+      "pl": "Wpisywanie tekstu: Po otwarciu paska bocznego czatu możesz od razu pisać dalej. Naciśnięcie spacji nie zatwierdzi już przypadkiem oczekującej prośby.",
+      "pt": "Campo de texto: Você pode continuar digitando ao abrir a barra lateral do chat. Pressionar a barra de espaço não aprova mais por engano uma solicitação pendente.",
+      "ru": "Ввод текста: Открыв боковую панель чата, можно сразу продолжить ввод. Нажатие пробела больше не подтверждает случайно запрос, ожидающий одобрения.",
+      "tr": "Metin girişi: Sohbetin kenar çubuğunu açtıktan sonra hemen yazmaya devam edebilirsiniz. Boşluk tuşuna basmak artık bekleyen bir isteği yanlışlıkla onaylamaz.",
+      "zh": "输入框：打开对话侧栏后可以接着打字。按空格不会误批准待处理的请求。",
+      "zh-Hant": "輸入框：開啟對話側邊欄後可繼續打字。按空白鍵不會誤核准待處理的請求。"
+    },
+    {
+      "kind": "improvement",
+      "de": "Entwürfe: Beim Wechsel zwischen Postfächern behält jedes seine eigenen Entwürfe. Wenn du Notion erneut verbindest, werden bisherige Entwürfe nicht in einem anderen Arbeitsbereich gespeichert.",
+      "en": "Drafts: Each mailbox keeps its drafts when you switch accounts. Reconnecting Notion no longer sends an old draft to a different workspace.",
+      "es": "Borradores: Al cambiar de buzón, cada uno conserva sus propios borradores. Si vuelves a conectar Notion, los borradores anteriores no se guardarán en otro espacio de trabajo.",
+      "fr": "Brouillons: Chaque boîte mail conserve ses brouillons lorsque vous changez de boîte. Si vous reconnectez Notion, vos anciens brouillons ne sont pas enregistrés dans un autre espace de travail.",
+      "id": "Draf: Saat Anda beralih kotak surat, draf tetap tersimpan di kotak surat masing-masing. Setelah Anda menghubungkan kembali Notion, draf sebelumnya tidak akan tersimpan di ruang kerja lain.",
+      "it": "Bozze: Quando passi da una casella di posta all’altra, ciascuna conserva le proprie bozze. Se ricolleghi Notion, le bozze precedenti non vengono salvate in un’altra area di lavoro.",
+      "ja": "下書き：メールボックスを切り替えても、それぞれの下書きが残ります。Notion に再接続したときに、前の下書きが別のワークスペースに保存されることもありません。",
+      "ko": "임시 저장: 메일함을 전환해도 작성 중인 메일이 각 메일함에 남습니다. Notion에 다시 연결할 때 이전 초안이 다른 워크스페이스에 저장되지 않습니다.",
+      "nl": "Concepten: Als je van mailbox wisselt, blijven je concepten in de juiste mailbox staan. Wanneer je Notion opnieuw koppelt, komen eerdere concepten niet in een andere werkruimte terecht.",
+      "pl": "Szkice: Gdy przełączasz się między skrzynkami pocztowymi, szkice pozostają w swoich skrzynkach. Po ponownym połączeniu z Notion wcześniejsze szkice nie trafią do innej przestrzeni roboczej.",
+      "pt": "Rascunhos: Ao alternar entre caixas de e-mail, cada uma mantém seus próprios rascunhos. Se você reconectar o Notion, os rascunhos anteriores não serão salvos em outro espaço de trabalho.",
+      "ru": "Черновики: При переключении между почтовыми ящиками черновики остаются в своём ящике. После повторного подключения Notion старые черновики не попадут в другую рабочую область.",
+      "tr": "Taslaklar: Posta kutuları arasında geçiş yaptığınızda her kutunun taslakları kendi içinde kalır. Notion’a yeniden bağlandığınızda önceki taslaklar başka bir çalışma alanına kaydedilmez.",
+      "zh": "草稿：切换邮箱时，每个邮箱保留自己的草稿。重新连接 Notion 后，之前的草稿不会写入另一个工作区。",
+      "zh-Hant": "草稿：切換信箱時，每個信箱都會保留自己的草稿。重新連接 Notion 後，先前的草稿不會寫入其他工作區。"
+    },
+    {
+      "kind": "improvement",
+      "de": "Desktop-Widgets: Klicke in der Titelleiste auf „Minimieren“, um das Widget zu verkleinern. Mit einem Rechtsklick auf das Symbol kannst du es wieder in die Seitenleiste verschieben.",
+      "en": "Desktop widgets: Select Minimize in the title bar to collapse a widget. Right-click its icon to return it to the sidebar.",
+      "es": "Widgets de escritorio: Haz clic en «Minimizar» en la barra de título del widget. Haz clic con el botón derecho en el icono para devolver el widget a la barra lateral.",
+      "fr": "Widgets de bureau: Cliquez sur « Réduire » dans la barre de titre du widget. Un clic droit sur son icône permet de le remettre dans la barre latérale.",
+      "id": "Widget desktop: Klik “Perkecil” di bilah judul widget. Untuk mengembalikan widget ke bilah samping, klik kanan ikonnya lalu pilih “Kembalikan ke bilah samping”.",
+      "it": "Widget sul desktop: Fai clic su «Riduci a icona» nella barra del titolo del widget. Fai clic con il pulsante destro sull’icona per riportare il widget nella barra laterale.",
+      "ja": "デスクトップのウィジェット：タイトルバーの「最小化」でウィジェットを折りたためます。小さくなったアイコンを右クリックすると、サイドバーに戻せます。",
+      "ko": "데스크톱 위젯: 제목 표시줄에서 ‘최소화’를 누르면 위젯이 접힙니다. 작아진 아이콘을 마우스 오른쪽 버튼으로 클릭하면 위젯을 사이드바로 되돌릴 수 있습니다.",
+      "nl": "Bureaubladwidgets: Klik op ‘Minimaliseren’ in de titelbalk van de widget. Klik met de rechtermuisknop op het pictogram en kies ‘Terugzetten in zijbalk’ om de widget terug te zetten.",
+      "pl": "Widżety na pulpicie: Kliknij „Minimalizuj” na pasku tytułu widżetu. Aby przywrócić widżet na pasek boczny, kliknij jego ikonę prawym przyciskiem myszy i wybierz „Przywróć na pasek boczny”.",
+      "pt": "Widgets da área de trabalho: Clique em “Minimizar” na barra de título do widget. Clique com o botão direito no ícone para levar o widget de volta à barra lateral.",
+      "ru": "Виджеты на рабочем столе: Нажмите «Свернуть» в заголовке виджета. Чтобы вернуть виджет на боковую панель, нажмите правой кнопкой мыши на его значок и выберите «Вернуть в боковую панель».",
+      "tr": "Masaüstü widget’ları: Widget’ı küçültmek için başlık çubuğunda “Küçült”e tıklayın. Kenar çubuğuna geri taşımak için simgesine sağ tıklayıp “Kenar çubuğuna geri koy”u seçin.",
+      "zh": "桌面挂件：点标题栏上的「最小化」收起挂件。右键点缩小后的图标，就能把挂件放回侧边栏。",
+      "zh-Hant": "桌面小工具：點選標題列的「最小化」收合小工具。用滑鼠右鍵點選縮小後的圖示，即可將小工具放回側邊欄。"
+    }
+  ],
   "1.0.15": [
     {
       "kind": "feature",
