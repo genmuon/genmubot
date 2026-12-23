@@ -41,7 +41,8 @@ def valid_notes(before, after, version):
     ):
         return False
     lines = new.pop(version)
-    pending = old.pop("next")
+    old.pop("quiet", None)
+    pending = [{k: v for k, v in line.items() if k != "prs"} for line in old.pop("next")]
     new.pop("next")
     if old != new or not isinstance(lines, list) or not lines or (pending and pending != lines):
         return False
