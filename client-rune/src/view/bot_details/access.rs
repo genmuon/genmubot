@@ -1831,7 +1831,14 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                 col()
                     .min_w(0.0)
                     .grow(1.0)
-                    .child(copy(computer["name"].as_str().unwrap_or(&id), k))
+                    .child(copy(
+                        if id == "mac" {
+                            crate::view::primary_computer(s, "/computers")
+                        } else {
+                            computer["name"].as_str().unwrap_or(&id).to_owned()
+                        },
+                        k,
+                    ))
                     .child(muted(status, k)),
             );
         if computer["installed"] == true {

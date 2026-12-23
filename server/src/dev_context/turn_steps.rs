@@ -101,11 +101,20 @@ impl StepRecord {
     }
 
     fn for_tool(id: String, name: &str, input: &Value) -> Self {
+        let unwrapped = crate::bot_workbench::run_results::unwrap_mcp_call(name, input);
+        let (effective_name, effective_input) = match &unwrapped {
+            Some((unwrapped_name, unwrapped_args)) => (unwrapped_name.as_str(), unwrapped_args),
+            None => (name, input),
+        };
         Self {
-            command: extract_command(name, input),
-            input: format_input(input),
-            diff: build_tool_diff(name, input),
-            ..Self::running(id, step_kind(name, input), name)
+            command: extract_command(effective_name, effective_input),
+            input: format_input(effective_input),
+            diff: build_tool_diff(effective_name, effective_input),
+            ..Self::running(
+                id,
+                step_kind(effective_name, effective_input),
+                effective_name,
+            )
         }
     }
 
@@ -348,24 +357,31 @@ fn build_tool_diff(name: &str, input: &Value) -> Option<String> {
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    if !matches!(short.as_str(), "edit" | "multiedit" | "write") {
+    if !matches!(
+        short.as_str(),
+        "edit" | "multiedit" | "write" | "edit_file" | "write_file"
+    ) {
         return None;
     }
     let path = input
         .get("file_path")
         .or_else(|| input.get("filePath"))
         .or_else(|| input.get("path"))
+        .or_else(|| input.get("Path"))
         .or_else(|| input.get("TargetFile"))
         .and_then(Value::as_str)
+        .map(crate::bot_workbench::run_results::friendly_step_path)
         .unwrap_or("");
     let diff_pair = |obj: &Value| {
         let old = obj
             .get("old_string")
             .or_else(|| obj.get("old_str"))
+            .or_else(|| obj.get("Target"))
             .and_then(Value::as_str)?;
         let new = obj
             .get("new_string")
             .or_else(|| obj.get("new_str"))
+            .or_else(|| obj.get("Replacement"))
             .and_then(Value::as_str)?;
         Some(unified_diff_text(path, old, new))
     };
@@ -374,8 +390,12 @@ fn build_tool_diff(name: &str, input: &Value) -> Option<String> {
         return (!diff.is_empty()).then_some(diff);
     }
 
-    if short == "multiedit" {
-        if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+    if short == "multiedit" || short == "edit_file" {
+        if let Some(edits) = input
+            .get("edits")
+            .or_else(|| input.get("Edits"))
+            .and_then(Value::as_array)
+        {
             let parts: Vec<String> = edits
                 .iter()
                 .filter_map(diff_pair)
@@ -385,8 +405,12 @@ fn build_tool_diff(name: &str, input: &Value) -> Option<String> {
         }
     }
 
-    if short == "write" {
-        if let Some(content) = input.get("content").and_then(Value::as_str) {
+    if short == "write" || short == "write_file" {
+        if let Some(content) = input
+            .get("content")
+            .or_else(|| input.get("Content"))
+            .and_then(Value::as_str)
+        {
             let diff = unified_diff_text(path, "", content);
             return (!diff.is_empty()).then_some(diff);
         }

@@ -1142,12 +1142,13 @@ const AVATAR_HOVER: &str = "bot-side-avatar-hover";
 /// Conversation overview header for a Bot with settings: face, inline rename, settings gear, and
 /// the conversation selector right underneath, leaving the rest of Overview to live conversation items.
 pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
-    col()
+    let identity = side_identity(s, k, bot).px(6.0).py(6.0);
+    let rows = std::iter::once(identity)
+        .chain(super::conversation::thread_picker(s, k, bot))
+        .collect();
+    super::panels::list(k, rows)
         .key("bot-side-home")
-        .w_full()
-        .gap(10.0)
-        .child(side_identity(s, k, bot))
-        .children(super::conversation::thread_picker(s, k, bot))
+        .clip_rounded(crate::theme::radius::MD)
 }
 
 /// Keep the editable name and avatar together above the conversation picker in the right sidebar.
@@ -1291,8 +1292,6 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     });
     row()
         .w_full()
-        .pl(4.)
-        .py(2.)
         .center_y()
         .gap(4.)
         .child(face)

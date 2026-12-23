@@ -487,7 +487,19 @@ impl Retell {
                     if Self::is_ask_user_tool(&step["tool_name"], &info["parameters"]) {
                         self.asked_user = true;
                     }
-                    out.push(Self::tool(&id, &step["tool_name"], &info["parameters"]));
+                    let tool_event = step["tool_name"]
+                        .as_str()
+                        .and_then(|name| {
+                            crate::bot_workbench::run_results::unwrap_mcp_call(
+                                name,
+                                &info["parameters"],
+                            )
+                        })
+                        .map(|(name, args)| Self::tool(&id, &json!(name), &args))
+                        .unwrap_or_else(|| {
+                            Self::tool(&id, &step["tool_name"], &info["parameters"])
+                        });
+                    out.push(tool_event);
                 }
                 match step["state"].as_str() {
                     Some("DONE") => out.push(Self::tool_result(&id, &info["output"], false)),

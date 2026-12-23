@@ -1172,8 +1172,9 @@ fn a_run_s_changes_and_duration_share_a_side_summary_with_the_diff() {
     }
     assert!(rt.shows("用时 1 分 12 秒"));
     rt.tap_key("changes-t1");
-    // A single changed file opens directly to its diff.
-    only_in_chat_side(&rt, "changes-t1-a.txt");
+    // The code has its own tab, where a single changed file opens directly to its diff.
+    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+    only_in_chat_side(&rt, "side-changes-t1-a.txt");
     // The gutter numbers each side from the hunk's header: -x was old line 11, +y new line 11.
     let numbers = |rt: &Runtime<State>, line: &str| {
         let y = el_text_rect(&rt.elements(), line)[1];
@@ -1192,10 +1193,8 @@ fn a_run_s_changes_and_duration_share_a_side_summary_with_the_diff() {
     assert_eq!(numbers(&rt, "+y"), ["", "11"]);
     assert_eq!(numbers(&rt, "+z"), ["", "12"]);
     assert_eq!(numbers(&rt, " tail"), ["12", "13"]);
-    rt.tap_key("changes-t1-a.txt");
+    rt.tap_key("side-changes-t1-a.txt");
     assert!(!rt.has_text("+y"));
-    rt.tap_key("changes-t1");
-    assert!(rt.no("changes-t1-a.txt"));
 
     // Normal mode keeps file diffs separate from delivered results.
     rt.upd(|s| s.developer = false);
@@ -1208,6 +1207,27 @@ fn a_run_s_changes_and_duration_share_a_side_summary_with_the_diff() {
     rt.tap_key("changes-t1");
     only_in_chat_side(&rt, "changes-t1-delivered-sent-report");
     assert!(rt.no("changes-t1-a.txt") && !rt.shows("+y"));
+}
+
+#[test]
+fn a_settled_list_is_named_only_where_no_question_heads_its_turn() {
+    let mut s = state();
+    (s.developer, s.chat_side) = (true, true);
+    s.messages = vec![
+        json!({"id":1,"role":"assistant","text":"好了","task_id":"t1",
+            "steps":[["查","completed",3,[]]],"activity":{"elapsed_secs":72,"finished":true}}),
+    ];
+    let mut rt = runtime(s, (1280.0, 860.0));
+    let named = format!("{} 1/1", tr("任务清单"));
+    assert!(rt.has_text(&named));
+    rt.upd(|s| {
+        s.messages.insert(
+            0,
+            json!({"id":0,"role":"user","text":"收尾","task_id":"t1"}),
+        )
+    });
+    assert!(rt.has_text("1/1") && !rt.has_text(&named));
+    assert!(rt.shows("1 分 12 秒") && !rt.shows("用时"));
 }
 
 #[test]
@@ -1236,19 +1256,21 @@ fn a_run_s_changes_checks_and_deliveries_open_in_the_desktop_and_phone_side_pane
         only_in_chat_side(&rt, "changes-t1-failure");
         rt.hidden(&["changes-t1-revert", "changes-t1-check-0"]);
         rt.tap_key("changes-t1");
-        for key in [
-            "changes-t1-a.txt",
-            "changes-t1-revert",
-            "changes-t1-check-0",
-        ] {
-            only_in_chat_side(&rt, key);
+        // The Code tab where there is room for one, else in place.
+        let list = if size.0 > 1000.0 {
+            "side-changes-t1"
+        } else {
+            "changes-t1"
+        };
+        for part in ["a.txt", "revert", "check-0"] {
+            only_in_chat_side(&rt, &format!("{list}-{part}"));
         }
         assert!(rt.shows("cargo test"));
         // Two files: each opens its own code.
         assert!(!rt.shows("+y") && !rt.shows("+z"));
-        rt.tap_key("changes-t1-b.txt");
+        rt.tap_key(&format!("{list}-b.txt"));
         assert!(!rt.shows("+y") && rt.shows("+z"));
-        rt.tap_key("changes-t1-delivered-sent-report");
+        rt.tap_key(&format!("{list}-delivered-sent-report"));
         assert!(
             matches!(rt.state.content.as_ref(), Some(crate::content_host::Request::File{bot,id,name})
             if bot=="alpha" && id=="sent-report" && name=="report.txt")
@@ -1258,7 +1280,7 @@ fn a_run_s_changes_checks_and_deliveries_open_in_the_desktop_and_phone_side_pane
     rt.clicks(&[
         "chat-side-toggle",
         "changes-t1",
-        "changes-t1-pull-genmu/client-25",
+        "side-changes-t1-pull-genmu/client-25",
     ]);
     assert_eq!(rt.panel(), Some("pull-card"));
 
@@ -1737,9 +1759,6 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         &[&genmubot_client_core::i18n::t("{0} 轮", &["3"])],
     )));
     assert!(unknown_max.has_text(&tr("还不知道这个模型的上下文上限，先按对话轮数显示。")));
-    assert!(
-        unknown_max.has("chat-side-context-turns") && unknown_max.has("chat-side-context-model")
-    );
     assert!(!unknown_max.elements().iter().any(|e| {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))
@@ -1757,6 +1776,37 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
     chat_only.tap_key(conversation::CONTEXT_MENU);
     assert!(chat_only.state.chat_side && chat_only.panel().is_none());
     assert!(chat_only.has("chat-side-context-handoff"));
+}
+
+/// Every tab's words stand on a card: none lie on the panel's own glass.
+#[test]
+fn the_sidebar_s_words_stand_on_cards() {
+    use crate::model::ChatSideTab;
+    for tab in [
+        ChatSideTab::Overview,
+        ChatSideTab::Context,
+        ChatSideTab::Changes,
+    ] {
+        let rt = open_rt((1280.0, 860.0), |s| {
+            fixtures::chat_side_turns(s);
+            s.chat_side_tab = tab;
+        });
+        let words: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.path.contains(&format!("chat-side-pane-{tab:?}/")))
+            .filter(|e| e.text.as_deref().is_some_and(|text| !text.is_empty()))
+            .collect();
+        assert!(words.len() > 6, "{tab:?}");
+        for e in words {
+            assert!(
+                e.path.contains("-section/") || e.path.contains("bot-side-home/"),
+                "{tab:?}: {:?} at {}",
+                e.text,
+                e.path
+            );
+        }
+    }
 }
 
 /// A second press at the same spot closes what the first one opened, whatever else the toolbar
@@ -2178,6 +2228,46 @@ fn the_phone_s_drawer_has_what_waits_and_the_files_and_makes_way_for_a_choice() 
     rt.tap_key("chat-side-toggle");
     rt.shown(&["thread-main"]);
     rt.hidden(&["chat-side-waiting", "chat-side-files"]);
+}
+
+/// The mark of a jump is the message's own card, not a band behind it.
+#[test]
+fn a_jump_tints_the_card_it_lands_on_and_nothing_around_it() {
+    let action = |body: serde_json::Value| {
+        json!({"id":"q","payload_hash":"h","status":"pending","connector":"github",
+            "operation":"star","request":{"body":body}})
+    };
+    let question = json!({"questions":[{"question":"发给谁？","options":["甲","乙"]}]});
+    for (message, card) in [
+        (
+            json!({"role":"question","action":action(question)}),
+            "message-bubble",
+        ),
+        (json!({"role":"user","text":"报价"}), "message-bubble"),
+        (json!({"role":"assistant","text":"好"}), "message-bubble"),
+        (
+            json!({"role":"approval","action":action(json!({}))}),
+            "action-q",
+        ),
+    ] {
+        let mut message = message;
+        message["id"] = json!("7");
+        message["entry"] = json!(7);
+        let role = message["role"].clone();
+        let mut rt = open_rt((1180., 844.), |s| s.messages = vec![message]);
+        let plain = rt.elements();
+        rt.upd(|s| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            s.search.highlight = Some((7, until));
+        });
+        let changed: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| plain.iter().any(|p| p.path == e.path && p.fill != e.fill))
+            .map(|e| e.key.unwrap_or_default())
+            .collect();
+        assert_eq!(changed, [card], "{role}");
+    }
 }
 
 #[test]
@@ -3094,7 +3184,7 @@ fn virtual_list_excludes_hidden_process_rows_and_finished_tool_only_turns_stay_v
 }
 
 #[test]
-fn bubble_changes_strip_surfaces_summary_failure_pr_and_revert_with_sidebar_closed() {
+fn bubble_changes_strip_sums_up_the_turn_and_the_code_tab_undoes_it() {
     let mut s = state();
     s.developer = true;
     s.messages = vec![
@@ -3115,17 +3205,17 @@ fn bubble_changes_strip_surfaces_summary_failure_pr_and_revert_with_sidebar_clos
         "bubble-changes-t1-open",
         "bubble-changes-t1-failure",
         "bubble-changes-t1-view-pr-0",
-        "bubble-changes-t1-revert",
     ]);
     assert!(!rt.shows("+y"), "diff lines must not expand inside chat");
+    assert!(!rt.shows("撤回这些改动"));
 
-    // Two-step revert right from the compact strip works without opening the sidebar first.
-    rt.tap_key("bubble-changes-t1-revert");
-    rt.shown(&[
-        "bubble-changes-t1-revert-go",
-        "bubble-changes-t1-revert-cancel",
-    ]);
-    rt.tap_key("bubble-changes-t1-revert-go");
+    // The summary pill opens the Changes tab, where the two-step revert is.
+    rt.tap_key("bubble-changes-t1-open");
+    assert!(rt.state.chat_side);
+    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+    rt.tap_key("side-changes-t1-revert");
+    rt.shown(&["side-changes-t1-revert-go", "side-changes-t1-revert-cancel"]);
+    rt.tap_key("side-changes-t1-revert-go");
     assert!(rt.state.actions.iter().any(|a| {
         let a = match a {
             Action::Scoped { action, .. } => action.as_ref(),
@@ -3134,8 +3224,13 @@ fn bubble_changes_strip_surfaces_summary_failure_pr_and_revert_with_sidebar_clos
         matches!(a, Action::RevertTurn(req) if req.task == "t1")
     }));
 
-    // Opening the summary pill opens the docked Changes tab directly.
-    rt.tap_key("bubble-changes-t1-open");
-    assert!(rt.state.chat_side);
-    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+    // Once undone the reply says so; reapplying stays in the tab.
+    rt.upd(|s| s.messages[1]["reverted_files"] = json!(["a.rs"]));
+    assert!(has_key_in(&rt, "side-changes-t1-reapply", "chat-side/"));
+    let strip = rt.elements();
+    assert!(
+        strip
+            .iter()
+            .any(|e| e.path.contains("bubble-changes-t1/") && e.text == Some(tr("已撤回")))
+    );
 }

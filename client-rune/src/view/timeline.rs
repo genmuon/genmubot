@@ -440,6 +440,19 @@ pub(crate) fn message_search_target(
     key
 }
 
+/// The face a message a jump landed on wears instead of `fill`: the card itself is tinted, so
+/// the mark has the card's own edge.
+fn landed(fill: Color, k: &Kit) -> Color {
+    crate::theme::mix_oklab(fill, k.c.bg_accent, 0.16)
+}
+
+/// Whether a search or a jump landed on this message as a whole, not on one part of a reply.
+fn is_landed(s: &State, m: &Value) -> bool {
+    s.search
+        .highlight
+        .is_some_and(|(id, _)| reply_part(m, id).is_none() && crate::presentation::has_entry(m, id))
+}
+
 fn highlight_search_match(node: El, k: &Kit) -> El {
     node.radius(crate::theme::radius::MD)
         .fill(k.c.bg_accent.alpha(0.16))
@@ -849,10 +862,12 @@ impl TimelineIndex {
 /// swallow the next. Only the assistant's output is interpreted.
 fn message_text(message: &Value) -> String {
     let text = message["text"].as_str().unwrap_or_default();
-    if message["role"] != "assistant" || !text.contains(super::widget::REPLY_CARD) {
+    if message["role"] != "assistant" {
         return text.to_owned();
     }
-    if let Some(parts) = message["parts"].as_array().filter(|v| !v.is_empty()) {
+    if text.contains(super::widget::REPLY_CARD)
+        && let Some(parts) = message["parts"].as_array().filter(|v| !v.is_empty())
+    {
         return parts
             .iter()
             .filter_map(|p| p["text"].as_str())
@@ -959,11 +974,7 @@ pub(super) fn message_row_indexed(
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
     let highlighted_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
-    if highlighted_part.is_none()
-        && search_hit.is_some_and(|id| crate::presentation::has_entry(m, id))
-    {
-        entry = highlight_search_match(entry, k);
-    }
+    let hit = is_landed(s, m);
     // Over a bot's first reply of each day: the date and when it answered.
     let prev_assistant_msg = idx
         .prev_assistant
@@ -995,7 +1006,12 @@ pub(super) fn message_row_indexed(
     }
     if role == "system" {
         // Under the replies, past the avatar column, like a finished task's list.
-        return entry.child(system_note(s, m, k));
+        let note = system_note(s, m, k);
+        return entry.child(if hit {
+            highlight_search_match(note, k)
+        } else {
+            note
+        });
     }
     if role == "approval" {
         return entry.child(action_card(s, m, k));
@@ -1052,9 +1068,18 @@ pub(super) fn message_row_indexed(
     if prose {
         content = content.gap(8.0);
     }
+    // A question is answered in its bubble: it takes a card's room, not a sentence's.
+    let (side, rise) = if role == "question" {
+        (16.0, 14.0)
+    } else {
+        (10.0, 6.0)
+    };
     if !bare {
-        content =
-            crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
+        let face = crate::theme::raised_fill(k);
+        let face = if hit { landed(face, k) } else { face };
+        content = crate::theme::raised_on(k, content.px(side).py(rise), face);
+    } else if hit {
+        content = highlight_search_match(content, k);
     }
     let speaks = bot_reply || role == "question";
     // Keep actual replies above the message. Dropped items sit together below it.
@@ -1101,7 +1126,74 @@ pub(super) fn message_row_indexed(
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
         let row = s.message_key_at(i);
-        for (index, (part, part_key)) in reply_parts(&row, parts).enumerate() {
+        let all_parts: Vec<(&Value, String)> = reply_parts(&row, parts).collect();
+        let reply_finished =
+            m["streaming"] != true && !all_parts.iter().any(|(part, _)| part["streaming"] == true);
+        let has_tools = !m.list("run_steps").is_empty();
+        // When a finished tool-using reply begins with short progress narration parts
+        // (e.g. "Let me check that..."), fold them behind a quiet disclosure so the final answer
+        // leads cleanly while keeping cards, tables, code blocks, and search matches visible.
+        let fold_end = if reply_finished && has_tools && all_parts.len() >= 2 {
+            let max_prefix = all_parts.len() - 1;
+            let count = all_parts[..max_prefix]
+                .iter()
+                .enumerate()
+                .take_while(|(idx, (part, _))| {
+                    let src = part["text"].as_str().unwrap_or("");
+                    let trimmed = src.trim();
+                    highlighted_part != Some(*idx)
+                        && !trimmed.is_empty()
+                        && !super::markdown::has_reply_card(src, false)
+                        && !src.contains("```")
+                        && !src.contains("\n|")
+                })
+                .count();
+            if count > 0
+                && !all_parts[count..]
+                    .iter()
+                    .all(|(part, _)| part["text"].as_str().unwrap_or("").trim().is_empty())
+            {
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if fold_end > 0 {
+            let flag = format!("narration-open-{row}");
+            let open = s.edits.contains_key(&flag);
+            let label = format!("{} ({fold_end})", tr("任务过程"));
+            content = content.child(
+                super::quiet_disclosure(k, format!("narration-toggle-{row}"), label, open)
+                    .self_start()
+                    .ml(-6.0)
+                    .on_press(move |s: &mut State| {
+                        s.toggle_edit_flag(&flag);
+                    }),
+            );
+            if open {
+                for (index, (part, part_key)) in all_parts[..fold_end].iter().enumerate() {
+                    let source = part["text"].as_str().unwrap_or("");
+                    let mut words = super::markdown::reply(
+                        s,
+                        source,
+                        false,
+                        k,
+                        m["speaker"].as_str(),
+                        cat_actions,
+                        Some(part_key),
+                    )
+                    .key(part_key.clone());
+                    if highlighted_part == Some(index) {
+                        words = highlight_search_match(words, k);
+                    }
+                    content = content.child(words);
+                }
+            }
+        }
+        for (offset, (part, part_key)) in all_parts[fold_end..].iter().enumerate() {
+            let index = fold_end + offset;
             let source = part["text"].as_str().unwrap_or("");
             let streaming = part["streaming"] == true;
             let mut words = super::markdown::reply(
@@ -1111,9 +1203,9 @@ pub(super) fn message_row_indexed(
                 k,
                 m["speaker"].as_str(),
                 cat_actions,
-                Some(&part_key),
+                Some(part_key),
             )
-            .key(part_key);
+            .key(part_key.clone());
             if highlighted_part == Some(index) {
                 words = highlight_search_match(words, k);
             }
@@ -1928,7 +2020,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 .gap(6.0)
                 .shrink()
                 .center_y()
-                .child(rune::icon(&panels::icons::FILE_TEXT, 16.0).color(k.c.text_muted))
+                .child(rune::icon(super::markdown::file_mark(&name), 16.0).color(k.c.text_muted))
                 .child(caption)
                 .on_press(move |s: &mut State| {
                     if preview {
@@ -2350,7 +2442,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 .and_then(|(_, message)| message["text"].as_str().map(str::to_owned));
             super::panels::close(s);
             if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-                super::space::save(s, &text);
+                super::space::save(s, &genmubot_widget::reply::toneless(text.into()));
             }
         })
         .icon(&super::panels::icons::FOLDER);
@@ -2716,9 +2808,10 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                             .focus_return(answer.clone()),
                     );
                 }
-                let mut field = col().key(answer).gap(6.0);
+                let mut field = col().key(answer).gap(12.0);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
+                        .apart()
                         .multiple(multiple)
                         .keeps_focus(super::conversation::typing(s, super::quota::PHONE))
                         .disabled(!s.ready || s.busy);
@@ -2838,8 +2931,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 }
                 body.push(
                     col()
-                        .min_w(s.widgets.reply_room.get().clamp(0., 320.))
-                        .gap(6.0)
+                        // Its bubble is this much tighter than a reply's.
+                        .min_w((s.widgets.reply_room.get() - 12.).clamp(0., 320.))
+                        .gap(12.0)
                         .child(heading)
                         .child(field),
                 );
@@ -2986,7 +3080,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             .key(key)
             .w_full()
             .min_w(0.0)
-            .gap(if terminal_card_view { 10.0 } else { 8.0 })
+            .gap(12.0)
             .children(body)
             .child(
                 row()
@@ -3018,7 +3112,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         .w_full()
         .max_w(REPLY_WIDTH)
         .pr(owner_gutter(s))
-        .child(card.build(k))
+        .child(if is_landed(s, m) {
+            card.build(k)
+                .fill(landed(crate::theme::face_fill(k).alpha(1.0), k))
+        } else {
+            card.build(k)
+        })
 }
 
 /// A waiting approval on the phone's Bot list: what the chat's card says, and the two plain

@@ -133,13 +133,7 @@ impl ActionCard {
                     .child(copy),
             );
         if self.pending {
-            // The solid look's accent is its ink, which as a ring is a heavy dark frame.
-            let ring = if crate::theme::is_solid(k) {
-                k.c.bg_accent.alpha(0.16)
-            } else {
-                k.c.bg_accent.alpha(0.46)
-            };
-            card = card.outline(1.5, 0.0, crate::theme::accent_line(k, ring));
+            card = awaiting(k, card);
         }
         if !self.body.is_empty() {
             card = card.child(
@@ -152,23 +146,37 @@ impl ActionCard {
                     .children(self.body),
             );
         }
-        card.child(crate::theme::hairline(k)).child(
-            row()
-                .w_full()
-                .min_h(32.0)
-                .px(8.0)
-                // Room under the keys for their own shadow, inside the card's edge.
-                .py(6.0)
-                .gap(8.0)
-                .center_y()
-                .justify_end()
-                .flex_wrap()
-                // The shelf's grey follows the card's rounded bottom corners.
-                .corners([0.0, 0.0, crate::theme::radius::MD, crate::theme::radius::MD])
-                .fill(crate::theme::well_fill(k))
-                .children(self.footer),
-        )
+        card.child(crate::theme::hairline(k))
+            .child(shelf(k).children(self.footer))
     }
+}
+
+/// A card that waits on the person: 1.5 of the accent around it.
+pub(crate) fn awaiting(k: &Kit, card: El) -> El {
+    // The solid look's accent is its ink, which as a ring is a heavy dark frame.
+    let ring = if crate::theme::is_solid(k) {
+        k.c.bg_accent.alpha(0.16)
+    } else {
+        k.c.bg_accent.alpha(0.46)
+    };
+    card.outline(1.5, 0.0, crate::theme::accent_line(k, ring))
+}
+
+/// The grey strip at a card's foot that holds its keys, under a hairline.
+pub(crate) fn shelf(k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
+        .px(8.0)
+        // Room under the keys for their own shadow, inside the card's edge.
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .justify_end()
+        .flex_wrap()
+        // The shelf's grey follows the card's rounded bottom corners.
+        .corners([0.0, 0.0, crate::theme::radius::MD, crate::theme::radius::MD])
+        .fill(crate::theme::well_fill(k))
 }
 
 /// The ending's mark, then its words, filling the shelf from the left.

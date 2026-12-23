@@ -1421,7 +1421,8 @@ pub(super) fn offline_hint(o: &Onboarding) -> Option<String> {
         .iter()
         .find(|host| o.primary.as_deref().is_some_and(|id| host["id"] == id))
         .and_then(|host| host["name"].as_str())
-        .filter(|name| !name.is_empty() && *name != "Genmubot");
+        .and_then(crate::view::usable_server_name)
+        .filter(|name| *name != "Genmubot");
     Some(match name {
         Some(name) => genmubot_client_core::i18n::t(
             "在「{0}」上打开 Genmubot，连上后这里会自动进入。",
@@ -1886,7 +1887,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 };
                 let online = host["online"] == true;
                 let personal = host["workbench"] == true;
-                let name = host["name"].as_str().unwrap_or_default();
+                let name = host["name"]
+                    .as_str()
+                    .and_then(crate::view::usable_server_name)
+                    .unwrap_or_default();
                 let title = if personal && !name.is_empty() {
                     name.to_owned()
                 } else if name.is_empty() || name == "Genmubot" {

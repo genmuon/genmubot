@@ -420,15 +420,37 @@ impl Characters {
         self.scene.borrow().arrival.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn poll(&self, wall: f64, visible: bool, tx: &mut Tx) -> bool {
-        let (changed, wake) = self.poll_with_wake(wall, visible, tx);
+        self.poll_with_focus(wall, visible, true, tx)
+    }
+
+    pub(super) fn poll_with_focus(
+        &self,
+        wall: f64,
+        visible: bool,
+        focused: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let (changed, wake) = self.poll_with_wake_focus(wall, visible, focused, tx);
         if let Some(delay) = wake {
             tx.wake_after(delay);
         }
         changed
     }
 
+    #[cfg(test)]
     fn poll_with_wake(&self, wall: f64, visible: bool, tx: &mut Tx) -> (bool, Option<Duration>) {
+        self.poll_with_wake_focus(wall, visible, true, tx)
+    }
+
+    fn poll_with_wake_focus(
+        &self,
+        wall: f64,
+        visible: bool,
+        focused: bool,
+        tx: &mut Tx,
+    ) -> (bool, Option<Duration>) {
         if !wall.is_finite() {
             return (false, None);
         }
@@ -616,11 +638,18 @@ impl Characters {
             fast = true;
         }
         tx.trace_channel("characters-visible", "level", alive as f32);
-        let wake = if (!reduced && alive > 0) || scene.arrival.is_some() {
+        let wake = if (!reduced && alive > 0 && (focused || fast)) || scene.arrival.is_some() {
             let delay = if reduced {
                 Duration::from_secs_f64(4.2 - scene.arrival.as_ref().map_or(0.0, |a| now - a.start))
             } else {
-                Duration::from_secs_f64(1.0 / if fast { 60.0 } else { 15.0 })
+                let fps = if !focused {
+                    10.0
+                } else if fast {
+                    60.0
+                } else {
+                    15.0
+                };
+                Duration::from_secs_f64(1.0 / fps)
             };
             scene.next = Some(now + delay.as_secs_f64());
             Some(delay)
@@ -1159,5 +1188,44 @@ mod tests {
                 prop_assert_eq!(shown(&t), shown(&fresh));
             }
         }
+    }
+
+    #[test]
+    fn unfocused_idle_avatars_stop_rearming_frames_while_focused_and_busy_keep_animating() {
+        let mut rt = runtime();
+        step(&mut rt, 0.0, true);
+        step(&mut rt, 0.2, true);
+        let (_, wake_focused_idle) =
+            rt.state
+                .characters
+                .poll_with_wake_focus(0.4, true, true, &mut Tx::default());
+        assert!(
+            wake_focused_idle.is_some(),
+            "focused idle avatars should schedule ambient animation"
+        );
+        let (_, wake_unfocused_idle) =
+            rt.state
+                .characters
+                .poll_with_wake_focus(0.6, true, false, &mut Tx::default());
+        assert_eq!(
+            wake_unfocused_idle, None,
+            "unfocused idle avatars must not spin a continuous 15 FPS wake loop"
+        );
+        // Mark the visible bot busy: unfocused active animation should still run, throttled to 10 FPS.
+        track(&rt, "shown").activity.set(Activity {
+            busy: true,
+            idle: true,
+            blink: true,
+            ..Default::default()
+        });
+        let (_, wake_unfocused_busy) =
+            rt.state
+                .characters
+                .poll_with_wake_focus(0.8, true, false, &mut Tx::default());
+        assert_eq!(
+            wake_unfocused_busy,
+            Some(Duration::from_secs_f64(0.1)),
+            "unfocused busy avatar should throttle to 10 FPS"
+        );
     }
 }

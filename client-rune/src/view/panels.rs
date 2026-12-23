@@ -856,7 +856,11 @@ pub(crate) fn owned_team_server_settings(
                     .center_y()
                     .flex_wrap()
                     .gap(6.0)
-                    .children(host["name"].as_str().map(|name| super::copy(name, k)))
+                    .children(
+                        host["name"]
+                            .as_str()
+                            .map(|name| super::copy(super::server_display_name(name), k)),
+                    )
                     .child(text(tr(owned_team_server_status(team))).color(k.c.text_muted)),
                 k,
             ))

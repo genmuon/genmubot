@@ -1363,7 +1363,7 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                     }]);
                 }
                 if key.starts_with("code-") {
-                    let lines = "echo\n".repeat(30);
+                    let lines = format!("echo {}\n", "word ".repeat(40)).repeat(30);
                     s.messages[1]["text"] = json!(format!("answer\n\n```sh\n{lines}```"));
                 }
                 let sent = crate::composition::SendSnapshot::retry(
@@ -1567,7 +1567,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         "widget-approve",
         "github-pr-filter-open",
         "mail-folder-Sent",
-        "bubble-changes-t1-revert",
+        "side-changes-t1-revert",
         "side-changes-t1-a.rs",
         "usage-budget-edit",
         "space-select-toggle",

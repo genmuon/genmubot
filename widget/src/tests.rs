@@ -1250,3 +1250,43 @@ widget({
         "expected egress guard error, got: {err}"
     );
 }
+
+#[test]
+fn coloured_words_are_found_and_leave_only_their_words_behind() {
+    let text = "Spend is [up **12%**](tone:success), installs [down](tone:danger).\n\n| A | [low](tone:warning) |";
+    let marks = reply::tones(text);
+    let said: Vec<_> = marks
+        .iter()
+        .map(|t| (&text[t.words.clone()], t.name))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("up **12%**", "success"),
+            ("down", "danger"),
+            ("low", "warning")
+        ]
+    );
+    let plain = "Spend is up **12%**, installs down.\n\n| A | low |";
+    assert_eq!(reply::readable(text), plain);
+    assert_eq!(reply::sendable(text), plain);
+    // Code shows how to write one; a link, an escape and an empty mark are left as written.
+    for kept in [
+        "`[a](tone:danger)`",
+        "`` ` [a](tone:danger) ``",
+        "```\n[a](tone:danger)\n```",
+        "[a](https://example.com) \\[b](tone:danger)",
+        "[](tone:danger)",
+        "[a](tone:#ff0000)",
+        "[a](tone:danger",
+        "a](tone:danger)",
+        "[a\n\nb](tone:danger)",
+    ] {
+        assert!(reply::tones(kept).is_empty(), "{kept}");
+        assert_eq!(reply::readable(kept), kept);
+    }
+    // A stray backtick hides nothing, and a code span may cross a line.
+    assert_eq!(reply::readable("a ` b [c](tone:info)"), "a ` b c");
+    assert_eq!(reply::readable("`a\nb` [词](tone:info)"), "`a\nb` 词");
+    assert_eq!(reply::readable("[[1] a](tone:info)"), "[1] a");
+}

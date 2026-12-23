@@ -460,6 +460,123 @@ pub fn recent_cards(s: &mut State) {
     s.panel_cache.insert(path, cards);
 }
 
+/// Developer turns in the conversation overview: steps, changed files, a checklist and files.
+pub fn chat_side_turns(s: &mut State) {
+    chat_dev_corner(s);
+    s.chat_side = true;
+    if s.chat_side_tab == crate::model::ChatSideTab::Terminal {
+        let bot = s.selected.clone().unwrap_or_default();
+        panels::screen::show_bot_docked(s, &bot);
+        shell(s);
+    }
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let steps = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"kind":"command","text":format!("docker ps {i}"),"status":"done"}))
+            .collect()
+    };
+    let file = |name: &str, added: i64, removed: i64| {
+        json!({"path":name,"added":added,"removed":removed,
+            "diff":"@@ -1 +1,2 @@\n-old\n+new\n+line\n"})
+    };
+    let plan: Vec<_> = (0..5)
+        .map(|_| {
+            json!([
+                t("核对服务", "Check services", "サービスを確認"),
+                "completed",
+                6,
+                []
+            ])
+        })
+        .collect();
+    let turn = |id: i64, ask: &str, reply: &str, secs: u64, ran: usize, files: Value| {
+        let task = format!("turn-{id}");
+        [
+            json!({"id":id,"entry":id,"role":"user","text":ask,"task_id":task,"created_at":"2026-12-23T05:16:00Z"}),
+            json!({"id":id+1,"entry":id+1,"role":"assistant","text":reply,"task_id":task,"created_at":"2026-12-23T05:17:00Z",
+                "activity":{"elapsed_secs":secs,"finished":true},"run_steps":steps(ran)}),
+            json!({"id":id+2,"role":"changes","task_id":task,"files":files}),
+        ]
+    };
+    let mut messages = Vec::new();
+    messages.extend(turn(
+        1,
+        t(
+            "整理部署文档",
+            "Tidy the deployment notes",
+            "デプロイ手順を整理",
+        ),
+        t("整理好了。", "Done.", "整理しました。"),
+        95,
+        6,
+        json!([file("docs/deploy.md", 12, 4)]),
+    ));
+    messages.extend(turn(
+        11,
+        t("收尾", "Wrap up", "仕上げ"),
+        t("都收好了。", "All wrapped up.", "完了しました。"),
+        168,
+        12,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    messages[4]["steps"] = json!(plan);
+    messages.extend(turn(
+        21,
+        t(
+            "现在服务器里跑了多少容器",
+            "How many containers are running on the server right now?",
+            "今サーバーで動いているコンテナ数は？",
+        ),
+        t(
+            "一共 21 个，都在正常运行。",
+            "21, all healthy.",
+            "21 個、すべて正常です。",
+        ),
+        34,
+        2,
+        json!([
+            file("notes/status.md", 1, 0),
+            file("notes/containers.md", 21, 3)
+        ]),
+    ));
+    messages.extend(turn(
+        31,
+        t(
+            "你好 现在还看得见服务器吗",
+            "Can you still reach the server?",
+            "サーバーにまだつながる？",
+        ),
+        t(
+            "看得见，整体正常。",
+            "Yes, everything looks normal.",
+            "つながります。すべて正常です。",
+        ),
+        21,
+        1,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        messages.push(json!({"id":41,"entry":41,"role":"question","action":{"id":"ask","status":"pending","connector":"question",
+            "request":{"body":{"questions":[{"question":t("先发给谁确认？","Who should confirm first?","先に誰に確認しますか？")}]}}}}));
+        messages[11]["result"] = json!({
+            "delivered":[{"id":"report","filename":"report.pdf"}],
+            "pulls":[{"url":"https://github.com/genmuon/genmubot/pull/12"}],
+            "checks":[{"command":"cargo test","passed":true,"exit_code":0},{"command":"cargo clippy","passed":false,"exit_code":101}]
+        });
+    }
+    messages[9]["attachments"] = json!([
+        {"id":"shot","filename":"image.png"},
+        {"id":"hash","filename":"ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png"},
+        {"id":"report","filename":t("服务器巡检报告.pdf","Server report.pdf","サーバー点検.pdf")}
+    ]);
+    s.messages = messages;
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        let saved = loc(s, "都收好了。", "All wrapped up.", "完了しました。");
+        let path = crate::model::bookmarks_path(s.selected.as_deref().unwrap_or_default());
+        s.put(path, json!({"bookmarks":[{"entry_id":12,"preview":saved}]}));
+    }
+}
+
 /// A page of the Bot's settings dialog open over the chat and its conversation sidebar.
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);
@@ -560,6 +677,68 @@ pub fn reply_chart(s: &mut State) {
     s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
 }
 
+/// Totals, then the same figures of two things, each with its conversion in brackets.
+pub fn reply_data(s: &mut State) {
+    chat(s);
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let spend = t("花费 / 日预算", "Spend / daily budget", "費用 / 1日の予算");
+    let used = t("预算进度", "Budget used", "予算の消化率");
+    let clicks = t(
+        "展示 / 点击（点击率）",
+        "Views / clicks (rate)",
+        "表示 / クリック（率）",
+    );
+    let cost = t("单次转化成本", "Cost per install", "獲得単価");
+    let card = json!({"t":"card","p":{"title":t("今日广告数据","Today’s ads","本日の広告"),"source":t("示例数据 · 截至 16:00","Sample data, as of 16:00","サンプルデータ 16:00時点")},"c":[
+        {"t":"pairs","p":{"items":[
+            [t("总花费","Total spend","費用合計"),t("$156.69（约 25,305 日元）","$156.69 (about ¥25,305)","$156.69（約25,305円）")],
+            [used,t("34.8%（预算 $450 / 约 72,675 日元）","34.8% (budget $450, about ¥72,675)","34.8%（予算$450、約72,675円）")],
+            [t("总转化（安装）","Installs","インストール数"),t("53 次","53","53件")]
+        ]}},
+        {"t":"columns","c":[
+            {"t":"pairs","p":{"title":t("安卓","Android","Android"),"items":[
+                [spend,t("$105.21（约 16,991 日元） / $300（约 48,450 日元）","$105.21 (about ¥16,991) / $300 (about ¥48,450)","$105.21（約16,991円） / $300（約48,450円）")],
+                [used,"35.1%"],
+                [clicks,"34,413 / 771（2.24%）"],
+                [t("转化","Installs","獲得数"),t("52 次","52","52件")],
+                [cost,t("$2.02（约 327 日元）","$2.02 (about ¥327)","$2.02（約327円）")]
+            ]}},
+            {"t":"pairs","p":{"title":t("苹果","iPhone","iPhone"),"items":[
+                [spend,t("$51.48（约 8,313 日元） / $150（约 24,225 日元）","$51.48 (about ¥8,313) / $150 (about ¥24,225)","$51.48（約8,313円） / $150（約24,225円）")],
+                [used,"34.3%"],
+                [clicks,"23,303 / 213（0.91%）"],
+                [t("转化（实时）","Installs (live)","獲得数（速報）"),t("1 次（回传常有延迟）","1 (reports arrive late)","1件（反映に遅れあり）")],
+                [cost,t("$51.48（约 8,313 日元）","$51.48 (about ¥8,313)","$51.48（約8,313円）")]
+            ]}}
+        ]}
+    ]});
+    let summary = t(
+        "安卓平稳，**苹果花钱快、转化少**。",
+        "Android is steady. **iPhone spends fast and converts little.**",
+        "Android は安定、**iPhone は費用に対して獲得が少なめ**です。",
+    );
+    let question = t(
+        "看一下今天的广告数据",
+        "How are today’s ads doing?",
+        "今日の広告の数字を見せて",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+    let ask = json!([{"question":loc(
+        s,
+        "苹果端重启后转化掉得很明显，你打算怎么处理？",
+        "iPhone installs fell after the restart. What would you like to do?",
+        "再開後に iPhone の獲得が大きく減りました。どうしますか？",
+    ),"options":[
+        loc(s, "查苹果端转化配置和近期变更记录", "Check the iPhone tracking setup and recent changes", "iPhone の計測設定と最近の変更を調べる"),
+        loc(s, "把苹果日预算降到 $80（约 12,920 日元）并排查原因", "Cut the iPhone budget to $80 a day and look for the cause", "iPhone の予算を1日$80（約12,920円）に下げて原因を調べる"),
+        loc(s, "明天此时回来复核苹果端归因是否补齐", "Check again this time tomorrow for late reports", "明日の同じ時間に反映を確認する"),
+        loc(s, "先不动，继续观察", "Leave it and keep watching", "そのまま様子を見る"),
+    ],"multiple":false}]);
+    s.messages.push(json!({"id":"q-data","entry":12,"role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
+        "action":{"id":"q-data","payload_hash":"shown","status":"pending","request":{"body":{"questions":ask}}}}));
+}
+
 /// An editable invitation. Its only actions are local edits, copy and reset.
 pub fn reply_form(s: &mut State) {
     chat(s);
@@ -593,6 +772,43 @@ pub fn reply_form(s: &mut State) {
     ]});
     s.messages[0]["text"] = json!(question);
     s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+}
+
+/// A reply that names files, app pages and an ordinary web page in its sentences.
+pub fn reply_links(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "登录的问题修好了吗？",
+        "Is the sign-in bug fixed?",
+        "ログインの不具合は直った？",
+    );
+    let answer = loc(
+        s,
+        "修好了，改动在 [登录重试 #128](https://github.com/example/app/pull/128)，等你看。\n\n原因写在 [排查记录.md](outputs/排查记录.md)，受影响的账号在 [影响范围.xlsx](outputs/影响范围.xlsx)，设计稿是 [登录页](https://www.figma.com/file/example)。\n\n- 重试逻辑：[`retry.rs`](src/auth/retry.rs:42)\n- 完整复盘：[十一月第三周登录故障的时间线、影响范围和后续改进清单.md](outputs/retro.md)\n\n| 文件 | 用途 |\n|---|---|\n| [演示.mp4](outputs/demo.mp4) | 修复前后对比 |\n| [日志.zip](outputs/logs.zip) | 原始日志 |\n\n背景可以看 [这篇文章](https://example.com/retries)，或 https://github.com/example/app/issues/90 。",
+        "Fixed. The change is in [Retry sign-in #128](https://github.com/example/app/pull/128), ready for you.\n\nThe cause is in [findings.md](outputs/findings.md), the accounts affected are in [impact.xlsx](outputs/impact.xlsx), and the design is [Sign-in page](https://www.figma.com/file/example).\n\n- Retry logic: [`retry.rs`](src/auth/retry.rs:42)\n- Full review: [Timeline, impact and follow-up list for the sign-in outage in the third week of November.md](outputs/retro.md)\n\n| File | For |\n|---|---|\n| [demo.mp4](outputs/demo.mp4) | Before and after |\n| [logs.zip](outputs/logs.zip) | Raw logs |\n\nFor background see [this article](https://example.com/retries) or https://github.com/example/app/issues/90.",
+        "直りました。変更は [ログインの再試行 #128](https://github.com/example/app/pull/128) です。\n\n原因は [調査メモ.md](outputs/調査メモ.md)、影響したアカウントは [影響範囲.xlsx](outputs/影響範囲.xlsx)、デザインは [ログイン画面](https://www.figma.com/file/example) にあります。",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
+}
+
+pub fn reply_tones(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "今天的广告怎么样？",
+        "How are the ads today?",
+        "今日の広告はどう？",
+    );
+    let answer = loc(
+        s,
+        "安卓 [涨了 12%](tone:success)，苹果 [掉了 40%](tone:danger)，先处理苹果。\n\n- 苹果花费 **[$51.48](tone:warning)**，只带来 **[1 次](tone:danger)** 转化\n- 建议今天把苹果预算降到 [**$80**](tone:accent)\n- [数据截至 16:00，回传常有延迟](tone:muted)\n\n| 渠道 | 转化 | 变化 |\n|---|---:|---:|\n| [安卓](tone:info) | 52 | [+12%](tone:success) |\n| 苹果 | 1 | [-40%](tone:danger) |\n\n写法是 `[词](tone:danger)`。",
+        "Android is [up 12%](tone:success) and iPhone is [down 40%](tone:danger). Start with iPhone.\n\n- iPhone spent **[$51.48](tone:warning)** for **[1](tone:danger)** install\n- Cut its budget to [**$80**](tone:accent) today\n- [As of 16:00; reports often arrive late](tone:muted)\n\n| Channel | Installs | Change |\n|---|---:|---:|\n| [Android](tone:info) | 52 | [+12%](tone:success) |\n| iPhone | 1 | [-40%](tone:danger) |\n\nWritten as `[words](tone:danger)`.",
+        "Android は [12%増](tone:success)、iPhone は [40%減](tone:danger) です。iPhone から対応しましょう。\n\n- iPhone の費用は **[$51.48](tone:warning)**、獲得は **[1件](tone:danger)** だけです\n- 今日の予算を [**$80**](tone:accent) に下げる案です\n- [16:00時点。反映に遅れがあります](tone:muted)",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
 }
 
 pub fn reply_cards(s: &mut State) {
@@ -2034,6 +2250,17 @@ pub fn selection_bar(s: &mut State) {
     }
 }
 
+/// GENMUBOT_SCENE_TAB=context|changes|terminal|browser: the side panel's tab.
+fn side_tab() -> crate::model::ChatSideTab {
+    match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
+        Ok("context") => crate::model::ChatSideTab::Context,
+        Ok("changes") => crate::model::ChatSideTab::Changes,
+        Ok("terminal") => crate::model::ChatSideTab::Terminal,
+        Ok("browser") => crate::model::ChatSideTab::Browser,
+        _ => crate::model::ChatSideTab::Overview,
+    }
+}
+
 /// A developer's toolbar in the window's corner: the repository, PR and context ring, then
 /// the side-panel and ⋯ keys. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
 pub fn chat_dev_corner(s: &mut State) {
@@ -2099,12 +2326,7 @@ pub fn chat_dev_corner(s: &mut State) {
         );
     }
     s.chat_side = std::env::var_os("GENMUBOT_SCENE_SIDE").is_some();
-    // GENMUBOT_SCENE_TAB=context|changes: the side panel's tab.
-    s.chat_side_tab = match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
-        Ok("context") => crate::model::ChatSideTab::Context,
-        Ok("changes") => crate::model::ChatSideTab::Changes,
-        _ => crate::model::ChatSideTab::Overview,
-    };
+    s.chat_side_tab = side_tab();
 }
 
 /// The composer's @ menu open on a Bot with models, a plugin and widgets.
@@ -2415,10 +2637,8 @@ pub fn screen(s: &mut State) {
     );
 }
 
-pub fn terminal(s: &mut State) {
-    settings(s);
-    s.panel = Some(panels::screen::PAGE.into());
-    ed(s, "settings-mobile-reading", "on");
+/// A shell with some output on another computer.
+fn shell(s: &mut State) {
     let prompt = "\x1b[1;32mboss@nas\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
     let log1 = loc(
         s,
@@ -2451,6 +2671,13 @@ pub fn terminal(s: &mut State) {
         96,
         said.as_bytes(),
     );
+}
+
+pub fn terminal(s: &mut State) {
+    settings(s);
+    s.panel = Some(panels::screen::PAGE.into());
+    ed(s, "settings-mobile-reading", "on");
+    shell(s);
 }
 
 pub fn team_subscribe(s: &mut State) {
@@ -5119,9 +5346,10 @@ mod localization_tests {
     fn all_languages_keep_keyed_controls_within_window_bounds() {
         type SceneSetup = (&'static str, fn(&mut State));
         let _guard = LanguageGuard;
-        let scenes: [SceneSetup; 10] = [
+        let scenes: [SceneSetup; 11] = [
             ("chat", chat),
             ("reply-cards", reply_cards),
+            ("reply-data", reply_data),
             ("reply-form", reply_form),
             ("chat-side-access", |s| chat_side(s, Tab::Access)),
             ("github-widget", github_widget),
