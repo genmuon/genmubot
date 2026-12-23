@@ -447,7 +447,6 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
                 .label(label.clone())
                 .placeholder(label)
                 .width(None)
-                .disabled(!available(s))
                 .on_edit(|s: &mut State| &mut s.island_dock.input)
                 .on_submit(|s: &mut State, _| send(s, None))
                 .plain()
@@ -457,11 +456,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
                 .min_w(0.0),
         )
         .child(send_key);
-    crate::theme::well_state(
-        k,
-        field,
-        crate::theme::Field::new(input.focused).disabled(!available(s)),
-    )
+    crate::theme::well_state(k, field, crate::theme::Field::new(input.focused))
 }
 
 #[cfg(test)]

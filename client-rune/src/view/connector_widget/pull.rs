@@ -13,6 +13,8 @@ pub(crate) const BOT_MENU: &str = "pull-handoff-bots";
 const REVIEW_BODY_KEY: &str = "pull-review-body";
 const INLINE_BODY_KEY: &str = "pull-inline-body";
 const THREAD_REPLY_KEY: &str = "pull-thread-reply";
+/// A pull request put away with what was written on it.
+pub(super) type Draft = (Pull, Vec<(&'static str, rune::TextEdit)>);
 const MAX_HANDOFF_QUOTE_BYTES: usize = 6000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -394,23 +396,46 @@ pub(crate) fn open_link_with(s: &mut State, url: &str, kind: &'static str) -> bo
     true
 }
 
-fn clear_drafts(s: &mut State) {
-    s.edits.remove(REVIEW_BODY_KEY);
-    s.edits.remove(INLINE_BODY_KEY);
-    s.edits.remove(THREAD_REPLY_KEY);
+/// Takes the card away and keeps what was written on it. Returns the panel it was opened over.
+fn put_away(s: &mut State) -> Option<String> {
+    let words: Vec<_> = [REVIEW_BODY_KEY, INLINE_BODY_KEY, THREAD_REPLY_KEY]
+        .into_iter()
+        .filter_map(|key| Some((key, s.edits.remove(key)?)))
+        .filter(|(_, words)| !words.text.trim().is_empty())
+        .collect();
+    let mut pull = s.connector_widgets.pull.take()?;
+    let over = pull.return_panel.take();
+    if !words.is_empty() {
+        s.connector_widgets.pull_drafts.push((pull, words));
+    }
+    over
 }
 
 fn show(s: &mut State, mut pull: Pull) {
-    pull.return_panel = if s.panel.as_deref() == Some(CARD) {
-        s.connector_widgets
-            .pull
-            .take()
-            .and_then(|current| current.return_panel)
-    } else {
-        s.panel.take()
-    };
-    clear_drafts(s);
+    let again = s.panel.as_deref() == Some(CARD);
+    let over = put_away(s);
     let detail_path = path(&pull);
+    let drafts = &mut s.connector_widgets.pull_drafts;
+    if let Some(i) = drafts
+        .iter()
+        .position(|(kept, _)| path(kept) == detail_path)
+    {
+        // Back to the tab, line or thread the words belong to.
+        let (kept, words) = drafts.remove(i);
+        s.edits
+            .extend(words.into_iter().map(|(key, words)| (key.into(), words)));
+        pull = Pull {
+            tab: kept.tab,
+            files_pages: kept.files_pages,
+            collapsed_files: kept.collapsed_files,
+            inline_target: kept.inline_target,
+            replying_thread: kept.replying_thread,
+            pending_write: kept.pending_write,
+            write_error: kept.write_error,
+            ..pull
+        };
+    }
+    pull.return_panel = if again { over } else { s.panel.take() };
     let preview = preview_path(pull.kind, &pull.repo, pull.number);
     let files_prefix = {
         let repo: String = url::form_urlencoded::byte_serialize(pull.repo.as_bytes()).collect();
@@ -430,20 +455,14 @@ fn show(s: &mut State, mut pull: Pull) {
 }
 
 pub(crate) fn close(s: &mut State) {
-    clear_drafts(s);
-    s.panel = s
-        .connector_widgets
-        .pull
-        .take()
-        .and_then(|pull| pull.return_panel);
+    s.panel = put_away(s);
 }
 
 fn close_to_chat(s: &mut State) {
     if s.popouts.has_panel() && !s.fixture {
         crate::desktop::return_to_window();
     }
-    clear_drafts(s);
-    s.connector_widgets.pull = None;
+    put_away(s);
     s.panel = None;
 }
 
@@ -458,6 +477,10 @@ fn send_write(s: &mut State, write_kind: WriteKind, action: &str, body: Value) {
         return;
     }
     let path = write_path(pull.kind, action);
+    // Only one is out at a time: an answer that never came is not this one's.
+    for (kept, _) in &mut s.connector_widgets.pull_drafts {
+        kept.pending_write = None;
+    }
     if let Some(pull) = s.connector_widgets.pull.as_mut() {
         pull.pending_write = Some(write_kind);
         pull.write_error = None;
@@ -478,7 +501,23 @@ pub(super) fn wrote(s: &mut State, route_path: &str, reply: Result<Value, String
         .filter(|pull| super::slot(pull.kind) == slot)
         .and_then(|pull| pull.pending_write.take());
     let Some(write_kind) = pending else {
-        if reply.as_ref().is_ok_and(|value| value["ok"] == true) {
+        let drafts = &mut s.connector_widgets.pull_drafts;
+        if let Some(i) = drafts
+            .iter()
+            .position(|(kept, _)| kept.pending_write.is_some() && super::slot(kept.kind) == slot)
+        {
+            // Its card was put away since: answered as if it were open, then put away again with
+            // the words that are left.
+            let (kept, words) = drafts.remove(i);
+            let open = s.connector_widgets.pull.replace(kept);
+            let edits = std::mem::take(&mut s.edits);
+            s.edits
+                .extend(words.into_iter().map(|(key, words)| (key.into(), words)));
+            wrote(s, route_path, reply);
+            put_away(s);
+            s.connector_widgets.pull = open;
+            s.edits = edits;
+        } else if reply.as_ref().is_ok_and(|value| value["ok"] == true) {
             super::refresh_feed(s, kind);
         }
         return;
@@ -1309,7 +1348,6 @@ fn thread_card(
                     .as_ref()
                     .is_some_and(|(t, id)| t == &tid_toggle && *id == rid_val);
                 card.replying_thread = (!same).then(|| (tid_toggle.clone(), rid_val));
-                s.edits.remove(THREAD_REPLY_KEY);
             },
         ));
     }
@@ -1346,7 +1384,7 @@ fn thread_card(
             ("回复讨论", "写下回复内容…"),
             4,
             &draft,
-            blocked,
+            writing(s),
         );
         let buttons = row()
             .w_full()
@@ -1416,7 +1454,7 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         ("审阅意见", "写下评论或审阅意见…"),
         6,
         &draft,
-        blocked,
+        writing(s),
     );
 
     let comment_repo = repo.clone();
@@ -1737,7 +1775,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         ("行内批注", placeholder),
         5,
         &draft,
-        blocked,
+        writing(s),
     );
 
     let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
@@ -1753,11 +1791,11 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
             "批注发给 Bot",
             !s.ready,
             move |s| {
-                let note = s.edit(INLINE_BODY_KEY).text.trim().to_owned();
-                let prompt = if note.is_empty() {
-                    tr("请查看这段改动并给出建议或修改。")
-                } else {
-                    note
+                // The note goes to the chat with the lines.
+                let note = s.edits.remove(INLINE_BODY_KEY);
+                let prompt = match &note {
+                    Some(note) if !note.text.trim().is_empty() => note.text.trim().to_owned(),
+                    _ => tr("请查看这段改动并给出建议或修改。"),
                 };
                 handoff_to_bot(
                     s,
@@ -1767,6 +1805,10 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
                     quote_text.clone(),
                     prompt,
                 );
+                // Too long for the chat: the card is still open with it.
+                if let Some(note) = note.filter(|_| s.connector_widgets.pull.is_some()) {
+                    s.edits.insert(INLINE_BODY_KEY.into(), note);
+                }
             },
         ));
     }
@@ -1906,7 +1948,6 @@ fn diff_block(
                         side,
                         excerpt: diff::excerpt(&lines_arc, idx, 3, 2, false),
                     });
-                    s.edits.remove(INLINE_BODY_KEY);
                 });
         }
         let mut after = Vec::new();
@@ -3099,6 +3140,108 @@ mod tests {
         assert!(rt.state.panel_cache.contains_key(&feed_path));
         assert!(rt.state.panel_cache.contains_key(&detail));
         assert!(!rt.state.panel_cache.contains_key(&first_files));
+    }
+
+    #[test]
+    fn a_note_goes_along_to_another_line_and_comes_back_with_its_card() {
+        let number = 12;
+        let mut pull = Pull::new("github", "org/app".into(), number, false, true);
+        pull.tab = PullTab::Files;
+        pull.files_pages = 1;
+        let detail = path(&pull);
+        let files = files_path("github", "org/app", number, 1);
+        let answers = [
+            (
+                detail,
+                json!({"number": number, "state": "OPEN", "head_sha": "abc", "review_threads": [
+                    {"id": "a", "path": "a.rs", "line": 1, "comments": [{"id": 1, "body": "One"}]},
+                    {"id": "b", "path": "a.rs", "line": 2, "comments": [{"id": 2, "body": "Two"}]},
+                ]}),
+            ),
+            (
+                files,
+                json!({"files": [{"path": "a.rs", "status": "modified",
+                    "patch": "@@ -1,1 +1,2 @@\n-old\n+new\n+more"}]}),
+            ),
+        ];
+        let mut s = State {
+            developer: true,
+            ready: true,
+            ..State::default()
+        };
+        s.panel_cache.extend(answers.clone());
+        s.connector_widgets.pull = Some(pull);
+        s.panel = Some(CARD.into());
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| card(s, &crate::theme::kit(false)),
+            (720.0, 1200.0),
+            rune::Env::new(false, 1.0),
+        );
+        let press = |rt: &mut rune::Runtime<State>, key: &str| {
+            rt.settle_all();
+            rt.frame(0.0);
+            let found = rt.elements().into_iter().find_map(|e| {
+                let [x, y, w, h] = e.rect;
+                e.key
+                    .is_some_and(|k| k.starts_with(key))
+                    .then_some((x + w / 2.0, y + h / 2.0))
+            });
+            let (x, y) = found.unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        for (first, second, words) in [
+            (
+                "pull-diff-a.rs-RIGHT-1-",
+                "pull-diff-a.rs-RIGHT-2-",
+                INLINE_BODY_KEY,
+            ),
+            (
+                "pull-thread-reply-toggle-1",
+                "pull-thread-reply-toggle-2",
+                THREAD_REPLY_KEY,
+            ),
+        ] {
+            press(&mut rt, first);
+            rt.state
+                .edits
+                .insert(words.into(), rune::TextEdit::new("Why?"));
+            press(&mut rt, second);
+            assert_eq!(rt.state.edits[words].text, "Why?", "{words}");
+        }
+        let place = |s: &State| {
+            let pull = s.connector_widgets.pull.as_ref().unwrap();
+            let line = pull.inline_target.as_ref().map(|target| target.line);
+            let thread = pull.replying_thread.as_ref().map(|(_, id)| *id);
+            (pull.tab == PullTab::Files, line, thread)
+        };
+        assert_eq!(place(&rt.state), (true, Some(2), Some(2)));
+        rt.update(|s, _| {
+            close(s);
+            assert!(!s.edits.contains_key(INLINE_BODY_KEY));
+            show(
+                s,
+                Pull::new("github", "org/app".into(), number, false, true),
+            );
+            assert_eq!(s.edits[INLINE_BODY_KEY].text, "Why?");
+            assert_eq!(s.edits[THREAD_REPLY_KEY].text, "Why?");
+        });
+        assert_eq!(place(&rt.state), (true, Some(2), Some(2)));
+        // One of the two is sent and answered after the card went away: only the other is left.
+        rt.update(|s, _| {
+            send_write(s, WriteKind::ThreadReply, "comment", json!({}));
+            close(s);
+            super::super::answer(s, write_path("github", "comment"), Ok(json!({"ok": true})));
+            show(
+                s,
+                Pull::new("github", "org/app".into(), number, false, true),
+            );
+            assert_eq!(s.edits[INLINE_BODY_KEY].text, "Why?");
+            assert!(!s.edits.contains_key(THREAD_REPLY_KEY));
+        });
+        assert_eq!(place(&rt.state), (true, Some(2), None));
     }
 
     #[test]

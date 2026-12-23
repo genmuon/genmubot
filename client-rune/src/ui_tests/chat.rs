@@ -2086,3 +2086,287 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     rt.upd(|s| s.developer = true);
     assert!(rt.has("island-pane-gh"));
 }
+
+/// Every way a card with half-typed words can go away.
+const LEAVE: [(&str, fn(&mut Runtime<State>)); 5] = [
+    ("Escape", |rt| key_press(rt, Key::Escape)),
+    ("a click beside the card", |rt| tap(rt, 4.0, 430.0)),
+    ("another Bot", |rt| rt.upd(|s| sidebar::open_row(s, "beta"))),
+    ("the Market", |rt| {
+        rt.upd(|s| super::stage::open(s, super::stage::MARKET));
+        rt.upd(super::stage::close);
+    }),
+    ("the same entry", |_| {}),
+];
+
+#[test]
+fn a_review_half_written_is_there_when_its_pull_request_opens_again() {
+    use crate::view::connector_widget::{answer, pull};
+    let read = "/project-updates/pull?repo=genmuon%2Fgenmubot&number=701";
+    let mut rt = open_rt((1280.0, 1400.0), |s| {
+        fixtures::pull_card(s);
+        s.bots.push(json!({"id":"beta","name":"翻译"}));
+    });
+    settle_rt(&mut rt);
+    let detail = rt.state.panel_cache[read].clone();
+    let open = |rt: &mut Runtime<State>, number: u64| {
+        let pull = json!({"repo":"genmuon/genmubot","number":number,"private":true});
+        rt.upd(|s| assert!(pull::open(s, "fixture-github", &pull)));
+        rt.upd(|s| answer(s, read.into(), Ok(detail.clone())));
+        settle_rt(rt);
+    };
+    let words = |rt: &Runtime<State>| {
+        rt.state
+            .edits
+            .get("pull-review-body")
+            .map(|edit| edit.text.clone())
+            .filter(|words| !words.is_empty())
+    };
+    rt.tap_key("pull-review-input");
+    commit_ime(&mut rt, "先补测试");
+    for (how, leave) in LEAVE {
+        leave(&mut rt);
+        open(&mut rt, 701);
+        assert_eq!(words(&rt).as_deref(), Some("先补测试"), "{how}");
+        // Another pull request has a review of its own.
+        open(&mut rt, 700);
+        assert_eq!(words(&rt), None, "{how}");
+        open(&mut rt, 701);
+        assert_eq!(words(&rt).as_deref(), Some("先补测试"), "{how}");
+    }
+    // Put away while it is on its way: a refusal leaves the words, and what was taken is gone.
+    let comment = "/project-updates/pull/comment";
+    for (reply, left) in [
+        (Err("没有权限".to_owned()), Some("先补测试")),
+        (Ok(json!({"ok": true})), None),
+    ] {
+        rt.tap_key("pull-action-comment");
+        assert!(matches!(last_act(&rt), Some(Action::ConnectorWrite(path, _)) if path == comment));
+        open(&mut rt, 700);
+        rt.upd(|s| answer(s, comment.into(), reply));
+        assert_eq!(words(&rt), None);
+        open(&mut rt, 701);
+        assert_eq!(words(&rt).as_deref(), left);
+        assert_eq!(rt.shows("没有权限"), left.is_some());
+    }
+}
+
+#[test]
+fn a_notion_page_half_written_is_there_when_it_opens_again() {
+    use crate::view::connector_widget::{answer, notion};
+    let url = "https://www.notion.so/page";
+    let read = "/connector-widgets/notion/page?id=https%3A%2F%2Fwww.notion.so%2Fpage";
+    let save = "/connector-widgets/notion/page";
+    let mut rt = open_rt((1280.0, 860.0), |s| {
+        fixtures::notion_page(s);
+        s.bots.push(json!({"id":"beta","name":"翻译"}));
+    });
+    settle_rt(&mut rt);
+    let page = rt.state.panel_cache[read].clone();
+    let open = |rt: &mut Runtime<State>, page: &Value| {
+        rt.upd(|s| assert!(notion::open(s, "fixture-notion", url)));
+        rt.upd(|s| answer(s, read.into(), Ok(page.clone())));
+        settle_rt(rt);
+    };
+    let words = |rt: &Runtime<State>| {
+        let card = &rt.state.connector_widgets.notion;
+        let blocks = card.editing.as_ref()?;
+        let text = blocks.iter().map(|block| block.edit.text.as_str());
+        Some(text.collect::<Vec<_>>().join("\n"))
+    };
+    // A page only opened for editing is read again: nothing was typed in it.
+    rt.tap_key("notion-edit");
+    key_press(&mut rt, Key::Escape);
+    open(&mut rt, &page);
+    assert_eq!(words(&rt), None);
+
+    rt.tap_key("notion-edit");
+    rt.tap_key("notion-block-0");
+    commit_ime(&mut rt, "加一句");
+    let typed = words(&rt);
+    assert!(typed.as_ref().is_some_and(|text| text.contains("加一句")));
+    for (how, leave) in LEAVE {
+        leave(&mut rt);
+        rt.upd(|s| {
+            assert!(notion::open(
+                s,
+                "fixture-notion",
+                "https://www.notion.so/other"
+            ))
+        });
+        assert_eq!(words(&rt), None, "{how}");
+        open(&mut rt, &page);
+        assert_eq!(words(&rt), typed, "{how}");
+        assert!(rt.no("notion-changed-since"), "{how}");
+    }
+    // Saving replaces the whole page, so words that came to it since are not lost unseen.
+    let mut newer = page.clone();
+    newer["content"] = json!("另一台电脑写的");
+    open(&mut rt, &newer);
+    assert_eq!(words(&rt), typed);
+    assert!(rt.has("notion-changed-since"));
+    rt.tap_key("notion-cancel");
+    assert!(rt.no("notion-changed-since"));
+    key_press(&mut rt, Key::Escape);
+    open(&mut rt, &newer);
+    assert_eq!(words(&rt), None, "Cancel lets them go");
+
+    // A new page, begun and left.
+    let create = |rt: &mut Runtime<State>| {
+        rt.upd(|s| notion::create(s, "notion"));
+        settle_rt(rt);
+    };
+    let title = |rt: &Runtime<State>| {
+        let title = &rt.state.connector_widgets.notion.title;
+        title.as_ref().map(|title| title.text.clone())
+    };
+    create(&mut rt);
+    rt.tap_key("notion-title");
+    commit_ime(&mut rt, "计划");
+    for (how, leave) in LEAVE {
+        leave(&mut rt);
+        create(&mut rt);
+        assert_eq!(title(&rt).as_deref(), Some("计划"), "{how}");
+    }
+    // Another one begun while it is on its way: a refusal leaves it, and a saved one is gone.
+    for (reply, left) in [
+        (Err("没有权限".to_owned()), "计划"),
+        (Ok(json!({"url": "https://www.notion.so/new"})), ""),
+    ] {
+        rt.tap_key("notion-save");
+        create(&mut rt);
+        assert_eq!(title(&rt).as_deref(), Some(""));
+        rt.upd(|s| answer(s, save.into(), reply));
+        create(&mut rt);
+        assert_eq!(title(&rt).as_deref(), Some(left));
+        assert_eq!(rt.shows("没有权限"), !left.is_empty());
+    }
+    rt.tap_key("notion-title");
+    commit_ime(&mut rt, "不要了");
+    rt.tap_key("notion-cancel");
+    create(&mut rt);
+    assert_eq!(title(&rt).as_deref(), Some(""), "Cancel lets it go");
+}
+
+#[test]
+fn a_new_event_half_written_is_there_when_the_form_opens_again() {
+    use crate::view::connector_widget::{answer, calendar};
+    let events = "/connector-widgets/calendar/events";
+    let mut rt = open_rt((1280.0, 860.0), |s| {
+        fixtures::calendar_widget(s);
+        s.bots.push(json!({"id":"beta","name":"翻译"}));
+    });
+    let create = |rt: &mut Runtime<State>| {
+        rt.upd(|s| calendar::create(s, "calendar"));
+        settle_rt(rt);
+    };
+    create(&mut rt);
+    rt.tap_key("calendar-create-title");
+    commit_ime(&mut rt, "和小林对稿");
+    for (how, leave) in LEAVE {
+        leave(&mut rt);
+        // An event opened to be read in between.
+        rt.upd(|s| calendar::open(s, "calendar", &json!({"title":"站会"})));
+        settle_rt(&mut rt);
+        assert!(!rt.shows("和小林对稿"), "{how}");
+        create(&mut rt);
+        assert!(rt.shows("和小林对稿"), "{how}");
+    }
+    for (reply, left) in [
+        (Err("没有权限".to_owned()), true),
+        (Ok(json!({"error": "没有权限"})), true),
+        (Ok(json!({"id": "new"})), false),
+    ] {
+        rt.tap_key("calendar-create-submit");
+        assert!(matches!(last_act(&rt), Some(Action::ConnectorWrite(path, _)) if path == events));
+        create(&mut rt);
+        assert!(!rt.shows("和小林对稿"), "one on its way is not begun twice");
+        rt.upd(|s| answer(s, events.into(), reply));
+        create(&mut rt);
+        assert_eq!(rt.shows("和小林对稿"), left);
+        assert_eq!(rt.shows("没有权限"), left);
+    }
+    rt.tap_key("calendar-create-title");
+    commit_ime(&mut rt, "不要了");
+    rt.tap_key("calendar-create-cancel");
+    create(&mut rt);
+    assert!(!rt.shows("不要了"), "Cancel lets it go");
+}
+
+#[test]
+fn a_field_takes_every_word_while_something_else_is_saved_or_the_connection_is_lost() {
+    use crate::view::connector_widget as connector;
+    type Scene = (&'static str, fn(&mut State), fn(&State) -> String);
+    fn edit(s: &State, key: &str) -> String {
+        s.edits
+            .get(key)
+            .map_or_else(String::new, |edit| edit.text.clone())
+    }
+    let scenes: [Scene; 8] = [
+        ("field-new-bot-name", fixtures::new_bot, |s| {
+            edit(s, "new-bot-name")
+        }),
+        ("field-new-bot-purpose", fixtures::new_bot, |s| {
+            edit(s, "new-bot-purpose")
+        }),
+        (
+            "notion-title",
+            |s| {
+                fixtures::notion_widget(s);
+                connector::notion::create(s, "notion");
+            },
+            |s| {
+                let title = s.connector_widgets.notion.title.as_ref();
+                title.map_or_else(String::new, |title| title.text.clone())
+            },
+        ),
+        ("pull-review-input", fixtures::pull_card, |s| {
+            edit(s, "pull-review-body")
+        }),
+        ("mail-draft-to-fixture-mail", fixtures::mail_compose, |s| {
+            s.mail.drafts["fixture-mail"].to.text.clone()
+        }),
+        (
+            "mail-draft-subject-fixture-mail",
+            fixtures::mail_compose,
+            |s| s.mail.drafts["fixture-mail"].subject.text.clone(),
+        ),
+        (
+            "mail-draft-text-fixture-mail",
+            fixtures::mail_compose,
+            |s| s.mail.drafts["fixture-mail"].text.text.clone(),
+        ),
+        ("mail-search", fixtures::mail_inbox, |s| {
+            s.mail.boxes["fixture-mail"].search.text.clone()
+        }),
+    ];
+    for (field, scene, words) in scenes {
+        for (what, change) in [
+            (
+                "a change being saved",
+                (|s| s.busy = true) as fn(&mut State),
+            ),
+            ("no connection", |s| s.ready = false),
+            ("the mailbox reading itself again", |s| {
+                s.mail.in_flight = Some(1);
+                s.mail.in_flight_owner = Some("fixture-mail".into());
+                s.mail.busy = true;
+            }),
+        ] {
+            let mut rt = open_rt((1280.0, 860.0), scene);
+            settle_rt(&mut rt);
+            rt.tap_key(field);
+            commit_ime(&mut rt, "一");
+            let panel = rt.state.panel.clone();
+            rt.upd(change);
+            key_press(&mut rt, Key::Text(" ".into()));
+            commit_ime(&mut rt, "二");
+            let words = words(&rt.state);
+            assert!(
+                words.contains("一") && words.contains("二"),
+                "{field}, {what}: {words}"
+            );
+            assert_eq!(rt.state.panel, panel, "{field}, {what}");
+        }
+    }
+}

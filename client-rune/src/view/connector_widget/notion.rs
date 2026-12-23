@@ -24,6 +24,8 @@ pub(crate) struct Card {
     pub(crate) title: Option<TextEdit>,
     /// The existing page's title when editing began, to detect title changes.
     original_title: Option<String>,
+    /// Its text as Notion had it then.
+    original: String,
     /// Optional parent page ID/URL when creating a new page.
     parent_id: Option<String>,
     /// The page being edited, block by block.
@@ -38,6 +40,15 @@ pub(crate) struct Card {
 }
 
 impl Card {
+    /// Something was typed here that Notion does not have.
+    fn unsaved(&self) -> bool {
+        let title = self.title.as_ref().map_or("", |title| &title.text);
+        self.editing.as_deref().is_some_and(|blocks| {
+            title != self.original_title.as_deref().unwrap_or_default()
+                || blocks::markdown(blocks).trim_end() != self.original.trim_end()
+        })
+    }
+
     pub(super) fn has_active_preedit(&self) -> bool {
         self.title.as_ref().is_some_and(|t| t.preedit().is_some())
             || self.spare.preedit().is_some()
@@ -83,29 +94,51 @@ fn own(s: &State, id: &str) -> Option<&'static str> {
         .filter(|kind| super::app(kind) == "notion")
 }
 
+/// Takes the card away and keeps it if something typed in it was not saved.
+fn put_away(s: &mut State) {
+    let mut card = std::mem::take(&mut s.connector_widgets.notion);
+    if card.unsaved() {
+        card.deleting = false;
+        s.connector_widgets.notion_drafts.push(card);
+    }
+}
+
+/// The card put away with words for this page, or for a new one.
+fn kept(s: &mut State, kind: &str, url: Option<&str>) -> Option<Card> {
+    let saving = writing(s);
+    let drafts = &mut s.connector_widgets.notion_drafts;
+    // A new page on its way to Notion is not begun a second time.
+    let i = drafts.iter().position(|card| {
+        card.kind == kind && card.url.as_deref() == url && !(saving && card.sent && url.is_none())
+    })?;
+    Some(drafts.remove(i))
+}
+
 /// A row of the Notion widget was pressed: its page opens here. Any other row answers false.
 pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
     let Some(kind) = own(s, id).filter(|_| url.starts_with("https://")) else {
         return false;
     };
     s.panel_cache.remove(&path(kind, url));
-    s.connector_widgets.notion = Card {
+    put_away(s);
+    s.connector_widgets.notion = kept(s, kind, Some(url)).unwrap_or_else(|| Card {
         kind,
         url: Some(url.to_owned()),
         ..Card::default()
-    };
+    });
     crate::view::popout::show(s, CARD);
     super::read(s);
     true
 }
 
 pub(crate) fn create(s: &mut State, kind: &'static str) {
-    s.connector_widgets.notion = Card {
+    put_away(s);
+    s.connector_widgets.notion = kept(s, kind, None).unwrap_or_else(|| Card {
         kind,
         title: Some(TextEdit::new("")),
         editing: Some(vec![paragraph("")]),
         ..Card::default()
-    };
+    });
     crate::view::popout::show(s, CARD);
 }
 
@@ -118,7 +151,7 @@ pub(crate) fn close(s: &mut State) {
     if writing(s) {
         return;
     }
-    s.connector_widgets.notion = Card::default();
+    put_away(s);
     if s.panel.as_deref() == Some(CARD) {
         s.panel = None;
     }
@@ -141,6 +174,7 @@ pub(crate) fn edit(s: &mut State) {
     let card = &mut s.connector_widgets.notion;
     card.title = Some(TextEdit::new(&current_title));
     card.original_title = Some(current_title);
+    card.original = content;
     card.editing = Some(blocks);
     card.error = None;
 }
@@ -319,16 +353,20 @@ fn add_paragraph(s: &mut State) {
 
 fn cancel(s: &mut State) {
     let card = &mut s.connector_widgets.notion;
+    card.editing = None;
     if card.url.is_none() {
         return close(s);
     }
-    card.editing = None;
     card.title = None;
     card.original_title = None;
     card.error = None;
 }
 
 fn send(s: &mut State, path: &str, body: Value) {
+    // Only one is out at a time: an answer that never came is not this one's.
+    for card in &mut s.connector_widgets.notion_drafts {
+        card.sent = false;
+    }
     let card = &mut s.connector_widgets.notion;
     card.sent = true;
     card.error = None;
@@ -433,10 +471,21 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let (slot, path) = super::route(path);
     let widget = ["notion", "team-notion"][slot];
     let card = &mut s.connector_widgets.notion;
-    // Closed, or another page opened, since: only the widget hears of it.
+    // Another page was opened since: the widget hears of it, and a card kept for its words lets
+    // them go when they are saved.
     if !card.sent {
-        if reply.is_ok() {
-            super::refresh(s, widget);
+        let drafts = &mut s.connector_widgets.notion_drafts;
+        match reply {
+            Ok(_) => {
+                drafts.retain(|card| !card.sent);
+                super::refresh(s, widget);
+            }
+            Err(error) => {
+                if let Some(card) = drafts.iter_mut().find(|card| card.sent) {
+                    card.sent = false;
+                    card.error = Some(error);
+                }
+            }
         }
         return;
     }
@@ -462,7 +511,10 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
                     ..Card::default()
                 }
             }
-            None => close(s),
+            None => {
+                card.editing = None;
+                close(s)
+            }
         }
     } else {
         card.editing = None;
@@ -590,7 +642,7 @@ fn writer(s: &State, k: &Kit) -> El {
                     .label(tr("标题"))
                     .placeholder(tr("标题"))
                     .width(None)
-                    .disabled(blocked)
+                    .disabled(writing(s))
                     .on_edit(|s: &mut State| {
                         let card = &mut s.connector_widgets.notion;
                         card.title.get_or_insert_default()
@@ -856,6 +908,13 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(10.0);
     if let Some(error) = &card.error {
         content = content.child(notice::danger(k, error));
+    }
+    // Words kept from before: a save replaces the whole page.
+    if !viewing && page.is_some_and(|page| page["content"] != card.original) {
+        content = content.child(
+            notice::caution(k, tr("这个页面在 Notion 里又改过，保存会覆盖那些改动。"))
+                .key("notion-changed-since"),
+        );
     }
     if viewing
         && let Some(page) = page

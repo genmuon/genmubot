@@ -3163,6 +3163,7 @@
     "这个资料目录由 Genmubot 的账号切换管理，请正常打开应用后切换账号。": "Ten folder profilu jest zarządzany przez przełącznik kont Genmubot. Otwórz aplikację normalnie, a potem przełącz konta.",
     "这个邮箱已退出登录或换了账号，请重新打开邮件。": "Ta skrzynka się wylogowała lub zmieniła konto. Otwórz e-mail ponownie.",
     "这个链接无法安全打开。": "Tego linku nie można bezpiecznie otworzyć.",
+    "这个页面在 Notion 里又改过，保存会覆盖那些改动。": "Ta strona została w międzyczasie zmieniona w Notion. Zapisanie nadpisze te zmiany.",
     "这个页面尚未接通。": "Ta strona nie jest jeszcze połączona.",
     "这份文件不能在这里编辑": "Tego pliku nie można tutaj edytować",
     "这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。": "Ten szkic należy do innego konta pocztowego. Zostanie wysłany z bieżącego konta dopiero po Twoim potwierdzeniu.",
