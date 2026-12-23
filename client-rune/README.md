@@ -81,6 +81,9 @@ screens that differ are brought over as they are next changed.
 - An input has one label. The line under it is for an error only.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
   share bars nobody can act on. A badge marks an exception, never the normal state.
+- Words never stand on the page's or a panel's own background: figures, facts and sections go on
+  a card, with the section's heading as the card's first row. A window's title, a list to pick
+  from and the time under a message are the exceptions.
 - Borders are few and never nested. No coloured left edge, no decorative icon, and no
   `icons::SPARKLES` for AI, skills or memory.
 - A row that opens something is pressable across its full width and looks so before hover.

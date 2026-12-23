@@ -49,9 +49,8 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-recent", "近期交互", items.len());
-    let section = col().gap(4.).child(head);
     if !open {
-        return Some((section, 24.));
+        return Some((group(k, "chat-side-recent", head, None), 32.));
     }
     let show_source = items.iter().any(|item| {
         s.normalize_bot_thread(bot, item.str_nonempty("thread")) != s.thread.as_deref()
@@ -59,7 +58,8 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
     let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
     let mut rows = Vec::with_capacity(items.len());
-    let mut total = (24. * scale).ceil() + 4. + (items.len() - 1) as f32; // heading, gap and hairlines
+    // The heading, the gaps and the card's inset below.
+    let mut total = (32. * scale).ceil() + ROW_INSET + ROW_GAP * (items.len() - 1) as f32;
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
@@ -130,16 +130,17 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         let button = crate::view::icon_key::keeps_typing(row(), crate::view::quota::PHONE)
             .w_full()
             .min_w(0.)
-            .px(10.)
+            .px(6.)
             .min_h(height)
-            .gap(8.)
+            .gap(6.)
+            .radius(crate::theme::radius::MD)
             .center_y()
             .key(format!("chat-side-card-{entry_id}-{ordinal}"))
             .role("button")
             .focusable(true)
             .disabled(!s.ready || s.busy)
             .label(label)
-            .child(rune::icon(&icons::GRID2_X2, 15.).color(k.c.text_muted))
+            .child(rune::icon(&icons::GRID2_X2, 16.).color(k.c.text_muted))
             .child(name.grow(1.).min_w(0.))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 jump_to_entry(s, tx, &hit, Some(ordinal));
@@ -147,26 +148,19 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         let pin_action = (s.thread.as_deref() == thread)
             .then(|| crate::view::widget::answers::recent_pin_key(s, k, entry_id, ordinal))
             .flatten();
-        let line = list_row::boxed(k, button);
+        let line = list_row::states(k, button, false);
         rows.push(if let Some(pin) = pin_action {
             row()
                 .w_full()
                 .min_w(0.)
                 .center_y()
                 .gap(4.)
-                .pr(6.)
                 .child(line.grow(1.).min_w(0.))
                 .child(pin)
         } else {
             line
         });
     }
-    Some((
-        section.child(
-            crate::view::panels::list(k, rows)
-                .role("list")
-                .clip_rounded(crate::theme::radius::MD),
-        ),
-        total,
-    ))
+    let rows = col().w_full().gap(ROW_GAP).role("list").children(rows);
+    Some((group(k, "chat-side-recent", head, Some(rows)), total))
 }

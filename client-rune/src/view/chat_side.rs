@@ -10,6 +10,11 @@ pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
 const PANEL_PAD: f32 = 8.0;
 const BODY_PAD: f32 = 4.0;
+/// Each section is one card; its rows stand close, `ROW_INSET` in from the card's edge.
+const SECTION_GAP: f32 = 8.0;
+const TURN_GAP: f32 = 8.0;
+const ROW_INSET: f32 = 4.0;
+const ROW_GAP: f32 = 2.0;
 const MIN_WIDTH: f32 = 280.0;
 const MAX_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 240.0;
@@ -447,14 +452,8 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = fold(s, k, "chat-side-plan", tr("任务过程"), el(), true);
-    let mut body = col()
-        .key("chat-side-activity")
-        .w_full()
-        .min_w(0.)
-        .gap(4.)
-        .child(head);
     if !open {
-        return Some(body);
+        return Some(group(k, "chat-side-activity", head, None));
     }
     let index = timeline::TimelineIndex::cached(s);
     let tasks = task_rows(s, &index);
@@ -462,13 +461,11 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
     let limit = s.thinking.len().max(3);
     let history_expanded = s.edits.contains_key("chat-side-history-folded");
     let mut questions = std::collections::HashMap::new();
-    if tasks.len() > 1 {
-        for q in &s.messages {
-            if q["role"] == "user"
-                && let Some(task) = q.str_nonempty("task_id")
-            {
-                questions.insert(task, q.str_nonempty("text"));
-            }
+    for q in &s.messages {
+        if q["role"] == "user"
+            && let Some(task) = q.str_nonempty("task_id")
+        {
+            questions.insert(task, q.str_nonempty("text"));
         }
     }
     let mut recent = Vec::new();
@@ -478,7 +475,6 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         let Some(task_id) = m["task_id"].as_str() else {
             continue;
         };
-        let summary = conversation::task_summary_indexed(s, m, k, index.changes(s, &m["task_id"]));
         let title = |words: String| {
             text(words)
                 .font(font(k, 12., 600.))
@@ -487,37 +483,37 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
                 .truncate()
         };
         let mut name = member(s, m);
-        let checklist = steps::Checklist::read(s, m).map(|list| {
-            let words = name.take().unwrap_or_else(|| tr("任务清单"));
-            list.render(s, k, title(words))
-        });
-        if summary.is_none() && checklist.is_none() {
+        let question = questions.get(task_id).copied().flatten();
+        // A list at work stands on its own lines; a settled one is a key among the turn's facts.
+        let (at_work, settled) = steps::Checklist::read(s, m)
+            .map(|list| {
+                list.render(s, k, question.is_some(), || {
+                    title(name.take().unwrap_or_else(|| tr("任务清单")))
+                })
+            })
+            .unwrap_or_default();
+        let summary = conversation::task_summary_indexed(
+            s,
+            m,
+            k,
+            index.changes(s, &m["task_id"]),
+            question,
+            settled,
+        );
+        if summary.is_none() && at_work.is_none() {
             continue;
         }
         if !history_expanded && recent.len() == limit {
             has_more = true;
             break;
         }
-        let mut row = col()
+        let item = col()
             .key(format!("chat-side-task-{task_id}"))
             .w_full()
             .min_w(0.)
-            .px(8.)
-            .py(5.)
-            .gap(4.);
-        if let Some(&Some(question)) = questions.get(task_id) {
-            row = row.child(
-                text(question)
-                    .font(font(k, 13., 500.))
-                    .color(k.c.text_base)
-                    .max_lines(1)
-                    .truncate(),
-            );
-        }
-        let item = row
-            .children(name.map(title))
-            .children(checklist)
-            .children(summary);
+            .children(name.map(|name| title(name).px(6.)))
+            .children(summary)
+            .children(at_work.map(|list| list.px(6.)));
         if recent.len() < limit {
             recent.push(item);
         } else {
@@ -527,15 +523,22 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
     if recent.is_empty() {
         return None;
     }
-    body = body.child(panels::list(k, recent));
+    // Turns are told apart by the space between them, not by lines.
+    let turns = |turns: Vec<El>| col().w_full().min_w(0.).gap(TURN_GAP).children(turns);
+    let mut body = col().w_full().min_w(0.).gap(4.).child(turns(recent));
     if has_more || !older.is_empty() {
-        let (more, expanded) = fold(s, k, "chat-side-history", tr("查看全部"), el(), false);
-        body = body.child(more);
-        if expanded && !older.is_empty() {
-            body = body.child(panels::list(k, older));
+        let more =
+            super::quiet_disclosure(k, "chat-side-history", tr("查看全部"), history_expanded)
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.toggle_edit_flag("chat-side-history-folded");
+                    tx.instant();
+                });
+        body = body.child(row().pt(TURN_GAP - 4.).child(more));
+        if history_expanded {
+            body = body.child(turns(older));
         }
     }
-    Some(body)
+    Some(group(k, "chat-side-activity", head, Some(body)))
 }
 
 /// The files of this chat, newest first, each once.
@@ -668,6 +671,18 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
     })
 }
 
+/// A picture or download named by its checksum keeps its start and its kind.
+fn short_name(name: &str) -> Cow<'_, str> {
+    match name.rsplit_once('.') {
+        Some((stem, kind))
+            if stem.len() >= 24 && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+        {
+            Cow::Owned(format!("{}…{kind}", &stem[..8]))
+        }
+        _ => Cow::Borrowed(name),
+    }
+}
+
 fn named(
     k: &Kit,
     key: String,
@@ -679,6 +694,7 @@ fn named(
         .key(key)
         .role("button")
         .label(format!("{} {name}", tr("打开")))
+        .help(name.clone())
         .focusable(true)
         .h(28.0)
         .px(6.0)
@@ -693,9 +709,9 @@ fn named(
             false,
         ))
         .child(
-            text(name)
+            text(short_name(&name))
                 .font(font(k, 13.0, 400.0))
-                .color(k.c.text_accent)
+                .color(k.c.text_base)
                 .min_w(0.0)
                 .max_lines(1)
                 .truncate()
@@ -851,9 +867,8 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-bookmarks", "收藏列表", valid.len());
-    let section = col().gap(4.).child(head);
     if !open {
-        return Some(section);
+        return Some(group(k, "chat-side-bookmarks", head, None));
     }
     let disabled = !s.ready || s.busy;
     let mut rows = Vec::with_capacity(valid.len());
@@ -884,7 +899,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .label(preview.clone())
                 .focusable(true)
                 .disabled(disabled)
-                .h(32.0)
+                .h(28.0)
                 .px(6.0)
                 .gap(6.0)
                 .center_y()
@@ -893,7 +908,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .radius(crate::theme::radius::MD)
                 .child(super::icons::hover_glyph(
                     &icons::BOOKMARK,
-                    14.0,
+                    16.0,
                     1.8,
                     [k.c.text_muted, k.c.text_accent],
                     false,
@@ -929,7 +944,6 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
         );
         rows.push(
             row()
-                .px(4.)
                 .w_full()
                 .gap(2.0)
                 .center_y()
@@ -937,7 +951,8 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .child(remove_btn),
         );
     }
-    Some(section.child(super::panels::list(k, rows)))
+    let rows = col().w_full().gap(ROW_GAP).children(rows);
+    Some(group(k, "chat-side-bookmarks", head, Some(rows)))
 }
 
 fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (El, bool) {
@@ -950,40 +965,36 @@ fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (E
 /// What the phone's drawer has around the conversations: above them what waits on the person,
 /// below them what the open one did and holds.
 pub(super) fn drawer_sections(s: &State, k: &Kit) -> [Option<El>; 2] {
-    let waiting = waiting_section(s, k).map(|section| {
-        col()
-            .px(10.0)
-            .pt(10.0)
-            .gap(8.0)
-            .child(section)
-            .child(crate::theme::hairline(k))
-    });
+    let waiting = waiting_section(s, k).map(|section| col().px(10.0).py(10.0).child(section));
     let held: Vec<_> = [activity(s, k), bookmarks_section(s, k), files_section(s, k)]
         .into_iter()
         .flatten()
         .collect();
-    let held = (!held.is_empty()).then(|| col().px(10.0).pb(10.0).gap(4.0).children(held));
+    let held = (!held.is_empty()).then(|| col().px(10.0).pb(10.0).gap(SECTION_GAP).children(held));
     [waiting, held]
 }
 
-/// What waits on the person.
+/// What waits on the person, in the card's waiting outline.
 fn waiting_section(s: &State, k: &Kit) -> Option<El> {
     let waiting = waiting_entries(s);
     if waiting.is_empty() {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
-    let section = col().gap(4.0).child(head);
+    // The card clips its rows, so the outline goes round it on a frame of its own.
+    let awaiting = |card: El| {
+        super::action_card::awaiting(k, col().radius(crate::theme::radius::MD).child(card))
+    };
+    let card = group(k, "chat-side-waiting", head, None);
     if !open {
-        return Some(section);
+        return Some(awaiting(card));
     }
     let rows = waiting
         .into_iter()
         .enumerate()
         .map(|(i, (index, what))| ask(s, k, i, index, what))
         .collect();
-    let list = super::panels::list(k, rows).clip_rounded(crate::theme::radius::MD);
-    Some(section.child(list))
+    Some(awaiting(super::panels::list_rows(k, card, rows)))
 }
 
 /// The files of this chat and the documents it links to.
@@ -994,22 +1005,20 @@ fn files_section(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-files", "文件", total);
-    let mut section = col().gap(4.0).child(head);
     if !open {
-        return Some(section);
+        return Some(group(k, "chat-side-files", head, None));
     }
-    for item in files {
-        section = section.child(attachment(s, k, item, "chat-side-file"));
-    }
-    for path in documents {
-        section = section.child(document(k, path));
-    }
-    Some(section)
+    let files = files
+        .into_iter()
+        .map(|item| attachment(s, k, item, "chat-side-file"));
+    let documents = documents.into_iter().map(|path| document(k, path));
+    let rows = col().w_full().gap(ROW_GAP).children(files.chain(documents));
+    Some(group(k, "chat-side-files", head, Some(rows)))
 }
 
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
-    let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
+    let mut body = col().key("chat-side-body").gap(SECTION_GAP).min_h(0.0);
     let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
@@ -1041,18 +1050,22 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
                 .color(k.c.text_muted)
                 .a11y_hidden(),
         );
-        body = body.child(avatars);
+        body = body.child(crate::theme::card(k).child(avatars));
     } else if settings.is_none()
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
     {
         has_sections = true;
-        body = body.child(picker.mb(8.0));
+        body = body.child(
+            crate::theme::card(k)
+                .clip_rounded(crate::theme::radius::MD)
+                .child(picker),
+        );
     }
     if let Some(bot) = settings {
         has_sections = true;
         body = body
             .instant_changes()
-            .child(super::bot_details::side_home(s, k, bot).pb(6.0));
+            .child(super::bot_details::side_home(s, k, bot));
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
@@ -1094,36 +1107,65 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     body
 }
 
+/// A section: one card, its heading the first row, so no words stand on the panel's own glass.
+fn group(k: &Kit, key: &str, head: El, rows: Option<El>) -> El {
+    crate::theme::card(k)
+        .key(format!("{key}-section"))
+        .min_w(0.0)
+        .clip_rounded(crate::theme::radius::MD)
+        .child(head)
+        .children(rows.map(|rows| rows.px(ROW_INSET).pb(ROW_INSET)))
+}
+
 /// A section's heading that folds it away, and whether it is open.
 fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: bool) -> (El, bool) {
+    let words = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(title.clone())
+                .role("heading")
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_weak)
+                .min_w(0.0)
+                .grow(1.0)
+                .max_lines(1)
+                .truncate(),
+        )
+        .child(extra);
+    fold_with(s, k, key, title, words, default_open)
+}
+
+/// `fold` with the heading's words drawn by the caller; `label` is what a screen reader says.
+fn fold_with(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: String,
+    words: El,
+    default_open: bool,
+) -> (El, bool) {
     let folded = format!("{key}-folded");
     let open = default_open != s.edits.contains_key(&folded);
-    let head = super::panels::heading_text(
-        k,
-        title.clone(),
-        Some(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(extra)
-                .child(disclosure_chevron(k, open)),
-        ),
-    );
-    let head = super::icon_key::keeps_typing(head, super::quota::PHONE)
+    let head = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key.to_owned())
         .role("button")
-        .label(title)
+        .label(label)
         .expanded(open)
         .focusable(true)
-        .px(6.0)
-        .radius(crate::theme::radius::XS)
-        .hover(crate::theme::hover_fill(k))
-        .focus_halo(k, crate::theme::radius::XS)
+        .w_full()
+        .min_w(0.0)
+        .min_h(32.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(words.min_w(0.0).grow(1.0))
+        .child(disclosure_chevron(k, open))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.toggle_edit_flag(&folded);
             tx.instant();
         });
-    (head, open)
+    (super::list_row::boxed(k, head), open)
 }
 
 fn context_category_color(k: &Kit, key: super::conversation::ContextCategoryKey) -> rune::Color {
@@ -1251,7 +1293,6 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
             })
         })
         .flatten();
-    let divider = || el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden();
     let line = |key: &str, name: String, value: String| {
         row()
             .key(key)
@@ -1280,7 +1321,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
             .w_full()
             .min_w(0.)
             .min_h(28.)
-            .px(3.)
+            .px(6.)
             .key(key)
             .gap(6.0)
             .center_y()
@@ -1331,7 +1372,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 false,
             );
             if cat.items.is_empty() {
-                list = list.child(head.pr(23.));
+                list = list.child(head.pr(26.));
                 continue;
             }
             let toggle_key = format!("chat-side-context-open-{section_id}");
@@ -1362,7 +1403,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .w_full()
                     .min_w(0.0)
                     .pl(20.0)
-                    .pr(4.0)
+                    .pr(6.0)
                     .pb(4.0)
                     .gap(4.0);
                 for (idx, item) in cat.items.iter().enumerate() {
@@ -1415,7 +1456,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     free,
                     true,
                 )
-                .pr(23.),
+                .pr(26.),
             );
         }
         list
@@ -1503,61 +1544,59 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     } else {
         (compacted_note, None)
     };
-    let footer = col()
+    // The key stands with the figure it lowers, on the card's shelf.
+    let shelf = super::action_card::shelf(k)
         .key("chat-side-context-footer")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
         .child(
-            row()
-                .w_full()
+            col()
+                .grow(1.0)
                 .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(beside.unwrap_or_else(|| el().grow(1.0).a11y_hidden()))
-                .child(summarize),
+                .gap(2.0)
+                .children(beside.map(|words| row().child(words)))
+                .children(below)
+                .children(disabled_hint.map(|hint| {
+                    text(hint)
+                        .key("chat-side-context-hint")
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(2)
+                })),
         )
-        .children(below)
-        .children(disabled_hint.map(|hint| {
-            text(hint)
-                .key("chat-side-context-hint")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .max_lines(2)
-        }));
+        .child(summarize);
 
-    let mut body = col()
-        .key("chat-side-context")
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .pt(4.0)
-        .child(context_totals(k, headline, amount))
-        .children(
-            meter
-                .max_tokens
-                .zip(meter.pct)
-                .map(|(max, pct)| context_stacked_bar(k, meter, max, pct, ink, s.developer)),
-        )
-        .children(meter.max_tokens.is_none().then(|| {
-            text(tr("还不知道这个模型的上下文上限，先按对话轮数显示。"))
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-        }));
-
-    if let Some(breakdown) = breakdown_section {
-        body = body.child(breakdown);
-    } else if !meter.breakdown.is_empty() {
-        body = body.child(
-            super::text_link(
-                k,
-                "chat-side-context-enable-dev",
-                &tr("开启开发者模式"),
-                |s: &mut State| s.developer = true,
+    let used =
+        crate::theme::card(k)
+            .key("chat-side-context-used-section")
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .child(context_totals(k, headline, amount))
+                    .children(meter.max_tokens.zip(meter.pct).map(|(max, pct)| {
+                        context_stacked_bar(k, meter, max, pct, ink, s.developer)
+                    }))
+                    .children(meter.max_tokens.is_none().then(|| {
+                        text(tr("还不知道这个模型的上下文上限，先按对话轮数显示。"))
+                            .font(font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                    }))
+                    .children(
+                        (breakdown_section.is_none() && !meter.breakdown.is_empty()).then(|| {
+                            super::text_link(
+                                k,
+                                "chat-side-context-enable-dev",
+                                &tr("开启开发者模式"),
+                                |s: &mut State| s.developer = true,
+                            )
+                            .self_start()
+                        }),
+                    ),
             )
-            .self_start(),
-        );
-    }
+            .child(crate::theme::hairline(k))
+            .child(shelf);
     // What runs paid by the call cost, with the usage page's wording: paid tokens no price is
     // known for are counted apart, never shown as free.
     let unpriced = format_context_tokens(meter.api_unpriced);
@@ -1582,50 +1621,47 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 .color(k.c.text_weak)
             }))
     });
-    body.child(divider())
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(line(
-                    "chat-side-context-turns",
-                    tr("对话轮数"),
-                    meter.turns.to_string(),
-                ))
-                .children(
-                    meter
-                        .model
-                        .clone()
-                        .map(|model| line("chat-side-context-model", tr("当前模型"), model)),
-                )
-                .children((meter.spend_tokens > 0).then(|| {
-                    line(
-                        "chat-side-context-tokens",
-                        tr("Token 合计"),
-                        format_context_tokens(meter.spend_tokens),
-                    )
-                }))
-                .children(paid),
-        )
-        .child(divider())
-        .child(footer)
+    // The turns are in the headline when no limit is known, and the model is on the composer.
+    let spent = (meter.spend_tokens > 0 || paid.is_some()).then(|| {
+        crate::theme::card(k)
+            .key("chat-side-context-spent-section")
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .children((meter.spend_tokens > 0).then(|| {
+                        line(
+                            "chat-side-context-tokens",
+                            tr("Token 合计"),
+                            format_context_tokens(meter.spend_tokens),
+                        )
+                    }))
+                    .children(paid),
+            )
+    });
+    col()
+        .key("chat-side-context")
+        .w_full()
+        .min_w(0.0)
+        .gap(SECTION_GAP)
+        .child(used)
+        .children(breakdown_section.map(|list| {
+            crate::theme::card(k)
+                .key("chat-side-context-parts-section")
+                .child(list.padding(ROW_INSET))
+        }))
+        .children(spent)
 }
 
+/// The Code tab: each turn that changed something is a card headed by what was asked, its
+/// files inside and the keys that undo them on its shelf.
 fn changes_body(s: &State, k: &Kit) -> El {
     let mut turns = super::changes::side_turns(s).peekable();
     if turns.peek().is_none() {
-        return col()
-            .key("chat-side-changes-empty")
-            .w_full()
-            .py(32.0)
-            .px(12.0)
-            .center()
-            .child(
-                text(tr("本对话还没有代码改动"))
-                    .font(font(k, 13.0, 400.0))
-                    .color(k.c.text_muted),
-            );
+        return super::empty_note(k, "本对话还没有代码改动").key("chat-side-changes-empty");
     }
     let mut prompts = std::collections::HashMap::new();
     for m in &s.messages {
@@ -1636,7 +1672,11 @@ fn changes_body(s: &State, k: &Kit) -> El {
             prompts.entry(task).or_insert(m);
         }
     }
-    let mut body = col().key("chat-side-changes").w_full().min_w(0.0).gap(10.0);
+    let mut body = col()
+        .key("chat-side-changes")
+        .w_full()
+        .min_w(0.0)
+        .gap(SECTION_GAP);
     for (m, key, latest) in turns {
         let task = m["task_id"].as_str().unwrap_or_default();
         let count = m["file_count"]
@@ -1650,41 +1690,43 @@ fn changes_body(s: &State, k: &Kit) -> El {
         let prompt = prompts.get(task).copied();
         let snippet = super::changes::turn_prompt_snippet(prompt);
         let rel_time = super::changes::turn_relative_time(m, prompt);
-        let (header, opened) = fold(s, k, &key, heading, super::changes::total(k, m), latest);
-        let mut card = col().w_full().min_w(0.0).gap(4.0).child(header);
-        if snippet.is_some() || rel_time.is_some() {
-            let mut meta = row()
-                .key(format!("{key}-meta"))
-                .w_full()
-                .min_w(0.0)
-                .px(6.0)
-                .gap(8.0)
-                .center_y();
-            if let Some(snippet) = snippet {
-                meta = meta.child(
-                    text(snippet)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_weak)
-                        .max_lines(1)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                );
-            }
-            if let Some(rel_time) = rel_time {
-                meta = meta.child(
-                    text(rel_time)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1),
-                );
-            }
-            card = card.child(meta);
-        }
-        if opened {
-            card = card.child(super::changes::side_list(s, m, k).px(2.0));
-        }
-        body = body.child(card);
+        let label = match &snippet {
+            Some(snippet) => format!("{snippet}, {heading}"),
+            None => heading.clone(),
+        };
+        // The files stand in the card and their number in its label: the head has room for when.
+        let title = snippet.unwrap_or(heading);
+        let words = row()
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(title)
+                    .role("heading")
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .children(rel_time.map(|when| {
+                text(when)
+                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+            }))
+            .child(super::changes::total(k, m));
+        let (header, opened) = fold_with(s, k, &key, label, words, latest);
+        let (files, keys) = opened.then(|| super::changes::side_list(s, m, k)).unzip();
+        body = body.child(
+            group(k, &key, header, files).children(keys.flatten().map(|keys| {
+                col()
+                    .w_full()
+                    .child(crate::theme::hairline(k))
+                    .child(super::action_card::shelf(k).child(keys))
+            })),
+        );
     }
     body
 }
@@ -2077,7 +2119,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                         .sequence(super::motion::side_arrival(
                             active_tab == ChatSideTab::Overview,
                         ))
-                        .child(body.px(BODY_PAD).pb(12.0)),
+                        .child(body.px(BODY_PAD).pb(BODY_PAD)),
                 );
             let inner = inner.shrink();
             match pulled {
@@ -2155,6 +2197,19 @@ mod tests {
             task_rows(&s, &timeline::TimelineIndex::cached(&s))[0]["task_id"],
             "t2"
         );
+    }
+
+    #[test]
+    fn a_file_named_by_its_checksum_shows_its_start_and_kind() {
+        let hash = "ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png";
+        assert_eq!(short_name(hash), "ebec4a2b…png");
+        for name in [
+            "image.png",
+            "deadbeef.txt",
+            "2026-12-23-weekly-server-report.pdf",
+        ] {
+            assert_eq!(short_name(name), name);
+        }
     }
 
     #[test]
@@ -2772,12 +2827,12 @@ mod tests {
         // While already in the default private thread (`s.thread == None`), cards from `u-alice-b1`
         // should not add a redundant source subtitle row.
         let (_, compact_h) = recent::section(&s, &k).expect("recent cards rendered");
-        assert_eq!(compact_h, 24. + 4. + 32.);
+        assert_eq!(compact_h, 32. + 4. + 32.);
 
         // When viewing `:shared`, the card resolves the normalized `(None, None)` choice title.
         s.thread = Some(crate::composition::SHARED_CHAT_THREAD.into());
         let (_, with_source_h) = recent::section(&s, &k).expect("recent cards with source");
-        assert_eq!(with_source_h, 24. + 4. + 40.);
+        assert_eq!(with_source_h, 32. + 4. + 40.);
         s.thread = None;
 
         let mut rt = Runtime::new(

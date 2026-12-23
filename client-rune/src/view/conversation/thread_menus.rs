@@ -934,7 +934,7 @@ pub(super) fn open_conversation(
     )
 }
 
-/// The selector belongs to the selected Bot's overview, immediately below its identity.
+/// The selector belongs to the selected Bot's overview, a row of its card below its identity.
 pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     let id = bot["id"]
         .as_str()
@@ -972,13 +972,23 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
         .w_full()
         .min_w(0.0)
         .help(format!("{label}\n{context}"));
-    let picker = super::select_trigger(
+    let open = s.panel.as_deref() == Some(THREAD_MENU);
+    let picker = crate::view::list_row::boxed(
         k,
-        field.label(label).a11y_value(context),
-        value,
-        s.panel.as_deref() == Some(THREAD_MENU),
-        false,
-        |s| open_panel(s, THREAD_MENU, None),
+        field
+            .label(label)
+            .a11y_value(context)
+            .role("combobox")
+            .expanded(open)
+            .focusable(true)
+            .h(36.0)
+            .pl(12.0)
+            .pr(10.0)
+            .gap(6.0)
+            .center_y()
+            .child(value.grow(1.0).min_w(0.0))
+            .child(crate::view::menu_chevron(open, 14.0).color(k.c.text_weak))
+            .on_press(|s: &mut State| open_panel(s, THREAD_MENU, None)),
     );
     Some(goes_on_typing(s, picker))
 }

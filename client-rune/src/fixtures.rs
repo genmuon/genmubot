@@ -460,6 +460,123 @@ pub fn recent_cards(s: &mut State) {
     s.panel_cache.insert(path, cards);
 }
 
+/// Developer turns in the conversation overview: steps, changed files, a checklist and files.
+pub fn chat_side_turns(s: &mut State) {
+    chat_dev_corner(s);
+    s.chat_side = true;
+    if s.chat_side_tab == crate::model::ChatSideTab::Terminal {
+        let bot = s.selected.clone().unwrap_or_default();
+        panels::screen::show_bot_docked(s, &bot);
+        shell(s);
+    }
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let steps = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"kind":"command","text":format!("docker ps {i}"),"status":"done"}))
+            .collect()
+    };
+    let file = |name: &str, added: i64, removed: i64| {
+        json!({"path":name,"added":added,"removed":removed,
+            "diff":"@@ -1 +1,2 @@\n-old\n+new\n+line\n"})
+    };
+    let plan: Vec<_> = (0..5)
+        .map(|_| {
+            json!([
+                t("核对服务", "Check services", "サービスを確認"),
+                "completed",
+                6,
+                []
+            ])
+        })
+        .collect();
+    let turn = |id: i64, ask: &str, reply: &str, secs: u64, ran: usize, files: Value| {
+        let task = format!("turn-{id}");
+        [
+            json!({"id":id,"entry":id,"role":"user","text":ask,"task_id":task,"created_at":"2026-12-23T05:16:00Z"}),
+            json!({"id":id+1,"entry":id+1,"role":"assistant","text":reply,"task_id":task,"created_at":"2026-12-23T05:17:00Z",
+                "activity":{"elapsed_secs":secs,"finished":true},"run_steps":steps(ran)}),
+            json!({"id":id+2,"role":"changes","task_id":task,"files":files}),
+        ]
+    };
+    let mut messages = Vec::new();
+    messages.extend(turn(
+        1,
+        t(
+            "整理部署文档",
+            "Tidy the deployment notes",
+            "デプロイ手順を整理",
+        ),
+        t("整理好了。", "Done.", "整理しました。"),
+        95,
+        6,
+        json!([file("docs/deploy.md", 12, 4)]),
+    ));
+    messages.extend(turn(
+        11,
+        t("收尾", "Wrap up", "仕上げ"),
+        t("都收好了。", "All wrapped up.", "完了しました。"),
+        168,
+        12,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    messages[4]["steps"] = json!(plan);
+    messages.extend(turn(
+        21,
+        t(
+            "现在服务器里跑了多少容器",
+            "How many containers are running on the server right now?",
+            "今サーバーで動いているコンテナ数は？",
+        ),
+        t(
+            "一共 21 个，都在正常运行。",
+            "21, all healthy.",
+            "21 個、すべて正常です。",
+        ),
+        34,
+        2,
+        json!([
+            file("notes/status.md", 1, 0),
+            file("notes/containers.md", 21, 3)
+        ]),
+    ));
+    messages.extend(turn(
+        31,
+        t(
+            "你好 现在还看得见服务器吗",
+            "Can you still reach the server?",
+            "サーバーにまだつながる？",
+        ),
+        t(
+            "看得见，整体正常。",
+            "Yes, everything looks normal.",
+            "つながります。すべて正常です。",
+        ),
+        21,
+        1,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        messages.push(json!({"id":41,"entry":41,"role":"question","action":{"id":"ask","status":"pending","connector":"question",
+            "request":{"body":{"questions":[{"question":t("先发给谁确认？","Who should confirm first?","先に誰に確認しますか？")}]}}}}));
+        messages[11]["result"] = json!({
+            "delivered":[{"id":"report","filename":"report.pdf"}],
+            "pulls":[{"url":"https://github.com/genmuon/genmubot/pull/12"}],
+            "checks":[{"command":"cargo test","passed":true,"exit_code":0},{"command":"cargo clippy","passed":false,"exit_code":101}]
+        });
+    }
+    messages[9]["attachments"] = json!([
+        {"id":"shot","filename":"image.png"},
+        {"id":"hash","filename":"ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png"},
+        {"id":"report","filename":t("服务器巡检报告.pdf","Server report.pdf","サーバー点検.pdf")}
+    ]);
+    s.messages = messages;
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        let saved = loc(s, "都收好了。", "All wrapped up.", "完了しました。");
+        let path = crate::model::bookmarks_path(s.selected.as_deref().unwrap_or_default());
+        s.put(path, json!({"bookmarks":[{"entry_id":12,"preview":saved}]}));
+    }
+}
+
 /// A page of the Bot's settings dialog open over the chat and its conversation sidebar.
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);
@@ -2133,6 +2250,17 @@ pub fn selection_bar(s: &mut State) {
     }
 }
 
+/// GENMUBOT_SCENE_TAB=context|changes|terminal|browser: the side panel's tab.
+fn side_tab() -> crate::model::ChatSideTab {
+    match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
+        Ok("context") => crate::model::ChatSideTab::Context,
+        Ok("changes") => crate::model::ChatSideTab::Changes,
+        Ok("terminal") => crate::model::ChatSideTab::Terminal,
+        Ok("browser") => crate::model::ChatSideTab::Browser,
+        _ => crate::model::ChatSideTab::Overview,
+    }
+}
+
 /// A developer's toolbar in the window's corner: the repository, PR and context ring, then
 /// the side-panel and ⋯ keys. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
 pub fn chat_dev_corner(s: &mut State) {
@@ -2198,12 +2326,7 @@ pub fn chat_dev_corner(s: &mut State) {
         );
     }
     s.chat_side = std::env::var_os("GENMUBOT_SCENE_SIDE").is_some();
-    // GENMUBOT_SCENE_TAB=context|changes: the side panel's tab.
-    s.chat_side_tab = match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
-        Ok("context") => crate::model::ChatSideTab::Context,
-        Ok("changes") => crate::model::ChatSideTab::Changes,
-        _ => crate::model::ChatSideTab::Overview,
-    };
+    s.chat_side_tab = side_tab();
 }
 
 /// The composer's @ menu open on a Bot with models, a plugin and widgets.
@@ -2514,10 +2637,8 @@ pub fn screen(s: &mut State) {
     );
 }
 
-pub fn terminal(s: &mut State) {
-    settings(s);
-    s.panel = Some(panels::screen::PAGE.into());
-    ed(s, "settings-mobile-reading", "on");
+/// A shell with some output on another computer.
+fn shell(s: &mut State) {
     let prompt = "\x1b[1;32mboss@nas\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
     let log1 = loc(
         s,
@@ -2550,6 +2671,13 @@ pub fn terminal(s: &mut State) {
         96,
         said.as_bytes(),
     );
+}
+
+pub fn terminal(s: &mut State) {
+    settings(s);
+    s.panel = Some(panels::screen::PAGE.into());
+    ed(s, "settings-mobile-reading", "on");
+    shell(s);
 }
 
 pub fn team_subscribe(s: &mut State) {
