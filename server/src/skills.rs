@@ -223,7 +223,11 @@ fn one_line_skill_summary(meta: &SkillMetadata) -> String {
     clip_chars(&single_line, SKILL_SUMMARY_MAX_CHARS)
 }
 
-fn format_shared_prompt(rows: Vec<(String, String)>, excluded: &HashSet<String>) -> String {
+fn format_shared_prompt(
+    rows: Vec<(String, String)>,
+    excluded: &HashSet<String>,
+    can_read: bool,
+) -> String {
     let active: Vec<(String, String)> = rows
         .into_iter()
         .filter(|(name, _)| !excluded.contains(&name.to_ascii_lowercase()))
@@ -254,7 +258,9 @@ fn format_shared_prompt(rows: Vec<(String, String)>, excluded: &HashSet<String>)
 
     const SHARED_COMPACT_HINT: &str =
         "执行下方共享技能前，先调用 shared_skill_read({\"name\": \"...\"}) 读取完整步骤。";
-    out.push_str(SHARED_COMPACT_HINT);
+    if can_read {
+        out.push_str(SHARED_COMPACT_HINT);
+    }
     for (name, content) in active {
         let meta = parse_markdown_metadata(&content);
         let summary_line = one_line_skill_summary(&meta);
@@ -331,7 +337,7 @@ pub(crate) fn filter_local_skills_index(raw_index: &str, excluded: &HashSet<Stri
 #[cfg(test)]
 pub fn shared_prompt_text(c: &Connection) -> rusqlite::Result<String> {
     let rows = enabled_shared_skills(c)?;
-    Ok(format_shared_prompt(rows, &HashSet::new()))
+    Ok(format_shared_prompt(rows, &HashSet::new(), true))
 }
 
 pub fn shared_prompt_text_for_bot(c: &Connection, bot: &str) -> rusqlite::Result<String> {
@@ -340,7 +346,17 @@ pub fn shared_prompt_text_for_bot(c: &Connection, bot: &str) -> rusqlite::Result
         return Ok(String::new());
     }
     let disabled = disabled_for_bot(c, bot)?;
-    Ok(format_shared_prompt(rows, &disabled))
+    // The built-in Bots and an engine without Genmubot tools cannot call `shared_skill_read`.
+    let (provider, managed): (String, bool) = c.query_row(
+        "SELECT provider,EXISTS(SELECT 1 FROM managed_bot_workspaces w
+             WHERE w.bot_id=bots.id AND w.project=bots.project)
+         FROM bots WHERE id=?1",
+        [bot],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let can_read = !crate::special::is(c, bot)?
+        && !crate::runner::project_tools_unavailable(&provider, managed);
+    Ok(format_shared_prompt(rows, &disabled, can_read))
 }
 
 pub fn disabled_prompt_text(c: &Connection, bot: &str) -> rusqlite::Result<String> {
@@ -1871,6 +1887,15 @@ mod tests {
         assert!(compact.contains("- **alpha**: Run exact step 1."));
         assert!(compact.contains("- **skill-z**: Summary line for z workflow."));
         assert!(!compact.contains("Detailed step body"));
+
+        // An engine that has no Genmubot tools is not told to call one.
+        c.execute("UPDATE bots SET provider='antigravity' WHERE id='b'", [])
+            .unwrap();
+        let without_tools = shared_prompt_text_for_bot(&c, "b").unwrap();
+        assert!(!without_tools.contains("shared_skill_read"));
+        assert!(without_tools.starts_with("- **alpha**: Run exact step 1."));
+        c.execute("UPDATE bots SET provider='codex' WHERE id='b'", [])
+            .unwrap();
 
         // Local workspace skills/*.md discovery and disabled filtering.
         let skills_dir = dir.path().join("skills");

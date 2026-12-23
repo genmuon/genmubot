@@ -1146,7 +1146,13 @@ fn append_summary(
 ) -> rusqlite::Result<usize> {
     let mut turn_lines = Vec::new();
     let mut used = 0usize;
-    for turn in turns {
+    // Everything before an earlier summary is known only from it, so it takes its room first.
+    let (prior, recent) = match turns.split_last() {
+        Some((last, rest)) if last.kind != SummaryKind::Normal => (Some(last), rest),
+        _ => (None, turns),
+    };
+    let mut prior_line = None;
+    for turn in prior.into_iter().chain(recent) {
         let reply = super::execution::summary_reply(c, &turn.id, turn.provider.as_deref())?
             .unwrap_or_default();
         let clean_reply = crate::upgrade::without_secrets(reply.trim());
@@ -1166,7 +1172,10 @@ fn append_summary(
                 if s.is_empty() {
                     continue;
                 }
-                format!("{prefix}{s}\n")
+                let line = format!("{prefix}{s}\n");
+                used += line.len();
+                prior_line = Some(line);
+                continue;
             }
             SummaryKind::Normal if turn.follow_up => {
                 let clean_prompt = crate::upgrade::without_secrets(turn.prompt.trim());
@@ -1199,6 +1208,7 @@ fn append_summary(
         turn_lines.push(entry);
     }
 
+    turn_lines.extend(prior_line);
     let count = turn_lines.len();
     if count > 0 {
         out.push_str(header);

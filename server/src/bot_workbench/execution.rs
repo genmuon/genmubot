@@ -265,6 +265,8 @@ pub(super) fn summary_reply(
     handoff_reply_inner(c, task, provider, true)
 }
 
+const UNFINISHED_REPLY_MAX: usize = 4_000;
+
 fn handoff_reply_inner(
     c: &Connection,
     task: &str,
@@ -294,7 +296,12 @@ fn handoff_reply_inner(
             continue;
         };
         match v["type"].as_str() {
-            Some("assistant") if !super::output_failed(&v) && v["truncated"] != true => {
+            // A sub-agent's words are not the Bot's reply.
+            Some("assistant")
+                if !super::output_failed(&v)
+                    && v["truncated"] != true
+                    && v["parent_tool_use_id"].is_null() =>
+            {
                 if let Some(content) = v.pointer("/message/content") {
                     let text = match content {
                         Value::String(s) => s.trim().to_owned(),
@@ -360,7 +367,11 @@ fn handoff_reply_inner(
         return Ok(Some(reply));
     }
     if !assistant_text.is_empty() {
-        return Ok(Some(assistant_text.join("\n\n")));
+        // No reply came: this is all the run said on its way, which must not crowd out other turns.
+        return Ok(Some(compact_tool_output(
+            &assistant_text.join("\n\n"),
+            UNFINISHED_REPLY_MAX,
+        )));
     }
     Ok(None)
 }

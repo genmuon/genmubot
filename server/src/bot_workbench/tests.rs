@@ -8891,3 +8891,70 @@ async fn fork_and_compact_fallback_preserve_fork_of_fork_pre_ask_follow_ups_and_
         assert!(fb_b2.contains("此前分叉上下文："), "{fb_b2}");
     }
 }
+
+#[test]
+fn long_turns_never_push_an_earlier_summary_out_of_the_next_one() {
+    let (a, _d) = fixture();
+    let mut c = a.db.lock().unwrap();
+    let said =
+        |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+    let compact = |c: &Connection, task: &str| {
+        c.execute(
+            "UPDATE bot_messages SET origin='compact' WHERE task_id=?1",
+            [task],
+        )
+        .unwrap();
+    };
+    let first = saved_task(&a, &mut c, "first", "compact", "completed");
+    compact(&c, &first);
+    event(&c, &first, "output", said("EARLIER_SUMMARY")).unwrap();
+    for i in 0..5 {
+        let prompt = format!("q{i} {}", "p".repeat(2500));
+        let task = saved_task(&a, &mut c, &format!("long{i}"), &prompt, "completed");
+        event(&c, &task, "output", said(&"r".repeat(5000))).unwrap();
+    }
+    let second = saved_task(&a, &mut c, "second", "compact", "running");
+    compact(&c, &second);
+    assert!(threads::fallback_compact_summary(&c, &second).unwrap());
+    let summary = last_reply(&c, &second, "codex").unwrap().unwrap();
+    assert!(summary.contains("EARLIER_SUMMARY"), "{summary}");
+    assert!(summary.contains("q4 "), "the newest turn stays too");
+    // The newest question is also named at the top, as the current goal.
+    assert!(summary.find("EARLIER_SUMMARY") < summary.rfind("q4 pp"));
+    assert!(summary.len() <= 24 * 1024, "{}", summary.len());
+}
+
+#[test]
+fn an_unfinished_run_hands_over_its_own_words_and_leaves_room_for_older_turns() {
+    let (a, _d) = fixture();
+    let mut c = a.db.lock().unwrap();
+    let said = |text: &str, parent: Value| {
+        json!({"type":"assistant","parent_tool_use_id":parent,
+        "message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+    };
+    let old = saved_task(&a, &mut c, "old", "older question", "completed");
+    event(
+        &c,
+        &old,
+        "output",
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"OLDER_ANSWER"}}),
+    )
+    .unwrap();
+    let cut = saved_task(&a, &mut c, "cut", "long job", "stopped");
+    event(&c, &cut, "output", said("OWN_WORDS", Value::Null)).unwrap();
+    event(&c, &cut, "output", said("SUBAGENT_WORDS", "toolu_1".into())).unwrap();
+    for _ in 0..250 {
+        event(
+            &c,
+            &cut,
+            "output",
+            said(&"narration ".repeat(20), Value::Null),
+        )
+        .unwrap();
+    }
+    let next = saved_task(&a, &mut c, "next", "go on", "queued");
+    let told = handoff(&c, "b", &next).unwrap().unwrap();
+    assert!(told.contains("OLDER_ANSWER"), "{} bytes", told.len());
+    assert!(told.contains("OWN_WORDS"));
+    assert!(!told.contains("SUBAGENT_WORDS"));
+}
