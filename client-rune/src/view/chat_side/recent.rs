@@ -59,7 +59,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
     let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
     let mut rows = Vec::with_capacity(items.len());
-    let mut total = (24. * scale).ceil() + 4. + (items.len() - 1) as f32; // heading, gap and hairlines
+    let mut total = (24. * scale).ceil() + 4. + ROW_GAP * (items.len() - 1) as f32; // heading and gaps
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
@@ -130,16 +130,17 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         let button = crate::view::icon_key::keeps_typing(row(), crate::view::quota::PHONE)
             .w_full()
             .min_w(0.)
-            .px(10.)
+            .px(6.)
             .min_h(height)
-            .gap(8.)
+            .gap(6.)
+            .radius(crate::theme::radius::MD)
             .center_y()
             .key(format!("chat-side-card-{entry_id}-{ordinal}"))
             .role("button")
             .focusable(true)
             .disabled(!s.ready || s.busy)
             .label(label)
-            .child(rune::icon(&icons::GRID2_X2, 15.).color(k.c.text_muted))
+            .child(rune::icon(&icons::GRID2_X2, 16.).color(k.c.text_muted))
             .child(name.grow(1.).min_w(0.))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 jump_to_entry(s, tx, &hit, Some(ordinal));
@@ -147,14 +148,13 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         let pin_action = (s.thread.as_deref() == thread)
             .then(|| crate::view::widget::answers::recent_pin_key(s, k, entry_id, ordinal))
             .flatten();
-        let line = list_row::boxed(k, button);
+        let line = list_row::states(k, button, false);
         rows.push(if let Some(pin) = pin_action {
             row()
                 .w_full()
                 .min_w(0.)
                 .center_y()
                 .gap(4.)
-                .pr(6.)
                 .child(line.grow(1.).min_w(0.))
                 .child(pin)
         } else {
@@ -162,11 +162,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         });
     }
     Some((
-        section.child(
-            crate::view::panels::list(k, rows)
-                .role("list")
-                .clip_rounded(crate::theme::radius::MD),
-        ),
+        section.child(col().w_full().gap(ROW_GAP).role("list").children(rows)),
         total,
     ))
 }

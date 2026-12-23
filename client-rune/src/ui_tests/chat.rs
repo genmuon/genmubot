@@ -1567,7 +1567,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         "widget-approve",
         "github-pr-filter-open",
         "mail-folder-Sent",
-        "bubble-changes-t1-revert",
+        "side-changes-t1-revert",
         "side-changes-t1-a.rs",
         "usage-budget-edit",
         "space-select-toggle",

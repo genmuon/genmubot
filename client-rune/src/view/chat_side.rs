@@ -10,6 +10,10 @@ pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
 const PANEL_PAD: f32 = 8.0;
 const BODY_PAD: f32 = 4.0;
+/// Rows of a section stand close; the sections themselves stand apart.
+const SECTION_GAP: f32 = 16.0;
+const TURN_GAP: f32 = 10.0;
+const ROW_GAP: f32 = 2.0;
 const MIN_WIDTH: f32 = 280.0;
 const MAX_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 240.0;
@@ -462,13 +466,11 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
     let limit = s.thinking.len().max(3);
     let history_expanded = s.edits.contains_key("chat-side-history-folded");
     let mut questions = std::collections::HashMap::new();
-    if tasks.len() > 1 {
-        for q in &s.messages {
-            if q["role"] == "user"
-                && let Some(task) = q.str_nonempty("task_id")
-            {
-                questions.insert(task, q.str_nonempty("text"));
-            }
+    for q in &s.messages {
+        if q["role"] == "user"
+            && let Some(task) = q.str_nonempty("task_id")
+        {
+            questions.insert(task, q.str_nonempty("text"));
         }
     }
     let mut recent = Vec::new();
@@ -478,7 +480,6 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         let Some(task_id) = m["task_id"].as_str() else {
             continue;
         };
-        let summary = conversation::task_summary_indexed(s, m, k, index.changes(s, &m["task_id"]));
         let title = |words: String| {
             text(words)
                 .font(font(k, 12., 600.))
@@ -487,37 +488,37 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
                 .truncate()
         };
         let mut name = member(s, m);
-        let checklist = steps::Checklist::read(s, m).map(|list| {
-            let words = name.take().unwrap_or_else(|| tr("任务清单"));
-            list.render(s, k, title(words))
-        });
-        if summary.is_none() && checklist.is_none() {
+        let question = questions.get(task_id).copied().flatten();
+        // A list at work stands on its own lines; a settled one is a key among the turn's facts.
+        let (at_work, settled) = steps::Checklist::read(s, m)
+            .map(|list| {
+                list.render(s, k, question.is_some(), || {
+                    title(name.take().unwrap_or_else(|| tr("任务清单")))
+                })
+            })
+            .unwrap_or_default();
+        let summary = conversation::task_summary_indexed(
+            s,
+            m,
+            k,
+            index.changes(s, &m["task_id"]),
+            question,
+            settled,
+        );
+        if summary.is_none() && at_work.is_none() {
             continue;
         }
         if !history_expanded && recent.len() == limit {
             has_more = true;
             break;
         }
-        let mut row = col()
+        let item = col()
             .key(format!("chat-side-task-{task_id}"))
             .w_full()
             .min_w(0.)
-            .px(8.)
-            .py(5.)
-            .gap(4.);
-        if let Some(&Some(question)) = questions.get(task_id) {
-            row = row.child(
-                text(question)
-                    .font(font(k, 13., 500.))
-                    .color(k.c.text_base)
-                    .max_lines(1)
-                    .truncate(),
-            );
-        }
-        let item = row
-            .children(name.map(title))
-            .children(checklist)
-            .children(summary);
+            .children(name.map(|name| title(name).px(6.)))
+            .children(summary)
+            .children(at_work.map(|list| list.px(6.)));
         if recent.len() < limit {
             recent.push(item);
         } else {
@@ -527,12 +528,19 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
     if recent.is_empty() {
         return None;
     }
-    body = body.child(panels::list(k, recent));
+    // Turns are told apart by the space between them, not by a card and lines.
+    let turns = |turns: Vec<El>| col().w_full().min_w(0.).gap(TURN_GAP).children(turns);
+    body = body.child(turns(recent));
     if has_more || !older.is_empty() {
-        let (more, expanded) = fold(s, k, "chat-side-history", tr("查看全部"), el(), false);
-        body = body.child(more);
-        if expanded && !older.is_empty() {
-            body = body.child(panels::list(k, older));
+        let more =
+            super::quiet_disclosure(k, "chat-side-history", tr("查看全部"), history_expanded)
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.toggle_edit_flag("chat-side-history-folded");
+                    tx.instant();
+                });
+        body = body.child(row().pt(TURN_GAP - 4.).child(more));
+        if history_expanded {
+            body = body.child(turns(older));
         }
     }
     Some(body)
@@ -668,6 +676,18 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
     })
 }
 
+/// A picture or download named by its checksum keeps its start and its kind.
+fn short_name(name: &str) -> Cow<'_, str> {
+    match name.rsplit_once('.') {
+        Some((stem, kind))
+            if stem.len() >= 24 && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+        {
+            Cow::Owned(format!("{}…{kind}", &stem[..8]))
+        }
+        _ => Cow::Borrowed(name),
+    }
+}
+
 fn named(
     k: &Kit,
     key: String,
@@ -679,6 +699,7 @@ fn named(
         .key(key)
         .role("button")
         .label(format!("{} {name}", tr("打开")))
+        .help(name.clone())
         .focusable(true)
         .h(28.0)
         .px(6.0)
@@ -693,9 +714,9 @@ fn named(
             false,
         ))
         .child(
-            text(name)
+            text(short_name(&name))
                 .font(font(k, 13.0, 400.0))
-                .color(k.c.text_accent)
+                .color(k.c.text_base)
                 .min_w(0.0)
                 .max_lines(1)
                 .truncate()
@@ -884,7 +905,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .label(preview.clone())
                 .focusable(true)
                 .disabled(disabled)
-                .h(32.0)
+                .h(28.0)
                 .px(6.0)
                 .gap(6.0)
                 .center_y()
@@ -893,7 +914,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .radius(crate::theme::radius::MD)
                 .child(super::icons::hover_glyph(
                     &icons::BOOKMARK,
-                    14.0,
+                    16.0,
                     1.8,
                     [k.c.text_muted, k.c.text_accent],
                     false,
@@ -929,7 +950,6 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
         );
         rows.push(
             row()
-                .px(4.)
                 .w_full()
                 .gap(2.0)
                 .center_y()
@@ -937,7 +957,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .child(remove_btn),
         );
     }
-    Some(section.child(super::panels::list(k, rows)))
+    Some(section.child(col().w_full().gap(ROW_GAP).children(rows)))
 }
 
 fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (El, bool) {
@@ -962,7 +982,7 @@ pub(super) fn drawer_sections(s: &State, k: &Kit) -> [Option<El>; 2] {
         .into_iter()
         .flatten()
         .collect();
-    let held = (!held.is_empty()).then(|| col().px(10.0).pb(10.0).gap(4.0).children(held));
+    let held = (!held.is_empty()).then(|| col().px(10.0).pb(10.0).gap(SECTION_GAP).children(held));
     [waiting, held]
 }
 
@@ -994,22 +1014,20 @@ fn files_section(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-files", "文件", total);
-    let mut section = col().gap(4.0).child(head);
+    let section = col().gap(4.0).child(head);
     if !open {
         return Some(section);
     }
-    for item in files {
-        section = section.child(attachment(s, k, item, "chat-side-file"));
-    }
-    for path in documents {
-        section = section.child(document(k, path));
-    }
-    Some(section)
+    let files = files
+        .into_iter()
+        .map(|item| attachment(s, k, item, "chat-side-file"));
+    let documents = documents.into_iter().map(|path| document(k, path));
+    Some(section.child(col().w_full().gap(ROW_GAP).children(files.chain(documents))))
 }
 
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
-    let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
+    let mut body = col().key("chat-side-body").gap(SECTION_GAP).min_h(0.0);
     let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
@@ -1046,13 +1064,13 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
     {
         has_sections = true;
-        body = body.child(picker.mb(8.0));
+        body = body.child(picker);
     }
     if let Some(bot) = settings {
         has_sections = true;
         body = body
             .instant_changes()
-            .child(super::bot_details::side_home(s, k, bot).pb(6.0));
+            .child(super::bot_details::side_home(s, k, bot));
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
@@ -2155,6 +2173,19 @@ mod tests {
             task_rows(&s, &timeline::TimelineIndex::cached(&s))[0]["task_id"],
             "t2"
         );
+    }
+
+    #[test]
+    fn a_file_named_by_its_checksum_shows_its_start_and_kind() {
+        let hash = "ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png";
+        assert_eq!(short_name(hash), "ebec4a2b…png");
+        for name in [
+            "image.png",
+            "deadbeef.txt",
+            "2026-12-23-weekly-server-report.pdf",
+        ] {
+            assert_eq!(short_name(name), name);
+        }
     }
 
     #[test]

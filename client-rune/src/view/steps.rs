@@ -138,6 +138,9 @@ pub(super) struct Checklist<'a> {
     current: Option<usize>,
 }
 
+/// How many steps show while a list is at work.
+const CAPACITY: usize = 4;
+
 impl<'a> Checklist<'a> {
     pub(super) fn read(s: &'a State, message: &'a Value) -> Option<Self> {
         let task = message.str_nonempty("task_id")?;
@@ -216,11 +219,10 @@ impl<'a> Checklist<'a> {
         k: &Kit,
         id: &str,
         history: bool,
+        headed: bool,
         show_slots: bool,
-        capacity: usize,
         width: f32,
     ) -> El {
-        use genmubot_client_core::i18n::t;
         let total = self.rows.len();
         let done = self.done;
         let label = format!("{} {done}/{total}", tr("任务清单"));
@@ -230,7 +232,7 @@ impl<'a> Checklist<'a> {
             .min_h(32.0)
             .px(4.0)
             .center_y()
-            .label(label);
+            .label(label.clone());
         if show_slots {
             // Leave room for the Bot and model on smaller phones. Only the
             // window of icons slides, never the count or the task list.
@@ -239,7 +241,7 @@ impl<'a> Checklist<'a> {
             } else if width < 390.0 {
                 3
             } else {
-                capacity
+                CAPACITY
             };
             let focus = self.current.unwrap_or(done);
             let start = focus
@@ -254,25 +256,29 @@ impl<'a> Checklist<'a> {
                 }
             });
             control = control.child(counter(k, done, total, slots));
-        } else if self.complete {
+        } else {
             control = control
-                .child(rune::icon(&icons::CHECK, 14.0).color(k.c.text_accent))
+                .min_h(24.0)
+                .px(6.0)
+                .help(label.clone())
+                .children(
+                    self.complete
+                        .then(|| rune::icon(&icons::CHECK, 14.0).color(k.c.text_accent)),
+                )
                 .child(
-                    text(format!(
-                        "{} {}",
-                        tr("已完成"),
-                        t("{0} 步", &[&total.to_string()])
-                    ))
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_weak)
+                    text(if headed {
+                        format!("{done}/{total}")
+                    } else {
+                        label
+                    })
+                    .font(theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted)
                     .max_lines(1)
                     .shrink(),
                 );
-        } else {
-            control = control.child(counter(k, done, total, std::iter::empty()));
         }
         // Do not offer a disclosure when every step is already visible.
-        if show_slots && done == 0 && total <= capacity {
+        if show_slots && done == 0 && total <= CAPACITY {
             return control
                 .child(el().size(14.0, 14.0).a11y_hidden())
                 .role("progressbar")
@@ -349,8 +355,16 @@ impl<'a> Checklist<'a> {
         line
     }
 
-    // Keep the task heading and its progress together in the compact sidebar.
-    pub(super) fn render(&self, s: &State, k: &Kit, head: El) -> El {
+    /// At work, the whole list under `head`. Settled, only its key, which joins the turn's
+    /// own line, and the rows it opened. `headed` says the turn has a title of its own;
+    /// without one the key says what it counts.
+    pub(super) fn render(
+        &self,
+        s: &State,
+        k: &Kit,
+        headed: bool,
+        head: impl FnOnce() -> El,
+    ) -> (Option<El>, Option<(El, Option<El>)>) {
         let id = format!("checklist-{}-{}", s.chat_view, self.task);
         let history = s.edits.contains_key(&id);
         let landing = s
@@ -360,21 +374,24 @@ impl<'a> Checklist<'a> {
             .filter(|_| self.complete)
             .map(|&(i, _)| i);
         let show_slots = (self.live && self.done < self.rows.len()) || landing.is_some();
-        let capacity = 4;
         let control = self.control(
             k,
             &id,
             history,
+            headed,
             show_slots,
-            capacity,
             island_dock::window_width(s),
         );
+        if !show_slots {
+            let rows = history.then(|| self.items(k, &id, history, landing));
+            return (None, Some((control, rows)));
+        }
         let top = row()
             .w_full()
             .min_w(0.0)
             .center_y()
             .gap(6.0)
-            .child(head.grow(1.0).shrink().min_w(0.0))
+            .child(head().grow(1.0).shrink().min_w(0.0))
             .child(control);
         let group = col()
             .key(format!("{id}-group"))
@@ -383,10 +400,12 @@ impl<'a> Checklist<'a> {
             .w_full()
             .min_w(0.0)
             .gap(4.0)
-            .child(top);
-        if !history && !show_slots {
-            return group;
-        }
+            .child(top)
+            .child(self.items(k, &id, history, landing));
+        (Some(group), None)
+    }
+
+    fn items(&self, k: &Kit, id: &str, history: bool, landing: Option<usize>) -> El {
         let items = theme::card(k)
             .role("list")
             .label(tr("任务清单"))
@@ -407,7 +426,7 @@ impl<'a> Checklist<'a> {
                 .clone()
                 .position(|(i, _)| self.current == Some(i))
                 .unwrap_or(0);
-            (active.saturating_sub(capacity - 1), capacity)
+            (active.saturating_sub(CAPACITY - 1), CAPACITY)
         };
         let mut rows = col()
             .key(format!("{id}-rows-{}", self.done))
@@ -418,7 +437,7 @@ impl<'a> Checklist<'a> {
             ))
             .transition_motion(Curve::tween(0.28, Easing::EASE_OUT), rune::Anim::INSTANT);
         for (shown, (i, _)) in visible.skip(skip).take(limit).enumerate() {
-            let line = self.line(k, &id, i, landing == Some(i) && !history);
+            let line = self.line(k, id, i, landing == Some(i) && !history);
             rows = rows.child(
                 col()
                     .transition(Transition::none())
@@ -428,7 +447,7 @@ impl<'a> Checklist<'a> {
                     .child(line),
             );
         }
-        group.child(items.child(rows))
+        items.child(rows)
     }
 }
 
@@ -513,7 +532,9 @@ mod tests {
                 let k = theme::kit(false);
                 Checklist::read(s, &s.messages[0])
                     .unwrap()
-                    .render(s, &k, text("Bot"))
+                    .render(s, &k, false, || text("Bot"))
+                    .0
+                    .unwrap()
             },
             (320.0, 760.0),
             rune::Env::new(false, 1.0),

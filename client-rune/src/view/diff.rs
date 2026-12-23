@@ -203,19 +203,18 @@ pub(super) fn excerpt(
         .join("\n")
 }
 
+/// Lines added and removed. A side with none is left out.
 pub(super) fn counts(k: &Kit, added: i64, removed: i64) -> El {
-    row()
-        .gap(6.0)
-        .child(
-            text(format!("+{added}"))
-                .font(font(k, 12.0, 500.0))
-                .color(k.c.success.fg),
-        )
-        .child(
-            text(format!("−{removed}"))
-                .font(font(k, 12.0, 500.0))
-                .color(k.c.danger.fg),
-        )
+    row().gap(6.0).children(
+        [(added, '+', k.c.success.fg), (removed, '−', k.c.danger.fg)]
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, sign, ink)| {
+                text(format!("{sign}{n}"))
+                    .font(font(k, 12.0, 500.0))
+                    .color(ink)
+            }),
+    )
 }
 
 pub(super) fn render_body(

@@ -460,6 +460,104 @@ pub fn recent_cards(s: &mut State) {
     s.panel_cache.insert(path, cards);
 }
 
+/// Developer turns in the conversation overview: steps, changed files, a checklist and files.
+pub fn chat_side_turns(s: &mut State) {
+    chat(s);
+    (s.chat_side, s.developer) = (true, true);
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let steps = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"kind":"command","text":format!("docker ps {i}"),"status":"done"}))
+            .collect()
+    };
+    let file = |name: &str, added: i64, removed: i64| {
+        json!({"path":name,"added":added,"removed":removed,
+            "diff":"@@ -1 +1,2 @@\n-old\n+new\n+line\n"})
+    };
+    let plan: Vec<_> = (0..5)
+        .map(|_| {
+            json!([
+                t("核对服务", "Check services", "サービスを確認"),
+                "completed",
+                6,
+                []
+            ])
+        })
+        .collect();
+    let turn = |id: i64, ask: &str, reply: &str, secs: u64, ran: usize, files: Value| {
+        let task = format!("turn-{id}");
+        [
+            json!({"id":id,"entry":id,"role":"user","text":ask,"task_id":task,"created_at":"2026-12-23T05:16:00Z"}),
+            json!({"id":id+1,"entry":id+1,"role":"assistant","text":reply,"task_id":task,"created_at":"2026-12-23T05:17:00Z",
+                "activity":{"elapsed_secs":secs,"finished":true},"run_steps":steps(ran)}),
+            json!({"id":id+2,"role":"changes","task_id":task,"files":files}),
+        ]
+    };
+    let mut messages = Vec::new();
+    messages.extend(turn(
+        1,
+        t(
+            "整理部署文档",
+            "Tidy the deployment notes",
+            "デプロイ手順を整理",
+        ),
+        t("整理好了。", "Done.", "整理しました。"),
+        95,
+        6,
+        json!([file("docs/deploy.md", 12, 4)]),
+    ));
+    messages.extend(turn(
+        11,
+        t("收尾", "Wrap up", "仕上げ"),
+        t("都收好了。", "All wrapped up.", "完了しました。"),
+        168,
+        12,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    messages[4]["steps"] = json!(plan);
+    messages.extend(turn(
+        21,
+        t(
+            "现在服务器里跑了多少容器",
+            "How many containers are running on the server right now?",
+            "今サーバーで動いているコンテナ数は？",
+        ),
+        t(
+            "一共 21 个，都在正常运行。",
+            "21, all healthy.",
+            "21 個、すべて正常です。",
+        ),
+        34,
+        2,
+        json!([
+            file("notes/status.md", 1, 0),
+            file("notes/containers.md", 21, 3)
+        ]),
+    ));
+    messages.extend(turn(
+        31,
+        t(
+            "你好 现在还看得见服务器吗",
+            "Can you still reach the server?",
+            "サーバーにまだつながる？",
+        ),
+        t(
+            "看得见，整体正常。",
+            "Yes, everything looks normal.",
+            "つながります。すべて正常です。",
+        ),
+        21,
+        1,
+        json!([file("notes/status.md", 1, 0)]),
+    ));
+    messages[9]["attachments"] = json!([
+        {"id":"shot","filename":"image.png"},
+        {"id":"hash","filename":"ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png"},
+        {"id":"report","filename":t("服务器巡检报告.pdf","Server report.pdf","サーバー点検.pdf")}
+    ]);
+    s.messages = messages;
+}
+
 /// A page of the Bot's settings dialog open over the chat and its conversation sidebar.
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);
