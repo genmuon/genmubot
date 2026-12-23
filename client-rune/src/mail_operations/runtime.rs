@@ -724,11 +724,14 @@ fn complete(state: &mut MailState, reply: Reply) {
             }
             // A sign-in still out in the browser says nothing about what is on screen, and what
             // stopped a mailbox from going stays in its question.
-            if !matches!(outcome, Outcome::Pending)
-                && !matches!(kind, Kind::Approval)
-                && !matches!(state.confirmation, Some(Confirmation::DeleteMailbox(_)))
-            {
-                state.error = None;
+            if !matches!(outcome, Outcome::Pending) && !matches!(kind, Kind::Approval) {
+                let ui = match &reply.scope {
+                    Some(scope) => state.ui_mut(&scope.island),
+                    None => state.current_ui_mut(),
+                };
+                if !matches!(ui.confirmation, Some(Confirmation::DeleteMailbox(_))) {
+                    ui.error = None;
+                }
             }
             apply(state, reply.scope.as_ref(), kind, outcome);
         }

@@ -231,7 +231,14 @@ pub(crate) fn message_avatar(s: &State, bot: &Value, index: usize, size: f32, da
     )
 }
 
-pub(crate) fn thinking_avatar(s: &State, bot: &Value, task: &str, size: f32, dark: bool) -> El {
+pub(crate) fn thinking_avatar(
+    s: &State,
+    bot: &Value,
+    task: &str,
+    run: Option<&Value>,
+    size: f32,
+    dark: bool,
+) -> El {
     let cat = bot["avatar_shape"] == "shape_13";
     avatar_with::<State>(
         s,
@@ -247,7 +254,7 @@ pub(crate) fn thinking_avatar(s: &State, bot: &Value, task: &str, size: f32, dar
         },
         false,
         &format!("thinking:{task}"),
-        PortraitSource::Current,
+        run.map_or(PortraitSource::Current, PortraitSource::Recorded),
     )
 }
 

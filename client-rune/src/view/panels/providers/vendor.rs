@@ -605,7 +605,7 @@ fn custom_name(url: &url::Url) -> Option<String> {
     Some(url.host_str()?.chars().take(60).collect())
 }
 
-pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn question(s: &State, k: &Kit) -> Option<super::super::Question> {
     let data = s.providers_data();
     let vendor = data["vendors"].as_array().into_iter().flatten().find(|v| {
         v["id"]
@@ -647,6 +647,7 @@ pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
     });
     Some(super::super::question(
         s,
+        k,
         "vendor-confirmation",
         dialog,
         (400.0, false),
@@ -757,7 +758,7 @@ fn submit_sync(s: &mut State, vendor: &str) {
     s.dispatch(action);
 }
 
-pub(super) fn sync_question(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question> {
     if s.providers_computer.is_some() {
         return None;
     }
@@ -917,6 +918,7 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<El> {
     .build(s, k, cancel_sync, move |s| submit_sync(s, &id));
     Some(super::super::question(
         s,
+        k,
         "vendor-sync-dialog",
         dialog,
         (width, false),

@@ -666,7 +666,7 @@ pub(super) fn showing_profile(s: &State, bot: &Value) -> bool {
 fn confirming(s: &State, k: &Kit, bot: &Value, page: El) -> El {
     let question = confirm(s, k, bot, 400.0)
         .map(|(dialog, _)| {
-            super::panels::question(s, "bot-question", dialog, (400.0, false), |s| {
+            super::panels::question(s, k, "bot-question", dialog, (400.0, false), |s| {
                 // ConfirmDialog is locked while its action is in flight.
                 if !locked(s) {
                     s.bot_details.confirm = None

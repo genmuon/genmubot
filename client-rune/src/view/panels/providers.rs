@@ -115,7 +115,7 @@ pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
     layer
 }
 
-pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn question(s: &State, k: &Kit) -> Option<super::Question> {
     cli_question(s, k)
         .or_else(|| vendor::question(s, k))
         .or_else(|| vendor::sync_question(s, k))
@@ -1752,7 +1752,7 @@ fn cancel_cli_confirm(s: &mut State) {
     });
 }
 
-fn cli_question(s: &State, k: &Kit) -> Option<El> {
+fn cli_question(s: &State, k: &Kit) -> Option<super::Question> {
     let data = s.providers_data();
     let providers = data["providers"].as_array()?;
     let (provider, operation) = providers.iter().find_map(|provider| {
@@ -1822,6 +1822,7 @@ fn cli_question(s: &State, k: &Kit) -> Option<El> {
     };
     Some(super::question(
         s,
+        k,
         key,
         dialog,
         (400.0, false),

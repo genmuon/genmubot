@@ -870,6 +870,22 @@ fn an_approval_read_leaves_the_mailbox_on_screen_as_it_is() {
 }
 
 #[test]
+fn a_successful_read_clears_only_its_own_mailbox_error() {
+    let mut state = mailbox();
+    state.error = Some("First read failed".into());
+    let read = reply(&state, Kind::Read, Ok(Outcome::Status(status(&state))));
+
+    state.boxes.insert("mail-2".into(), Mailbox::default());
+    state.activate(Some("mail-2".into()));
+    state.error = Some("Second read failed".into());
+    complete(&mut state, read);
+
+    assert_eq!(state.current.as_deref(), Some("mail-2"));
+    assert_eq!(state.error.as_deref(), Some("Second read failed"));
+    assert!(state.ui_for("mail-1").unwrap().error.is_none());
+}
+
+#[test]
 fn an_approval_read_for_another_mailbox_touches_neither() {
     let mut state = mailbox();
     // reply() takes the scope on screen: keep the one the card asked with.

@@ -28,8 +28,6 @@ use rune::{Tx, WindowHandle};
 
 pub use crate::content_host::Request;
 mod html_assets;
-mod panes;
-pub(crate) use panes::place as place_mail;
 
 pub(crate) fn receipt_route(id: i64) -> Result<String, String> {
     crate::hooks::default_hooks()
@@ -203,7 +201,7 @@ pub(crate) fn has_active() -> bool {
     MANAGER.with(|slot| {
         let m = slot.borrow();
         m.active.is_some() || m.worker.is_some() || m.waiting.is_some() || m.look_dirty
-    }) || panes::has_active()
+    })
 }
 
 pub(crate) fn file_path(bot: &str, id: &str) -> Result<String, String> {
@@ -236,10 +234,6 @@ pub(crate) fn file_path(bot: &str, id: &str) -> Result<String, String> {
 }
 
 impl Manager {
-    fn same_owner(&self, api: Option<&Api>) -> bool {
-        matches!((&self.api, api), (Some(old), Some(next)) if old.is_current() && next.is_current() && old.session().is_some() && old.session() == next.session() && old.port == next.port)
-    }
-
     /// Closing a surface revokes it; true while its worker is still busy.
     fn close_page(&mut self) -> bool {
         if let Some(active) = self.active.as_mut() {
@@ -248,7 +242,7 @@ impl Manager {
             }
             active.retired = true;
         }
-        if self.active.is_some() {
+        if self.active.is_some() || self.waiting.is_some() {
             self.dispose();
         }
         self.worker
@@ -565,7 +559,7 @@ pub fn visible() -> bool {
 /// Called by the controller when its managed transport is connected (after CSRF load).
 /// Repeated calls for the same session refresh the cloned CSRF transport without a reload.
 pub fn connected(api: Api) {
-    let changed = MANAGER.with(|manager| {
+    MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
         let changed = manager.api.as_ref().is_none_or(|previous| {
             previous.session() != api.session() || previous.port != api.port
@@ -574,11 +568,7 @@ pub fn connected(api: Api) {
             manager.dispose();
         }
         manager.api = Some(api);
-        changed
     });
-    if changed {
-        panes::reset();
-    }
 }
 
 /// Ordinary window closure releases native surfaces.
@@ -590,7 +580,6 @@ pub fn close_window() {
         manager.pending_window = None;
         manager.rect = None;
     });
-    panes::new_window();
     crate::hooks::default_hooks().runtime().close_pay();
 }
 
@@ -601,7 +590,6 @@ pub fn invalidate() {
         manager.dispose();
         manager.rect = None;
     });
-    panes::reset();
     crate::hooks::default_hooks().runtime().close_pay();
 }
 
@@ -774,56 +762,161 @@ impl Manager {
     }
 }
 
+enum Target {
+    Content(Request),
+    Mail { island: String, request: Request },
+}
+
+/// At most one embedded document surface is active at a time: the document preview panel
+/// and the mail reading card share the popout panel slot and are mutually exclusive.
+fn active_target(state: &State) -> Option<Target> {
+    if let Some(request) = state
+        .content
+        .clone()
+        .filter(|_| crate::view::context_menu::shows(state, "content"))
+        // Native mail, images, Excel and CSV don't need a child web view.
+        .filter(|_| state.image_region.is_none() && state.source_preview.is_none())
+        .filter(|request| crate::view::space::sheet::attachment(request).is_none())
+    {
+        return Some(Target::Content(request));
+    }
+    crate::view::island_dock::requests(state)
+        .into_iter()
+        .next()
+        .map(|(island, request)| Target::Mail { island, request })
+}
+
+fn mail_context_menu(
+    tx: &mut Tx,
+    session: Option<u32>,
+    id: String,
+    request: Request,
+    at: [f32; 2],
+    text: Option<String>,
+) {
+    let copy = rune::PopupItem::new("copy", crate::theme::tr("复制")).enabled(text.is_some());
+    tx.popup_menu(
+        rune::PopupMenu::new().item(copy),
+        rune::PopupAnchor::Point(at[0], at[1]),
+        move |state: &mut State, picked, tx: &mut Tx| {
+            if picked == Some("copy")
+                && state.backend_session == session
+                && crate::view::island_dock::requests(state)
+                    .iter()
+                    .any(|(shown, current)| shown == &id && current == &request)
+                && let Some(text) = text.clone()
+            {
+                tx.copy(text);
+            }
+        },
+    );
+}
+
 pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     if state.fixture {
         return false;
     }
-    let mut changed = MANAGER.with(|manager| {
+    MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
-        let request = state
-            .content
-            .clone()
-            .filter(|_| crate::view::context_menu::shows(state, "content"))
-            // Native mail, images, Excel and CSV don't need a child web view.
-            .filter(|_| state.image_region.is_none() && state.source_preview.is_none())
-            .filter(|request| crate::view::space::sheet::attachment(request).is_none());
-        let Some(request) = request else {
+        let target = active_target(state);
+        let active_mail = match &target {
+            Some(Target::Mail { island, .. }) => Some(island.as_str()),
+            _ => None,
+        };
+        state
+            .island_dock
+            .feedback
+            .retain(|id, _| active_mail == Some(id.as_str()));
+
+        let Some(target) = target else {
             if manager.close_page() {
                 tx.wake_after(Duration::from_millis(100));
             }
             return false;
         };
+
+        if matches!(target, Target::Mail { .. }) {
+            if !state.ready {
+                manager.dispose();
+                return false;
+            }
+            if manager
+                .window
+                .as_ref()
+                .is_none_or(|win| win.with_raw_handle(|_| ()).is_err())
+            {
+                if manager.window.is_some() || manager.rect.is_some() {
+                    tx.wake_after(Duration::from_millis(100));
+                }
+                return false;
+            }
+        }
+
         let window_on_screen = manager.window.as_ref().is_some_and(super::window_on_screen);
         manager.window_hidden = !manager
             .window
             .as_ref()
             .is_some_and(super::window_not_minimized);
         manager.window_occluded = !window_on_screen && !manager.window_hidden;
-        manager.covered = !window_on_screen || crate::view::island_dock::covers_content(state);
-        let mut feedback = Feedback {
-            status: state.content_status.take(),
-            link: state.content_link.take(),
-            ..Feedback::default()
+        manager.covered = !window_on_screen
+            || match &target {
+                Target::Content(_) => crate::view::island_dock::covers_content(state),
+                Target::Mail { .. } => crate::view::content::mail_covered(state),
+            };
+
+        let (mail_island, request, mut feedback) = match target {
+            Target::Content(request) => (
+                None,
+                request,
+                Feedback {
+                    status: state.content_status.take(),
+                    link: state.content_link.take(),
+                    ..Feedback::default()
+                },
+            ),
+            Target::Mail { island, request } => {
+                let feedback = state
+                    .island_dock
+                    .feedback
+                    .remove(&island)
+                    .unwrap_or_default();
+                (Some(island), request, feedback)
+            }
         };
-        let changed = manager.poll_request(state, request, &mut feedback);
-        if feedback.link.is_some() {
-            // The sheet asking about it is drawn over this view.
-            manager.covered = true;
-            let _ = manager.place_active();
+
+        let mut changed = manager.poll_request(state, request.clone(), &mut feedback);
+        if let Some(island) = mail_island {
+            if manager.covered {
+                changed |= feedback.mail_selection.take().is_some();
+                feedback.mail_context = None;
+            }
+            if let Some((at, text)) = feedback.mail_context.take()
+                && feedback.link.is_none()
+            {
+                mail_context_menu(tx, state.backend_session, island.clone(), request, at, text);
+            }
+            if feedback.link.is_some() {
+                manager.covered = true;
+                let _ = manager.place_active();
+            }
+            if let Some(wait) = manager.idle_wake(Instant::now()) {
+                tx.wake_after(wait);
+            }
+            state.island_dock.feedback.insert(island, feedback);
+        } else {
+            if feedback.link.is_some() {
+                // The sheet asking about it is drawn over this view.
+                manager.covered = true;
+                let _ = manager.place_active();
+            }
+            if let Some(wait) = manager.idle_wake(Instant::now()) {
+                tx.wake_after(wait);
+            }
+            state.content_status = feedback.status;
+            state.content_link = feedback.link;
         }
-        if let Some(wait) = manager.idle_wake(Instant::now()) {
-            tx.wake_after(wait);
-        }
-        state.content_status = feedback.status;
-        state.content_link = feedback.link;
         changed
-    });
-    let (window, api) = MANAGER.with(|manager| {
-        let manager = manager.borrow();
-        (manager.window.clone(), manager.api.clone())
-    });
-    changed |= panes::poll(state, tx, window, api);
-    changed
+    })
 }
 
 #[cfg(test)]
@@ -972,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_popout_bind_preserves_pre_laid_out_geometry_and_mail_slot() {
+    fn pending_popout_bind_preserves_pre_laid_out_geometry() {
         close_window();
         let main = WindowHandle::new("main");
         let card1 = WindowHandle::new("card-1");
@@ -985,29 +1078,132 @@ mod tests {
         super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = Some(card1.clone()));
         assert!(!bind(&state, &mut Tx::default()));
 
-        // While waiting for card-1's raw handle, card-1 lays out its content and mail slots.
+        // While waiting for card-1's raw handle, card-1 lays out its content/mail slot.
         assert!(place([12.0, 48.0, 500.0, 400.0], false, 14.0, false));
-        assert!(place_mail(
-            "mail-1",
-            [12.0, 48.0, 500.0, 400.0],
-            false,
-            14.0,
-            false
-        ));
 
         // Re-running bind for the same pending card-1 must NOT wipe its recorded geometry.
         assert!(!bind(&state, &mut Tx::default()));
         assert!(MANAGER.with_borrow(|m| m.rect.is_some()));
-        assert!(panes::has_slot("mail-1"));
 
         // Switching to a different incoming window card-2 clears card-1's stale geometry.
         super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = Some(card2));
         assert!(!bind(&state, &mut Tx::default()));
         assert!(MANAGER.with_borrow(|m| m.rect.is_none()));
-        assert!(!panes::has_slot("mail-1"));
 
         super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = None);
         close_window();
         let _ = state.ready;
+    }
+
+    #[test]
+    fn mail_confirmation_retires_active_mail_surface_and_clears_feedback() {
+        use crate::mail_operations::{Confirmation, Letter, MailStatus, Mailbox};
+        use serde_json::json;
+
+        close_window();
+        let mut state = State {
+            ready: true,
+            panel: Some(crate::view::mail::CARD.into()),
+            islands: vec![json!({"id":"mail-1","kind":"mail","name":"Inbox"})],
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        state.backend_session = Some(7);
+        state.mail.activate(Some("mail-1".into()));
+        state.mail.card = Some("mail-1".into());
+        state.mail.boxes.insert(
+            "mail-1".into(),
+            Mailbox {
+                status: Some(MailStatus {
+                    address: Some("owner@example.invalid".into()),
+                    ..Default::default()
+                }),
+                letter: Some(Letter {
+                    id: "1".into(),
+                    html: true,
+                    ..Default::default()
+                }),
+                ..Mailbox::default()
+            },
+        );
+        state.island_dock.layout.columns = vec![vec!["mail-1".into()]];
+        state.island_dock.feedback.insert(
+            "mail-1".into(),
+            Feedback {
+                mail_selection: Some("selected".into()),
+                ..Feedback::default()
+            },
+        );
+        assert!(place([10.0, 60.0, 300.0, 180.0], false, 14.0, false));
+        let generation = MANAGER.with(|manager| {
+            let mut m = manager.borrow_mut();
+            let counter = m.worker().unwrap().generation.clone();
+            m.active = Some(Active {
+                request: Request::Page(crate::content_host::ContentSpec::Mail {
+                    island: "mail-1".into(),
+                    letter: "1".into(),
+                    folder: "INBOX".into(),
+                    address: "owner@example.invalid".into(),
+                }),
+                dark: false,
+                font_size: 14.0,
+                line: None,
+                generation: 0,
+                loading: false,
+                host: None,
+                retired: false,
+            });
+            counter
+        });
+        let scope = state.mail.scope().unwrap();
+        state.mail.confirmation = Some(Confirmation::Logout(scope));
+        poll(&mut state, &mut Tx::default());
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert!(MANAGER.with_borrow(|m| m.active.is_none()));
+        assert!(state.island_dock.feedback.is_empty());
+        close_window();
+    }
+
+    #[test]
+    fn pending_mail_request_wakes_while_waiting_for_window_handle() {
+        use crate::mail_operations::{Letter, MailStatus, Mailbox};
+        use serde_json::json;
+
+        close_window();
+        let mut state = State {
+            ready: true,
+            panel: Some(crate::view::mail::CARD.into()),
+            islands: vec![json!({"id":"mail-1","kind":"mail","name":"Inbox"})],
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        state.backend_session = Some(7);
+        state.mail.activate(Some("mail-1".into()));
+        state.mail.card = Some("mail-1".into());
+        state.mail.boxes.insert(
+            "mail-1".into(),
+            Mailbox {
+                status: Some(MailStatus {
+                    address: Some("owner@example.invalid".into()),
+                    ..Default::default()
+                }),
+                letter: Some(Letter {
+                    id: "1".into(),
+                    html: true,
+                    ..Default::default()
+                }),
+                ..Mailbox::default()
+            },
+        );
+        state.island_dock.layout.columns = vec![vec!["mail-1".into()]];
+        MANAGER.with_borrow_mut(|m| m.window = Some(WindowHandle::new("card-1")));
+        let mut tx = Tx::default();
+        poll(&mut state, &mut tx);
+        if crate::view::mail::PAGES {
+            assert_eq!(tx.wakes, [Duration::from_millis(100)]);
+        } else {
+            assert!(tx.wakes.is_empty());
+        }
+        close_window();
     }
 }
