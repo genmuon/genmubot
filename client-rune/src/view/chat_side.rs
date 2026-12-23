@@ -1694,41 +1694,28 @@ fn changes_body(s: &State, k: &Kit) -> El {
             Some(snippet) => format!("{snippet}, {heading}"),
             None => heading.clone(),
         };
-        let (title, count) = match snippet {
-            Some(snippet) => (snippet, Some(heading)),
-            None => (heading, None),
-        };
-        let fact = |words: String| {
-            text(words)
-                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                .color(k.c.text_muted)
-                .max_lines(1)
-        };
+        // The files stand in the card and their number in its label: the head has room for when.
+        let title = snippet.unwrap_or(heading);
         let words = row()
             .py(6.0)
             .gap(8.0)
             .center_y()
             .child(
-                col()
+                text(title)
+                    .role("heading")
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .max_lines(1)
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(title)
-                            .role("heading")
-                            .font(font(k, 13.0, 500.0))
-                            .color(k.c.text_base)
-                            .max_lines(1)
-                            .truncate(),
-                    )
-                    .children((count.is_some() || rel_time.is_some()).then(|| {
-                        row()
-                            .key(format!("{key}-meta"))
-                            .gap(8.0)
-                            .children(count.map(fact))
-                            .children(rel_time.map(fact))
-                    })),
+                    .truncate(),
             )
+            .children(rel_time.map(|when| {
+                text(when)
+                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+            }))
             .child(super::changes::total(k, m));
         let (header, opened) = fold_with(s, k, &key, label, words, latest);
         let (files, keys) = opened.then(|| super::changes::side_list(s, m, k)).unzip();
