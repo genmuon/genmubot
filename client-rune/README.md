@@ -124,6 +124,11 @@ chosen angle, leaving idle spins to the conversation.
 The accent follows the colour chosen in Appearance, teal until one is chosen. Primary keys use
 `theme::primary_fill`, a step deeper than the accent in light and lighter in dark.
 
+Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
+hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so
+a view takes the colour from the kit and never dims it. The second line of a chosen row takes
+`theme::row_caption`. On a mid-tone paper the ink itself cannot reach that.
+
 First-run pages also stay plain. Genmubot UI rules out the generic violet-to-pink wash,
 the Inter typeface and slanted interface type. The regression test in `src/scale_tests.rs`
 (`the_generic_ai_look_stays_out`) enforces this.
