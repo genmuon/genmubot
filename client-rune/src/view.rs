@@ -689,7 +689,6 @@ fn track_window_pointer(s: &mut State, point: rune::PointerEvent, tx: &mut rune:
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     lens::begin(s, cx.window_key());
     panels::begin_reply_models();
-    sidebar::guard_decisions(s, cx);
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
     crate::theme::observe(s, cx);
@@ -1331,6 +1330,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 popout::dismiss_window_menu(s, None);
             }
         });
+    let frame = sidebar::guard_decisions(s, cx, frame);
     // Like the chat viewport, mount the whole workspace on every layout pass
     // of its first commit. Later panels and menus keep their own entrances.
     let commit = rune::commit_generation();

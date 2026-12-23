@@ -1099,6 +1099,37 @@ fn pulling_the_message_box_taller_leaves_the_keyboard_in_it() {
     }
 }
 
+#[test]
+fn opening_the_sidebar_leaves_no_approval_key_armed_for_space() {
+    for decision in ["approve-one", "reject-one"] {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            s.messages = vec![request("one")];
+            s.chat_side = false;
+        });
+        rt.update(|_, tx| tx.focus(decision, true));
+        settle_rt(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(decision));
+        rt.tap_key("chat-side-toggle");
+        settle_rt(&mut rt);
+        assert!(rt.state.chat_side);
+        type_on(&mut rt, " ");
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Approve { .. }))
+        );
+
+        // Deliberately moving the keyboard back to the decision still works.
+        rt.update(|_, tx| tx.focus(decision, true));
+        settle_rt(&mut rt);
+        type_on(&mut rt, " ");
+        assert!(rt.state.actions.iter().any(
+            |a| matches!(a, Action::Approve { allow, .. } if *allow == (decision == "approve-one"))
+        ));
+    }
+}
+
 /// Another device decides the request that has the focus, or its editor closes. The next request
 /// is right below it.
 #[test]

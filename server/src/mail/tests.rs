@@ -1,6 +1,33 @@
 pub use super::test_servers::*;
 use super::*;
 
+async fn sign_in(
+    a: &crate::App,
+    hub: &Hub,
+    island: &str,
+    fields: BTreeMap<String, String>,
+) -> Result<String, String> {
+    let address = check(a, hub, &fields).await?;
+    keep(&hub.store, island, fields, &address)?;
+    Ok(address)
+}
+
+#[test]
+fn signing_in_again_at_the_same_address_replaces_the_mailbox_login_id() {
+    let store = Store::memory();
+    let login = || {
+        keep(&store, "box", fields("imap", 993, 465), "me@example.test").unwrap();
+        status(&store, "box")["login_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = login();
+    assert!(!first.is_empty());
+    assert_eq!(status(&store, "box")["login_id"], first);
+    assert_ne!(login(), first);
+}
+
 #[test]
 fn a_bot_keeps_a_mail_attachment_in_its_own_folder_and_the_owner_in_downloads() {
     let directory = tempfile::tempdir().unwrap();

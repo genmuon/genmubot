@@ -539,8 +539,15 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             left.retain(|island| island["id"] != scope.island);
             if left.len() < listed {
                 // The server only deletes a mailbox that is signed out.
-                if account(t, &scope)?.address.is_some() {
-                    t.post(&format!("{}/logout", scope.base()?), json!({}))?;
+                let status = account(t, &scope)?;
+                if status.login_id != scope.login_id {
+                    return Err("邮箱账号已变化，请重新读取后操作。".into());
+                }
+                if let Some(address) = status.address {
+                    t.post(
+                        &format!("{}/logout", scope.base()?),
+                        json!({"expected":{"address":address, "login_id":scope.login_id}}),
+                    )?;
                 }
                 t.delete(&format!("/islands/{}", encode_id(&scope.island)?))?;
             }

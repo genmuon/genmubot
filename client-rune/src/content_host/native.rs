@@ -85,9 +85,7 @@ fn build_child_webview(
     #[cfg(target_os = "windows")]
     super::native::windows::paint_behind(&view, options.background);
     #[cfg(target_os = "macos")]
-    if let Some(radius) = options.corner_radius {
-        macos::round_corners(&view, radius);
-    }
+    macos::configure_layer(&view, options.corner_radius);
     Ok(view)
 }
 
@@ -146,6 +144,10 @@ impl ChildWebView {
         }
         let visible = rect.is_some() && self.bounds == rect;
         if self.visible != visible && self.view.set_visible(visible).is_ok() {
+            #[cfg(target_os = "macos")]
+            if visible {
+                macos::raise_above_content(&self.view);
+            }
             self.visible = visible;
         }
     }
@@ -633,6 +635,10 @@ impl ContentHost {
                 }
                 self.visible = None;
                 return Err(error.to_string());
+            }
+            #[cfg(target_os = "macos")]
+            if visible {
+                macos::raise_above_content(view);
             }
             self.visible = Some(visible);
             if let Some(input) = &self.mail_input {

@@ -22,6 +22,8 @@ pub const RICH_DRAFT_REQUIRES_UPDATE: &str =
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct MailStatus {
     pub address: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub login_id: String,
     #[serde(default)]
     pub protocol: String,
     #[serde(default)]
@@ -151,10 +153,23 @@ pub struct Scope {
     pub session: u32,
     pub island: String,
     pub address: Option<String>,
+    pub login_id: String,
     pub folder: String,
     pub revision: u64,
 }
 impl Scope {
+    pub(crate) fn new(session: u32, island: &str, folder: &str, mailbox: Option<&Mailbox>) -> Self {
+        let status = mailbox.and_then(|b| b.status.as_ref());
+        Self {
+            session,
+            island: island.to_owned(),
+            address: status.and_then(|s| s.address.clone()),
+            login_id: status.map(|s| s.login_id.clone()).unwrap_or_default(),
+            folder: folder.to_owned(),
+            revision: mailbox.map_or(1, |b| b.revision),
+        }
+    }
+
     pub fn base(&self) -> Result<String, String> {
         Ok(format!("/mail/{}", encode_id(&self.island)?))
     }
@@ -1341,13 +1356,7 @@ impl MailState {
     }
     pub(crate) fn scope_for(&self, island: &str) -> Option<Scope> {
         let b = self.boxes.get(island)?;
-        Some(Scope {
-            session: self.session?,
-            island: island.to_owned(),
-            address: b.status.as_ref().and_then(|s| s.address.clone()),
-            folder: b.folder.clone(),
-            revision: b.revision,
-        })
+        Some(Scope::new(self.session?, island, &b.folder, Some(b)))
     }
     // A saved filter must not navigate the visible mailbox. Only use another
     // folder from the current account's own directory, with the same revision.

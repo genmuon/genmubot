@@ -669,13 +669,25 @@ pub(super) fn needs_decision(action: &Value) -> bool {
 /// The focus of a control that goes away passes to its neighbour. While something waits for a
 /// decision, that can be the key that gives it, and the next space would press it: here the focus
 /// ends instead, and goes on only where a control says so itself.
-pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>) {
+pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>, window: El) -> El {
     let asks = |m: &Value| {
         matches!(m["role"].as_str(), Some("approval" | "question")) && needs_decision(&m["action"])
     };
     if s.waiting.iter().any(needs_decision) || s.messages.iter().any(asks) {
         cx.no_focus_rescue();
+        if !super::quota::PHONE {
+            // A press that keeps a text field focused must not leave a decision armed for Space.
+            return window.on_any_press(|_: &mut State, button, _, tx| {
+                if button == rune::PointerButton::Primary
+                    && !tx.text_focused()
+                    && tx.focused().is_some_and(|key| !tx.is_hovered(key))
+                {
+                    tx.blur();
+                }
+            });
+        }
     }
+    window
 }
 
 fn action_pending(action: &Value) -> bool {

@@ -1578,13 +1578,7 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         .filter(|session| s.backend_session == Some(*session))
         .filter(|_| pending && s.ready && !island.is_empty())
         .filter(|_| mailbox.is_none_or(|b| !b.relogin && (b.status.is_none() || b.needs_refresh)))
-        .map(|session| Scope {
-            session,
-            island: island.into(),
-            address: mailbox.and_then(|b| b.status.as_ref()?.address.clone()),
-            folder: "INBOX".into(),
-            revision: mailbox.map(|b| b.revision).unwrap_or(1),
-        });
+        .map(|session| Scope::new(session, island, "INBOX", mailbox));
     let sender = status
         .and_then(|status| status.address.as_deref())
         .map(str::to_owned)
@@ -1774,13 +1768,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         .mail
         .session
         .filter(|session| s.backend_session == Some(*session))
-        .map(|session| Scope {
-            session,
-            island: island.into(),
-            address: mailbox.and_then(|b| b.status.as_ref()?.address.clone()),
-            folder: folder.into(),
-            revision: mailbox.map(|b| b.revision).unwrap_or(1),
-        });
+        .map(|session| Scope::new(session, island, folder, mailbox));
     let fetched = |path: &str| {
         let (asked, value) = mailbox?.approval_reads.get(path)?;
         scope.as_ref().filter(|scope| {

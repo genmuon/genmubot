@@ -176,6 +176,7 @@ impl Worker {
 #[derive(Default)]
 struct Manager {
     window: Option<WindowHandle>,
+    pending_window: Option<String>,
     api: Option<Api>,
     active: Option<Active>,
     worker: Option<Worker>,
@@ -184,6 +185,7 @@ struct Manager {
     rect: Option<Rect>,
     covered: bool,
     window_hidden: bool,
+    window_occluded: bool,
     hidden_since: Option<Instant>,
     look: Option<(bool, f32)>,
     look_dirty: bool,
@@ -201,7 +203,7 @@ pub(crate) fn has_active() -> bool {
     MANAGER.with(|slot| {
         let m = slot.borrow();
         m.active.is_some() || m.worker.is_some() || m.waiting.is_some() || m.look_dirty
-    })
+    }) || panes::has_active()
 }
 
 pub(crate) fn file_path(bot: &str, id: &str) -> Result<String, String> {
@@ -513,20 +515,37 @@ pub(crate) fn bind(state: &State, tx: &mut Tx) -> bool {
     }
     super::NATIVE_WINDOW.with_borrow(|primary| {
         let target = state.popouts.top().or(primary.as_ref());
-        if MANAGER.with_borrow(|manager| {
-            manager.window.as_ref().map(WindowHandle::key) == target.map(WindowHandle::key)
-        }) {
+        let target_key = target.map(WindowHandle::key);
+        let (same_bound, needs_close) = MANAGER.with_borrow(|manager| {
+            let bound_key = manager.window.as_ref().map(WindowHandle::key);
+            let same_bound = bound_key == target_key;
+            // Only clear slots/rects when leaving a previously bound window or switching
+            // to a different pending window; keep geometry laid out while waiting for the
+            // same incoming popout window's raw handle.
+            let needs_close = !same_bound
+                && (manager.window.is_some() || manager.pending_window.as_deref() != target_key);
+            (same_bound, needs_close)
+        });
+        if same_bound {
             return true;
         }
-        close_window();
+        if needs_close {
+            close_window();
+        }
         let Some(window) = target else { return true };
         if window.with_raw_handle(|_| ()).is_err() {
+            MANAGER.with_borrow_mut(|manager| {
+                manager.pending_window = Some(window.key().to_owned());
+            });
             if state.popouts.top().is_some() {
                 tx.wake_after(Duration::from_millis(16));
             }
             return false;
         }
-        MANAGER.with_borrow_mut(|manager| manager.window = Some(window.clone()));
+        MANAGER.with_borrow_mut(|manager| {
+            manager.window = Some(window.clone());
+            manager.pending_window = None;
+        });
         true
     })
 }
@@ -568,6 +587,7 @@ pub fn close_window() {
         let mut manager = manager.borrow_mut();
         manager.close_page();
         manager.window = None;
+        manager.pending_window = None;
         manager.rect = None;
     });
     panes::new_window();
@@ -586,12 +606,14 @@ pub fn invalidate() {
 }
 
 /// The transformed/drawn rect already includes UI scale; do not multiply it a second time.
-pub fn place(rect: [f32; 4], dark: bool, font_size: f32, covered: bool) {
+/// Returns `true` when the slot has no active surface yet (or its look changed) and needs a poll.
+pub fn place(rect: [f32; 4], dark: bool, font_size: f32, covered: bool) -> bool {
     MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
         manager.covered = covered;
         manager.update_rect(rect, dark, font_size);
-    });
+        manager.active.is_none() || manager.look_dirty
+    })
 }
 
 impl Manager {
@@ -652,7 +674,8 @@ impl Manager {
             .as_ref()
             .is_some_and(|active| active.host.is_some() || active.loading);
         if !has_live {
-            return None;
+            // A newly opened popout can report occluded briefly before AppKit marks it visible.
+            return self.window_occluded.then_some(Duration::from_millis(200));
         }
         let timeout = self.idle_timeout();
         let remaining = self.hidden_since.map_or(timeout, |since| {
@@ -770,12 +793,13 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             }
             return false;
         };
+        let window_on_screen = manager.window.as_ref().is_some_and(super::window_on_screen);
         manager.window_hidden = !manager
             .window
             .as_ref()
             .is_some_and(super::window_not_minimized);
-        manager.covered = !manager.window.as_ref().is_some_and(super::window_on_screen)
-            || crate::view::island_dock::covers_content(state);
+        manager.window_occluded = !window_on_screen && !manager.window_hidden;
+        manager.covered = !window_on_screen || crate::view::island_dock::covers_content(state);
         let mut feedback = Feedback {
             status: state.content_status.take(),
             link: state.content_link.take(),
@@ -925,5 +949,65 @@ mod tests {
         assert!(!manager.reap_idle(hidden_at + Duration::from_secs(10)));
         assert!(manager.reap_idle(hidden_at + IDLE_DESTROY_HIDDEN));
         assert!(manager.active.is_none());
+    }
+
+    #[test]
+    fn idle_wake_rechecks_occluded_window_without_spinning_when_hidden_or_modal_covered() {
+        let now = Instant::now();
+        let mut manager = Manager::default();
+        manager.covered = true;
+        manager.window_hidden = false;
+        manager.window_occluded = true;
+        assert_eq!(manager.idle_wake(now), Some(Duration::from_millis(200)));
+
+        // Minimized/hidden window with no live host must not spin.
+        manager.window_hidden = true;
+        manager.window_occluded = false;
+        assert_eq!(manager.idle_wake(now), None);
+
+        // On-screen window covered only by a Rune modal/menu wakes on state change, not timer.
+        manager.window_hidden = false;
+        manager.window_occluded = false;
+        assert_eq!(manager.idle_wake(now), None);
+    }
+
+    #[test]
+    fn pending_popout_bind_preserves_pre_laid_out_geometry_and_mail_slot() {
+        close_window();
+        let main = WindowHandle::new("main");
+        let card1 = WindowHandle::new("card-1");
+        let card2 = WindowHandle::new("card-2");
+
+        // Start bound to main window, then transition toward incoming card-1 whose raw handle
+        // is not ready yet.
+        MANAGER.with_borrow_mut(|m| m.window = Some(main));
+        let state = State::default();
+        super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = Some(card1.clone()));
+        assert!(!bind(&state, &mut Tx::default()));
+
+        // While waiting for card-1's raw handle, card-1 lays out its content and mail slots.
+        assert!(place([12.0, 48.0, 500.0, 400.0], false, 14.0, false));
+        assert!(place_mail(
+            "mail-1",
+            [12.0, 48.0, 500.0, 400.0],
+            false,
+            14.0,
+            false
+        ));
+
+        // Re-running bind for the same pending card-1 must NOT wipe its recorded geometry.
+        assert!(!bind(&state, &mut Tx::default()));
+        assert!(MANAGER.with_borrow(|m| m.rect.is_some()));
+        assert!(panes::has_slot("mail-1"));
+
+        // Switching to a different incoming window card-2 clears card-1's stale geometry.
+        super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = Some(card2));
+        assert!(!bind(&state, &mut Tx::default()));
+        assert!(MANAGER.with_borrow(|m| m.rect.is_none()));
+        assert!(!panes::has_slot("mail-1"));
+
+        super::super::NATIVE_WINDOW.with_borrow_mut(|slot| *slot = None);
+        close_window();
+        let _ = state.ready;
     }
 }
