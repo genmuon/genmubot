@@ -1070,7 +1070,7 @@ impl ClaudeInput {
 /// Where each finished line of a CLI's output goes, within the limits.
 struct Sink {
     claude: Option<ClaudeInput>,
-    /// A successful Claude result stashed while awaiting replay of a late follow-up.
+    /// A Claude result held until a late follow-up is replayed or the output ends.
     deferred_result: Option<Vec<u8>>,
     summary: StreamSummary,
     kind: &'static str,
@@ -1160,14 +1160,12 @@ impl Sink {
                 claude.ready |= answered(value);
                 if value["type"] == "result" {
                     // Claude can finish the original answer just as input arrives.
-                    // EOF drains accepted input. Do not end before its reply.
+                    // EOF drains accepted input. Do not end before its reply. An error is held
+                    // too: Claude still runs input it has already read after a failed request.
                     claude.close_stdin();
                     if claude.updates.pending().is_some() {
-                        if value["subtype"] == "success" && value["is_error"] != true {
-                            self.deferred_result = Some(line);
-                            return;
-                        }
-                        claude.updates.finish(false).await;
+                        self.deferred_result = Some(line);
+                        return;
                     }
                 }
             }
@@ -2478,7 +2476,13 @@ print(json.dumps({"type":"result","subtype":"success","result":f"len={len(msg['m
     }
 
     #[tokio::test]
-    async fn claude_error_result_while_follow_up_pending_declines_follow_up() {
+    async fn claude_error_result_waits_to_learn_whether_the_follow_up_ran() {
+        for replayed in [false, true] {
+            error_result_with_a_pending_follow_up(replayed).await;
+        }
+    }
+
+    async fn error_result_with_a_pending_follow_up(replayed: bool) {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, BufReader};
         let long = std::time::Duration::from_secs(5);
@@ -2541,7 +2545,7 @@ print(json.dumps({"type":"result","subtype":"success","result":f"len={len(msg['m
             .unwrap();
         assert_eq!(line.trim(), "got_follow_up");
 
-        // Error result arrives while follow-up is pending; must decline immediately.
+        // Claude may already hold the follow-up when the request fails.
         let err_result = json!({
             "type": "result",
             "subtype": "error_during_execution",
@@ -2553,24 +2557,47 @@ print(json.dumps({"type":"result","subtype":"success","result":f"len={len(msg['m
             .write_all(format!("{err_result}\n").as_bytes())
             .await
             .unwrap();
+        let receipt = "674f1c80-e5d2-4331-88f9-bfc23a1d6cf8";
+        if replayed {
+            let replay = json!({"type":"user","isReplay":true,"uuid":receipt});
+            let recovered = json!({"type":"result","subtype":"success","is_error":false,
+                "result":"follow-up reply"});
+            out_writer
+                .write_all(format!("{replay}\n{recovered}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(out_writer);
+        let outcome = if replayed { "received" } else { "declined" };
         assert_eq!(
             tokio::time::timeout(long, calls.recv())
                 .await
                 .unwrap()
                 .unwrap(),
-            json!({"declined":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8"})
+            json!({(outcome):receipt})
         );
-        drop(out_writer);
 
         let summary = tokio::time::timeout(long, pump_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(summary.failed);
-        assert!(summary.upstream_error);
-        assert!(!summary.terminal_success);
-        while events.recv().await.is_some() {}
+        assert_eq!(summary.failed, !replayed);
+        assert_eq!(summary.upstream_error, !replayed);
+        assert_eq!(summary.terminal_success, replayed);
+        let mut results = Vec::new();
+        while let Some((_, event)) = events.recv().await {
+            if event["type"] == "result" {
+                results.push(event["result"].clone());
+            }
+        }
+        let kept = if replayed {
+            "follow-up reply"
+        } else {
+            "529 overloaded_error"
+        };
+        assert_eq!(results, [kept]);
+        assert!(calls.try_recv().is_err());
         let _ = child.wait().await;
     }
 }

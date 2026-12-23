@@ -2565,8 +2565,16 @@ async fn run_turn_engine_loop(
             vendor: active_vendor,
             ..launch.clone()
         };
-        if !backup_keys.is_empty() {
-            now.redact.extend(backup_keys.iter().cloned());
+        if took.is_some() {
+            // The backup's output hides every key used so far, the first vendor's included.
+            now.redact.extend(
+                launch
+                    .vendor
+                    .map(|vendor| vendor.key.clone())
+                    .into_iter()
+                    .chain(backup_keys.iter().cloned())
+                    .filter(|key| !key.is_empty()),
+            );
         }
         let dispatch = match prepared.dispatch(id, bot, node, &now, took.is_some(), &mut fresh) {
             Ok(dispatch) => dispatch,
