@@ -4666,3 +4666,26 @@ async fn mcp_is_read_distrusts_added_servers_and_requires_strict_bool_hint_exhau
         );
     }
 }
+
+#[test]
+fn notion_only_replaces_its_grant_id_on_sign_in() {
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, "notion");
+    let status = || hub.status(&a, "notion").unwrap();
+    assert!(status()["grant_id"].is_null());
+    assert!(hub
+        .save("notion", json!({"grant_id":"other"}).as_object().unwrap())
+        .is_err());
+    let first = json!({"access_token":"initial"});
+    hub.keep_tokens("notion", &first, None).unwrap();
+    let grant = status()["grant_id"].clone();
+    assert!(uuid::Uuid::parse_str(grant.as_str().unwrap()).is_ok());
+    let stored = hub.store.get("notion").unwrap();
+    let fresh = json!({"access_token":"refreshed"});
+    hub.keep_tokens("notion", &fresh, Some(&stored.fields))
+        .unwrap();
+    assert_eq!(status()["grant_id"], grant);
+    hub.keep_tokens("notion", &fresh, None).unwrap();
+    assert_ne!(status()["grant_id"], grant);
+}

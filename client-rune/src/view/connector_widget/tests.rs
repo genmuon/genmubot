@@ -1415,3 +1415,39 @@ fn an_account_change_removes_only_its_own_connector_drafts() {
     assert!(s.connector_widgets.notion.title.is_none());
     assert!(s.panel.is_none());
 }
+
+#[test]
+fn notion_drafts_and_late_reads_stay_with_their_grant() {
+    let catalog = |grant: Option<&str>, verified, account| {
+        json!({"connectors":[{"id":"notion","account":account,"status":"connected",
+            "grant_id":grant, "verified_at":verified}]})
+    };
+    for original in [None, Some("first")] {
+        let mut s = State {
+            boot: catalog(original, "earlier", "2 tools"),
+            ..State::default()
+        };
+        notion::create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(rune::TextEdit::new("mine"));
+        notion::close(&mut s);
+        let path = notion_path(&s, "notion");
+        s.connector_widgets.reading.insert(path.clone());
+        s.panel_cache.insert(path.clone(), json!({"old":true}));
+        let count = if original.is_some() {
+            "3 tools"
+        } else {
+            "2 tools"
+        };
+        changed_accounts(&mut s, &catalog(original, "later", count), false);
+        notion::create(&mut s, "notion");
+        assert_eq!(
+            s.connector_widgets.notion.title.as_ref().unwrap().text,
+            "mine"
+        );
+        changed_accounts(&mut s, &catalog(Some("second"), "later", "2 tools"), false);
+        notion::create(&mut s, "notion");
+        assert_eq!(s.connector_widgets.notion.title.as_ref().unwrap().text, "");
+        answer(&mut s, path.clone(), Ok(json!({"old":true})));
+        assert!(!s.panel_cache.contains_key(&path));
+    }
+}

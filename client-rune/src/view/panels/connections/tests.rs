@@ -56,9 +56,15 @@ fn team_catalog_refresh_and_late_replies_drop_only_the_replaced_accounts_draft()
     fn title(s: &State) -> &str {
         &s.connector_widgets.notion.title.as_ref().unwrap().text
     }
-    let catalog =
-        |account, status| json!({"connectors":[{"id":"notion","account":account,"status":status}]});
-    for callback in [false, true] {
+    for (callback, same_label) in [(false, false), (true, false), (false, true)] {
+        let catalog = |account, status| {
+            let mut item = json!({"id":"notion","account":account,"status":status});
+            if same_label {
+                item["grant_id"] = json!(account);
+                item["account"] = json!("2 tools");
+            }
+            json!({"connectors":[item]})
+        };
         let mut s = state("notion");
         s.hooks = std::sync::Arc::new(Admin);
         s.connections.team = true;
