@@ -238,7 +238,7 @@ pub(in crate::view) fn close_over_chat(s: &mut State) -> bool {
         && !super::popout::covers_main(s)
         && (super::island_dock::glance::escape(s)
             || !super::island_dock::narrow(s)
-                && !s.collaborating()
+                && !super::coordination::workspace_visible(s)
                 && super::chat_side::escape_overlay(s))
 }
 
@@ -293,6 +293,7 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
 pub(crate) fn typing(s: &State, phone: bool) -> bool {
     let queued = s.queue_editor.as_ref().is_some_and(|q| q.text.focused);
     !phone
+        && s.popouts.width.get().is_none()
         && (s.composer.focused || queued)
         && !archived(s)
         && (!s.is_room_selected() || s.collaborating())

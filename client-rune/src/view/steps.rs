@@ -279,7 +279,7 @@ impl<'a> Checklist<'a> {
                 .range_value(0.0, 0.0, total as f64);
         }
         let flag = id.to_owned();
-        control
+        super::icon_key::keeps_typing(control, super::quota::PHONE)
             .role("button")
             .focusable(true)
             .radius(theme::radius::SM)

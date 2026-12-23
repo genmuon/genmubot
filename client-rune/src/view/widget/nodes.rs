@@ -24,6 +24,8 @@ struct Cx<'a> {
     /// The width this part has to itself: the pane's, less what cards, columns and grids
     /// around it take.
     room: f32,
+    /// Inside a row that is pressed as a whole.
+    in_row: bool,
 }
 
 /// Pressing a control of a card leaves the keyboard in a message being typed.
@@ -52,6 +54,7 @@ pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     let root = root_path("r", node);
     part(
         &Cx {
+            in_row: false,
             s,
             k,
             id,
@@ -77,6 +80,7 @@ pub(super) fn answer(
 ) -> El {
     let titled = node["t"] == "card" && str_of(node, "title").is_some();
     let mut cx = Cx {
+        in_row: false,
         s,
         k,
         id,
@@ -511,6 +515,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     move |_: &State, i| format!("widget-slot-{key_path}.{i}").into(),
                     move |s: &State, i| {
                         let cx = Cx {
+                            in_row: false,
                             s,
                             k: &kit,
                             id: &id,
@@ -1599,7 +1604,14 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
                 }
             }
             Some("check") if !separate => check(cx, child, false).key(format!("widget-check-{at}")),
-            _ => part(cx, child, &at),
+            _ => part(
+                &Cx {
+                    in_row: !inert,
+                    ..*cx
+                },
+                child,
+                &at,
+            ),
         });
     }
     let e = match above {
@@ -1962,6 +1974,8 @@ fn button(cx: &Cx, node: &Value) -> El {
     let disabled = p["disabled"] == true;
     match handler(node, "press") {
         Some(h) if !disabled => b = b.on_press(fire_on(cx, h, Value::Null)),
+        // Switched off, it leaves the press to the row around it.
+        _ if cx.in_row => return b.disabled(true).build(cx.k),
         _ => b = b.disabled(true),
     }
     keeps_typing(cx, b.build(cx.k))
@@ -3784,6 +3798,7 @@ mod tests {
             {"t":"input","p":{"key":"note-a","value":"alpha"}}
         ]});
         let cx = Cx {
+            in_row: false,
             s: &s,
             k: &crate::theme::kit(false),
             id: "w",

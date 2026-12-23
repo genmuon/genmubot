@@ -419,6 +419,7 @@ fn action_card(k: &Kit) -> El {
 fn task_card(s: &State, k: &Kit, task: &Value, i: usize, lane: usize) -> El {
     let card = action_card(k)
         .key(format!("coord-task-{i}"))
+        .focus_return("coord-back")
         .label(title(task))
         .on_press(move |s: &mut State| inspect(s, i))
         .gap(8.0)

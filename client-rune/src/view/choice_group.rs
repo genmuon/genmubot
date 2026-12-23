@@ -198,7 +198,7 @@ impl ChoiceGroup {
                     .press(k.c.text_base.alpha(0.05));
             }
             option = if disabled {
-                option.opacity(0.45)
+                option.opacity(0.45).on_press(|_: &mut State| {})
             } else if can_lift {
                 super::tabs::held(
                     &self.key,

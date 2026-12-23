@@ -465,7 +465,7 @@ fn tab_body<S: 'static>(
         tab = tab.fill(rune::Color::TRANSPARENT);
     }
     if disabled {
-        tab.opacity(0.45)
+        tab.opacity(0.45).on_press(|_: &mut S| {})
     } else {
         tab.on_press(move |s: &mut S, tx: &mut rune::Tx| press(s, tx))
             .press_scale(0.96)

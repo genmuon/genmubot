@@ -217,7 +217,7 @@ pub(crate) fn icon_key_in<S: 'static>(
 
 /// Leaves the keyboard where it is when this key is pressed, so a half-typed message goes on.
 /// On a phone the press still folds the on-screen keyboard.
-pub(super) fn keeps_typing(key: El, phone: bool) -> El {
+pub(crate) fn keeps_typing(key: El, phone: bool) -> El {
     if phone {
         return key;
     }

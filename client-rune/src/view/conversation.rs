@@ -656,12 +656,11 @@ pub(super) fn chat(
             col()
                 .key(format!("older-{page}"))
                 .self_center()
-                .child(button_off(
-                    "load-older",
-                    tr("加载更早的消息"),
-                    k,
-                    s.busy,
-                    |s| s.dispatch(Action::LoadOlder),
+                .child(goes_on_typing(
+                    s,
+                    button_off("load-older", tr("加载更早的消息"), k, s.busy, |s| {
+                        s.dispatch(Action::LoadOlder)
+                    }),
                 ))
                 .on_drawn_layout_tx(move |s: &mut State, [_, y, _, h], tx| {
                     if s.older == Some(before)
@@ -1018,9 +1017,12 @@ pub(super) fn chat(
                         .min_w(0.0)
                         .wrap_anywhere(),
                 )
-                .child(button("reconnect", tr("重试"), k, |s| {
-                    s.dispatch(Action::Refresh)
-                })),
+                .child(goes_on_typing(
+                    s,
+                    button("reconnect", tr("重试"), k, |s| {
+                        s.dispatch(Action::Refresh)
+                    }),
+                )),
         );
     }
     if super::update::unhidden(s)

@@ -3061,11 +3061,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .center_y()
                     .justify_end()
                     .flex_wrap()
-                    .children(
-                        footer
-                            .into_iter()
-                            .map(|key| super::conversation::goes_on_typing(s, key)),
-                    ),
+                    .children(footer.into_iter().map(|key| {
+                        super::conversation::goes_on_typing(s, key.preserve_focus_on_press(false))
+                    })),
             );
     }
     let card = ActionCard {

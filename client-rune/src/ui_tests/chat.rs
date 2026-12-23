@@ -1369,8 +1369,16 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
 #[test]
 fn a_double_click_on_a_key_that_waits_leaves_the_keyboard_in_the_message_box() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
-        for key in ["approve-p", "reject-p", "queue-cancel-later"] {
+        for key in [
+            "approve-p",
+            "reject-p",
+            "queue-cancel-later",
+            "question-option-q-pick-0-0",
+        ] {
             let mut rt = open_rt(size, |s| {
+                if key.starts_with("question-") {
+                    return fixtures::questions(s);
+                }
                 s.messages = vec![request("p")];
                 s.queued_messages = Some(vec![later()]);
             });
@@ -1545,6 +1553,156 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
     }
 }
 
+/// Keys that a failure, a long chat, a second computer or a bookmark's preview brings, and what a
+/// press on another key reveals.
+#[test]
+fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
+    fn reply(s: &mut State, more: Value) {
+        fixtures::chat(s);
+        let mut row = json!({"id": 2, "entry": 2, "role": "assistant", "text": "Done",
+            "task_id": "t", "activity": {"elapsed_secs": 8, "finished": true}});
+        let more = more.as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(more);
+        s.messages = vec![row];
+        (s.chat_side, s.chat_side_tab) = (true, crate::model::ChatSideTab::Overview);
+    }
+    fn stacked(s: &mut State) {
+        fixtures::shelf_glance(s);
+        let folder = s.mail.boxes["fixture-mail"].folder.clone();
+        let target =
+            json!({"kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread"});
+        let saved = json!({"stacks": ["mail"], "links": [{"id": "link-a", "target": target}]});
+        s.island_dock.glance.restore(&saved);
+    }
+    let scenes: [(fn(&mut State), &[&str]); 10] = [
+        (
+            |s| {
+                fixtures::chat(s);
+                s.older = Some(5);
+            },
+            &["load-older"],
+        ),
+        (
+            |s| {
+                fixtures::chat(s);
+                s.chat_read_error = Some("x".into());
+            },
+            &["reconnect"],
+        ),
+        (
+            |s| {
+                fixtures::usage(s);
+                s.panel = None;
+                let computers = json!({"computers": [{"id": "main"},
+                    {"id": "mac", "name": "Studio", "online": true}]});
+                s.panel_cache.insert("/computers".into(), computers);
+                s.boot = json!({});
+                island_dock::show(s, island_dock::USAGE);
+            },
+            &["usage-computer-next"],
+        ),
+        (
+            |s| {
+                let step = |name: &str| json!([name, "completed", 3, []]);
+                let steps: Vec<_> = ["a", "b", "c", "d", "e"].map(step).into();
+                reply(s, json!({"steps": steps}));
+            },
+            &["checklist-0-t"],
+        ),
+        (
+            |s| {
+                let step = json!({"id": "s", "kind": "command", "text": "ls", "status": "done"});
+                reply(s, json!({"run_steps": [step]}));
+                s.developer = true;
+            },
+            &["plan-done-t", "run-steps-t-0", "run-steps-t-0-retry"],
+        ),
+        (
+            |s| {
+                let open = json!([{"type": "open", "target": "space", "label": "Space"}]);
+                let text = format!("Try this.\n\n```genmubot-cat-actions\n{open}\n```\n");
+                reply(s, json!({"text": text}));
+                s.bots
+                    .push(json!({"id": "cat", "name": "Cat", "special": "cat"}));
+                s.selected = Some("cat".into());
+            },
+            &["cat-action-1-0"],
+        ),
+        (fixtures::shelf_glance, &["glance-open-fixture-mail"]),
+        (
+            stacked,
+            &["island-bookmark-fixture-mail", "glance-member-link-a"],
+        ),
+        (stacked, &["island-bookmark-fixture-mail", "glance-unstack"]),
+        // Its rows are drawn again only when something in them changes.
+        (
+            |s| {
+                fixtures::mail_folders(s);
+                s.mail.mailbox_mut().unwrap().selecting = true;
+            },
+            &["mail-message-0"],
+        ),
+    ];
+    for (scene, keys) in scenes {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            scene(s);
+            s.panel = None;
+        });
+        rt.tap_key(MESSAGE_BOX);
+        type_on(&mut rt, "one ");
+        for key in keys {
+            rt.tap_key(key);
+            // The details of a step could not be read.
+            rt.upd(|s| s.panel_cache.retain(|path, _| !path.ends_with("/steps")));
+            settle_rt(&mut rt);
+        }
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{keys:?}");
+    }
+}
+
+/// It takes no press of its own, typing or not.
+#[test]
+fn a_switched_off_key_in_a_row_leaves_the_press_to_the_row() {
+    let code = "let n = 0; widget({ view: () => \
+        rows(row({title: 'Row ' + n, press: () => { n += 1; }}, button('Off'))) })";
+    for typed in [false, true] {
+        let mut rt = widget_runtime(json!({"id": "w", "name": "Plan", "version": "v1"}), code);
+        if typed {
+            rt.tap_key(MESSAGE_BOX);
+        }
+        rt.tap_key("widget-button-r.0.0");
+        settle_rt(&mut rt);
+        assert!(shows(&rt, "Row 1"), "{typed}");
+        assert_eq!(rt.state.composer.focused, typed);
+    }
+}
+
+/// Both stand in the same place, with the same keys.
+#[test]
+fn the_first_request_of_a_widget_leaves_the_next_space_no_second_to_decide() {
+    let ask = |title: &str| {
+        json!({"connector": "github", "method": "POST", "path": "/repos/o/r/issues",
+            "body": {"title": title}})
+    };
+    let (first, second) = (ask("first"), ask("second"));
+    let code = format!(
+        "widget({{ view: () => button('Go', () => {{ request({first}); request({second}); }}) }})"
+    );
+    for key in ["widget-request-cancel", "widget-request-confirm"] {
+        let mut rt = widget_runtime(json!({"id": "w", "name": "Plan", "version": "v1"}), &code);
+        rt.tap_key("widget-button-r");
+        // On nothing.
+        rt.pointer_down(640.0, 4.0);
+        rt.pointer_up(640.0, 4.0);
+        rt.tap_key(key);
+        settle_rt(&mut rt);
+        assert!(shows(&rt, "second"), "{key}");
+        type_on(&mut rt, " ");
+        assert!(shows(&rt, "second"), "{key}");
+    }
+}
+
 #[test]
 fn choosing_files_in_the_space_leaves_the_keyboard_in_the_message_box() {
     let mut rt = open_rt((1280.0, 860.0), |s| fixtures::space(s, "mine"));
@@ -1648,6 +1806,8 @@ fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
             (None, "coord-records", "coord-back"),
             (Some("coord-records"), "coord-back", "coord-flow"),
             (None, "coord-flow", "coord-back"),
+            (None, "coord-task-1", "coord-back"),
+            (Some("coord-flow"), "coord-node-1", "coord-back"),
         ] {
             let starter = key == "empty-starter-0";
             let mut rt = open_rt(size, |s| {
@@ -1911,6 +2071,20 @@ fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message
             assert!(rt.no(key), "{key}");
         }
     }
+
+    // Over the records of a group's plan as well.
+    let mut rt = open_rt((800.0, 760.0), |s| {
+        coordination::fixture::scene(s, true);
+        coordination::open_records(s);
+        (s.panel, s.chat_side) = (None, true);
+    });
+    rt.on_key = Some(window_key);
+    rt.upd(|s| s.composer.focused = true);
+    rt.upd(quote);
+    assert!(rt.has("chat-side"));
+    key_press(&mut rt, Key::Escape);
+    settle_rt(&mut rt);
+    assert!(rt.no("chat-side") && quoted(&rt.state));
 
     // The side panel a narrow window leaves out does not swallow the key.
     let mut rt = half_typed((390.0, 844.0));

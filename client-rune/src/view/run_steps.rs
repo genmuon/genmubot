@@ -510,12 +510,15 @@ fn step_detail(
             line = line.w_full();
             msg = msg.wrap_anywhere().min_w(0.0).grow(1.0);
         }
-        line.child(msg).child(button_off(
-            format!("{key}-{}", btn.0),
-            tr(btn.1),
-            k,
-            !s.ready,
-            move |s: &mut State| request_steps(s, &path),
+        line.child(msg).child(super::conversation::goes_on_typing(
+            s,
+            button_off(
+                format!("{key}-{}", btn.0),
+                tr(btn.1),
+                k,
+                !s.ready,
+                move |s: &mut State| request_steps(s, &path),
+            ),
         ))
     };
     let Some(cached) = s.panel_cache.get(steps_path) else {

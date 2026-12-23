@@ -507,7 +507,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         .top()
         .is_some_and(|w| Some(w.key()) != tx.window_key())
     {
-        return false;
+        return tx.window_key().is_none_or(|key| key == "main")
+            && !has_modal_overlay(s)
+            && conversation::close_over_chat(s);
     }
     if panels::appearance::has_open_colour_card(s) {
         panels::appearance::close_colour_card(s);
@@ -1794,7 +1796,8 @@ pub(crate) fn hung_menu(
     // Menu::size already caps long names. A wider field can still set its own minimum.
     .w(w.max(min_width));
     let mut list = fit_select(surface, &anchor, h).modal(true, close);
-    if !s.edits.get(SELECT_OPEN).is_some_and(|open| open.focused) {
+    let in_card = s.popouts.width.get().is_some();
+    if in_card || !s.edits.get(SELECT_OPEN).is_some_and(|open| open.focused) {
         list = list.focus_return(anchor);
     }
     [rune_kit::scrim(format!("{key}-scrim"), close), list]

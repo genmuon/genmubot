@@ -2809,6 +2809,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 s.docked,
                 s.ready,
                 s.mail.busy,
+                super::conversation::typing(s, super::quota::PHONE),
             ),
             (
                 b.revision,
