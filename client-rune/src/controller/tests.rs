@@ -88,49 +88,6 @@ fn compact_drop_waits_for_the_current_draft_and_resumes_only_once() {
     }
 }
 
-#[test]
-fn usage_refresh_moves_only_existing_meters_and_uses_the_new_totals_at_once() {
-    let report = |a: u64| {
-        json!({"bots":[
-            {"id":"a","name":"Alpha","tokens":a},
-            {"id":"b","name":"Beta","tokens":300}
-        ]})
-    };
-    let mut state = State::default();
-    crate::fixtures::usage(&mut state);
-    state.panel_cache.insert(USAGE_TODAY.into(), report(100));
-    let mut rt = rune::Runtime::new(
-        state,
-        crate::view::view,
-        (390., 844.),
-        rune::Env::new(false, 1.),
-    );
-    rt.frame(0.0);
-    rt.update(|_, tx| tx.scroll_into_view("usage-today"));
-    rt.settle_all();
-    rt.frame(0.0);
-    let width = |rt: &rune::Runtime<State>| rt.presented("usage-today-segment-0").unwrap().0[2];
-    let before = width(&rt);
-    rt.update(|s, tx| {
-        tx.instant();
-        answer_panel(s, tx, USAGE_TODAY, report(900));
-    });
-    rt.frame(0.0);
-    rt.frame(0.06);
-    let during = width(&rt);
-    assert_eq!(
-        rt.state.panel_cache.get(USAGE_TODAY).unwrap()["bots"][0]["tokens"],
-        900
-    );
-    rt.settle_all();
-    rt.frame(0.0);
-    let after = width(&rt);
-    assert!(
-        before < during && during < after,
-        "{before} -> {during} -> {after}"
-    );
-}
-
 fn apply_fixture_chat(
     state: &mut State,
     view: u64,

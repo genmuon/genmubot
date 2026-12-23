@@ -1341,7 +1341,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .key(format!("chat-side-context-section-{section_id}"))
                     .role("button")
                     .label(format!(
-                        "{title} · {} · {}",
+                        "{title}, {}, {}",
                         cat.items.len(),
                         format_context_tokens(cat.tokens)
                     ))
@@ -2127,7 +2127,7 @@ mod tests {
         // Only what still waits, by what it is.
         let asked = waiting(&s);
         assert_eq!(asked.len(), 1);
-        assert!(asked[0].contains(" · "));
+        assert!(asked[0].contains("\u{2003}"));
         s.messages.push(json!({"role":"question","action":{"status":"pending","connector":"question","request":{"body":{"questions":[{"question":"用哪个邮箱发？"}]}}}}));
         assert_eq!(waiting(&s)[0], "用哪个邮箱发？");
         s.messages.push(

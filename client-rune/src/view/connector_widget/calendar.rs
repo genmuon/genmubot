@@ -280,7 +280,12 @@ fn format_event_time(event: &Value) -> String {
     if event["all_day"] == true {
         if let Ok(d) = NaiveDate::parse_from_str(start_str, "%Y-%m-%d") {
             let weekday = super::weekday_label(d.weekday());
-            return format!("{} · {} ({})", d.format("%Y-%m-%d"), weekday, tr("全天"));
+            return format!(
+                "{}\u{2003}{} ({})",
+                d.format("%Y-%m-%d"),
+                weekday,
+                tr("全天")
+            );
         }
         return format!("{start_str} ({})", tr("全天"));
     }
@@ -289,7 +294,7 @@ fn format_event_time(event: &Value) -> String {
             let weekday = super::weekday_label(start.weekday());
             if start.date_naive() == end.date_naive() {
                 format!(
-                    "{} · {}  {} – {}",
+                    "{}\u{2003}{}\u{2003}{} – {}",
                     start.format("%Y-%m-%d"),
                     weekday,
                     start.format("%H:%M"),
@@ -306,7 +311,7 @@ fn format_event_time(event: &Value) -> String {
             }
         }
         (Some(start), None) => format!(
-            "{} · {}  {}",
+            "{}\u{2003}{}\u{2003}{}",
             start.format("%Y-%m-%d"),
             super::weekday_label(start.weekday()),
             start.format("%H:%M")

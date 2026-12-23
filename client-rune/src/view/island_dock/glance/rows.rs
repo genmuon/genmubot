@@ -256,7 +256,7 @@ fn reply_item(
     let meta = if end.is_empty() {
         name.to_owned()
     } else {
-        format!("{end} · {name}")
+        format!("{end}\u{2003}{name}")
     };
     let card = source_card::summary("widget", &title, &meta);
     let quote = widget::markdown(&quoted);

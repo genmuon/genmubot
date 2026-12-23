@@ -1719,9 +1719,9 @@ fn update_label(phase: &updater::Phase) -> String {
         Phase::Checking => t("正在检查更新…", &[]),
         Phase::Downloading(_) => t("正在下载更新…", &[]),
         Phase::Installing(_) => t("正在安装更新…", &[]),
-        Phase::Current => t("已是最新版 · 重新检查", &[]),
+        Phase::Current => t("已是最新版，重新检查", &[]),
         Phase::Error(_) | Phase::Unreachable(_) | Phase::KeptPrevious(_) => {
-            t("更新失败 · 重试", &[])
+            t("更新失败，重试", &[])
         }
         Phase::Ready(version) => t("重启更新到 {0}", &[version]),
         Phase::Idle => t("检查更新", &[]),

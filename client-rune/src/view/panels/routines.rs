@@ -253,7 +253,7 @@ impl RoutineForm {
                     .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
                     .map(|dt| shared::moment(dt.timestamp()))
                     .unwrap_or(at);
-                Ok(t("一次 · {0}", &[&formatted]))
+                Ok(format!("{}\u{2003}{formatted}", t("一次", &[])))
             }
             ScheduleSpec::Watch(path) => Ok(shared::watch_label(&path)),
         }
@@ -795,7 +795,7 @@ fn bot_picker_choices(s: &State) -> Vec<(String, String)> {
         };
         let name = bot["name"].as_str().unwrap_or(id);
         let base = if name_counts.get(name).copied().unwrap_or(0) > 1 {
-            format!("{name} · {id}")
+            format!("{name}\u{2003}{id}")
         } else {
             name.to_owned()
         };

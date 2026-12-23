@@ -1348,9 +1348,10 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
 
 fn status(item: &Value) -> String {
     match item["status"].as_str() {
-        Some("connected") => item
-            .str_nonempty("account")
-            .map_or_else(|| tr("已连接"), |account| t("已连接 · {0}", &[account])),
+        Some("connected") => item.str_nonempty("account").map_or_else(
+            || tr("已连接"),
+            |account| format!("{}\u{2003}{account}", tr("已连接")),
+        ),
         Some("configured_unverified") => tr("已保存，未通过验证"),
         _ => tr("未连接"),
     }
@@ -1384,6 +1385,8 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
     } else {
         Some(status(item))
     };
+    // The section named for it already says so.
+    let under_connected = key.starts_with("connection-on-");
     let card = crate::theme::card(k)
         .key(key)
         .role("button")
@@ -1419,7 +1422,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
                         .child(copy(name, k).max_lines(1))
                         .children(caption.map(|line| note(&line, k).max_lines(1))),
                 )
-                .children(connected.then(|| {
+                .children((connected && !under_connected).then(|| {
                     crate::view::badge::badge(tr("已连接"), crate::view::badge::Tone::Success, k)
                 }))
                 .children(policy(item, k)),
@@ -1498,7 +1501,7 @@ fn grid<'a>(items: impl IntoIterator<Item = &'a Value>, k: &Kit, per: usize, pre
         }))
 }
 
-fn section_head(k: &Kit, title: String, count: usize, more: Option<(&str, String)>) -> El {
+fn section_head(k: &Kit, title: String, more: Option<(&str, String)>) -> El {
     row()
         .w_full()
         .min_h(32.0)
@@ -1509,11 +1512,6 @@ fn section_head(k: &Kit, title: String, count: usize, more: Option<(&str, String
                 .role("heading")
                 .font(crate::theme::font(k, 13.0, 600.0))
                 .color(k.c.text_base),
-        )
-        .child(
-            text(count.to_string())
-                .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
-                .color(k.c.text_muted),
         )
         .child(el().grow(1.0))
         .children(more.map(|(category, owned)| {
@@ -1589,20 +1587,26 @@ pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
                 .key("connection-connected")
                 .w_full()
                 .gap(6.0)
-                .child(section_head(k, tr("已连接"), connected.len(), None))
+                .child(section_head(k, tr("已连接"), None))
                 .child(grid(connected.iter().copied(), k, per, "connection-on-"))
         }))
-        .children(categories(s, all).into_iter().map(|category| {
+        .children(categories(s, all).into_iter().filter_map(|category| {
+            // What is connected already stands in the section above.
             let items: Vec<_> = all
                 .iter()
-                .filter(|item| item["category"] == category)
+                .filter(|item| item["category"] == category && item["status"] != "connected")
                 .collect();
+            if items.is_empty() {
+                return None;
+            }
             let more = (items.len() > shown).then(|| (category, category.to_owned()));
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(section_head(k, t_server(category), items.len(), more))
-                .child(grid(items.into_iter().take(shown), k, per, "connection-"))
+            Some(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(section_head(k, t_server(category), more))
+                    .child(grid(items.into_iter().take(shown), k, per, "connection-")),
+            )
         }))
         .children(
             (!s.developer && (team_tab(s) || !s.boot["team"].is_object())).then(|| {

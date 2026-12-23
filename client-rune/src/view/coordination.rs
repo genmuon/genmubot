@@ -280,7 +280,7 @@ fn detail(k: &Kit, s: &State, p: &Value, i: usize) -> El {
         .collect::<Vec<_>>();
     if !upstream.is_empty() {
         card = card.child(
-            text(format!("{} · {}", tr("前置任务"), upstream.join(" / ")))
+            text(format!("{}\u{2003}{}", tr("前置任务"), upstream.join(", ")))
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere(),

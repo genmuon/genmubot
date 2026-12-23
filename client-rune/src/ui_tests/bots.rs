@@ -2377,10 +2377,6 @@ fn the_general_page_keeps_the_usage_bar_without_a_chat_overlay_setting() {
     );
     assert!(!rt.shows("屏幕边显示用量"));
     assert!(rt.no("general-screen-island"));
-    assert!(rt.has_text("在屏幕边缘显示一条可随时查看额度的浮条"));
-    assert!(
-        rt.has_text("显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。")
-    );
 }
 
 #[test]

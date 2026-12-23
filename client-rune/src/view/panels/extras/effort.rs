@@ -54,7 +54,7 @@ pub(super) fn control(
     let value = at.and_then(|i| levels[i].as_str());
     let caption = effort_name(value);
     let accessible = if preview.is_none() && explicit.is_none() && value.is_some() {
-        format!("{} · {caption}", tr("默认"))
+        format!("{}, {caption}", tr("默认"))
     } else {
         caption.clone()
     };
@@ -100,7 +100,7 @@ pub(super) fn control(
                 &id,
                 &patch,
                 Some(&format!(
-                    "{} · {}",
+                    "{}\u{2003}{}",
                     tr("思考强度"),
                     effort_name(Some(level))
                 )),

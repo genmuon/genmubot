@@ -56,27 +56,7 @@ fn setting_row(title: &str, trailing: El, k: &Kit) -> El {
 }
 
 fn setting_row_hint(title: &str, hint: &str, trailing: El, k: &Kit) -> El {
-    row()
-        .w_full()
-        .min_h(36.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(label(title, k))
-                .child(
-                    text(tr(hint))
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                ),
-        )
-        .child(trailing)
+    setting_row(title, trailing, k).help(tr(hint))
 }
 
 pub(super) fn switch(

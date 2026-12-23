@@ -546,7 +546,7 @@ fn button<S: 'static>(s: &State, k: &Kit, id: &str) -> Option<(String, String, E
     }
     let (label, glyph) = match id {
         "translate" => (tr("翻译"), &icons::GLOBE),
-        "explain" => (tr("解释"), &icons::SPARKLES),
+        "explain" => (tr("解释"), &icons::INFO),
         "summarize" => (tr("总结"), &more::FILE_TEXT),
         "search" => (tr("搜索"), &icons::SEARCH),
         "copy" => (tr("复制"), &icons::COPY),

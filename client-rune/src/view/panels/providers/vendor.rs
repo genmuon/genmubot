@@ -111,7 +111,7 @@ pub(super) fn row(
                         p["name"].as_str().unwrap_or(engine)
                     );
                     if isolated_primary(s) && !installable(s, p) {
-                        format!("{install} · {}", tr("个人工作台"))
+                        format!("{install}\u{2003}{}", tr("个人工作台"))
                     } else {
                         install
                     }

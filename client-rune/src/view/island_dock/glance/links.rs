@@ -118,7 +118,7 @@ impl Destination {
                     Filter::Unread => tr("未读"),
                     Filter::Starred => tr("星标"),
                 };
-                format!("{label} · {mailbox}")
+                format!("{label}\u{2003}{mailbox}")
             }
         }
     }

@@ -169,12 +169,12 @@ pub(in crate::view) fn choice_title(
         str::to_owned,
     );
     let title = if thread["archived"] == true {
-        format!("{} · {title}", tr("归档"))
+        format!("{}\u{2003}{title}", tr("归档"))
     } else {
         title
     };
     match thread.str_nonempty("owner") {
-        Some(owner) => format!("{owner} · {title}"),
+        Some(owner) => format!("{owner}\u{2003}{title}"),
         None => title,
     }
 }
@@ -549,7 +549,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                             })
                         },
                     )
-                    .label(format!("{} · {title}", tr("更多操作"))),
+                    .label(format!("{}, {title}", tr("更多操作"))),
                 );
             }
             list = list.raw(entry, width, row_height);
@@ -854,7 +854,7 @@ pub(super) fn heading(
         })
     });
     let subtitle = match provider.filter(|provider| !provider.is_empty()) {
-        Some(provider) => format!("{name} · {provider}"),
+        Some(provider) => format!("{name}\u{2003}{provider}"),
         None => name.to_owned(),
     };
     let title = title.unwrap_or_else(|| tr("主对话"));
@@ -911,7 +911,7 @@ pub(super) fn open_conversation(
         return None;
     }
     let label = match hint {
-        Some(_) => format!("{title} · {}", tr("团队可见")),
+        Some(_) => format!("{title}, {}", tr("团队可见")),
         None => title.to_owned(),
     };
     Some(
@@ -946,8 +946,8 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
     }
     let hint = team_hint(s, k, bot);
     let context = match hint {
-        Some(_) => format!("{title} · {} · {subtitle}", tr("团队可见")),
-        None => format!("{title} · {subtitle}"),
+        Some(_) => format!("{title}, {}, {subtitle}", tr("团队可见")),
+        None => format!("{title}, {subtitle}"),
     };
     let value = row()
         .gap(6.0)

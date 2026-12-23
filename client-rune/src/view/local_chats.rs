@@ -1246,7 +1246,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> El {
         {
             body = body.child(detail(
                 format!(
-                    "{} · {}",
+                    "{}\u{2003}{}",
                     provider_label(provider),
                     access_label(&preview.access)
                 ),

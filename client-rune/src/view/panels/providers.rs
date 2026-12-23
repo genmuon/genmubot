@@ -517,7 +517,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             let subtitle = if supports_edge_limits(s, id)
                 && s.usage_edge_hidden.iter().any(|entry| entry == id)
             {
-                format!("{subtitle} · {}", tr("侧边栏已隐藏"))
+                format!("{subtitle}\u{2003}{}", tr("侧边栏已隐藏"))
             } else {
                 subtitle
             };
@@ -556,7 +556,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             col()
                 .w_full()
                 .gap(6.0)
-                .child(section_heading(k, "CLI · 订阅登录", refresh_key(s, k)))
+                .child(section_heading(k, "订阅登录", refresh_key(s, k)))
                 .child(group(k, cli_rows)),
         );
     }
@@ -611,11 +611,10 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 }),
             ));
         }
-        let mut api_section =
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(section_heading(k, "API · 密钥直连", add));
+        let mut api_section = col()
+            .w_full()
+            .gap(6.0)
+            .child(section_heading(k, "API Key", add));
         if !api_rows.is_empty() {
             api_section = api_section.child(group(k, api_rows));
         }
@@ -692,7 +691,7 @@ fn cli_status(provider: &Value, job: Option<&Value>) -> String {
     let account = provider["account"].as_str().filter(|a| !a.is_empty());
     if provider["signed_in"] == true {
         return match account {
-            Some(account) => format!("{} · {account}", tr("已登录")),
+            Some(account) => format!("{}\u{2003}{account}", tr("已登录")),
             None if id == "opencode" && provider["team_console"] != true => tr("免费模型可用"),
             None if id == "antigravity" => tr("可用"),
             None => tr("已登录"),
@@ -701,7 +700,7 @@ fn cli_status(provider: &Value, job: Option<&Value>) -> String {
     if id == "opencode"
         && let Some(account) = account
     {
-        return format!("{} · {account}", tr("已安装"));
+        return format!("{}\u{2003}{account}", tr("已安装"));
     }
     if provider["signed_in"] == false {
         tr("未登录")

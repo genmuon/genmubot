@@ -172,7 +172,7 @@ pub(super) fn row_for(
     let label = if direct {
         name.to_owned()
     } else {
-        format!("{name} · {}", source_name(group))
+        format!("{name}, {}", source_name(group))
     };
     let key = if direct {
         format!("model-source-{key}")

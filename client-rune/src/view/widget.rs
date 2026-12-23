@@ -1665,7 +1665,7 @@ fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
         .flatten()
         // The server writes these lines in Chinese with the names filled in.
         .filter_map(|ask| ask.as_str())
-        .map(|ask| format!("· {}", genmubot_client_core::i18n::t_server(ask)))
+        .map(|ask| format!("• {}", genmubot_client_core::i18n::t_server(ask)))
         .collect();
     let version = s
         .widgets
@@ -1805,7 +1805,7 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
                 .key("widget-request-cancel"),
         )
         .child(
-            crate::theme::Button::new(tr("确认"))
+            crate::theme::Button::new(tr("批准"))
                 .variant(rune_kit::ButtonVariant::Submit)
                 .control_size(rune_kit::ControlSize::Small)
                 .loading(sending)
@@ -1818,7 +1818,7 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
         k,
         "widget-request",
         tr("挂件要替你操作："),
-        vec![format!("{service} · {doing}")],
+        vec![format!("{service}\u{2003}{doing}")],
         col()
             .w_full()
             .gap(10.0)

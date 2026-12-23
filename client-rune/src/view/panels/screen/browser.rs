@@ -363,7 +363,7 @@ fn watch_hint(k: &Kit) -> El {
         )
         .child(
             text(tr(
-                "Bot 正在操作虚拟浏览器 · 点「接管操作」可手动登录或处理验证",
+                "Bot 正在操作虚拟浏览器，点「接管操作」可手动登录或处理验证",
             ))
             .font(crate::theme::font(k, 12.0, 400.0))
             .color(k.c.text_weak)

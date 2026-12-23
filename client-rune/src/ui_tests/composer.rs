@@ -1053,7 +1053,7 @@ fn the_model_picker_previews_drag_beside_the_heading_then_commits_once() {
     let label = rect(&rt, "model-effort-value");
     assert!(rt.no("model-effort-default"));
     assert_eq!(displayed_effort(&rt), "中等");
-    assert!(rt.has_text("GPT-5.5 · 中等"));
+    assert!(rt.has_text("GPT-5.5\u{2003}中等"));
     assert!(label[0] >= title[0] + title[2] && (label[1] - title[1]).abs() < 1.0);
     assert!(label[0] + label[2] <= x + w + 0.5);
     rt.pointer_move(x + 9.0, y);
@@ -1076,7 +1076,7 @@ fn the_model_picker_previews_drag_beside_the_heading_then_commits_once() {
     rt.pointer_up(x + w - 11.0, y);
     settle_rt(&mut rt);
     assert_eq!(displayed_effort(&rt), "超高");
-    assert!(rt.has_text("GPT-5.5 · 超高"));
+    assert!(rt.has_text("GPT-5.5\u{2003}超高"));
     assert!(
         matches!(&rt.state.actions[..],[Action::ChooseModel{body,..}] if body==&json!({"effort":"xhigh"}))
     );
@@ -1630,9 +1630,9 @@ fn the_composer_cycles_only_the_model_s_advertised_speeds_before_save_replies() 
     let mut rt = runtime(s, (375.0, 800.0));
     rt.tap_key("composer-options");
     for (speed, label, second_bolt) in [
-        (json!("priority"), "速度 · 快速", false),
-        (json!("ultrafast"), "速度 · 极速", true),
-        (Value::Null, "速度 · 标准", false),
+        (json!("priority"), "速度, 快速", false),
+        (json!("ultrafast"), "速度, 极速", true),
+        (Value::Null, "速度, 标准", false),
     ] {
         rt.tap_key("composer-speed");
         assert!(matches!(last_act(&rt), Some(Action::ChooseModel {id, body})
@@ -1712,7 +1712,9 @@ fn antigravity_legacy_grouped_chat_chip_and_menu_show_effort_without_unavailable
     let mut rt = runtime(s, (1260.0, 820.0));
     let texts = |rt: &rune::Runtime<State>| -> Vec<String> { all_texts(rt) };
     assert!(
-        texts(&rt).iter().any(|text| text == "Gemini 4 Neon · 高"),
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Gemini 4 Neon\u{2003}高"),
         "expected composer chip to show base model + High, got: {:?}",
         texts(&rt)
     );
@@ -1729,7 +1731,9 @@ fn antigravity_legacy_grouped_chat_chip_and_menu_show_effort_without_unavailable
         s.bots[0]["effort"] = Value::Null;
     });
     assert!(
-        texts(&rt).iter().any(|text| text == "Gemini 4 Neon · 高"),
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Gemini 4 Neon\u{2003}高"),
         "expected saved legacy model chip to show base model + High, got: {:?}",
         texts(&rt)
     );

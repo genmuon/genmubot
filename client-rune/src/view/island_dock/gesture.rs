@@ -464,7 +464,7 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
                     .iter()
                     .find(|bot| bot["id"].as_str() == carry.owner.as_deref())
             {
-                words += &format!(" · {}", bot["name"].as_str().unwrap_or_default());
+                words += &format!("\u{2003}{}", bot["name"].as_str().unwrap_or_default());
             }
             (*marker, Some(words))
         }

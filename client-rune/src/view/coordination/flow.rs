@@ -186,7 +186,7 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                 keeps_typing(node, crate::view::quota::PHONE)
                     .focus_return("coord-back")
                     .role("button")
-                    .label(format!("{name} · {assignment}"))
+                    .label(format!("{name}, {assignment}"))
                     .focusable(true)
                     .focus_halo(k, radius::MD)
                     .radius(radius::MD)

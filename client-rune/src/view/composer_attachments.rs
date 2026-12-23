@@ -627,7 +627,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
         section = section.child(banner);
     } else if shows_reading(s) {
         section = section.child(
-            text(format!("{} · {}", tr("附件"), tr("正在读取")))
+            text(tr("正在读取"))
                 .key("attachment-reading")
                 .role("status")
                 .font(font(k, 12.0, 400.0))

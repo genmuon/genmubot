@@ -277,7 +277,7 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         "continuation": true
     }))
     .unwrap();
-    assert_eq!(normal.label(), "128k / 200k · 64%");
+    assert_eq!(normal.label(), "128k / 200k\u{2003}64%");
     assert_eq!(normal.tone(), ContextTone::Normal);
 
     let warn = DevContextMeter::parse(&json!({
@@ -1665,7 +1665,7 @@ fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        let expected = format!("{} · {label}", tr("正在发送"));
+        let expected = format!("{}\u{2003}{label}", tr("正在发送"));
         assert!(
             rt.elements()
                 .iter()

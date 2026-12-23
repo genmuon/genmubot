@@ -117,7 +117,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
     let mut pill = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key("chat-virtual-browser-pill")
         .role("button")
-        .label(format!("{} · {caption}", tr("虚拟浏览器")))
+        .label(format!("{}, {caption}", tr("虚拟浏览器")))
         .expanded(open)
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
@@ -296,7 +296,7 @@ fn chat_tools(
         let tooltip = if open {
             String::new()
         } else {
-            format!("{label} · {context} · {title}")
+            format!("{label}, {context}, {title}")
         };
         keys.push(
             super::icon_key::round_icon_key(
@@ -325,7 +325,7 @@ fn chat_tools(
                 !super::quota::PHONE && (!open || typing(s, super::quota::PHONE)),
             )
             .expanded(open)
-            .a11y_value(format!("{context} · {title}"))
+            .a11y_value(format!("{context}, {title}"))
             .help(tooltip),
         );
     }
@@ -338,10 +338,10 @@ fn chat_tools(
         let mut chip = capsule_chip(
             k,
             "room-members-btn",
-            Some(format!("{name} · {}", tr("成员和名称"))),
+            Some(format!("{name}, {}", tr("成员和名称"))),
         )
         .gap(5.0)
-        .help(format!("{name} · {}", tr("成员和名称")))
+        .help(format!("{name}, {}", tr("成员和名称")))
         .disabled(s.busy || !s.ready);
         if s.busy || !s.ready {
             chip = chip
@@ -407,15 +407,15 @@ fn chat_tools(
     } else if room || title == name {
         name.to_owned()
     } else {
-        format!("{name} · {title}")
+        format!("{name}\u{2003}{title}")
     };
     let heading_el = if room {
         let room_id = bot_id.to_owned();
         row()
             .key("chat-heading-btn")
             .role("button")
-            .label(format!("{caption} · {}", tr("成员和名称")))
-            .help(format!("{caption} · {}", tr("成员和名称")))
+            .label(format!("{caption}, {}", tr("成员和名称")))
+            .help(format!("{caption}, {}", tr("成员和名称")))
             .focusable(s.ready && !s.busy)
             .focus_halo(k, crate::theme::radius::SM)
             .radius(crate::theme::radius::SM)
@@ -446,7 +446,7 @@ fn chat_tools(
         text(caption)
             .key("chat-heading")
             .role("heading")
-            .help(format!("{title} · {context}"))
+            .help(format!("{title}, {context}"))
             .font(font(k, 14.0, 600.0))
             .color(k.c.text_base)
             .min_w(0.0)
@@ -735,7 +735,8 @@ pub(super) fn chat(
                 }));
             empty = empty.child(chips);
             if !narrow && !cfg!(any(target_os = "ios", target_os = "android")) {
-                let mut hint = tr("Cmd+K 搜索 · @ 引用资料 · / 技能与模式");
+                let mut hint =
+                    [tr("Cmd+K 搜索"), tr("@ 引用资料"), tr("/ 技能与模式")].join("\u{2003}");
                 if !cfg!(target_os = "macos") {
                     hint = hint.replace("Cmd+K", "Ctrl+K");
                 }
@@ -1173,7 +1174,7 @@ fn cat_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
         (&icons::LAYOUT_DASHBOARD, tr("教我做个实用挂件")),
         (&icons::CIRCLE_ALERT, tr("帮我看看哪里报错了")),
         third,
-        (&icons::SPARKLES, tr("我还能怎么玩 Genmubot？")),
+        (&icons::PLAY, tr("我还能怎么玩 Genmubot？")),
     ];
     let mut strip = row()
         .key("cat-starters")
@@ -1728,7 +1729,7 @@ pub(super) fn task_summary_indexed(
                     .py(4.0),
             )
     });
-    let title = fields.join(" · ");
+    let title = fields.join("\u{2003}");
     let mut header = row()
         .key(key.clone())
         .min_h(28.0)
@@ -1748,7 +1749,7 @@ pub(super) fn task_summary_indexed(
         let flag = key.clone();
         header = super::icon_key::keeps_typing(header, super::quota::PHONE)
             .role("button")
-            .label(format!("{} · {title}", tr("任务过程")))
+            .label(format!("{}, {title}", tr("任务过程")))
             .expanded(open)
             .focusable(true)
             .hover(crate::theme::hover_fill(k))

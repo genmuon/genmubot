@@ -279,7 +279,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
                         .key(format!("repository-{repo}"))
                         .role("menuitem")
                         .label(if is_added {
-                            format!("{repo} · {}", tr("已添加"))
+                            format!("{repo}, {}", tr("已添加"))
                         } else {
                             repo.clone()
                         })

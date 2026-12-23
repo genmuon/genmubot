@@ -77,7 +77,7 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
         row()
             .key(APPROVAL_MENU)
             .role("button")
-            .label(format!("{} · {}", tr("批准方式"), tr(caption)))
+            .label(format!("{}, {}", tr("批准方式"), tr(caption)))
             .expanded(open)
             .focusable(!disabled)
             .disabled(disabled)
@@ -756,7 +756,7 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         .padding(8.0)
         .gap(4.0)
         .key("bot-computer-copy-status")
-        .child(muted(format!("{caption} · {target_name}"), k).wrap_anywhere());
+        .child(muted(format!("{caption}\u{2003}{target_name}"), k).wrap_anywhere());
     if let Some(error) = moving.str_nonempty("error") {
         let translated = genmubot_client_core::i18n::t_server(error);
         let translated = error
@@ -1077,7 +1077,7 @@ fn ssh_target_row(
             .filter(|(field, _)| target[*field] == true)
             .map(|(_, label)| tr(label))
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join("\u{2003}");
         return Some(
             col()
                 .w_full()
@@ -1187,7 +1187,7 @@ fn ssh_target_row(
             ssh_grant_chip(
                 k,
                 format!("bot-ssh-target-{id}-{field}"),
-                format!("{name} · {label}"),
+                format!("{name}, {label}"),
                 label,
                 on,
                 disabled || restricted,
@@ -1683,7 +1683,7 @@ fn computer_grants<'a>(
                         .grow(1.0)
                         .min_w(0.0)
                         .child(copy(name, k))
-                        .child(muted(format!("{computer_name} · {expiry}"), k)),
+                        .child(muted(format!("{computer_name}\u{2003}{expiry}"), k)),
                 )
                 .child(
                     button(

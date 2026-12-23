@@ -1523,12 +1523,13 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     });
     let notes = notes.map(|notes| {
         // The line wraps between two of them instead of cutting one short.
-        let mut said = row().gaps(0.0, 4.0).flex_wrap().min_w(0.0);
-        for (i, note) in notes.iter().enumerate() {
-            let words = note[0].as_str().unwrap_or_default();
-            let more = if i + 1 < notes.len() { " ·" } else { "" };
+        let mut said = row().gaps(0.0, 12.0).flex_wrap().min_w(0.0);
+        for note in notes {
+            let Some(words) = note[0].as_str().filter(|words| !words.is_empty()) else {
+                continue;
+            };
             said = said.child(
-                text(format!("{words}{more}"))
+                text(words)
                     .font(font(k, 12.0, 400.0))
                     .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted))
                     .wrap_anywhere()
@@ -2622,7 +2623,7 @@ fn chart_readout(cx: &Cx, node: &Value, key: &str, value: String, i: usize, coun
         Some(name) if labels.len() == count => {
             // Keep the number in sight even if the axis label takes several lines.
             if cx.reply.is_some() && rune::text::measure(name, &[], face, None).0 > cx.room * 0.5 {
-                format!("{value} · {name}")
+                format!("{value}\u{2003}{name}")
             } else {
                 format!("{name}: {value}")
             }
@@ -2690,7 +2691,7 @@ fn sample(cx: &Cx, node: &Value, key: &str, values: &[f32]) -> El {
             .iter()
             .map(|v| format_chart_value(*v))
             .collect::<Vec<_>>()
-            .join(" / ")
+            .join(", ")
     };
     let description = if name.is_empty() {
         figure.clone()
@@ -2942,7 +2943,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .filter_map(|s| s.get(i).copied().map(format_chart_value))
             .collect();
         if !vals.is_empty() {
-            wrap = wrap.child(chart_readout(cx, node, key, vals.join(" / "), i, max_len));
+            wrap = wrap.child(chart_readout(cx, node, key, vals.join(", "), i, max_len));
         }
     }
     col()

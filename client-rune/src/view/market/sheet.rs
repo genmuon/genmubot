@@ -51,7 +51,7 @@ fn pages(s: &State) -> Vec<(&'static str, &'static str, &'static rune::Icon)> {
     } else {
         pages.push((TEMPLATES, "团队模板", &super::super::panels::icons::BOT));
     }
-    pages.push((SKILLS, "技能", &icons::SPARKLES));
+    pages.push((SKILLS, "技能", &icons::ZAP));
     pages
 }
 
@@ -534,7 +534,7 @@ fn starter_template_card(
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(super::super::panels::small_primary(
+        .child(super::super::panels::small_action(
             k,
             &format!("starter-template-install-{id}"),
             "安装",
@@ -653,14 +653,7 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
         .key("skill-list")
         .w_full()
         .gap(16.0)
-        .child(shared_skills_section(
-            s,
-            k,
-            shared_all,
-            &shared_found,
-            &query,
-            wide,
-        ));
+        .child(shared_skills_section(s, k, &shared_found, wide));
     if found.is_empty() {
         if shared_found.is_empty() {
             out = out.child(
@@ -685,22 +678,12 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    row()
-                        .w_full()
-                        .min_h(24.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text(name)
-                                .role("heading")
-                                .font(crate::theme::font(k, 13.0, 600.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(mine.len().to_string())
-                                .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
-                                .color(k.c.text_muted),
-                        ),
+                    row().w_full().min_h(24.0).gap(6.0).center_y().child(
+                        text(name)
+                            .role("heading")
+                            .font(crate::theme::font(k, 13.0, 600.0))
+                            .color(k.c.text_base),
+                    ),
                 )
                 .child(skill_rows(s, k, mine, wide, true)),
         );
@@ -778,14 +761,7 @@ fn matches_skill(skill: &Value, query: &str) -> bool {
             .any(|field| str_at(skill, field).to_lowercase().contains(query))
 }
 
-fn shared_skills_section(
-    s: &State,
-    k: &Kit,
-    all: &[Value],
-    found: &[&Value],
-    query: &str,
-    wide: bool,
-) -> El {
+fn shared_skills_section(s: &State, k: &Kit, found: &[&Value], wide: bool) -> El {
     let creating = s.edits.contains_key(SHARED_SKILL_DRAFT);
     let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
         row()
@@ -800,48 +776,38 @@ fn shared_skills_section(
                     .font(crate::theme::font(k, 13.0, 600.0))
                     .color(k.c.text_base),
             )
-            .child(
-                text(found.len().to_string())
-                    .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
-                    .color(k.c.text_muted),
-            )
             .child(el().grow(1.0))
-            .child(super::super::panels::small_action(
-                k,
-                "shared-skill-new",
-                if creating {
-                    "取消"
-                } else {
-                    "新建共享技能"
-                },
-                s.busy,
-                move |s| {
-                    s.error = None;
-                    s.edits.remove(SHARED_SKILL_DELETE);
+            .child(
+                super::super::panels::small_action(
+                    k,
+                    "shared-skill-new",
                     if creating {
-                        for key in [SHARED_SKILL_DRAFT, SHARED_SKILL_NAME, SHARED_SKILL_CONTENT] {
-                            s.edits.remove(key);
-                        }
+                        "取消"
                     } else {
-                        s.edits
-                            .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
-                    }
-                },
-            )),
+                        "新建共享技能"
+                    },
+                    s.busy,
+                    move |s| {
+                        s.error = None;
+                        s.edits.remove(SHARED_SKILL_DELETE);
+                        if creating {
+                            for key in [SHARED_SKILL_DRAFT, SHARED_SKILL_NAME, SHARED_SKILL_CONTENT]
+                            {
+                                s.edits.remove(key);
+                            }
+                        } else {
+                            s.edits
+                                .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
+                        }
+                    },
+                )
+                .help(tr("所有 Bot 都会加载已启用的共享技能")),
+            ),
     );
     if creating {
         section = section.child(shared_skill_form(s, k));
     }
     if found.is_empty() {
-        if all.is_empty() && !creating && query.is_empty() {
-            section = section.child(
-                text(tr("还没有共享技能，所有 Bot 都会加载已启用的共享技能"))
-                    .key("shared-skills-empty")
-                    .font(crate::theme::font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere(),
-            );
-        }
         return section;
     }
     let per = if wide { 2 } else { 1 };
@@ -963,7 +929,7 @@ fn skill_lead(
         .radius(crate::theme::radius::MD)
         .fill(k.c.layer_02)
         .center()
-        .child(rune::icon(&icons::SPARKLES, 16.0).color(if enabled {
+        .child(rune::icon(&icons::ZAP, 16.0).color(if enabled {
             active_icon
         } else {
             inactive_icon
@@ -1524,7 +1490,7 @@ fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
                     },
                 )
             }))
-            .child(super::super::panels::small_primary(
+            .child(super::super::panels::small_action(
                 k,
                 &format!("team-template-install-{id}"),
                 "安装",

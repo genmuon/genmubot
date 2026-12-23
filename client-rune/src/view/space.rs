@@ -1735,13 +1735,13 @@ fn place_name(s: &State, path: &str) -> String {
         .into_iter()
         .map(|(_, name)| name)
         .collect::<Vec<_>>()
-        .join(" / ")
+        .join(" › ")
 }
 
 pub(crate) fn title(item: &Value) -> String {
     // A file's history names the file after the word, so a long name is what gets cut.
     if item["kind"] == "history" && item["of"].is_object() {
-        return genmubot_client_core::i18n::t("历史 · {0}", &[&title(&item["of"])]);
+        return format!("{}\u{2003}{}", tr("历史"), title(&item["of"]));
     }
     let name = item["name"].as_str().unwrap_or_default();
     if item["fixed"] == true {
@@ -2469,7 +2469,7 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
                 .into_iter()
                 .map(|(_, name)| name)
                 .collect::<Vec<_>>()
-                .join(" / ");
+                .join(" › ");
             push(path.clone(), label);
         }
     }
@@ -2487,7 +2487,7 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
             .into_iter()
             .map(|(_, name)| name)
             .collect::<Vec<_>>()
-            .join(" / ");
+            .join(" › ");
         push(path, label);
     }
     out
@@ -2921,7 +2921,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" · ");
+    .join("\u{2003}");
     if s.space.selecting {
         let checked = actions && s.space.selected_paths.contains(&path);
         let lead = if actions {
@@ -3611,7 +3611,7 @@ fn search(s: &State, k: &Kit, edit: &TextEdit) -> El {
                         .as_str()
                         .map_or_else(|| place_name(s, path), str::to_owned);
                     let name = match item["bot"].as_str() {
-                        Some(bot) => format!("{bot} · {}", title(item)),
+                        Some(bot) => format!("{bot}\u{2003}{}", title(item)),
                         None => title(item),
                     };
                     let target = item.clone();
@@ -3871,7 +3871,7 @@ fn recent(s: &State, k: &Kit) -> El {
                     .flatten()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
-                    .join(" · ");
+                    .join("\u{2003}");
                     let mut menu_item = item.clone();
                     menu_item["edit"] = false.into();
                     let has_menu = (!phone && kind != "folder")
@@ -4147,7 +4147,7 @@ fn table_lines(text: &str) -> String {
                     (!shown.is_empty()).then(|| format!("{}: {shown}", field.name))
                 })
                 .collect::<Vec<_>>()
-                .join(" · ")
+                .join("\u{2003}")
         })
         .collect::<Vec<_>>()
         .join("\n")

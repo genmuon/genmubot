@@ -202,7 +202,7 @@ impl DevContextMeter {
                 let used_s = format_context_tokens(self.used_tokens);
                 let max_s = format_context_tokens(max);
                 match self.pct {
-                    Some(pct) => format!("{used_s} / {max_s} · {pct}%"),
+                    Some(pct) => format!("{used_s} / {max_s}\u{2003}{pct}%"),
                     None => format!("{used_s} / {max_s}"),
                 }
             }
@@ -438,7 +438,7 @@ pub(super) fn dev_context_pills(
         if let Some((node, true)) = ctx.node {
             about.push(tr(node));
         }
-        let about = about.join(" · ");
+        let about = about.join(", ");
         let open = super::chat_side::shows(s, crate::model::ChatSideTab::Changes);
         let chip = capsule_chip(k, "dev-capsule-repo", Some(about.clone()))
             // The tooltip would cover the tab it opened.
@@ -496,7 +496,7 @@ pub(super) fn dev_context_pills(
     // Where it runs earns a chip only while that computer is offline.
     if let (true, Some((node_name, false))) = (chips, ctx.node) {
         let label = tr(node_name);
-        let offline_label = genmubot_client_core::i18n::t("{0} · 不在线", &[&label]);
+        let offline_label = format!("{label}\u{2003}{}", tr("不在线"));
         let readiness = bot.and_then(crate::model::development_readiness_for);
         let clickable = !s.chat_only() || readiness.is_some();
         let mut chip = capsule_chip(
