@@ -503,13 +503,19 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if event.key != rune::Key::Escape {
         return false;
     }
+    // Beside a card in its own window, what lies over the chat still closes.
+    if s.popouts.top().is_some()
+        && tx.window_key().is_none_or(|key| key == "main")
+        && !has_modal_overlay(s)
+        && conversation::close_over_chat(s)
+    {
+        return true;
+    }
     if s.popouts
         .top()
         .is_some_and(|w| Some(w.key()) != tx.window_key())
     {
-        return tx.window_key().is_none_or(|key| key == "main")
-            && !has_modal_overlay(s)
-            && conversation::close_over_chat(s);
+        return false;
     }
     if panels::appearance::has_open_colour_card(s) {
         panels::appearance::close_colour_card(s);
