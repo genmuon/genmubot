@@ -440,6 +440,19 @@ pub(crate) fn message_search_target(
     key
 }
 
+/// The face a message a jump landed on wears instead of `fill`: the card itself is tinted, so
+/// the mark has the card's own edge.
+fn landed(fill: Color, k: &Kit) -> Color {
+    crate::theme::mix_oklab(fill, k.c.bg_accent, 0.16)
+}
+
+/// Whether a search or a jump landed on this message as a whole, not on one part of a reply.
+fn is_landed(s: &State, m: &Value) -> bool {
+    s.search
+        .highlight
+        .is_some_and(|(id, _)| reply_part(m, id).is_none() && crate::presentation::has_entry(m, id))
+}
+
 fn highlight_search_match(node: El, k: &Kit) -> El {
     node.radius(crate::theme::radius::MD)
         .fill(k.c.bg_accent.alpha(0.16))
@@ -959,11 +972,7 @@ pub(super) fn message_row_indexed(
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
     let highlighted_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
-    if highlighted_part.is_none()
-        && search_hit.is_some_and(|id| crate::presentation::has_entry(m, id))
-    {
-        entry = highlight_search_match(entry, k);
-    }
+    let hit = is_landed(s, m);
     // Over a bot's first reply of each day: the date and when it answered.
     let prev_assistant_msg = idx
         .prev_assistant
@@ -995,7 +1004,12 @@ pub(super) fn message_row_indexed(
     }
     if role == "system" {
         // Under the replies, past the avatar column, like a finished task's list.
-        return entry.child(system_note(s, m, k));
+        let note = system_note(s, m, k);
+        return entry.child(if hit {
+            highlight_search_match(note, k)
+        } else {
+            note
+        });
     }
     if role == "approval" {
         return entry.child(action_card(s, m, k));
@@ -1059,8 +1073,11 @@ pub(super) fn message_row_indexed(
         (10.0, 6.0)
     };
     if !bare {
-        content =
-            crate::theme::raised_on(k, content.px(side).py(rise), crate::theme::raised_fill(k));
+        let face = crate::theme::raised_fill(k);
+        let face = if hit { landed(face, k) } else { face };
+        content = crate::theme::raised_on(k, content.px(side).py(rise), face);
+    } else if hit {
+        content = highlight_search_match(content, k);
     }
     let speaks = bot_reply || role == "question";
     // Keep actual replies above the message. Dropped items sit together below it.
@@ -3019,7 +3036,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         .w_full()
         .max_w(REPLY_WIDTH)
         .pr(owner_gutter(s))
-        .child(card.build(k))
+        .child(if is_landed(s, m) {
+            card.build(k)
+                .fill(landed(crate::theme::face_fill(k).alpha(1.0), k))
+        } else {
+            card.build(k)
+        })
 }
 
 /// A waiting approval on the phone's Bot list: what the chat's card says, and the two plain

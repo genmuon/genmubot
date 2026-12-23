@@ -367,10 +367,12 @@ fn aside(value: &str) -> Option<(String, Vec<String>)> {
     (open.is_none() && !main.is_empty() && !notes.is_empty()).then_some((main, notes))
 }
 
-/// A reply's figure, and the note that goes under it.
+/// A reply's figure, and the note that goes under it. Words keep their brackets, unless a
+/// figure stands there: `Paused ($0 spent)`.
 fn figure_note(value: &str) -> (String, Vec<String>) {
+    let figure = |words: &String| words.contains(|c: char| c.is_ascii_digit());
     match aside(value) {
-        Some((main, note)) if main.contains(|c: char| c.is_ascii_digit()) => (main, note),
+        Some((main, note)) if figure(&main) || note.iter().any(figure) => (main, note),
         _ => (value.to_owned(), Vec::new()),
     }
 }
@@ -494,10 +496,8 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
         let head = name.map(|name| band(cx.k).child(group_name(cx.k, name).role("heading")));
         let lines = glance(cx, items).map_or_else(
             || {
-                items
-                    .iter()
-                    .map(|pair| line_of().child(pair_readout(&inset, pair)))
-                    .collect()
+                let lines = pair_lines(&inset, items).into_iter();
+                lines.map(|line| line_of().child(line)).collect()
             },
             |figures| vec![figures],
         );
@@ -534,12 +534,14 @@ fn band(k: &Kit) -> El {
         .fill(crate::theme::well_fill(k))
 }
 
-/// Cells side by side with a rule between each two. `reach` as for `column_rule`.
-fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: f32) -> El {
+/// Cells side by side with a rule between each two, carried over the line's own padding by
+/// `reach` above and below so the rules join from line to line.
+fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: [f32; 2]) -> El {
     let mut line = line.gap(GAP * 1.5).items_start();
     for (i, cell) in cells.into_iter().enumerate() {
         if i > 0 {
-            line = line.child(crate::theme::column_rule(k, reach));
+            let rule = crate::theme::column_rule(k, 0.);
+            line = line.child(rule.mt(-reach[0]).mb(-reach[1]));
         }
         line = line.child(cell);
     }
@@ -724,7 +726,7 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
         let heads = groups
             .iter()
             .map(|(name, _)| group_name(k, name.unwrap_or_default()).w(cell).align(align));
-        ruled(k, band(k), names.chain(heads), 8.)
+        ruled(k, band(k), names.chain(heads), [8.; 2])
     });
     let lines = lines
         .into_iter()
@@ -753,14 +755,10 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
                 let notes: Vec<_> = cells.iter().map(|cell| cell.1.as_slice()).collect();
                 let notes = note_words(k, &notes, room);
                 let label = format!("{whole}: {said}");
-                let named = if over {
-                    figure_name(k, &whole)
-                } else {
-                    col()
-                        .gap(2.)
-                        .child(figure_name(k, &name))
-                        .children((!aside.is_empty()).then(|| note_text(k, aside)))
-                };
+                let named = col()
+                    .gap(2.)
+                    .child(figure_name(k, &name))
+                    .children((!aside.is_empty()).then(|| note_text(k, aside)));
                 let cells = cells
                     .into_iter()
                     .zip(notes)
@@ -777,17 +775,18 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
                         }
                     });
                 if over {
-                    line_of()
-                        .label(label)
-                        .child(col().w_full().gap(4.).child(named).child(ruled(
-                            k,
-                            row().w_full(),
-                            cells,
-                            0.,
-                        )))
+                    // The name keeps to the first column, so the rules run on beside it.
+                    let names = std::iter::once(named.w(cell).pb(4.));
+                    let names = names.chain((1..groups.len()).map(|_| el().w(cell)));
+                    line_of().label(label).child(
+                        col()
+                            .w_full()
+                            .child(ruled(k, row().w_full(), names, [10., 0.]))
+                            .child(ruled(k, row().w_full(), cells, [0., 10.])),
+                    )
                 } else {
                     let cells = std::iter::once(named.w(names)).chain(cells);
-                    ruled(k, line_of().label(label), cells, 10.)
+                    ruled(k, line_of().label(label), cells, [10.; 2])
                 }
             },
         )
@@ -2176,7 +2175,24 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     carry_card(cx, e, node, inert)
 }
 
+/// A list's pairs, all of them on one line each or all with the figure under its name.
+fn pair_lines(cx: &Cx, items: &[Value]) -> Vec<El> {
+    let over = items.iter().any(|pair| {
+        let dot = color(cx.k, pair[2].as_str()).map_or(0., |_| 8. + GAP);
+        let [label, value] = [0, 1].map(|i| pair[i].as_str().unwrap_or_default());
+        crowded(cx.k, label, &figure_note(value).0, 0., cx.room - dot)
+    });
+    items
+        .iter()
+        .map(|pair| pair_readout_in(cx, pair, over))
+        .collect()
+}
+
 fn pair_readout(cx: &Cx, pair: &Value) -> El {
+    pair_readout_in(cx, pair, false)
+}
+
+fn pair_readout_in(cx: &Cx, pair: &Value, over: bool) -> El {
     let label = pair[0].as_str().unwrap_or_default();
     let value = pair[1].as_str().unwrap_or_default().to_owned();
     if let Some(ink) = color(cx.k, pair[2].as_str()) {
@@ -2189,9 +2205,14 @@ fn pair_readout(cx: &Cx, pair: &Value) -> El {
             .gap(GAP)
             .center_y()
             .child(tone_dot(ink))
-            .child(readout(&inner, label, value, 0.).grow(1.).min_w(0.).w(0.));
+            .child(
+                readout_in(&inner, label, value, 0., over)
+                    .grow(1.)
+                    .min_w(0.)
+                    .w(0.),
+            );
     }
-    readout(cx, label, value, 0.)
+    readout_in(cx, label, value, 0., over)
 }
 
 fn pairs(cx: &Cx, node: &Value) -> El {
@@ -2199,7 +2220,11 @@ fn pairs(cx: &Cx, node: &Value) -> El {
         let mut rows = Vec::new();
         if let Some((name, items)) = named_pairs(node) {
             rows.extend(name.map(|name| group_name(cx.k, name).role("heading")));
-            rows.extend(items.iter().map(|pair| pair_readout(cx, pair).min_h(32.)));
+            rows.extend(
+                pair_lines(cx, items)
+                    .into_iter()
+                    .map(|line| line.min_h(32.)),
+            );
         }
         return panels::list_rows(cx.k, col().w_full(), rows);
     }
@@ -3592,6 +3617,17 @@ fn ring(cx: &Cx, node: &Value) -> El {
 // Sliders and progress use the same baseline. In replies the label may be a full
 // question, so let it take a second line and keep the current value legible.
 fn readout(cx: &Cx, label: &str, value: String, reserve: f32) -> El {
+    readout_in(cx, label, value, reserve, false)
+}
+
+/// Whether a name and its figure are too wide to share a line.
+fn crowded(k: &Kit, label: &str, value: &str, reserve: f32, room: f32) -> bool {
+    let name = rune::text::measure(label, &[], font(k, 13., 400.), None);
+    amount_width(k, value, 13.).max(reserve) + name.0.ceil() + GAP > room
+}
+
+/// `over` puts the figure under its name even with room beside it.
+fn readout_in(cx: &Cx, label: &str, value: String, reserve: f32, over: bool) -> El {
     let k = cx.k;
     if cx.reply.is_none() {
         return row()
@@ -3618,7 +3654,7 @@ fn readout(cx: &Cx, label: &str, value: String, reserve: f32) -> El {
     let wide = |words: &str, face| rune::text::measure(words, &[], face, None).0.ceil();
     let name = wide(label, font(k, 13., 400.));
     let own = amount_width(k, &value, 13.).max(reserve);
-    if own + name + GAP > cx.room {
+    if over || crowded(k, label, &value, reserve, cx.room) {
         // Words that need the whole line read on from their name, not from the far edge.
         return col()
             .w_full()
@@ -4239,6 +4275,7 @@ mod tests {
             of("$105.21 / $300", "约 1 日元|约 2 日元")
         );
         assert_eq!(split("2.96 (about 3)"), of("2.96", "about 3"));
+        assert_eq!(split("停投（消耗 $0）"), of("停投", "消耗 $0"));
         for whole in [
             "",
             "53",
@@ -4251,6 +4288,38 @@ mod tests {
             "5（）",
         ] {
             assert_eq!(split(whole), of(whole, ""));
+        }
+    }
+
+    #[test]
+    fn one_list_has_one_layout() {
+        fn view(items: &Value, _: &mut rune::Cx<Value>) -> El {
+            let s = State::default();
+            let card = json!({"t":"card","p":{},"c":[{"t":"pairs","p":{"items":items}}]});
+            let k = crate::theme::kit(false);
+            answer(&s, &k, (&Arc::new(card), ""), "", "r", 300., None).w(300.)
+        }
+        let long = "A measure with a name that needs the line";
+        for (second, over) in [("Rate", false), (long, true)] {
+            let items = json!([
+                ["Spend", "$1 (about 2)"],
+                [second, "$3"],
+                ["C", "4"],
+                ["D", "5"],
+                ["E", "6"]
+            ]);
+            let mut rt = rune::Runtime::new(items, view, (300., 600.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            let all = rt.elements();
+            let at = |words: &str| all.iter().find(|e| e.text.as_deref() == Some(words));
+            for (name, figure) in [("Spend", "$1"), (second, "$3"), ("C", "4"), ("D", "5")] {
+                let (name, figure) = (at(name).unwrap().rect, at(figure).unwrap().rect);
+                assert_eq!(
+                    figure[1] >= name[1] + name[3],
+                    over,
+                    "{second}: {name:?} {figure:?}"
+                );
+            }
         }
     }
 
@@ -4276,9 +4345,22 @@ mod tests {
             rt.frame(0.);
             rt.elements()
                 .into_iter()
-                .filter_map(|e| Some((e.text?, e.rect)))
+                .filter_map(|e| {
+                    let rule = (e.rect[2] == 1.).then(|| "|".to_owned());
+                    Some((e.text.or(rule)?, e.rect))
+                })
                 .collect()
         }
+        // The rules between the columns are one line from the names to the last figure.
+        let joined = |all: &[(String, [f32; 4])]| {
+            let mut rules: Vec<_> = all.iter().filter(|e| e.0 == "|").map(|e| e.1).collect();
+            rules.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+            assert!(rules.len() > 4, "{all:?}");
+            for pair in rules.windows(2).filter(|pair| pair[0][0] == pair[1][0]) {
+                let space = pair[1][1] - pair[0][1] - pair[0][3];
+                assert!(space <= 1.01, "{rules:?}");
+            }
+        };
         let at = |all: &[(String, [f32; 4])], words: &str| {
             let found: Vec<_> = all.iter().filter(|e| e.0 == words).map(|e| e.1).collect();
             assert_eq!(found.len(), 1, "{words}: {all:?}");
@@ -4314,10 +4396,12 @@ mod tests {
                 assert!(name[1] < figure[1] && figure[1] < note[1]);
             }
             assert_eq!(at(&table, "$105.21")[1], at(&table, "$51.48")[1]);
+            joined(&table);
             // A measure only one of them has keeps its line, with a dash for the other.
             assert_eq!(count(&table, "–"), 2);
             // Without room beside the figures, a measure stands over them, still said once.
             let over = shown(named.clone(), 200.);
+            joined(&over);
             let (spend, figure) = (at(&over, "Spend"), at(&over, "$105.21"));
             assert!(spend[1] < figure[1]);
             assert_eq!(figure[1], at(&over, "$51.48")[1]);

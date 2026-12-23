@@ -97,8 +97,8 @@ impl ChoiceGroup {
         self.choices.push(choice);
         self
     }
-    /// Each choice on a key of its own: answers to a question are sentences to weigh, not the
-    /// settings of one control.
+    /// Each choice on a key of its own, numbered: answers to a question are sentences to weigh
+    /// and to refer to, not the settings of one control.
     pub fn apart(mut self) -> Self {
         self.apart = true;
         self
@@ -145,6 +145,13 @@ impl ChoiceGroup {
                 .fill(crate::theme::well_fill(k))
                 .box_shadow(crate::theme::well_shade(k));
         }
+        // A Bot that numbered its answers itself is not numbered again.
+        let numbered = apart
+            && self.choices.len() > 1
+            && !self.choices.iter().enumerate().all(|(i, choice)| {
+                let rest = choice.label.strip_prefix(&(i + 1).to_string());
+                rest.is_some_and(|rest| rest.starts_with(['.', ')', ':', '、', '）', '．', '：']))
+            });
         for (index, choice) in self.choices.into_iter().enumerate() {
             if !capsule && !apart && index > 0 {
                 track = track.child(crate::theme::hairline(k).a11y_hidden());
@@ -165,6 +172,25 @@ impl ChoiceGroup {
                 label_text.wrap_anywhere().min_w(0.0)
             } else {
                 label_text.wrap_anywhere().shrink()
+            };
+            let label_text = if numbered {
+                let number = text((index + 1).to_string())
+                    .font(crate::theme::tnum(font(k, 13.0, 500.0)))
+                    .color(if selected {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_muted
+                    })
+                    .a11y_hidden();
+                row()
+                    .gap(8.0)
+                    .items_start()
+                    .min_w(0.0)
+                    .shrink()
+                    .child(number)
+                    .child(label_text)
+            } else {
+                label_text
             };
             let mut option = col()
                 .key(&choice.key)
@@ -324,6 +350,29 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.);
         }
+    }
+
+    #[test]
+    fn separate_choices_are_numbered_unless_the_bot_did_it() {
+        let shown = |labels: [&'static str; 2]| {
+            let mut rt = Runtime::new(
+                labels,
+                |[a, b]: &[&str; 2], _| {
+                    ChoiceGroup::new("group", "group")
+                        .apart()
+                        .choice(Choice::new("a", *a, false, |_| {}))
+                        .choice(Choice::new("b", *b, false, |_| {}))
+                        .build(&crate::theme::kit(false))
+                },
+                (300.0, 200.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements().into_iter();
+            all.filter_map(|e| e.text).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(["Wait", "80 a day"]), ["1", "Wait", "2", "80 a day"]);
+        assert_eq!(shown(["1. Wait", "2. Go"]), ["1. Wait", "2. Go"]);
     }
 
     #[test]

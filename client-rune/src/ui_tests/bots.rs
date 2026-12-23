@@ -2180,6 +2180,46 @@ fn the_phone_s_drawer_has_what_waits_and_the_files_and_makes_way_for_a_choice() 
     rt.hidden(&["chat-side-waiting", "chat-side-files"]);
 }
 
+/// The mark of a jump is the message's own card, not a band behind it.
+#[test]
+fn a_jump_tints_the_card_it_lands_on_and_nothing_around_it() {
+    let action = |body: serde_json::Value| {
+        json!({"id":"q","payload_hash":"h","status":"pending","connector":"github",
+            "operation":"star","request":{"body":body}})
+    };
+    let question = json!({"questions":[{"question":"发给谁？","options":["甲","乙"]}]});
+    for (message, card) in [
+        (
+            json!({"role":"question","action":action(question)}),
+            "message-bubble",
+        ),
+        (json!({"role":"user","text":"报价"}), "message-bubble"),
+        (json!({"role":"assistant","text":"好"}), "message-bubble"),
+        (
+            json!({"role":"approval","action":action(json!({}))}),
+            "action-q",
+        ),
+    ] {
+        let mut message = message;
+        message["id"] = json!("7");
+        message["entry"] = json!(7);
+        let role = message["role"].clone();
+        let mut rt = open_rt((1180., 844.), |s| s.messages = vec![message]);
+        let plain = rt.elements();
+        rt.upd(|s| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            s.search.highlight = Some((7, until));
+        });
+        let changed: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| plain.iter().any(|p| p.path == e.path && p.fill != e.fill))
+            .map(|e| e.key.unwrap_or_default())
+            .collect();
+        assert_eq!(changed, [card], "{role}");
+    }
+}
+
 #[test]
 fn the_phone_s_drawer_asks_for_recent_cards_each_time_it_opens() {
     let mut rt = open_rt((390., 844.), |s| {

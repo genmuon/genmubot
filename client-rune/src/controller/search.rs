@@ -628,7 +628,18 @@ mod tests {
             node.visible,
             top + height
         );
-        assert_ne!(node.fill, rune::Color::TRANSPARENT, "{key} is highlighted");
+        // One part of a reply is washed itself; a whole message wears the mark on its bubble.
+        let elements = rt.elements();
+        let bubbles = elements
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("message-bubble"));
+        let (own, others): (Vec<_>, Vec<_>) =
+            bubbles.partition(|e| e.path.starts_with(&format!("{}/", node.path)));
+        let marked = |e: &&rune::ElementInfo| others.iter().all(|other| other.fill != e.fill);
+        assert!(
+            node.fill != rune::Color::TRANSPARENT || !others.is_empty() && own.iter().any(marked),
+            "{key} is highlighted"
+        );
     }
 
     #[test]

@@ -618,7 +618,7 @@ pub fn reply_data(s: &mut State) {
         loc(s, "明天此时回来复核苹果端归因是否补齐", "Check again this time tomorrow for late reports", "明日の同じ時間に反映を確認する"),
         loc(s, "先不动，继续观察", "Leave it and keep watching", "そのまま様子を見る"),
     ],"multiple":false}]);
-    s.messages.push(json!({"id":"q-data","role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
+    s.messages.push(json!({"id":"q-data","entry":12,"role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
         "action":{"id":"q-data","payload_hash":"shown","status":"pending","request":{"body":{"questions":ask}}}}));
 }
 
