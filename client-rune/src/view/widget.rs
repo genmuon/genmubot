@@ -101,7 +101,10 @@ pub(crate) fn reply_card(
     // also prevents the last line from wrapping underneath a newly inserted button.
     let handle = (s.ready && !owner.is_empty()).then(|| {
         if streaming {
-            el().w(28.).h(28.)
+            answers::titled(&node).map_or_else(
+                || el().w(28.).h(28.),
+                |title| answers::title_chip(k, title, &crate::view::icons::PIN, false),
+            )
         } else {
             answers::handle(s, k, id, source, &node, owner)
         }

@@ -75,12 +75,19 @@ screens that differ are brought over as they are next changed.
   stays on the page. State a fact once per page.
 - Use the terms in [product terms](../docs/product-terms.md), one per thing, and no code names.
   A button names its action (Create Bot), never Submit, OK or Confirm.
-- Do not join words with `·`, `|` or `/`. Set them on two lines, at the two ends of a row, or 8pt
-  apart with the lesser one muted. Screen-reader text uses a comma.
+- Do not join words with `·`, `|` or `/`. Set them at the two ends of a row, or 8pt apart with the
+  lesser one muted. Screen-reader text uses a comma.
+- A title and its subtitle share one line, the subtitle against the far end (`titled` in
+  `view.rs`). A long subtitle is cut before the title is. The Bot list keeps
+  two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
+  template card.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
   share bars nobody can act on. A badge marks an exception, never the normal state.
+- Words never stand on the page's or a panel's own background: figures, facts and sections go on
+  a card, with the section's heading as the card's first row. A window's title, a list to pick
+  from and the time under a message are the exceptions.
 - Borders are few and never nested. No coloured left edge, no decorative icon, and no
   `icons::SPARKLES` for AI, skills or memory.
 - A row that opens something is pressable across its full width and looks so before hover.
@@ -142,7 +149,7 @@ dark.
 
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so
-a view takes the colour from the kit and never dims it. The second line of a chosen row takes
+a view takes the colour from the kit and never dims it. The subtitle of a chosen row takes
 `theme::row_caption`. On a mid-tone paper the ink itself cannot reach that.
 
 First-run pages also stay plain. Genmubot UI rules out the generic violet-to-pink wash,
@@ -159,7 +166,13 @@ something focusable without it.
 
 One piece each: tabs are `view/tabs.rs` (24pt capsules in a 28pt sunken track, as wide as their
 words, `compact` for a narrow pane), a text link is `link_capsule` in `view.rs`, a pressable
-row is `view/list_row.rs`. A dismiss key
+row is `view/list_row.rs`. In a Bot's reply a link to a file, or a named link to an app in
+`APP_HOSTS` (`view/markdown.rs`, whole host names only), is a chip with that file's or app's
+icon; any other page, an address written out in full and a link in a table stay underlined
+words. A Bot colours words by what they mean, `[down 40%](tone:danger)`: `tone_ink` there names
+the tones, each a theme ink, and there is no way to ask for a colour of its own. A table is as
+wide as the reply's words, keeps short cells on one line and scrolls by itself when it cannot
+fit. A formula is a `latex` block with its preview. A dismiss key
 (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.
@@ -172,6 +185,15 @@ title when the page has tabs, in the title row when it has none. The whole layou
 glyph, the others' names on hover. When the page is narrower than `ICONIC` (520pt,
 `view/company.rs`) the chosen one drops its name too, so the row stays one line. Filters of a
 list (全部, 密钥, …) are not page tabs: they stay above the list they filter.
+
+In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
+Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
+and side by side, or one table with a column for each thing compared. A table of figures has a
+rule between its columns that runs unbroken from the names to the last line. Figures that open a
+card stand large; further down they are lines of its list. A row's subtitle stands beside its
+title, never under it, and a chart carries its own name. A Bot's question gives each answer a
+numbered key of its own (`ChoiceGroup::apart`); options in a form share one
+track.
 
 Robot path assets are in `assets/art/`; the bundled fonts and their OFL license are in
 `assets/fonts/`.

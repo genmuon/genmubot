@@ -1650,11 +1650,15 @@ fn duration(seconds: u64) -> String {
 
 /// Time, steps and results share a disclosure. Live developer runs preview just the latest
 /// step. Finishing switches to the history disclosure, so even an open run folds automatically.
+/// `question` heads the turn and is what unfolds its steps; without one the time and step count
+/// do. `plan` is a settled checklist's key and its opened rows.
 pub(super) fn task_summary_indexed(
     s: &State,
     m: &Value,
     k: &Kit,
     raw_changes: Option<&Value>,
+    question: Option<&str>,
+    plan: Option<(El, Option<El>)>,
 ) -> Option<El> {
     use genmubot_client_core::i18n::t;
     let task = m.str_nonempty("task_id")?;
@@ -1719,7 +1723,11 @@ pub(super) fn task_summary_indexed(
         }
     }
     if let Some(elapsed) = elapsed {
-        fields.push(t("用时 {0}", &[&duration(elapsed)]));
+        let took = duration(elapsed);
+        fields.push(match question {
+            Some(_) if !running => took,
+            _ => t("用时 {0}", &[&took]),
+        });
         if !running && let Some(ms) = activity["waited_ms"].as_u64().filter(|n| *n >= 1000) {
             fields.push(t("等待审批 {0}", &[&duration(ms / 1000)]));
         }
@@ -1728,7 +1736,12 @@ pub(super) fn task_summary_indexed(
         let completed = !running && !waiting && m["failed"] != true && m["end_note"].is_null();
         fields.push(super::run_steps::count(steps, completed));
     }
-    if fields.is_empty() && changes.is_none() && hidden_file_count.is_none() && thinking.is_none() {
+    if fields.is_empty()
+        && changes.is_none()
+        && hidden_file_count.is_none()
+        && thinking.is_none()
+        && plan.is_none()
+    {
         return None;
     }
     let thinking_pill = thinking.map(|_| {
@@ -1774,26 +1787,50 @@ pub(super) fn task_summary_indexed(
             )
     });
     let title = fields.join("\u{2003}");
+    let facts = (!title.is_empty()).then(|| {
+        text(title.clone())
+            .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+            .min_w(0.0)
+            .shrink()
+    });
+    let (words, facts) = match question {
+        Some(question) => (
+            Some(
+                text(question)
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .truncate()
+                    .min_w(0.0)
+                    .grow(1.0),
+            ),
+            facts.map(|facts| facts.px(6.0)),
+        ),
+        None => (facts, None),
+    };
+    let headed = words.is_some();
     let mut header = row()
         .key(key.clone())
-        .min_h(28.0)
+        .min_h(if question.is_some() { 28.0 } else { 24.0 })
+        .px(6.0)
         .gap(6.0)
         .center_y()
         .min_w(0.0)
         .radius(crate::theme::radius::SM)
-        .child(
-            text(title.clone())
-                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                .color(k.c.text_weak)
-                .wrap_anywhere()
-                .min_w(0.0)
-                .shrink(),
-        );
+        .children(words);
+    if question.is_some() {
+        header = header.w_full();
+    }
     if expandable {
         let flag = key.clone();
         header = super::icon_key::keeps_typing(header, super::quota::PHONE)
             .role("button")
-            .label(format!("{}, {title}", tr("任务过程")))
+            .label(match question {
+                Some(question) => format!("{question}, {title}"),
+                None => format!("{}, {title}", tr("任务过程")),
+            })
             .expanded(open)
             .focusable(true)
             .hover(crate::theme::hover_fill(k))
@@ -1810,8 +1847,7 @@ pub(super) fn task_summary_indexed(
             });
     }
     let (changed, files) = match changes.map(|row| super::changes::line(s, &row, k)) {
-        // No inset of its own: wrapped to a second line it starts under the time.
-        Some((head, files)) => (Some(head.px(0.0)), files),
+        Some((head, files)) => (Some(head), files),
         None => (None, None),
     };
     let body = if open {
@@ -1874,28 +1910,43 @@ pub(super) fn task_summary_indexed(
     let normal_changes_files = (normal_changes_open)
         .then(|| raw_changes.map(|row| super::changes::normal_files_list(s, row, k)))
         .flatten();
+    let (plan, plan_rows) = plan.unzip();
+    let header = headed.then_some(header);
+    let (head, lead) = if question.is_some() {
+        (header, facts)
+    } else {
+        (None, header)
+    };
     Some(
         col()
             .key(format!("{key}-summary"))
             .w_full()
             .min_w(0.0)
-            .gap(4.0)
+            .children(head)
             .child(
                 row()
                     .flex_wrap()
-                    .gap(10.0)
                     .center_y()
                     .min_w(0.0)
-                    .children((!title.is_empty()).then_some(header))
+                    .children(lead)
+                    .children(plan)
                     .children(thinking_pill)
                     .children(changed)
                     .children(normal_changes_pill)
                     .children(summary_browser),
             )
-            .children(thinking_card)
-            .children(cards)
-            .children(files)
-            .children(normal_changes_files),
+            .children(
+                [
+                    plan_rows.flatten(),
+                    thinking_card,
+                    cards,
+                    files,
+                    normal_changes_files,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|part| part.mt(4.0)),
+            ),
     )
 }
 

@@ -2828,7 +2828,7 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
             .gap(2.0)
             .virtual_rows(
                 items.len(),
-                52.0,
+                44.0,
                 move |s: &State, i| {
                     let path = item_at(s, i).and_then(|item| item["path"].as_str());
                     let Some(path) = path else {
@@ -2910,7 +2910,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     let actions = item_editable(item, writable);
     let shares = parent(&path) == "files" && item["manage"] == true;
     let phone = cfg!(any(target_os = "ios", target_os = "android"));
-    // Under the name, as a Bot's last message is: when it last changed, and a file's size.
+    // Beside the name: when it last changed, and a file's size.
     let under = [
         item["modified"].as_i64().map(when),
         item["size"]
@@ -2942,7 +2942,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
             (!under.is_empty()).then_some(under),
             None,
         )
-        .min_h(52.0);
+        .min_h(44.0);
         if !actions {
             return row_el.px(8.0).opacity(0.6);
         }
@@ -3008,7 +3008,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
             (!under.is_empty()).then_some(under),
             more,
         )
-        .min_h(52.0)
+        .min_h(44.0)
         .role("button")
         .label(title(item))
         .focusable(true),
@@ -3888,6 +3888,7 @@ fn recent(s: &State, k: &Kit) -> El {
                             move |s| open_menu(s, &target, None),
                         )
                     });
+                    let said = format!("{source_label}\u{2003}{meta}");
                     let mut sub = row().gap(6.0).center_y().min_w(0.0).child(
                         super::badge::badge(source_label, source_tone, k)
                             .key(format!("space-recent-source-{path}")),
@@ -3902,21 +3903,15 @@ fn recent(s: &State, k: &Kit) -> El {
                                 .min_w(0.0),
                         );
                     }
-                    let words = col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(name.clone())
-                                .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * 1.4)))
-                                .color(k.c.text_base)
-                                .max_lines(1),
-                        )
-                        .child(sub);
+                    let title = text(name.clone())
+                        .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * 1.4)))
+                        .color(k.c.text_base)
+                        .max_lines(1);
+                    let words = super::titled_with(k, title, &said, sub);
                     let mut line = row()
                         .key(format!("space-recent-item-{path}"))
                         .w_full()
-                        .min_h(52.0)
+                        .min_h(44.0)
                         .py(4.0)
                         .gap(8.0)
                         .center_y()

@@ -532,8 +532,8 @@ fn preview_poll_stops_permanently_after_max_pending_polls() {
 }
 
 #[test]
-fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_changes_tab() {
-    let mut state = State {
+fn diff_interactive_line_click_stages_reply_and_sends_and_the_summary_opens_changes_tab() {
+    let state = State {
         developer: true,
         fixture: true,
         ready: true,
@@ -552,9 +552,6 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_chan
         })],
         ..State::default()
     };
-    state
-        .edits
-        .insert("changes-t1".into(), rune::TextEdit::default());
     assert_eq!(
         side_turns(&state)
             .next()
@@ -566,15 +563,18 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_chan
         state,
         |s, _| {
             let k = crate::theme::kit(false);
-            let (head, files) = line(s, &s.messages[0], &k);
-            col().w_full().child(head).children(files)
+            let m = &s.messages[0];
+            col()
+                .w_full()
+                .child(line(s, m, &k).0)
+                .child(listed(side_list(s, m, &k)))
         },
         (720.0, 480.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
 
-    let (sx, sy) = rt.find("changes-t1-side").unwrap();
+    let (sx, sy) = rt.find("changes-t1").unwrap();
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
@@ -582,11 +582,11 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_chan
     assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
 
     // Clicking the added line ("+new_fn()", index 3) opens the inline annotation bar.
-    let (lx, ly) = rt.find("changes-t1-src/lib.rs-line-3").unwrap();
+    let (lx, ly) = rt.find("side-changes-t1-src/lib.rs-line-3").unwrap();
     rt.pointer_down(lx, ly);
     rt.pointer_up(lx, ly);
     rt.frame(0.0);
-    let note_key = "diff-note-changes-t1-src/lib.rs-11";
+    let note_key = "diff-note-side-changes-t1-src/lib.rs-11";
     assert!(rt.state.edits.contains_key(note_key));
     assert!(rt.find(&format!("{note_key}-bar")).is_some());
 
@@ -982,8 +982,6 @@ fn side_results_jump_to_older_checks_and_keep_pr_controls_separate() {
         ..State::default()
     };
     super::island_dock::measure(&s, 1280.0, 800.0, 0.0, false);
-    s.edits
-        .insert("changes-t".into(), rune::TextEdit::default());
     s.messages.extend((0..14).map(|n| {
         json!({
             "role":"changes","task_id":format!("turn-{n}"),
@@ -1002,27 +1000,22 @@ fn side_results_jump_to_older_checks_and_keep_pr_controls_separate() {
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            let (head, body) = line(s, &s.messages[1], &k);
+            let (head, _) = line(s, &s.messages[1], &k);
             row()
-                .child(col().w(520.0).child(head).children(body))
+                .child(col().w(520.0).child(head))
                 .children(s.chat_side.then(|| super::chat_side::panel(s, &k, 360.0)))
         },
         (960.0, 360.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.);
-    assert!(rt.find("changes-t-inline-preview-0").is_none());
-    let (x, y) = rt.find("changes-t-side").unwrap();
+    let (x, y) = rt.find("changes-t").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.);
     rt.settle_all();
     rt.frame(0.);
-    for key in [
-        "changes-t-ci-0-preview",
-        "side-changes-t-ci-0-preview",
-        "side-changes-t-check-0",
-    ] {
+    for key in ["side-changes-t-ci-0-preview", "side-changes-t-check-0"] {
         let (_, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         assert!((0.0..360.0).contains(&y), "{key} outside viewport at {y}");
     }
@@ -1045,7 +1038,7 @@ fn side_results_jump_to_older_checks_and_keep_pr_controls_separate() {
 }
 
 #[test]
-fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
+fn changes_unfold_in_place_only_where_there_is_no_code_tab() {
     let base = |is_narrow: bool| {
         let s = State {
             developer: true,
@@ -1068,29 +1061,29 @@ fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
         );
         s
     };
-    let mut wide = Runtime::new(
-        base(false),
-        |s, _| line(s, &s.messages[0], &crate::theme::kit(false)).0,
-        (720.0, 240.0),
-        Env::new(false, 1.0),
-    );
-    wide.frame(0.0);
-    assert!(wide.find("changes-t-narrow-side").is_some());
-    wide.update(|s, _| s.bots[0]["members"] = json!(["member"]));
-    wide.frame(0.0);
-    assert!(wide.find("changes-t-narrow-side").is_none());
-
-    let mut narrow = Runtime::new(
-        base(true),
-        |s, _| line(s, &s.messages[0], &crate::theme::kit(false)).0,
-        (420.0, 240.0),
-        Env::new(false, 1.0),
-    );
-    narrow.frame(0.0);
-    assert!(
-        narrow.find("changes-t-narrow-side").is_none(),
-        "narrow viewport must hide the side-panel trigger on changes cards"
-    );
+    let pressed = |s: State, width: f32| {
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let (head, files) = line(s, &s.messages[0], &crate::theme::kit(false));
+                col().w_full().child(head).children(files)
+            },
+            (width, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("changes-t-narrow").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let unfolded = rt.find("changes-t-narrow-src/main.rs").is_some();
+        (rt.state.chat_side, unfolded)
+    };
+    assert_eq!(pressed(base(false), 720.0), (true, false));
+    let mut room = base(false);
+    room.bots[0]["members"] = json!(["member"]);
+    assert_eq!(pressed(room, 720.0), (false, true));
+    assert_eq!(pressed(base(true), 420.0), (false, true));
 }
 
 #[test]
@@ -1133,7 +1126,7 @@ fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_tu
     let failed = rect("changes-r-1-failure");
     assert!(failed[0] >= task[0] && failed[0] + failed[2] <= task[0] + task[2]);
     assert!(rt.find("changes-r-1-check-0").is_none());
-    let (sx, sy) = rt.find("changes-r-1-side").unwrap();
+    let (sx, sy) = rt.find("changes-r-1").unwrap();
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
@@ -1173,5 +1166,5 @@ fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_tu
         .find(|e| e.key.as_deref() == Some(&key))
         .unwrap();
     assert_eq!(row.help.as_deref(), Some(path));
-    assert_eq!(row.rect[3], 24.0);
+    assert_eq!(row.rect[3], 28.0);
 }

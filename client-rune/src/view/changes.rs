@@ -403,8 +403,9 @@ fn file(
         .key(key.clone())
         .grow(1.0)
         .min_w(0.0)
-        .min_h(24.0)
-        .gap(4.0)
+        .min_h(28.0)
+        .px(6.0)
+        .gap(6.0)
         .center_y()
         .radius(crate::theme::radius::XS)
         .help(path.to_owned())
@@ -419,7 +420,10 @@ fn file(
     if let Some(what) = what {
         head = head.child(text(what).font(font(k, 12.0, 400.0)).color(k.c.text_muted));
     }
-    if let (Some(added), Some(removed)) = (file["added"].as_i64(), file["removed"].as_i64()) {
+    // The only file of a run has the counts of the line above it.
+    if let (false, Some(added), Some(removed)) =
+        (only, file["added"].as_i64(), file["removed"].as_i64())
+    {
         head = head.child(super::diff::counts(k, added, removed));
     }
     if shown.is_some() {
@@ -482,6 +486,7 @@ fn section(k: &Kit, name: &str) -> El {
     text(name)
         .font(font(k, 12.0, 600.0))
         .color(k.c.text_muted)
+        .px(6.0)
         .pt(4.0)
 }
 
@@ -900,12 +905,10 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         (&icons::CIRCLE_ALERT, k.c.danger.fg, tr("检查失败"))
     };
     let command = check["command"].as_str().unwrap_or_default();
-    let mut detail = col().min_w(0.0).gap(2.0).child(
-        text(command)
-            .font(super::code_block::mono(k))
-            .color(k.c.text_base)
-            .wrap_anywhere(),
-    );
+    let command = text(command)
+        .font(super::code_block::mono(k))
+        .color(k.c.text_base)
+        .wrap_anywhere();
     let evidence = check["exit_code"].as_i64().map_or_else(
         || status.clone(),
         |code| {
@@ -915,7 +918,14 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
             )
         },
     );
-    detail = detail.child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
+    // The result keeps its words; a long command wraps beside it.
+    let detail = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(command.grow(1.0).min_w(0.0))
+        .child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
     row()
         .key(key)
         .w_full()
@@ -927,14 +937,19 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         .child(detail)
 }
 
+fn listed((list, keys): (El, Option<El>)) -> El {
+    list.children(keys)
+}
+
 /// Diffs and evidence, opened under the line.
 pub(super) fn list(s: &State, m: &Value, k: &Kit) -> El {
-    list_with(s, m, k, "changes")
+    listed(list_with(s, m, k, "changes"))
 }
 
 /// Same as [`list`], keyed separately for the docked `chat_side` Changes tab so keys never collide
-/// when a turn is expanded in both places at once.
-pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> El {
+/// when a turn is expanded in both places at once. The keys that undo it are apart, for the
+/// card's shelf.
+pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     list_with(s, m, k, "side-changes")
 }
 
@@ -949,7 +964,8 @@ pub(super) fn normal_files_list(s: &State, m: &Value, k: &Kit) -> El {
         "reverted_files": m["reverted_files"],
         "files": m["files"],
     });
-    list_with(s, &files_only, k, "normal-changes").key(format!("normal-changes-card-{task}"))
+    listed(list_with(s, &files_only, k, "normal-changes"))
+        .key(format!("normal-changes-card-{task}"))
 }
 
 fn rollback_preview_card(
@@ -966,9 +982,8 @@ fn rollback_preview_card(
         .min_w(0.0)
         .gap(6.0)
         .padding(8.0)
-        .radius(crate::theme::radius::MD)
-        .fill(k.c.text_base.alpha(0.04))
-        .border(1.0, k.c.border_muted);
+        .radius(crate::theme::radius::SM)
+        .fill(crate::theme::well_fill(k));
     if preview.loading {
         return card.child(
             row()
@@ -1074,7 +1089,7 @@ fn rollback_preview_card(
     }
 }
 
-fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
+fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("{prefix}-{task}");
     let (all_reverted, reverted_set) = reverted_info(m);
@@ -1129,9 +1144,11 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             ))
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted)
+            .px(6.0)
             .wrap_anywhere(),
         );
     }
+    let mut keys = None;
     let off = !s.ready || s.busy;
     let active_preview = s.changes.preview.as_ref().filter(|p| p.key == skey);
     if !files.is_empty() && can_mutate {
@@ -1233,7 +1250,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             ));
         }
         if has_actions {
-            list = list.child(actions);
+            keys = Some(actions);
         }
         if let Some(preview) = active_preview {
             list = list.child(rollback_preview_card(s, k, &key, &task, preview, off));
@@ -1280,7 +1297,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             list = list.child(ci_line(k, &status));
         }
     }
-    list
+    (list, keys)
 }
 
 /// The sum of the run's lines added and removed.
@@ -1514,8 +1531,8 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
 }
 
 /// Compact single-line result strip inside a reply bubble: summary pill that opens the
-/// side panel for full diffs/checks, failed check alert, inline verified PR/preview links,
-/// and (in developer mode) one-click revert/reapply without expanding diff blocks inline.
+/// side panel for full diffs, checks and undo, failed check alert, and inline verified
+/// PR/preview links.
 pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
     if !has_results(m) {
         return None;
@@ -1603,111 +1620,74 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
         );
     }
     strip = strip.children(inline_pulls(s, k, &key, &task, m));
-    let running = matches!(m["task_status"].as_str(), Some("queued" | "running"));
-    let can_mutate = s.developer && !raw_files.is_empty() && !running && m["view_only"] != true;
-    let off = !s.ready || s.busy;
-    if can_mutate {
-        let (all_reverted, reverted_set) = reverted_info(m);
-        let any_reverted = all_reverted || !reverted_set.is_empty();
-        let can_revert = has_revertable_files(m);
-        let confirm = format!("{key}-confirm");
-        if can_revert {
-            if open(s, &confirm) {
-                let go_task = task.clone();
-                let go_confirm = confirm.clone();
-                let cancel = toggle(confirm.clone());
-                strip = strip
-                    .child(button_off(
-                        format!("{key}-revert-go"),
-                        tr("确认撤回"),
-                        k,
-                        off,
-                        move |s: &mut State| {
-                            s.edits.remove(&go_confirm);
-                            s.queue_revert_turn(&go_task);
-                        },
-                    ))
-                    .child(ghost(format!("{key}-revert-cancel"), tr("取消"), k, cancel));
-            } else {
-                let ask = toggle(confirm.clone());
-                strip = strip.child(button_off(
-                    format!("{key}-revert"),
-                    tr("撤回这些改动"),
-                    k,
-                    off,
-                    ask,
-                ));
-            }
-        }
-        if any_reverted {
-            let reapply_task = task.clone();
-            let reapply_confirm = confirm;
-            strip = strip
-                .child(
-                    text(tr("已撤回"))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                )
-                .child(button_off(
-                    format!("{key}-reapply"),
-                    tr("重新应用"),
-                    k,
-                    off,
-                    move |s: &mut State| {
-                        s.edits.remove(&reapply_confirm);
-                        s.queue_reapply_turn(&reapply_task, Vec::new());
-                    },
-                ));
-        }
+    // Undoing and reapplying live with the code itself, in the Code tab.
+    let (all_reverted, reverted_set) = reverted_info(m);
+    if s.developer && !raw_files.is_empty() && (all_reverted || !reverted_set.is_empty()) {
+        strip = strip.child(
+            text(tr("已撤回"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted),
+        );
     }
     Some(strip)
 }
 
-/// Turn summary and its optional details. Keep the disclosure and totals visible
-/// even when a failed check needs a second line in the narrow overview.
+/// A turn's changes as one key of the overview's quiet line. It opens the Code tab where
+/// there is one; elsewhere (a phone, a room, normal mode) the details unfold under the turn.
 pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("changes-{task}");
-    let opened = open(s, &key);
+    let to_tab = super::chat_side::can_show_changes(s) && !super::island_dock::narrow(s);
+    let opened = !to_tab && open(s, &key);
     let title = title(m);
     let failed = failed_checks(&m["result"]);
     let label = failed
         .as_ref()
         .map_or_else(|| title.clone(), |failed| format!("{title}, {failed}"));
+    // The lines alone keep a turn's facts on one line in the narrow panel.
+    let by_lines = to_tab
+        && m.list("files")
+            .iter()
+            .any(|f| f["added"].as_i64() > Some(0) || f["removed"].as_i64() > Some(0));
     let summary = row()
-        .w_full()
         .min_w(0.0)
         .min_h(24.0)
         .gap(6.0)
         .center_y()
-        .child(
-            text(title)
+        .child(if by_lines {
+            rune::icon(&icons::CODE, 13.0)
+                .color(k.c.icon_base)
+                .a11y_hidden()
+        } else {
+            text(title.clone())
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
-                .grow(1.0)
                 .min_w(0.0)
-                .wrap_anywhere(),
-        )
+                .shrink()
+                .wrap_anywhere()
+        })
         .child(total(k, m))
         .child(disclosure_chevron(k, opened));
-    let mut head = keeps_typing(col())
+    let mut head = keeps_typing(row().flex_wrap().center_y())
         .key(key.clone())
         .role("button")
         .label(label)
-        .expanded(opened)
+        .help(title)
         .focusable(true)
-        .w_full()
         .min_w(0.0)
-        .gap(2.0)
+        .px(6.0)
+        .gap(6.0)
         .radius(crate::theme::radius::XS)
         .hover(crate::theme::hover_fill(k))
         .focus_halo(k, crate::theme::radius::XS)
         .child(summary);
+    if !to_tab {
+        head = head.expanded(opened);
+    }
     if let Some(failed) = failed {
         head = head.child(
             row()
                 .key(format!("{key}-failure"))
-                .w_full()
                 .min_w(0.0)
                 .gap(3.0)
                 .center_y()
@@ -1730,7 +1710,6 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
                 .color(k.c.text_muted),
         );
     }
-    let press = key.clone();
     let current_check = m["result"]
         .list("pulls")
         .iter()
@@ -1738,8 +1717,12 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .and_then(|item| item["url"].as_str())
         .map(str::to_owned);
     let inline = (!opened).then(|| inline_pulls(s, k, &key, &task, m));
-    head = head.on_press(move |s: &mut State| {
-        toggle(press.clone())(s);
+    head = head.on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        if to_tab {
+            super::chat_side::open_changes_turn(s, &task, tx);
+            return;
+        }
+        toggle(key.clone())(s);
         if !opened
             && let Some(path) = current_check
                 .as_deref()
@@ -1748,43 +1731,13 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
             request_ci(s, &path);
         }
     });
-    let side_btn =
-        (super::chat_side::can_show_changes(s) && !super::island_dock::narrow(s) && has_results(m))
-            .then(|| {
-                let side_task = m["task_id"].as_str().unwrap_or_default().to_owned();
-                keeps_typing(row())
-                    .key(format!("{key}-side"))
-                    .role("button")
-                    .label(tr("查看代码变更"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(crate::theme::radius::PILL)
-                    .fill(k.c.text_base.alpha(0.06))
-                    .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::PILL)
-                    .child(rune::icon(&icons::CODE, 13.0).color(k.c.icon_base))
-                    .child(
-                        text(tr("代码"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_weak),
-                    )
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                        super::chat_side::open_changes_turn(s, &side_task, tx);
-                    })
-            });
     let header = row()
-        .key(format!("{key}-wrap"))
-        .w_full()
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .min_w(0.0)
         .child(head)
-        .children(inline.into_iter().flatten())
-        .children(side_btn);
+        .children(inline.into_iter().flatten());
     let files = opened.then(|| list(s, m, k));
     (header, files)
 }

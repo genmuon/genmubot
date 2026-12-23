@@ -800,9 +800,37 @@ fn highlight_html(source: &str, pal: &SyntaxPalette) -> Vec<Span> {
     out
 }
 
+/// A patch's added and removed lines whole, its file and place lines quiet.
+fn highlight_diff(source: &str, k: &Kit) -> Vec<Span> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    for line in source.split_inclusive('\n') {
+        let end = at + line.trim_end().len();
+        let ink = if ["+++", "---", "@@", "diff ", "index "]
+            .iter()
+            .any(|head| line.starts_with(head))
+        {
+            Some(k.c.text_muted)
+        } else if line.starts_with('+') {
+            Some(k.c.success.fg)
+        } else if line.starts_with('-') {
+            Some(crate::theme::danger(k))
+        } else {
+            None
+        };
+        if let Some(ink) = ink {
+            push_span(&mut out, source, at, end, ink);
+        }
+        at += line.len();
+    }
+    out
+}
+
 pub(super) fn highlight_spans(language: &str, source: &str, k: &Kit) -> Vec<Span> {
     if source.is_empty() || source.len() > MAX_HIGHLIGHT_BYTES {
         return Vec::new();
+    }
+    if matches!(language.to_ascii_lowercase().as_str(), "diff" | "patch") {
+        return highlight_diff(source, k);
     }
     let Some(profile) = detect_language(language) else {
         return Vec::new();

@@ -64,6 +64,12 @@ pub(crate) struct CodeBlock {
     source: Arc<str>,
     hash: u64,
     lines: usize,
+    /// Its longest line in cells of the mono face; a CJK character takes two.
+    cells: usize,
+    /// In a list item: it starts under the item's words.
+    inset: bool,
+    /// Every line fits without scrolling, so there is nothing to wrap.
+    fits: bool,
     /// The reply the block is in. Its fold and copy keys then name the reply and the block's
     /// place in it, not its text, which grows while the reply streams.
     scope: Option<String>,
@@ -83,6 +89,17 @@ impl CodeBlock {
             language: String::new(),
             hash: crate::fnv1a_64(source.as_bytes()),
             lines: source.lines().count(),
+            cells: source
+                .lines()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| if c < '\u{2e80}' { 1 } else { 2 })
+                        .sum()
+                })
+                .max()
+                .unwrap_or(0),
+            inset: false,
+            fits: false,
             source,
             scope: None,
             copied: false,
@@ -91,6 +108,10 @@ impl CodeBlock {
             collapsible: false,
             collapsed: false,
         }
+    }
+    pub(super) fn inset(mut self, inset: bool) -> Self {
+        self.inset = inset;
+        self
     }
     pub(super) fn source(&self) -> &str {
         &self.source
@@ -118,8 +139,13 @@ impl CodeBlock {
         message_key: Option<&str>,
         streaming: bool,
     ) -> El {
+        // A list's step at a reply's size.
+        let step = if self.inset { 21.0 } else { 0.0 };
+        let cell = rune::text::measure("0", &[], mono(k), None).0;
+        let room = s.widgets.reply_room.get() - step - 20.0;
         let block = Self {
             scope: message_key.map(str::to_owned),
+            fits: self.cells as f32 * cell <= room,
             ..self.clone()
         };
         let held = self.source.clone();
@@ -156,6 +182,7 @@ impl CodeBlock {
             .collapsible(collapsible, collapsed)
             .sunken()
             .build_with_fold(k, on_fold)
+            .ml(step)
             .on_secondary_press(move |s: &mut State, at, tx| {
                 let target = match super::context_menu::selection(tx) {
                     Some(text) => super::context_menu::Target::Text(text),
@@ -287,7 +314,7 @@ impl CodeBlock {
                 .on_press(move |s: &mut S| toggle(s))
             });
 
-        let wrap_button = on_wrap.map(|toggle| {
+        let wrap_button = on_wrap.filter(|_| !self.fits).map(|toggle| {
             let label = tr(if self.wrap { "取消换行" } else { "换行" });
             bar_pill(
                 format!("code-wrap-{}", self.id),
@@ -556,6 +583,29 @@ mod tests {
 
         click(&mut rt, "code-wrap-0");
         assert!(!rt.state.code_wrap);
+    }
+
+    #[test]
+    fn only_code_wider_than_its_reply_offers_to_wrap() {
+        let offers = |source: &str| {
+            let mut state = State::default();
+            state.widgets.reply_room.set(400.0);
+            state.composer.text = source.to_owned();
+            let mut rt = Runtime::new(
+                state,
+                |s, _| {
+                    let k = crate::theme::kit(false);
+                    CodeBlock::new("0", s.composer.text.clone()).markdown(s, &k, None, false)
+                },
+                (480.0, 260.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.find("code-wrap-0").is_some()
+        };
+        assert!(!offers("npm run build"));
+        assert!(offers(&"x".repeat(80)));
+        assert!(!offers(&"字".repeat(20)) && offers(&"字".repeat(40)));
     }
 
     #[test]

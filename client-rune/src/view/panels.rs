@@ -856,7 +856,11 @@ pub(crate) fn owned_team_server_settings(
                     .center_y()
                     .flex_wrap()
                     .gap(6.0)
-                    .children(host["name"].as_str().map(|name| super::copy(name, k)))
+                    .children(
+                        host["name"]
+                            .as_str()
+                            .map(|name| super::copy(super::server_display_name(name), k)),
+                    )
                     .child(text(tr(owned_team_server_status(team))).color(k.c.text_muted)),
                 k,
             ))
@@ -1691,23 +1695,17 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 .py(5.0)
                 .gap(8.0)
                 .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(tr(title))
-                                .font(crate::theme::font(k, 13.0, 400.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(tr(hint))
-                                .font(crate::theme::font(k, 12.0, 400.0))
-                                .color(k.c.text_muted)
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child({
+                    let hint = tr(hint);
+                    let words = text(hint.clone())
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere();
+                    let title = text(tr(title))
+                        .font(crate::theme::font(k, 13.0, 400.0))
+                        .color(k.c.text_base);
+                    super::titled_with(k, title, &hint, words)
+                })
                 .child(trailing)
         };
         let switches = vec![

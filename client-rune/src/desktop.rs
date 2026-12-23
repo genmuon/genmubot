@@ -1039,6 +1039,8 @@ pub fn on_focus(state: &mut State, focused: bool, tx: &mut Tx) {
         }
         if focused {
             state.mail.refocused();
+            // Resume ambient avatar animation immediately when returning focus to the window.
+            tx.wake_after(Duration::ZERO);
         }
         if focused && state.with_hooks(|h, s| h.session().account_refocused(s)) {
             tx.wake_after(Duration::ZERO);

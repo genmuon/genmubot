@@ -2077,13 +2077,16 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
         .padding(16.0)
         .gap(5.5)
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(2.0)
+                .center_y()
+                .gap(8.0)
                 .child(
                     text(value(s, NAME, ""))
                         .font(font(k, 15.0, 600.0))
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     row()
@@ -2287,19 +2290,14 @@ fn ssh_setting_row(k: &Kit, title: String, caption: String, control: El) -> El {
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(title).font(font(k, 13.0, 500.0)).color(k.c.text_base))
-                .child(
-                    text(caption)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                ),
-        )
+        .child({
+            let words = text(caption.clone())
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere();
+            let title = text(title).font(font(k, 13.0, 500.0)).color(k.c.text_base);
+            crate::view::titled_with(k, title, &caption, words)
+        })
         .child(control)
 }
 
@@ -2593,19 +2591,20 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
             .center_y()
             .gap(8.0)
             .child(
-                col()
-                    .gap(2.0)
+                label
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .w(112.0),
+            )
+            .child(
+                text(&value.text)
+                    .secure()
+                    .revealed(true)
+                    .font(font(k, 14.0, 400.0))
+                    .color(k.c.text_base)
                     .min_w(0.0)
                     .grow(1.0)
-                    .child(label.font(font(k, 12.0, 500.0)).color(k.c.text_muted))
-                    .child(
-                        text(&value.text)
-                            .secure()
-                            .revealed(true)
-                            .font(font(k, 14.0, 400.0))
-                            .color(k.c.text_base)
-                            .wrap_anywhere(),
-                    ),
+                    .wrap_anywhere(),
             )
             .child(copy),
     )

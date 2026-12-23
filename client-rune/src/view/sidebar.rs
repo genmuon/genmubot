@@ -1995,6 +1995,7 @@ fn carry(line: El, bot: &Value) -> El {
                 rune::Phase::Down => {}
                 rune::Phase::Move => {
                     if d.dx.hypot(d.dy) >= 6.0 || s.bot_carried.is_some() {
+                        super::bot_intro::put_away(s);
                         s.bot_carried = at.map(|at| (at, id.clone(), name.clone()));
                         tx.instant();
                     } else {
@@ -2071,6 +2072,7 @@ pub(crate) fn open_row(s: &mut State, id: &str) {
 }
 
 fn press_row(s: &mut State, tx: &rune::Tx, id: &str) {
+    super::bot_intro::put_away(s);
     open_row(s, id);
     super::conversation::type_next(s, tx);
 }

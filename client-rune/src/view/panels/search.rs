@@ -542,9 +542,9 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
     if matches!(scope, SearchScope::All | SearchScope::Chat) {
         let mut bot_rows = 0.0f32;
         let mut any_bot = false;
-        for bot in names(s) {
+        for _ in names(s) {
             any_bot = true;
-            bot_rows += if bot["hidden"] == true { 54.0 } else { 44.0 };
+            bot_rows += 44.0;
         }
         if any_bot {
             content += SECTION_HEADER_H + bot_rows;
@@ -553,17 +553,13 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
     if matches!(scope, SearchScope::All | SearchScope::Widgets) {
         let widgets = resolved_widgets(s, scope == SearchScope::Widgets);
         if !widgets.is_empty() {
-            let rows: f32 = widgets
-                .iter()
-                .map(|w| if w.subtitle.is_some() { 54.0 } else { 44.0 })
-                .sum();
-            content += SECTION_HEADER_H + rows;
+            content += SECTION_HEADER_H + widgets.len() as f32 * 44.0;
         }
     }
     if matches!(scope, SearchScope::All | SearchScope::Chat) {
         let chat_count = hits(s).count();
         if chat_count > 0 {
-            content += SECTION_HEADER_H + chat_count as f32 * 54.0;
+            content += SECTION_HEADER_H + chat_count as f32 * 44.0;
         }
     }
     if current && matches!(scope, SearchScope::All | SearchScope::Space) {
@@ -870,25 +866,18 @@ fn bot_row(
     press: impl Fn(&mut State) + 'static,
 ) -> El {
     let name = bot["name"].as_str().unwrap_or("Bot");
-    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
-        text(name)
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(1),
-    );
-    if let Some(subtitle) = subtitle {
-        description = description.child(
-            text(subtitle)
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .max_lines(2)
-                .wrap_anywhere(),
-        );
-    }
+    let title = text(name)
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1);
+    let description = match subtitle {
+        Some(words) => crate::view::titled(k, title, words, crate::theme::row_caption(k, selected)),
+        None => title.grow(1.0).min_w(0.0),
+    };
     crate::view::list_row::pressable(k, selected)
         .key(key)
         .label(subtitle.map_or_else(|| name.to_owned(), |subtitle| format!("{name} {subtitle}")))
-        .min_h(if subtitle.is_some() { 54.0 } else { 44.0 })
+        .min_h(44.0)
         // An sm avatar is 24pt.
         .child(crate::art::avatar(s, bot, 24.0, k.dark))
         .child(description)
@@ -919,32 +908,24 @@ fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> E
             .a11y_hidden()
     };
 
-    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
-        text(widget.name.clone())
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(1),
-    );
-    if let Some(subtitle) = widget.subtitle.as_deref() {
-        description = description.child(
-            text(subtitle.to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .max_lines(1)
-                .truncate(),
-        );
-    }
+    let title = text(widget.name.clone())
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1);
+    let description = match widget.subtitle.as_deref() {
+        Some(words) => crate::view::titled(k, title, words, crate::theme::row_caption(k, selected)),
+        None => title.grow(1.0).min_w(0.0),
+    };
 
     let label = widget.subtitle.as_deref().map_or_else(
         || widget.name.clone(),
         |sub| format!("{} {sub}", widget.name),
     );
-    let has_sub = widget.subtitle.is_some();
     let id = widget.id;
     crate::view::list_row::pressable(k, selected)
         .key(key)
         .label(label)
-        .min_h(if has_sub { 54.0 } else { 44.0 })
+        .min_h(44.0)
         .child(lead)
         .child(description)
         .on_press(move |s: &mut State| {
@@ -970,23 +951,15 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
         Some(snippet) => format!("{shown_path}\u{2003}{snippet}"),
         None => shown_path,
     };
-    let description = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .child(
-            text(display_name.clone())
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .max_lines(1),
-        )
-        .child(
-            text(subtitle.clone())
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .max_lines(2)
-                .wrap_anywhere(),
-        );
+    let description = crate::view::titled(
+        k,
+        text(display_name.clone())
+            .font(font(k, 13.0, 500.0))
+            .color(k.c.text_base)
+            .max_lines(1),
+        &subtitle,
+        crate::theme::row_caption(k, selected),
+    );
     let target = hit.clone();
     crate::view::list_row::pressable(k, selected)
         .key(key)

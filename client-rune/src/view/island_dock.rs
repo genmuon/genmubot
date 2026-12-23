@@ -3908,23 +3908,18 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                 Menu::Ask => tr("让 AI 改"),
                 Menu::Clear | Menu::Delete => unreachable!("drawn by confirm"),
             };
-            page = page.child(
-                col()
-                    .w_full()
-                    .gap(2.0)
-                    .child(
-                        text(action_title.clone())
-                            .font(font(k, 15.0, 600.0))
-                            .color(k.c.text_base)
-                            .max_lines(1),
-                    )
-                    .children((!name.is_empty()).then(|| {
-                        text(name.to_owned())
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                            .max_lines(1)
-                    })),
-            );
+            page = page.child({
+                let title = text(action_title.clone())
+                    .font(font(k, 15.0, 600.0))
+                    .color(k.c.text_base)
+                    .max_lines(1);
+                let title = if name.is_empty() {
+                    title
+                } else {
+                    crate::view::titled(k, title, name, k.c.text_muted)
+                };
+                row().w_full().child(title)
+            });
             match menu {
                 Menu::Actions => return None,
                 Menu::Icon => {

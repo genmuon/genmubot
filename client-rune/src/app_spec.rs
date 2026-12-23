@@ -141,7 +141,10 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     AppSpec {
         setup: Some(|state, wake| {
             register_title_font(&state.language);
-            crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            // Shared by the process: a test's own window must not take it from the test of it.
+            if !cfg!(test) {
+                crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            }
             state.images = Some(rune::ImageCache::new(wake));
         }),
         fonts: fonts(),
@@ -199,8 +202,18 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("widget-gallery", fixtures::widget_gallery),
             ("chat-gallery", fixtures::chat_gallery),
             ("reply-chart", fixtures::reply_chart),
+            ("reply-data", fixtures::reply_data),
+            ("reply-data-found", |s| {
+                fixtures::reply_data(s);
+                s.search.highlight = Some((
+                    12,
+                    std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                ));
+            }),
             ("reply-cards", fixtures::reply_cards),
             ("reply-form", fixtures::reply_form),
+            ("reply-links", fixtures::reply_links),
+            ("reply-tones", fixtures::reply_tones),
             ("chat-side", |s| {
                 fixtures::chat_gallery(s);
                 s.chat_side = true;
@@ -211,6 +224,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
                 s.chat_side = true;
                 s.developer = true;
             }),
+            ("chat-side-turns", fixtures::chat_side_turns),
             ("chat-side-profile", |s| {
                 fixtures::chat_side(s, Tab::Profile)
             }),
@@ -338,6 +352,15 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
 
 #[cfg(test)]
 mod font_tests {
+    /// The app's fonts alone: the full setup would also take the process-wide picture wake
+    /// from a test that is waiting on it.
+    fn font_spec() -> rune::AppSpec<crate::model::State> {
+        let mut spec = super::workbench(|_, _, _| false);
+        spec.setup = Some(|state, _| super::register_title_font(&state.language));
+        spec.view = |_, _| rune::el();
+        spec
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", windows))]
     fn desktop_body_faces_and_advances_are_stable_from_first_layout() {
@@ -349,8 +372,7 @@ mod font_tests {
             return;
         }
 
-        let mut spec = super::workbench(|_, _, _| false);
-        spec.view = |_, _| rune::el();
+        let spec = font_spec();
         // Interactive windows defer system fallbacks. Plain headless tests load them synchronously.
         let mut rt = fonts::face_weights::with_boot_async_system_fallbacks(
             std::sync::Arc::new(|| {}),
@@ -395,8 +417,7 @@ mod font_tests {
 
     #[test]
     fn title_faces_follow_the_language_and_reach_new_windows() {
-        let mut spec = super::workbench(|_, _, _| false);
-        spec.view = |_, _| rune::el();
+        let spec = font_spec();
         let mut rt = spec
             .with_state(crate::model::State {
                 language: "ja".into(),

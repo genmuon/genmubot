@@ -557,12 +557,47 @@ pub fn open_link(s: &mut State, url: &str) {
 const COMPANY_LINK: &str = "genmubot-company:";
 const COMPANY_LINK_NOTICE: &str = "company-link-notice";
 
-fn primary_computer(s: &State, path: &str) -> String {
-    s.computers(path)
+/// A container's short hostname can change on every restart. Keep the host ID
+/// for routing, never as the default label or as the initial value of a rename.
+pub fn usable_server_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    let container = matches!(name.len(), 12 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+    (!container && !matches!(name, "" | "这台 Mac" | "主服务器")).then_some(name)
+}
+
+pub fn server_display_name(raw: &str) -> String {
+    usable_server_name(raw).map_or_else(|| tr("主服务器"), str::to_owned)
+}
+
+pub(crate) fn primary_computer(s: &State, path: &str) -> String {
+    let machine = s
+        .computers(path)
         .and_then(<[_]>::first)
-        .and_then(|c| c.str_nonempty("name"))
-        .filter(|name| !matches!(*name, "这台 Mac" | "主服务器"))
-        .map_or_else(|| tr("当前工作台"), str::to_owned)
+        .and_then(|c| c.str_nonempty("name"));
+    primary_label(s, machine)
+}
+
+fn primary_label(s: &State, machine: Option<&str>) -> String {
+    if let Some(team) = s.team() {
+        let (me, status, owned) = active_company_records(s);
+        // A server can be replaced while the previous directory is still on screen.
+        let name = owned
+            .filter(|t| {
+                team["server_host_id"]
+                    .as_str()
+                    .is_none_or(|id| t["host"]["id"] == id)
+            })
+            .and_then(|t| t["host"]["name"].as_str())
+            .or_else(|| team["server_name"].as_str())
+            .or_else(|| me.and_then(|m| m["server_name"].as_str()))
+            .or_else(|| status.and_then(|m| m["server_name"].as_str()))
+            .or(machine);
+        return server_display_name(name.unwrap_or_default());
+    }
+    match machine {
+        None | Some("这台 Mac" | "主服务器") => tr("当前工作台"),
+        Some(name) => server_display_name(name),
+    }
 }
 
 /// A computer's name as its select and list write it: an offline one says so.
@@ -578,8 +613,10 @@ pub fn active_company(s: &State) -> Option<&str> {
     s.team()?.str_nonempty("company")
 }
 
-pub fn active_company_name(s: &State) -> Option<&str> {
-    let id = active_company(s)?;
+fn active_company_records(s: &State) -> (Option<&Value>, Option<&Value>, Option<&Value>) {
+    let Some(id) = active_company(s) else {
+        return (None, None, None);
+    };
     let me = s
         .hooks
         .policy()
@@ -593,9 +630,15 @@ pub fn active_company_name(s: &State) -> Option<&str> {
         .and_then(|path| s.panel_cache.get(path))
         .filter(|status| status["company"] == id);
     let directory = s.panel_cache.get(panels::OWNED_TEAMS);
-    let directory_name = directory
+    let owned = directory
         .and_then(|directory| directory["teams"].as_array())
-        .and_then(|teams| teams.iter().find(|team| team["id"] == id))
+        .and_then(|teams| teams.iter().find(|team| team["id"] == id));
+    (me, status, owned)
+}
+
+pub fn active_company_name(s: &State) -> Option<&str> {
+    let (me, status, owned) = active_company_records(s);
+    let directory_name = owned
         .and_then(|team| team["name"].as_str())
         .filter(|name| !name.trim().is_empty());
     me.and_then(|me| me["team_name"].as_str())
@@ -2096,7 +2139,39 @@ pub fn quiet_disclosure(
         .child(disclosure_chevron(k, open))
 }
 
-/// ListRow: a leading glyph, a title over a muted subtitle, and something at the end.
+/// A title and, on the same line, what tells it apart: `words` in the caption type, against
+/// the far end.
+pub(crate) fn titled(k: &Kit, title: El, words: &str, ink: Color) -> El {
+    let aside = text(words)
+        .font(font(k, 12.0, 400.0))
+        .color(ink)
+        .max_lines(1);
+    titled_with(k, title, words, aside)
+}
+
+/// [`titled`] with an `aside` drawn by the caller, which says `words`. A long one is cut
+/// before the title is, down to a few words.
+pub(crate) fn titled_with(k: &Kit, title: El, words: &str, aside: El) -> El {
+    const LEAST: f32 = 88.0;
+    let (wide, _) = rune::text::measure(words, &[], font(k, 12.0, 400.0), None);
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(title.shrink().min_w(0.0))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink_by(1000.0)
+                .min_w(wide.ceil().min(LEAST))
+                .center_y()
+                .justify_end()
+                .child(aside.shrink().min_w(0.0)),
+        )
+}
+
+/// ListRow: a leading glyph, a title with a muted subtitle beside it, and something at the end.
 fn list_row(
     k: &Kit,
     key: impl rune::memo::IntoMemoKey,
@@ -2133,20 +2208,14 @@ fn row_lines(
     trailing: Option<El>,
     leading: f32,
 ) -> El {
-    let mut words = col().grow(1.0).min_w(0.0).child(
-        text(title.to_owned())
-            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
-            .color(ink)
-            .max_lines(1),
-    );
-    if let Some(subtitle) = subtitle {
-        words = words.child(
-            text(subtitle)
-                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 12.0 * leading)))
-                .color(k.c.text_muted)
-                .max_lines(1),
-        );
-    }
+    let title = text(title.to_owned())
+        .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
+        .color(ink)
+        .max_lines(1);
+    let words = match subtitle {
+        Some(subtitle) => titled(k, title, &subtitle, k.c.text_muted),
+        None => title.grow(1.0).min_w(0.0),
+    };
     let mut line = row()
         .key(key)
         .w_full()

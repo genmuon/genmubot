@@ -47,6 +47,7 @@ pub struct ChoiceGroup {
     multiple: bool,
     columns: bool,
     fit_row: bool,
+    apart: bool,
     disabled: bool,
     keeps_focus: bool,
     choices: Vec<Choice>,
@@ -60,6 +61,7 @@ impl ChoiceGroup {
             multiple: false,
             columns: false,
             fit_row: false,
+            apart: false,
             disabled: false,
             keeps_focus: false,
             choices: Vec::new(),
@@ -95,11 +97,20 @@ impl ChoiceGroup {
         self.choices.push(choice);
         self
     }
+    /// Each choice on a key of its own, numbered: answers to a question are sentences to weigh
+    /// and to refer to, not the settings of one control.
+    pub fn apart(mut self) -> Self {
+        self.apart = true;
+        self
+    }
     pub fn build(self, k: &Kit) -> El {
         let columns = self.columns;
         let fit_row = self.fit_row;
         let capsule = columns || fit_row;
-        let option_corner = if capsule {
+        let apart = self.apart && !capsule;
+        let option_corner = if apart {
+            crate::theme::radius::MD
+        } else if capsule {
             crate::theme::radius::PILL
         } else {
             crate::theme::radius::SM
@@ -116,17 +127,33 @@ impl ChoiceGroup {
             .role(if self.multiple { "group" } else { "radiogroup" })
             .label(self.label)
             .focus_group()
-            .gap(if capsule { 2.0 } else { 0.5 })
-            .padding(2.0)
-            .radius(if capsule {
-                crate::theme::radius::PILL
+            .gap(if apart {
+                8.0
+            } else if capsule {
+                2.0
             } else {
-                crate::theme::radius::MD
-            })
-            .fill(crate::theme::well_fill(k))
-            .box_shadow(crate::theme::well_shade(k));
+                0.5
+            });
+        if !apart {
+            track = track
+                .padding(2.0)
+                .radius(if capsule {
+                    crate::theme::radius::PILL
+                } else {
+                    crate::theme::radius::MD
+                })
+                .fill(crate::theme::well_fill(k))
+                .box_shadow(crate::theme::well_shade(k));
+        }
+        // A Bot that numbered its answers itself is not numbered again.
+        let numbered = apart
+            && self.choices.len() > 1
+            && !self.choices.iter().enumerate().all(|(i, choice)| {
+                let rest = choice.label.strip_prefix(&(i + 1).to_string());
+                rest.is_some_and(|rest| rest.starts_with(['.', ')', ':', '、', '）', '．', '：']))
+            });
         for (index, choice) in self.choices.into_iter().enumerate() {
-            if !capsule && index > 0 {
+            if !capsule && !apart && index > 0 {
                 track = track.child(crate::theme::hairline(k).a11y_hidden());
             }
             let selected = choice.selected;
@@ -146,6 +173,25 @@ impl ChoiceGroup {
             } else {
                 label_text.wrap_anywhere().shrink()
             };
+            let label_text = if numbered {
+                let number = text((index + 1).to_string())
+                    .font(crate::theme::tnum(font(k, 13.0, 500.0)))
+                    .color(if selected {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_muted
+                    })
+                    .a11y_hidden();
+                row()
+                    .gap(8.0)
+                    .items_start()
+                    .min_w(0.0)
+                    .shrink()
+                    .child(number)
+                    .child(label_text)
+            } else {
+                label_text
+            };
             let mut option = col()
                 .key(&choice.key)
                 .role(if self.multiple { "checkbox" } else { "radio" })
@@ -156,15 +202,17 @@ impl ChoiceGroup {
                 .focus_selected(selected)
                 .disabled(disabled)
                 .min_w(if fit_row { 44.0 } else { 0.0 })
-                .min_h(32.0)
+                .min_h(if apart { 36.0 } else { 32.0 })
                 .px(if fit_row {
                     7.0
                 } else if columns {
                     4.0
+                } else if apart {
+                    12.0
                 } else {
                     10.0
                 })
-                .py(4.0)
+                .py(if apart { 10.0 } else { 4.0 })
                 .justify_center()
                 .focus_halo(k, option_corner)
                 .child({
@@ -181,6 +229,10 @@ impl ChoiceGroup {
                 });
             if capsule {
                 option = option.items_center();
+            } else if apart {
+                option = option
+                    .radius(option_corner)
+                    .fill(crate::theme::well_fill(k));
             }
             let can_lift = capsule && !self.multiple && !disabled;
             let lifted = can_lift && super::lens::lifted(&choice.key);
@@ -298,6 +350,29 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.);
         }
+    }
+
+    #[test]
+    fn separate_choices_are_numbered_unless_the_bot_did_it() {
+        let shown = |labels: [&'static str; 2]| {
+            let mut rt = Runtime::new(
+                labels,
+                |[a, b]: &[&str; 2], _| {
+                    ChoiceGroup::new("group", "group")
+                        .apart()
+                        .choice(Choice::new("a", *a, false, |_| {}))
+                        .choice(Choice::new("b", *b, false, |_| {}))
+                        .build(&crate::theme::kit(false))
+                },
+                (300.0, 200.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements().into_iter();
+            all.filter_map(|e| e.text).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(["Wait", "80 a day"]), ["1", "Wait", "2", "80 a day"]);
+        assert_eq!(shown(["1. Wait", "2. Go"]), ["1. Wait", "2. Go"]);
     }
 
     #[test]

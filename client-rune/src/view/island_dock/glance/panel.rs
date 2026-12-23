@@ -3,7 +3,7 @@ use crate::theme::{self, radius};
 use std::rc::Rc;
 
 const HEAD: f32 = 44.0;
-const LINE: f32 = 54.0;
+const LINE: f32 = 40.0;
 // A centred row leaves this much space above and below its highlight.
 const LINE_GAP: f32 = 2.0;
 const PAD: f32 = 8.0;
@@ -158,27 +158,19 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         .h(LINE - 2.0 * LINE_GAP)
         .px(12.0 - row_inset(s))
         .gap(6.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(entry.title.clone())
-                        .font(font(k, 13.0, 600.0))
-                        .color(k.c.text_base)
-                        .group_color(k.c.text_accent)
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .children((!entry.detail.is_empty()).then(|| {
-                    text(entry.detail.clone())
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .truncate()
-                })),
-        )
+        .child({
+            let title = text(entry.title.clone())
+                .font(font(k, 13.0, 600.0))
+                .color(k.c.text_base)
+                .group_color(k.c.text_accent)
+                .max_lines(1)
+                .truncate();
+            if entry.detail.is_empty() {
+                title.grow(1.0).min_w(0.0)
+            } else {
+                crate::view::titled(k, title, &entry.detail, k.c.text_muted)
+            }
+        })
         .children((!entry.end.is_empty()).then(|| {
             text(entry.end.clone())
                 .max_w(116.0)

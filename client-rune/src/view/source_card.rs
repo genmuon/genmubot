@@ -177,27 +177,17 @@ fn compact(
         .py(7.0)
         .radius(crate::theme::radius::MD)
         .child(mark)
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(2.0)
-                .child(
-                    text(title)
-                        .font(font(k, 13.0, 600.0))
-                        .color(k.c.text_base)
-                        .group_color(k.c.text_accent)
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .child(
-                    text(detail)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .truncate(),
-                ),
-        );
+        .child(super::titled(
+            k,
+            text(title)
+                .font(font(k, 13.0, 600.0))
+                .color(k.c.text_base)
+                .group_color(k.c.text_accent)
+                .max_lines(1)
+                .truncate(),
+            detail,
+            k.c.text_muted,
+        ));
     crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
         .min_w(0.0)
         .w_full()
@@ -481,21 +471,21 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
                 .as_deref()
                 .filter(|c| !c.target.is_empty() && !c.meta.is_empty() && c.title == title)
                 .map_or(meta, |c| c.meta.as_str());
-            let mut row = col().min_w(0.0).w_full().py(7.0).gap(3.0).child(
-                text(title)
-                    .font(font(k, 14.0, 500.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .selectable(true),
-            );
-            if !meta.is_empty() {
-                row = row.child(
-                    text(meta)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                );
-            }
+            let title = text(title)
+                .font(font(k, 14.0, 500.0))
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .selectable(true);
+            let row = if meta.is_empty() {
+                title
+            } else {
+                let meta_words = text(meta)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere();
+                super::titled_with(k, title, meta, meta_words)
+            };
+            let row = col().min_w(0.0).w_full().py(7.0).child(row);
             rows.push(row);
         } else {
             if !rows.is_empty() {

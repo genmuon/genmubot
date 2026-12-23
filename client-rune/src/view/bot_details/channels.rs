@@ -566,17 +566,19 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         .center_y()
         .child(channel_mark(channel, k))
         .child(
-            col()
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
+                .gap(8.0)
+                .center_y()
                 .child(
                     text(channel_label)
                         .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2)))
                         .color(k.c.text_base)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .grow(1.0),
                 )
-                .child(status_el),
+                .child(status_el.shrink().min_w(0.0)),
         )
         .child(action_el);
 

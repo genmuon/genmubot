@@ -1461,7 +1461,10 @@ fn slim_output(data: Value) -> Value {
             out.insert(key.into(), v.clone());
         }
     }
-    let text = |v: &Value| v.as_str().map(|s| json!(s));
+    let text = |v: &Value| {
+        v.as_str()
+            .map(|s| json!(run_results::strip_container_file_links(s)))
+    };
     let pick = |v: &Value, keys: &[&str]| -> Value {
         Value::Object(
             keys.iter()
@@ -1475,23 +1478,50 @@ fn slim_output(data: Value) -> Value {
         // A task list also keeps the title and completion state of each visible step.
         let mut block = pick(v, &["type", "id"]);
         match (v.get("type").and_then(Value::as_str), v.get("text")) {
-            (Some("text" | "agent_message"), Some(t)) => block["text"] = t.clone(),
+            (Some("text" | "agent_message"), Some(t)) => {
+                block["text"] = t
+                    .as_str()
+                    .map(|s| json!(run_results::strip_container_file_links(s)))
+                    .unwrap_or_else(|| t.clone());
+            }
             (Some("todo_list"), _) => block["items"] = plan_steps(&v["items"]),
             (Some("tool_use" | "server_tool_use" | "mcp_tool_call"), _) => {
                 if let Some(command) = run_results::shell_call(v) {
                     block["result_check"] = json!(command);
                 }
+                let parsed_input = match v.get("input") {
+                    Some(Value::String(text)) => serde_json::from_str(text).ok(),
+                    other => other.cloned(),
+                };
+                let unwrapped = v.get("name").and_then(Value::as_str).and_then(|name| {
+                    run_results::unwrap_mcp_call(
+                        name,
+                        parsed_input.as_ref().unwrap_or(&Value::Null),
+                    )
+                });
                 let mut plan = false;
-                for key in ["name", "tool"] {
-                    if let Some(name) = v.get(key).and_then(Value::as_str) {
-                        block[key] = json!(name);
-                        plan |= plan_tool(name);
+                if let Some((ref name, _)) = unwrapped {
+                    block["name"] = json!(name);
+                    plan |= plan_tool(name);
+                } else {
+                    for key in ["name", "tool"] {
+                        if let Some(name) = v.get(key).and_then(Value::as_str) {
+                            block[key] = json!(name);
+                            plan |= plan_tool(name);
+                        }
                     }
                 }
                 for key in ["input", "arguments"] {
-                    let given = match v.get(key) {
-                        Some(Value::String(text)) => serde_json::from_str(text).ok(),
-                        other => other.cloned(),
+                    let given = if key == "input" {
+                        unwrapped
+                            .as_ref()
+                            .map(|(_, args)| args.clone())
+                            .or_else(|| parsed_input.clone())
+                    } else {
+                        match v.get(key) {
+                            Some(Value::String(text)) => serde_json::from_str(text).ok(),
+                            other => other.cloned(),
+                        }
                     };
                     let Some(given) = given else { continue };
                     if plan {
@@ -1597,13 +1627,12 @@ fn slim_output(data: Value) -> Value {
                 let kinds: Vec<Value> = blocks
                     .iter()
                     .map(|block| {
-                        if block["type"] == "tool_result"
-                            && block["tool_use_id"].is_string()
-                            && block["is_error"].is_boolean()
-                        {
-                            let mut kept = pick(block, &["type", "tool_use_id", "is_error"]);
+                        if block["type"] == "tool_result" && block["tool_use_id"].is_string() {
+                            let mut kept = pick(block, &["type", "tool_use_id"]);
+                            let is_error = block["is_error"] == true;
+                            kept["is_error"] = json!(is_error);
                             // A failure says why in one short line.
-                            if block["is_error"] == true {
+                            if is_error {
                                 if let Some(why) = run_results::failure(&block["content"]) {
                                     kept["failure"] = json!(why);
                                 }

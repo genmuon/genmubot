@@ -765,7 +765,10 @@ fn revoked_personal_bot_can_only_return_its_folder() {
         });
     });
     rt.frame(0.0);
-    assert!(shows(&rt, "复制失败\u{2003}当前工作台"));
+    assert!(shows(&rt, "复制失败\u{2003}主服务器"));
+    rt.update(|s, _| s.boot["team"]["server_name"] = json!("Studio NAS"));
+    rt.frame(0.0);
+    assert!(shows(&rt, "复制失败\u{2003}Studio NAS"));
     assert!(rt.find("bot-computer-return").is_none());
     tap(&mut rt, "bot-computer-copy-retry");
     assert!(returned(&rt));

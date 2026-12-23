@@ -486,7 +486,11 @@ impl AsyncJob {
                 Ok(Self::new(read.session, move |api| {
                     let result =
                         api.and_then(|client| crate::view::bot_intro::fetch(&client, &read));
-                    UiApply::state(move |s| crate::view::bot_intro::apply(s, read, result))
+                    UiApply::state(move |s| {
+                        // Ask again in the same step, so an open card never blinks away.
+                        crate::view::bot_intro::apply(s, read, result)
+                            | crate::view::bot_intro::poll(s)
+                    })
                 })
                 .with_fail(move |s, _| {
                     crate::view::bot_intro::apply(s, failed, Err(String::new()))

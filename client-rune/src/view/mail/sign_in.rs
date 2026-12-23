@@ -137,13 +137,7 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                         None,
                     )
                 } else {
-                    list_line(
-                        k,
-                        32.0,
-                        Some(logo(id, k)),
-                        row_title(tr(p.name), k, false),
-                        None,
-                    )
+                    list_line(k, 32.0, Some(logo(id, k)), row_title(tr(p.name), k, false))
                 };
                 let line = base
                     .child(

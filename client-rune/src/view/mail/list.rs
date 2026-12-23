@@ -1101,8 +1101,12 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
         k,
         44.0,
         Some(leading),
-        row_title(who, k, unread),
-        Some(row_subtitle(subject, k, unread)),
+        // A letter keeps its subject under its sender: both are read, and neither fits beside
+        // the other in a narrow mailbox.
+        col()
+            .gap(2.0)
+            .child(row_title(who, k, unread))
+            .child(row_subtitle(subject, k, unread)),
     )
     .child(small(when(item.date.as_deref(), &s.language, false), k))
     .key(format!("mail-message-{id}"))

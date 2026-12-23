@@ -1133,14 +1133,36 @@ fn fallback_step_text(short_name: &str, kind: &str, input: &Value) -> Option<Str
             "file_path",
             "path",
             "Path",
+            "AbsolutePath",
+            "TargetFile",
+            "DirectoryPath",
+            "SearchPath",
             "target_file",
             "notebook_path",
             "pattern",
             "query",
+            "Query",
         ]),
         "command" => pick(&["command", "CommandLine", "cmd"]),
-        "search" => pick(&["query", "pattern", "q", "search"]),
-        "web" => pick(&["url", "query"]),
+        "search" => pick(&["query", "Query", "pattern", "q", "search", "SearchPath"]),
+        "web" => pick(&["url", "Url", "query", "Query"]),
+        "connector" => {
+            if let Some(connector) = pick(&["connector", "service"]) {
+                let method = pick(&["method"]);
+                let what = pick(&["path"])
+                    .map(|p| p.split('?').next().unwrap_or(&p).to_owned())
+                    .or_else(|| pick(&["tool"]));
+                let line = [Some(connector), method, what]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(line)
+            } else {
+                pick(&["url", "Url", "tool"])
+            }
+        }
+        "delegate" => pick(&["bot", "to", "name"]),
         "subtask" => pick(&["description", "Role", "prompt"]).map(|raw| {
             let line = raw.lines().next().unwrap_or("").trim();
             let mut chars = line.chars();
@@ -1424,7 +1446,7 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                 let id = format!("action:{}", string(data, "action_id"));
                 match string(data, "status") {
                     "approved" | "" => {}
-                    "executed" => finish(&mut steps, &id, false, &Value::Null),
+                    "executed" | "answered" => finish(&mut steps, &id, false, &Value::Null),
                     other => finish(&mut steps, &id, true, &json!(other)),
                 }
             }
@@ -1447,10 +1469,29 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                     }) {
                                         continue;
                                     }
-                                    let input = envelope(&block["input"]).unwrap_or_default();
-                                    let short = name.rsplit("__").next().unwrap_or(name);
-                                    let kind = step_kind(name, &input);
-                                    let browser_tool = browser_tool_name(name);
+                                    let raw_input = envelope(&block["input"]).unwrap_or_default();
+                                    let (effective_name, input) = if name == "call_mcp_tool"
+                                        && let Some(tool) =
+                                            raw_input.str_nonempty("ToolName").map(str::to_owned)
+                                    {
+                                        let mapped = match raw_input.str_nonempty("ServerName") {
+                                            Some(server) if !tool.starts_with("mcp__") => {
+                                                format!("mcp__{server}__{tool}")
+                                            }
+                                            _ => tool,
+                                        };
+                                        let args = envelope(&raw_input["Arguments"])
+                                            .unwrap_or_else(|| json!({}));
+                                        (mapped, args)
+                                    } else {
+                                        (name.to_owned(), raw_input)
+                                    };
+                                    let short = effective_name
+                                        .rsplit("__")
+                                        .next()
+                                        .unwrap_or(&effective_name);
+                                    let kind = step_kind(&effective_name, &input);
+                                    let browser_tool = browser_tool_name(&effective_name);
                                     let text = block
                                         .str_nonempty("brief")
                                         .map(str::to_owned)

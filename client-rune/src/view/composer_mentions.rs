@@ -994,17 +994,11 @@ pub(super) fn slash_menu(s: &State, k: &Kit) -> Option<El> {
                         .color(k.c.text_weak),
                 );
             }
-            let mut copy = col().grow(1.0).min_w(0.0).gap(1.0).child(head);
-            if !item.summary.is_empty() {
-                copy = copy.child(
-                    text(&item.summary)
-                        .max_lines(1)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                );
-            }
+            let copy = if item.summary.is_empty() {
+                head.grow(1.0)
+            } else {
+                super::titled(k, head, &item.summary, k.c.text_muted)
+            };
             let source = item.source.clone();
             popup_option(
                 k,

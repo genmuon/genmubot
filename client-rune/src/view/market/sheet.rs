@@ -281,7 +281,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             None,
             None,
             Some(skill_tools(s, k, SKILL_SEARCH)),
-            skills(s, k, wide).instant_changes(),
+            skills(s, k).instant_changes(),
             None,
         ),
     };
@@ -626,7 +626,7 @@ fn skill_tools(s: &State, k: &Kit, key: &str) -> El {
 
 /// Skills: shared skills library at top, then every Bot's skills under its name, or, for a pasted
 /// GitHub link, which Bot to add it to.
-fn skills(s: &State, k: &Kit, wide: bool) -> El {
+fn skills(s: &State, k: &Kit) -> El {
     let Some(listed) = s.panel_cache.get(PATH) else {
         return crate::view::reading(s, k);
     };
@@ -653,7 +653,7 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
         .key("skill-list")
         .w_full()
         .gap(16.0)
-        .child(shared_skills_section(s, k, &shared_found, wide));
+        .child(shared_skills_section(s, k, &shared_found));
     if found.is_empty() {
         if shared_found.is_empty() {
             out = out.child(
@@ -685,26 +685,21 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
                             .color(k.c.text_base),
                     ),
                 )
-                .child(skill_rows(s, k, mine, wide, true)),
+                .child(skill_rows(s, k, mine, true)),
         );
     }
     out
 }
 
-fn skill_rows(s: &State, k: &Kit, mine: &[&Value], wide: bool, can_share: bool) -> El {
-    let per = if wide { 2 } else { 1 };
+fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> El {
     super::super::panels::list(
         k,
-        mine.chunks(per)
-            .map(|chunk| {
-                let mut line = row()
+        mine.iter()
+            .map(|skill| {
+                row()
                     .w_full()
-                    .gap(4.0)
-                    .children(chunk.iter().map(|skill| skill_row(s, skill, k, can_share)));
-                if chunk.len() < per {
-                    line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
-                }
-                line.px(8.0).py(2.5)
+                    .px(8.0)
+                    .child(skill_row(s, skill, k, can_share))
             })
             .collect(),
     )
@@ -743,7 +738,7 @@ pub(in crate::view) fn bot_skills(s: &State, k: &Kit, bot: &Value, path: &str) -
                 },
             )
         } else {
-            skill_rows(s, k, &found, false, !bot["team"].is_object())
+            skill_rows(s, k, &found, !bot["team"].is_object())
         }
     };
     col()
@@ -761,7 +756,7 @@ fn matches_skill(skill: &Value, query: &str) -> bool {
             .any(|field| str_at(skill, field).to_lowercase().contains(query))
 }
 
-fn shared_skills_section(s: &State, k: &Kit, found: &[&Value], wide: bool) -> El {
+fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
     let creating = s.edits.contains_key(SHARED_SKILL_DRAFT);
     let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
         row()
@@ -810,18 +805,11 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value], wide: bool) -> El
     if found.is_empty() {
         return section;
     }
-    let per = if wide { 2 } else { 1 };
-    for chunk in found.chunks(per) {
-        let mut line = row()
-            .w_full()
-            .gap(6.0)
-            .children(chunk.iter().map(|skill| shared_skill_row(s, skill, k)));
-        if chunk.len() < per {
-            line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
-        }
-        section = section.child(line);
-    }
-    section
+    section.children(
+        found
+            .iter()
+            .map(|skill| row().w_full().child(shared_skill_row(s, skill, k))),
+    )
 }
 
 fn shared_skill_form(s: &State, k: &Kit) -> El {
@@ -927,29 +915,27 @@ fn skill_lead(k: &Kit, title: String, description: &str, enabled: bool) -> (El, 
                 .color(k.c.icon_base)
                 .opacity(if enabled { 1.0 } else { 0.5 }),
         );
-    let body = col()
-        .min_w(0.0)
-        .grow(1.0)
-        .child(
-            text(title)
-                .font(crate::theme::font(k, 13.0, 500.0))
-                .color(if enabled {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .max_lines(1),
-        )
-        .children((!description.is_empty()).then(|| {
-            text(description.to_owned())
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(if enabled {
-                    k.c.text_weak
-                } else {
-                    k.c.text_muted
-                })
-                .max_lines(2)
-        }));
+    let title = text(title)
+        .font(crate::theme::font(k, 13.0, 500.0))
+        .color(if enabled {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        })
+        .max_lines(1);
+    let body = if description.is_empty() {
+        title.grow(1.0).min_w(0.0)
+    } else {
+        let words = text(description.to_owned())
+            .font(crate::theme::font(k, 12.0, 400.0))
+            .color(if enabled {
+                k.c.text_weak
+            } else {
+                k.c.text_muted
+            })
+            .max_lines(1);
+        crate::view::titled_with(k, title, description, words)
+    };
     (icon_box, body)
 }
 

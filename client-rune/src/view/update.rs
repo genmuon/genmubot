@@ -607,7 +607,6 @@ fn news_card_height(
     s: &State,
     k: &Kit,
     title: &str,
-    subtitle: Option<&str>,
     sections: &[&[String]],
     width: f32,
     view_height: f32,
@@ -620,10 +619,7 @@ fn news_card_height(
     // Reserve space for the 28pt close button + 8pt gap in the header row.
     let title_w = (inner_w - 36.0).max(1.0);
     let title_h = measure(title, crate::theme::title_font(s, k), title_w);
-    let subtitle_h = subtitle.map_or(0.0, |sub| {
-        3.0 + measure(sub, font(k, 12.0, 400.0).lh(line(k, 18.5)), title_w)
-    });
-    let header_h = (title_h + subtitle_h).max(28.0);
+    let header_h = title_h.max(28.0);
     let section_inner_w = (inner_w - 2.0 * NEWS_SECTION_PAD_X).max(1.0);
     let item_w = (section_inner_w - NEWS_BULLET_INSET).max(1.0);
     let body_style = news_body_style(k);
@@ -672,30 +668,17 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
             .map_or_else(|_| day.to_owned(), |d| super::day(s, d))
     });
-    let summary = release_summary(version, language);
-    let subtitle = match (date, summary) {
-        (Some(day), Some(sum)) => Some(format!("{day}\u{2003}{sum}")),
-        (Some(day), None) => Some(day),
-        (None, Some(sum)) => Some(sum),
-        (None, None) => None,
-    };
     let grouped = partition_release_entries(lines, language);
 
-    let mut heading = col().grow(1.0).min_w(0.0).gap(3.0).child(
-        text(title.clone())
-            .role("heading")
-            .font(crate::theme::title_font(s, k))
-            .color(k.c.text_base)
-            .wrap_anywhere(),
-    );
-    if let Some(sub) = subtitle.as_deref() {
-        heading = heading.child(
-            text(sub)
-                .font(font(k, 12.0, 400.0).lh(line(k, 18.5)))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
-    }
+    let heading = text(title.clone())
+        .role("heading")
+        .font(crate::theme::title_font(s, k))
+        .color(k.c.text_base)
+        .wrap_anywhere();
+    let heading = match date {
+        Some(day) => super::titled(k, heading, &day, k.c.text_muted),
+        None => heading.grow(1.0).min_w(0.0),
+    };
     let close = super::round_icon_button(
         "release-notes-close",
         tr("关闭更新说明"),
@@ -704,7 +687,12 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         k,
         |s| s.release_notes = None,
     );
-    let header = row().w_full().gap(8.0).child(heading).child(close);
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(heading)
+        .child(close);
 
     let mut sections = Vec::with_capacity(2);
     if !grouped.features.is_empty() {
@@ -800,7 +788,6 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         s,
         k,
         &title,
-        subtitle.as_deref(),
         &[&grouped.features, &grouped.improvements],
         w,
         view[1],

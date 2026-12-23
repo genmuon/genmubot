@@ -1161,7 +1161,7 @@ fn a_table_wider_than_its_bubble_scrolls_in_it_and_leaves_the_chat_its_own_scrol
         s.messages = (1..=30)
             .map(|id| json!({"id": id, "entry": id, "role": role, "text": "Short."}))
             .collect();
-        s.messages[29]["text"] = json!(format!("| {first} | {last} |\n|---|---|\n| 1 | 2 |"));
+        s.messages[29]["text"] = json!(format!("| {first} | {last} |\n|:--|:--|\n| 1 | 2 |"));
         let mut rt = runtime(s, (1120.0, 780.0));
         let cell = |rt: &Runtime<State>, said: &str| {
             rt.elements()
@@ -1576,7 +1576,7 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
         };
         if size.0 > 320.0 {
             let trigger = rect(&rt, conversation::THREAD_MENU);
-            assert_eq!(trigger[3], 32.0);
+            assert_eq!(trigger[3], 36.0);
             assert_eq!(menu(&rt).rect[2], trigger[2]);
             assert_eq!(menu(&rt).rect[0], trigger[0]);
         } else {
@@ -2264,7 +2264,9 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         assert_eq!(h, 28.0);
         assert_eq!(left + width - (x + w), 12.0);
         let [gear, _, size, _] = rect(rt, "bot-side-settings");
-        assert_eq!(gear + size, x + w, "gear aligned with the switch track");
+        let [card, _, card_w, _] = rect(rt, "bot-side-home");
+        assert_eq!(card + card_w, x + w, "card aligned with the switch track");
+        assert_eq!(card + card_w - (gear + size), 6.0, "gear inside its card");
         for pair in keys.windows(2) {
             assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 2.0);
         }
@@ -2788,10 +2790,10 @@ fn reply_card_long_labels_and_sources_remain_readable() {
 #[test]
 fn reply_card_summary_rows_follow_the_settings_list() {
     let card = json!({"t":"card","p":{"title":"Overview"},"c":[
+        {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}},
         {"t":"grid","c":[
             {"t":"stat","p":{"label":"Current","value":"240"}},
-            {"t":"stat","p":{"label":"Target","value":"300"}}]},
-        {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}}
+            {"t":"stat","p":{"label":"Target","value":"300"}}]}
     ]});
     for width in [320., 1280.] {
         let mut s = state();
@@ -2800,10 +2802,10 @@ fn reply_card_summary_rows_follow_the_settings_list() {
         let [x, _, w, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
         let mut last = 0.;
         for (label, value) in [
-            ("Current", "240"),
-            ("Target", "300"),
             ("Count", "2"),
             ("Range", "Two weeks"),
+            ("Current", "240"),
+            ("Target", "300"),
         ] {
             let a = words_rect(&rt, label);
             let b = words_rect(&rt, value);
@@ -2974,13 +2976,15 @@ fn reply_card_reads_top_down_as_one_form() {
         let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
         assert!(title[1] < field[1] && source[1] > field[1]);
         assert!(source[1] + source[3] <= card[1] + card[3] + 0.5);
-        // A titled form keeps restore beside pin. The remaining action is copy.
+        // The title is the key that keeps the card; restore stands at the other end.
+        // The remaining action is copy.
         let reset = answer_key(&rt, "answer-reset-");
         let restore = rect(&rt, &reset);
         let pin = rect(&rt, &answer_key(&rt, "answer-pin-"));
         assert!((center(title) - center(restore)).abs() < 0.5);
         assert!((center(pin) - center(restore)).abs() < 0.5);
-        assert!(pin[0] - restore[0] - restore[2] >= 7.5);
+        assert!(pin[0] <= title[0] && title[0] + title[2] <= pin[0] + pin[2]);
+        assert!(restore[0] - pin[0] - pin[2] >= 7.5);
         let copy = rect(&rt, &answer_key(&rt, "widget-button-"));
         assert!(copy[1] > field[1] && copy[1] < source[1]);
         // One width whatever the sentence above it, and never wider than the screen.

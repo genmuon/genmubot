@@ -12,7 +12,9 @@ const PAD: f32 = 4.0;
 pub(super) const ROW: f32 = 28.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
 pub(super) const SHEET_ROW: f32 = 48.0;
-const DETAIL_ROW: f32 = 56.0;
+/// A row whose detail stands beside its label, or under it when one line cannot hold both.
+const DETAIL_ROW: f32 = 40.0;
+const STACKED_ROW: f32 = 56.0;
 /// Menu.tsx LINGER: how long the pointer may rest on another row before a submenu closes.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(200);
 const GAP: f32 = 1.0;
@@ -280,7 +282,7 @@ impl<S: 'static> Menu<S> {
                 } => {
                     let (w, _) = rune::text::measure(caption, &[], label, None);
                     let w = detail.as_deref().map_or(w, |detail| {
-                        w.max(rune::text::measure(detail, &[], small, None).0)
+                        w + 8.0 + rune::text::measure(detail, &[], small, None).0
                     });
                     let glyphs = [
                         icon.is_some() || lead.is_some(),
@@ -291,7 +293,7 @@ impl<S: 'static> Menu<S> {
                     .filter(|on| *on)
                     .count() as f32;
                     widest = widest.max(w + 16.0 + glyphs * 24.0);
-                    height += item_height(self.row, detail);
+                    height += item_height(self.row, detail, stacks(k, self.cap, caption, detail));
                 }
                 Entry::Sep => height += SEP,
                 Entry::Raw(_, w, h) => {
@@ -318,6 +320,7 @@ impl<S: 'static> Menu<S> {
             .padding(PAD)
             .gap(self.gap);
         let row_height = self.row;
+        let cap = self.cap;
         let linger = self.linger.clone();
         for entry in self.entries {
             list = list.child(match entry {
@@ -348,12 +351,14 @@ impl<S: 'static> Menu<S> {
                     let glyph_ink = if danger { ink } else { k.c.icon_base };
                     let glyph =
                         |g: &'static Icon| rune::icon(g, 16.0).color(glyph_ink).group_color(over);
-                    let height = item_height(row_height, &detail);
+                    let stacked = stacks(k, cap, &label, &detail);
+                    let height = item_height(row_height, &detail, stacked);
                     let line = item_line(
                         k,
                         key,
                         label,
                         detail,
+                        stacked,
                         lead.map(|lead| *lead).or(icon.map(|g| {
                             if disabled {
                                 rune::icon(g, 16.0).color(ink)
@@ -411,12 +416,23 @@ pub(super) fn disabled_line(line: El) -> El {
         .opacity(0.45)
 }
 
-fn item_height(row: f32, detail: &Option<String>) -> f32 {
-    if detail.is_some() {
-        row.max(DETAIL_ROW)
-    } else {
-        row
+fn item_height(row: f32, detail: &Option<String>, stacked: bool) -> f32 {
+    match detail {
+        Some(_) if stacked => row.max(STACKED_ROW),
+        Some(_) => row.max(DETAIL_ROW),
+        None => row,
     }
+}
+
+/// Whether the widest this menu gets still cannot hold a label and its detail on one line. What
+/// a choice allows is then written under it, where two full lines keep all of it readable.
+fn stacks(k: &Kit, cap: f32, label: &str, detail: &Option<String>) -> bool {
+    detail.as_deref().is_some_and(|detail| {
+        let wide = |words: &str, font| rune::text::measure(words, &[], font, None).0;
+        // The row's own padding, a leading glyph and the tick of the chosen one.
+        let room = cap.max(MIN_WIDTH) - 2.0 * PAD - 16.0 - 48.0;
+        wide(label, font(k, 13.0, 500.0)) + 8.0 + wide(detail, font(k, 12.0, 400.0)) > room
+    })
 }
 
 /// One MenuItem row, for rows a caller lays out itself (a row with a key beside it).
@@ -432,7 +448,7 @@ pub fn line(
     open: bool,
 ) -> El {
     item_line(
-        k, key, label, None, lead, trailing, danger, checked, open, true,
+        k, key, label, None, false, lead, trailing, danger, checked, open, true,
     )
 }
 
@@ -442,6 +458,7 @@ fn item_line(
     key: impl rune::memo::IntoMemoKey,
     label: String,
     detail: Option<String>,
+    stacked: bool,
     lead: Option<El>,
     trailing: Option<El>,
     danger: bool,
@@ -493,15 +510,21 @@ fn item_line(
     }
     let caption = text(label).font(font(k, 13.0, 500.0)).color(ink).truncate();
     line = if let Some(detail) = detail {
-        line.description(detail.clone()).child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(caption).child(
-                text(detail)
-                    .font(font(k, 12.0, 400.0))
-                    .color(crate::theme::row_caption(k, checked == Some(true)))
-                    .max_lines(2)
-                    .a11y_hidden(),
-            ),
-        )
+        let words = text(detail.clone())
+            .font(font(k, 12.0, 400.0))
+            .color(crate::theme::row_caption(k, checked == Some(true)))
+            .max_lines(2)
+            .a11y_hidden();
+        line.description(detail.clone()).child(if stacked {
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(caption)
+                .child(words)
+        } else {
+            super::titled_with(k, caption, &detail, words)
+        })
     } else {
         line.child(caption.grow(1.0).min_w(0.0))
     };
@@ -561,5 +584,34 @@ mod tests {
             pointer_frame([170., 120.], [320., 300.], [180., 200.]),
             [8., 8., 164., 112.]
         );
+    }
+
+    #[test]
+    fn a_detail_too_long_for_its_label_line_stands_under_it_in_full_width() {
+        let k = Kit::neutral(false);
+        const LONG: &str =
+            "Writes run without asking. Required approvals still apply to deletions.";
+        fn menu(detail: &str) -> Menu<()> {
+            Menu::for_state(360.0)
+                .item("one", "Never ask", |_| {})
+                .detail(detail)
+        }
+        assert_eq!(menu("Short").size(&k)[1], 2.0 * PAD + DETAIL_ROW);
+        assert_eq!(menu(LONG).size(&k)[1], 2.0 * PAD + STACKED_ROW);
+        let mut rt = rune::Runtime::new(
+            (),
+            |_, _| menu(LONG).build(&Kit::neutral(false)),
+            (360.0, 200.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let rect = |words: &str| {
+            let all = rt.elements();
+            let found = all.iter().find(|e| e.text.as_deref() == Some(words));
+            found.expect("the words are drawn").rect
+        };
+        let ([_, title_y, _, title_h], [_, y, w, _]) = (rect("Never ask"), rect(LONG));
+        assert!(y >= title_y + title_h, "the detail stands under its label");
+        assert!(w > 300.0, "the detail has the row's width: {w}");
     }
 }
