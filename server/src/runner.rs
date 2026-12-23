@@ -1164,10 +1164,16 @@ pub async fn run_local(
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
     #[cfg(unix)]
-    if let Some(warm) =
-        warm.filter(|_| fork.is_none() && route == Route::Cli && warm_codex_eligible(&launch))
-    {
-        return run_warm_codex_unix(launch, warm, stop, tx).await;
+    if let Some(warm) = warm {
+        if fork.is_none() && route == Route::Cli && warm_codex_eligible(&launch) {
+            return run_warm_codex_unix(launch, warm, stop, tx).await;
+        }
+        let thread_id =
+            crate::bot_workbench::thread_of(&launch.app.read_db(), warm.task).unwrap_or_default();
+        launch
+            .app
+            .warm_pool
+            .evict_slot(&(warm.bot_id.to_owned(), thread_id));
     }
     #[cfg(not(unix))]
     let _ = warm;
@@ -1504,6 +1510,10 @@ async fn run_warm_codex_unix(
         None => wall_args_for_mode(launch.app, "codex", capped_access, read_only_mode, &walls),
         Some(ScopedDesktopProfile::Machine { .. }) => unreachable!("hard-bypassed above"),
     };
+    let thread_id =
+        crate::bot_workbench::thread_of(&launch.app.read_db(), warm.task).unwrap_or_default();
+    let pool = &launch.app.warm_pool;
+    let slot = (warm.bot_id.to_owned(), thread_id.clone());
     let cli_path = launch
         .app
         .hooks
@@ -1512,9 +1522,11 @@ async fn run_warm_codex_unix(
         .or_else(crate::service::resolved_path);
     let Some(executable_path) = crate::readiness::executable_on_path("codex", cli_path.as_deref())
     else {
+        pool.evict_slot(&slot);
         return run_cold(launch, Route::Cli, None, stop, tx).await;
     };
     let Some(executable_id) = warm_pool::executable_identity(&executable_path) else {
+        pool.evict_slot(&slot);
         return run_cold(launch, Route::Cli, None, stop, tx).await;
     };
     let configure_env = |command: &mut Command| -> Result<(), &'static str> {
@@ -1530,13 +1542,10 @@ async fn run_warm_codex_unix(
     } else {
         "never".to_owned()
     };
-    let thread_id =
-        crate::bot_workbench::thread_of(&launch.app.read_db(), warm.task).unwrap_or_default();
-    let pool = &launch.app.warm_pool;
     let warm_key = warm_pool::WarmKey {
         provider: "codex".into(),
         bot_id: warm.bot_id.to_owned(),
-        thread_id: thread_id.clone(),
+        thread_id,
         project: project.clone(),
         executable_id,
         effective_access: launch.access,
@@ -1563,11 +1572,11 @@ async fn run_warm_codex_unix(
         tools_schema_hash: warm_pool::hash_tools_schema(warm.tools),
         env_hash,
         team_policy_epoch: warm_pool::team_policy_epoch(team_policy.as_ref()),
+        workspace_digest: warm_pool::workspace_digest(&project),
     };
     if *stop.borrow() {
         return Err("Stopped before launch".into());
     }
-    let slot = (warm.bot_id.to_owned(), thread_id);
     let mut codex = Some(match pool.checkout(&slot, &warm_key, launch.resume_id) {
         Some(existing) => existing,
         None => {

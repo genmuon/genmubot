@@ -15,6 +15,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -685,7 +686,6 @@ pub struct ReapplyRequest {
 struct TurnCheckpoint {
     task_id: String,
     event_id: i64,
-    prompt: String,
     created_at: String,
     changes: Value,
     all_paths: Vec<String>,
@@ -797,22 +797,89 @@ fn read_entry(entry: &Path) -> SimState {
     }
 }
 
-fn read_sim_state(root: &Path, path: &str) -> SimState {
-    let Some(target) = inside(root, path) else {
+fn read_file_hash(file: std::fs::File) -> SimState {
+    use std::io::Read;
+    let Ok(meta) = file.metadata() else {
         return SimState::Invalid;
     };
-    let Ok(pinned) = workspace_fs::PinnedPath::entry(&target) else {
+    if !meta.is_file() || meta.len() > MAX_FILE {
         return SimState::Invalid;
-    };
-    let entry = pinned.as_path();
-    if entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        #[cfg(target_os = "linux")]
-        if workspace_fs::shared_fs() && !only_folders(&target) {
-            return SimState::Invalid;
-        }
-        return SimState::Dir;
     }
-    read_entry(entry)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_FILE.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_FILE
+    {
+        return SimState::Invalid;
+    }
+    SimState::File(hex(&Sha256::digest(&bytes)))
+}
+
+fn read_sim_state(root: &Path, path: &str) -> SimState {
+    if path.is_empty() {
+        return SimState::Invalid;
+    }
+    let mut names = Vec::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(name) => names.push(name),
+            _ => return SimState::Invalid,
+        }
+    }
+    let Some((&leaf, parents)) = names.split_last() else {
+        return SimState::Invalid;
+    };
+    let root_for_open = if workspace_fs::shared_fs() {
+        Cow::Borrowed(root)
+    } else {
+        let Ok(real) = root.canonicalize() else {
+            return SimState::Invalid;
+        };
+        Cow::Owned(real)
+    };
+    let Ok(mut dir) = workspace_fs::open_workspace_root(&root_for_open) else {
+        return SimState::Invalid;
+    };
+    for &segment in parents {
+        match workspace_fs::open_existing_workspace_child(&dir, segment, true) {
+            Ok(child) => dir = child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SimState::Absent,
+            Err(_) => return SimState::Invalid,
+        }
+    }
+    match workspace_fs::open_existing_workspace_child(&dir, leaf, false) {
+        Ok(file) => {
+            #[cfg(target_os = "linux")]
+            if workspace_fs::shared_fs() {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(meta) = file.metadata() else {
+                    return SimState::Invalid;
+                };
+                if meta.nlink() != 1 {
+                    return SimState::Invalid;
+                }
+            }
+            read_file_hash(file)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SimState::Absent,
+        Err(_) => {
+            if workspace_fs::open_existing_workspace_child(&dir, leaf, true).is_ok() {
+                let Some(target) = inside(&root_for_open, path) else {
+                    return SimState::Invalid;
+                };
+                let _ = &target;
+                #[cfg(target_os = "linux")]
+                if workspace_fs::shared_fs() && !only_folders(&target) {
+                    return SimState::Invalid;
+                }
+                SimState::Dir
+            } else {
+                SimState::Invalid
+            }
+        }
+    }
 }
 
 /// Pure in-memory simulation of reversing `plan` (ordered newest-to-oldest) without touching disk.
@@ -970,33 +1037,11 @@ fn write_pinned(entry: &Path, bytes: &[u8], mode: u32) -> Option<()> {
     Some(())
 }
 
-fn load_turn_checkpoint(
+fn read_checkpoint_events(
     c: &rusqlite::Connection,
-    bot: &str,
     task: &str,
+    created_at: String,
 ) -> rusqlite::Result<Option<TurnCheckpoint>> {
-    let task_meta: Option<(String, String)> = c
-        .query_row(
-            "SELECT t.prompt, t.created_at FROM tasks t
-             LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
-             LEFT JOIN bot_metadata rm ON rm.bot_id = ?2
-             WHERE t.id = ?1
-               AND (t.bot_id = ?2 OR EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id = t.id AND r.room_id = ?2))
-               AND m.deleted_at IS NULL
-               AND rm.deleted_at IS NULL
-               AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-               AND NOT EXISTS(
-                   SELECT 1 FROM thread_tasks tt
-                   JOIN closed_bot_threads cb ON cb.thread_id = tt.thread_id
-                   WHERE tt.task_id = t.id
-               )",
-            params![task, bot],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((prompt, created_at)) = task_meta else {
-        return Ok(None);
-    };
     let mut events = c.prepare(
         "SELECT e.id, e.kind, e.data FROM events e
          WHERE e.task_id=?1 AND e.kind IN ('file_changes','files_reverted')
@@ -1056,12 +1101,62 @@ fn load_turn_checkpoint(
     Ok(Some(TurnCheckpoint {
         task_id: task.to_owned(),
         event_id,
-        prompt,
         created_at,
         changes,
         all_paths,
         reverted_files,
     }))
+}
+
+fn load_turn_checkpoint(
+    c: &rusqlite::Connection,
+    bot: &str,
+    task: &str,
+) -> rusqlite::Result<Option<TurnCheckpoint>> {
+    let created_at: Option<String> = c
+        .query_row(
+            "SELECT t.created_at FROM tasks t
+             LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
+             LEFT JOIN bot_metadata rm ON rm.bot_id = ?2
+             WHERE t.id = ?1
+               AND (t.bot_id = ?2 OR EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id = t.id AND r.room_id = ?2))
+               AND m.deleted_at IS NULL
+               AND rm.deleted_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+               AND NOT EXISTS(
+                   SELECT 1 FROM thread_tasks tt
+                   JOIN closed_bot_threads cb ON cb.thread_id = tt.thread_id
+                   WHERE tt.task_id = t.id
+               )",
+            params![task, bot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(created_at) = created_at else {
+        return Ok(None);
+    };
+    read_checkpoint_events(c, task, created_at)
+}
+
+fn load_overlapping_checkpoint(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> rusqlite::Result<Option<(String, TurnCheckpoint)>> {
+    let task_meta: Option<(String, String)> = c
+        .query_row(
+            "SELECT t.bot_id, t.created_at FROM tasks t
+             LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
+             WHERE t.id = ?1
+               AND m.deleted_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((task_bot, created_at)) = task_meta else {
+        return Ok(None);
+    };
+    Ok(read_checkpoint_events(c, task, created_at)?.map(|cp| (task_bot, cp)))
 }
 
 fn persist_turn_checkpoint(
@@ -1126,7 +1221,6 @@ fn build_rollback_plan(
     a: &App,
     c: &rusqlite::Connection,
     headers: &HeaderMap,
-    bot: &str,
     target_cp: TurnCheckpoint,
     target_paths: BTreeSet<String>,
     cumulative: bool,
@@ -1134,34 +1228,34 @@ fn build_rollback_plan(
     if !cumulative {
         return Ok(vec![(target_cp, target_paths)]);
     }
-    let (task_bot, target_created, target_rowid): (String, String, i64) = c.query_row(
-        "SELECT bot_id, created_at, rowid FROM tasks WHERE id=?1",
-        [&target_cp.task_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let Some(target_root) = target_cp.changes["root"].as_str() else {
+        return Ok(vec![(target_cp, target_paths)]);
+    };
+    let mut stmt = c.prepare(
+        "SELECT e.task_id FROM events e
+         JOIN tasks t ON t.id = e.task_id
+         LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
+         WHERE e.id > ?1
+           AND e.kind = 'file_changes'
+           AND e.task_id != ?2
+           AND json_extract(e.data, '$.root') = ?3
+           AND m.deleted_at IS NULL
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+         GROUP BY e.task_id
+         ORDER BY MAX(e.id) DESC",
     )?;
-    let target_thread = crate::bot_workbench::thread_of(c, &target_cp.task_id)?;
-    let target_root = target_cp.changes["root"].as_str().map(str::to_owned);
-    let mut stmt = c.prepare(&format!(
-        "SELECT t.id FROM tasks t
-         WHERE t.bot_id=?1
-           AND (t.created_at>?2 OR (t.created_at=?2 AND t.rowid>?3))
-           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-           AND {}=?4
-         ORDER BY t.created_at DESC, t.rowid DESC",
-        crate::bot_workbench::thread_sql("t.id")
-    ))?;
     let later_ids: Vec<String> = stmt
         .query_map(
-            params![task_bot, target_created, target_rowid, target_thread],
+            params![target_cp.event_id, &target_cp.task_id, target_root],
             |r| r.get(0),
         )?
         .collect::<rusqlite::Result<_>>()?;
     let mut plan = Vec::new();
     for later_id in later_ids {
-        let Some(cp) = load_turn_checkpoint(c, bot, &later_id)? else {
+        let Some((later_bot, cp)) = load_overlapping_checkpoint(c, &later_id)? else {
             continue;
         };
-        if cp.changes["root"].as_str() != target_root.as_deref() {
+        if cp.event_id <= target_cp.event_id || cp.changes["root"].as_str() != Some(target_root) {
             continue;
         }
         let overlap: BTreeSet<String> = cp
@@ -1173,6 +1267,18 @@ fn build_rollback_plan(
         if overlap.is_empty() {
             continue;
         }
+        // A group's request names the group; its turns belong to the members that ran them.
+        let policy = a.hooks.policy();
+        if policy.shared(a)
+            && !policy.central_bot_allowed(headers, &later_bot)
+            && !crate::rooms::room_of(c, &later_id)
+                .is_some_and(|room| policy.central_bot_allowed(headers, &room))
+        {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "这是别人那一轮，只有发起的人和负责人能撤回".into(),
+            ));
+        }
         a.hooks.policy().not_someone_elses(
             a,
             c,
@@ -1182,8 +1288,30 @@ fn build_rollback_plan(
         )?;
         plan.push((cp, overlap));
     }
+    plan.sort_by_key(|(cp, _)| std::cmp::Reverse(cp.event_id));
     plan.push((target_cp, target_paths));
     Ok(plan)
+}
+
+/// The chats that show the turns of `plan`: each turn's Bot, and its group when it ran in one.
+fn chats_of(
+    c: &rusqlite::Connection,
+    plan: &[(TurnCheckpoint, BTreeSet<String>)],
+) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    let mut chats = BTreeSet::new();
+    for (cp, _) in plan {
+        let thread = crate::bot_workbench::thread_of(c, &cp.task_id)?;
+        let bot = c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [&cp.task_id], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for chat in crate::rooms::room_of(c, &cp.task_id)
+            .into_iter()
+            .chain([bot])
+        {
+            chats.insert((chat, thread.clone()));
+        }
+    }
+    Ok(chats)
 }
 
 fn affected_turns_json(plan: &[(TurnCheckpoint, BTreeSet<String>)]) -> Vec<Value> {
@@ -1192,7 +1320,6 @@ fn affected_turns_json(plan: &[(TurnCheckpoint, BTreeSet<String>)]) -> Vec<Value
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             json!({
                 "task_id": cp.task_id,
-                "prompt": cp.prompt,
                 "created_at": cp.created_at,
                 "files": files,
             })
@@ -1292,7 +1419,20 @@ fn prepare_turn_rollback(
             }
         }
         let target_thread = crate::bot_workbench::thread_of(&c, task)?;
-        let plan = build_rollback_plan(a, &c, headers, bot, target_cp, target_paths, cumulative)?;
+        let plan = build_rollback_plan(a, &c, headers, target_cp, target_paths, cumulative)?;
+        if !dry_run && plan.len() > 1 {
+            for (cp, _) in &plan {
+                let busy: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
+                     AND status IN ('queued','running'))",
+                    [&cp.task_id],
+                    |r| r.get(0),
+                )?;
+                if busy {
+                    return Err(conflict(busy_msg));
+                }
+            }
+        }
         (plan, target_thread)
     };
     Ok(PreparedRollback {
@@ -1405,7 +1545,10 @@ pub async fn revert_route(
         if all_reverted_paths.is_empty() {
             return Err(conflict("一个文件都没能撤回"));
         }
-        crate::sync_hub::bump_chat_for_thread(&a, &bot, &target_thread);
+        let chats = chats_of(&a.db.lock().unwrap(), &plan)?;
+        for (chat, thread) in chats {
+            crate::sync_hub::bump_chat_for_thread(&a, &chat, &thread);
+        }
         a.sync.bump_bots();
         return Ok(Json(json!({
             "ok": true,

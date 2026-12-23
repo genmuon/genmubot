@@ -1217,7 +1217,11 @@ fn antigravity_takes_back_the_config_a_crashed_run_left_before_a_hot_update() {
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
         written["mcpServers"]["genmubot"],
-        json!({"command":new,"args":["mcp-proxy","--lease",lease],"timeoutSeconds":120})
+        json!({
+            "command": new,
+            "args": ["mcp-proxy", "--lease", lease],
+            "timeoutSeconds": MCP_TOOL_TIMEOUT.as_secs(),
+        })
     );
     drop(config);
     assert!(!path.exists());
@@ -2332,6 +2336,60 @@ fn antigravity_cleanup_stays_in_the_directory_opened_before_a_swap() {
         assert!(outside.join(filename).exists());
         assert!(!old.join(filename).exists());
     });
+}
+
+#[test]
+fn cli_mcp_tool_timeouts_match_645_second_command_budget() {
+    assert_eq!(MCP_TOOL_TIMEOUT.as_secs(), 645);
+    let exe = Path::new("/opt/genmubot");
+    let lease = Path::new("/tmp/lease.json");
+    let codex = mcp_args("codex", exe, lease).unwrap();
+    assert!(codex.contains(&"mcp_servers.genmubot.tool_timeout_sec=645".to_owned()));
+
+    let opencode = team_opencode_config(
+        Access::ReadOnly,
+        &Walls::default(),
+        (
+            "/opt/genmubot".into(),
+            [
+                "mcp-proxy".into(),
+                "--lease".into(),
+                "/tmp/lease.json".into(),
+            ],
+        ),
+        Path::new("/tmp/lease.key"),
+    );
+    assert_eq!(opencode["mcp"]["servers"]["genmubot"]["timeout"], 645_000);
+
+    #[cfg(unix)]
+    {
+        let disk = tempfile::tempdir().unwrap();
+        let project = disk.path().join("bot");
+        let leases = disk.path().join("leases");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&leases).unwrap();
+        // Simulate recovering a pre-upgrade crashed config that had timeoutSeconds=120.
+        let plugin_dir = project.join(".agents/plugins/genmubot");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"genmubot"}"#).unwrap();
+        std::fs::write(
+            plugin_dir.join("mcp_config.json"),
+            json!({"mcpServers":{"genmubot":{
+                "command": exe,
+                "args": ["mcp-proxy", "--lease", leases.join("old.json")],
+                "timeoutSeconds": 120
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let next_lease = leases.join("new.json");
+        let cfg = antigravity_mcp_config(&project, exe, &next_lease, false).unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(plugin_dir.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["mcpServers"]["genmubot"]["timeoutSeconds"], 645);
+        drop(cfg);
+    }
 }
 
 /// A launch of `provider` in a fixture account whose home is `home`; nothing is spawned.

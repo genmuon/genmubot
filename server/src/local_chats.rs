@@ -83,8 +83,60 @@ struct Chat {
     updated_at: i64,
     automated: bool,
 }
+fn normalize_lexical(path: &FsPath) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+/// Resolves symlinks (such as macOS `/var` -> `/private/var`) for `path` or its deepest existing
+/// ancestor so deleted child directories under a symlinked workspace root still match `own`.
+fn resolve_for_prefix(path: &FsPath) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    let clean = normalize_lexical(path);
+    if let Ok(real) = clean.canonicalize() {
+        return real;
+    }
+    let mut cur: &FsPath = &clean;
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if parent == cur {
+            break;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name);
+        cur = parent;
+        if let Ok(mut real) = cur.canonicalize() {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+    }
+    clean
+}
+
 fn under(own: &FsPath, cwd: Option<&str>) -> bool {
-    cwd.is_some_and(|c| FsPath::new(c).starts_with(own))
+    let Some(c) = cwd.filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    let own_real = resolve_for_prefix(own);
+    resolve_for_prefix(FsPath::new(c)).starts_with(&own_real)
 }
 fn modified(path: &FsPath) -> i64 {
     fs::metadata(path)

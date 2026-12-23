@@ -10,7 +10,7 @@ The server writes the lease, mode 0600, under `leases/` beside the database, and
 
 | Engine | How it gets the bridge |
 |---|---|
-| Codex | `-c mcp_servers.genmubot.*` for that run, marked required, 120-second tool timeout |
+| Codex | `-c mcp_servers.genmubot.*` for that run, marked required, 645-second tool timeout |
 | Claude | `--mcp-config` with `--strict-mcp-config` |
 | Cursor | `--plugin-dir` points to a temporary, private plugin containing this run’s MCP config. A [Cursor CLI with local plugin support](https://cursor.com/docs/cli/reference/parameters#options) is required for Genmubot tools and secure input. Older versions can still chat. |
 | Antigravity | At Full access in a workspace Genmubot created for that Bot, the workspace plugin at `.agents/plugins/genmubot/` contains the active run’s MCP configuration. The configuration is removed after exit. |

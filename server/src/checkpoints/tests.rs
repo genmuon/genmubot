@@ -1279,3 +1279,417 @@ fn writable_turn_waits_for_a_slow_baseline_before_its_first_edit() {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
     });
 }
+
+#[tokio::test]
+async fn simulate_rollback_and_reapply_succeed_when_deleted_file_parent_directory_is_absent() {
+    let (mut a, dir) = crate::tests::with_bot();
+    let data = tempfile::tempdir().unwrap();
+    a.data = std::sync::Arc::new(data.path().to_path_buf());
+    let root = dir.path();
+    let store = store(&a.data_dir(), root);
+
+    // Baseline: empty workspace.
+    let s0 = take(&store, root).unwrap();
+
+    // Turn 1: creates sub/nested/mod.rs
+    std::fs::create_dir_all(root.join("sub/nested")).unwrap();
+    std::fs::write(root.join("sub/nested/mod.rs"), "pub fn v1() {}\n").unwrap();
+    let s1 = take(&store, root).unwrap();
+    let c1 = changes(&store, root, &s0, &s1, &[]).unwrap();
+
+    // Turn 2: deletes sub/nested/mod.rs AND removes the sub/ directory tree completely.
+    std::fs::remove_dir_all(root.join("sub")).unwrap();
+    let s2 = take(&store, root).unwrap();
+    let c2 = changes(&store, root, &s1, &s2, &[]).unwrap();
+
+    assert!(matches!(
+        read_sim_state(root, "sub/nested/mod.rs"),
+        SimState::Absent
+    ));
+    #[cfg(target_os = "linux")]
+    workspace_fs::with_shared_fs(|| {
+        assert!(matches!(
+            read_sim_state(root, "sub/nested/mod.rs"),
+            SimState::Absent
+        ));
+    });
+
+    // If `sub` is swapped for a symlink, read_sim_state must still reject it as Invalid.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+        assert!(matches!(
+            read_sim_state(root, "sub/nested/mod.rs"),
+            SimState::Invalid
+        ));
+        #[cfg(target_os = "linux")]
+        workspace_fs::with_shared_fs(|| {
+            assert!(matches!(
+                read_sim_state(root, "sub/nested/mod.rs"),
+                SimState::Invalid
+            ));
+        });
+        std::fs::remove_file(root.join("sub")).unwrap();
+    }
+
+    {
+        let c = a.db.lock().unwrap();
+        for (id, ch) in [("t1", c1), ("t2", c2)] {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES(?1,'b',?1,'completed',?1)",
+                [id],
+            )
+            .unwrap();
+            crate::event(&c, id, "file_changes", ch).unwrap();
+        }
+    }
+
+    // Dry-run and cumulative rollback of t1 (reversing t2 then t1) succeed when `sub/` is absent.
+    let Json(dry) = revert_route(
+        State(a.clone()),
+        UrlPath(("b".into(), "t1".into())),
+        HeaderMap::new(),
+        Some(Json(RevertRequest {
+            files: vec![],
+            cumulative: true,
+            dry_run: true,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry["clean"], true);
+
+    let Json(rolled) = revert_route(
+        State(a.clone()),
+        UrlPath(("b".into(), "t1".into())),
+        HeaderMap::new(),
+        Some(Json(RevertRequest {
+            files: vec![],
+            cumulative: true,
+            dry_run: false,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rolled["ok"], true);
+    assert!(!root.join("sub/nested/mod.rs").exists());
+
+    // Remove the empty `sub/` tree again and verify reapply of t1 also succeeds when `sub/` is absent.
+    let _ = std::fs::remove_dir_all(root.join("sub"));
+    let reapply_resp = reapply_route(
+        State(a.clone()),
+        UrlPath(("b".into(), "t1".into())),
+        HeaderMap::new(),
+        None,
+    )
+    .await;
+    assert_eq!(reapply_resp.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(root.join("sub/nested/mod.rs")).unwrap(),
+        "pub fn v1() {}\n"
+    );
+}
+
+#[tokio::test]
+async fn cumulative_rollback_spans_other_tabs_closed_tabs_rooms_and_go_first_event_order() {
+    let (mut a, dir) = crate::tests::with_bot();
+    let data = tempfile::tempdir().unwrap();
+    a.data = std::sync::Arc::new(data.path().to_path_buf());
+    let root = dir.path();
+    let store = store(&a.data_dir(), root);
+
+    std::fs::write(root.join("shared.rs"), "v0\n").unwrap();
+    let s0 = take(&store, root).unwrap();
+
+    // Execution 1 (`t_gofirst`, queued LATER at 02:00, ran FIRST via go_first in main tab): v0 -> v1
+    std::fs::write(root.join("shared.rs"), "v1\n").unwrap();
+    let s1 = take(&store, root).unwrap();
+    let c_gofirst = changes(&store, root, &s0, &s1, &[]).unwrap();
+
+    // Execution 2 (`t_queued_earlier`, queued EARLIER at 01:00 with lower rowid, ran SECOND in tab-2): v1 -> v2
+    std::fs::write(root.join("shared.rs"), "v2\n").unwrap();
+    let s2 = take(&store, root).unwrap();
+    let c_tab2 = changes(&store, root, &s1, &s2, &[]).unwrap();
+
+    // Execution 3 (`t_closed_tab`, ran THIRD in a tab that was later closed): v2 -> v3
+    std::fs::write(root.join("shared.rs"), "v3\n").unwrap();
+    let s3 = take(&store, root).unwrap();
+    let c_closed = changes(&store, root, &s2, &s3, &[]).unwrap();
+
+    // Execution 4 (`t_room`, ran FOURTH via a group/room on the same workspace root): v3 -> v4
+    std::fs::write(root.join("shared.rs"), "v4\n").unwrap();
+    let s4 = take(&store, root).unwrap();
+    let c_room = changes(&store, root, &s3, &s4, &[]).unwrap();
+
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('g','Group',?1,'')",
+            [crate::rooms::PROVIDER],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('tab-2','b'),('tab-closed','b')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO closed_bot_threads(thread_id) VALUES('tab-closed')",
+            [],
+        )
+        .unwrap();
+
+        // Insert `t_queued_earlier` FIRST so it has both an earlier created_at AND a lower rowid than `t_gofirst`!
+        for (id, ts) in [
+            ("t_queued_earlier", "2026-12-07T01:00:00.000Z"),
+            ("t_gofirst", "2026-12-07T02:00:00.000Z"),
+            ("t_closed_tab", "2026-12-07T02:30:00.000Z"),
+            ("t_room", "2026-12-07T03:00:00.000Z"),
+        ] {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at,updated_at)
+                 VALUES(?1,'b',?1,'completed',?1,?2,?2)",
+                params![id, ts],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id)
+             VALUES('t_queued_earlier','tab-2'),('t_closed_tab','tab-closed')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO room_runs(task_id,room_id,hops) VALUES('t_room','g',0)",
+            [],
+        )
+        .unwrap();
+
+        // Emit `file_changes` in actual execution order!
+        crate::event(&c, "t_gofirst", "file_changes", c_gofirst).unwrap();
+        crate::event(&c, "t_queued_earlier", "file_changes", c_tab2).unwrap();
+        crate::event(&c, "t_closed_tab", "file_changes", c_closed).unwrap();
+        crate::event(&c, "t_room", "file_changes", c_room).unwrap();
+    }
+
+    let Json(dry) = revert_route(
+        State(a.clone()),
+        UrlPath(("b".into(), "t_gofirst".into())),
+        HeaderMap::new(),
+        Some(Json(RevertRequest {
+            files: vec![],
+            cumulative: true,
+            dry_run: true,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry["clean"], true);
+    let order: Vec<&str> = dry["affected_turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        ["t_room", "t_closed_tab", "t_queued_earlier", "t_gofirst"]
+    );
+
+    // If any intermediate overlapping turn belongs to someone else (`not_someone_elses`),
+    // both dry_run and rollback must refuse with 403 Forbidden without touching disk.
+    struct DenyOverlappingHook(&'static str);
+    impl crate::hooks::LifecycleHooks for DenyOverlappingHook {}
+    impl crate::hooks::EnrichmentHooks for DenyOverlappingHook {}
+    impl crate::hooks::ExecutionHooks for DenyOverlappingHook {}
+    impl crate::hooks::VaultHooks for DenyOverlappingHook {}
+    impl crate::hooks::PolicyHooks for DenyOverlappingHook {
+        fn not_someone_elses(
+            &self,
+            _a: &App,
+            _c: &rusqlite::Connection,
+            _headers: &HeaderMap,
+            task: &str,
+            refusal: &str,
+        ) -> Result<(), ApiError> {
+            if task == self.0 {
+                return Err(ApiError(StatusCode::FORBIDDEN, refusal.to_owned()));
+            }
+            Ok(())
+        }
+    }
+    impl crate::hooks::ServerHooks for DenyOverlappingHook {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            self
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            self
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            self
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(Self(self.0))
+        }
+    }
+    let mut denied_app = a.clone();
+    denied_app.hooks = std::sync::Arc::new(DenyOverlappingHook("t_closed_tab"));
+    let denied = revert_route(
+        State(denied_app),
+        UrlPath(("b".into(), "t_gofirst".into())),
+        HeaderMap::new(),
+        Some(Json(RevertRequest {
+            files: vec![],
+            cumulative: true,
+            dry_run: false,
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        std::fs::read_to_string(root.join("shared.rs")).unwrap(),
+        "v4\n"
+    );
+
+    let Json(rolled) = revert_route(
+        State(a.clone()),
+        UrlPath(("b".into(), "t_gofirst".into())),
+        HeaderMap::new(),
+        Some(Json(RevertRequest {
+            files: vec![],
+            cumulative: true,
+            dry_run: false,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rolled["ok"], true);
+    assert_eq!(rolled["reverted"], json!(["shared.rs"]));
+    assert_eq!(
+        std::fs::read_to_string(root.join("shared.rs")).unwrap(),
+        "v0\n"
+    );
+}
+
+/// A group's request names the group, so a member's later turn in it is not someone else's.
+#[tokio::test]
+async fn cumulative_rollback_in_a_team_group_reaches_its_members_turns_and_refreshes_their_chats() {
+    struct Central;
+    impl crate::hooks::LifecycleHooks for Central {}
+    impl crate::hooks::EnrichmentHooks for Central {}
+    impl crate::hooks::ExecutionHooks for Central {}
+    impl crate::hooks::VaultHooks for Central {}
+    impl crate::hooks::PolicyHooks for Central {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+        fn central_headers<'a>(
+            &self,
+            _h: &'a HeaderMap,
+        ) -> Option<crate::hooks::CentralHeaders<'a>> {
+            Some(crate::hooks::CentralHeaders {
+                bot: Some("g"),
+                ..Default::default()
+            })
+        }
+    }
+    impl crate::hooks::ServerHooks for Central {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            self
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            self
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            self
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(Central)
+        }
+    }
+    let (mut a, dir) = crate::tests::with_bot();
+    let data = tempfile::tempdir().unwrap();
+    a.data = std::sync::Arc::new(data.path().to_path_buf());
+    let root = dir.path();
+    let store = store(&a.data_dir(), root);
+    let mut last = take(&store, root).unwrap();
+    {
+        let c = a.db.lock().unwrap();
+        for (id, provider) in [("g", crate::rooms::PROVIDER), ("other", "codex")] {
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,?2,'')",
+                [id, provider],
+            )
+            .unwrap();
+        }
+        for (id, bot, room) in [("r1", "b", true), ("r2", "other", true), ("p1", "b", false)] {
+            std::fs::write(root.join("a.rs"), id).unwrap();
+            let next = take(&store, root).unwrap();
+            let changed = changes(&store, root, &last, &next, &[]).unwrap();
+            last = next;
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?1,'completed',?1)",
+                [id, bot],
+            )
+            .unwrap();
+            if room {
+                c.execute(
+                    "INSERT INTO room_runs(task_id,room_id,hops) VALUES(?1,'g',0)",
+                    [id],
+                )
+                .unwrap();
+            }
+            crate::event(&c, id, "file_changes", changed).unwrap();
+        }
+    }
+    a.hooks = std::sync::Arc::new(Central);
+    let preview = |task: &'static str| {
+        revert_route(
+            State(a.clone()),
+            UrlPath(("g".into(), task.into())),
+            HeaderMap::new(),
+            Some(Json(RevertRequest {
+                files: vec![],
+                cumulative: true,
+                dry_run: true,
+            })),
+        )
+    };
+    // The member's own chat is not the group's.
+    assert_eq!(preview("r1").await.unwrap_err().0, StatusCode::FORBIDDEN);
+    let plan: Vec<_> = {
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE events SET kind='gone' WHERE task_id='p1'", [])
+            .unwrap();
+        ["r1", "r2"]
+            .iter()
+            .map(|id| {
+                let cp = load_overlapping_checkpoint(&c, id).unwrap().unwrap().1;
+                (cp, BTreeSet::new())
+            })
+            .collect()
+    };
+    let Json(shown) = preview("r1").await.unwrap();
+    let turns = shown["affected_turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{shown}");
+    // Whose turn it is may be told; what they asked is theirs.
+    assert!(turns.iter().all(|turn| turn.get("prompt").is_none()));
+    let chats = chats_of(&a.db.lock().unwrap(), &plan).unwrap();
+    let chats: Vec<&str> = chats.iter().map(|(chat, _)| chat.as_str()).collect();
+    assert_eq!(chats, ["b", "g", "other"]);
+}

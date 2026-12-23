@@ -39,6 +39,7 @@ pub struct WarmKey {
     pub tools_schema_hash: [u8; 32],
     pub env_hash: [u8; 32],
     pub team_policy_epoch: u64,
+    pub workspace_digest: u64,
 }
 
 fn update_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -192,6 +193,120 @@ pub fn team_policy_epoch(policy: Option<&Arc<crate::hooks::Caps>>) -> u64 {
     if let Ok(bytes) = serde_json::to_vec(caps.as_ref()) {
         update_len_bytes(&mut hasher, &bytes);
     }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
+fn read_regular_bounded_no_follow(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if crate::attachments::workspace_files::is_link(&meta) || !meta.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// Fast fingerprint over `<project>/AGENTS.md` (metadata + bounded content) and
+/// `<project>/skills/*.md` (sorted filenames + metadata + bounded content) so editing
+/// instructions, switching Personality, or adding/editing/deleting workspace skills
+/// invalidates stale warm processes immediately.
+pub fn workspace_digest(project: &Path) -> u64 {
+    const AGENTS_READ_LIMIT: usize = 256 * 1024;
+    const SKILL_READ_LIMIT: usize = 64 * 1024;
+    const MAX_SKILL_CONTENT_READS: usize = 512;
+
+    let mut hasher = Sha256::new();
+    let agents_path = project.join("AGENTS.md");
+    match std::fs::symlink_metadata(&agents_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            hasher.update([1]);
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(mtime_nanos(&meta).to_le_bytes());
+            if let Some(bytes) = read_regular_bounded_no_follow(&agents_path, AGENTS_READ_LIMIT) {
+                hasher.update([1]);
+                update_len_bytes(&mut hasher, &bytes);
+            } else {
+                hasher.update([0]);
+            }
+        }
+        Ok(_) => hasher.update([2]),
+        Err(_) => hasher.update([0]),
+    }
+
+    let skills_dir = project.join("skills");
+    match std::fs::symlink_metadata(&skills_dir) {
+        Ok(dir_meta) if dir_meta.file_type().is_dir() => {
+            let mut skills: Vec<(String, PathBuf, std::fs::Metadata)> =
+                std::fs::read_dir(&skills_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let os_name = entry.file_name();
+                        let name = os_name.to_str()?;
+                        if name.starts_with('.') || name.len() <= 3 {
+                            return None;
+                        }
+                        let split = name.len() - 3;
+                        if !name.is_char_boundary(split)
+                            || !name[split..].eq_ignore_ascii_case(".md")
+                        {
+                            return None;
+                        }
+                        let path = entry.path();
+                        let meta = std::fs::symlink_metadata(&path).ok()?;
+                        if !meta.file_type().is_file() {
+                            return None;
+                        }
+                        Some((name.to_owned(), path, meta))
+                    })
+                    .collect();
+            skills.sort_by(|a, b| a.0.cmp(&b.0));
+            hasher.update([1]);
+            hasher.update((skills.len() as u64).to_le_bytes());
+            for (idx, (name, path, meta)) in skills.into_iter().enumerate() {
+                update_len_bytes(&mut hasher, name.as_bytes());
+                hasher.update(meta.len().to_le_bytes());
+                hasher.update(mtime_nanos(&meta).to_le_bytes());
+                if idx < MAX_SKILL_CONTENT_READS && meta.len() <= SKILL_READ_LIMIT as u64 {
+                    if let Some(bytes) = read_regular_bounded_no_follow(&path, SKILL_READ_LIMIT) {
+                        hasher.update([1]);
+                        update_len_bytes(&mut hasher, &bytes);
+                        continue;
+                    }
+                }
+                hasher.update([0]);
+            }
+        }
+        Ok(_) => hasher.update([2]),
+        Err(_) => hasher.update([0]),
+    }
+
     let digest = hasher.finalize();
     u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
@@ -385,6 +500,11 @@ impl WarmPool {
         };
         drop(rejected);
         drop(to_drop);
+    }
+
+    pub fn evict_slot(&self, slot: &WarmSlot) {
+        let removed = self.state.lock().unwrap().entries.remove(slot);
+        drop(removed);
     }
 
     pub fn evict_bot(&self, bot_id: &str) {
@@ -607,6 +727,7 @@ for raw in sys.stdin:
             tools_schema_hash: hash_tools_schema(tools),
             env_hash: [0u8; 32],
             team_policy_epoch: 0,
+            workspace_digest: workspace_digest(project),
         }
     }
 
@@ -1213,5 +1334,153 @@ for raw in sys.stdin:
         assert!(wait_pid_dead(pid).await);
         assert_eq!(pool.len(), 0);
         assert!(pool.checkout(&slot, &key, Some(&tid)).is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_instructions_and_skills_changes_invalidate_and_evict_warm_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_codex(dir.path());
+        let project = dir.path().join("bot");
+        std::fs::create_dir_all(&project).unwrap();
+        let leases = dir.path().join("leases");
+        let pool = WarmPool::new();
+        let tools = json!([]);
+        let slot = ("bot".to_owned(), "t-instructions".to_owned());
+        let (_tx, rx) = watch::channel(false);
+
+        let seed_current = || {
+            let bin = bin.clone();
+            let leases = leases.clone();
+            let project = project.clone();
+            let tools = tools.clone();
+            let slot = slot.clone();
+            let pool_ref = &pool;
+            let mut rx = rx.clone();
+            async move {
+                let key = make_key(
+                    &bin,
+                    &project,
+                    "bot",
+                    "t-instructions",
+                    false,
+                    None,
+                    [5; 32],
+                    &tools,
+                );
+                let mut codex = spawn_fake_warm(&bin, &leases, &project, None, "never").await;
+                let pid = codex.pid().unwrap();
+                let tid = codex
+                    .run_turn(
+                        "hi",
+                        tools,
+                        allow_executor(),
+                        &mut rx,
+                        std::future::pending(),
+                        tokio::io::sink(),
+                        tokio::io::sink(),
+                    )
+                    .await
+                    .unwrap()
+                    .thread_id
+                    .unwrap();
+                pool_ref.checkin(slot, key.clone(), codex);
+                (key, pid, tid)
+            }
+        };
+
+        // 1. Creating AGENTS.md invalidates and evicts the warm process.
+        let (k0, pid0, tid0) = seed_current().await;
+        std::fs::write(project.join("AGENTS.md"), "Personality: Alpha\n").unwrap();
+        let k1 = make_key(
+            &bin,
+            &project,
+            "bot",
+            "t-instructions",
+            false,
+            None,
+            [5; 32],
+            &tools,
+        );
+        assert_ne!(k0.workspace_digest, k1.workspace_digest);
+        assert!(pool.checkout(&slot, &k1, Some(&tid0)).is_none());
+        assert_eq!(pool.len(), 0);
+        assert!(wait_pid_dead(pid0).await);
+
+        // 2. Same-length edit to AGENTS.md (e.g. switching Personality within the same mtime tick)
+        // still changes workspace_digest and evicts immediately.
+        let (k1, pid1, tid1) = seed_current().await;
+        std::fs::write(project.join("AGENTS.md"), "Personality: Bravo\n").unwrap();
+        let k2 = make_key(
+            &bin,
+            &project,
+            "bot",
+            "t-instructions",
+            false,
+            None,
+            [5; 32],
+            &tools,
+        );
+        assert_ne!(k1.workspace_digest, k2.workspace_digest);
+        assert!(pool.checkout(&slot, &k2, Some(&tid1)).is_none());
+        assert_eq!(pool.len(), 0);
+        assert!(wait_pid_dead(pid1).await);
+
+        // 3. Adding, editing, and deleting `<project>/skills/*.md` each invalidates & evicts.
+        let (k2, pid2, tid2) = seed_current().await;
+        let skills_dir = project.join("skills");
+        std::fs::create_dir(&skills_dir).unwrap();
+        std::fs::write(skills_dir.join("deploy.md"), "step 1: test\n").unwrap();
+        let k3 = make_key(
+            &bin,
+            &project,
+            "bot",
+            "t-instructions",
+            false,
+            None,
+            [5; 32],
+            &tools,
+        );
+        assert_ne!(k2.workspace_digest, k3.workspace_digest);
+        assert!(pool.checkout(&slot, &k3, Some(&tid2)).is_none());
+        assert!(wait_pid_dead(pid2).await);
+
+        let (k3, pid3, tid3) = seed_current().await;
+        std::fs::write(skills_dir.join("deploy.md"), "step 1: lint\n").unwrap();
+        let k4 = make_key(
+            &bin,
+            &project,
+            "bot",
+            "t-instructions",
+            false,
+            None,
+            [5; 32],
+            &tools,
+        );
+        assert_ne!(k3.workspace_digest, k4.workspace_digest);
+        assert!(pool.checkout(&slot, &k4, Some(&tid3)).is_none());
+        assert!(wait_pid_dead(pid3).await);
+
+        let (k4, pid4, tid4) = seed_current().await;
+        std::fs::remove_file(skills_dir.join("deploy.md")).unwrap();
+        let k5 = make_key(
+            &bin,
+            &project,
+            "bot",
+            "t-instructions",
+            false,
+            None,
+            [5; 32],
+            &tools,
+        );
+        assert_ne!(k4.workspace_digest, k5.workspace_digest);
+        assert!(pool.checkout(&slot, &k5, Some(&tid4)).is_none());
+        assert!(wait_pid_dead(pid4).await);
+
+        // 4. Direct slot eviction (when falling back to cold launch) frees capacity immediately.
+        let (_k5, pid5, _tid5) = seed_current().await;
+        assert_eq!(pool.len(), 1);
+        pool.evict_slot(&slot);
+        assert_eq!(pool.len(), 0);
+        assert!(wait_pid_dead(pid5).await);
     }
 }

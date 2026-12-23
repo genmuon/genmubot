@@ -855,6 +855,11 @@ pub(super) fn ask_args(provider: &str, exits: bool, args: &mut Vec<String>) {
     }
 }
 
+/// Matches `computer_run_command`'s 600s cap (`COMMAND_WAIT` = 615s, `tool_proxy` = 630s) plus
+/// 15s headroom (645s total) so the CLI never aborts an in-flight command before the proxy replies.
+pub(super) const MCP_TOOL_TIMEOUT: Duration =
+    Duration::from_secs(crate::computer::COMMAND_WAIT.as_secs() + 30);
+
 /// The capability lives in a private lease file, so nothing secret reaches argv or env.
 pub(super) fn mcp_command(
     executable: &Path,
@@ -882,7 +887,10 @@ pub(super) fn mcp_args(
             format!("mcp_servers.genmubot.args={}", json!(args)),
             "mcp_servers.genmubot.enabled=true".into(),
             "mcp_servers.genmubot.required=true".into(),
-            "mcp_servers.genmubot.tool_timeout_sec=120".into(),
+            format!(
+                "mcp_servers.genmubot.tool_timeout_sec={}",
+                MCP_TOOL_TIMEOUT.as_secs()
+            ),
             "mcp_servers.genmubot.default_tools_approval_mode=\"approve\"".into(),
         ]
         .into_iter()
@@ -1035,7 +1043,7 @@ pub(super) fn team_opencode_config(
         "policies":policies,
         // The Genmubot bridge speaks MCP 2025-06-18 over stdio.
         "mcp":{"servers":{"genmubot":{
-            "type":"local","command":line,"codemode":false,"protocol":"legacy","timeout":120_000
+            "type":"local","command":line,"codemode":false,"protocol":"legacy","timeout":MCP_TOOL_TIMEOUT.as_millis() as u64
         }}},
         "providers":{"opencode":{"settings":{"apiKey":format!("{{file:{}}}", vendor_key.display())}}}
     })
@@ -1188,8 +1196,11 @@ pub(super) fn antigravity_mcp_config(
     };
 
     let (command, args) = mcp_command(executable, lease)?;
-    let config =
-        json!({"mcpServers":{"genmubot":{"command":command,"args":args,"timeoutSeconds":120}}});
+    let config = json!({"mcpServers":{"genmubot":{
+        "command":command,
+        "args":args,
+        "timeoutSeconds":MCP_TOOL_TIMEOUT.as_secs(),
+    }}});
     let prepare = || -> std::io::Result<AntigravityMcp> {
         let mut dir = project.to_owned();
         for name in [".agents", "plugins", "genmubot"] {
@@ -1268,6 +1279,11 @@ pub(super) fn antigravity_mcp_config(
                 }
                 entry["command"] = config["mcpServers"]["genmubot"]["command"].clone();
                 entry["args"][2] = json!(args[2]);
+                // A version with another timeout may have left it.
+                if entry["timeoutSeconds"].as_u64().is_some() {
+                    entry["timeoutSeconds"] =
+                        config["mcpServers"]["genmubot"]["timeoutSeconds"].clone();
+                }
                 if previous != config {
                     return Err(foreign());
                 }
