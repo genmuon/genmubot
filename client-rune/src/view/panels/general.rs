@@ -512,7 +512,7 @@ pub(super) fn avatars(s: &State, k: &Kit) -> El {
         ))
 }
 
-pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
     if !is_open(s, "general-avatar-open") {
         return None;
     }
@@ -559,6 +559,7 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<El> {
     );
     Some(super::question(
         s,
+        k,
         "general-avatar-editor",
         sheet,
         (400.0, true),

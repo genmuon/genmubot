@@ -530,7 +530,7 @@ pub(crate) struct Dialog<'a> {
 
 impl Dialog<'_> {
     /// The picker in the place of the page that opened it, and its own question in its place.
-    pub(crate) fn in_place(self, s: &State, k: &Kit) -> El {
+    pub(crate) fn in_place(self, s: &State, k: &Kit) -> super::panels::Question {
         let (look, disabled, edit, use_robot, close) = (
             self.look,
             self.disabled,
@@ -543,6 +543,7 @@ impl Dialog<'_> {
         let question = look.asking.then(|| {
             super::panels::question(
                 s,
+                k,
                 "bot-avatar-reroll-dialog",
                 reroll(s, k, disabled, edit, use_robot),
                 (340.0, false),
@@ -551,6 +552,7 @@ impl Dialog<'_> {
         });
         super::panels::question(
             s,
+            k,
             "bot-avatar-editor",
             super::panels::asking(picker, question),
             (SHEET_W, true),
