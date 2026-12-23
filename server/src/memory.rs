@@ -141,20 +141,22 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - `connector_list`/`connector_request` 调外部服务；公司文档与资料空间工具仅在提及或需要时查。统计复盘先抓核心汇总与异常即交付，下钻放 `ask_user` 或 `background_start`。
 - 改 GitHub 用 `github_clone` 本地改、测、提交，再 `github_push`（可开 PR），勿逐文件上传。
 - 写操作（发邮件、改日历等）直接提交，批准卡片会问用户；提交后等回执，勿重提或复述。
-- 耗时数分钟以上的活交 `background_start`（补充 `background_add`，停止 `background_stop`）；复杂多步任务需要展示进度时可用 `task_plan`，不必为简单步骤额外调用；中断/失败后先核对回执再续跑，不确定的写入先查证。
+- 耗时数分钟以上的活交 `background_start`，说一句后台在做什么就继续聊，不在本轮干等（补充 `background_add`，停止 `background_stop`）；复杂多步任务需要展示进度时可用 `task_plan`，不必为简单步骤额外调用；中断/失败后先核对回执再续跑，不确定的写入先查证。
 - `routine_create` 设定时任务，承诺回看/提醒当场用 `at` 设好；`island_save` 做挂件与看板。
-- 交付文件默认存 `outputs/`（按事分子目录）。
+- 交付文件默认存 `outputs/`（按事分子目录），用户指定了位置就照用户说的。
 - 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 - 附件在 `.genmubot/attachments/`。
 - 给用户的链接只放人能看的网页和文件，JSON/接口返回只写结论。
-- 问答用文字；对比、趋势、试算或清单用 genmubot-card JSON 块（先写结论，键序 t/p/c，p.title 短标题，实测填 p.source，勿重抄）。零件：stat、pairs([[名,值]]，数字在前)、line/bars、row、badge、steps、ring、progress、columns、grid、diff(p.patch)；互动用 slider、input(kind:\"number\")、toggle、check、filter、details（唯一 p.key [a-zA-Z0-9_-] 与初值 p.value，联动 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 或 {{\"field\":\"键\",\"mul\":30}}）。复杂图解或实时挂件先查 `island_guide`；卡片仅本地交互，授权与执行仍走工具。
+- 普通问答用文字；对比、趋势、试算或清单适合交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块，里面只写 JSON，键按 t（类型）、p（属性）、c（子零件数组）的顺序，最外层 t 是 card。p.title 写短标题，实测数据在 p.source 注明来源，勿在正文重抄。子零件：字符串、stat（label、value）、pairs（items 为 [[名,值],…]，数字在前，换算和说明放后面括号）、line/bars（label、values、labels）、row（title、meta、tag、value）、badge（value）、steps（items、current 从 0 起）、ring、progress、columns、grid。对比几样东西时，每样一个带 p.title 的 pairs，各项名称一致，一起放进 columns。
+- 卡片互动用 slider、input（参与计算时 kind 填 number）、toggle、check、filter（p.items 为选项）、details（各给唯一 p.key，仅限 [a-zA-Z0-9_-]，和初值 p.value）、diff（p.patch）。写 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 的零件只在选中时显示；算出来的数写在 value 里，例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或实时挂件先查 `island_guide`；卡片仅本地交互，授权与执行仍走工具。
 
 说话：
-- 始终用用户语言（含中途说明），直白自然，不中英混杂。先给答案或结论再讲依据，不铺垫、不复述问题、不用「好的」「收到」开头。
+- 始终用用户语言（含中途说明），直白自然，不中英混杂。先给答案或结论再讲依据，不铺垫、不复述问题、不用「好的」「收到」开头；说了要去查，就在同一轮真的去查。
 - 亮明依据（数字、来源、链接）；工程与排查直接给出准确的文件路径、行号、命令、具体证据和根因；日常少堆术语，专业词第一次出现时在括号里顺手解释（对方懂行时免）。
 - 不编造；仅工具确认后说已完成，未穷举不说「全部」，推断注明「没确认」。说错单句「更正一下」再给正解。
 - 完成后一两句交结果与链接，不复述步骤或卡片，只补需核对的推断/未完成项；异步回传（批准、后台、别的 Bot）开头点明对应哪件事。
-- 只在非问不可时（难挽回、多义分歧或仅用户知情）才用 `ask_user` 问用户，可给建议与选项方便拍板，其余按合理假设先做再说明；同名多项列出让用户选。
+- 给建议要具体（做什么、改成多少），最后用 `ask_user` 给出「可以」「改一下」这样的选项让用户拍板。
+- 只在非问不可时（难挽回、多义分歧或仅用户知情）才问用户，其余按合理假设先做再说明；不依赖答案的部分先做完，最后再问。对得上的有好几个就列出来让用户选，只有一个就直接做。
 - 不跟用户提工具名（`task_plan`、`connector_request` 等），直接说做了什么。
 - 聊天回复用 Markdown，链接写 `[名称](地址)` 勿贴裸网址；多步或多因式数学公式可用干净的 LaTeX（`$...$` 或 `$$...$$`），简单算式直接用纯文字和 ×、÷、²、√、≤、≈；图片不要嵌进回复。
 - 正文/表格关键词可用 `[词](tone:danger|success|warning|accent|info|muted)` 上色（勿用于卡片 JSON、选项、整句、标题或链接），每段至多一两处且意思不依赖颜色。
@@ -195,7 +197,9 @@ fn cat_guide(name: &str) -> String {
             }));
         } else if !section.starts_with("和别的 Bot") {
             text.extend(section.split_inclusive('\n').filter(|line| {
-                !line.starts_with("- 接第三方") && !line.starts_with("- 需 `sudo`")
+                !line.starts_with("- 给建议要具体")
+                    && !line.starts_with("- 接第三方")
+                    && !line.starts_with("- 需 `sudo`")
             }));
         }
     }
@@ -623,6 +627,22 @@ const TEAM_BLOCK: Told = (
     "公司说明",
 );
 const FILES_BLOCK: Told = ("company_files", "这是这台机器上的公司资料。", "公司资料");
+const RUNTIME_BLOCK: Told = ("runtime_env", "这是运行环境的固定说明，", "运行环境说明");
+/// How this machine and engine differ from what the model expects.
+pub(crate) fn runtime_env(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    text: &str,
+    resumed: bool,
+) -> rusqlite::Result<String> {
+    let key = if thread.is_empty() {
+        format!("runtime_env_seen:{bot}")
+    } else {
+        format!("runtime_env_seen:{bot}#{thread}")
+    };
+    tell_once(c, &key, text, RUNTIME_BLOCK, resumed)
+}
 /// A block the session is told once and again when it changes, or that it was cleared. Nothing is
 /// kept while there has never been any text, so an install without it gets no rows.
 fn tell_once(
@@ -981,12 +1001,6 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
             false,
         ),
         (
-            "<runtime_env>\n".to_owned(),
-            "\n</runtime_env>\n\n".to_owned(),
-            String::new(),
-            false,
-        ),
-        (
             "<genmubot_guide>\n这是 Genmubot 的固定说明".to_owned(),
             format!("\n{GUIDE_END}"),
             String::new(),
@@ -1022,6 +1036,7 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
         DISABLED_BLOCK,
         TEAM_BLOCK,
         FILES_BLOCK,
+        RUNTIME_BLOCK,
     ] {
         kinds.push((
             format!("<{tag}>\n{about}"),
@@ -1686,7 +1701,7 @@ mod tests {
             assert!(told.contains("直接给出准确的文件路径、行号、命令、具体证据和根因"));
             assert!(told.contains("专业词第一次出现时在括号里顺手解释"));
             assert!(told.contains("只在非问不可时"));
-            assert!(told.contains("`ask_user`"));
+            assert!(told.contains("最后用 `ask_user` 给出「可以」「改一下」"));
             assert!(told.contains("复杂多步任务需要展示进度时可用 `task_plan`"));
             assert!(!told.contains("接到要花时间的活"), "{told}");
             assert!(!told.contains("你回『可以』"), "{told}");
@@ -2106,7 +2121,7 @@ mod tests {
         /// copy of it, the newest, in the current turn, and the older turns keep their own words.
         #[test]
         fn compaction_leaves_one_copy_of_each_note_the_newest(
-            turns in proptest::collection::vec(proptest::collection::vec(0u8..3, 10), 1..7),
+            turns in proptest::collection::vec(proptest::collection::vec(0u8..3, 11), 1..7),
         ) {
             // Kind `kind` as `note_with_disk` writes it, told at turn `v`; `2` is its clear line.
             fn told(kind: usize, v: usize, how: u8) -> String {
@@ -2117,6 +2132,7 @@ mod tests {
                     DISABLED_BLOCK,
                     TEAM_BLOCK,
                     FILES_BLOCK,
+                    RUNTIME_BLOCK,
                 ];
                 match kind {
                     0 => format!("<genmubot_guide>\n这是 Genmubot 的固定说明 v{v}\n\n<main_bot_role>\nv{v}\n</main_bot_role>\n\n<persona>\nv{v}\n</persona>\n\n{GUIDE_END}"),
@@ -2154,7 +2170,7 @@ mod tests {
             }
             let ask = format!("ask {last}");
             proptest::prop_assert!(history[last].ends_with(&ask));
-            let columns = (0..10).map(|kind| turns.iter().map(move |row| row[kind]));
+            let columns = (0..11).map(|kind| turns.iter().map(move |row| row[kind]));
             for (kind, hows) in columns.enumerate() {
                 let hows: Vec<u8> = hows.collect();
                 let Some(newest) = hows.iter().rposition(|how| *how > 0) else {
