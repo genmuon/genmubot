@@ -1201,6 +1201,13 @@ fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_rea
     settle_rt(&mut rt);
     rt.shown(&["thinking-asking", "thinking-other"]);
     assert!(rt.no("asked-q-0"));
+    // What was asked and how it went share a line.
+    let all = rt.elements();
+    let middle = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.;
+    let asked = all.iter().find(|e| e.key.as_deref() == Some("asked-q"));
+    let state = all.iter().find(|e| e.text.as_deref() == Some("已回答"));
+    let (asked, state) = (asked.unwrap(), state.unwrap());
+    assert!((middle(asked) - middle(state)).abs() < 1. && state.rect[0] > asked.rect[0]);
     rt.tap_key("asked-q");
     assert!(rt.has("asked-q-1"));
 }

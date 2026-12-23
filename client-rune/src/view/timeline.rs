@@ -2597,7 +2597,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             .wrap_anywhere();
             let header_copy = match cwd {
                 Some(dir) => {
-                    let words = text(dir)
+                    // A long folder turns after a slash, not inside a name.
+                    let words = text(dir.replace('/', "/\u{200b}"))
+                        .label(dir)
                         .key(format!("terminal-cwd-{id}"))
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
@@ -2634,9 +2636,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let key = format!("terminal-asked-{id}");
                 let open = s.edits.contains_key(&key);
                 let toggle = key.clone();
-                body.push(
+                footer.push(
                     super::quiet_disclosure(k, key, tr("查看命令"), open)
-                        .self_start()
                         .ml(-6.0)
                         .on_press(move |s: &mut State| {
                             s.toggle_edit_flag(&toggle);
@@ -2930,9 +2931,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             let key = format!("asked-{id}");
             let open = s.edits.contains_key(&key);
             let toggle = key.clone();
-            body.push(
+            footer.push(
                 super::quiet_disclosure(k, key, tr("查看问题"), open)
-                    .self_start()
                     .ml(-6.0)
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&toggle);
@@ -2967,7 +2967,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     false,
                     k,
                 )
-                .grow(1.0),
+                .grow(1.0)
+                .align(if footer.is_empty() {
+                    rune::Align::Start
+                } else {
+                    rune::Align::End
+                }),
             );
         } else {
             let (shelf, error) = approvals::outcome(action, k);
