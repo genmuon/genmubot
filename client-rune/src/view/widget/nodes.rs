@@ -241,6 +241,15 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
         }
         return;
     }
+    // Figures that open a card are read at a glance. Further down they are lines of the list:
+    // there a slider's result would change its layout under the hand that moves it.
+    if rows.is_empty()
+        && let Some(figures) = stat_pairs(node)
+        && let Some(line) = glance(cx, &figures)
+    {
+        rows.push(line);
+        return;
+    }
     if kind == "rows"
         || (matches!(kind, "columns" | "spread" | "grid")
             && (kind == "spread"
@@ -2118,7 +2127,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         });
         let said = row().gaps(0., 8.).justify_end().children(said);
         let said = if reply { said.flex_wrap() } else { said };
-        said.max_w(left.max(cx.room * 0.45)).shrink()
+        said.max_w(left.max(cx.room * 0.38)).shrink()
     });
     e = e.child(line).children(aside).children(
         end.map(|(value, face, ink)| text(value.to_owned()).font(face).color(ink).max_lines(1)),
@@ -4816,9 +4825,14 @@ mod tests {
             {"t":"stat","p":{"label":"Orders","value":"128"}},
             {"t":"stat","p":{"label":"Refunds","value":"3"}},
         ]}]);
-        let all = shown(figures, 560.);
-        assert_eq!(at(&all, "128")[1], at(&all, "3")[1]);
-        assert!(at(&all, "Orders")[1] < at(&all, "128")[1]);
+        let mut led = figures.clone();
+        let quota = json!({"t":"progress","p":{"label":"Quota","value":62,"max":100}});
+        led.as_array_mut().unwrap().push(quota);
+        for figures in [figures, led] {
+            let all = shown(figures, 560.);
+            assert_eq!(at(&all, "128")[1], at(&all, "3")[1]);
+            assert!(at(&all, "Orders")[1] < at(&all, "128")[1]);
+        }
         for kind in ["bars", "line"] {
             let chart = json!([{"t":kind,"p":{"label":"Weekly orders","values":[1, 2, 3]}}]);
             at(&shown(chart, 560.), "Weekly orders");

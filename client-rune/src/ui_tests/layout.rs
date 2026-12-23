@@ -2788,10 +2788,10 @@ fn reply_card_long_labels_and_sources_remain_readable() {
 #[test]
 fn reply_card_summary_rows_follow_the_settings_list() {
     let card = json!({"t":"card","p":{"title":"Overview"},"c":[
+        {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}},
         {"t":"grid","c":[
             {"t":"stat","p":{"label":"Current","value":"240"}},
-            {"t":"stat","p":{"label":"Target","value":"300"}}]},
-        {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}}
+            {"t":"stat","p":{"label":"Target","value":"300"}}]}
     ]});
     for width in [320., 1280.] {
         let mut s = state();
@@ -2800,10 +2800,10 @@ fn reply_card_summary_rows_follow_the_settings_list() {
         let [x, _, w, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
         let mut last = 0.;
         for (label, value) in [
-            ("Current", "240"),
-            ("Target", "300"),
             ("Count", "2"),
             ("Range", "Two weeks"),
+            ("Current", "240"),
+            ("Target", "300"),
         ] {
             let a = words_rect(&rt, label);
             let b = words_rect(&rt, value);
