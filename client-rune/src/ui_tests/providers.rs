@@ -1445,8 +1445,13 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         assert!(has_key_in(&rt, "thinking-avatar", "thinking-task-1/"));
         assert!(has_key_text(&rt, "thinking-speaker-task-1", "小助手"));
         let (face_x, face_y) = rt.find("thinking-avatar").unwrap();
-        let (line_x, line_y) = rt.find("message-working").unwrap();
-        assert!(line_x > face_x && (line_y - face_y).abs() < 1.0);
+        // The progress text can wrap below the identity on a narrow screen.
+        let (name_x, name_y) = rt.find("thinking-speaker-task-1").unwrap();
+        assert!(name_x > face_x && (name_y - face_y).abs() < 1.0);
+        let [model_x, model_y, w, h] = rect(&rt, "thinking-model-task-1");
+        let [dots_x, dots_y, dots_w, _] = rect(&rt, "thinking-dots");
+        assert!(dots_x >= model_x + w || dots_y >= model_y + h);
+        assert!(rect(&rt, "shimmer")[0] >= dots_x + dots_w);
         assert!(!rt.shows("github GET /repos/a/b"));
         rt.tap_key("chat-side-toggle");
         assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
