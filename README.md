@@ -63,7 +63,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
       <img src="docs/assets/readme/card-widgets-en.webp" alt="Sandboxed QuickJS Native Widgets and Built-in IMAP/POP3 Mail Client" width="100%" />
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-en.webp" alt="Dynamic Island: pick options and approve requests at the top of your screen" width="100%" />
+      <img src="docs/assets/readme/card-island-en.webp" alt="Dynamic Island: see that a Bot is working or needs you, then click to open the list" width="100%" />
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 - **Native Rust & [Rune](https://github.com/anomalyco/rune) Desktop UI (`client-rune/`)** — GPU-accelerated native macOS, Windows, and Linux client built on [Rune](https://github.com/anomalyco/rune) with zero Electron bloat, liquid-glass rendering, spring motion, and a low memory footprint. (On macOS and Windows, the OS WebView is only loaded on demand for rich HTML mail and document previews; on Linux previews open in your external app.)
 - **Multi-Engine Bot Workbench** — Run long-lived bots via Codex, Claude Code, OpenCode, Antigravity, Grok Build, or the built-in direct HTTP API bridge (OpenAI, Anthropic, Google Gemini). Native session resume, mid-run steering, per-bot private workspaces, persistent `MEMORY.md`, `skills/`, routines, and global search.
 - **Bot access and approvals** — Each Bot has its own access level (`Read-only`, `Workspace`, `Full`). On macOS and Linux, Bots you create start with `Full`. You can reduce access at any time. Find pending questions and approvals under **Needs you** in the Bot sidebar. Open a question to reply in its original chat. Review high-risk actions such as SSH deployments, sending mail, computer use and destructive GitHub writes in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
-- **Dynamic Island & Desktop Widgets** — Drag the Bot list or any widget out of the main window onto your desktop, then shrink it to an icon. The Bot list, Usage, Mail, GitHub and Calendar can also become a Dynamic Island. When a Bot finishes, fails or needs you, the island unfolds so you can pick an option or approve a request without leaving the app you are in.
+- **Dynamic Island & Desktop Widgets** — Drag the Bot list or any widget out of the main window onto your desktop, then shrink it to an icon. The Bot list, Usage, Mail, GitHub and Calendar can also become a Dynamic Island. While a Bot works or something waits for you, the Bot list's island widens to say so and shows how many requests are waiting; click it to open the list, then answer in the chat.
 - **Zero-Friction AI Migration** — Migrate from ChatGPT, Claude, Gemini, DeepSeek, or local CLI tools right inside *Create new Bot → Migrate from another AI*:
   1. **Paste Memory** (one-click export prompt to summarize your context from any AI)
   2. **Import Files** (ChatGPT & Claude official `.zip` / `conversations.json` / `memories.json`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and open migration JSON)
