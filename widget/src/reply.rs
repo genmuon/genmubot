@@ -786,6 +786,11 @@ pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
 /// projects valid cards, strips internal action/plan fences, unwraps internal/workspace links,
 /// and keeps a card that could not be read as written, without reverting the others to raw JSON.
 pub fn sendable(text: &str) -> Cow<'_, str> {
+    unwrap_internal_links(noted(text))
+}
+
+/// As [`sendable`], for a note the chat itself draws: its links to files and pages still open.
+pub fn noted(text: &str) -> Cow<'_, str> {
     let walked = walk(text, true);
     let base =
         if walked.trim().is_empty() && !text.contains(CAT_ACTIONS) && !text.contains(PLAN_FENCE) {
@@ -793,7 +798,7 @@ pub fn sendable(text: &str) -> Cow<'_, str> {
         } else {
             walked
         };
-    unwrap_internal_links(toneless(base))
+    toneless(base)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1030,7 +1035,7 @@ fn is_web_host(target: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
-    // `logo.ai` alone is a file, and `a.com/x.rs:12` names a line in one.
+    // `logo.ai` and `notes.org` alone are files, and `a.com/x.rs:12` names a line in one.
     let line = page
         .rsplit_once(':')
         .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()));
@@ -1038,7 +1043,7 @@ fn is_web_host(target: &str) -> bool {
         && DOMAINS.contains(&domain)
         && (target.len() > host.len()
             || site.starts_with("www.")
-            || matches!(domain, "com" | "org" | "net"))
+            || matches!(domain, "com" | "net"))
         && !line
 }
 

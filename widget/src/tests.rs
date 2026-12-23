@@ -1389,6 +1389,8 @@ fn sendable_strips_cat_actions_unwraps_internal_links_and_keeps_projected_cards(
         reply::sendable(links),
         "详见 季报、制度、main.rs、`reply.rs` 和 [官网](https://genmubot.com/docs)，代码 `[keep.rs](src/keep.rs:1)` 不变。"
     );
+    // A note in the chat itself keeps them, so they still open.
+    assert_eq!(reply::noted(links), links);
 
     // Valid card followed by an empty or malformed card must NOT revert the valid card back to raw JSON.
     let valid = r#"{"t":"stat","p":{"label":"Revenue","value":"$120"}}"#;
@@ -1425,7 +1427,8 @@ fn sendable_shows_the_address_of_a_web_link_without_a_scheme() {
             "[docs](https://docs.example.co.jp/a?b=1#c)",
         ),
         ("[site](www.example.com)", "[site](https://www.example.com)"),
-        ("[site](example.org)", "[site](https://example.org)"),
+        ("[site](example.net)", "[site](https://example.net)"),
+        ("[site](example.org/a)", "[site](https://example.org/a)"),
         (
             "[local](example.dev:8080/x)",
             "[local](https://example.dev:8080/x)",
@@ -1435,6 +1438,7 @@ fn sendable_shows_the_address_of_a_web_link_without_a_scheme() {
         ("[plan](outputs/plan.md)", "plan"),
         ("[plan](plan.md)", "plan"),
         ("[logo](logo.ai)", "logo"),
+        ("[notes](notes.org)", "notes"),
         ("[conf](conf.d/site.conf)", "conf"),
         ("[bundle](Genmubot.app/Contents)", "bundle"),
         ("[line](example.com/main.rs:12)", "line"),

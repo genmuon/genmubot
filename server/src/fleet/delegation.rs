@@ -137,8 +137,12 @@ pub(super) fn hold(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     Ok(busy)
 }
 
-/// Takes the latest held turn whose job has nothing left to wait for, with its status.
-pub(super) fn take_held(c: &Connection) -> rusqlite::Result<Option<(String, String)>> {
+/// Takes the latest held turn whose job has nothing left to wait for, with its status, leaving
+/// out those in `failed`. One whose job was stopped in a later turn has nothing to report.
+pub(super) fn take_held(
+    c: &Connection,
+    failed: &[String],
+) -> rusqlite::Result<Option<(String, String)>> {
     let held = c
         .prepare_cached(&format!(
             "SELECT t.id,t.status FROM events e JOIN tasks t ON t.id=e.task_id
@@ -147,15 +151,32 @@ pub(super) fn take_held(c: &Connection) -> rusqlite::Result<Option<(String, Stri
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
     for (task, status) in held {
-        if !busy(c, &task)? {
+        if !failed.contains(&task) && !busy(c, &task)? {
             c.execute(
                 &format!("DELETE FROM events WHERE kind='{HELD}' AND +task_id=?1"),
                 [&task],
             )?;
+            if stopped_later(c, &task)? {
+                // It may have been what another held turn waited for.
+                return take_held(c, failed);
+            }
             return Ok(Some((task, status)));
         }
     }
     Ok(None)
+}
+
+/// Whether the job of the held turn `task` went on in a turn that was stopped.
+fn stopped_later(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        &format!(
+            "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id
+               WHERE job.own AND t.rowid>(SELECT rowid FROM tasks WHERE id=?1)
+               AND (t.status='stopped' OR t.id IN (SELECT task_id FROM events WHERE kind='delegation_stopped')))"
+        ),
+        [task],
+        |r| r.get(0),
+    )
 }
 
 pub fn descendants(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
@@ -491,7 +512,7 @@ pub(super) fn outcome<'s>(
     } else if status == "completed" {
         match reply {
             // The note the owner reads draws no cards; the asking Bot gets the reply as written.
-            Some(reply) => ("completed", genmubot_widget::reply::sendable(&reply).into_owned(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
+            Some(reply) => ("completed", genmubot_widget::reply::noted(&reply).into_owned(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
             None => ("failed", "没有交回结果".into(), format!("（{worker} 这一轮结束了，但没有交回结果。不要当作完成；自己接着做，或者告诉用户。）")),
         }
     } else {

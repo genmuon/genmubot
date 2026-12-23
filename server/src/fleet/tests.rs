@@ -1180,3 +1180,96 @@ fn stopping_or_adding_to_a_background_run_stops_the_helpers_of_its_earlier_turns
         assert!(reports(&a, "a").is_empty(), "{how}");
     }
 }
+
+#[test]
+fn a_job_stopped_in_a_later_turn_does_not_report_an_earlier_one() {
+    let a = crew();
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "b", &bob, "Carol");
+    assert_eq!(end(&a, &bob, "Asked Carol"), None);
+    end(&a, &carol, "Carol's part");
+    let second = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &second);
+    halt(&a, &a.db(), &second).unwrap();
+    release(&a);
+    assert!(reports(&a, "a").is_empty());
+    let held: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind='delegation_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(held, 0);
+}
+
+#[test]
+fn a_held_job_that_cannot_be_reported_does_not_keep_the_others() {
+    for broken in [0, 1] {
+        let a = crew();
+        let jobs = ["Bob", "Dave"].map(|name| {
+            let job = hand(&a, "a", "t", name);
+            let bot = if name == "Bob" { "b" } else { "d" };
+            let carol = hand(&a, bot, &job, "Carol");
+            assert_eq!(end(&a, &job, name), None);
+            (job, carol)
+        });
+        for (_, carol) in &jobs {
+            halt(&a, &a.db(), carol).unwrap();
+        }
+        a.db()
+            .execute(
+                "DELETE FROM task_context WHERE task_id=?1",
+                [&jobs[broken].0],
+            )
+            .unwrap();
+        release(&a);
+        assert_eq!(reports(&a, "a").len(), 1, "{broken}");
+    }
+}
+
+#[tokio::test]
+async fn a_tab_stays_open_while_only_a_helper_of_its_background_run_works() {
+    let a = crew();
+    let run = background::start(&a, &mut a.db(), "a", "t", "Audit the logs", "Audit").unwrap();
+    begin(&a, &run);
+    let bob = hand(&a, "a", &run, "Bob");
+    a.db()
+        .execute_batch(
+            "UPDATE tasks SET status='completed' WHERE id='t';
+             INSERT INTO bot_threads(id,bot_id) VALUES('tab-1','a');",
+        )
+        .unwrap();
+    assert_eq!(end(&a, &run, "Asked Bob"), None);
+    let close = || {
+        bot_workbench::threads::close(
+            State(a.clone()),
+            Path(("a".into(), "tab-1".into())),
+            HeaderMap::new(),
+        )
+    };
+    assert_eq!(close().await.unwrap_err().0, StatusCode::CONFLICT);
+    halt(&a, &a.db(), &bob).unwrap();
+    a.db()
+        .execute("DELETE FROM events WHERE kind='delegation_held'", [])
+        .unwrap();
+    let _ = close().await.unwrap();
+}
+
+#[test]
+fn listing_background_runs_starts_from_the_live_turns() {
+    let a = crew();
+    let c = a.db();
+    let mut q = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", background::live_sql()))
+        .unwrap();
+    let plan: Vec<String> = q
+        .query_map(params!["a", "tab-1", None::<String>], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let at = |step: &str| plan.iter().position(|line| line.starts_with(step));
+    let (live, turn) = (at("SCAN live"), at("SEARCH t USING"));
+    assert!(live.is_some() && live < turn, "{plan:#?}");
+}

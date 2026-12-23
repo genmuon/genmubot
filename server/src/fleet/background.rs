@@ -54,6 +54,33 @@ pub fn start(
     Ok(queued)
 }
 
+/// The turns of every background run asked for in the tab `thread` of `bot`.
+pub(crate) fn turns(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Vec<String>> {
+    c.prepare(&format!(
+        "SELECT b.task_id FROM background_runs b JOIN tasks t ON t.id=b.task_id
+         WHERE t.bot_id=?1 AND {}=?2",
+        bot_workbench::threads::of("b.parent_task")
+    ))?
+    .query_map([bot, thread], |r| r.get(0))?
+    .collect()
+}
+
+/// From the few live turns outwards: the joins keep their order, or a Bot's whole history is read.
+pub(super) fn live_sql() -> String {
+    format!(
+        "WITH RECURSIVE live(id) AS (
+             SELECT id FROM tasks WHERE status IN ('queued','running')
+             UNION SELECT task_id FROM connector_actions WHERE status IN ('pending','approved')
+             UNION SELECT d.parent_task FROM live JOIN delegations d ON d.task_id=live.id
+         )
+         SELECT b.task_id,b.title FROM live CROSS JOIN background_runs b ON b.task_id=live.id
+         CROSS JOIN tasks t ON t.id=b.task_id CROSS JOIN bot_messages m ON m.task_id=t.id
+         WHERE t.bot_id=?1 AND (?2 IS NULL OR (m.author IS ?3 AND {}=?2))
+         ORDER BY t.created_at,t.rowid",
+        bot_workbench::threads::of("b.parent_task"),
+    )
+}
+
 /// The runs of `bot` with anything left to do, in order, each as its latest such turn and its
 /// title; with `conversation` (a tab and an author) only those asked for there.
 fn live(
@@ -61,18 +88,7 @@ fn live(
     bot: &str,
     conversation: Option<(&str, Option<&str>)>,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut q = c.prepare_cached(&format!(
-        "WITH RECURSIVE live(id) AS (
-             SELECT id FROM tasks WHERE status IN ('queued','running')
-             UNION SELECT task_id FROM connector_actions WHERE status IN ('pending','approved')
-             UNION SELECT d.parent_task FROM live JOIN delegations d ON d.task_id=live.id
-         )
-         SELECT b.task_id,b.title FROM live JOIN background_runs b ON b.task_id=live.id
-         JOIN tasks t ON t.id=b.task_id JOIN bot_messages m ON m.task_id=t.id
-         WHERE t.bot_id=?1 AND (?2 IS NULL OR (m.author IS ?3 AND {}=?2))
-         ORDER BY t.created_at,t.rowid",
-        bot_workbench::threads::of("b.parent_task"),
-    ))?;
+    let mut q = c.prepare_cached(&live_sql())?;
     let (thread, author) = conversation.unzip();
     let turns = q
         .query_map(params![bot, thread, author.flatten()], |r| {
