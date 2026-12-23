@@ -1673,6 +1673,8 @@ pub(super) fn next_run(a: &App, c: &Connection, bot_id: &str) -> Result<Option<S
 }
 /// Starts queued chats until every available conversation has a worker.
 pub fn drain(a: &App, bot_id: &str) {
+    // Whatever just ended may be the last thing a held report waited for.
+    fleet::release(a);
     // Check-then-launch must be one step, or two callers could start two runs.
     let _gate = a.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -1700,6 +1702,7 @@ pub fn drain(a: &App, bot_id: &str) {
 
 pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
     rooms::recover(a)?;
+    fleet::release(a);
     let bots = {
         let c = a.read_db();
         let mut query = c.prepare("SELECT DISTINCT bot_id FROM tasks WHERE status='queued'")?;

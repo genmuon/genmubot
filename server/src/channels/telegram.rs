@@ -176,18 +176,23 @@ impl ExternalChannel for Api {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), u16>> {
         Box::pin(async move {
-            let form = reqwest::multipart::Form::new()
-                .text("chat_id", chat.to_owned())
-                .part(
-                    "document",
-                    reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
-                );
-            let sent = HTTP
-                .post(self.url("sendDocument"))
-                .multipart(form)
-                .send()
-                .await;
-            Self::read(sent).await.map(|_| ()).map_err(|err| err.status)
+            insist(|| {
+                let form = reqwest::multipart::Form::new()
+                    .text("chat_id", chat.to_owned())
+                    .part(
+                        "document",
+                        reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned()),
+                    );
+                async move {
+                    let sent = HTTP
+                        .post(self.url("sendDocument"))
+                        .multipart(form)
+                        .send()
+                        .await;
+                    Self::read(sent).await.map(|_| ())
+                }
+            })
+            .await
         })
     }
     fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
@@ -232,12 +237,204 @@ impl ExternalChannel for Api {
         }
     }
 }
-/// Telegram shows plain text, so Markdown marks go and the lines stay.
+fn parse_inline_link(after_bracket: &str) -> Option<(&str, usize)> {
+    let inner = after_bracket.strip_prefix('(')?;
+    let trimmed = inner.trim_start_matches([' ', '\t']);
+    let lead_ws = inner.len() - trimmed.len();
+    if let Some(after_lt) = trimmed.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        if after_lt[..gt].contains(['\r', '\n']) {
+            return None;
+        }
+        let target = &after_lt[..gt];
+        let rest = after_lt[gt + 1..].trim_start_matches([' ', '\t']);
+        if !rest.starts_with(')') {
+            return None;
+        }
+        let mid_ws = after_lt[gt + 1..].len() - rest.len();
+        return Some((target, 1 + lead_ws + 1 + gt + 1 + mid_ws + 1));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\r' | b'\n' => return None,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((
+                        trimmed[..i].trim_end_matches([' ', '\t']),
+                        1 + lead_ws + i + 1,
+                    ));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn plain_inline(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|b| **b == b'`').count();
+            let start = i + ticks;
+            let mut close = start;
+            let mut found = None;
+            while close < bytes.len() {
+                let run = bytes[close..].iter().take_while(|b| **b == b'`').count();
+                if run == ticks {
+                    found = Some(close);
+                    break;
+                }
+                close += run.max(1);
+            }
+            if let Some(end) = found {
+                out.push_str(&line[start..end]);
+                i = end + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        if line[i..].starts_with("**") || line[i..].starts_with("~~") {
+            i += 2;
+            continue;
+        }
+        let is_bang_link = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if bytes[i] == b'[' || is_bang_link {
+            let open = i + usize::from(is_bang_link);
+            let mut j = open + 1;
+            let mut bracket_depth = 1usize;
+            let mut close_bracket = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'`' => {
+                        let ticks = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                        j += ticks;
+                        while j < bytes.len() {
+                            let run = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                            if run == ticks {
+                                j += ticks;
+                                break;
+                            }
+                            j += run.max(1);
+                        }
+                    }
+                    b'[' => {
+                        bracket_depth += 1;
+                        j += 1;
+                    }
+                    b']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            close_bracket = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(end_bracket) = close_bracket {
+                if let Some((target, consumed)) = parse_inline_link(&line[end_bracket + 1..]) {
+                    let clean_label = plain_inline(&line[open + 1..end_bracket]);
+                    let target = target.trim();
+                    let lower = target.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        if clean_label.trim().is_empty() || clean_label.trim() == target {
+                            out.push_str(target);
+                        } else {
+                            out.push_str(&clean_label);
+                            out.push_str(" (");
+                            out.push_str(target);
+                            out.push(')');
+                        }
+                    } else {
+                        out.push_str(&clean_label);
+                    }
+                    i = end_bracket + 1 + consumed;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Telegram shows plain text: preserve code/diff fence bodies intact, strip prose Markdown marks,
+/// and render external web links `[label](https://url)` as `label (https://url)`.
 pub(super) fn readable(text: &str) -> String {
-    text.lines()
-        .map(bot_config::plain)
-        .collect::<Vec<_>>()
-        .join("\n")
+    use genmubot_widget::reply::{fence_closes, fence_opens};
+    let mut out = Vec::new();
+    let mut fence = None;
+    for raw_line in text.lines() {
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if let Some((opened, outer)) = fence {
+            if fence_closes(&raw_line[indent.min(outer)..], opened) {
+                fence = None;
+            } else {
+                out.push(raw_line.to_owned());
+            }
+            continue;
+        }
+        // In a list a block stands as far in as its item's text, and closes there too.
+        let outer = if indent > 3 { indent } else { 0 };
+        if let Some(opened) = fence_opens(&raw_line[outer..]) {
+            fence = Some((opened, outer));
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let ruler = trimmed.contains('-') && trimmed.chars().all(|c| "|-: ".contains(c));
+        if ruler {
+            if !trimmed.contains('|') {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let line = match trimmed.trim_start_matches('#').strip_prefix(' ') {
+            Some(title) if trimmed.starts_with('#') => title,
+            _ => trimmed,
+        };
+        let line = ["> ", "- ", "* ", "+ "]
+            .iter()
+            .find_map(|mark| line.strip_prefix(mark))
+            .unwrap_or(line);
+        let line = if line.starts_with('|') {
+            line.split('|')
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            line.to_owned()
+        };
+        out.push(plain_inline(&line));
+    }
+    out.join("\n")
 }
 
 fn relay() -> String {

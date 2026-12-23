@@ -5,6 +5,10 @@ use std::borrow::Cow;
 
 /// A fenced block in a Bot's reply with this language is drawn as a card of widget parts.
 pub const REPLY_CARD: &str = "genmubot-card";
+/// Clickable guide action pills emitted at the end of a Cat assistant reply.
+pub const CAT_ACTIONS: &str = "genmubot-cat-actions";
+/// Room coordination plan blocks rendered as structured cards in the app.
+pub const PLAN_FENCE: &str = "genmubot-plan";
 // No reply part can register a script handler, URL or remote resource. The host binds
 // controls by local field name, never by a program's handler ID.
 const SHOWN: &[&str] = &[
@@ -17,6 +21,63 @@ pub const REPLY_DEPTH: usize = 12;
 pub const MAX_FIELDS: usize = 64;
 pub const INPUT_BYTES: usize = 4096;
 
+fn decolor_str(s: String) -> String {
+    match toneless(Cow::Borrowed(&s)) {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(clean) => clean,
+    }
+}
+
+fn clean_display_value(v: &mut Value) {
+    if v.is_number() {
+        *v = Value::String(words(v));
+    } else if let Some(s) = v.as_str() {
+        if let Cow::Owned(clean) = toneless(Cow::Borrowed(s)) {
+            *v = Value::String(clean);
+        }
+    }
+}
+
+fn normalize_note_tone(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(
+        trimmed.as_str(),
+        "success" | "warning" | "danger" | "iris" | "muted" | "strong" | "accent" | "info"
+    ) {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_row_note(item: &Value) -> Option<Value> {
+    match item {
+        Value::String(s) => Some(json!([decolor_str(s.clone()), ""])),
+        Value::Number(_) => Some(json!([words(item), ""])),
+        Value::Array(pair) => {
+            let first = pair.first().filter(|v| v.is_string() || v.is_number())?;
+            let text = decolor_str(words(first));
+            let tone = pair
+                .get(1)
+                .and_then(Value::as_str)
+                .map(normalize_note_tone)
+                .unwrap_or_default();
+            Some(json!([text, tone]))
+        }
+        Value::Object(obj) => {
+            let first = obj.get("text").filter(|v| v.is_string() || v.is_number())?;
+            let text = decolor_str(words(first));
+            let tone = obj
+                .get("tone")
+                .and_then(Value::as_str)
+                .map(normalize_note_tone)
+                .unwrap_or_default();
+            Some(json!([text, tone]))
+        }
+        _ => None,
+    }
+}
+
 /// Keep native parts, local controls and host commands. Never propagate a script handler.
 pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Value> {
     if depth > REPLY_DEPTH || *left == 0 {
@@ -24,29 +85,66 @@ pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Valu
     }
     *left -= 1;
     if node.is_string() || node.is_number() {
-        return Some(json!({"t":"text","p":{"value":words(node)}}));
+        return Some(json!({"t":"text","p":{"value":decolor_str(words(node))}}));
     }
     let kind = node["t"].as_str()?;
     let mut props = node["p"].as_object().cloned().unwrap_or_default();
     // JSON has numbers where a part shows text: 42 reads the same as "42".
-    let text = |v: &mut Value| {
-        if v.is_number() {
-            *v = Value::String(words(v));
+    // Tone links inside card string fields are stripped to clean display text.
+    for name in [
+        "title",
+        "hero",
+        "source",
+        "label",
+        "meta",
+        "tag",
+        "center",
+        "placeholder",
+        "caption",
+        "alt",
+    ] {
+        if let Some(v) = props.get_mut(name) {
+            clean_display_value(v);
         }
-    };
-    for name in ["title", "hero", "source", "label", "meta", "tag", "center"] {
-        props.get_mut(name).map(text);
     }
     if matches!(kind, "stat" | "text" | "badge" | "row" | "empty") {
-        props.get_mut("value").map(text);
+        if let Some(v) = props.get_mut("value") {
+            clean_display_value(v);
+        }
     }
-    for name in ["pairs", "items", "notes", "labels"] {
+    if let Some(suffix) = props
+        .get_mut("value")
+        .and_then(Value::as_object_mut)
+        .and_then(|spec| spec.get_mut("suffix"))
+    {
+        clean_display_value(suffix);
+    }
+    if kind == "row" {
+        if props.get("notes").is_some_and(|v| !v.is_array()) {
+            props.remove("notes");
+        } else if let Some(items) = props.get_mut("notes").and_then(Value::as_array_mut) {
+            items.truncate(128);
+            *items = items.iter().filter_map(normalize_row_note).collect();
+        }
+    }
+    for name in ["pairs", "items", "labels"] {
         if let Some(items) = props.get_mut(name).and_then(Value::as_array_mut) {
             items.truncate(128);
             for item in items {
                 match item.as_array_mut() {
-                    Some(pair) => pair.iter_mut().for_each(text),
-                    None => text(item),
+                    Some(pair) => pair.iter_mut().for_each(clean_display_value),
+                    None => clean_display_value(item),
+                }
+            }
+        }
+    }
+    if kind == "draw" {
+        if let Some(shapes) = props.get_mut("shapes").and_then(Value::as_array_mut) {
+            for shape in shapes {
+                if let Some(label) = shape.get_mut("label").and_then(Value::as_array_mut) {
+                    if let Some(words) = label.get_mut(2) {
+                        clean_display_value(words);
+                    }
                 }
             }
         }
@@ -60,7 +158,7 @@ pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Valu
     if !SHOWN.contains(&kind) && !control(kind, &mut props) {
         return None;
     }
-    if kind == "draw" && !valid_drawing(&node["p"]) {
+    if kind == "draw" && !valid_drawing(&Value::Object(props.clone())) {
         return None;
     }
     if kind == "diff"
@@ -125,6 +223,13 @@ pub fn fence_closes(line: &str, (marker, count): (char, usize)) -> bool {
     let (start, indent) = spaced(line);
     let closing = start.chars().take_while(|c| *c == marker).count();
     indent <= 3 && closing >= count && start[closing..].trim().is_empty()
+}
+
+fn row_note_text(note: &Value) -> Option<&str> {
+    note.as_str()
+        .or_else(|| note.get(0).and_then(Value::as_str))
+        .or_else(|| note.get("text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
 }
 
 fn list(value: &Value) -> &[Value] {
@@ -234,7 +339,7 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
             for words in s("tag")
                 .into_iter()
                 .chain(s("meta"))
-                .chain(notes.filter_map(|note| note[0].as_str()))
+                .chain(notes.filter_map(row_note_text))
             {
                 line.push_str(&format!(" · {words}"));
             }
@@ -541,7 +646,7 @@ pub fn fallback(source: &str) -> Option<String> {
 /// Project only Bot-written card fences. Keep ordinary Markdown, literal examples in other
 /// code fences, and especially user messages unchanged. No allocation on plain replies.
 pub fn readable(text: &str) -> Cow<'_, str> {
-    toneless(walk(text).0)
+    toneless(walk(text, false))
 }
 
 /// Words a Bot coloured, written `[down 40%](tone:danger)`: a link's shape, so a reader that
@@ -555,10 +660,36 @@ pub struct Tone<'a> {
 
 const TONE: &str = "](tone:";
 
+fn canonical_tone_name(trimmed: &str) -> &str {
+    if trimmed.eq_ignore_ascii_case("accent") {
+        "accent"
+    } else if trimmed.eq_ignore_ascii_case("success") {
+        "success"
+    } else if trimmed.eq_ignore_ascii_case("warning") {
+        "warning"
+    } else if trimmed.eq_ignore_ascii_case("danger") {
+        "danger"
+    } else if trimmed.eq_ignore_ascii_case("info") {
+        "info"
+    } else if trimmed.eq_ignore_ascii_case("muted") {
+        "muted"
+    } else if trimmed.eq_ignore_ascii_case("iris") {
+        "iris"
+    } else if trimmed.eq_ignore_ascii_case("strong") {
+        "strong"
+    } else {
+        trimmed
+    }
+}
+
 /// The coloured words of a reply, in order. What is written in code is not one.
 pub fn tones(text: &str) -> Vec<Tone<'_>> {
     let mut found = Vec::new();
-    if !text.contains(TONE) {
+    if !text
+        .as_bytes()
+        .windows(TONE.len())
+        .any(|w| w.eq_ignore_ascii_case(TONE.as_bytes()))
+    {
         return found;
     }
     let bytes = text.as_bytes();
@@ -605,13 +736,20 @@ pub fn tones(text: &str) -> Vec<Tone<'_>> {
                 }
                 b'[' => open.push(at),
                 b']' => {
-                    let name = text[at..].strip_prefix(TONE).and_then(|rest| {
-                        let name = rest.split_once(')')?.0;
-                        name.bytes().all(|b| b.is_ascii_lowercase()).then_some(name)
-                    });
+                    let parsed = text
+                        .get(at..at + TONE.len())
+                        .filter(|prefix| prefix.eq_ignore_ascii_case(TONE))
+                        .and_then(|_| {
+                            let rest = &text[at + TONE.len()..];
+                            let raw_name = rest.split_once(')')?.0;
+                            let trimmed = raw_name.trim_matches([' ', '\t']);
+                            (!trimmed.is_empty()
+                                && trimmed.bytes().all(|b| b.is_ascii_alphabetic()))
+                            .then_some((raw_name.len(), canonical_tone_name(trimmed)))
+                        });
                     let start = open.pop().filter(|start| start + 1 < at);
-                    if let (Some(start), Some(name)) = (start, name) {
-                        let whole = start..at + TONE.len() + name.len() + 1;
+                    if let (Some(start), Some((raw_len, name))) = (start, parsed) {
+                        let whole = start..at + TONE.len() + raw_len + 1;
                         let words = start + 1..at;
                         at = whole.end;
                         found.push(Tone { whole, words, name });
@@ -645,36 +783,410 @@ pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
 }
 
 /// For a place with no card and no notice to stand in for one, such as a connected channel:
-/// the words, or the reply as written when it has none or a card in it could not be read.
+/// projects valid cards, strips internal action/plan fences, unwraps internal/workspace links,
+/// and keeps a card that could not be read as written, without reverting the others to raw JSON.
 pub fn sendable(text: &str) -> Cow<'_, str> {
-    toneless(match walk(text) {
-        (words, false) if !words.trim().is_empty() => words,
-        _ => Cow::Borrowed(text),
-    })
+    unwrap_internal_links(noted(text))
 }
 
-/// The readable text, and whether a card in it could be neither read nor summarized.
-fn walk(text: &str) -> (Cow<'_, str>, bool) {
-    if !text.contains(REPLY_CARD) {
-        return (Cow::Borrowed(text), false);
+/// As [`sendable`], for a note the chat itself draws: its links to files and pages still open.
+pub fn noted(text: &str) -> Cow<'_, str> {
+    let walked = walk(text, true);
+    let base =
+        if walked.trim().is_empty() && !text.contains(CAT_ACTIONS) && !text.contains(PLAN_FENCE) {
+            Cow::Borrowed(text)
+        } else {
+            walked
+        };
+    toneless(base)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecialFence {
+    Card,
+    Stripped,
+}
+
+fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
+    if !text.contains(REPLY_CARD) && !text.contains(CAT_ACTIONS) && !text.contains(PLAN_FENCE) {
+        return Cow::Borrowed(text);
     }
-    let mut lost = false;
+    let blocks = special_blocks(text);
+    if blocks.is_empty() {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::new();
     let mut copied = 0;
-    for (range, source) in card_blocks(text) {
-        out.push_str(&text[copied..range.start]);
-        if let Some(words) = plain(source) {
-            out.push_str(&words);
-        } else {
-            lost = true;
+    for (kind, range, source) in blocks {
+        if range.start < copied {
+            continue;
         }
-        copied = range.end;
-    }
-    if copied == 0 {
-        return (Cow::Borrowed(text), false);
+        match kind {
+            SpecialFence::Card => {
+                out.push_str(&text[copied..range.start]);
+                if let Some(words) = plain(source) {
+                    out.push_str(&words);
+                } else if for_send && !matches!(source.trim(), "" | "{}") {
+                    out.push_str(&text[range.clone()]);
+                }
+                copied = range.end;
+            }
+            SpecialFence::Stripped => {
+                out.push_str(&text[copied..range.start]);
+                let after = &text[range.end..];
+                if after.trim().is_empty() {
+                    let trimmed = out.trim_end_matches([' ', '\t', '\r', '\n']).len();
+                    out.truncate(trimmed);
+                    copied = text.len();
+                } else {
+                    let mut next = range.end;
+                    if out.ends_with("\n\n") {
+                        while next < text.len() && matches!(text.as_bytes()[next], b'\r' | b'\n') {
+                            next += 1;
+                        }
+                    } else if out.ends_with('\n') && text[next..].starts_with('\n') {
+                        next += 1;
+                    }
+                    copied = next;
+                }
+            }
+        }
     }
     out.push_str(&text[copied..]);
-    (Cow::Owned(out), lost)
+    Cow::Owned(out)
+}
+
+fn special_blocks(text: &str) -> Vec<(SpecialFence, std::ops::Range<usize>, &str)> {
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut special = None;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        let end = pos + line.len();
+        if let Some(fence) = open {
+            if fence_closes(line, fence) {
+                open = None;
+                if let Some((kind, start, body)) = special.take() {
+                    blocks.push((
+                        kind,
+                        start..end - usize::from(line.ends_with('\n')),
+                        &text[body..pos],
+                    ));
+                }
+            }
+        } else if let Some(fence) = fence_opens(line) {
+            open = Some(fence);
+            let kind = match spaced(line).0[fence.1..].split_whitespace().next() {
+                Some(REPLY_CARD) => Some(SpecialFence::Card),
+                Some(CAT_ACTIONS | PLAN_FENCE) => Some(SpecialFence::Stripped),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                special = Some((kind, pos, end));
+            }
+        }
+        pos = end;
+    }
+    if let Some((kind, start, body)) = special {
+        blocks.push((kind, start..text.len(), &text[body..]));
+    }
+    blocks
+}
+
+fn parse_link_destination(after_bracket: &str) -> Option<(&str, usize, bool)> {
+    let inner = after_bracket.strip_prefix('(')?;
+    let trimmed = inner.trim_start_matches([' ', '\t']);
+    let lead_ws = inner.len() - trimmed.len();
+    if let Some(after_lt) = trimmed.strip_prefix('<') {
+        let bytes = after_lt.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => {
+                    let target = &after_lt[..i];
+                    let rest = &after_lt[i + 1..];
+                    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+                    let mid_ws = rest.len() - rest_trimmed.len();
+                    let close_offset = if let Some(after_close) = rest_trimmed.strip_prefix(')') {
+                        let _ = after_close;
+                        0
+                    } else if rest_trimmed.starts_with('"') || rest_trimmed.starts_with('\'') {
+                        let quote = rest_trimmed.as_bytes()[0];
+                        let mut j = 1;
+                        let rb = rest_trimmed.as_bytes();
+                        let mut end_quote = None;
+                        while j < rb.len() {
+                            if rb[j] == b'\\' {
+                                j += 2;
+                                continue;
+                            }
+                            if rb[j] == b'\n' || rb[j] == b'\r' {
+                                return None;
+                            }
+                            if rb[j] == quote {
+                                end_quote = Some(j + 1);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        let end_quote = end_quote?;
+                        let tail = rest_trimmed[end_quote..].trim_start_matches([' ', '\t']);
+                        if !tail.starts_with(')') {
+                            return None;
+                        }
+                        rest_trimmed.len() - tail.len()
+                    } else {
+                        return None;
+                    };
+                    let consumed = 1 + lead_ws + 1 + i + 1 + mid_ws + close_offset + 1;
+                    return Some((target, consumed, true));
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\n' | b'\r' => return None,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let target = &trimmed[..i];
+                    let consumed = 1 + lead_ws + i + 1;
+                    return Some((target, consumed, false));
+                }
+                i += 1;
+            }
+            b' ' | b'\t' if depth == 1 => {
+                let rest = trimmed[i..].trim_start_matches([' ', '\t']);
+                if rest.starts_with(')') {
+                    let ws = trimmed[i..].len() - rest.len();
+                    let target = &trimmed[..i];
+                    return Some((target, 1 + lead_ws + i + ws + 1, false));
+                }
+                if rest.starts_with('"') || rest.starts_with('\'') {
+                    let quote = rest.as_bytes()[0];
+                    let rb = rest.as_bytes();
+                    let mut j = 1;
+                    let mut end_quote = None;
+                    while j < rb.len() {
+                        if rb[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if rb[j] == b'\n' || rb[j] == b'\r' {
+                            return None;
+                        }
+                        if rb[j] == quote {
+                            end_quote = Some(j + 1);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let end_quote = end_quote?;
+                    let tail = rest[end_quote..].trim_start_matches([' ', '\t']);
+                    if !tail.starts_with(')') {
+                        return None;
+                    }
+                    let total_rest = trimmed[i..].len() - tail.len();
+                    let target = &trimmed[..i];
+                    return Some((target, 1 + lead_ws + i + total_rest + 1, false));
+                }
+                return None;
+            }
+            b' ' | b'\t' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Whether a target without a scheme is a web page: a lower-case host under a common top-level
+/// domain, then a path. `src/main.rs:12`, `outputs/plan.md` and `conf.d/a.conf` are files.
+// Known limit: a host under a domain not listed here reads as a file, and its address is lost.
+fn is_web_host(target: &str) -> bool {
+    const DOMAINS: &[&str] = &[
+        "com", "org", "net", "edu", "gov", "io", "dev", "app", "ai", "co", "me", "jp", "cn", "tw",
+        "hk", "kr", "uk", "de", "fr", "eu", "us",
+    ];
+    let (host, page) = target.split_once('/').unwrap_or((target, ""));
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(name, _)| name);
+    let Some((site, domain)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let plain = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    // `logo.ai` and `notes.org` alone are files, and `a.com/x.rs:12` names a line in one.
+    let line = page
+        .rsplit_once(':')
+        .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()));
+    site.split('.').all(plain)
+        && DOMAINS.contains(&domain)
+        && (target.len() > host.len()
+            || site.starts_with("www.")
+            || matches!(domain, "com" | "net"))
+        && !line
+}
+
+fn is_internal_link_target(target: &str, angle_bracketed: bool) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
+        return false;
+    }
+    if lower.starts_with("genmubot-") || lower.starts_with("file:") || t.starts_with('#') {
+        return true;
+    }
+    if t.contains("://") {
+        return false;
+    }
+    if angle_bracketed {
+        return true;
+    }
+    let mut path = t.split('#').next().unwrap_or(t);
+    while let Some((head, tail)) = path.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            path = head;
+        } else {
+            break;
+        }
+    }
+    if path.is_empty() {
+        return false;
+    }
+    if path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    if let Some((stem, ext)) = path.rsplit_once('.') {
+        !stem.is_empty()
+            && (1..=12).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
+/// Links only the app can open leave their words. A web page's gets the scheme a channel needs to
+/// show its address.
+fn unwrap_internal_links(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !text.contains("](") {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut fence = None;
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        if at <= line_start {
+            at = line_start;
+            if let Some(opened) = fence {
+                if fence_closes(line, opened) {
+                    fence = None;
+                }
+                at = line_end;
+            } else if let Some(opened) = fence_opens(line) {
+                fence = Some(opened);
+                at = line_end;
+            }
+            if fence.is_some() || line.trim().is_empty() {
+                open.clear();
+            }
+        }
+        while at < line_end {
+            match bytes[at] {
+                b'\\' => at += 1,
+                b'`' => {
+                    let run =
+                        |from: usize| bytes[from..].iter().take_while(|b| **b == b'`').count();
+                    let count = run(at);
+                    at += count;
+                    let end = text[at..].find("\n\n").map_or(text.len(), |end| at + end);
+                    let mut close = at;
+                    while close < end {
+                        let ticks = run(close);
+                        if ticks == count {
+                            at = close + ticks;
+                            break;
+                        }
+                        close += ticks.max(1);
+                    }
+                    continue;
+                }
+                b'[' => {
+                    let is_image =
+                        at > 0 && bytes[at - 1] == b'!' && (at < 2 || bytes[at - 2] != b'\\');
+                    if !is_image {
+                        open.push(at);
+                    }
+                }
+                b']' => {
+                    let start = open.pop().filter(|start| start + 1 < at);
+                    if let Some(start) = start {
+                        if let Some((target, consumed, angle)) =
+                            parse_link_destination(&text[at + 1..])
+                        {
+                            let words = &text[start + 1..at];
+                            let shown = if is_web_host(target) {
+                                Some(format!("[{words}](https://{target})"))
+                            } else {
+                                is_internal_link_target(target, angle).then(|| words.to_owned())
+                            };
+                            if let Some(shown) = shown {
+                                let whole = start..at + 1 + consumed;
+                                at = whole.end;
+                                replacements.push((whole, shown));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        line_start = line_end;
+    }
+    if replacements.is_empty() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (whole, shown) in replacements {
+        out.push_str(&text[from..whole.start]);
+        out.push_str(&shown);
+        from = whole.end;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
 /// Keep fence ordinals, even for an unreadable block. A literal example inside a

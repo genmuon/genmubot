@@ -22,6 +22,52 @@ CREATE INDEX IF NOT EXISTS delegations_parent ON delegations(parent_task);")?;
     relay::init(c)
 }
 
+/// Reports the jobs held for work that ended without a report of its own: stopped by the owner,
+/// interrupted by a restart, refused for want of tokens, or an approval that ran out. The caller
+/// holds no database. Every queue drain and the scheduler's sweep call this.
+pub fn release(a: &App) {
+    if !a.accepting_work() {
+        return;
+    }
+    let (mut askers, mut relayed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    // Each in a transaction of its own: one that cannot be reported does not keep the others.
+    loop {
+        let mut taken = None;
+        let saved = (|| -> rusqlite::Result<bool> {
+            let c = a.db();
+            let tx = c.unchecked_transaction()?;
+            let Some((task, status)) = delegation::take_held(&tx, &failed)? else {
+                tx.commit()?;
+                return Ok(false);
+            };
+            taken = Some(task.clone());
+            let relay = relay::finished(&tx, &task, &status)?;
+            let (provider, _, _) = crate::task_context::get(&tx, &task)?;
+            let asker = back(a, &tx, &task, &status, &provider)?;
+            tx.commit()?;
+            relayed.extend(relay);
+            askers.extend(asker);
+            Ok(true)
+        })();
+        match (saved, taken) {
+            (Ok(true), _) => {}
+            (Ok(false), _) => break,
+            (Err(e), taken) => {
+                eprintln!("could not report a finished job: {e}");
+                let Some(task) = taken else { break };
+                failed.push(task);
+            }
+        }
+    }
+    for report in relayed {
+        relay::send_back(a, report);
+    }
+    for bot in askers {
+        a.sync.bump_chat(&bot);
+        bot_workbench::drain(a, &bot);
+    }
+}
+
 pub fn routes() -> Router<App> {
     Router::new().route("/api/bots/overview", get(overview))
 }

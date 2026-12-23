@@ -109,15 +109,16 @@ impl ExternalChannel for Discord {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), u16>> {
         Box::pin(async move {
-            let form = reqwest::multipart::Form::new().part(
-                "files[0]",
-                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
-            );
             let path = format!("/channels/{chat}/messages");
-            Self::call(self.request(Method::POST, &path).multipart(form))
-                .await
-                .map(|_| ())
-                .map_err(|err| err.status)
+            insist(|| {
+                let form = reqwest::multipart::Form::new().part(
+                    "files[0]",
+                    reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned()),
+                );
+                Self::call(self.request(Method::POST, &path).multipart(form))
+            })
+            .await
+            .map(|_| ())
         })
     }
     fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
