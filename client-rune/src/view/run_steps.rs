@@ -334,7 +334,7 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
         .child(el().size(16.0, 18.0).center().child(mark))
         .child(words);
     if let StepView::Developer(Some(opened)) = view {
-        item = item
+        item = super::icon_key::keeps_typing(item, super::quota::PHONE)
             .role("button")
             .expanded(opened)
             .focusable(true)
@@ -510,12 +510,15 @@ fn step_detail(
             line = line.w_full();
             msg = msg.wrap_anywhere().min_w(0.0).grow(1.0);
         }
-        line.child(msg).child(button_off(
-            format!("{key}-{}", btn.0),
-            tr(btn.1),
-            k,
-            !s.ready,
-            move |s: &mut State| request_steps(s, &path),
+        line.child(msg).child(super::conversation::goes_on_typing(
+            s,
+            button_off(
+                format!("{key}-{}", btn.0),
+                tr(btn.1),
+                k,
+                !s.ready,
+                move |s: &mut State| request_steps(s, &path),
+            ),
         ))
     };
     let Some(cached) = s.panel_cache.get(steps_path) else {

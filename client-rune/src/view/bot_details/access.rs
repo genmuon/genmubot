@@ -480,8 +480,10 @@ fn runtime_selects(
         rows.extend(status);
         if needs_return {
             let target = id.clone();
-            rows.push(line("", k).child(panels::small_action(
+            rows.push(line("", k).child(panels::beside_chat(
+                s,
                 k,
+                rune_kit::ButtonVariant::Neutral,
                 "bot-computer-return",
                 "迁回当前工作台",
                 disabled || stop_pending,
@@ -771,16 +773,24 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         let bot_id = bot["id"].as_str()?.to_owned();
         let target = target.map(str::to_owned);
         contents = contents.child(
-            panels::small_action(k, "bot-computer-copy-retry", "重试", disabled, move |s| {
-                queue(
-                    s,
-                    BotAction::SetComputer {
-                        bot: bot_id.clone(),
-                        computer: target.clone(),
-                        copy: true,
-                    },
-                );
-            })
+            panels::beside_chat(
+                s,
+                k,
+                rune_kit::ButtonVariant::Neutral,
+                "bot-computer-copy-retry",
+                "重试",
+                disabled,
+                move |s| {
+                    queue(
+                        s,
+                        BotAction::SetComputer {
+                            bot: bot_id.clone(),
+                            computer: target.clone(),
+                            copy: true,
+                        },
+                    );
+                },
+            )
             .self_start(),
         );
     }
@@ -859,8 +869,10 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
     let reading = s.bot_details.reading.contains(&path);
     let report = current_report(s, bot, &path);
     let request_path = path.clone();
-    let mut items = vec![row().w_full().padding(8.0).child(panels::small_action(
+    let mut items = vec![row().w_full().padding(8.0).child(panels::beside_chat(
+        s,
         k,
+        rune_kit::ButtonVariant::Neutral,
         "bot-development-readiness",
         if reading {
             "正在处理"
@@ -994,7 +1006,7 @@ fn ssh_grant_chip(
     let (fill, ring, ink) = if on {
         (
             crate::theme::accent_wash(k, crate::theme::face_fill(k)),
-            k.c.bg_accent.alpha(0.32),
+            crate::theme::accent_line(k, k.c.bg_accent.alpha(0.32)),
             k.c.text_accent,
         )
     } else {

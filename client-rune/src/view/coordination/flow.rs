@@ -118,9 +118,9 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                 cell,
             );
             let ink = match task["status"].as_str() {
-                Some("running") => k.c.bg_accent,
+                Some("running") => theme::accent_line(k, k.c.bg_accent),
                 Some("completed") => k.c.success.fg,
-                _ => k.c.text_muted.alpha(0.45),
+                _ => theme::control_line(k, k.c.text_muted.alpha(0.45)),
             };
             shape = shape.stroke_path(&path, 1.5, LineCap::Round, ink)
         }
@@ -142,9 +142,9 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
             let name = bot_name(bot);
             let assignment = task.map_or_else(|| tr("指挥官"), |t| title(t).to_owned());
             let ink = match task.and_then(|t| t["status"].as_str()) {
-                _ if task.is_none() => k.c.bg_accent,
+                _ if task.is_none() => theme::accent_line(k, k.c.bg_accent),
                 Some("completed") => k.c.success.fg,
-                Some("running") => k.c.bg_accent,
+                Some("running") => theme::accent_line(k, k.c.bg_accent),
                 Some("failed" | "cancelled") => theme::danger(k),
                 _ => theme::separator(k),
             };
@@ -183,7 +183,9 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                         .help_when_truncated(&assignment),
                 );
             if let Some(idx) = i.checked_sub(1) {
-                node.role("button")
+                keeps_typing(node, crate::view::quota::PHONE)
+                    .focus_return("coord-back")
+                    .role("button")
                     .label(format!("{name} · {assignment}"))
                     .focusable(true)
                     .focus_halo(k, radius::MD)

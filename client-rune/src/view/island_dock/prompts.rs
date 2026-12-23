@@ -277,7 +277,8 @@ pub(super) fn snapshot(
 }
 
 pub(super) fn available(s: &State) -> bool {
-    s.ready
+    s.island_dock.pending_prompt.is_none()
+        && s.ready
         && !s.busy
         && (s.backend_session.is_some() || s.fixture)
         && !s
@@ -447,7 +448,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
                 .label(label.clone())
                 .placeholder(label)
                 .width(None)
-                .disabled(!available(s))
+                .disabled(s.island_dock.pending_prompt.is_some())
                 .on_edit(|s: &mut State| &mut s.island_dock.input)
                 .on_submit(|s: &mut State, _| send(s, None))
                 .plain()
@@ -460,7 +461,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
     crate::theme::well_state(
         k,
         field,
-        crate::theme::Field::new(input.focused).disabled(!available(s)),
+        crate::theme::Field::new(input.focused).disabled(s.island_dock.pending_prompt.is_some()),
     )
 }
 

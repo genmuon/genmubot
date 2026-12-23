@@ -13,9 +13,7 @@ pub fn open_new_bot(s: &mut State) {
         ));
     }
     // NewBotDialog's name field takes the keys as the dialog opens.
-    let mut name = rune::TextEdit::new("");
-    name.focused = true;
-    s.edits.insert("new-bot-name".into(), name);
+    s.edit_mut("new-bot-name").focused = true;
 }
 
 /// The avatar's menu, hung over the avatar.
@@ -417,24 +415,8 @@ pub(super) fn collaboration_marks(s: &State, k: &Kit, island: bool) -> Option<El
     if !island {
         return collaboration_dot(s, k).map(|dot| dot.key("island-badge-collaboration"));
     }
-    let rooms = collaboration_news(s);
-    (rooms.working || rooms.unread || rooms.pending > 0).then(|| {
-        row()
-            .key("island-badge-collaboration")
-            .center_y()
-            .min_w(0.0)
-            .gap(6.0)
-            .children(rooms.working.then(|| {
-                text(tr("工作中"))
-                    .key("rooms-working")
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_muted)
-                    .min_w(0.0)
-                    .truncate()
-            }))
-            .children(unread_dot(rooms.unread, k))
-            .children(approval_badge(rooms.pending, k))
-    })
+    island_marks(collaboration_news(s), "rooms-working", k)
+        .map(|marks| marks.key("island-badge-collaboration"))
 }
 
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
@@ -450,20 +432,29 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .truncate()
                 .color(k.c.text_base),
         )
-        .child(icon_button(
-            "rooms-search",
-            tr("搜索协作"),
-            &icons::SEARCH,
-            key,
-            k,
-            |s| {
-                s.collaboration_filter = s.collaboration_filter.is_none().then(|| {
-                    let mut edit = rune::TextEdit::new("");
-                    edit.focused = true;
-                    edit
-                });
-            },
-        ))
+        .child(
+            icon_button(
+                "rooms-search",
+                tr("搜索协作"),
+                &icons::SEARCH,
+                key,
+                k,
+                |s| {
+                    s.collaboration_filter = s.collaboration_filter.is_none().then(|| {
+                        let mut edit = rune::TextEdit::new("");
+                        edit.focused = true;
+                        edit
+                    });
+                },
+            )
+            // Closing the search takes its field away, and the key takes the focus from it.
+            .preserve_focus_on_press(
+                !super::quota::PHONE
+                    && s.collaboration_filter
+                        .as_ref()
+                        .is_none_or(|edit| !edit.focused),
+            ),
+        )
         .child(icon_button_off(
             "rooms-new",
             tr("创建协作"),
@@ -673,6 +664,30 @@ pub(super) fn needs_decision(action: &Value) -> bool {
     action["can_decide"] != false
         && action["status"].as_str().is_none_or(|st| st == "pending")
         && !super::timeline::approvals::is_expired(action)
+}
+
+/// The focus of a control that goes away passes to its neighbour. While something waits for a
+/// decision, that can be the key that gives it, and the next space would press it: here the focus
+/// ends instead, and goes on only where a control says so itself.
+pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>, window: El) -> El {
+    let asks = |m: &Value| {
+        matches!(m["role"].as_str(), Some("approval" | "question")) && needs_decision(&m["action"])
+    };
+    if s.waiting.iter().any(needs_decision) || s.messages.iter().any(asks) {
+        cx.no_focus_rescue();
+        if !super::quota::PHONE {
+            // A press that keeps a text field focused must not leave a decision armed for Space.
+            return window.on_any_press(|_: &mut State, button, _, tx| {
+                if button == rune::PointerButton::Primary
+                    && !tx.text_focused()
+                    && tx.focused().is_some_and(|key| !tx.is_hovered(key))
+                {
+                    tx.blur();
+                }
+            });
+        }
+    }
+    window
 }
 
 fn action_pending(action: &Value) -> bool {
@@ -1055,7 +1070,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
             .gap(8.0)
             .radius(crate::theme::radius::MD)
             .fill(crate::theme::well_fill(k))
-            .border(1.0, k.c.bg_accent.alpha(0.35))
+            .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.35)))
             .child(
                 text(genmubot_client_core::i18n::t("{0}的工作台", &[&name]))
                     .font(font(k, 13.0, 600.0))
@@ -1119,7 +1134,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .gap(2.0)
                 .radius(crate::theme::radius::MD)
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
-                .border(1.0, k.c.bg_accent.alpha(0.42));
+                .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.42)));
             let heading = &rows[0];
             card =
                 card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));
@@ -1217,7 +1232,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
             } else {
                 crate::theme::radius::MD
             };
-            heading
+            super::icon_key::keeps_typing(heading, super::quota::PHONE)
                 .pr(HEADING_END)
                 .hover(crate::theme::hover_fill(k))
                 .role("button")
@@ -1351,7 +1366,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     } else {
         genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()])
     };
-    let header = row()
+    let header = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(toggle_key)
         .role("button")
         .label(title.clone())
@@ -1471,6 +1486,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                             super::coordination::open_records(s);
                         }
                     }
+                    super::conversation::type_next(s, tx);
                 }),
         );
     }
@@ -1516,8 +1532,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                             .w_full()
                             .gap(6.0)
                             .justify_end()
-                            .child(super::panels::quiet_action(
+                            .child(super::panels::beside_chat(
+                                s,
                                 k,
+                                rune_kit::ButtonVariant::Ghost,
                                 "waiting-batch-cancel",
                                 "取消",
                                 disabled,
@@ -1526,8 +1544,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                 },
                             ))
                             .child(if approve {
-                                super::panels::small_primary(
+                                super::panels::beside_chat(
+                                    s,
                                     k,
+                                    rune_kit::ButtonVariant::Submit,
                                     "waiting-batch-confirm",
                                     "确认",
                                     disabled,
@@ -1545,8 +1565,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                     },
                                 )
                             } else {
-                                super::panels::small_action(
+                                super::panels::beside_chat(
+                                    s,
                                     k,
+                                    rune_kit::ButtonVariant::Neutral,
                                     "waiting-batch-confirm",
                                     "确认",
                                     disabled,
@@ -1575,8 +1597,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 .py(8.0)
                 .gap(6.0)
                 .justify_end()
-                .child(super::panels::small_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    rune_kit::ButtonVariant::Neutral,
                     "waiting-batch-reject",
                     "全部拒绝",
                     disabled,
@@ -1586,8 +1610,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 ));
             if decidable_approve_items.len() >= 2 {
                 let approve_items = decidable_approve_items;
-                actions_row = actions_row.child(super::panels::small_primary(
+                actions_row = actions_row.child(super::panels::beside_chat(
+                    s,
                     k,
+                    rune_kit::ButtonVariant::Submit,
                     "waiting-batch-approve",
                     "全部批准",
                     disabled,
@@ -1668,7 +1694,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                         )
                         .children(unread_dot(bot["unread"] == true, k)),
                 )
-                .on_press(move |s: &mut State| open_row(s, &id))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| press_row(s, tx, &id))
                 .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p));
             // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
             // it in solid mode, where the accent ink is the text ink.
@@ -2044,6 +2070,11 @@ pub(crate) fn open_row(s: &mut State, id: &str) {
     }
 }
 
+fn press_row(s: &mut State, tx: &rune::Tx, id: &str) {
+    open_row(s, id);
+    super::conversation::type_next(s, tx);
+}
+
 fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
     super::bot_menu::open(s, id);
     if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.bot.as_deref() == Some(id) {
@@ -2176,7 +2207,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(move |s: &mut State| open_row(s, &id))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| press_row(s, tx, &id))
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
         .children(unread_dot(bot["unread"] == true, k))
         .children(pending_badge(bot, k));
@@ -2206,7 +2237,7 @@ fn hidden_group_row(s: &State, count: usize, rooms: bool, k: &Kit) -> El {
     } else {
         s.hidden_bots_open
     };
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(if rooms {
             "rooms-hidden-toggle"
         } else {
@@ -2293,11 +2324,11 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     if open_id.is_empty() {
                         return;
                     }
-                    open_row(s, &open_id);
+                    press_row(s, tx, &open_id);
                 }),
         )
         .child(restore_btn)
@@ -2440,22 +2471,26 @@ pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     if !island {
         return bookmark_marks(&news, k);
     }
-    let working = news.working;
-    (working || news.unread || news.pending > 0).then(|| {
+    island_marks(news, "bots-working", k)
+}
+
+/// The dot and the count come first: the buttons under the pointer cover the end of the line.
+fn island_marks(news: News, words: &'static str, k: &Kit) -> Option<El> {
+    (news.working || news.unread || news.pending > 0).then(|| {
         row()
             .center_y()
             .min_w(0.0)
             .gap(6.0)
-            .children(working.then(|| {
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
+            .children(news.working.then(|| {
                 text(tr("工作中"))
-                    .key("bots-working")
+                    .key(words)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted)
                     .min_w(0.0)
                     .truncate()
             }))
-            .children(unread_dot(news.unread, k))
-            .children(approval_badge(news.pending, k))
     })
 }
 
@@ -2728,6 +2763,11 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 button
             }
         };
+        if !rail && matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+            button = button.on_secondary_press(move |s, at, _| {
+                island_dock::open_menu(s, id, Some(at));
+            });
+        }
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
@@ -2784,7 +2824,10 @@ pub(super) fn ask_cat(s: &mut State, question: Option<String>) {
     let question = question.map(|q| crate::presentation::redact_text(&q, &[]));
     match visible_cat(s) {
         Some(id) => {
+            // Its key leaves the keyboard in the message box, which is the cat's from here on.
+            let typing = super::conversation::typing(s, super::quota::PHONE);
             s.select_bot(id.clone());
+            s.composer.focused |= typing;
             if let Some(question) = question
                 && s.selected.as_ref() == Some(&id)
             {

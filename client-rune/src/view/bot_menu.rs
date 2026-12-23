@@ -172,11 +172,9 @@ pub(crate) fn delete_height(s: &State, k: &Kit, width: f32) -> f32 {
     let (title, details) = bot
         .map(|bot| asked(bot, s.bot_menu.delete_files))
         .unwrap_or_default();
-    let error = s.bot_menu.error.as_deref().map_or(0.0, |msg| {
-        let words = genmubot_client_core::i18n::t_server(msg);
-        let text_w = (width - 152.0).max(80.0);
-        let (_, h) = rune::text::measure(&words, &[], font(k, 12.0, 400.0), Some(text_w));
-        (h + 16.0).max(36.0) + 10.0
+    let error = s.bot_menu.error.as_deref();
+    let error = error.map_or(0.0, |error| {
+        super::confirm_dialog::error_height(k, error, width)
     });
     let files_row = if is_room { 0.0 } else { DELETE_FILES_ROW };
     super::confirm_dialog::height(s, k, &title, &details, width) + files_row + error

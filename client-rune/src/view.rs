@@ -479,19 +479,22 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
                     return true;
                 }
             }
-            Some('[') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                if conversation::cycle_thread(s, -1) {
-                    return true;
-                }
-            }
-            Some(']') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                if conversation::cycle_thread(s, 1) {
-                    return true;
-                }
-            }
-            Some(digit @ '1'..='9') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                let index = (digit as u8 - b'1') as usize;
-                if conversation::switch_visible_bot(s, index) {
+            Some(key @ ('[' | ']' | '1'..='9'))
+                if s.panel.is_none() && !has_blocking_overlay(s) =>
+            {
+                let chat = s.draft_key();
+                let switched = match key {
+                    '[' => conversation::cycle_thread(s, -1),
+                    ']' => conversation::cycle_thread(s, 1),
+                    digit => conversation::switch_visible_bot(s, (digit as u8 - b'1') as usize),
+                };
+                // The field being typed in went away with its chat.
+                let typing = tx.text_focused()
+                    && ["chat-surface", "chat-side"]
+                        .iter()
+                        .any(|at| tx.focus_within(at));
+                s.composer.focused |= typing && !quota::PHONE && s.draft_key() != chat;
+                if switched {
                     return true;
                 }
             }
@@ -500,6 +503,14 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
     if event.key != rune::Key::Escape {
         return false;
+    }
+    // Beside a card in its own window, what lies over the chat still closes.
+    if s.popouts.top().is_some()
+        && tx.window_key().is_none_or(|key| key == "main")
+        && !has_modal_overlay(s)
+        && conversation::close_over_chat(s)
+    {
+        return true;
     }
     if s.popouts
         .top()
@@ -680,6 +691,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     panels::begin_reply_models();
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
+    crate::theme::observe(s, cx);
     let k = crate::theme::with_system(s, cx.system_dark());
     let _ask_cat = notice::scope_ask_cat(sidebar::can_ask_cat(s));
     #[cfg(windows)]
@@ -854,7 +866,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pl(if list_only { 0.0 } else { dock_left })
         .pr(if list_only { 0.0 } else { 10.0 })
         .pt(if list_only { 0.0 } else { 10.0 })
-        .pb(10.0);
+        .pb(10.0)
+        // For any other field than the message box, whose own lists close first.
+        .on_key_preview(|s: &mut State, event, tx| {
+            event.key == rune::Key::Escape
+                && tx.text_focused()
+                && !s.composer.focused
+                && !has_active_preedit(s)
+                && !has_modal_overlay(s)
+                && conversation::close_over_chat(s)
+        });
     let widget_top = narrow_shelf_top + 36.0;
     let phone_size = [
         if list_only {
@@ -1219,13 +1240,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else {
         window = window.children(layer);
-        if popout::card_apart(s) {
-            window = window.children(island_dock::popup(s, &k, width, height));
-            if mail::deleting(s) {
-                let reduced = cx.is_reduced_motion();
-                window = window.children(mail::confirm_layer(s, &k, [width, height], reduced));
-            }
-        }
+        window = window.children(popout::widget_questions(
+            s,
+            &k,
+            None,
+            [width, height],
+            cx.is_reduced_motion(),
+        ));
     }
     if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
         window = window.child(
@@ -1309,6 +1330,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 popout::dismiss_window_menu(s, None);
             }
         });
+    let frame = sidebar::guard_decisions(s, cx, frame);
     // Like the chat viewport, mount the whole workspace on every layout pass
     // of its first commit. Later panels and menus keep their own entrances.
     let commit = rune::commit_generation();
@@ -1749,7 +1771,10 @@ pub(crate) fn toggle_select(s: &mut State, key: &str) {
     if select_open(s, key) {
         s.edits.remove(SELECT_OPEN);
     } else {
-        s.edits.insert(SELECT_OPEN.into(), rune::TextEdit::new(key));
+        let mut open = rune::TextEdit::new(key);
+        // Opened over a half-typed message, which takes the keyboard back when the list closes.
+        open.focused = conversation::typing(s, quota::PHONE);
+        s.edits.insert(SELECT_OPEN.into(), open);
     }
 }
 
@@ -1795,12 +1820,12 @@ pub(crate) fn hung_menu(
     .label(label.to_owned())
     // Menu::size already caps long names. A wider field can still set its own minimum.
     .w(w.max(min_width));
-    [
-        rune_kit::scrim(format!("{key}-scrim"), close),
-        fit_select(surface, &anchor, h)
-            .focus_return(anchor)
-            .modal(true, close),
-    ]
+    let mut list = fit_select(surface, &anchor, h).modal(true, close);
+    let in_card = s.popouts.width.get().is_some();
+    if in_card || !s.edits.get(SELECT_OPEN).is_some_and(|open| open.focused) {
+        list = list.focus_return(anchor);
+    }
+    [rune_kit::scrim(format!("{key}-scrim"), close), list]
 }
 
 /// Select size="sm": a 32pt key whose width defaults to its longest choice.
@@ -1910,7 +1935,7 @@ fn link_capsule(
     ink: Color,
     glyph: Option<&'static rune::Icon>,
 ) -> El {
-    let link = row()
+    let link = icon_key::keeps_typing(row(), quota::PHONE)
         .key(key)
         .role("button")
         .label(label)
@@ -2033,7 +2058,7 @@ pub fn quiet_disclosure(
     title: String,
     open: bool,
 ) -> El {
-    row()
+    icon_key::keeps_typing(row(), quota::PHONE)
         .key(key)
         .role("button")
         .label(title.clone())
@@ -2180,7 +2205,10 @@ fn sheet_rect(
             &tr(conversation::CLOSE_THREAD_TITLE),
             &conversation::close_thread_details(s),
             w,
-        ) + if s.error.is_some() { 46.0 } else { 0.0 })
+        ) + s
+            .error
+            .as_deref()
+            .map_or(0.0, |error| confirm_dialog::error_height(k, error, w)))
         .min(height - 16.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
     } else if panel == "message-tools" {
@@ -2402,7 +2430,7 @@ fn sheet_layers(
     window = window.children(space::layer(s, k, [width, height]));
     window = window.children(connector_widget::notion::layer(s, k, [width, height]));
     window = window.children(panels::overlays(s, k, [width, height]));
-    if !popout::card_apart(s) || !mail::deleting(s) {
+    if !popout::card_apart(s) || mail::widget_question(s).is_none() {
         window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
     }
     window = window.children(content::link_layer(s, k, [width, height], reduced));
@@ -2519,6 +2547,9 @@ fn menu_layer(
     narrow: bool,
 ) -> Option<El> {
     let reduced = cx.is_reduced_motion();
+    // An open menu holds the keyboard, so only the first view of it can tell.
+    let typing = popout::owns_menu(s, None)
+        && (s.menu_over_draft.take() || conversation::typing(s, quota::PHONE));
     let nav = s.hooks.navigation();
     let ext_menu = crate::hooks::ExtensionMenuKind::ALL
         .into_iter()
@@ -2630,7 +2661,8 @@ fn menu_layer(
         ),
         _ => return None,
     };
-    // The control that opened it takes focus back when it closes.
+    // The control that opened it takes focus back when it closes, or the message being typed.
+    s.menu_over_draft.set(typing);
     let trigger = match panel {
         "composer-tools" | repositories::PICKER => Some("composer-plus".to_owned()),
         conversation::SEND_MENU => Some(
@@ -2796,7 +2828,7 @@ fn menu_layer(
                 reduced,
             ))
     };
-    if let Some(trigger) = trigger {
+    if let Some(trigger) = trigger.filter(|_| !typing) {
         surface = surface.focus_return(trigger);
     }
     if panel == conversation::THREAD_MENU

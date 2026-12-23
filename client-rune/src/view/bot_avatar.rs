@@ -963,7 +963,7 @@ fn tile(
         .focus_halo(k, crate::theme::radius::MD);
     if selected {
         // aria-pressed: a 2pt accent outline 1pt out.
-        button = button.outline(2.0, 1.0, k.c.bg_accent);
+        button = button.outline(2.0, 1.0, crate::theme::accent_line(k, k.c.bg_accent));
     }
     if disabled {
         button = button.opacity(0.45);
@@ -1021,7 +1021,7 @@ fn tint(
             .disabled(disabled)
             .size(20.0, 20.0)
             .radius(crate::theme::radius::PILL)
-            .border(0.5, k.c.text_base.alpha(0.2))
+            .border(0.5, crate::theme::control_line(k, k.c.text_base.alpha(0.2)))
             .focus_halo(k, crate::theme::radius::PILL)
             .on_press(move |s: &mut State| edit(s).replace_text(color));
         swatch = match parse(color) {
@@ -1058,7 +1058,7 @@ fn tint(
         .disabled(disabled)
         .size(20.0, 20.0)
         .radius(crate::theme::radius::PILL)
-        .border(0.5, k.c.text_base.alpha(0.2))
+        .border(0.5, crate::theme::control_line(k, k.c.text_base.alpha(0.2)))
         .focus_halo(k, crate::theme::radius::PILL)
         .linear_gradient(
             135_f32.to_radians(),

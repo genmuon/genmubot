@@ -386,6 +386,10 @@ fn needs_oauth_setup(c: &Connector, saved: &crate::credentials::Entry) -> bool {
         })
 }
 
+fn notion_grant(entry: &crate::credentials::Entry) -> Option<uuid::Uuid> {
+    entry.fields.get("grant_id")?.parse().ok()
+}
+
 fn mcp_linked(saved: &crate::credentials::Entry) -> bool {
     ["access_token", "api_token", "open"].iter().any(|key| {
         saved
@@ -640,6 +644,10 @@ impl Hub {
             .chain(ids.iter().filter_map(|id| added.get(id.as_str()).copied()))
             .collect()
     }
+    pub(crate) fn notion_grant_id(&self) -> Option<uuid::Uuid> {
+        self.store
+            .with_entry("notion", |entry| entry.and_then(notion_grant))
+    }
     /// Field values never leave; clients see only whether each one is filled.
     pub fn catalog(&self, a: &crate::App) -> Value {
         Value::Array(self.all().into_iter().map(|c| self.entry(a, c)).collect())
@@ -667,7 +675,7 @@ impl Hub {
             Auth::OnePassword => "1password",
             Auth::Token => "token",
         };
-        json!({
+        let mut row = json!({
             "id": c.id,
             "name": c.name,
             "category": c.category,
@@ -742,7 +750,11 @@ impl Hub {
                 }
                 field
             }).collect::<Vec<_>>()
-        })
+        });
+        if c.id == "notion" {
+            row["grant_id"] = json!(notion_grant(&saved));
+        }
+        row
     }
     pub fn save(&self, id: &str, values: &Map<String, Value>) -> Result<(), String> {
         let c = self.connector(id)?;

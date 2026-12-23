@@ -62,6 +62,9 @@ pub(crate) struct WidgetWindow {
     tear: Option<([f32; 2], (f32, f32))>,
     #[serde(skip)]
     live: Live,
+    // The icon and the expanded minimize button occupy the same screen point.
+    #[serde(skip)]
+    icon_press: Option<(Instant, [f32; 2])>,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +85,8 @@ enum Live {
     Static,
     Idle,
     Working,
+    /// The minutes until it starts. They count on below zero, so that the island is drawn again
+    /// when one event under way gives place to another.
     Meeting(i64),
 }
 
@@ -98,7 +103,8 @@ impl Live {
         }
         match island(s, id).and_then(|p| p["kind"].as_str()) {
             Some(kind @ ("calendar" | "team-calendar")) => {
-                meeting_minutes(s, kind, chrono::Utc::now()).map_or(Self::Idle, Self::Meeting)
+                announced_meeting(s, kind, chrono::Utc::now())
+                    .map_or(Self::Idle, |(minutes, _)| Self::Meeting(minutes))
             }
             _ => Self::Static,
         }
@@ -450,11 +456,16 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
     if narrow(s) && id != USAGE {
         return;
     }
+    glance::dismiss_for(s, id);
     if id == USAGE {
         crate::view::panels::usage::open_widget(s);
     }
     if id == BOT {
         super::super::bot_intro::dismiss(s);
+    }
+    // On Linux the system places windows.
+    if preview.is_none() && !cfg!(target_os = "linux") {
+        snap::fit_beside(s, id, crate::desktop::main_placement());
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
@@ -739,6 +750,7 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     // Install the new content and native bounds together. Resizing a transparent shared
     // surface in place can leave the old viewport drawn and hit-tested until the next focus.
     entry.mode = mode;
+    entry.icon_press = None;
     if mode == Mode::Full && id == USAGE {
         crate::view::panels::usage::open_widget(s);
     }
@@ -771,6 +783,21 @@ pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn shrink(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
+        let window = s.island_dock.windows.get_mut(&id).unwrap();
+        if let Some((until, [x, y])) = window.icon_press.take()
+            && Instant::now() <= until
+            && let Some(p) = tx.press_point()
+        {
+            let width = window
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.placement())
+                .or_else(|| window.placement())
+                .map_or(Mode::Full.size().0, |p| p.logical_content_size().0);
+            if (width - p.window_x - x).hypot(p.window_y - y) < 10. {
+                return;
+            }
+        }
         change_mode(s, &id, Mode::Icon, tx);
     }
 }
@@ -832,7 +859,7 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
     false
 }
 
-fn dock(s: &mut State, id: &str) {
+pub(super) fn dock(s: &mut State, id: &str) {
     if id == BOT {
         super::super::bot_intro::dismiss(s);
     }
@@ -1068,6 +1095,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
+    crate::theme::observe(s, cx);
     if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
         let k = crate::theme::with_system_unscaled(s, cx.system_dark());
         return compact_view(s, &k, id, entry.display_mode());
@@ -1081,6 +1109,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         .hover_group()
         .clip_rounded(crate::theme::corner(s, 5))
         .fill(k.c.page);
+    let window = super::super::sidebar::guard_decisions(s, cx, window);
     let (width, height) = cx.window_size();
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
@@ -1157,6 +1186,13 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             false,
         ));
     }
+    canvas = canvas.children(popout::widget_questions(
+        s,
+        &k,
+        cx.window_key(),
+        size,
+        cx.is_reduced_motion(),
+    ));
     canvas = canvas.children(popout::retry_layer(s, &k, cx.window_key()));
     canvas = canvas.children(super::super::lens::glass(s, &k, [0., 0.], zoom));
     canvas = canvas.children(super::super::context_menu::text_layer(
@@ -1192,7 +1228,38 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     } else {
         &item.name
     };
-    let label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
+    let meeting = item
+        .connector
+        .filter(|kind| !folded && matches!(*kind, "calendar" | "team-calendar"))
+        .and_then(|kind| announced_meeting(s, kind, chrono::Utc::now()))
+        .map(meeting_line);
+    let title = if id == USAGE && !folded {
+        super::super::panels::usage::widget_rows(s)
+            .into_iter()
+            .next()
+            .map(|(head, detail, end)| {
+                let short = head.split(" · ").next().unwrap_or(&head);
+                if !end.is_empty() {
+                    format!("{short} · {end}")
+                } else if !detail.is_empty() {
+                    format!("{short} · {detail}")
+                } else {
+                    head
+                }
+            })
+            .unwrap_or_else(|| name.to_owned())
+    } else {
+        meeting.unwrap_or_else(|| name.to_owned())
+    };
+    let mut label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
+    if title != name {
+        label = format!("{label} · {title}");
+    }
+    // The bookmarks in a stack are icons of their own here. The pill has the name beside its icon.
+    let bookmarks: Vec<_> = glance::sort_groups(s).into_iter().flatten().collect();
+    let mut initials = bookmark_initials(&bookmarks);
+    let initial = initials.remove(id).filter(|_| folded);
+    let (mark, cue) = desktop_mark(s, k, &item, 22.0, initial);
     let face = row()
         .key("widget-face")
         .role("button")
@@ -1209,13 +1276,20 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .child(
             el().size(ISLAND, ISLAND)
                 .center()
-                .child(bookmark_mark(s, k, &item, 22.0)),
+                .child(mark)
+                .children(cue.map(|cue| cue.absolute(ISLAND / 2.0, ISLAND / 2.0))),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(id) = current(s, tx.window_key()).cloned()
                 && !gesture::ends_drag(s, &id, tx)
             {
                 change_mode(s, &id, Mode::Full, tx);
+                if folded && let Some(p) = tx.press_point() {
+                    let until =
+                        Instant::now() + Duration::from_secs_f64(tx.double_click_interval());
+                    s.island_dock.windows.get_mut(&id).unwrap().icon_press =
+                        Some((until, [ISLAND - p.window_x, p.window_y]));
+                }
             }
         })
         .on_secondary_press(|s: &mut State, _, tx: &mut Tx| {
@@ -1230,8 +1304,11 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     };
     let face = if snapped(s, id).is_some() {
         super::edge_peek::bind(face, id)
-    } else {
+    } else if folded {
         face.help(label)
+    } else {
+        // The pill has the name in it, and a tooltip drawn inside the window would hide the count.
+        face
     };
     let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
@@ -1263,44 +1340,25 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 id,
             ));
     }
-    let title = if id == USAGE {
-        super::super::panels::usage::widget_rows(s)
-            .into_iter()
-            .next()
-            .map(|(head, detail, end)| {
-                let short = head.split(" · ").next().unwrap_or(&head);
-                if !end.is_empty() {
-                    format!("{short} · {end}")
-                } else if !detail.is_empty() {
-                    format!("{short} · {detail}")
-                } else {
-                    head
-                }
-            })
-            .unwrap_or_else(|| name.to_owned())
-    } else {
-        match s.island_dock.windows.get(id).map(|w| w.live) {
-            Some(Live::Meeting(min)) => meeting_time(min),
-            _ => name.to_owned(),
-        }
-    };
+    // The name comes last. The two buttons cover the end of the pill while the pointer is on it.
     let face = face
         .w_full()
+        .children(
+            item.connector
+                .and_then(|kind| super::super::connector_widget::team_icon(kind, k))
+                .map(|icon| icon.mr(6.0)),
+        )
+        .children(shelf_badge(s, id, k, true).map(|badge| badge.mr(6.0)))
         .child(
-            text(title)
+            text(title.clone())
                 .key("widget-name")
-                .mr(6.0)
                 .font(font(k, 14.0, 600.0))
                 .color(k.c.text_base)
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .truncate()
+                .help_when_truncated(title),
         )
-        .children(
-            item.connector
-                .and_then(|kind| super::super::connector_widget::team_icon(kind, k)),
-        )
-        .children(shelf_badge(s, id, k, true))
         .pr(12.0);
     let actions = row()
         .key("widget-island-actions")
@@ -1380,6 +1438,128 @@ mod tests {
         rt.frame(0.);
         let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
         (rt, key)
+    }
+
+    #[test]
+    fn detached_widgets_leave_room_for_the_next_pane_and_dismiss_their_glance() {
+        let (mut rt, _) = opened(
+            |s| {
+                s.islands
+                    .push(json!({"id":"first","name":"First","version":"v1"}));
+                s.islands
+                    .push(json!({"id":"last","name":"Last","version":"v1"}));
+                show(s, "first");
+                show(s, "item");
+                glance::hold(s, "item");
+                assert!(glance::shown(s));
+            },
+            "item",
+        );
+        assert!(!glance::shown(&rt.state));
+        show(&mut rt.state, "last");
+        assert!(is_shown(&rt.state, "first"));
+        assert!(is_shown(&rt.state, "last"));
+        assert!(detached(&rt.state, "item"));
+    }
+
+    #[test]
+    fn saved_mail_filter_brings_the_detached_mailbox_forward() {
+        let (mut rt, _) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        rt.update(|s, tx| change_mode(s, "fixture-mail", Mode::Icon, tx));
+        rt.frame(0.);
+        open_mail_at(
+            &mut rt.state,
+            "fixture-mail",
+            Some(("INBOX".into(), crate::mail_operations::Filter::Unread)),
+        );
+        assert!(rt.state.island_dock.expand_pending.is_some());
+    }
+
+    #[test]
+    fn double_clicking_the_icon_does_not_minimize_the_new_window() {
+        let (mut rt, _) = opened(|_| {}, "item");
+        rt.update(|s, tx| change_mode(s, "item", Mode::Icon, tx));
+        rt.frame(0.);
+        for button in ["widget-face", "island-minimize-item"] {
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| press(w, button)).unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Full);
+        }
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| press(w, "island-minimize-item"))
+            .unwrap();
+        assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Icon);
+    }
+
+    #[test]
+    fn narrow_widgets_tab_opens_the_first_widget_still_in_the_workbench() {
+        let (mut rt, _) = opened(
+            |s| {
+                s.islands
+                    .push(json!({"id":"other","name":"Other","version":"v1"}));
+                s.island_dock.order = vec!["item".into(), "other".into()];
+            },
+            "item",
+        );
+        rt.set_viewport((390., 780.), 1.);
+        rt.frame(0.);
+        show_bots(&mut rt.state);
+        show_widgets(&mut rt.state);
+        assert!(is_shown(&rt.state, "other"));
+        assert!(detached(&rt.state, "item"));
+    }
+
+    #[test]
+    fn dropping_a_desktop_bookmark_on_a_pane_reclaims_its_window() {
+        for width in [880., 1180.] {
+            let (mut rt, _) = opened(|s| show(s, "item"), "item");
+            rt.set_viewport((width, 800.), 1.);
+            rt.frame(0.);
+            rt.update(|s, _| show(s, BOT));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("island-bookmark-item").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            rt.pointer_move(108., 150.);
+            rt.frame(0.);
+            assert!(rt.find("dock-drop-indicator").is_some());
+            rt.pointer_up(108., 150.);
+            rt.frame(0.);
+            assert!(!detached(&rt.state, "item"));
+            assert!(is_shown(&rt.state, "item"));
+            assert!(rt.find("widget-item").is_some());
+        }
+    }
+
+    #[test]
+    fn sending_a_pane_to_the_desktop_by_keyboard_returns_focus_to_its_bookmark() {
+        let mut rt = runtime();
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| show(s, "item"));
+        for control in ["island-more-item", "island-popout"] {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            rt.update(move |_, tx| tx.focus(control, true));
+            rt.frame(0.);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| { e.key.as_deref() == Some(control) && e.focused && e.focus_visible }),
+                "{control}"
+            );
+            rt.key(rune::KeyEvent::from(rune::Key::Text(" ".into())));
+        }
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(detached(&rt.state, "item"));
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("island-bookmark-item") && e.focused && e.focus_visible
+        }));
     }
 
     #[test]
@@ -1509,6 +1689,11 @@ mod tests {
                     rt.with_window(&peek, |w| {
                         w.frame(0.);
                         assert!(w.presented("edge-preview-rows").is_none());
+                        for on in [true, false] {
+                            w.set_system_reduced_transparency(on);
+                            w.frame(0.);
+                            assert_eq!(crate::theme::system_opaque(&w.state), on);
+                        }
                     })
                     .unwrap();
                     rt.update(|s, tx| {
@@ -2356,13 +2541,15 @@ mod tests {
                 assert_eq!(w.find("new-bot").is_some(), id == BOT, "{id}");
                 assert_eq!(w.find(space::ADD).is_some(), id == space::BOOKMARK, "{id}");
                 press(w, &more);
-                for key in ["widget-dock", "widget-island"] {
+                // Space, Notion and a Bot's own widget have no status for an island.
+                let silent = matches!(id, space::BOOKMARK | "fixture-notion" | "fixture-widget");
+                for (key, rows) in [("widget-dock", 1), ("widget-island", usize::from(!silent))] {
                     assert_eq!(
                         w.elements()
                             .iter()
                             .filter(|el| el.key.as_deref() == Some(key))
                             .count(),
-                        1,
+                        rows,
                         "{id}: {key}"
                     );
                 }
@@ -2442,6 +2629,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_detached_search_or_menu_leaves_the_focus_on_its_key() {
+        use crate::{fixtures, view::space};
+        let (mut rt, key) = opened(|s| fixtures::space(s, "mine"), space::BOOKMARK);
+        // The message box of the main window has the keyboard too: every window has its own focus.
+        rt.update(|s, _| s.composer.focused = true);
+        rt.frame(0.);
+        rt.with_window(&key, |w| {
+            for name in ["space-search", space::ADD] {
+                press(w, name);
+                if name == space::ADD {
+                    w.key(rune::KeyEvent::from(rune::Key::Escape));
+                    w.frame(0.);
+                } else {
+                    press(w, name);
+                }
+                let focused = w.elements().into_iter().find(|e| e.focused);
+                assert_eq!(focused.unwrap().key.as_deref(), Some(name));
+            }
+        })
+        .unwrap();
+        assert!(rt.state.composer.focused);
+    }
+
+    #[test]
     fn desktop_more_keeps_the_mailbox_and_folder_that_opened_it() {
         use crate::{fixtures, mail_operations::MailAction, view::space};
         let (mut rt, mail) = opened(fixtures::mail_inbox, "fixture-mail");
@@ -2464,7 +2675,7 @@ mod tests {
                 assert_eq!(w.find(space::ADD).is_some(), folder == "mine");
                 assert!(w.find("space-recent").is_none());
                 press(w, "island-more-space");
-                assert!(w.find("widget-dock").is_some() && w.find("widget-island").is_some());
+                assert!(w.find("widget-dock").is_some());
                 press(w, "island-more-space");
                 if folder.is_empty() {
                     press(w, "space-item-recent");
@@ -2559,6 +2770,115 @@ mod tests {
                 })
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn widget_and_card_windows_follow_the_systems_contrast_and_transparency_settings() {
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        rt.update(|s, tx| {
+            s.glass_colors = vec!["#8494FF".into()];
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
+        for window in [widget, settings] {
+            rt.with_window(&window, |w| {
+                let shows_through = |w: &mut rune::Runtime<State>| {
+                    w.frame(0.);
+                    w.settle_all();
+                    w.frame(0.);
+                    let light = w
+                        .elements()
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some("aurora-0"));
+                    let lens = w
+                        .instances
+                        .iter()
+                        .any(|i| i.params[1] == rune::render::KIND_EFFECT);
+                    light || lens
+                };
+                assert!(shows_through(w));
+                w.set_system_increased_contrast(true);
+                assert!(!shows_through(w));
+                w.set_system_increased_contrast(false);
+                assert!(shows_through(w));
+                w.set_system_reduced_transparency(true);
+                assert!(!shows_through(w));
+                w.set_system_reduced_transparency(false);
+                assert!(shows_through(w));
+                assert_eq!(w.state.glass_mode, "flow");
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn detached_widget_dialogs_keep_the_open_card_and_its_draft() {
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        rt.update(|s, tx| {
+            s.panel = Some("appearance".into());
+            s.edits
+                .insert("custom-solid".into(), rune::TextEdit::new("#123456"));
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
+        for (action, cancel) in [
+            ("island-rename", "island-popup-close"),
+            ("island-icon", "island-popup-close"),
+            ("island-delete", "island-popup-close"),
+        ] {
+            rt.with_window(&widget, |w| {
+                press(w, "island-more-fixture-github");
+                w.settle_all();
+                w.frame(0.);
+                press(w, action);
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"), "{action}");
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), settings);
+            rt.with_window(&widget, |w| {
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                press(w, cancel);
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert!(rt.state.island_dock.popup.is_none());
+            assert_eq!(rt.state.edits["custom-solid"].text, "#123456");
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), settings);
+        }
+    }
+
+    #[test]
+    fn mailbox_questions_belong_to_the_detached_pane_beside_a_card() {
+        let (mut rt, widget) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        rt.update(|s, tx| {
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let card = rt.state.popouts.panel().unwrap().key().to_owned();
+        for action in ["mail-assistant", "island-delete"] {
+            rt.with_window(&widget, |w| {
+                press(w, "island-more-fixture-mail");
+                press(w, action);
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"), "{action}");
+            assert!(rt.find("mail-confirm-cancel").is_none());
+            rt.with_window(&widget, |w| {
+                press(w, "mail-confirm-cancel");
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert!(!rt.state.mail.confirming());
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), card);
         }
     }
 
@@ -2739,6 +3059,103 @@ mod tests {
         rt.frame(0.);
         assert!(rt.state.selected_references().reply.is_some());
         assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+    }
+
+    #[test]
+    fn removing_a_mailbox_beside_a_card_returns_the_keyboard_to_the_rail() {
+        let mut rt = runtime();
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, tx| {
+            crate::fixtures::shelf(s);
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        // Even with a desktop copy, deleting from the rail asks next to the trigger.
+        rt.update(|s, tx| open(s, "fixture-mail", tx));
+        rt.frame(0.);
+        let (x, y) = rt.find("island-bookmark-fixture-mail").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        press(&mut rt, "island-delete");
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        rt.update(|_, tx| tx.focus("mail-confirm-accept", true));
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("mail-confirm-accept"))
+        );
+        rt.key(rune::KeyEvent::from(rune::Key::Text(" ".into())));
+        rt.frame(0.);
+        assert!(
+            rt.state.mail.actions.iter().any(|action| matches!(
+                action,
+                crate::mail_operations::MailAction::DeleteMailbox(_)
+            ))
+        );
+        rt.update(|s, _| {
+            s.mail.confirmation = None;
+            s.islands.retain(|item| item["id"] != "fixture-mail");
+            super::super::sync(s);
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("island-add"))
+        );
+    }
+
+    #[test]
+    fn renaming_a_widget_grows_for_large_type_and_keeps_the_input_during_a_save() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.ui_size = 80.;
+            s.font_size = 18.;
+            s.island_dock.popup = Some(Popup::Bookmark {
+                id: "item".into(),
+                from_header: false,
+                session: s.backend_session,
+                menu: Menu::Actions,
+            });
+            edit(s, "item", Menu::Rename);
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let window = rt.state.popouts.panel().unwrap().key().to_owned();
+        rt.with_window(&window, |w| {
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            let size = w
+                .host
+                .window_frame
+                .take()
+                .and_then(|f| f.size)
+                .expect("grow to fit");
+            w.set_viewport(size, 1.);
+            w.frame(0.);
+            w.frame(0.);
+            assert!(w.host.window_frame.is_none());
+            let [_, y, _, h] = w.presented("island-popup-close").unwrap().0;
+            assert!(y + h < w.presented("island-popup").unwrap().0[3]);
+            press(w, "island-edit-input");
+            w.update(|s, _| s.busy = true);
+            w.frame(0.);
+            w.ime(rune::Ime::Commit("abc".into()));
+            w.frame(0.);
+            assert!(w.state.island_dock.input.text.contains("abc"));
+            w.key(rune::KeyEvent::from(rune::Key::Enter));
+            w.frame(0.);
+            assert!(w.state.island_dock.popup.is_some());
+        })
+        .unwrap();
     }
 
     #[test]
@@ -2966,6 +3383,37 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("workbench-menu").is_none());
         assert!(rt.state.island_dock.window(id).is_some());
+    }
+
+    #[test]
+    fn the_bookmark_of_a_desktop_widget_puts_it_back() {
+        let id = "fixture-github";
+        let (mut rt, _) = opened(crate::fixtures::github_widget, id);
+        rt.update(|s, tx| {
+            change_mode(s, id, Mode::Icon, tx);
+            super::super::open_menu(s, id, None);
+        });
+        rt.frame(0.);
+        assert!(rt.find("island-popout").is_none());
+        press(&mut rt, "widget-dock");
+        assert!(!detached(&rt.state, id));
+        assert!(is_shown(&rt.state, id));
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("workbench-menu").is_none());
+    }
+
+    #[test]
+    fn a_widget_that_leaves_for_the_desktop_leaves_no_open_tab() {
+        let id = "fixture-github";
+        let mut rt = runtime();
+        rt.update(|s, _| crate::fixtures::shelf_github(s));
+        press(&mut rt, "glance-expand-fixture-github");
+        assert!(is_shown(&rt.state, id));
+        assert!(rt.find("linked-tab").is_some());
+        rt.update(|s, tx| open(s, id, tx));
+        rt.frame(0.);
+        assert!(detached(&rt.state, id));
+        assert!(rt.find("linked-tab").is_none());
     }
 
     #[test]
@@ -3212,17 +3660,102 @@ mod tests {
         let key = rt.shared_window_keys()[0].to_owned();
         rt.with_window(&key, |w| {
             w.frame(0.);
-            let label = w
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("widget-name"))
-                .unwrap();
+            let elements = w.elements();
+            let part = |key: &str| {
+                let mut elements = elements.iter();
+                elements.find(|e| e.key.as_deref() == Some(key)).unwrap()
+            };
+            let label = part("widget-name");
             assert_eq!(label.text.as_deref(), Some(name));
-            let [x, _, width, _] = label.rect;
-            let badge = w.presented("island-badge-fixture-mail").unwrap().0;
-            assert!(x + width + 5.0 <= badge[0]);
+            // Only the cut name needs a tooltip. Windows and Linux draw one over the count.
+            assert_eq!(label.help.as_deref(), Some(name));
+            assert!(part("widget-face").help.is_none());
+            let badge = part("island-badge-fixture-mail").rect;
+            let buttons = part("widget-island-actions").rect;
+            assert!(badge[0] + badge[2] + 5.0 <= label.rect[0].min(buttons[0]));
+            press(w, "island-badge-fixture-mail");
         })
         .unwrap();
+        assert_eq!(
+            rt.state.island_dock.windows["fixture-mail"].mode,
+            Mode::Full
+        );
+    }
+
+    #[test]
+    fn a_list_s_island_keeps_its_count_ahead_of_the_words() {
+        for (id, words, members) in [
+            (BOT, "bots-working", json!(null)),
+            (COLLAB, "rooms-working", json!(["a", "b"])),
+        ] {
+            let bot = json!({"id":"one","working":true,"pending_actions":2,"members":members});
+            let (mut rt, _) = opened(|s| s.bots = vec![bot], id);
+            rt.update(|s, tx| change_mode(s, id, Mode::Island, tx));
+            rt.frame(0.);
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                // In some languages the words alone reach the buttons.
+                let words = w.presented(words).unwrap().0;
+                let mut elements = w.elements().into_iter();
+                let count = elements.find(|e| e.text.as_deref() == Some("2")).unwrap();
+                assert!(count.rect[0] + count.rect[2] <= words[0], "{id}");
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn desktop_icons_carry_the_cue_of_their_bookmark() {
+        let mut rt = runtime();
+        let marks = [
+            ("design", Some("D")),
+            ("sales", Some("S")),
+            ("one", Some("1")),
+            ("two", Some("2")),
+            ("hub", None),
+        ];
+        rt.update(|s, tx| {
+            s.developer = true;
+            s.islands = vec![
+                json!({"id":"design","kind":"mail","name":"design@example.com"}),
+                json!({"id":"sales","kind":"mail","name":"sales@example.com"}),
+                json!({"id":"one","name":"Notes","version":"v1"}),
+                json!({"id":"two","name":"Notes","version":"v1"}),
+                json!({"id":"hub","kind":"github","name":"GitHub"}),
+            ];
+            for (id, _) in marks {
+                open(s, id, tx);
+                change_mode(s, id, Mode::Icon, tx);
+            }
+        });
+        let cue = |rt: &rune::Runtime<State>, at: &str| {
+            let mut elements = rt.elements().into_iter();
+            elements.find(|e| e.path.contains(at)).and_then(|e| e.text)
+        };
+        for stacked in [false, true] {
+            if stacked {
+                // One bookmark stands for both mailboxes. Their icons are still two.
+                rt.update(|s, _| glance::toggle_stack(s, "design"));
+            }
+            rt.frame(0.);
+            for (id, mark) in marks {
+                if !stacked {
+                    let at = format!("island-bookmark-{id}/face/glyph/initial/");
+                    assert_eq!(cue(&rt, &at).as_deref(), mark, "{id} on the rail");
+                }
+                let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
+                rt.with_window(&key, |w| {
+                    w.frame(0.);
+                    assert_eq!(cue(w, "/initial/").as_deref(), mark, "{id}");
+                    if let Some(([x, y, side, _], _)) = w.presented("initial") {
+                        let far = |at: f32| at + side * 0.5 - ISLAND * 0.5;
+                        assert!(far(x).hypot(far(y)) + side * 0.5 <= ISLAND * 0.5);
+                    }
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -3347,6 +3880,73 @@ mod tests {
         rt.frame(0.);
         assert_eq!(rt.state.island_dock.windows[id].display_mode(), Mode::Icon);
         assert_eq!(rt.state.island_dock.windows[id].mode, Mode::Island);
+    }
+
+    #[test]
+    fn a_calendar_island_names_the_next_event_before_the_ones_under_way() {
+        use crate::fixtures::StateExt;
+        let id = "fixture-calendar";
+        let (mut rt, _) = opened(
+            |s| {
+                crate::fixtures::shelf(s);
+                s.bots_loaded = true;
+            },
+            id,
+        );
+        rt.update(|s, tx| change_mode(s, id, Mode::Island, tx));
+        rt.frame(0.);
+        let key = rt.shared_window_keys()[0].to_owned();
+        let now = chrono::Utc::now();
+        let at = |minutes| (now + chrono::Duration::minutes(minutes)).to_rfc3339();
+        let event =
+            |title: &str, start, end| json!({"title":title,"start":at(start),"end":at(end)});
+        let soon = |minutes| genmubot_client_core::i18n::t("{0} 分钟后", &[minutes]);
+        let long = "Quarterly planning with everybody who has a say in it";
+        let focus = event("Focus time", -120, 120);
+        let standup = event("Standup", -5, 25);
+        for (events, line) in [
+            (
+                vec![
+                    focus.clone(),
+                    event("Retro", 14, 30),
+                    event(long, 7, 37),
+                    event("Lunch", 16, 60),
+                ],
+                format!("{} · {long}", soon("7")),
+            ),
+            (
+                vec![standup.clone(), focus, event("Lunch", 16, 60)],
+                format!("{} · Focus time", tr("进行中")),
+            ),
+            // One gives way to the other without a change in the time that is shown.
+            (vec![standup], format!("{} · Standup", tr("进行中"))),
+            // An invitation brings whatever text its sender put in.
+            (
+                vec![event("Release\nreview ", 3, 5)],
+                format!("{} · Release review", soon("3")),
+            ),
+            (vec![event(" ", 4, 5)], soon("4")),
+        ] {
+            rt.update(|s, tx| {
+                s.put("/connector-widgets/calendar", json!({"events":events}));
+                s.island_dock.calendar_due = None;
+                assert!(poll_windows(s, tx));
+            });
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                let part = |key: &str| {
+                    let mut elements = w.elements().into_iter();
+                    elements.find(|e| e.key.as_deref() == Some(key)).unwrap()
+                };
+                let (name, face) = (part("widget-name"), part("widget-face"));
+                assert_eq!(name.text.as_deref(), Some(line.as_str()));
+                assert!(face.label.unwrap().ends_with(&line));
+                // The pill cuts a long title. Its tooltip has the rest.
+                assert!(name.rect[0] + name.rect[2] <= Mode::Island.size().0);
+                assert!(!line.contains(long) || name.help == Some(line));
+            })
+            .unwrap();
+        }
     }
 
     #[test]
@@ -3515,6 +4115,94 @@ mod tests {
     }
 
     #[test]
+    fn a_widget_opened_without_a_drag_sits_beside_the_workbench_below_the_last_title() {
+        let ((left, top), (width, height)) = ((-1440, 30), (1440, 870));
+        let main = |x, w| WindowPlacement {
+            position: (x, 60),
+            content_position: (x, 60),
+            content_size: (w, 800),
+            scale: 1.,
+            work_area: Some(((left, top), (width, height))),
+            ..Default::default()
+        };
+        let end = |x: i32, w: u32| x + w as i32;
+        // More room on the right, more on the left, and none beside a maximized window.
+        for (x, w, zoom) in [(-1420, 900, 80.), (-920, 900, 100.), (left, width, 100.)] {
+            let mut s = state();
+            s.ui_size = zoom;
+            let mut placed: Vec<Frame> = Vec::new();
+            for n in 0..8 {
+                let id = format!("widget-{n}");
+                snap::fit_beside(&mut s, &id, Some(main(x, w)));
+                let f = s.island_dock.windows[&id].frame.unwrap();
+                let (fx, fy) = f.position;
+                assert!(fx >= left && end(fx, f.size.0) <= end(left, width));
+                assert!(fy >= top && end(fy, f.size.1) <= end(top, height));
+                if n < 5 {
+                    assert!(w == width || fx >= end(x, w) || end(fx, f.size.0) <= x);
+                    // Folded, a widget is this high at any zoom.
+                    assert!(placed.iter().all(|p| fy >= p.position.1 + ISLAND as i32));
+                }
+                assert!(placed.iter().all(|p| p.position != f.position));
+                placed.push(f);
+            }
+        }
+        // Opening it keeps the place, wherever the workbench is by now.
+        let mut place = (0, 0);
+        let (rt, _) = opened(
+            |s| {
+                snap::fit_beside(s, "item", Some(main(-1420, 900)));
+                place = s.island_dock.windows["item"].frame.unwrap().position;
+                snap::fit_beside(s, "item", Some(main(-920, 900)));
+            },
+            "item",
+        );
+        let shown = rt.state.island_dock.windows["item"].placement().unwrap();
+        assert!(place.0 >= -520 && shown.position == place);
+    }
+
+    #[test]
+    fn a_narrower_widget_does_not_vanish_behind_the_next_one() {
+        let main = WindowPlacement {
+            position: (20, 60),
+            content_position: (20, 60),
+            content_size: (900, 800),
+            scale: 1.,
+            work_area: Some(((0, 30), (1440, 870))),
+            ..Default::default()
+        };
+        for mode in [Mode::Full, Mode::Icon] {
+            let mut s = state();
+            snap::fit_beside(&mut s, "first", Some(main));
+            let first = s.island_dock.windows.get_mut("first").unwrap();
+            first.frame.as_mut().unwrap().size.0 = 300;
+            first.mode = mode;
+            let top = first.placement().unwrap().position.1;
+            snap::fit_beside(&mut s, "second", Some(main));
+            let second = s.island_dock.windows["second"].frame.unwrap();
+            assert!(second.position.1 >= top + ISLAND as i32);
+        }
+    }
+
+    #[test]
+    fn widgets_stay_on_a_screen_that_has_no_room_for_another_title() {
+        let main = WindowPlacement {
+            content_size: (500, 700),
+            scale: 1.,
+            work_area: Some(((0, 0), (500, 700))),
+            ..Default::default()
+        };
+        let mut s = state();
+        for n in 0..8 {
+            let id = format!("widget-{n}");
+            snap::fit_beside(&mut s, &id, Some(main));
+            let f = s.island_dock.windows[&id].frame.unwrap();
+            assert!((0..=500 - f.size.0 as i32).contains(&f.position.0));
+            assert!((0..=700 - f.size.1 as i32).contains(&f.position.1));
+        }
+    }
+
+    #[test]
     fn zoom_shortcuts_follow_the_workbench_without_stealing_chat_keys() {
         use rune::{Key, KeyEvent, Mods};
         let (mut rt, key) = opened(|s| s.composer = TextEdit::new("next"), "item");
@@ -3597,9 +4285,11 @@ mod tests {
                 let key = rt.shared_window_keys()[0].to_owned();
                 rt.with_window(&key, |w| {
                     if button == "widget-island" {
-                        press(w, "island-more-item");
+                        // A Bot's own widget has this form only from a saved state.
+                        w.update(|s, tx| change_mode(s, "item", mode, tx));
+                    } else {
+                        press(w, button);
                     }
-                    press(w, button);
                 })
                 .unwrap();
             }
@@ -3686,8 +4376,7 @@ mod tests {
         assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Full);
         let key = window_key(&rt.state, "item");
         rt.with_window(&key, |w| {
-            press(w, "island-more-item");
-            press(w, "widget-island");
+            w.update(|s, tx| change_mode(s, "item", Mode::Island, tx))
         })
         .unwrap();
         rt.frame(0.);
@@ -4170,6 +4859,12 @@ mod tests {
                     .iter()
                     .any(|e| e.text.as_deref() == Some(expected.as_str()))
             );
+            assert!(w.elements().iter().any(|e| {
+                e.key.as_deref() == Some("widget-face")
+                    && e.label
+                        .as_deref()
+                        .is_some_and(|name| name.contains(&expected))
+            }));
         })
         .unwrap();
 

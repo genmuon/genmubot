@@ -313,16 +313,19 @@ pub(super) fn recovery_button(
         && super::panels::extras::model_target(s, Some(id)).is_some()
     {
         let id = id.to_owned();
-        let choose = super::button_off(
-            format!("choose-model-error-{task}"),
-            tr("选择模型"),
-            k,
-            disabled,
-            move |s| {
-                if s.selected.as_deref() == Some(&id) {
-                    super::panels::extras::open_model_picker(s, &id);
-                }
-            },
+        let choose = super::icon_key::keeps_typing(
+            super::button_off(
+                format!("choose-model-error-{task}"),
+                tr("选择模型"),
+                k,
+                disabled,
+                move |s| {
+                    if s.selected.as_deref() == Some(&id) {
+                        super::panels::extras::open_model_picker(s, &id);
+                    }
+                },
+            ),
+            super::quota::PHONE,
         );
         return Some(match usage {
             Some(usage) => row()
@@ -426,18 +429,20 @@ pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
 /// sending just this report on press.
 pub fn danger(k: &Kit, words: impl Into<String>) -> El {
     if ASK_CAT.with(Cell::get) {
-        danger_in(k, words, |s: &mut crate::model::State, question| {
-            super::sidebar::ask_cat(s, Some(question))
-        })
+        let ask =
+            |s: &mut crate::model::State, question| super::sidebar::ask_cat(s, Some(question));
+        danger_in(k, words, super::quota::PHONE, ask)
     } else {
         validation(k, words)
     }
 }
 
-/// The same danger notice for a host whose state is not [`crate::model::State`].
+/// The same danger notice for a host whose state is not [`crate::model::State`]. Without
+/// `takes_focus` the key leaves the keyboard in the message being typed.
 pub(super) fn danger_in<S: 'static>(
     k: &Kit,
     words: impl Into<String>,
+    takes_focus: bool,
     on_ask_cat: impl Fn(&mut S, String) + 'static,
 ) -> El {
     let words = genmubot_client_core::i18n::t_server(&words.into());
@@ -451,13 +456,16 @@ pub(super) fn danger_in<S: 'static>(
         words,
     )
     .child(
-        crate::theme::Button::new(crate::theme::tr("问小猫"))
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .control_size(rune_kit::ControlSize::Mini)
-            .build(k)
-            .key("notice-ask-cat")
-            .press_scale(0.96)
-            .on_press(move |s: &mut S| on_ask_cat(s, question.clone())),
+        super::icon_key::keeps_typing(
+            crate::theme::Button::new(crate::theme::tr("问小猫"))
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Mini)
+                .build(k),
+            takes_focus,
+        )
+        .key("notice-ask-cat")
+        .press_scale(0.96)
+        .on_press(move |s: &mut S| on_ask_cat(s, question.clone())),
     )
 }
 

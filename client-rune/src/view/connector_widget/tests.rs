@@ -1381,3 +1381,73 @@ fn broken_secondary_calendar_keeps_switcher_to_return_to_primary() {
     rt.frame(0.0);
     assert_eq!(rt.state.connector_widgets.calendar_id[0], None);
 }
+
+#[test]
+fn a_failed_calendar_add_cannot_open_a_later_unrelated_widget() {
+    let mut s = State {
+        ready: true,
+        boot: json!({"connectors":[{"id":"calendar","status":"connected"}]}),
+        ..State::default()
+    };
+    // The backend disconnected between rendering the add button and dispatching the command.
+    add(&mut s, "calendar");
+    assert!(s.error.is_some());
+    assert!(s.connector_widgets.adding.is_none());
+}
+
+#[test]
+fn an_account_change_removes_only_its_own_connector_drafts() {
+    let mut s = State::default();
+    let catalog =
+        |account| json!({"connectors":[{"id":"notion","account":account,"status":"connected"}]});
+    s.boot = catalog("first");
+    notion::create(&mut s, "notion");
+    s.connector_widgets.notion.title = Some(rune::TextEdit::new("own"));
+    notion::create(&mut s, "team-notion");
+    s.connector_widgets.notion.title = Some(rune::TextEdit::new("team"));
+    changed_accounts(&mut s, &catalog("next"), false);
+    assert!(s.connector_widgets.notion_drafts.is_empty());
+    assert_eq!(
+        s.connector_widgets.notion.title.as_ref().unwrap().text,
+        "team"
+    );
+    changed_accounts(&mut s, &catalog("first"), true);
+    assert!(s.connector_widgets.notion.title.is_none());
+    assert!(s.panel.is_none());
+}
+
+#[test]
+fn notion_drafts_and_late_reads_stay_with_their_grant() {
+    let catalog = |grant: Option<&str>, verified, account| {
+        json!({"connectors":[{"id":"notion","account":account,"status":"connected",
+            "grant_id":grant, "verified_at":verified}]})
+    };
+    for original in [None, Some("first")] {
+        let mut s = State {
+            boot: catalog(original, "earlier", "2 tools"),
+            ..State::default()
+        };
+        notion::create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(rune::TextEdit::new("mine"));
+        notion::close(&mut s);
+        let path = notion_path(&s, "notion");
+        s.connector_widgets.reading.insert(path.clone());
+        s.panel_cache.insert(path.clone(), json!({"old":true}));
+        let count = if original.is_some() {
+            "3 tools"
+        } else {
+            "2 tools"
+        };
+        changed_accounts(&mut s, &catalog(original, "later", count), false);
+        notion::create(&mut s, "notion");
+        assert_eq!(
+            s.connector_widgets.notion.title.as_ref().unwrap().text,
+            "mine"
+        );
+        changed_accounts(&mut s, &catalog(Some("second"), "later", "2 tools"), false);
+        notion::create(&mut s, "notion");
+        assert_eq!(s.connector_widgets.notion.title.as_ref().unwrap().text, "");
+        answer(&mut s, path.clone(), Ok(json!({"old":true})));
+        assert!(!s.panel_cache.contains_key(&path));
+    }
+}

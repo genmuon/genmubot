@@ -29,13 +29,30 @@ pub(super) fn reset() {
     });
 }
 
-pub(crate) fn place(id: &str, rect: [f32; 4], dark: bool, font_size: f32, covered: bool) {
+#[cfg(test)]
+pub(super) fn has_slot(id: &str) -> bool {
+    SLOTS.with(|slots| slots.borrow().contains_key(id))
+}
+
+pub(super) fn has_active() -> bool {
+    SLOTS.with(|slots| {
+        slots.borrow().values().any(|slot| {
+            slot.active.is_some()
+                || slot.worker.is_some()
+                || slot.waiting.is_some()
+                || slot.look_dirty
+        })
+    })
+}
+
+pub(crate) fn place(id: &str, rect: [f32; 4], dark: bool, font_size: f32, covered: bool) -> bool {
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         let slot = slots.entry(id.into()).or_default();
         slot.covered = covered;
         slot.update_rect(rect, dark, font_size);
-    });
+        slot.active.is_none() || slot.look_dirty
+    })
 }
 
 pub(super) fn poll(
@@ -45,13 +62,14 @@ pub(super) fn poll(
     api: Option<Api>,
 ) -> bool {
     let requests = island_dock::requests(state);
+    let window_on_screen = window
+        .as_ref()
+        .is_some_and(crate::desktop::window_on_screen);
     let window_hidden = !window
         .as_ref()
         .is_some_and(crate::desktop::window_not_minimized);
-    let covered = !window
-        .as_ref()
-        .is_some_and(crate::desktop::window_on_screen)
-        || crate::view::content::mail_covered(state);
+    let window_occluded = !window_on_screen && !window_hidden;
+    let covered = !window_on_screen || crate::view::content::mail_covered(state);
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         for slot in slots.values_mut() {
@@ -76,7 +94,7 @@ pub(super) fn poll(
                 .as_ref()
                 .is_none_or(|win| win.with_raw_handle(|_| ()).is_err())
         {
-            if !slots.is_empty() {
+            if !slots.is_empty() || (!requests.is_empty() && window.is_some()) {
                 tx.wake_after(Duration::from_millis(100));
             }
             return false;
@@ -85,13 +103,12 @@ pub(super) fn poll(
         let now = Instant::now();
         let mut changed = false;
         for (id, request) in requests {
-            let Some(slot) = slots.get_mut(&id) else {
-                continue;
-            };
+            let slot = slots.entry(id.clone()).or_default();
             slot.window = window.clone();
             slot.api = api.clone();
             let mut feedback = state.island_dock.feedback.remove(&id).unwrap_or_default();
             slot.window_hidden = window_hidden;
+            slot.window_occluded = window_occluded;
             slot.covered = covered;
             changed |= slot.poll_request(state, request.clone(), &mut feedback);
             if slot.covered {
@@ -194,6 +211,55 @@ mod tests {
         poll(&mut state, &mut Tx::default(), None, None);
         assert_eq!(generation.load(Ordering::Acquire), 1);
         assert!(SLOTS.with(|slots| slots.borrow().is_empty()));
+        new_window();
+    }
+
+    #[test]
+    fn place_signals_poll_needed_until_surface_is_active_and_poll_wakes_for_pending_window() {
+        use crate::mail_operations::{Letter, MailStatus, Mailbox};
+        new_window();
+        assert!(place(
+            "mail-1",
+            [10.0, 60.0, 300.0, 180.0],
+            false,
+            14.0,
+            false
+        ));
+
+        new_window();
+        let mut state = State {
+            ready: true,
+            panel: Some(crate::view::mail::CARD.into()),
+            islands: vec![json!({"id":"mail-1","kind":"mail","name":"Inbox"})],
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        state.backend_session = Some(7);
+        state.mail.activate(Some("mail-1".into()));
+        state.mail.card = Some("mail-1".into());
+        state.mail.boxes.insert(
+            "mail-1".into(),
+            Mailbox {
+                status: Some(MailStatus {
+                    address: Some("owner@example.invalid".into()),
+                    ..Default::default()
+                }),
+                letter: Some(Letter {
+                    id: "1".into(),
+                    html: true,
+                    ..Default::default()
+                }),
+                ..Mailbox::default()
+            },
+        );
+        state.island_dock.layout.columns = vec![vec!["mail-1".into()]];
+        let mut tx = Tx::default();
+        poll(&mut state, &mut tx, Some(WindowHandle::new("card-1")), None);
+        if crate::view::mail::PAGES {
+            assert_eq!(tx.wakes, [Duration::from_millis(100)]);
+        } else {
+            assert!(tx.wakes.is_empty());
+        }
         new_window();
     }
 }

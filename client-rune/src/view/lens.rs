@@ -369,7 +369,10 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
     } else {
         crate::theme::raised_on(
             k,
-            glass.border(0.7, k.c.text_accent.alpha(0.28)),
+            glass.border(
+                0.7,
+                crate::theme::accent_line(k, k.c.text_accent.alpha(0.28)),
+            ),
             crate::theme::face_fill(k).alpha(0.15),
         )
     };

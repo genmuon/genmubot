@@ -941,6 +941,7 @@ impl Popup {
 }
 
 fn view(pick: &Pick, cx: &mut Cx<Pick>) -> El {
+    crate::theme::observe(&pick.view, cx);
     let k = crate::theme::with_system(&pick.view, cx.system_dark());
     let mut items: Vec<El> = crate::view::selection_bar::buttons_in::<Pick>(&pick.view, &k)
         .into_iter()
@@ -998,6 +999,7 @@ fn shell(bar: Option<El>) -> El {
 }
 
 fn popup_view(popup: &Popup, cx: &mut Cx<Popup>) -> El {
+    crate::theme::observe(&popup.view, cx);
     let k = crate::theme::with_system(&popup.view, cx.system_dark());
     let Some(card) = &popup.card else {
         return rune::row();
@@ -1382,6 +1384,28 @@ mod tests {
             );
         } else {
             assert_eq!(bar.fill, crate::theme::sheet(&rt.state.view, &k));
+        }
+        rt.set_system_reduced_transparency(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("selection-bar"))
+            .unwrap();
+        assert_eq!(bar.fill, crate::theme::sheet(&rt.state.view, &k));
+    }
+
+    #[test]
+    fn the_ask_popup_follows_the_systems_transparency_setting() {
+        let mut popup = Popup::empty();
+        popup.open_card(1, "b".into(), "selection".into(), None);
+        let mut rt = rune::Runtime::new(popup, popup_view, CARD, rune::Env::new(false, 1.0));
+        for on in [true, false] {
+            rt.set_system_reduced_transparency(on);
+            rt.frame(0.0);
+            assert_eq!(crate::theme::system_opaque(&rt.state.view), on);
         }
     }
 

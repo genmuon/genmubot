@@ -373,16 +373,76 @@ pub(super) fn fit_new(frame: &mut Frame, point: (f32, f32)) {
     let Some(d) = display_at(&displays, point) else {
         return;
     };
-    let ((left, top), (width, height)) = d.work_area();
     let pixel = |n: f32| (n * d.scale as f32).round() as i32;
-    let (w, h) = Mode::Full.size();
-    frame.size = ((pixel(w) as u32).min(width), (pixel(h) as u32).min(height));
-    frame.scale = d.scale;
     let origin = (
         pixel(point.0 / unit(d.scale) - 24.),
         pixel(point.1 / unit(d.scale) - 24.),
     );
-    frame.position = fit(origin, frame.size, (left, top), (width, height));
+    *frame = full_at(origin, d.scale, d.work_area());
+}
+
+fn full_at(at: (i32, i32), scale: f64, (origin, area): ((i32, i32), (u32, u32))) -> Frame {
+    let pixel = |n: f32| (f64::from(n) * scale).round() as u32;
+    let (w, h) = Mode::Full.size();
+    let size = (pixel(w).min(area.0), pixel(h).min(area.1));
+    Frame {
+        position: fit(at, size, origin, area),
+        size,
+        scale,
+    }
+}
+
+/// Beside the main window, where its screen has more room, and a step below the widgets
+/// already there, so that their titles stay in view. A widget that has a place keeps it.
+pub(super) fn fit_beside(s: &mut State, id: &str, main: Option<WindowPlacement>) {
+    let Some((main, (origin, area))) = main.and_then(|p| Some((p, p.work_area?))) else {
+        return;
+    };
+    let pixel = |n: f32| (f64::from(n) * main.scale).round() as i32;
+    let end = |position: (i32, i32), size: (u32, u32)| position.0 + size.0 as i32;
+    // Titles follow the zoom, folded widgets do not.
+    let step = pixel(ISLAND * crate::theme::zoom(s).max(1.));
+    let (left, top) = main.content_position;
+    let right = end(main.content_position, main.content_size);
+    // Equal room goes to the left. The chat is on the right.
+    let (x, inward) = if end(origin, area) - right > left - origin.0 {
+        (right + pixel(GAP), -step)
+    } else {
+        (left - pixel(GAP + Mode::Full.size().0), step)
+    };
+    let mut frame = full_at((x, top), main.scale, (origin, area));
+    let last = origin.1 + (area.1 - frame.size.1) as i32;
+    let others = s
+        .island_dock
+        .windows
+        .values()
+        .filter_map(WidgetWindow::placement)
+        .collect::<Vec<_>>();
+    // Every form keeps its top right corner, so the right edges tell who shares a column.
+    // Elsewhere a title is covered if less than a step of it shows on either side.
+    let covers_a_title = |f: Frame| {
+        others.iter().any(|p| {
+            let below = p.position.1 - f.position.1;
+            let left = f.position.0 - p.position.0;
+            let right = end(p.position, p.content_size) - end(f.position, f.size);
+            (right.abs() < step || left.max(right) < step)
+                && below > -step
+                && below < f.size.1 as i32
+        })
+    };
+    while covers_a_title(frame) {
+        let mut next = (frame.position.0, frame.position.1 + step);
+        if next.1 > last {
+            next = (next.0 + inward, origin.1);
+        }
+        // Known limit: on a screen full of titles, further widgets share the last place.
+        if fit(next, frame.size, origin, area) != next {
+            break;
+        }
+        frame.position = next;
+    }
+    let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
+    entry.frame.get_or_insert(frame);
 }
 
 #[cfg(test)]

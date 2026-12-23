@@ -248,7 +248,7 @@ impl Hub {
             .get("scope")
             .is_some_and(|g| g.split(' ').any(|s| s == c.scope))
         {
-            return Err("到设置的连接器里重新连接 Gmail，授权时勾上全部邮件权限".into());
+            return Err("到「市场」→「应用」里重新连接 Gmail，授权时勾上全部邮件权限".into());
         }
         self.token(a, c).await
     }
@@ -508,6 +508,11 @@ impl Hub {
                 return Ok(false);
             }
             token_fields(&mut e.fields, granted, token);
+            // A new Notion grant can represent another workspace with the same tools.
+            if vault == "notion" && expected.is_none() {
+                e.fields
+                    .insert("grant_id".into(), uuid::Uuid::new_v4().to_string());
+            }
             Ok(true)
         })?;
         if !kept {

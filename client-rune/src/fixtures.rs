@@ -3735,6 +3735,7 @@ pub fn space_page_notes(s: &mut State) {
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub fn window(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
     use view::selection_bar;
+    crate::theme::observe(s, cx);
     if let Some(aside) = &s.aside {
         let k = crate::theme::with_system(s, cx.system_dark());
         // Not asked yet: the bar itself, in a window the size of its own.
@@ -4092,6 +4093,39 @@ mod localization_tests {
     impl Drop for LanguageGuard {
         fn drop(&mut self) {
             genmubot_client_core::i18n::set_language("zh");
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn mailbox_actions_fit_the_dialog_at_maximum_text_size() {
+        use crate::mail_operations::Confirmation;
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..Default::default()
+            };
+            mail_inbox(&mut s);
+            s.ui_size = 80.;
+            s.font_size = 18.;
+            s.mail.confirmation = Some(Confirmation::DiscardDraft("fixture-mail".into()));
+            let mut rt = Runtime::new(s, window, (320., 720.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [left, top, width, height] = rt.presented("mail-confirmation").expect(lang).0;
+            for key in ["mail-confirm-cancel", "mail-confirm-accept"] {
+                let [x, y, w, h] = rt.presented(key).expect(key).0;
+                assert!(
+                    x >= left
+                        && y >= top
+                        && x + w <= left + width + 1.
+                        && y + h <= top + height + 1.,
+                    "{lang} {key} [{x}, {y}, {w}, {h}] in [{left}, {top}, {width}, {height}]"
+                );
+            }
         }
     }
 

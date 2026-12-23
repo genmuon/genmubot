@@ -405,7 +405,7 @@ fn memory_history_drawer(
                             )),
                         });
                     })
-                    .build(k)
+                    .build_beside_chat(s, k)
                     .key(format!("memory-restore-{id}"))
             }));
         let mut item = col()
@@ -1384,7 +1384,7 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
                 ed.ask = None;
             }
         })
-        .build(k)
+        .build_beside_chat(s, k)
         .key("page-ask-drop");
     let muted = |words: String| text(words).font(font(k, 13.0, 400.0)).color(k.c.text_muted);
     match &ask.said {
@@ -1439,7 +1439,7 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
             let go = button("开始修改", true)
                 .disabled(!s.ready || ask.edit.text.trim().is_empty())
                 .on_press(move |s: &mut State| send_ask(s, &go_path))
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("page-ask-go");
             card.child(
                 row()
@@ -1470,7 +1470,7 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
             let take = path.to_owned();
             let accept = button("接受", true)
                 .on_press(move |s: &mut State| accept(s, &take))
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("page-ask-accept");
             card.child(crate::view::parts::dialog_scroll(
                 k,
@@ -1610,7 +1610,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
                         s.dispatch(action);
                     }
                 })
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("space-changed-look"),
         );
     }
@@ -1708,7 +1708,7 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
             .h(14.0)
             .radius(radius::PILL)
             .fill(if selected {
-                k.c.bg_accent
+                crate::theme::accent_line(k, k.c.bg_accent)
             } else {
                 Color::TRANSPARENT
             })
@@ -1980,7 +1980,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     rune_kit::ButtonVariant::Ghost
                 })
                 .on_press(toggle)
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("memory-history-toggle")
         };
         top = top.child(history);
@@ -2014,13 +2014,16 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 .control_size(rune_kit::ControlSize::Small)
                 .variant(rune_kit::ButtonVariant::Ghost)
                 .on_press_tx(copy)
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("page-copy")
         };
         top = top.child(button);
     }
     if let Some(ed) = editor {
-        top = top.children(notes::toggle(k, path, ed, writable));
+        top = top.children(
+            notes::toggle(k, path, ed, writable)
+                .map(|key| crate::view::conversation::goes_on_typing(s, key)),
+        );
     }
     if !writable || mem_scope.is_some() || show_copy || editor.is_some() {
         page = page.child(top).child(crate::theme::hairline(k));
@@ -2191,7 +2194,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         let bar = if let Some(peer) = here.first() {
             peer.2
         } else if is_editing {
-            k.c.bg_accent
+            crate::theme::accent_line(k, k.c.bg_accent)
         } else {
             Color::TRANSPARENT
         };
@@ -2205,7 +2208,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             el().w(2.5)
                 .self_stretch()
                 .radius(radius::XS)
-                .fill(k.c.bg_accent.alpha(0.45))
+                .fill(crate::theme::accent_line(k, k.c.bg_accent.alpha(0.45)))
                 .group_opacity(0.0, 1.0)
                 .a11y_hidden()
         } else {

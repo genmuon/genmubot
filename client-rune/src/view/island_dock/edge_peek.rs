@@ -208,6 +208,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
+    crate::theme::observe(s, cx);
     let k = crate::theme::with_system_unscaled(s, cx.system_dark());
     let id = p.id.clone();
     card(s, &k, &id, p.rows > 0).on_hover_change(|s: &mut State, inside, tx| {

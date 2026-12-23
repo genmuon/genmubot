@@ -232,6 +232,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
                 .role("button")
                 .expanded(opened)
                 .focusable(true)
+                .preserve_focus_on_press(super::conversation::typing(s, super::quota::PHONE))
                 .hover(crate::theme::hover_fill(k))
                 .focus_halo(k, crate::theme::radius::PILL)
                 .child(disclosure_chevron(k, opened))
@@ -292,6 +293,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
         .label(&title)
         .expanded(opened)
         .focusable(true)
+        .preserve_focus_on_press(super::conversation::typing(s, super::quota::PHONE))
         .min_h(24.0)
         .px(6.0)
         .gap(6.0)
@@ -908,7 +910,7 @@ fn finished_work_note(m: &Value, k: &Kit) -> Option<El> {
                     .color(k.c.text_muted),
             )
             .child(
-                row()
+                super::icon_key::keeps_typing(row(), super::quota::PHONE)
                     .key(format!("bubble-activity-{task}"))
                     .role("button")
                     .label(tr("任务过程"))
@@ -1200,7 +1202,7 @@ pub(super) fn message_row_indexed(
             // In a group it is a member's reply, not the owner's message, that is asked for again.
             let room = bot.is_some_and(|bot| bot["members"].is_array());
             let task_id = task.clone();
-            button_off(
+            let key = button_off(
                 format!("retry-{task}"),
                 if m["end_continue"] == true && !room {
                     tr("继续")
@@ -1216,7 +1218,8 @@ pub(super) fn message_row_indexed(
                         Action::Retry(task_id.clone())
                     })
                 },
-            )
+            );
+            super::icon_key::keeps_typing(key, super::quota::PHONE)
         });
         let setup_models = if user {
             None
@@ -1250,7 +1253,7 @@ pub(super) fn message_row_indexed(
     } else if m["retryable"] == true {
         // A reply someone stopped: Continue sends its message again, as a resend of this turn.
         let task = m["task_id"].as_str().unwrap_or("").to_owned();
-        content = content.child(
+        content = content.child(super::icon_key::keeps_typing(
             button_off(
                 format!("retry-{task}"),
                 tr("继续"),
@@ -1259,7 +1262,8 @@ pub(super) fn message_row_indexed(
                 move |s| s.dispatch(Action::Retry(task.clone())),
             )
             .self_start(),
-        );
+            super::quota::PHONE,
+        ));
     }
     if role == "assistant"
         && m["notice"] != true
@@ -1451,7 +1455,7 @@ pub(super) fn message_row_indexed(
                 .child(text(emoji).font(font(k, 14.0, 400.0)));
             if mine {
                 let emoji = emoji.to_owned();
-                pill = pill
+                pill = super::icon_key::keeps_typing(pill, super::quota::PHONE)
                     .key(format!("reaction-remove-{id}"))
                     .role("button")
                     .label(format!("{} {emoji}", tr("移除")))
@@ -1505,7 +1509,7 @@ pub(super) fn message_row_indexed(
                         .a11y_hidden(),
                 );
             if writable {
-                mark = mark
+                mark = super::icon_key::keeps_typing(mark, super::quota::PHONE)
                     .role("button")
                     .label(tr("取消收藏"))
                     .focusable(!off)
@@ -1925,7 +1929,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
         // In the chat a picture is just the picture.
         let [w, h] = image.size().unwrap_or([320, 320]).map(|v| v.max(1) as f32);
         let fit = (most / w).min(most / h).min(1.0);
-        return el()
+        return super::icon_key::keeps_typing(el(), super::quota::PHONE)
             .key(format!("file-picture-{id}"))
             .role("button")
             .label(format!("{} {name}", tr("打开")))
@@ -2039,7 +2043,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El {
     let clay = crate::theme::is_clay(k);
     let anchor = key.clone();
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(tr(label))
@@ -2196,7 +2200,7 @@ fn unread_divider_row(s: &State) -> Option<usize> {
 }
 
 fn unread_divider(k: &Kit) -> El {
-    let line_color = k.c.bg_accent.alpha(0.35);
+    let line_color = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.35));
     row()
         .key("unread-divider")
         .w_full()
@@ -2209,7 +2213,7 @@ fn unread_divider(k: &Kit) -> El {
                 .py(2.0)
                 .radius(crate::theme::radius::PILL)
                 .fill(crate::theme::accent_wash(k, crate::theme::raised_fill(k)))
-                .border(0.5, k.c.bg_accent.alpha(0.35))
+                .border(0.5, line_color)
                 .child(
                     text(tr("以下为新消息"))
                         .font(font(k, 12.0, 500.0).lh(line(k, 16.0)))
@@ -2220,7 +2224,9 @@ fn unread_divider(k: &Kit) -> El {
 }
 
 fn edit_turn(s: &mut State, task: &str) {
+    let typing = super::conversation::typing(s, super::quota::PHONE);
     s.begin_edit_turn(task);
+    s.composer.focused |= typing;
 }
 
 fn deletable(message: &Value) -> Option<(&str, Option<&str>)> {
@@ -2576,7 +2582,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
         .child(
             el().size(2.0, 32.0)
                 .radius(crate::theme::radius::PILL)
-                .fill(k.c.bg_accent)
+                .fill(crate::theme::accent_line(k, k.c.bg_accent))
                 .a11y_hidden(),
         )
         .child(
@@ -2769,13 +2775,22 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 } else {
                     prompt_view
                 };
-                let mut field = col()
-                    .min_w(s.widgets.reply_room.get().clamp(0., 320.))
-                    .gap(6.0)
-                    .child(heading);
+                let answer = format!("question-reply-{id}");
+                if count > 1 && !super::quota::PHONE {
+                    // Takes no room. The focus moves on with the question, not to the key that
+                    // skips them all.
+                    body.push(
+                        el().key(format!("question-turn-{id}-{index}"))
+                            .absolute(0.0, 0.0)
+                            .size(0.0, 0.0)
+                            .focus_return(answer.clone()),
+                    );
+                }
+                let mut field = col().key(answer).gap(6.0);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
                         .multiple(multiple)
+                        .keeps_focus(super::conversation::typing(s, super::quota::PHONE))
                         .disabled(!s.ready || s.busy);
                 let mut has_options = false;
                 for (option_index, option) in q
@@ -2891,7 +2906,13 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .key(format!("question-answer-{id}-{index}")),
                     );
                 }
-                body.push(field);
+                body.push(
+                    col()
+                        .min_w(s.widgets.reply_room.get().clamp(0., 320.))
+                        .gap(6.0)
+                        .child(heading)
+                        .child(field),
+                );
             }
             let skip_id = id.clone();
             let skip_hash = payload_hash.clone();
@@ -3026,8 +3047,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         }
     }
     if question {
-        return col()
-            .key(format!("action-{id}"))
+        let key = format!("action-{id}");
+        return super::action_card::keep_focus(col(), &key, pending, k)
+            .key(key)
             .w_full()
             .min_w(0.0)
             .gap(if terminal_card_view { 10.0 } else { 8.0 })
@@ -3039,7 +3061,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .center_y()
                     .justify_end()
                     .flex_wrap()
-                    .children(footer),
+                    .children(footer.into_iter().map(|key| {
+                        super::conversation::goes_on_typing(s, key.preserve_focus_on_press(false))
+                    })),
             );
     }
     let card = ActionCard {
@@ -3089,6 +3113,8 @@ pub(super) fn waiting_card(s: &State, action: &Value, from: Option<&str>, k: &Ki
         footer,
     }
     .build(k)
+    // This page has no message box to go to.
+    .focus_return("tab-bots")
 }
 
 fn answer_parts(s: &State, id: &str, hash: &str, questions: &[Value]) -> Vec<String> {
@@ -3557,7 +3583,7 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
 }
 
 fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(tr("问小猫"))

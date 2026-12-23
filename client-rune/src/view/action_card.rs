@@ -81,13 +81,32 @@ pub(crate) struct ActionCard {
     pub footer: Vec<El>,
 }
 
+/// Once a card is answered, also from another device, the focus stays with it and does not pass to
+/// the keys of the next one.
+pub(crate) fn keep_focus(card: El, key: &str, pending: bool, k: &Kit) -> El {
+    if pending {
+        // Takes no room, and hands the focus to the card when it goes. Nowhere else: a card that
+        // scrolls out of view loses it too, and keeps the words being typed in it.
+        return card.child(
+            el().key("unanswered")
+                .absolute(0.0, 0.0)
+                .size(0.0, 0.0)
+                .focus_return(key),
+        );
+    }
+    card.focusable(!super::quota::PHONE)
+        .tab_index(-1)
+        .keyboard_focus_only()
+        .focus_halo(k, crate::theme::radius::MD)
+}
+
 impl ActionCard {
     pub(crate) fn build(self, k: &Kit) -> El {
         let mut copy = col().grow(1.0).min_w(0.0).child(self.title);
         if let Some(detail) = self.detail {
             copy = copy.child(detail);
         }
-        let mut card = crate::theme::card(k)
+        let mut card = keep_focus(crate::theme::card(k), &self.key, self.pending, k)
             .key(self.key)
             .min_w(0.0)
             // A card like every card.
@@ -110,7 +129,7 @@ impl ActionCard {
             } else {
                 k.c.bg_accent.alpha(0.46)
             };
-            card = card.outline(1.5, 0.0, ring);
+            card = card.outline(1.5, 0.0, crate::theme::accent_line(k, ring));
         }
         if !self.body.is_empty() {
             card = card.child(

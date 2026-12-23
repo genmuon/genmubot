@@ -158,7 +158,8 @@ pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
                     choose,
                 )
             });
-            crate::view::icon_key::say_name(tab.help(label.clone()), label)
+            let tab = crate::view::icon_key::say_name(tab.help(label.clone()), label);
+            crate::view::conversation::goes_on_typing(s, tab)
         } else if h.is_main() {
             tabs::named(
                 s,
@@ -206,7 +207,8 @@ fn choice<H: Host>(
     choose: impl Fn(&mut State) + Copy + Send + 'static,
 ) -> El {
     if host.is_main() {
-        crate::view::tabs::choice_on(k, strip, key, name, selected, false, choose)
+        let tab = crate::view::tabs::choice_on(k, strip, key, name, selected, false, choose);
+        crate::view::conversation::goes_on_typing(host.usage_state(), tab)
     } else {
         crate::view::tabs::choice_in(k, strip, key, name, selected, false, move |h: &mut H| {
             h.on_main(choose)
@@ -278,7 +280,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
                     .child(text(label).font(style).color(ink).max_lines(1).truncate())
                     .children(arrows.then(|| rune::icon(&icons::REPEAT, 14.0).color(ink)))
             })
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-unit")
             .label(name)
             .help(target)
@@ -447,7 +449,7 @@ fn report<H: Host>(
     }
     body = body.children(controls);
     if let Some(error) = &s.usage.error {
-        body = body.child(failed::<H>("usage-error", error, k, |s| {
+        body = body.child(failed::<H>(s, "usage-error", error, k, |s| {
             s.read_usage_report(s.usage.days)
         }));
     }
@@ -506,7 +508,7 @@ fn report<H: Host>(
 }
 
 /// A read that failed, and its key to read again.
-fn failed<H: Host>(key: &str, error: &str, k: &Kit, retry: fn(&mut State)) -> El {
+fn failed<H: Host>(s: &State, key: &str, error: &str, k: &Kit, retry: fn(&mut State)) -> El {
     row()
         .key(key)
         .role("alert")
@@ -527,7 +529,7 @@ fn failed<H: Host>(key: &str, error: &str, k: &Kit, retry: fn(&mut State)) -> El
         .child(
             crate::theme::Button::new(tr("重新读取"))
                 .control_size(ControlSize::Small)
-                .build(k)
+                .build_beside_chat(s, k)
                 .key(format!("{key}-retry"))
                 .on_press(move |h: &mut H| h.on_main(retry))
                 .press_scale(0.96),
@@ -944,7 +946,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Mini)
             .disabled(s.usage.budget_busy)
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-budget-edit")
             .on_press(move |h: &mut H| {
                 let d = init_daily.clone();
@@ -1103,7 +1105,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .disabled(s.usage.budget_busy || s.busy)
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-budget-save")
             .on_press(|h: &mut H| {
                 h.on_main(|s| {
@@ -1150,7 +1152,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(s.usage.budget_busy)
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-budget-cancel")
             .on_press(|h: &mut H| {
                 h.on_main(|s| {
@@ -1256,7 +1258,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
         } else {
             format!("usage-today-{}", rows[2]["id"].as_str()?)
         };
-        let button = row()
+        let button = crate::view::conversation::goes_on_typing(s, row())
             .key("usage-today-toggle")
             .px(10.0)
             .py(6.0)
@@ -1594,7 +1596,7 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     let mut page = col().key("usage-storage").w_full().gap(20.0);
     // A scan that failed, or ran past its time, says so over the last figures it had, if any.
     if let Some(error) = &s.usage.storage_error {
-        page = page.child(failed::<H>("usage-storage-error", error, k, |s| {
+        page = page.child(failed::<H>(s, "usage-storage-error", error, k, |s| {
             s.show_usage_storage(true)
         }));
     }

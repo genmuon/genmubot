@@ -270,6 +270,15 @@ impl Drop for Bridge {
 pub(crate) struct UiApply(Option<crate::hooks::UiApplyFn>);
 
 impl UiApply {
+    pub(crate) fn connector_added(session: u32, kind: String) -> Self {
+        Self::for_session(session, move |s| {
+            s.connector_widgets.adding = Some(kind);
+            // The list may have arrived before this acknowledgment.
+            crate::view::island_dock::sync(s);
+            true
+        })
+    }
+
     pub(crate) fn noop() -> Self {
         Self(None)
     }
@@ -1116,6 +1125,12 @@ impl MutationJob {
                 // The ordinary bot snapshot carries the latest plan. Do not race a newer
                 // task update by copying a possibly stale action response over it.
                 Self::mutate_apply(action, |_| UiApply::noop()).surfaces_error()
+            }
+            Action::CreateConnectorIsland(kind) => {
+                Self::mutate_apply(Action::CreateConnectorIsland(kind.clone()), move |_| {
+                    UiApply::connector_added(session, kind)
+                })
+                .surfaces_error()
             }
             Action::ClearIsland(id) => {
                 let cleared_id = id.clone();
@@ -2708,6 +2723,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 if bridge.preferences_loaded {
                     value["desktopWidgets"] = current["desktopWidgets"].clone();
+                    value["shelfPreferences"] = current["shelfPreferences"].clone();
                 }
             }
             bridge.workbench = Some(workbench);
@@ -3006,6 +3022,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .pending_operations
         .values()
         .any(|pending| matches!(pending, PendingOperation::Blocking));
+    // After the page and the changes have settled, as nothing may wake another poll.
+    crate::view::panels::connections::add_widget(state);
     state.with_runtime(|rt, s| rt.before_drain_actions(s));
     for action in std::mem::take(&mut state.actions) {
         let (expected, action) = match action {
@@ -3123,9 +3141,13 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Action::NewThread => {
+                // Whoever types in the message box goes on in the new conversation. So does a
+                // pointer that chose one: it marks the box even in an archived chat, which has none.
+                let typing = !crate::view::quota::PHONE && state.composer.focused;
                 if let Err(error) = state.new_thread() {
                     state.error = Some(error.into());
                 }
+                state.composer.focused |= typing;
                 changed = true;
             }
             Action::Send {
@@ -3801,7 +3823,8 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
     for effect in std::mem::take(&mut state.mail.effects) {
         match effect {
             MailEffect::Islands(islands) => {
-                crate::view::connector_widget::replace_islands(state, islands)
+                crate::view::connector_widget::replace_islands(state, islands);
+                crate::view::island_dock::sync(state);
             }
             MailEffect::OpenMailbox(id) => crate::view::island_dock::open_mail(state, &id),
             MailEffect::Opened(island) => {
@@ -4669,10 +4692,14 @@ fn apply_snapshot(
             )
         });
     }
+    crate::view::connector_widget::changed_accounts(state, &boot, team_access_changed);
     let team_changed = state.boot["team"] != boot["team"];
     state.boot = boot;
     pictured(state);
-    if state.team().is_none() {
+    // An account without a company has Market too, and new lists are no reason to close it.
+    if state.team().is_none()
+        && (team_changed || !crate::view::stage::shows(state, crate::view::stage::MARKET))
+    {
         crate::view::stage::close(state);
     }
     state.with_runtime(|rt, s| {
@@ -5305,7 +5332,7 @@ pub(crate) fn apply_prepared_chat(
             }
         }
     }) {
-        state.queue_editor = None;
+        crate::view::conversation::close_queue_editor(state);
     }
     // Compare messages from the tail so streaming updates detect the modified last message
     // in O(1) instead of deep-comparing hundreds of settled historical messages first.
@@ -5753,6 +5780,9 @@ fn apply_panel_default(
             }
             if path == crate::view::panels::storage::BACKUPS {
                 state.backup_error = None;
+            }
+            if path == crate::view::panels::connections::TEAM {
+                crate::view::connector_widget::catalog_changed(state, true, &value);
             }
             state.panel_cache.insert(path.to_owned(), value);
             if path == "/computers"
@@ -6666,13 +6696,12 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         state.clear_messages();
         state.threads.clear();
     }
-    state.composer = TextEdit::new(
-        state
-            .drafts
-            .get(&state.draft_key())
-            .cloned()
-            .unwrap_or_default(),
-    );
+    let draft = state.drafts.get(&state.draft_key());
+    let draft = draft.map_or("", String::as_str);
+    // After a reconnect the draft goes on as it stands, with its caret and the keyboard.
+    if state.composer.text != draft {
+        state.composer = TextEdit::new(draft);
+    }
     true
 }
 

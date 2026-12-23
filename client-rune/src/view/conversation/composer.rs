@@ -108,7 +108,7 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
                 )
-                .child(
+                .child(super::icon_key::keeps_typing(
                     crate::theme::Button::new(tr("停止"))
                         .variant(rune_kit::ButtonVariant::Ghost)
                         .control_size(rune_kit::ControlSize::Small)
@@ -116,7 +116,8 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                         .on_press(move |s| s.dispatch(Action::Stop(task.clone())))
                         .build(k)
                         .key(format!("background-stop-{}", run.task_id)),
-                ),
+                    super::quota::PHONE,
+                )),
         );
     }
     Some(list)
@@ -231,6 +232,24 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
     });
 }
 
+/// Escape first closes what a press opened over the chat without taking the keyboard.
+pub(in crate::view) fn close_over_chat(s: &mut State) -> bool {
+    !super::quota::PHONE
+        && !super::popout::covers_main(s)
+        && (super::island_dock::glance::escape(s)
+            || !super::island_dock::narrow(s)
+                && !super::coordination::workspace_visible(s)
+                && super::chat_side::escape_overlay(s))
+}
+
+/// Whoever typed in the editor of a queued message goes on in the message box, not on the key that
+/// withdraws the message.
+pub(crate) fn close_queue_editor(s: &mut State) -> Option<crate::model::QueueEditor> {
+    let edit = s.queue_editor.take()?;
+    s.composer.focused |= edit.text.focused && !super::quota::PHONE;
+    Some(edit)
+}
+
 pub(super) fn save_queue_editor(s: &mut State) -> bool {
     if !s.ready || s.busy || s.chat_loading {
         return false;
@@ -266,6 +285,38 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
         resume: false,
     });
     true
+}
+
+/// Whether the message box has the keyboard, or the queued message being edited above it. A phone
+/// folds its keyboard for a press, and nothing but the message box brings it up again. An archived
+/// chat has no message box, nor has a group chat without a commander.
+pub(crate) fn typing(s: &State, phone: bool) -> bool {
+    let queued = s.queue_editor.as_ref().is_some_and(|q| q.text.focused);
+    !phone
+        && s.popouts.width.get().is_none()
+        && (s.composer.focused || queued)
+        && !archived(s)
+        && (!s.is_room_selected() || s.collaborating())
+}
+
+/// Pressing this leaves the keyboard in a message being typed, and in no other field.
+pub(crate) fn goes_on_typing(s: &State, key: El) -> El {
+    if typing(s, super::quota::PHONE) {
+        super::icon_key::keeps_typing(key, super::quota::PHONE)
+    } else {
+        key
+    }
+}
+
+/// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its
+/// draft.
+pub(in crate::view) fn type_next(s: &mut State, tx: &rune::Tx) {
+    s.composer.focused |= by_pointer(tx, super::quota::PHONE);
+}
+
+/// A chat chosen with a key leaves the focus in its list, and a phone keeps its keyboard folded.
+pub(super) fn by_pointer(tx: &rune::Tx, phone: bool) -> bool {
+    !phone && tx.press_point().is_some()
 }
 
 pub(in crate::view) fn start_new_thread_shortcut(s: &mut State) -> bool {
@@ -500,7 +551,9 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         );
         list = list.child(
             queue_row(task, label)
-                .children(promote.map(|button| button.h(size)))
+                .children(promote.map(|button| {
+                    super::icon_key::keeps_typing(button.h(size), super::quota::PHONE)
+                }))
                 .child(edit)
                 .child(cancel),
         );
@@ -606,7 +659,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     return false;
                 }
                 if event.key == rune::Key::Escape {
-                    s.queue_editor = None;
+                    close_queue_editor(s);
                     return true;
                 }
                 if event.key == rune::Key::Enter {
@@ -623,8 +676,14 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 }
                 false
             });
+        // The list above it comes and goes.
+        let mut editor = col().key("queue-editor");
+        if !super::quota::PHONE {
+            // Its keys go away with it, and the next one withdraws the message.
+            editor = editor.focus_return("composer-input");
+        }
         queue = queue.child(
-            col()
+            editor
                 .gap(6.0)
                 .padding(8.0)
                 .radius(crate::theme::radius::MD)
@@ -639,15 +698,18 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     row()
                         .gap(8.0)
                         .child(el().grow(1.0))
-                        .child(
+                        .child(super::icon_key::keeps_typing(
                             crate::theme::Button::new(tr("取消"))
                                 .variant(rune_kit::ButtonVariant::Ghost)
                                 .control_size(rune_kit::ControlSize::Small)
-                                .on_press(|s| s.queue_editor = None)
+                                .on_press(|s| {
+                                    close_queue_editor(s);
+                                })
                                 .build(k)
                                 .key("queue-edit-dismiss"),
-                        )
-                        .child(
+                            super::quota::PHONE,
+                        ))
+                        .child(super::icon_key::keeps_typing(
                             crate::theme::Button::new(if changed {
                                 tr("加入草稿")
                             } else {
@@ -658,7 +720,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                             .disabled(disabled || !valid)
                             .on_press(move |s| {
                                 if changed {
-                                    if let Some(edit) = s.queue_editor.take() {
+                                    if let Some(edit) = close_queue_editor(s) {
                                         let end = s.composer.text.len();
                                         s.composer.anchor = end;
                                         s.composer.focus = end;
@@ -672,7 +734,8 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                             })
                             .build(k)
                             .key("queue-edit-save"),
-                        ),
+                            super::quota::PHONE,
+                        )),
                 ),
         );
     }
@@ -723,6 +786,7 @@ pub(super) fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
         .role("separator")
         .label(tr("调整输入框高度"))
         .focusable(true)
+        .preserve_focus_on_press(typing(s, super::quota::PHONE))
         .focus_halo(k, crate::theme::radius::XS)
         .range_value(
             f64::from(size(rendered)),
@@ -886,7 +950,8 @@ pub(super) fn composer(
         .color(k.c.text_base)
         .placeholder(placeholder, k.c.text_faint)
         .caret(k.c.text_base, k.selection())
-        .disabled(!enabled)
+        // Without a connection the words stay here: only sending waits for it.
+        .disabled(s.selected.is_none() || s.snapshot_preview || s.long_send_active())
         .on_edit(|s: &mut State| &mut s.composer)
         .on_input_change(|s: &mut State, _| {
             s.composer_drag_scroll.note_key_or_edit();
@@ -936,6 +1001,9 @@ pub(super) fn composer(
                     return true;
                 }
             }
+            if event.key == rune::Key::Escape && close_over_chat(s) {
+                return true;
+            }
             // Escape lets go of the message being answered, or cancels editing the latest turn.
             if event.key == rune::Key::Escape {
                 if s.selected_references().reply.is_some() {
@@ -944,6 +1012,7 @@ pub(super) fn composer(
                 }
                 if s.editing_current_turn() {
                     s.cancel_edit_turn();
+                    s.composer.focused = true;
                     return true;
                 }
             }
@@ -1236,7 +1305,8 @@ pub(super) fn composer(
                 pill = pill.hover_group();
             }
             if plan_active {
-                pill = pill.border(0.5, k.c.bg_accent.alpha(0.38));
+                let line = crate::theme::control_line(k, k.c.bg_accent.alpha(0.38));
+                pill = pill.border(0.5, line);
             }
             pill
         }));

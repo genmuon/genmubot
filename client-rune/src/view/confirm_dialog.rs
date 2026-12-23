@@ -68,9 +68,11 @@ impl<'a> Confirm<'a> {
             .on_press(accept)
             .build(k)
             .key(self.confirm_key);
+        let cancel_key = self.danger.then(|| self.cancel_key.to_owned());
         let footer = row()
             .w_full()
             .mt(18.0)
+            .flex_wrap()
             .gap(8.0)
             .center_y()
             .justify_end()
@@ -81,7 +83,12 @@ impl<'a> Confirm<'a> {
                     .disabled(self.busy)
                     .on_press(cancel)
                     .build(k)
-                    .key(self.cancel_key),
+                    .key(self.cancel_key)
+                    .on_mount(move |_: &mut State, tx| {
+                        if let Some(key) = &cancel_key {
+                            tx.focus(key.clone(), true);
+                        }
+                    }),
             )
             .child(if self.danger {
                 action
@@ -142,10 +149,12 @@ impl<'a> Confirm<'a> {
         accept: impl Fn(&mut State) + 'static,
     ) -> (El, Option<super::panels::ModalShell>) {
         let label = self.title.to_owned();
+        let confirm = self.confirm;
         let dialog = self.build(s, k, cancel, accept);
         if super::popout::in_prompt(s) {
+            let need = height(s, k, &label, details, bw) + wrapped_footer_height(k, confirm, bw);
             return (
-                dialog
+                super::popout::grow_to(s, dialog, [bw, bh], need)
                     .key(sheet_key)
                     .role("alertdialog")
                     .label(label)
@@ -155,7 +164,10 @@ impl<'a> Confirm<'a> {
         }
         let min = if clamp { 1.0 } else { f32::NEG_INFINITY };
         let width = 400.0_f32.min(bw - 32.0).max(min);
-        let height = height(s, k, &label, details, width).min(bh - 32.0).max(min);
+        let height = (height(s, k, &label, details, width)
+            + wrapped_footer_height(k, confirm, width))
+        .min(bh - 32.0)
+        .max(min);
         (
             dialog,
             Some(super::panels::ModalShell {
@@ -215,6 +227,24 @@ impl<'a> Confirm<'a> {
 /// The card's inset on every side.
 const PAD: f32 = 20.0;
 
+pub(super) fn wrapped_footer_height(k: &Kit, confirm: &str, width: f32) -> f32 {
+    let keys_width = [&tr("取消"), confirm]
+        .into_iter()
+        .map(|words| {
+            rune::text::measure(words, &[], font(k, 13., 600.), None)
+                .0
+                .ceil()
+                + 24.
+        })
+        .sum::<f32>()
+        + 8.;
+    if keys_width > width - 2. * PAD {
+        40.
+    } else {
+        0.
+    }
+}
+
 /// The consequence, in the alert dialog's ink-2.
 pub fn consequence(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
     text(words)
@@ -225,6 +255,18 @@ pub fn consequence(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
 
 fn ink_2(k: &Kit) -> rune::TextStyle {
     font(k, 13.0, 400.0).lh(crate::theme::line(k, 19.5))
+}
+
+/// The room an error takes under the consequence, with the gap above it. Beside its words
+/// stand the insets, a glyph and the key that asks Kitty, 112pt and the key's own words.
+pub fn error_height(k: &Kit, error: &str, width: f32) -> f32 {
+    let words = genmubot_client_core::i18n::t_server(error);
+    let ask = rune::text::measure(&tr("问小猫"), &[], font(k, 12.0, 600.0), None).0;
+    let room = (width - 112.0 - ask).max(1.0);
+    let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+    let style = font(k, 12.0, 400.0);
+    let (_, h) = rune::text::measure_with(&words, &[], style, Some(room), wrap);
+    (h + 16.0).max(36.0) + 10.0
 }
 
 /// How tall the card stands at `width` with this title and consequence, measured as they wrap:

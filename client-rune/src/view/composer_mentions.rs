@@ -665,7 +665,7 @@ fn chip(
     k: &Kit,
     remove: impl Fn(&mut State) + 'static,
 ) -> El {
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .focusable(true)

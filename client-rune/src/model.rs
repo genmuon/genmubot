@@ -1273,6 +1273,9 @@ pub struct State {
     pub(crate) caption_window: Option<rune::WindowHandle>,
     pub onboarding: crate::onboarding::Onboarding,
     pub motion: crate::view::MotionState,
+    /// The system's Increase contrast and Reduce transparency (`theme::observe`).
+    pub(crate) increased_contrast: Cell<bool>,
+    pub(crate) reduced_transparency: Cell<bool>,
     pub(crate) characters: crate::art::behavior::Characters,
     pub composition: crate::composition::DraftBook,
     pub mention_picker: crate::composition::Picker,
@@ -1512,6 +1515,8 @@ pub struct State {
     pub panel: Option<String>,
     /// Where a right-click opened the menu now showing, in window points.
     pub menu_at: Option<[f32; 2]>,
+    /// The menu now showing came up over a half-typed message, which goes on when it closes.
+    pub(crate) menu_over_draft: Cell<bool>,
     /// The title-row tab under the pointer: its strip, then its key (`tabs::named`).
     pub tab_hover: Option<(String, String)>,
     /// An icon key's name, said at the finger that rested on it: the words, where in window
@@ -1657,6 +1662,8 @@ impl Default for State {
             caption_window: None,
             onboarding: crate::onboarding::Onboarding::default(),
             motion: Default::default(),
+            increased_contrast: Default::default(),
+            reduced_transparency: Default::default(),
             characters: Default::default(),
             composition: Default::default(),
             mention_picker: Default::default(),
@@ -1837,6 +1844,7 @@ impl Default for State {
             actions: vec![],
             panel: None,
             menu_at: None,
+            menu_over_draft: Cell::new(false),
             tab_hover: None,
             key_name: None,
             message_menu: None,

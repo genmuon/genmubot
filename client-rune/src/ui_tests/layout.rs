@@ -1610,6 +1610,225 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
 }
 
 #[test]
+fn the_systems_contrast_and_transparency_settings_replace_the_glass_while_they_are_on() {
+    use crate::view::bot_details::background;
+    use rune::render::KIND_EFFECT;
+    for size in [(390.0, 844.0), (1180.0, 800.0)] {
+        let mut s = state();
+        s.glass_colors = vec!["#ff0055".into()];
+        s.backend_session = Some(7);
+        s.bots[0]["background"] = json!("0123456789abcdef");
+        let read = background::next_read(&mut s).unwrap();
+        let picture = rune::Pixels::new();
+        picture.set(1, 1, vec![0, 0, 0, 255]);
+        assert!(background::receive(&mut s, read, Ok(picture)));
+        let mut rt = runtime(s, size);
+        let lenses = |rt: &Runtime<State>| {
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_EFFECT)
+                .count()
+        };
+        let behind = |rt: &Runtime<State>| {
+            ["aurora-0", "aurora-1", "bot-chat-background"].map(|key| rt.has(key))
+        };
+        assert!(lenses(&rt) > 0);
+        assert_eq!(behind(&rt), [true; 3]);
+        let glass = format!("{:?}", rt.instances);
+        let settings: [fn(&mut Runtime<State>, bool); 2] = [
+            |rt, on| rt.set_system_increased_contrast(on),
+            |rt, on| rt.set_system_reduced_transparency(on),
+        ];
+        for (i, set) in settings.into_iter().enumerate() {
+            set(&mut rt, true);
+            settle_rt(&mut rt);
+            assert_eq!(lenses(&rt), 0, "{i} {size:?}");
+            assert_eq!(behind(&rt), [false; 3], "{i} {size:?}");
+            assert_eq!(rt.state.glass_mode, "flow", "the chosen look stays");
+            set(&mut rt, false);
+            settle_rt(&mut rt);
+            assert_eq!(format!("{:?}", rt.instances), glass, "{i} {size:?}");
+        }
+    }
+}
+
+/// A light face is half see-through, and here other words pass under it.
+#[test]
+fn reduced_transparency_closes_a_table_header_and_a_carried_letter() {
+    let mut s = State::default();
+    fixtures::space_card_table(&mut s, false);
+    s.mail.drag_chip = Some(([300.0, 200.0], "报价".into()));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    for on in [false, true, false] {
+        rt.set_system_reduced_transparency(on);
+        settle_rt(&mut rt);
+        for key in ["grid-head", "mail-drag-chip"] {
+            let elements = rt.elements();
+            let face = elements.iter().find(|e| e.key.as_deref() == Some(key));
+            assert_eq!(face.unwrap().fill.a == 1.0, on, "{key}");
+        }
+    }
+}
+
+/// The accent may be any colour: indigo on the dark panel is 1.65:1.
+#[test]
+fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
+    type Scene = fn(&mut State);
+    let scenes: [(&str, Scene); 8] = [
+        ("a table's chosen cell", |s| {
+            fixtures::space_card_table(s, false);
+            s.grid.at = Some(("r3".into(), "f3".into()));
+        }),
+        ("a sheet's chosen cell", crate::view::space::sheet::scene),
+        ("a chosen avatar", fixtures::setup_bot_look),
+        ("a letter being written", |s| {
+            fixtures::mail_compose(s);
+            s.mail.compose_mut().unwrap().text.focused = true;
+        }),
+        ("the line above new messages", |s| {
+            s.unread_divider_after = Some(1);
+            s.messages = vec![
+                json!({"id":1,"entry":1,"role":"user","text":"Before"}),
+                json!({"id":2,"entry":2,"role":"assistant","text":"New"}),
+            ];
+        }),
+        ("a request that waits", |s| {
+            s.messages = vec![json!({"id":1,"entry":1,"role":"approval","text":"",
+                "action":{"id":"ask","connector":"github","payload_hash":"ask",
+                    "status":"pending","request":{"method":"POST","path":"/x","body":{}}}})];
+        }),
+        ("the Bots of a team", |s| {
+            s.boot["team"] = json!({"company":"gen12345678","user":"suzuki"});
+            s.bots[1]["team"] = json!({"role":"member"});
+        }),
+        ("a workbench handed over", |s| {
+            s.boot["team"] = json!({"company":"gen12345678","user":"suzuki","guest":true});
+        }),
+    ];
+    for (name, scene) in scenes {
+        let mut s = state();
+        scene(&mut s);
+        s.theme_mode = "dark".into();
+        s.glass_colors = vec!["#3a4fd1".into()];
+        let mut rt = runtime(s, (1180.0, 800.0));
+        let k = crate::theme::for_state(&rt.state);
+        let accent = k.c.bg_accent.premul_srgb(1.0);
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            settle_rt(&mut rt);
+            // The corner lights are faint rings in the accent, and not controls.
+            let ruled = rt.instances.iter().any(|i| {
+                let alpha = i.border[3];
+                alpha > 0.3 && (0..3).all(|c| (i.border[c] - accent[c] * alpha).abs() < 0.001)
+            });
+            assert_eq!(ruled, !on, "{name}");
+        }
+    }
+}
+
+/// A bar of 2 or 3pt is a line too, and in the accent itself it is as faint.
+#[test]
+fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
+    type Scene = (&'static str, fn(&mut State), fn(&mut Runtime<State>));
+    // Where the bar stands, and how it comes on screen.
+    let scenes: [Scene; 4] = [
+        (
+            "/composer-reply/",
+            |s| s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":"Plan"})],
+            |rt| {
+                hover(rt, "message-bubble");
+                rt.tap_key("message-reply-7");
+            },
+        ),
+        // Beside a block under the pointer.
+        ("/page-text/", |s| fixtures::space_page(s, false), |_| {}),
+        (
+            "/page-toc-",
+            |s| fixtures::space_page(s, false),
+            |rt| rt.tap_key("page-toc-1"),
+        ),
+        (
+            "/chat-scroll",
+            |s| {
+                let steps = json!({"t":"steps","p":{"items":["One","Two","Three"],"current":1}});
+                let card = json!({"t":"card","p":{"title":"Plan"},"c":[steps]});
+                let text = format!("```genmubot-card\n{card}\n```");
+                s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":text})];
+            },
+            |_| {},
+        ),
+    ];
+    for (place, scene, act) in scenes {
+        let mut s = state();
+        scene(&mut s);
+        s.theme_mode = "dark".into();
+        s.glass_colors = vec!["#3a4fd1".into()];
+        let mut rt = runtime(s, (1900.0, 1000.0));
+        act(&mut rt);
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            settle_rt(&mut rt);
+            let accent = crate::theme::for_state(&rt.state).c.bg_accent;
+            let faint = rt.elements().iter().any(|e| {
+                e.path.contains(place)
+                    && e.rect[2].min(e.rect[3]) <= 3.0
+                    && e.fill.a > 0.3
+                    && e.fill.alpha(1.0) == accent
+            });
+            assert_eq!(faint, !on, "{place}");
+        }
+    }
+}
+
+/// Both mix their own faint ink, which the palette cannot reach.
+#[test]
+fn increased_contrast_draws_empty_stars_and_the_scroll_thumb_in_full() {
+    let mut s = State::default();
+    fixtures::mail_inbox(&mut s);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.set_system_increased_contrast(true);
+    settle_rt(&mut rt);
+    let line = crate::theme::for_state(&rt.state).c.border_base;
+    let elements = rt.elements();
+    let part = |found: fn(&rune::ElementInfo) -> bool| elements.iter().find(|e| found(e)).unwrap();
+    let star = part(|e| e.path.contains("/mail-star-0/") && e.text_color.is_some());
+    assert_eq!(star.text_color, Some(line));
+    assert_eq!(
+        part(|e| e.path.ends_with("/scroll-bar/thumb-slot/thumb")).fill,
+        line
+    );
+}
+
+/// The line at rest is half see-through ink, which the palette cannot reach either.
+#[test]
+fn increased_contrast_draws_the_working_line_in_full_and_a_screen_reader_hears_it_once() {
+    let mut s = state();
+    s.thinking = vec![("t1".into(), "alpha".into(), String::new())];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.set_system_increased_contrast(true);
+    settle_rt(&mut rt);
+    let muted = crate::theme::for_state(&rt.state).c.text_muted;
+    let elements = rt.elements();
+    let mut words = elements
+        .iter()
+        .filter(|e| e.path.contains("/message-working/") && e.text.is_some())
+        .peekable();
+    assert!(words.peek().is_some());
+    for e in words {
+        assert_eq!((e.text_color, e.opacity), (Some(muted), 1.0));
+    }
+    let row = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("message-working"));
+    let line = row.unwrap().label.as_deref();
+    let heard = rt.accessibility_tree().nodes;
+    let heard = heard
+        .iter()
+        .filter(|(_, node)| node.label() == line || node.value() == line);
+    assert_eq!(heard.count(), 1);
+}
+
+#[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";
     for size in [(320.0, 640.0), (1180.0, 800.0)] {

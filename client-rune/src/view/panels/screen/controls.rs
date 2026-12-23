@@ -469,7 +469,7 @@ pub(super) fn drop_overlay(k: &Kit) -> El {
         } else {
             Color::WHITE.alpha(0.78)
         })
-        .border(2.0, k.c.bg_accent)
+        .border(2.0, crate::theme::accent_line(k, k.c.bg_accent))
         .radius(crate::theme::radius::MD)
         .child(
             icon(&icons::UPLOAD, 24.0)

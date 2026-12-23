@@ -321,7 +321,10 @@ pub(super) fn input_with(
     let edge = if value.focused {
         (2.0, k.c.text_base)
     } else {
-        (1.0, k.c.text_base.alpha(0.16))
+        (
+            1.0,
+            crate::theme::control_line(k, k.c.text_base.alpha(0.16)),
+        )
     };
     let field = TextInput::new(value)
         .label(label)
@@ -719,7 +722,7 @@ pub(super) fn provider_button(
         .h(48.0)
         .radius(crate::theme::radius::PILL)
         .fill(Color::WHITE)
-        .border(1.0, ink.alpha(0.16))
+        .border(1.0, crate::theme::control_line(k, ink.alpha(0.16)))
 }
 
 /// One consent checkbox beside the policy links; the privacy policy covers error reports, which
