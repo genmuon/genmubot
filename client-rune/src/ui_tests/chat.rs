@@ -1631,6 +1631,10 @@ fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
         ),
     ];
     for (scene, keys) in scenes {
+        // Linux has no key for the next computer.
+        if cfg!(target_os = "linux") && keys == ["usage-computer-next"] {
+            continue;
+        }
         let mut rt = open_rt((1440.0, 900.0), |s| {
             scene(s);
             s.panel = None;
