@@ -1484,9 +1484,26 @@ pub fn empty_note(k: &Kit, line: &str) -> El {
         )
 }
 
-/// What every read shows until it answers.
+/// What every read shows until it answers: lines where its rows will be, and nothing moving.
 pub fn loading(k: &Kit) -> El {
-    empty_note(k, "加载中").role("status")
+    col()
+        .key("reading")
+        .role("status")
+        .label(tr("正在读取"))
+        .w_full()
+        .padding(10.0)
+        .gap(14.0)
+        .children([0.62, 0.86, 0.45].map(|share| {
+            row()
+                .w_full()
+                .child(
+                    el().h(10.0)
+                        .grow(share)
+                        .radius(crate::theme::radius::XS)
+                        .fill(crate::theme::well_fill(k)),
+                )
+                .child(el().grow(1.0 - share))
+        }))
 }
 
 /// Muted 13pt body line, wrapping anywhere.
@@ -1513,7 +1530,7 @@ pub fn reading(s: &State, k: &Kit) -> El {
     if s.error.is_some() {
         return el().key("company-reading");
     }
-    muted(tr("正在读取"), k).key("company-reading")
+    loading(k).key("company-reading")
 }
 
 /// A paragraph of body copy: 13pt in the base ink, wrapping anywhere.

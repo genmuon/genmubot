@@ -605,15 +605,13 @@ fn custom_name(url: &url::Url) -> Option<String> {
     Some(url.host_str()?.chars().take(60).collect())
 }
 
-pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
     let data = s.providers_data();
-    let Some(vendor) = data["vendors"].as_array().into_iter().flatten().find(|v| {
+    let vendor = data["vendors"].as_array().into_iter().flatten().find(|v| {
         v["id"]
             .as_str()
             .is_some_and(|id| s.edits.contains_key(&format!("vendor-confirm-{id}")))
-    }) else {
-        return vec![];
-    };
+    })?;
     let id = vendor["id"].as_str().unwrap_or("").to_owned();
     let preset = data["presets"]
         .as_array()
@@ -630,7 +628,7 @@ pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let computer = s.providers_computer.clone();
     let dialog = crate::view::confirm_dialog::Confirm {
         title: &title,
-        body: crate::view::confirm_dialog::consequence(k, details.clone()),
+        body: crate::view::confirm_dialog::consequence(k, details),
         confirm: &tr(word),
         danger: true,
         busy: false,
@@ -647,9 +645,13 @@ pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             cancel(s);
         }
     });
-    let width = 400.0_f32.min(view[0] - 40.0);
-    let height = crate::view::confirm_dialog::height(s, k, &title, &details, width);
-    vec![super::super::stacked(s, k, dialog, height, view, cancel).key("vendor-confirmation")]
+    Some(super::super::question(
+        s,
+        "vendor-confirmation",
+        dialog,
+        (400.0, false),
+        cancel,
+    ))
 }
 
 fn cancel(s: &mut State) {
@@ -755,21 +757,18 @@ fn submit_sync(s: &mut State, vendor: &str) {
     s.dispatch(action);
 }
 
-pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+pub(super) fn sync_question(s: &State, k: &Kit) -> Option<El> {
     if s.providers_computer.is_some() {
-        return Vec::new();
+        return None;
     }
-    let Some(id) = s.edits.get(SYNC).map(|edit| edit.text.as_str()) else {
-        return Vec::new();
-    };
-    let Some(vendor) = s.providers_data()["vendors"]
+    let id = s.edits.get(SYNC)?.text.as_str();
+    let vendor = s.providers_data()["vendors"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|vendor| vendor["id"] == id && vendor["has_key"] == true && !is_local_preset(vendor))
-    else {
-        return Vec::new();
-    };
+        .find(|vendor| {
+            vendor["id"] == id && vendor["has_key"] == true && !is_local_preset(vendor)
+        })?;
     let title = t(
         "同步 {0} 的 API Key",
         &[vendor["name"].as_str().unwrap_or(id)],
@@ -829,7 +828,7 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let pick_hint = (eligible.is_none() && has_supported_node).then(|| tr("请选择目标节点"));
     let restriction =
         has_restricted_node.then(|| genmubot_client_core::i18n::t_server(ISOLATED_PRESETS));
-    let width = 400.0_f32.min(view[0] - 40.0);
+    let width = 400.0;
     let mut extra_lines = Vec::new();
     if let Some(hint) = &pick_hint {
         extra_lines.push(hint.as_str());
@@ -857,7 +856,8 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         + controls
         + (extra_lines.len() as f32) * 7.0
         + dedicated_height;
-    let clamped = height.min(760.0).min(view[1] - 32.0);
+    // What the settings page has room for.
+    let clamped = height.min(480.0);
     let body = col()
         .w_full()
         .gap(7.0)
@@ -915,5 +915,11 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         confirm_key: "vendor-sync-confirm",
     }
     .build(s, k, cancel_sync, move |s| submit_sync(s, &id));
-    vec![super::super::stacked(s, k, dialog, height, view, cancel_sync).key("vendor-sync-dialog")]
+    Some(super::super::question(
+        s,
+        "vendor-sync-dialog",
+        dialog,
+        (width, false),
+        cancel_sync,
+    ))
 }

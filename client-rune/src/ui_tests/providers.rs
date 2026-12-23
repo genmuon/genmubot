@@ -1007,6 +1007,8 @@ fn deleting_a_vendor_requires_its_explicit_confirmation() {
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.clicks(&["provider-more-trigger", "vendor-delete-vendor-test"]);
     assert!(rt.state.actions.is_empty() && rt.has("vendor-confirmation"));
+    // Asked in the page's own place: no second dialog over the settings.
+    assert!(rt.no("stacked-dialog-layer"));
     rt.tap_key("vendor-delete-confirm");
     assert!(
         matches!(last_act(&rt),Some(Action::DeleteVendor { id, computer: None })if id=="vendor-test")
@@ -1021,6 +1023,7 @@ fn removing_a_gemini_source_does_not_promise_a_cli_fallback() {
         data["vendors"] = json!([{"id":id,"name":id,"engine":"gemini","has_key":true,"models":[]}]);
         s.ed("providers-open", id);
         s.ed(format!("vendor-confirm-{id}"), "on");
+        s.ed("settings-mobile-reading", "on");
         let rt = runtime(s, (390.0, 740.0));
         assert!(rt.has("vendor-confirmation"));
         assert!(rt.has_text("保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。"));

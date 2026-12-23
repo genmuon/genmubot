@@ -794,7 +794,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
     // Telegram asks for a token only after its own window could not make the bot.
     if !(telegram && form.open) {
         if data.is_none() {
-            return muted(tr("加载中"), k).role("status");
+            return crate::view::loading(k);
         }
         if telegram {
             return row()

@@ -107,15 +107,18 @@ mod vendor;
 
 pub const TEAM_SYNC_NODES: &str = "/team/nodes";
 
-pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
     let mut layer = choices::overlays(s, k);
     layer.extend(computer_menu(s, k).into_iter().flatten());
     layer.extend(add_menu(s, k).into_iter().flatten());
     layer.extend(more_menu(s, k).into_iter().flatten());
-    layer.extend(cli_confirmations(s, k, view));
-    layer.extend(vendor::confirmations(s, k, view));
-    layer.extend(vendor::sync_dialog(s, k, view));
     layer
+}
+
+pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
+    cli_question(s, k)
+        .or_else(|| vendor::question(s, k))
+        .or_else(|| vendor::sync_question(s, k))
 }
 
 /// Closes the detail view's `⋯` overflow menu (for example when stepping back to the list).
@@ -400,27 +403,21 @@ fn node_edit(key: &str) -> bool {
 fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     let data = s.providers_data();
     let Some(providers) = data["providers"].as_array() else {
-        return row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .children(
-                s.error
-                    .is_none()
-                    .then(|| note("正在读取模型供应商…", k).grow(1.0)),
-            )
-            .child(
-                crate::theme::Button::new(tr("重试"))
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(!s.ready || s.busy)
-                    .on_press(|s: &mut State| {
-                        s.error = None;
-                        s.dispatch(Action::ReadPanel(s.providers_page()));
-                    })
-                    .build(k)
-                    .key("providers-retry"),
-            );
+        if s.error.is_none() {
+            return crate::view::loading(k);
+        }
+        return row().child(
+            crate::theme::Button::new(tr("重试"))
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(!s.ready || s.busy)
+                .on_press(|s: &mut State| {
+                    s.error = None;
+                    s.dispatch(Action::ReadPanel(s.providers_page()));
+                })
+                .build(k)
+                .key("providers-retry"),
+        );
     };
     let job = |provider: &Value| cli_job(s, provider["id"].as_str().unwrap_or_default());
     let primary = s.providers_computer.is_none();
@@ -1755,12 +1752,10 @@ fn cancel_cli_confirm(s: &mut State) {
     });
 }
 
-fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+fn cli_question(s: &State, k: &Kit) -> Option<El> {
     let data = s.providers_data();
-    let Some(providers) = data["providers"].as_array() else {
-        return Vec::new();
-    };
-    let found = providers.iter().find_map(|provider| {
+    let providers = data["providers"].as_array()?;
+    let (provider, operation) = providers.iter().find_map(|provider| {
         let id = provider["id"].as_str()?;
         let actions = cli_management(s, provider, cli_job(s, id));
         if actions.can_logout
@@ -1776,10 +1771,7 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         } else {
             None
         }
-    });
-    let Some((provider, operation)) = found else {
-        return Vec::new();
-    };
+    })?;
     let id = provider["id"].as_str().unwrap_or("").to_owned();
     let name = provider["name"].as_str().unwrap_or(&id);
     let uninstall = operation == "uninstall";
@@ -1801,7 +1793,7 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let computer = s.providers_computer.clone();
     let dialog = crate::view::confirm_dialog::Confirm {
         title: &title,
-        body: crate::view::confirm_dialog::consequence(k, details.clone()),
+        body: crate::view::confirm_dialog::consequence(k, details),
         confirm: &confirm_word,
         danger: uninstall,
         busy: false,
@@ -1823,15 +1815,18 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             cancel_cli_confirm(s);
         }
     });
-    let width = 400.0_f32.min(view[0] - 40.0);
-    let height = crate::view::confirm_dialog::height(s, k, &title, &details, width);
-    vec![
-        super::stacked(s, k, dialog, height, view, cancel_cli_confirm).key(if uninstall {
-            "provider-uninstall-confirmation"
-        } else {
-            "provider-logout-confirmation"
-        }),
-    ]
+    let key = if uninstall {
+        "provider-uninstall-confirmation"
+    } else {
+        "provider-logout-confirmation"
+    };
+    Some(super::question(
+        s,
+        key,
+        dialog,
+        (400.0, false),
+        cancel_cli_confirm,
+    ))
 }
 
 fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {

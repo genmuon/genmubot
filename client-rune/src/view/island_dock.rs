@@ -3542,7 +3542,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 panels::small_action(k, "island-collapse-all", "收起全部挂件", editing, collapse),
             ]
         },
-        dismiss,
+        Some(dismiss),
     );
     super::panels::stacked(s, k, sheet, preferred_height, [width, height], dismiss)
 }
@@ -3723,7 +3723,15 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
         save_layout,
     )];
     let title = tr("挂件布局");
-    let sheet = panels::dialog_sheet(s, k, "island-layout-popup", &title, body, buttons, dismiss);
+    let sheet = panels::dialog_sheet(
+        s,
+        k,
+        "island-layout-popup",
+        &title,
+        body,
+        buttons,
+        Some(dismiss),
+    );
     panels::stacked(
         s,
         k,

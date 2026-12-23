@@ -458,18 +458,7 @@ fn report<H: Host>(
     let departments = departments(s, k);
     if report.is_null() {
         if s.usage.error.is_none() {
-            body = body.child(
-                row()
-                    .key("usage-loading")
-                    .role("status")
-                    .label(tr("正在读取"))
-                    .w_full()
-                    .center()
-                    .gap(8.0)
-                    .py(16.0)
-                    .child(crate::view::parts::spinner(k, 16.0))
-                    .child(note("正在读取", k)),
-            );
+            body = body.child(crate::view::loading(k).key("usage-loading"));
         }
     } else if number(totals, "requests") == 0 && number(totals, "runs") == 0 {
         // This workbench's own report is empty; the team's departments below say what was used,

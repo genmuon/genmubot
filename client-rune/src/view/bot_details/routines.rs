@@ -577,7 +577,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 runs_body = runs_body.child(record);
             }
         } else {
-            runs_body = runs_body.child(muted(tr("正在读取…"), k));
+            runs_body = runs_body.child(crate::view::loading(k));
         }
         card = card.child(
             row()
@@ -823,11 +823,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("bot-routines-reload").is_some());
-        assert!(
-            !rt.elements()
-                .iter()
-                .any(|el| el.text == Some(tr("正在读取…")))
-        );
+        assert!(rt.find("reading").is_none());
         crate::view::market::tests::tap(&mut rt, "bot-routines-reload");
         assert!(rt.state.bot_details.reading.contains(&path));
         assert!(rt.find("bot-routines-reload").is_none());

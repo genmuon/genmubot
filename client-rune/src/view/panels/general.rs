@@ -512,9 +512,9 @@ pub(super) fn avatars(s: &State, k: &Kit) -> El {
         ))
 }
 
-pub(in crate::view) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<El> {
     if !is_open(s, "general-avatar-open") {
-        return Vec::new();
+        return None;
     }
     let current = s.boot.str_nonempty("owner_avatar").unwrap_or("🙂");
     let chosen = s
@@ -555,16 +555,15 @@ pub(in crate::view) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<
             ),
             save,
         ],
-        clear_avatar_editor,
+        None,
     );
-    vec![super::stacked(
+    Some(super::question(
         s,
-        k,
+        "general-avatar-editor",
         sheet,
-        454.0,
-        view,
+        (400.0, true),
         clear_avatar_editor,
-    )]
+    ))
 }
 
 fn shared_memory(k: &Kit) -> El {

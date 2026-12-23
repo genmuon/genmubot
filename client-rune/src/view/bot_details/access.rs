@@ -1295,7 +1295,7 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
             .self_start(),
         );
     } else {
-        section = section.child(muted(tr("加载中"), k));
+        section = section.child(super::super::loading(k));
     }
     section
 }
@@ -2146,7 +2146,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     }
     if total_count == 0 {
         return if loading && !failed {
-            section.child(muted(tr("加载中"), k))
+            section.child(super::super::loading(k))
         } else if failed {
             section
         } else {

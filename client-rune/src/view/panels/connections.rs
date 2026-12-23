@@ -1535,9 +1535,7 @@ pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
             .enter_in_instant();
     }
     if team_loading(s) {
-        return crate::view::empty_note(k, "正在加载…")
-            .key("connection-loading")
-            .role("status");
+        return crate::view::loading(k).key("connection-loading");
     }
     let all = catalog(s);
     let per = per_line(width);
