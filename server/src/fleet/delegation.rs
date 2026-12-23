@@ -138,25 +138,25 @@ pub(super) fn hold(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 }
 
 /// Takes the latest held turn whose job has nothing left to wait for, with its status, leaving
-/// out those in `failed`. One whose job was stopped in a later turn has nothing to report.
+/// out those in `failed`. One whose job went on in a turn that was then stopped reports nothing.
 pub(super) fn take_held(
     c: &Connection,
     failed: &[String],
 ) -> rusqlite::Result<Option<(String, String)>> {
     let held = c
         .prepare_cached(&format!(
-            "SELECT t.id,t.status FROM events e JOIN tasks t ON t.id=e.task_id
+            "SELECT t.id,t.status,e.id FROM events e JOIN tasks t ON t.id=e.task_id
              WHERE e.kind='{HELD}' ORDER BY e.id DESC"
         ))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-    for (task, status) in held {
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
+    for (task, status, since) in held {
         if !failed.contains(&task) && !busy(c, &task)? {
             c.execute(
                 &format!("DELETE FROM events WHERE kind='{HELD}' AND +task_id=?1"),
                 [&task],
             )?;
-            if stopped_later(c, &task)? {
+            if stopped_since(c, &task, since)? {
                 // It may have been what another held turn waited for.
                 return take_held(c, failed);
             }
@@ -166,15 +166,17 @@ pub(super) fn take_held(
     Ok(None)
 }
 
-/// Whether the job of the held turn `task` went on in a turn that was stopped.
-fn stopped_later(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+/// Whether the job of the turn `task`, held by the event `since`, went on in a turn that was
+/// stopped after that. A part stopped before the turn ended leaves its result standing.
+fn stopped_since(c: &Connection, task: &str, since: i64) -> rusqlite::Result<bool> {
     c.query_row(
         &format!(
             "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id
                WHERE job.own AND t.rowid>(SELECT rowid FROM tasks WHERE id=?1)
-               AND (t.status='stopped' OR t.id IN (SELECT task_id FROM events WHERE kind='delegation_stopped')))"
+               AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.id>?2
+                          AND e.kind IN ('stopped','delegation_stopped')))"
         ),
-        [task],
+        params![task, since],
         |r| r.get(0),
     )
 }

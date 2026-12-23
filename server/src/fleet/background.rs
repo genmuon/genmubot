@@ -54,15 +54,19 @@ pub fn start(
     Ok(queued)
 }
 
-/// The turns of every background run asked for in the tab `thread` of `bot`.
-pub(crate) fn turns(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Vec<String>> {
-    c.prepare(&format!(
-        "SELECT b.task_id FROM background_runs b JOIN tasks t ON t.id=b.task_id
-         WHERE t.bot_id=?1 AND {}=?2",
-        bot_workbench::threads::of("b.parent_task")
-    ))?
-    .query_map([bot, thread], |r| r.get(0))?
-    .collect()
+/// Whether a background run asked for in the tab `thread` of `bot`, by anyone, has yet to report.
+pub(crate) fn unfinished(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<bool> {
+    for (task, _) in live(c, bot, None)? {
+        let parent: String = c.query_row(
+            "SELECT parent_task FROM background_runs WHERE task_id=?1",
+            [task],
+            |r| r.get(0),
+        )?;
+        if bot_workbench::thread_of(c, &parent)? == thread {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// From the few live turns outwards: the joins keep their order, or a Bot's whole history is read.

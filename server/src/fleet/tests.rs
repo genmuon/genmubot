@@ -1205,6 +1205,29 @@ fn a_job_stopped_in_a_later_turn_does_not_report_an_earlier_one() {
 }
 
 #[test]
+fn a_part_stopped_before_the_last_turn_ended_does_not_drop_its_report() {
+    let a = crew();
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "b", &bob, "Carol");
+    let dave = hand(&a, "b", &bob, "Dave");
+    end(&a, &bob, "Asked both");
+    end(&a, &carol, "Carol's part");
+    let second = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &second);
+    end(&a, &dave, "Dave's part");
+    let third = reports(&a, "b").pop().unwrap().0;
+    assert_ne!(second, third);
+    halt(&a, &a.db(), &third).unwrap();
+    let more = hand(&a, "b", &second, "Carol");
+    assert_eq!(end(&a, &second, "The result"), None);
+    halt(&a, &a.db(), &more).unwrap();
+    release(&a);
+    let got = reports(&a, "a");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "> Do your part\n\nThe result");
+}
+
+#[test]
 fn a_held_job_that_cannot_be_reported_does_not_keep_the_others() {
     for broken in [0, 1] {
         let a = crew();
@@ -1250,7 +1273,12 @@ async fn a_tab_stays_open_while_only_a_helper_of_its_background_run_works() {
         )
     };
     assert_eq!(close().await.unwrap_err().0, StatusCode::CONFLICT);
-    halt(&a, &a.db(), &bob).unwrap();
+    // Bob leaves his own part to a background run of his.
+    let inner = background::start(&a, &mut a.db(), "b", &bob, "Count", "Count").unwrap();
+    begin(&a, &inner);
+    assert_eq!(end(&a, &bob, "Counting"), None);
+    assert_eq!(close().await.unwrap_err().0, StatusCode::CONFLICT);
+    halt(&a, &a.db(), &inner).unwrap();
     a.db()
         .execute("DELETE FROM events WHERE kind='delegation_held'", [])
         .unwrap();
