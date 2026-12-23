@@ -1161,7 +1161,7 @@ fn a_table_wider_than_its_bubble_scrolls_in_it_and_leaves_the_chat_its_own_scrol
         s.messages = (1..=30)
             .map(|id| json!({"id": id, "entry": id, "role": role, "text": "Short."}))
             .collect();
-        s.messages[29]["text"] = json!(format!("| {first} | {last} |\n|---|---|\n| 1 | 2 |"));
+        s.messages[29]["text"] = json!(format!("| {first} | {last} |\n|:--|:--|\n| 1 | 2 |"));
         let mut rt = runtime(s, (1120.0, 780.0));
         let cell = |rt: &Runtime<State>, said: &str| {
             rt.elements()

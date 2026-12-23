@@ -412,6 +412,98 @@ fn with_plain_math(source: String) -> String {
     out
 }
 
+/// A table whose Bot named no side for a column of figures gets them against the right edge,
+/// where their digits line up.
+fn figures_right(table: &str) -> String {
+    use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+    let figure = |words: &str| {
+        let number = words.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', '~', ' ']);
+        let rest = number.trim_start_matches(|c: char| c.is_ascii_digit() || ",. ".contains(c));
+        number.starts_with(|c: char| c.is_ascii_digit())
+            && (rest.is_empty() || matches!(rest, "%" | "％" | "K" | "M" | "B" | "k" | "x"))
+    };
+    let (mut column, mut words, mut body) = (0, String::new(), false);
+    // Per column: how many cells hold a figure, or `None` once one holds anything else.
+    let mut columns: Vec<Option<usize>> = Vec::new();
+    for event in Parser::new_ext(table, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Table(sides)) => {
+                let open = |side: &Alignment| (*side == Alignment::None).then_some(0);
+                columns = sides.iter().map(open).collect();
+            }
+            Event::Start(Tag::TableRow) => (column, body) = (0, true),
+            Event::Start(Tag::TableCell) => words.clear(),
+            Event::Text(part) | Event::Code(part) => words.push_str(&part),
+            Event::End(TagEnd::TableCell) if body => {
+                if let Some(seen) = columns.get_mut(column) {
+                    *seen = seen.and_then(|n| match words.trim() {
+                        "" | "-" | "–" | "—" => Some(n),
+                        words => figure(words).then_some(n + 1),
+                    });
+                }
+                column += 1;
+            }
+            _ => {}
+        }
+    }
+    let right = |i: usize| matches!(columns.get(i), Some(Some(1..)));
+    if !(0..columns.len()).any(right) {
+        return table.to_owned();
+    }
+    let mut lines: Vec<String> = table.split_inclusive('\n').map(str::to_owned).collect();
+    if let Some(rule) = lines.get_mut(1) {
+        // Dashes stand one run to a column.
+        let (mut out, mut column, mut last) = (String::new(), 0, ' ');
+        for c in rule.chars() {
+            if last == '-' && c != '-' {
+                out.extend((c != ':' && right(column)).then_some(':'));
+                column += 1;
+            }
+            out.push(c);
+            last = c;
+        }
+        out.extend((last == '-' && right(column)).then_some(':'));
+        *rule = out;
+    }
+    lines.concat()
+}
+
+/// A footnote as the page would print it: its number raised where it is called, and before the
+/// note itself. Rune's Markdown has no footnotes and reads one as a link to its first word.
+fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    if !source.contains("[^") {
+        return source.into();
+    }
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+    let mark = |label: &str| -> String {
+        label
+            .chars()
+            .map(|c| match c.to_digit(10) {
+                Some(n) => ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][n as usize],
+                None => c,
+            })
+            .collect()
+    };
+    let mut out = source.to_owned();
+    let said: Vec<_> = Parser::new_ext(source, options)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::FootnoteReference(label) => Some((range, mark(&label))),
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let end = range.start + source[range.clone()].find("]:")? + 2;
+                // Notes on lines of their own would otherwise run into one paragraph.
+                Some((range.start..end, format!("\n{}", mark(&label))))
+            }
+            _ => None,
+        })
+        .collect();
+    for (range, words) in said.into_iter().rev() {
+        out.replace_range(range, &words);
+    }
+    out.into()
+}
+
 /// Prose cut around its tables, so that one too wide for the bubble scrolls alone.
 fn push_prose(out: &mut Vec<Segment>, prose: String) {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -429,9 +521,16 @@ fn push_prose(out: &mut Vec<Segment>, prose: String) {
         }
     }
     cuts.push(prose.len());
-    for part in cuts.windows(2).map(|cut| &prose[cut[0]..cut[1]]) {
+    // `cuts` alternates: prose, table, prose.
+    for (index, cut) in cuts.windows(2).enumerate() {
+        let part = &prose[cut[0]..cut[1]];
         if !part.trim().is_empty() {
-            let text = breakable_cached(part.to_owned());
+            let part = if index % 2 == 1 {
+                figures_right(part)
+            } else {
+                part.to_owned()
+            };
+            let text = breakable_cached(part);
             let hash = hash_str(&text);
             out.push(Segment::Markdown { text, hash });
         }
@@ -439,9 +538,18 @@ fn push_prose(out: &mut Vec<Segment>, prose: String) {
 }
 
 fn segments(source: &str) -> Vec<Segment> {
+    let source = &*with_plain_notes(source);
     let mut out = Vec::new();
     let mut prose = String::new();
-    let mut fence: Option<(char, usize, String, String)> = None;
+    // Its marker and count, how far in it stands, its language and its code.
+    let mut fence: Option<(char, usize, usize, String, String)> = None;
+    let block = |at: usize, code: String, language: String, inset: usize| {
+        Segment::Code(
+            CodeBlock::new(at.to_string(), code)
+                .language(language)
+                .inset(inset >= 2),
+        )
+    };
     let (mut at, mut skip) = (0, 0);
     for line in source.split_inclusive('\n') {
         let start = at;
@@ -459,21 +567,22 @@ fn segments(source: &str) -> Vec<Segment> {
             skip = start + end;
             continue;
         }
-        if let Some((marker, count, _, code)) = &mut fence {
+        if let Some((marker, count, inset, _, code)) = &mut fence {
             if fence_closes(line, (*marker, *count)) {
-                let (_, _, language, source) = fence.take().unwrap();
-                let code = source.strip_suffix('\n').unwrap_or(&source);
-                out.push(Segment::Code(
-                    CodeBlock::new(out.len().to_string(), code).language(language),
-                ));
+                let (_, _, inset, language, mut code) = fence.take().unwrap();
+                code.truncate(code.strip_suffix('\n').unwrap_or(&code).len());
+                out.push(block(out.len(), code, language, inset));
             } else {
-                code.push_str(line);
+                // Code in a list item is written as far in as its fence, which is no part of it.
+                let own = line.len() - line.trim_start_matches(' ').len();
+                code.push_str(&line[own.min(*inset)..]);
             }
         } else if let Some((marker, count)) = fence_opens(line) {
             push_prose(&mut out, std::mem::take(&mut prose));
             fence = Some((
                 marker,
                 count,
+                spaced(line).1,
                 spaced(line).0[count..]
                     .split_whitespace()
                     .next()
@@ -485,10 +594,8 @@ fn segments(source: &str) -> Vec<Segment> {
             prose.push_str(line);
         }
     }
-    if let Some((_, _, language, source)) = fence {
-        out.push(Segment::Code(
-            CodeBlock::new(out.len().to_string(), source).language(language),
-        ));
+    if let Some((_, _, inset, language, code)) = fence {
+        out.push(block(out.len(), code, language, inset));
     }
     push_prose(&mut out, prose);
     out
@@ -676,6 +783,8 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
             if doc { 500.0 } else { 400.0 },
         )
         .inline_code_pad(if doc { 6.0 } else { 5.0 })
+        // `Shift+Enter` keeps the look, and the capitals, of the other code beside it.
+        .shortcut_keycaps(false)
         .quote_rule(if doc {
             k.c.text_base.alpha(0.82)
         } else {
@@ -858,7 +967,8 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
                     .map(wide)
                     .fold(wide(&words).min(face.size * 9.0), f32::max);
                 if let Some(width) = columns.get_mut(column) {
-                    *width = width.max(widest + code + 20.0);
+                    // The padding, and the rule beside the column.
+                    *width = width.max(widest.ceil() + code + 21.0);
                 }
                 column += 1;
             }
@@ -1008,7 +1118,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         source.as_ref()
                     };
                     let needs = if room > 0.0 {
-                        table_needs(source, font(k, size, 600.0))
+                        table_needs(source, crate::theme::tnum(font(k, size, 600.0)))
                     } else {
                         0.0
                     };
@@ -1063,6 +1173,8 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         // Code in a list or a quote keeps wrapping.
                         .scroll_wide(wide)
                         .wrap_code(room > 0.0)
+                        // An address longer than the bubble breaks inside itself.
+                        .wrap_anywhere(room == 0.0)
                         .block_keys(block_keys.clone())
                         .selectable(true)
                         .on_link({
@@ -1615,6 +1727,80 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_figures_the_bot_left_open_ends_at_the_right() {
+        let table = |rule: &str| {
+            format!(
+                "| Name | Spend | Rate | Note |\n{rule}\n| a | $1,204.50 | +2% | 3 of 4 |\n| b | 80 | - | 7 |"
+            )
+        };
+        assert_eq!(
+            figures_right(&table("|---|---|:--|---|")),
+            table("|---|---:|:--|---|")
+        );
+        assert_eq!(
+            figures_right(&table("| --- | :-: | --- | --- |")),
+            table("| --- | :-: | ---: | --- |")
+        );
+        assert_eq!(
+            figures_right("Name | n\n--- | ---\na | 1"),
+            "Name | n\n--- | ---:\na | 1"
+        );
+        let words = "| Name |\n|---|\n| a |";
+        assert_eq!(figures_right(words), words);
+    }
+
+    #[test]
+    fn a_footnote_reads_as_a_raised_number_and_its_note() {
+        let source = "One[^1], two[^12].\n\n[^1]: First.\n[^12]: Second.";
+        assert_eq!(
+            with_plain_notes(source),
+            "One¹, two¹².\n\n\n¹ First.\n\n¹² Second."
+        );
+        // Without its note, or inside code, it is only characters.
+        for literal in ["A set [^1] of", "`[^1]`\n\n[^2]: x"] {
+            assert!(with_plain_notes(literal).starts_with(literal.split('\n').next().unwrap()));
+        }
+    }
+
+    #[test]
+    fn code_in_a_list_item_leaves_the_items_indent_behind() {
+        let parts = segments("- Step:\n\n  ```sh\n  npm ci\n    --silent\n  ```");
+        let Some(Segment::Code(code)) = parts.last() else {
+            panic!("{parts:?}");
+        };
+        assert_eq!(code.source(), "npm ci\n  --silent");
+        assert_eq!(
+            *code,
+            CodeBlock::new("1", code.source())
+                .language("sh")
+                .inset(true)
+        );
+    }
+
+    #[test]
+    fn a_long_address_stays_inside_its_bubble() {
+        let mut state = State::default();
+        state.composer.text = format!("At https://example.com/{} now", "path".repeat(40));
+        state.widgets.reply_room.set(280.0);
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _| {
+                let kit = crate::theme::kit(false);
+                let words = reply(s, &s.composer.text, false, &kit, None, false, None);
+                let bubble = col().min_w(0.0).shrink().child(words);
+                col().w_full().child(rune::row().w(280.0).child(bubble))
+            },
+            (600.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        for e in rt.elements().iter().filter(|e| e.text.is_some()) {
+            assert!(e.rect[0] + e.rect[2] <= 280.5, "{:?} {:?}", e.text, e.rect);
+            assert!(e.rect[3] > 40.0, "{:?}", e.rect);
+        }
+    }
+
+    #[test]
     fn a_simple_inline_formula_reads_as_plain_characters() {
         let said = |source: &str| with_plain_math(source.into());
         assert_eq!(
@@ -1647,7 +1833,7 @@ mod tests {
         };
         assert_eq!(
             kinds("a\n\n| x |\n|---|\n| 1 |\n\nb"),
-            ["a", "| x |\n|---|\n| 1 |", "b"]
+            ["a", "| x |\n|---:|\n| 1 |", "b"]
         );
         assert_eq!(kinds("- a\n\n  | x |\n  |---|\n  | 1 |").len(), 1);
         assert_eq!(
