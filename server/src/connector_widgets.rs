@@ -1673,6 +1673,53 @@ mod tests {
         .unwrap();
         assert_eq!(list_count.load(Ordering::SeqCst), 2);
 
+        let workspace = uuid::Uuid::new_v4();
+        a.connectors
+            .store
+            .update("notion", |entry| {
+                entry
+                    .fields
+                    .insert("grant_id".into(), workspace.to_string());
+            })
+            .unwrap();
+        let create = |grant: Option<uuid::Uuid>| {
+            let page = serde_json::from_value(json!({
+                "title":"Draft", "content":"For this workspace only", "grant_id": grant
+            }))
+            .unwrap();
+            notion_save(State(a.clone()), Json(page))
+        };
+        let before = calls.lock().unwrap().len();
+        for stale in [None, Some(uuid::Uuid::new_v4())] {
+            assert!(create(stale).await.is_err());
+            assert_eq!(calls.lock().unwrap().len(), before);
+        }
+        let Json(reconnected) = notion(
+            State(a.clone()),
+            Query(Search {
+                q: String::new(),
+                fresh: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reconnected["grant_id"], json!(workspace));
+        let _ = create(Some(workspace)).await.unwrap();
+        assert!(calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .get("grant_id")
+            .is_none());
+        a.connectors
+            .store
+            .update("notion", |entry| {
+                entry.fields.remove("grant_id");
+            })
+            .unwrap();
+
         // Save existing page with `title_changed: true` calls both replace_content and update_properties and clears cache.
         let page_hex = "0123456789abcdef0123456789abcdef";
         let _ = notion_save(

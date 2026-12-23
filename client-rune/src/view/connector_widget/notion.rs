@@ -979,6 +979,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_widget_refresh_alone_retires_the_previous_workspaces_drafts() {
+        let refresh = |s: &mut State, kind: &str, grant: Option<&str>| {
+            let list = notion_path(s, kind);
+            s.connector_widgets.reading.insert(list.clone());
+            answer(s, list, Ok(json!({"sections":[],"grant_id":grant})));
+        };
+        for kind in ["notion", "team-notion"] {
+            for original in [None, Some("first")] {
+                let mut s = State {
+                    ready: true,
+                    ..State::default()
+                };
+                refresh(&mut s, kind, original);
+                create(&mut s, kind);
+                s.connector_widgets.notion.title = Some(TextEdit::new("old draft"));
+                close(&mut s);
+                refresh(&mut s, kind, original);
+                create(&mut s, kind);
+                assert_eq!(
+                    s.connector_widgets.notion.title.as_ref().unwrap().text,
+                    "old draft"
+                );
+                close(&mut s);
+                refresh(&mut s, kind, Some("second"));
+                create(&mut s, kind);
+                assert_eq!(s.connector_widgets.notion.title.as_ref().unwrap().text, "");
+                s.connector_widgets.notion.title = Some(TextEdit::new("new draft"));
+                save(&mut s);
+                assert!(s.actions.iter().any(|a| matches!(a,
+                    Action::ConnectorWrite(path, body)
+                        if *path == at(kind,PAGE) && body["grant_id"] == "second" && body["title"] == "new draft"
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn delayed_notion_save_only_updates_its_original_draft() {
         for (reply, changed, expected) in [
             (Err("offline".to_owned()), false, "pending"),
