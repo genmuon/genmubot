@@ -977,21 +977,26 @@ pub(super) fn chat(
                 .border(1.0, k.c.text_accent.alpha(0.55))
                 .fill(k.c.text_accent.alpha(0.04))
                 .transition(rune::Transition::opacity())
-                .child(
-                    row()
-                        .px(14.0)
-                        .py(8.0)
-                        .radius(crate::theme::radius::MD)
-                        .fill(crate::theme::raised_fill(k))
-                        .child(
-                            text(tr("松开添加到对话"))
-                                .font(font(k, 13.0, 500.0))
-                                .color(k.c.text_base),
-                        ),
-                ),
+                .child(drop_hint(k, tr("松开添加到对话"))),
         );
     }
     surface
+}
+
+/// Says in the frame around the chat what letting go does.
+pub(super) fn drop_hint(k: &Kit, words: String) -> El {
+    row()
+        .px(14.0)
+        .py(8.0)
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::raised_fill(k))
+        .child(
+            text(words)
+                .font(font(k, 13.0, 500.0))
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 fn starter(

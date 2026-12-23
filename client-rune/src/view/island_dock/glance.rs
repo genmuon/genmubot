@@ -13,7 +13,9 @@ mod tests;
 pub(in crate::view) use links::{
     Destination, drop_folder, drop_repository, folder_menu, pin_button,
 };
-pub(super) use links::{bookmarks, group, link, over_rail, sort_groups, toggle_stack};
+pub(super) use links::{
+    bookmarks, group, link, over_rail, remove, saved_name, sort_groups, toggle_stack,
+};
 pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
 
@@ -118,6 +120,11 @@ pub(crate) struct Glance {
     expanded: Option<Expanded>,
     stack: Option<String>,
     pub(in crate::view) dragging: Option<links::DragLink>,
+    /// Where and when the pointer last pressed a bookmark or let go of a pane. While it stays,
+    /// no preview follows.
+    pub(super) pressed: Option<([f32; 2], f64)>,
+    /// Where a bookmark was pressed, and until when another press there belongs to a double-click.
+    double: Option<([f32; 2], f64)>,
 }
 
 struct Expanded {
@@ -167,13 +174,13 @@ pub(crate) fn mail_changed(s: &mut State) {
         return;
     }
     if let Some(id) = current(s)
-        && let Some(Destination::Mail { pane, .. }) = link(s, id).map(|l| &l.target)
+        && let Some(Destination::Mail { pane, .. }) = links::destination(s, id)
         && s.mail
             .boxes
-            .get(pane)
+            .get(&pane)
             .is_some_and(|b| !b.needs_refresh && !b.relogin && !b.behind && b.page().is_some())
         && s.mail
-            .ui_for(pane)
+            .ui_for(&pane)
             .is_none_or(|ui| ui.error.is_none() && !ui.settings_page)
     {
         let id = id.to_owned();
@@ -203,6 +210,11 @@ pub(in crate::view) fn escape(s: &mut State) -> bool {
     true
 }
 
+/// Closes what a press opened, not what only follows the pointer.
+pub(in crate::view) fn let_go(s: &mut State) -> bool {
+    s.island_dock.glance.held && escape(s)
+}
+
 fn current(s: &State) -> Option<&str> {
     s.island_dock
         .glance
@@ -212,7 +224,15 @@ fn current(s: &State) -> Option<&str> {
 }
 
 pub(in crate::view) fn shown(s: &State) -> bool {
-    s.island_dock.glance.stack.is_some() || current(s).is_some()
+    let list = s.island_dock.glance.stack.as_deref();
+    list.is_some_and(|kind| !links::members(s, kind).is_empty()) || current(s).is_some()
+}
+
+/// Something is open that closes when the pointer leaves it. Every key of the rail asks, so
+/// this does not look whether a list has members.
+pub(super) fn passing(s: &State) -> bool {
+    let g = &s.island_dock.glance;
+    !g.held && (g.stack.is_some() || current(s).is_some())
 }
 
 pub(in crate::view) fn kinds(s: &State) -> Vec<&'static str> {
@@ -286,21 +306,58 @@ pub(super) fn anchor_key(s: &State) -> Option<String> {
             .find(|b| links::family(s, b) == Some(kind))
             .map(|b| key(b.id));
     }
-    let id = current(s)?;
+    current(s).map(|id| bookmark_key(s, id))
+}
+
+/// The key of the bookmark that stands for `id`, the same one for a whole stack.
+pub(super) fn bookmark_key(s: &State, id: &str) -> String {
+    if id == BOT {
+        return "sidebar-restore".to_owned();
+    }
     if pinned_usage(s, id) {
-        return Some("usage-entry".to_owned());
+        return "usage-entry".to_owned();
     }
     if pinned_space(s, id) {
-        return Some("space-entry".to_owned());
+        return "space-entry".to_owned();
     }
     if let Some(kind) = group(s, id)
         && let Some(rep) = bookmarks(s)
             .into_iter()
             .find(|b| links::family(s, b) == Some(kind))
     {
-        return Some(key(rep.id));
+        return key(rep.id);
     }
-    Some(key(id))
+    key(id)
+}
+
+/// What leads to the bookmarks where the window does not show them, else the rail itself.
+pub(super) fn way_in(s: &State) -> &'static str {
+    if narrow(s) {
+        if s.selected.is_some() {
+            "composer-plus"
+        } else {
+            "tab-widgets"
+        }
+    } else if s.island_dock.collapsed {
+        "island-restore-all"
+    } else {
+        "island-shelf"
+    }
+}
+
+/// The widget of the open preview, or the first one of the open list.
+fn first_id(s: &State) -> Option<&str> {
+    match s.island_dock.glance.stack.as_deref() {
+        Some(kind) => links::members(s, kind).first().map(|b| b.id),
+        None => current(s),
+    }
+}
+
+/// Where Space puts the keyboard: never on the button that closes what it opened.
+pub(super) fn first_key(s: &State) -> Option<String> {
+    let list = s.island_dock.glance.stack.is_some();
+    let control = if list { "member" } else { "open" };
+    first_id(s).map(|id| format!("glance-{control}-{id}"))
 }
 
 pub(super) fn hovering(s: &State, id: &str) -> bool {
@@ -398,6 +455,12 @@ pub(crate) fn fixture(s: &mut State, id: &str, references: bool) {
     }
 }
 
+/// A menu opened on a stack's bookmark is about the whole stack. A member has its own in its
+/// pane and, on a phone, on its preview.
+pub(super) fn stack_menu(s: &State, id: &str) -> bool {
+    s.menu_at.is_some() && menu_widget(s).is_none() && group(s, id).is_some()
+}
+
 pub(super) fn menu(
     s: &State,
     id: &str,
@@ -406,11 +469,18 @@ pub(super) fn menu(
     let Some(b) = links::entry(s, id) else {
         return list;
     };
+    let stack = stack_menu(s, id);
     let target = id.to_owned();
     list = list.item("glance-preview", tr("速览"), move |s| {
         crate::view::panels::close(s);
         close_popup(s);
-        enter(s, &target, true);
+        if stack {
+            // A press would close a list that is already open.
+            s.island_dock.glance.dismiss();
+            press(s, &target);
+        } else {
+            enter(s, &target, true);
+        }
     });
     if let Some(family) = links::family(s, &b)
         && links::members(s, family).len() > 1
@@ -445,7 +515,7 @@ pub(super) fn menu(
             });
         }
     }
-    if link(s, id).is_some() {
+    if !stack && link(s, id).is_some() {
         let remove = id.to_owned();
         list = list.item("glance-remove", tr("移除书签"), move |s| {
             crate::view::panels::close(s);
@@ -472,7 +542,78 @@ pub(super) fn press(s: &mut State, id: &str) {
         s.island_dock.flyout = None;
         return;
     }
+    if windows::SUPPORTED && !narrow(s) && links::showing(s, id) {
+        let pane = links::target(s, id).to_owned();
+        return put_away(s, &pane);
+    }
     expand(s, id);
+}
+
+/// The second press of a double-click. The first may have shifted the rail under the pointer,
+/// so it can land on another bookmark. A stack's own list opens and closes at any pace.
+pub(super) fn repeated(s: &mut State, id: &str, tx: &mut rune::Tx) -> bool {
+    let again = second_press(s, tx);
+    s.island_dock.glance.pressed = tx
+        .press_point()
+        .map(|p| ([p.window_x, p.window_y], tx.clock()));
+    if let Some((at, now)) = s.island_dock.glance.pressed {
+        let until = now + tx.double_click_interval();
+        s.island_dock.glance.double = Some((at, until));
+        tx.wake_at(until);
+    }
+    (group(s, id).is_none() || tx.press_clicks() < 2) && again
+}
+
+/// Under the rail and over the page that a bookmark opens in its place: the second press of a
+/// double-click is not for that page.
+pub(in crate::view) fn double_click(s: &State, origin: [f32; 2], zoom: f32) -> Option<El> {
+    let ([x, y], _) = s.island_dock.glance.double?;
+    let size = STEP / zoom;
+    Some(
+        el().key("double-click")
+            .absolute(
+                (x - origin[0]) / zoom - size / 2.,
+                (y - origin[1]) / zoom - size / 2.,
+            )
+            .size(size, size)
+            .preserve_focus_on_press(true)
+            .a11y_hidden()
+            .wheel_passes_below()
+            .hover_passes_below()
+            .on_press(|_: &mut State| {}),
+    )
+}
+
+pub(in crate::view) fn poll(s: &mut State, tx: &rune::Tx) -> bool {
+    let double = &mut s.island_dock.glance.double;
+    double.take_if(|(_, until)| *until <= tx.clock()).is_some()
+}
+
+/// The first press of this double-click was on a bookmark.
+pub(super) fn second_press(s: &State, tx: &rune::Tx) -> bool {
+    tx.press_point()
+        .zip(s.island_dock.glance.pressed)
+        .is_some_and(|(p, ([x, y], then))| {
+            tx.clock() - then <= tx.double_click_interval()
+                && (p.window_x - x).hypot(p.window_y - y) < STEP / 2.
+        })
+}
+
+/// Puts an open widget away, together with any preview. A mailbox at work stays.
+pub(super) fn put_away(s: &mut State, pane: &str) {
+    if s.mail.busy_for(pane) {
+        return;
+    }
+    s.island_dock.glance.change_view();
+    minimize(s, pane);
+}
+
+/// What a press on this bookmark opens is open already.
+pub(super) fn opened(s: &State, id: &str) -> bool {
+    match group(s, id) {
+        Some(kind) => s.island_dock.glance.stack.as_deref() == Some(kind),
+        None => links::showing(s, id),
+    }
 }
 
 pub(super) fn hold(s: &mut State, id: &str) {
@@ -497,11 +638,20 @@ pub(super) fn prefetch_connector(s: &mut State, id: &str) {
 }
 
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
-    if (!held && s.island_dock.glance.held)
+    if (!held && s.island_dock.glance.held && shown(s))
         || !s.ready
         || !allowed(s, id)
         || s.island_dock.carry.as_ref().is_some_and(|c| c.moved)
         || s.chat_carry.is_some()
+    {
+        return;
+    }
+    let rect = s.island_dock.drag_rects.get(id);
+    let pressed = s.island_dock.glance.pressed;
+    if !held
+        && rect
+            .zip(pressed)
+            .is_some_and(|(r, (at, _))| gesture::contains(*r, at))
     {
         return;
     }
@@ -510,6 +660,9 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
         g.peek = None;
         g.stack = Some(kind.to_owned());
         g.held = false;
+        return;
+    }
+    if !held && links::showing(s, id) {
         return;
     }
     let g = &mut s.island_dock.glance;
@@ -522,16 +675,32 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     warm(s, id);
 }
 
+/// The pointer left the rail or the open card. On the rail it may be on its way
+/// into the card, so there only a rest on another key closes it.
 pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
-    let g = &s.island_dock.glance;
-    if !g.held
-        && shown(s)
+    s.island_dock.glance.pressed = None;
+    if passing(s)
         && !tx.is_hovered("widget-glance")
-        && !anchor_key(s).is_some_and(|k| tx.is_hovered(&k))
+        && !tx.is_hovered("island-shelf")
         && s.chat_carry.is_none()
     {
         s.island_dock.glance.dismiss();
     }
+}
+
+pub(super) fn rest(s: &mut State, key: &str, tx: &mut rune::Tx) {
+    if passing(s) && anchor_key(s).as_deref() != Some(key) {
+        s.island_dock.glance.dismiss();
+    }
+    tx.read_presented(key, |s: &mut State, drawn, _| {
+        // Unless the rail moved and brought this key under a still pointer.
+        let pressed = &mut s.island_dock.glance.pressed;
+        if let (Some((rect, _)), Some((at, _))) = (drawn, *pressed)
+            && !gesture::contains(rect, at)
+        {
+            *pressed = None;
+        }
+    });
 }
 
 fn key(id: &str) -> String {
@@ -558,6 +727,7 @@ pub(super) fn expand(s: &mut State, id: &str) {
     }
     let target = link(s, id).map(|v| v.target.clone());
     let pane = links::target(s, id).to_owned();
+    let whole = links::destination(s, id).filter(|_| !s.mail.busy_for(&pane));
     let origin = if is_shown(s, &pane) {
         s.island_dock
             .glance
@@ -581,6 +751,13 @@ pub(super) fn expand(s: &mut State, id: &str) {
         super::show_space(s);
     } else {
         super::show(s, id);
+        match whole {
+            Some(Destination::Mail { folder, filter, .. }) => s.mail.open_filter(folder, filter),
+            Some(Destination::Repository { repo, .. }) => {
+                connector_widget::focus_project(s, id, repo)
+            }
+            _ => {}
+        }
     }
     // A phone leaves the conversation as part of opening a pane.
     s.island_dock.glance.expanded = origin.filter(|_| is_shown(s, &pane));

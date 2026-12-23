@@ -1000,16 +1000,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             },
         ));
     }
-    super::island_dock::header_actions(
-        s,
-        k,
-        id,
-        "mail-widget-header",
-        head,
-        None,
-        "mail-minimize",
-        s.action(|s| s.mail.hide()),
-    )
+    super::island_dock::header_actions(s, k, id, "mail-widget-header", head, None, "mail-minimize")
 }
 
 fn panel_body(s: &View<'_>, k: &Kit) -> El {
@@ -4126,6 +4117,13 @@ pub(super) fn dismiss_confirm(state: &mut State) {
     {
         view.action(|s| s.mail.confirmation = None)(state);
     }
+}
+
+/// Whether the open question is to delete a mailbox. It is asked in the workbench, as the dialogs
+/// of the rail are.
+pub(super) fn deleting(s: &State) -> bool {
+    confirmation(s, &MailUi::default())
+        .is_some_and(|view| matches!(view.mail.confirmation, Some(Confirmation::DeleteMailbox(_))))
 }
 
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.

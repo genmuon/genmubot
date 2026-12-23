@@ -68,6 +68,9 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     state
         .motion
         .note_business_poll(time, rune::commit_generation());
+    // This work serves the open card, also while a menu stands over the workbench beside it.
+    // What ends such a menu here goes through `popout::end_menu`.
+    view::popout::leave(state, tx.window_key());
     let data = controller::poll(state, time, tx);
     let cards = view::popout::poll(state, time, tx);
     let content = desktop::content::bind(state, tx)
@@ -75,7 +78,10 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     let widgets = !state.fixture && view::widget::pump(state, tx);
     let downloads =
         desktop::downloads::poll(state, tx) | desktop::downloads::poll_thumbnails(state, tx);
-    desktop::poll(state, tx) || cards || motion || downloads || content || widgets || data
+    let changed =
+        desktop::poll(state, tx) || cards || motion || downloads || content || widgets || data;
+    view::popout::enter(state, tx.window_key());
+    changed
 }
 
 fn release_window_caches(state: &mut State) {
@@ -540,6 +546,41 @@ mod tests {
         assert!(state.panel_cache.contains_key("/genmu/plan"));
         assert!(!state.panel_cache.contains_key("/storage"));
         assert!(!state.panel_cache.contains_key("/market"));
+    }
+
+    #[test]
+    fn a_menu_in_the_workbench_does_not_end_the_remote_screen_in_another_window() {
+        let size = (1180.0, 800.0);
+        let mut spec = rune::AppSpec::new("Main", size, State::default, view::view);
+        spec.poll = Some(poll);
+        let mut rt = rune::App::new(spec)
+            .turn_scope_with_key(view::popout::enter, view::popout::leave)
+            .headless_runtime(size, rune::Env::new(false, 1.0));
+        rt.state.fixture = true;
+        rt.update(|s, _| fixtures::screen(s));
+        rt.frame(0.0);
+        let window = rt
+            .state
+            .popouts
+            .panel()
+            .expect("screen window")
+            .key()
+            .to_owned();
+        for menu in [None, Some("chat-more".to_owned())] {
+            rt.update(|s, _| {
+                if menu.is_some() {
+                    s.panel = menu.clone();
+                }
+            });
+            rt.frame(0.6);
+            rt.frame(0.6);
+            assert_eq!(rt.find("workbench-menu").is_some(), menu.is_some());
+            rt.with_window(&window, |w| {
+                w.frame(0.0);
+                assert!(w.find("screen-picture").is_some(), "{menu:?}");
+            })
+            .unwrap();
+        }
     }
 
     #[test]

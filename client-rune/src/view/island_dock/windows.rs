@@ -374,7 +374,7 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 /// The main window may never be shown on a login launch. Wait for the live
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
-    let peek_changed = super::edge_peek::poll(s, tx);
+    let peek_changed = super::edge_peek::poll(s, tx) | super::forget_seen(s);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -838,37 +838,11 @@ fn dock(s: &mut State, id: &str) {
     }
     remove(s, id);
     if allowed(s, id) {
-        s.island_dock.collapsed = false;
-        if narrow(s) {
-            if id != USAGE {
-                if s.island_dock.layout.columns.is_empty() {
-                    reveal(s, id);
-                } else {
-                    let highest = s
-                        .island_dock
-                        .visits
-                        .values()
-                        .copied()
-                        .max()
-                        .unwrap_or_default();
-                    s.island_dock
-                        .visits
-                        .insert(id.to_owned(), highest.saturating_add(1));
-                    if let Some(col) = s
-                        .island_dock
-                        .layout
-                        .columns
-                        .iter_mut()
-                        .find(|col| col.iter().any(|open| open == id))
-                    {
-                        col.retain(|open| open != id);
-                        col.push(id.to_owned());
-                    } else if let Some(last) = s.island_dock.layout.columns.last_mut() {
-                        last.push(id.to_owned());
-                    }
-                }
-            }
-        } else {
+        // Taking one widget back is not asking for everything else that was hidden.
+        if s.island_dock.collapsed && !narrow(s) {
+            s.island_dock.layout.retain(|open| open == id);
+        }
+        if !narrow(s) || id != USAGE {
             reveal(s, id);
         }
     }
@@ -2647,6 +2621,245 @@ mod tests {
     }
 
     #[test]
+    fn a_card_in_its_own_window_does_not_hold_back_bookmark_previews() {
+        for market in [false, true] {
+            for own_window in [true, false] {
+                let mut rt = runtime();
+                rt.update(|s, tx| {
+                    crate::fixtures::shelf(s);
+                    if market {
+                        crate::view::stage::open(s, crate::view::stage::MARKET);
+                    } else {
+                        s.panel = Some("appearance".into());
+                    }
+                    if own_window {
+                        popout::poll(s, 0., tx);
+                    }
+                });
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+                rt.pointer_move(x, y);
+                rt.frame(0.);
+                for _ in 0..60 {
+                    rt.frame(1. / 60.);
+                }
+                assert_eq!(
+                    rt.find("widget-glance").is_some(),
+                    own_window,
+                    "market: {market}"
+                );
+                assert_eq!(glance::shown(&rt.state), own_window, "market: {market}");
+                if own_window {
+                    let window = rt.state.popouts.top().unwrap().key().to_owned();
+                    rt.on_key = Some(crate::view::window_key);
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default(),
+                    });
+                    rt.frame(0.);
+                    assert!(!glance::shown(&rt.state), "market: {market}");
+                    assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn previews_go_on_after_a_reply_ended_a_bookmarks_menu() {
+        use crate::view::island_dock as dock;
+        let ends: [fn(&mut State); 4] = [
+            // A page that was asked for before takes its place, such as a new one in Space.
+            |s| popout::show(s, "new-bot"),
+            // The widget was deleted on another device.
+            |s| {
+                s.islands.retain(|item| item["id"] != "fixture-mail");
+                dock::sync(s);
+            },
+            // A mailbox opens once it is signed in.
+            |s| dock::open_mail(s, "fixture-mail"),
+            // The connection was lost.
+            dock::reset,
+        ];
+        for (case, end) in ends.into_iter().enumerate() {
+            for card in [None, Some("appearance".to_owned())] {
+                let mut rt = runtime();
+                rt.update(|s, tx| {
+                    crate::fixtures::shelf(s);
+                    s.panel = card.clone();
+                    popout::poll(s, 0., tx);
+                });
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find("island-bookmark-fixture-mail").unwrap();
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some());
+                rt.update(|s, tx| {
+                    // Replies arrive between turns, with the card's page back in place.
+                    popout::leave(s, tx.window_key());
+                    end(s);
+                    popout::poll(s, 0., tx);
+                    popout::enter(s, tx.window_key());
+                });
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_none(), "{case}, {card:?}");
+                assert!(!covers_content(&rt.state), "{case}, {card:?}");
+                let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+                rt.pointer_move(x, y);
+                for _ in 0..60 {
+                    rt.frame(1. / 60.);
+                }
+                assert!(rt.find("widget-glance").is_some(), "{case}, {card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_in_its_own_window_does_not_keep_a_widget_out_of_the_chat() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            crate::fixtures::shelf(s);
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+        let (chat_x, chat_y) = rt.find("composer").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(chat_x, chat_y);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_some());
+        rt.pointer_up(chat_x, chat_y);
+        rt.frame(0.);
+        assert!(rt.state.selected_references().reply.is_some());
+        assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+    }
+
+    #[test]
+    fn the_rail_asks_in_the_workbench_beside_a_card_in_its_own_window() {
+        use crate::mail_operations::Confirmation;
+        fn right_click(rt: &mut rune::Runtime<State>, key: &str) {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find(key).unwrap();
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+        }
+        type Ask = fn(&mut rune::Runtime<State>);
+        let ask: [(_, Ask, _); 5] = [
+            (
+                "island-popup",
+                |rt| {
+                    press(rt, "island-bookmark-fixture-mail");
+                    press(rt, "glance-unlink-link-1");
+                },
+                "island-delete-confirm",
+            ),
+            ("island-popup", |rt| press(rt, "island-add"), "panel-close"),
+            (
+                "island-layout-popup",
+                |rt| right_click(rt, "island-add"),
+                "panel-close",
+            ),
+            (
+                "island-popup",
+                |rt| {
+                    right_click(rt, "island-bookmark-fixture-github");
+                    press(rt, "island-rename");
+                },
+                "island-popup-close",
+            ),
+            (
+                "mail-confirmation",
+                |rt| {
+                    right_click(rt, "island-bookmark-fixture-mail");
+                    rt.frame(0.);
+                    rt.update(|s, _| {
+                        // A row of the menu closes it and asks.
+                        s.panel = None;
+                        close_popup(s);
+                        s.mail.activate(Some("fixture-mail".into()));
+                        let scope = s.mail.scope();
+                        s.mail.confirmation = scope.map(Confirmation::DeleteMailbox);
+                    });
+                },
+                "mail-confirm-cancel",
+            ),
+        ];
+        for (dialog, ask, answer) in ask {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                crate::fixtures::shelf(s);
+                let folder = s.mail.boxes["fixture-mail"].folder.clone();
+                s.island_dock.glance.restore(&json!({
+                    "links": [{"id": "link-1", "target": {
+                        "kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread",
+                    }}],
+                    "stacks": ["mail"],
+                }));
+                let pull = json!({"repo": "example/studio", "number": 21});
+                crate::view::connector_widget::pull::open(s, "fixture-github", &pull);
+                let typed = rune::TextEdit::new("Typed in the card");
+                s.edits.insert("pull-review-body".into(), typed);
+                popout::poll(s, 0., tx);
+            });
+            let card = rt.state.popouts.panel().unwrap().key().to_owned();
+            ask(&mut rt);
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            rt.frame(0.);
+            assert!(rt.presented(dialog).is_some(), "{answer}");
+            let inside = rt.with_window(&card, |w| {
+                w.frame(0.);
+                w.presented(dialog).is_some()
+            });
+            assert_eq!(inside, Some(false), "{answer}");
+            assert!(glance::link(&rt.state, "link-1").is_some());
+            press(&mut rt, answer);
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            assert!(rt.state.island_dock.popup.is_none(), "{answer}");
+            let removed = glance::link(&rt.state, "link-1").is_none();
+            assert_eq!(removed, answer == "island-delete-confirm");
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), card, "{answer}");
+            assert_eq!(rt.state.edits["pull-review-body"].text, "Typed in the card");
+        }
+    }
+
+    #[test]
+    fn a_menu_beside_a_dialog_in_its_own_window_leaves_nothing_behind() {
+        let mut rt = runtime();
+        let poll = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+        };
+        rt.update(|s, _| crate::fixtures::shelf(s));
+        press(&mut rt, "island-add");
+        poll(&mut rt);
+        assert!(rt.state.popouts.panel().is_some());
+        let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        poll(&mut rt);
+        assert!(rt.find("workbench-menu").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        poll(&mut rt);
+        assert!(rt.find("workbench-menu").is_none());
+        assert_eq!(rt.state.panel, None);
+        assert!(!covers_content(&rt.state));
+    }
+
+    #[test]
     fn native_close_cannot_redock_a_widget_under_a_menu_or_a_rename_dialog() {
         let id = "fixture-github";
         let (mut rt, widget) = opened(crate::fixtures::github_widget, id);
@@ -3038,6 +3251,24 @@ mod tests {
             Mode::Full
         );
         assert_eq!(rt.shared_window_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_widget_changed_while_folded_on_the_desktop_is_marked_until_it_unfolds() {
+        let (mut rt, _) = opened(|_| {}, "item");
+        let marked = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, _| super::super::mark_saved(s, vec!["item".into()]));
+            !rt.state.island_dock.fresh.is_empty()
+        };
+        assert!(!marked(&mut rt), "its own window shows it");
+        rt.update(|s, tx| change_mode(s, "item", Mode::Icon, tx));
+        rt.frame(0.);
+        assert!(marked(&mut rt));
+        press(&mut rt, "island-bookmark-item");
+        rt.update(|s, tx| assert!(poll_windows(s, tx)));
+        rt.frame(0.);
+        rt.update(|s, tx| assert!(poll_windows(s, tx), "the rail must redraw"));
+        assert!(rt.state.island_dock.fresh.is_empty());
     }
 
     #[test]
@@ -3866,6 +4097,7 @@ mod tests {
             dock(s, USAGE);
             dock(s, "item");
         });
+        assert!(is_shown(&rt.state, "item"));
         assert_eq!(rt.state.island_dock.layout.columns.len(), 2);
         assert_eq!(
             rt.state.island_dock.layout.heights.get("item"),
@@ -3884,6 +4116,30 @@ mod tests {
         rt.frame(0.0);
         assert!(!detached(&rt.state, "two"));
         assert!(is_shown(&rt.state, "two"));
+    }
+
+    #[test]
+    fn a_widget_taken_back_while_all_are_hidden_leaves_the_others_at_their_bookmarks() {
+        // It left a place among the panes when it moved out, or just its bookmark.
+        for placed in [true, false] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.islands
+                    .push(json!({"id":"two","name":"Two","version":"v1"}));
+                show(s, "two");
+                if placed {
+                    show(s, "item");
+                }
+                open(s, "item", tx);
+                super::super::collapse(s);
+            });
+            rt.frame(0.0);
+            assert!(rt.find("island-bookmark-two").is_none());
+            rt.update(|s, _| dock(s, "item"));
+            rt.frame(0.0);
+            assert_eq!(super::super::columns(&rt.state), [["item"]]);
+            assert!(rt.find("island-bookmark-two").is_some());
+        }
     }
 
     #[test]

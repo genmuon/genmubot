@@ -80,6 +80,25 @@ pub(super) fn bookmark_count(count: u64, rail: bool, k: &Kit) -> El {
         .role("status")
 }
 
+/// A widget not opened yet. On the rail the word takes a count's place and type. In a language
+/// where it is wider than "99+", and would touch the icon or the rim, a dot says it.
+pub(super) fn bookmark_new(rail: bool, k: &Kit) -> El {
+    let word = tr("新");
+    if !rail {
+        return badge(word, Tone::Iris, k);
+    }
+    let style = |size| crate::theme::ui(line(k, 12.0).min(size), 600.0);
+    let fits = |size: &f32| rune::text::measure(&word, &[], style(*size), None).0 <= 20.0;
+    match [12.0, 10.0].into_iter().find(fits) {
+        Some(size) => text(word.clone())
+            .font(style(size))
+            .color(k.c.text_accent)
+            .role("status")
+            .label(word),
+        None => dot(word, k),
+    }
+}
+
 /// `dot`: 8pt of plain accent, only saying something is new; `label` is what a reader hears.
 pub fn dot(label: impl Into<String>, k: &Kit) -> El {
     el().size(8.0, 8.0)

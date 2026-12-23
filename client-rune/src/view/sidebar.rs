@@ -156,7 +156,7 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
             rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, badge)
                 .label(name)
                 .disabled(!s.ready)
-                .on_press(toggle_company),
+                .on_press(island_dock::once(toggle_company)),
         );
     }
     let mut button =
@@ -395,6 +395,15 @@ fn collaboration_news(s: &State) -> News {
     rooms
 }
 
+/// What the bookmarks of the Bots and the group chats have to say together, in words and marks.
+pub(super) fn hidden_news(s: &State, k: &Kit) -> Option<(String, El)> {
+    let (mut news, rooms) = (news(s), collaboration_news(s));
+    news.unread |= rooms.unread;
+    news.pending += rooms.pending;
+    let marks = bookmark_marks(&news, k)?;
+    Some((attention_words(news)?, marks))
+}
+
 pub(super) fn collaboration_has_news(s: &State) -> bool {
     let rooms = collaboration_news(s);
     rooms.unread || rooms.pending > 0
@@ -464,16 +473,8 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             !s.ready || s.busy || !can_create,
             |s| super::room::open(s, None),
         ));
-    let header = island_dock::header_actions(
-        s,
-        k,
-        COLLAB,
-        "rooms-header",
-        header,
-        None,
-        "rooms-minimize",
-        |_| {},
-    );
+    let header =
+        island_dock::header_actions(s, k, COLLAB, "rooms-header", header, None, "rooms-minimize");
     let query = s
         .collaboration_filter
         .as_ref()
@@ -976,7 +977,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         head,
         None,
         "sidebar-minimize",
-        |_| {},
     );
     let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
     if narrow
@@ -2398,35 +2398,47 @@ fn news(s: &State) -> News {
     news
 }
 
+/// What the Bot list has to say in words.
+pub(super) fn news_words(s: &State) -> Option<String> {
+    attention_words(news(s))
+}
+
 pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
     attention_dot(news(s), k)
 }
 
-fn attention_dot(news: News, k: &Kit) -> Option<El> {
+/// What waits for the owner comes first.
+fn attention_words(news: News) -> Option<String> {
     if news.pending > 0 {
-        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
-        Some(super::badge::dot(label, k))
+        let count = news.pending.to_string();
+        Some(genmubot_client_core::i18n::t("{0} 项等你处理", &[&count]))
     } else {
-        unread_dot(news.unread, k)
+        news.unread.then(|| tr("未读"))
     }
+}
+
+fn attention_dot(news: News, k: &Kit) -> Option<El> {
+    attention_words(news).map(|label| super::badge::dot(label, k))
+}
+
+fn bookmark_marks(news: &News, k: &Kit) -> Option<El> {
+    (news.pending > 0 || news.unread).then(|| {
+        el().w_full()
+            .h_full()
+            .center()
+            .children((news.pending > 0).then(|| {
+                let label =
+                    genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
+                super::badge::bookmark_count(news.pending, true, k).label(label)
+            }))
+            .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
+    })
 }
 
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     let news = news(s);
     if !island {
-        return (news.pending > 0 || news.unread).then(|| {
-            el().w_full()
-                .h_full()
-                .center()
-                .children((news.pending > 0).then(|| {
-                    let label = genmubot_client_core::i18n::t(
-                        "{0} 项等你处理",
-                        &[&news.pending.to_string()],
-                    );
-                    super::badge::bookmark_count(news.pending, true, k).label(label)
-                }))
-                .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
-        });
+        return bookmark_marks(&news, k);
     }
     let working = news.working;
     (working || news.unread || news.pending > 0).then(|| {
@@ -2643,7 +2655,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 tx.live_only();
             })
             .label(me)
-            .on_press(open_owner_menu),
+            .on_press(island_dock::once(open_owner_menu)),
     ];
     let upgrade = if rail {
         panels::providers::cli_upgrade(s).map(|(title, ready)| {
@@ -2665,7 +2677,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             button
                 .label(title)
                 .disabled(!ready)
-                .on_press(panels::providers::start_cli_upgrade)
+                .on_press(island_dock::once(panels::providers::start_cli_upgrade))
         })
     } else {
         panels::cli_upgrade_button(s, k)
@@ -2700,22 +2712,22 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 rail_glyph(k, icon, selected)
             };
             let key = rail_key(s, k, key, &name, mark, None, [])
-                .label(name.clone())
+                .label(name)
                 .disabled(off);
             if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+                let key = super::island_dock::mark_open(s, k, key, id);
                 super::island_dock::bookmark_button(s, k, key, id)
             } else {
-                key.on_press(press)
+                key.on_press(island_dock::once(press))
             }
         } else {
-            let button = icon_button_off(key, name.clone(), icon, size, k, off, press);
+            let button = icon_button_off(key, name, icon, size, k, off, press);
             if selected {
                 crate::theme::chosen(k, button)
             } else {
                 button
             }
-        }
-        .label(name);
+        };
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)

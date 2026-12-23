@@ -83,7 +83,7 @@ pub(in crate::view) mod tests {
     }
 
     #[test]
-    fn market_bookmark_returns_to_bots_on_narrow_screens() {
+    fn the_market_covers_a_narrow_screen_and_returns_to_bots() {
         let state = State {
             fixture: true,
             ready: true,
@@ -98,7 +98,8 @@ pub(in crate::view) mod tests {
         for _ in 0..4 {
             rt.frame(0.0);
         }
-        tap(&mut rt, "tab-widgets");
+        tap(&mut rt, "tab-me");
+        tap(&mut rt, "settings-market");
         assert!(rt.find("market-sheet").is_some());
         assert!(rt.find("island-pane-bots").is_none());
         let page = rt

@@ -7,6 +7,8 @@ const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
     id: String,
+    /// A saved bookmark or a stack is no pane of its own: it moves alone and stays on the rail.
+    stays: bool,
     preview: Option<windows::Preview>,
     pub(super) moved: bool,
     /// Where a shelf sort would put it: a 2pt accent line between two keys.
@@ -33,7 +35,15 @@ enum Drop {
         side: Placement,
         marker: [f32; 4],
     },
+    /// An app's own widget is not a Bot's to change: what it shows is quoted.
+    Quote {
+        marker: [f32; 4],
+    },
     Edit {
+        marker: [f32; 4],
+    },
+    /// Back on the rail, an open pane goes away.
+    Rail {
         marker: [f32; 4],
     },
 }
@@ -55,11 +65,18 @@ fn dockable(s: &State, id: &str) -> bool {
     matches!(id, BOT | COLLAB | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
 }
 
-fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
+fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
+    let from = carry.id.as_str();
     let space = s.island_dock.space.get();
     // The new-column target extends past the rail, under floating cards.
     if !dockable(s, from) || super::super::stage::covers(s, point) {
         return None;
+    }
+    if glance::over_rail(s, point) && lanes.iter().flatten().any(|pane| pane.id == from) {
+        let marker = s.motion.anchor("island-shelf")?;
+        return (!s.mail.busy_for(from)).then(|| Drop::Rail {
+            marker: marker.map(|v| v / crate::theme::zoom(s)),
+        });
     }
     let right = lanes
         .last()
@@ -136,12 +153,28 @@ fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Op
     {
         return drop(lanes.first()?.first()?, Placement::Right);
     }
-    let marker = chat_target(s, point, right)?;
-    let app = island(s, from)
-        .filter(|item| !super::super::connector_widget::read_only(item))
-        .and_then(super::super::connector_widget::kind)
-        .is_some();
-    (app || edit_owner(s, from).is_some()).then_some(Drop::Edit { marker })
+    let [x, y, w, h] = chat_target(s, point, right)?;
+    let marker = [x + RAIL, y, w - RAIL, h];
+    // Nothing would take the drop under a card or without a connection.
+    if s.panel.is_some() && super::super::popout::covers_main(s)
+        || s.backend_session.is_none() && !s.fixture
+    {
+        return None;
+    }
+    let widget = island(s, from)?;
+    let archived = super::super::conversation::archived(s);
+    if let Some(kind) = super::super::connector_widget::kind(widget) {
+        let chat = s.selected.is_some() || s.bots.iter().any(|bot| bot["main"] == true);
+        return (chat
+            && !archived
+            && !super::super::connector_widget::read_only(widget)
+            && super::super::connector_widget::quotable(s, kind))
+        .then_some(Drop::Quote { marker });
+    }
+    let owner = edit_owner(s, from)?;
+    // Another Bot's own chat opens in place of the archived one.
+    (carry.owner.as_deref() == Some(owner) && !(archived && s.selected.as_deref() == Some(owner)))
+        .then_some(Drop::Edit { marker })
 }
 
 pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
@@ -192,6 +225,8 @@ fn bind_source(
                 drag.set_data_xy([drag.start_x, drag.w]);
                 s.island_dock.carry = Some(Carry {
                     id: id.clone(),
+                    stays: glance::link(s, &id).is_some()
+                        || shelf && glance::group(s, &id).is_some(),
                     preview: None,
                     moved: false,
                     sort: None,
@@ -226,7 +261,11 @@ fn bind_source(
             {
                 s.replies.preview = Some(pin.clone());
             }
-            let can_detach = moved && windows::allowed(s, &id);
+            if shelf && moved && !carry.moved {
+                // A lifted bookmark leaves the row whose hover would have closed this.
+                glance::escape(s);
+            }
+            let can_detach = moved && !carry.stays && windows::allowed(s, &id);
             // A maximized window may fill the display. Accept the last few
             // points at the edge too, without previewing a conflicting dock drop.
             let [x, y] = drag.window_point();
@@ -253,9 +292,9 @@ fn bind_source(
                         let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                         Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                     });
-            let is_link = glance::link(s, &id).is_some();
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !on_rail && !is_link && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && !carry.stays && (!detach || carry.preview.is_none())
+            {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
@@ -268,8 +307,8 @@ fn bind_source(
             // same drop on release. An open pane can cross the edge ahead of its pointer.
             let detach =
                 detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
-            let over = if moved && !on_rail && !detach && !is_link {
-                target(s, &id, [x / zoom, y / zoom], &lanes)
+            let over = if moved && !on_rail && !detach && !carry.stays {
+                target(s, &carry, [x / zoom, y / zoom], &lanes)
             } else {
                 None
             };
@@ -339,6 +378,9 @@ fn bind_source(
             if carry.moved {
                 s.island_dock.dropped = Some(id.clone());
             }
+            if !shelf {
+                s.island_dock.glance.pressed = Some((drag.window_point(), tx.clock()));
+            }
             if let Some(pin) = s.replies.preview.take()
                 && (detach || matches!(carry.over, Some(Drop::Place { .. })))
                 && !super::super::widget::answers::pin_card(s, &pin)
@@ -356,32 +398,18 @@ fn bind_source(
                         let dock = &mut s.island_dock;
                         dock.layout.place(&id, &to, side, dock.space.get());
                     }
-                    // An app's own widget is not a Bot's to change: what it shows is quoted.
-                    Drop::Edit { .. }
-                        if carry.session == s.backend_session
-                            && s.panel.is_none()
-                            && island(s, &id)
-                                .and_then(super::super::connector_widget::kind)
-                                .is_some() =>
-                    {
-                        super::super::connector_widget::quote(s, &id)
-                    }
-                    Drop::Edit { .. }
-                        if carry.session == s.backend_session
-                            && carry.owner.as_deref() == edit_owner(s, &id)
-                            && s.panel.is_none() =>
-                    {
-                        begin_edit(s, &id)
-                    }
-                    Drop::Edit { .. } => {}
+                    Drop::Quote { .. } => super::super::connector_widget::quote(s, &id),
+                    Drop::Edit { .. } => begin_edit(s, &id),
+                    Drop::Rail { .. } => glance::put_away(s, &id),
                 }
             }
         })
 }
 
 /// While carried, the piece rides on the pointer above everything else.
-pub(super) fn lift(s: &State, id: &str, element: El) -> El {
-    let Some(carry) = s.island_dock.carry.as_ref().filter(|carry| carry.id == id) else {
+pub(super) fn lift(s: &State, id: &str, shelf: bool, element: El) -> El {
+    let carry = s.island_dock.carry.as_ref();
+    let Some(carry) = carry.filter(|carry| carry.id == id && (shelf || !carry.stays)) else {
         return element;
     };
     // Bind once on press. Keep pointer capture on the original header even
@@ -420,9 +448,22 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         );
     }
     let destination = carry.over.as_ref()?;
-    let (marker, editing) = match destination {
-        Drop::Place { marker, .. } => (*marker, false),
-        Drop::Edit { marker } => (*marker, true),
+    let (marker, words) = match destination {
+        Drop::Place { marker, .. } | Drop::Rail { marker } => (*marker, None),
+        Drop::Quote { marker } => (*marker, Some(tr("引用到对话"))),
+        Drop::Edit { marker } => {
+            let mut words = tr("让 AI 改");
+            // The drop opens the chat of the widget's own Bot.
+            if s.selected != carry.owner
+                && let Some(bot) = s
+                    .bots
+                    .iter()
+                    .find(|bot| bot["id"].as_str() == carry.owner.as_deref())
+            {
+                words += &format!(" · {}", bot["name"].as_str().unwrap_or_default());
+            }
+            (*marker, Some(words))
+        }
     };
     let [x, y, width, height] = marker;
     let indicator = el()
@@ -431,13 +472,24 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         .size(width, height)
         .radius(crate::theme::radius::XS)
         .a11y_hidden();
-    Some(if editing {
+    Some(if let Drop::Place { .. } = destination {
+        indicator.fill(k.c.bg_accent)
+    } else {
         indicator
             .fill(k.c.bg_accent.alpha(0.06))
-            // Dragged over: a 2pt accent outline.
+            // Dragged over: a 2pt accent outline, also around the pane under the pointer.
             .border(2.0, k.c.bg_accent)
-    } else {
-        indicator.fill(k.c.bg_accent)
+            .raise()
+            // At the top. The pane hangs from the pointer, often in a window of its own,
+            // and would cover the middle.
+            .justify_center()
+            .items_start()
+            .pt(12.0)
+            .children(words.map(|words| {
+                super::super::conversation::drop_hint(k, words)
+                    .max_w(width - 24.0)
+                    .border(1.0, k.c.bg_accent)
+            }))
     })
 }
 

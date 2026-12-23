@@ -47,7 +47,7 @@ His curves and durations can stay as they are; there is no need to force them on
 
 ### Native bookmark rail
 
-The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell. Entering the name opens the preview.
+The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell, or 300 ms while a hover preview or list is open. Resting for 735 ms opens the preview; the Bot list's bookmark only shows its name.
 
 ## 4. Risk tier
 

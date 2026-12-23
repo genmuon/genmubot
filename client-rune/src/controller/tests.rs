@@ -1536,12 +1536,17 @@ fn the_one_widget_a_bot_saves_opens_beside_the_chat() {
             vec![json!({"id":"main","main":true})],
             islands
                 .iter()
-                .map(|(id, version)| json!({"id": id, "name": "天气", "version": version}))
+                .map(|(id, version)| {
+                    json!({"id": id, "name": "天气", "bot_id": "main", "version": version})
+                })
                 .collect(),
         )
     };
     let shown = |state: &State, id: &str| crate::view::island_dock::is_shown(state, id);
-    let mut state = State::default();
+    let mut state = State {
+        selected: Some("main".into()),
+        ..State::default()
+    };
     apply_ev(&mut state, snapshot(&[("old", "v1")]));
     assert!(
         !shown(&state, "old"),
@@ -1562,6 +1567,83 @@ fn the_one_widget_a_bot_saves_opens_beside_the_chat() {
         !shown(&state, "a") && !shown(&state, "b"),
         "several at once stay bookmarks"
     );
+    let marked = ["a", "b"].map(String::from);
+    assert_eq!(state.island_dock.fresh, marked.into());
+}
+
+#[test]
+fn a_saved_widget_that_does_not_open_by_itself_marks_its_bookmark() {
+    for (case, selected, width, hidden) in [
+        ("another Bot's chat", Some("main"), 1180.0, false),
+        ("a group with that Bot", Some("room"), 1180.0, false),
+        ("no chat", None, 1180.0, false),
+        ("its own chat on a phone", Some("helper"), 390.0, false),
+        ("its own chat, widgets hidden", Some("helper"), 1180.0, true),
+    ] {
+        let (mut state, _commands, _events) = connected();
+        state.settled = true;
+        state.selected = selected.map(str::to_owned);
+        state.island_dock.collapsed = hidden;
+        let mut rt = runtime(state, (width, 800.0));
+        rt.frame(0.0);
+        for islands in [
+            vec![],
+            vec![json!({"id":"new","name":"天气","bot_id":"helper","version":"v1"})],
+        ] {
+            let bots = vec![
+                json!({"id":"main","main":true}),
+                json!({"id":"helper"}),
+                json!({"id":"room","provider":"room","members":["main","helper"]}),
+            ];
+            rt.update(|s, _| {
+                apply_ev(s, snap_ev(Value::Null, bots, islands));
+            });
+        }
+        assert_eq!(rt.state.selected.as_deref(), selected, "{case}");
+        let shown = crate::view::island_dock::is_shown(&rt.state, "new");
+        assert!(!shown && rt.state.island_dock.collapsed == hidden, "{case}");
+        assert!(rt.state.island_dock.fresh.contains("new"), "{case}");
+    }
+}
+
+#[test]
+fn a_new_mark_lasts_until_the_widget_is_opened_deleted_or_left_with_its_account() {
+    let bots = || vec![json!({"id":"alpha","main":true}), json!({"id":"helper"})];
+    let widget = |version: &str, data: &str| json!({"id":"new","name":"天气","bot_id":"helper","version":version,"data_version":data});
+    let (mut state, _commands, events) = connected();
+    state.settled = true;
+    let mut rt = runtime(state, (1180.0, 800.0));
+    let list = |rt: &mut rune::Runtime<State>, islands: Vec<Value>| {
+        events.send(snap_ev(json!({}), bots(), islands)).unwrap();
+        rt_poll(rt);
+        rt.frame(0.0);
+        rt_poll(rt);
+        rt.state.island_dock.fresh.contains("new")
+    };
+    let connect = |rt: &mut rune::Runtime<State>, session: u32, owner: &str| {
+        let preferences = json!({"selected":"alpha"});
+        send_reconnect(&events, session, owner, "primary-a", preferences);
+        send_ready(&events, "connected");
+        rt_poll(rt);
+    };
+    connect(&mut rt, 1, "account-a");
+    assert!(!list(&mut rt, vec![widget("v1", "a")]), "the first list");
+    assert!(!list(&mut rt, vec![widget("v1", "b")]), "only its data");
+    assert!(list(&mut rt, vec![widget("v2", "b")]), "changed code");
+    connect(&mut rt, 2, "account-a");
+    assert!(list(&mut rt, vec![widget("v2", "c")]), "the same account");
+    for key in ["island-bookmark-new", "island-minimize-new"] {
+        settle(&mut rt);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(!list(&mut rt, vec![widget("v2", "d")]), "{key}");
+    }
+    assert!(list(&mut rt, vec![widget("v3", "d")]), "changed again");
+    assert!(!list(&mut rt, vec![]), "deleted");
+    assert!(list(&mut rt, vec![widget("v3", "d")]), "made again");
+    connect(&mut rt, 3, "account-b");
+    assert!(!list(&mut rt, vec![widget("v3", "d")]), "another account");
 }
 
 #[test]
@@ -2839,6 +2921,8 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     state.thread = Some("thread-1".into());
     state.thread_of.insert("alpha".into(), "thread-1".into());
     state.repositories.chosen = vec!["personal/previous".into()];
+    // The words are the whole process's, and the tests beside this one measure Chinese ones.
+    state.language = "ja".into();
     let expected = saved(&state);
     state.font_size = 18.0; // A change made after the worker captured its UI baseline.
     state.repositories.chosen = vec!["personal/local".into()];
@@ -2847,7 +2931,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
             session: 0,
             expected,
             value: json!({
-                "fontSize":16,"language":"ja","notify":"on","composerHeight":180,
+                "fontSize":16,"language":"zh","notify":"on","composerHeight":180,
                 "projectUpdateRepos":["personal/remote"],"teamProjectUpdateRepos":["team/remote"]
             }),
         })
@@ -2855,7 +2939,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     poll_once(&mut state);
     assert_eq!(state.font_size, 18.0);
     assert_eq!(state.composer_height, Some(180.0));
-    assert_eq!(state.language, "ja");
+    assert_eq!(state.language, "zh");
     assert!(state.notify);
     assert_eq!(state.composer.text, "unsent local draft");
     assert_eq!(state.thread.as_deref(), Some("thread-1"));
@@ -2865,7 +2949,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     };
     assert_eq!(session, 0);
     assert_eq!(value["fontSize"], 18.0);
-    assert_eq!(value["language"], "ja");
+    assert_eq!(value["language"], "zh");
     assert_eq!(value["drafts"]["alpha#thread-1"], "unsent local draft");
     assert_eq!(value["projectUpdateRepos"], json!(["personal/local"]));
     assert!(value.get("teamProjectUpdateRepos").is_none());
@@ -2878,6 +2962,86 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
         .unwrap();
     poll(&mut state, 0.1, &mut Tx::default());
     assert_eq!(state.font_size, 18.0);
+}
+
+#[test]
+fn a_phone_and_a_computer_share_their_panes_but_not_the_phones_page() {
+    use genmubot_client_core::{workbench_preference_delta, workbench_preferences};
+    use rune::{Env, Runtime};
+    const GITHUB: &str = "fixture-github";
+    const CALENDAR: &str = "fixture-calendar";
+    let device = |size| {
+        let mut rt = Runtime::new(
+            State::default(),
+            crate::view::view,
+            size,
+            Env::new(false, 1.0),
+        );
+        rt.update(|s, _| {
+            crate::fixtures::shelf(s);
+            s.deselect_bot();
+            let open = json!({"dockColumns":[["bots"],[GITHUB]],"dockSecondWidth":300.0});
+            apply_shared_preferences(s, &open);
+        });
+        rt.frame(0.0);
+        rt
+    };
+    let tap = |rt: &mut Runtime<State>, key: &str| {
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    };
+    let open = |rt: &Runtime<State>| {
+        ["bots", "fixture-mail", GITHUB, CALENDAR]
+            .into_iter()
+            .filter(|id| rt.find(&format!("island-pane-{id}")).is_some())
+            .collect::<Vec<_>>()
+    };
+    let mut computer = device((1440.0, 860.0));
+    let mut phone = device((390.0, 844.0));
+    assert_eq!(open(&computer), ["bots", GITHUB]);
+    assert_eq!(open(&phone), ["bots"]);
+    // The primary keeps one copy: a device sends what it changed and takes over the rest.
+    let mut primary = workbench_preferences(&saved(&computer.state));
+    let mut hand_over = |from: &Runtime<State>, to: &mut Runtime<State>| {
+        let sent = workbench_preference_delta(Some(&primary), &saved(&from.state));
+        let copy = primary.as_object_mut().unwrap();
+        copy.extend(sent.as_object().unwrap().clone());
+        let current = saved(&to.state);
+        let changes = shared_preference_changes(&current, &current, &primary);
+        to.update(|s, _| apply_shared_preferences(s, &changes));
+        to.frame(0.0);
+        let echo = workbench_preference_delta(Some(&primary), &saved(&to.state));
+        assert_eq!(echo, json!({}), "taking over is not an edit");
+        sent
+    };
+    for (key, page) in [
+        ("tab-widgets", "fixture-mail"),
+        ("island-bookmark-fixture-calendar", CALENDAR),
+        ("island-minimize-fixture-calendar", "bots"),
+        ("tab-widgets", "fixture-mail"),
+        ("tab-bots", "bots"),
+    ] {
+        tap(&mut phone, key);
+        assert_eq!(open(&phone), [page], "{key}");
+        assert_eq!(hand_over(&phone, &mut computer), json!({}), "{key}");
+        assert_eq!(open(&computer), ["bots", GITHUB], "{key}");
+    }
+    // The phone rests on its Bot list, then on a widget, while the computer opens and closes panes.
+    tap(&mut computer, "island-bookmark-fixture-calendar");
+    assert_eq!(
+        hand_over(&computer, &mut phone),
+        json!({"dockColumns":[["bots"],[GITHUB, CALENDAR]]})
+    );
+    assert_eq!(open(&phone), ["bots"]);
+    tap(&mut phone, "tab-widgets");
+    tap(&mut computer, "island-minimize-fixture-github");
+    hand_over(&computer, &mut phone);
+    assert_eq!(open(&computer), ["bots", CALENDAR]);
+    assert_eq!(open(&phone), ["fixture-mail"]);
 }
 
 #[test]

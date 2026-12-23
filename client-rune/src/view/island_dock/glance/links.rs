@@ -76,6 +76,23 @@ impl Destination {
         }
     }
 
+    /// Its pane, if open, lists exactly this.
+    fn listed(&self, s: &State) -> bool {
+        match self {
+            Self::Folder { path } => s.space.lists(path),
+            Self::Repository { pane, repo } => connector_widget::lists_project(s, pane, repo),
+            Self::Mail {
+                pane,
+                folder,
+                filter,
+            } => {
+                s.mail.boxes.get(pane).is_some_and(|b| {
+                    b.folder == *folder && b.filter == *filter && b.query.is_empty()
+                })
+            }
+        }
+    }
+
     fn name(&self, s: &State) -> String {
         match self {
             Self::Folder { path } => space::trail_of(s, path)
@@ -141,6 +158,46 @@ pub(in crate::view::island_dock) fn link<'a>(s: &'a State, id: &str) -> Option<&
 
 pub(super) fn target<'a>(s: &'a State, id: &'a str) -> &'a str {
     link(s, id).map_or(id, |l| l.target.pane())
+}
+
+/// What this bookmark opens inside its widget. A widget's own keeps the view it was left with,
+/// unless that is the filter of a saved bookmark: then it shows everything again.
+pub(super) fn destination(s: &State, id: &str) -> Option<Destination> {
+    if let Some(l) = link(s, id) {
+        return Some(l.target.clone());
+    }
+    let mut saved = s.island_dock.glance.saved.links.iter().map(|l| &l.target);
+    let filter = saved.find(|target| target.pane() == id && target.listed(s))?;
+    let pane = id.to_owned();
+    let whole = match filter {
+        // A place, not a filter.
+        Destination::Folder { .. } => return None,
+        Destination::Repository { .. } => Destination::Repository {
+            pane,
+            repo: String::new(),
+        },
+        Destination::Mail { .. } => {
+            // An open letter stays.
+            let b = s.mail.boxes.get(id).filter(|b| b.letter.is_none())?;
+            Destination::Mail {
+                pane,
+                folder: b.named("inbox").unwrap_or("INBOX").to_owned(),
+                filter: if b.unread_only {
+                    Filter::Unread
+                } else {
+                    Filter::All
+                },
+            }
+        }
+    };
+    (!whole.listed(s) && !detached(s, id)).then_some(whole)
+}
+
+/// An open pane already shows what this bookmark opens.
+pub(super) fn showing(s: &State, id: &str) -> bool {
+    let pane = target(s, id);
+    columns(s).into_iter().flatten().any(|shown| shown == pane)
+        && destination(s, id).is_none_or(|target| target.listed(s))
 }
 
 pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
@@ -254,6 +311,7 @@ pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
         g.saved.stacks.insert(kind.into());
         if stay {
             g.stack = Some(kind.into());
+            g.held = true;
         }
     } else if stay {
         enter(s, id, true);
@@ -281,7 +339,25 @@ pub(super) fn add(s: &mut State, target: Destination) {
     changed(s);
 }
 
-pub(super) fn remove(s: &mut State, id: &str) {
+/// What a saved bookmark is called while its destination is there.
+pub(in crate::view::island_dock) fn saved_name(s: &State, id: &str) -> Option<String> {
+    link(s, id).and_then(|l| entry(s, &l.id)).map(|b| b.name)
+}
+
+pub(super) fn ask_remove(s: &mut State, id: &str) {
+    if passing(s) {
+        // Without the pointer nothing would close the list after the answer.
+        s.island_dock.glance.dismiss();
+    }
+    s.island_dock.popup = Some(Popup::Bookmark {
+        id: id.to_owned(),
+        session: s.backend_session,
+        menu: Menu::Delete,
+        from_header: false,
+    });
+}
+
+pub(in crate::view::island_dock) fn remove(s: &mut State, id: &str) {
     let g = &mut s.island_dock.glance;
     g.saved.links.retain(|l| l.id != id);
     g.dismiss();

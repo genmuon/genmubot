@@ -1418,7 +1418,7 @@ pub fn shelf(s: &mut State) {
     mail_inbox(s);
     sample_usage(s);
     s.developer = true;
-    s.island_dock.layout.columns = vec![vec!["bots".into()]];
+    s.island_dock.layout = Default::default();
     s.islands[0]["name"] = loc(s, "工作邮箱", "Work mail", "仕事用メール").into();
     for (id, avatar, name, preview) in [
         (
@@ -2805,7 +2805,7 @@ pub fn bot_list(s: &mut State) {
         "request":{"connector":"github","method":"POST","path":"/repos/genmubot/site/pulls/42/merge","query":{},"body":{"merge_method":"squash"}},
     }]));
     s.selected = None;
-    s.island_dock.layout.columns = vec![vec!["bots".into()]];
+    s.island_dock.layout = Default::default();
 }
 
 pub fn phone_widgets(s: &mut State) {
@@ -4097,6 +4097,39 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn the_new_mark_fits_its_bookmark_in_every_language_at_the_largest_text_scale() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            for size in [(320.0, 680.0), (761.0, 600.0)] {
+                let mut s = State {
+                    language: lang.into(),
+                    ..Default::default()
+                };
+                phone_widgets(&mut s);
+                s.ui_size = 80.0;
+                s.font_size = 18.0;
+                s.islands
+                    .insert(0, json!({"id":"tides","name":"Tides","version":"v1"}));
+                s.island_dock.fresh.insert("tides".into());
+                let mut rt = Runtime::new(s, window, size, Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let [x, _, w, _] = rt.presented("island-bookmark-tides").unwrap().0;
+                let start = if size.0 > 760.0 { x + w / 2.0 } else { x };
+                let [left, _, width, _] = rt.presented("island-badge-tides").unwrap().0;
+                assert!(left >= start && left + width <= x + w, "{lang} {size:?}");
+                for part in rt.elements() {
+                    let mark = part.path.contains("/island-badge-tides");
+                    assert!(!(mark && part.text_cut), "{lang} {size:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn bookmark_titles_fit_in_every_language_at_the_largest_text_scale() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
@@ -4142,10 +4175,8 @@ mod localization_tests {
                         // A crowded phone strip keeps both built-ins as labelled icons.
                         use genmubot_client_core::i18n::t;
                         let label = match key {
-                            "island-bookmark-collaboration" => {
-                                Some(t("打开挂件 {0}", &[&t("协作列表", &[])]))
-                            }
-                            "island-bookmark-space" => Some(t("打开资料空间", &[])),
+                            "island-bookmark-collaboration" => Some(t("协作列表", &[])),
+                            "island-bookmark-space" => Some(t("资料空间", &[])),
                             _ => None,
                         };
                         if let Some(label) = label {
@@ -4281,7 +4312,7 @@ mod localization_tests {
                 json!({"id":"first","kind":"mail","name":"Inbox","pinned":true}),
                 json!({"id":"second","kind":"mail","name":"Other"}),
             ];
-            s.island_dock.layout.columns = vec![vec!["first".into()]];
+            view::island_dock::fixture_show(&mut s, "first");
             s.island_dock.glance.restore(&json!({"stacks":["mail"]}));
             let mut rt = Runtime::new(s, window, (320., 568.), Env::new(false, 1.));
             rt.frame(0.);

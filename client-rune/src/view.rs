@@ -158,6 +158,7 @@ fn drag_preview(s: &State, k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [E
 
 pub fn poll_motion(state: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     motion::poll(state, time, tx)
+        | island_dock::glance::poll(state, tx)
         | conversation::poll_task_time(state, tx)
         | composer_drag_scroll::poll(state, time, tx)
 }
@@ -501,7 +502,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         .top()
         .is_some_and(|w| Some(w.key()) != tx.window_key())
     {
-        return false;
+        return !popout::covers_main(s) && island_dock::glance::escape(s);
     }
     if panels::appearance::has_open_colour_card(s) {
         panels::appearance::close_colour_card(s);
@@ -956,7 +957,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .size(width, height)
         .origin(0.0, 0.0)
         .scale(zoom)
-        .min_w(0.0);
+        .min_w(0.0)
+        // A press on a bookmark leaves the keyboard in the field that is typed into. Escape
+        // closes what it opened before that field hears the key and drops the words.
+        .on_key_preview(|s: &mut State, event, _| {
+            event.key == rune::Key::Escape && island_dock::glance::let_go(s)
+        });
     // A phone's backdrop runs under the system bars too; see the end of this function.
     if caption_height == 0.0 && !cfg!(any(target_os = "android", target_os = "ios")) {
         window = crate::theme::desktop_canvas(window, s, &k, [width, height]);
@@ -985,6 +991,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         window = window.child(trigger.absolute(left, top));
     }
+    window = window.children(island_dock::glance::double_click(
+        s,
+        [canvas_left, canvas_top],
+        zoom,
+    ));
     if !narrow {
         let rail_right = dock_left + dock_width + island_dock::rail_width(s);
         // Bookmark captions can extend over the adjacent Company or Market card.
@@ -1208,6 +1219,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else {
         window = window.children(layer);
+        if popout::card_apart(s) {
+            window = window.children(island_dock::popup(s, &k, width, height));
+            if mail::deleting(s) {
+                let reduced = cx.is_reduced_motion();
+                window = window.children(mail::confirm_layer(s, &k, [width, height], reduced));
+            }
+        }
     }
     if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
         window = window.child(
@@ -2376,6 +2394,7 @@ fn sheet_layers(
     window = window.children(update::news_layer(s, k, [width, height], reduced));
     window = window.children(layer);
     if s.panel.as_deref() != Some("emoji-picker")
+        && !popout::card_apart(s)
         && let Some(popup) = island_dock::popup(s, k, width, height)
     {
         window = window.child(popup);
@@ -2383,7 +2402,9 @@ fn sheet_layers(
     window = window.children(space::layer(s, k, [width, height]));
     window = window.children(connector_widget::notion::layer(s, k, [width, height]));
     window = window.children(panels::overlays(s, k, [width, height]));
-    window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
+    if !popout::card_apart(s) || !mail::deleting(s) {
+        window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
+    }
     window = window.children(content::link_layer(s, k, [width, height], reduced));
     window
 }
@@ -2886,7 +2907,7 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
             h.navigation().team_cards_put_away(s);
         }
     });
-    s.panel = Some(panel.to_owned());
+    popout::show(s, panel);
     if panel == "settings" {
         s.edits.remove("settings-mobile-reading");
         s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "mobile-settings"));

@@ -797,9 +797,7 @@ pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
         close_team_pull(s);
         s.connector_widgets.pr_cards[slot("team-github")].take();
         s.connector_widgets.repo_names[slot("team-github")].take();
-        if s.panel.as_deref() == Some(TEAM_MENU) {
-            s.panel = None;
-        }
+        super::popout::end_menu(s, TEAM_MENU);
         discard_paths(s, |key| key.starts_with(TEAM_FEED));
         s.connector_widgets.read_at[APP_GITHUB][1] = None;
         s.connector_widgets.synced_at[APP_GITHUB][1] = None;
@@ -1348,14 +1346,27 @@ pub(super) fn has_project(s: &State, kind: &str, repo: &str) -> bool {
     }
 }
 
+/// An empty name stands for every repository, here and in [`visit_cards`].
 pub(super) fn focus_project(s: &mut State, id: &str, repo: String) {
     if let Some(kind) = s.islands.iter().find(|v| v["id"] == id).and_then(kind)
-        && has_project(s, kind, &repo)
+        && (repo.is_empty() || has_project(s, kind, &repo))
     {
         let idx = slot(kind);
         s.connector_widgets.pr_query[idx] = rune::TextEdit::new(&repo);
         s.connector_widgets.pr_filter[idx] = PrFilter::All;
     }
+}
+
+/// The widget is narrowed to this repository, as [`focus_project`] leaves it.
+pub(super) fn lists_project(s: &State, id: &str, repo: &str) -> bool {
+    super::island_dock::island(s, id)
+        .and_then(kind)
+        .map(slot)
+        .is_some_and(|idx| {
+            let widgets = &s.connector_widgets;
+            widgets.pr_filter[idx] == PrFilter::All
+                && widgets.pr_query[idx].text.trim().eq_ignore_ascii_case(repo)
+        })
 }
 
 /// Every card the widget shows now, for carrying the whole widget into the chat.
@@ -1366,6 +1377,16 @@ pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
         true
     });
     cards
+}
+
+/// Whether the whole widget has anything to carry.
+pub(super) fn quotable(s: &State, kind: &str) -> bool {
+    let mut any = false;
+    visit_cards(s, kind, None, 1, |_| {
+        any = true;
+        false
+    });
+    any
 }
 
 /// A small preview borrows the same per-revision PR tree as the full widget.
@@ -1392,11 +1413,16 @@ pub(super) fn visit_cards(
                 return;
             };
             if let Some(repo) = repo {
-                if has_project(s, kind, repo)
-                    && let Some(found) = value.list("projects").iter().find(|p| p["repo"] == repo)
-                    && let Some(card) = project(found, &[repo.to_owned()], PrFilter::All, "", limit)
-                {
-                    visit(&card);
+                for found in value.list("projects") {
+                    let name = found["repo"].as_str().unwrap_or_default();
+                    if (repo.is_empty() || name == repo)
+                        && has_project(s, kind, name)
+                        && let Some(card) =
+                            project(found, &[name.to_owned()], PrFilter::All, "", limit)
+                        && !visit(&card)
+                    {
+                        break;
+                    }
                 }
             } else {
                 let feed = project_stack(s, slot(kind), &path, &picked, value);
