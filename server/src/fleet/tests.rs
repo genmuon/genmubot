@@ -579,3 +579,273 @@ fn a_job_from_the_other_workbench_reports_there_after_a_local_job_of_its_own() {
         .unwrap();
     assert_eq!(carried, ("private".into(), "dept-bots".into()));
 }
+
+#[test]
+fn chained_bot_ask_waits_for_grandchild_and_reports_synthesized_answer_to_origin() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('c','Carol','claude','/tmp');
+         INSERT INTO bot_metadata(bot_id) VALUES('c');
+         INSERT INTO thread_tasks(task_id,thread_id) VALUES('t','tab-1');",
+    )
+    .unwrap();
+
+    // A ('t') asks B ('b1'), and B ('b1') asks C ('c1').
+    ask(&a, &mut c, "a", "t", "Bob", "Coordinate with Carol").unwrap();
+    let b1: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&b1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace','[\"github\"]',0)",
+        [&b1],
+    )
+    .unwrap();
+    // Also attach a team_relays row on b1 to verify relay::finished waits for C too.
+    c.execute(
+        "INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES(?1,'dept-bots','tb1','rel-src','relay job',1)",
+        [&b1],
+    )
+    .unwrap();
+
+    ask(&a, &mut c, "b", &b1, "Carol", "Compute 6 * 7").unwrap();
+    let c1: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='c'", [], |r| r.get(0))
+        .unwrap();
+
+    // B finishes its transitional turn while C is still queued/running: must NOT report to A yet.
+    output(
+        &c,
+        &b1,
+        json!({"type":"result","result":"Waiting on Carol..."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&b1])
+        .unwrap();
+    assert_eq!(back(&a, &c, &b1, "completed", "claude").unwrap(), None);
+    assert!(relay::finished(&c, &b1, "completed").unwrap().is_none());
+    let a_reports: i64 = c
+        .query_row(
+            "SELECT count(*) FROM bot_messages WHERE bot_id='a' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_reports, 0);
+
+    // Now C completes -> queues continuation report b2 on B (inheriting from_bot='a' and team_relays).
+    output(&c, &c1, json!({"type":"result","result":"42"}));
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&c1])
+        .unwrap();
+    assert_eq!(
+        back(&a, &c, &c1, "completed", "claude").unwrap().as_deref(),
+        Some("b")
+    );
+    let b2: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='b' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(delegated(&c, &b2));
+    assert_eq!(active_descendants(&c, "t").unwrap(), 1);
+
+    // B's continuation turn b2 synthesizes the final answer and completes -> reports back to A ('t').
+    output(
+        &c,
+        &b2,
+        json!({"type":"result","result":"Carol confirmed the answer is 42."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&b2])
+        .unwrap();
+    assert!(relay::finished(&c, &b2, "completed").unwrap().is_some());
+    assert_eq!(
+        back(&a, &c, &b2, "completed", "claude").unwrap().as_deref(),
+        Some("a")
+    );
+
+    let (a_report, shown): (String, String) = c
+        .query_row(
+            "SELECT t.id, t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id='a' AND m.origin='report'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        shown,
+        "> Coordinate with Carol\n\nCarol confirmed the answer is 42."
+    );
+    assert_eq!(bot_workbench::thread_of(&c, &a_report).unwrap(), "tab-1");
+}
+
+#[test]
+fn background_run_sub_delegation_and_lifecycle_keep_reports_files_and_preambles_clean() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    c.execute(
+        "INSERT INTO thread_tasks(task_id,thread_id) VALUES('t','tab-1')",
+        [],
+    )
+    .unwrap();
+
+    // 1. foreground ('t') -> background_start(bg1 on 'a') -> bot_ask(c1 on 'b').
+    let bg1 = background::start(&a, &mut c, "a", "t", "Audit logs with Bob", "Log Audit").unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&bg1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace','[\"github\"]',0)",
+        [&bg1],
+    )
+    .unwrap();
+    // Emit a bot_file on bg1 to verify forwarding when the background run finishes.
+    event(
+        &c,
+        &bg1,
+        "bot_file",
+        json!({"file":{"id":"bg-file-1","bot_id":"a","filename":"audit.csv"}}),
+    )
+    .unwrap();
+
+    ask(&a, &mut c, "a", &bg1, "Bob", "Inspect shard 2").unwrap();
+    let worker_task: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+
+    // bg1 finishes its initial turn while Bob is still queued: must NOT report to 't' yet,
+    // and must STILL appear in background::going() and count toward LIMIT.
+    output(&c, &bg1, json!({"type":"result","result":"Waiting on Bob"}));
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&bg1])
+        .unwrap();
+    assert_eq!(back(&a, &c, &bg1, "completed", "claude").unwrap(), None);
+    assert_eq!(
+        background::going(&c, "a", "tab-1", None).unwrap().len(),
+        1,
+        "sub-delegating background run stays active"
+    );
+
+    // Bob finishes -> reports back to bg2 in the background tab (NOT foreground 't'!).
+    output(
+        &c,
+        &worker_task,
+        json!({"type":"result","result":"Shard 2 clean"}),
+    );
+    c.execute(
+        "UPDATE tasks SET status='completed' WHERE id=?1",
+        [&worker_task],
+    )
+    .unwrap();
+    assert_eq!(
+        back(&a, &c, &worker_task, "completed", "claude")
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    let bg2: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='a' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(bot_workbench::thread_of(&c, &bg2)
+        .unwrap()
+        .starts_with(background::THREAD_PREFIX));
+    assert_eq!(
+        background::title(&c, &bg2).unwrap().as_deref(),
+        Some("Log Audit")
+    );
+
+    // bg2 finishes -> now reports synthesized result + forwarded bot_file to foreground 'tab-1'!
+    output(
+        &c,
+        &bg2,
+        json!({"type":"result","result":"Full audit complete: all shards clean."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&bg2])
+        .unwrap();
+    assert_eq!(
+        back(&a, &c, &bg2, "completed", "claude")
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    let fg_report: String = c
+        .query_row(
+            "SELECT m.task_id FROM bot_messages m JOIN thread_tasks tt ON tt.task_id=m.task_id
+             WHERE m.bot_id='a' AND m.origin='report' AND tt.thread_id='tab-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let forwarded_files: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='bot_file'
+             AND json_extract(data,'$.file.id')='bg-file-1'",
+            [&fg_report],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(forwarded_files, 1);
+    assert!(background::going(&c, "a", "tab-1", None)
+        .unwrap()
+        .is_empty());
+
+    // 2. Paused-approval background runs count toward going() & LIMIT, and add() keeps user
+    //    content free of nested system preambles.
+    let p1 = background::start(&a, &mut c, "a", "t", "Job one", "One").unwrap();
+    let p2 = background::start(&a, &mut c, "a", "t", "Job two", "Two").unwrap();
+    let p3 = background::start(&a, &mut c, "a", "t", "Job three", "Three").unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&p1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+         VALUES('act-bg','a',?1,'github','{}','h','pending',4102444800)",
+        [&p1],
+    )
+    .unwrap();
+    assert_eq!(background::going(&c, "a", "tab-1", None).unwrap().len(), 3);
+    assert!(
+        background::start(&a, &mut c, "a", "t", "Job four", "Four").is_err(),
+        "paused-approval background run must count against LIMIT"
+    );
+
+    // Stop p2 and p3, then supplement p1 twice and verify tasks.prompt has no system preamble.
+    background::stop(&a, &mut c, "a", "t", "Two").unwrap();
+    background::stop(&a, &mut c, "a", "t", "Three").unwrap();
+    assert_eq!(task(&c, &p2).unwrap()["status"], "stopped");
+    assert_eq!(task(&c, &p3).unwrap()["status"], "stopped");
+    background::add(&a, &mut c, "a", "t", "One", "Include metrics").unwrap();
+    background::add(&a, &mut c, "a", "t", "One", "Export summary").unwrap();
+    let active_one = background::going(&c, "a", "tab-1", None).unwrap()[0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (user_content, exec_prompt): (String, String) = c
+        .query_row(
+            "SELECT t.prompt, ep.prompt FROM tasks t
+             JOIN task_execution_prompts ep ON ep.task_id=t.id WHERE t.id=?1",
+            [&active_one],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(user_content, "Job one\n\nInclude metrics\n\nExport summary");
+    assert!(!user_content.contains("上一轮做这件事时"));
+    assert!(!user_content.contains("这是你在一段对话里交给后台的活"));
+    assert!(exec_prompt.contains("Export summary") && exec_prompt.contains("上一轮做这件事时"));
+
+    // Verify background::stop defers signal_stop until commit succeeds.
+    c.execute(
+        "UPDATE tasks SET status='running' WHERE id=?1",
+        [&active_one],
+    )
+    .unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    a.stops
+        .lock()
+        .unwrap()
+        .insert(active_one.clone(), cancel_tx);
+    background::stop(&a, &mut c, "a", "t", "One").unwrap();
+    assert!(*cancel_rx.borrow());
+}

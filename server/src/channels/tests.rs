@@ -2762,3 +2762,508 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
         .as_str()
         .is_some());
 }
+
+#[test]
+fn external_channels_deliver_continuation_turns_and_files_from_delegations_and_app_approvals() {
+    for channel in ["telegram", "slack", "discord"] {
+        let a = fixture("/tmp", channel, Some("C1"), Some("1"));
+        let mut c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('helper','Helper','codex','/tmp');
+             INSERT INTO bot_metadata(bot_id) VALUES('b'),('helper');",
+        )
+        .unwrap();
+
+        // 1. User message arrives from external channel -> delegates via bot_ask -> report turn completes with a file.
+        let req_1 = format!("{channel}:10");
+        bot_workbench::enqueue(&a, &mut c, "b", &req_1, "Ask helper", "Ask helper", "user")
+            .unwrap();
+        let t0: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [&req_1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&t0])
+            .unwrap();
+        c.execute(
+            "INSERT INTO task_access(task_id,access,computer_use) VALUES(?1,'workspace',0)",
+            [&t0],
+        )
+        .unwrap();
+        fleet::ask(&a, &mut c, "b", &t0, "Helper", "Run check").unwrap();
+        let helper_task: String = c
+            .query_row("SELECT id FROM tasks WHERE bot_id='helper'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&t0])
+            .unwrap();
+        event(
+            &c,
+            &helper_task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"helper ok"}}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&helper_task],
+        )
+        .unwrap();
+        assert_eq!(
+            fleet::back(&a, &c, &helper_task, "completed", "codex")
+                .unwrap()
+                .as_deref(),
+            Some("b")
+        );
+        let report_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE bot_id='b' AND origin='report'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='running' WHERE id=?1",
+            [&report_task],
+        )
+        .unwrap();
+        assert!(
+            replying(&c, "b", channel).unwrap(),
+            "{channel}: continuation report turn must show typing"
+        );
+        event(
+            &c,
+            &report_task,
+            "bot_file",
+            json!({"file":{"bot_id":"b","id":"f-rep","filename":"report.pdf"}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &report_task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"Synthesized answer"}}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&report_task],
+        )
+        .unwrap();
+        event(&c, &report_task, "completed", json!({})).unwrap();
+
+        // 2. User message triggers an AppOnly approval -> decided in app (`action:{id}`) -> continuation turn completes.
+        let cursor_1 = latest_event(&c).unwrap();
+        let req_2 = format!("{channel}:11");
+        bot_workbench::enqueue(&a, &mut c, "b", &req_2, "Deploy", "Deploy", "user").unwrap();
+        let t_app: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [&req_2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let act_id = "app00001-1111-4111-8111-111111111111";
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES(?1,'b',?2,'deployment','{}','h','executed',?3)",
+            params![act_id, t_app, crate::time_util::now() + 3600],
+        )
+        .unwrap();
+        let app_cont_req = format!("action:{act_id}");
+        bot_workbench::enqueue(
+            &a,
+            &mut c,
+            "b",
+            &app_cont_req,
+            "Approved in app",
+            "Approved in app",
+            "system",
+        )
+        .unwrap();
+        let t_cont: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [&app_cont_req],
+                |r| r.get(0),
+            )
+            .unwrap();
+        event(
+            &c,
+            &t_cont,
+            "bot_file",
+            json!({"file":{"bot_id":"b","id":"f-app","filename":"deploy.log"}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &t_cont,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"Deployed cleanly"}}),
+        )
+        .unwrap();
+        event(&c, &t_cont, "completed", json!({})).unwrap();
+
+        let items_1: Vec<Out> = pending(&a, &c, "b", channel, 0, cursor_1, true)
+            .unwrap()
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(
+            items_1,
+            vec![
+                Out::File {
+                    bot: "b".into(),
+                    id: "f-rep".into(),
+                    name: "report.pdf".into(),
+                },
+                Out::Text("Synthesized answer".into()),
+            ],
+            "{channel} bot_ask continuation"
+        );
+
+        let items_2: Vec<Out> = pending(
+            &a,
+            &c,
+            "b",
+            channel,
+            cursor_1,
+            latest_event(&c).unwrap(),
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(_, o)| o)
+        .collect();
+        assert_eq!(
+            items_2,
+            vec![
+                Out::File {
+                    bot: "b".into(),
+                    id: "f-app".into(),
+                    name: "deploy.log".into(),
+                },
+                Out::Text("Deployed cleanly".into()),
+            ],
+            "{channel} app-approved continuation"
+        );
+    }
+}
+
+#[test]
+fn slack_mrkdwn_converts_links_and_bold_outside_code() {
+    let input = "Check **status** at [Dashboard](https://example.com/dash?a=1&b=2) & `<raw>` `**literal** [x](https://y.test)`\n\
+```rust\nlet p = a ** b; // [ignore](https://z.test) <T>\n```";
+    let formatted = slack::mrkdwn(input);
+    assert_eq!(
+        formatted,
+        "Check *status* at <https://example.com/dash?a=1&amp;b=2|Dashboard> &amp; `&lt;raw&gt;` `**literal** [x](https://y.test)`\n\
+```rust\nlet p = a ** b; // [ignore](https://z.test) &lt;T&gt;\n```"
+    );
+}
+
+#[tokio::test]
+async fn file_uploads_respect_429_retry_after_through_insist() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Discord 429 with Retry-After -> retries in-place and succeeds within one file() call.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let base = serve(|_| {
+        Router::new().fallback(move || {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(reqwest::header::RETRY_AFTER, "1")],
+                        Json(json!({"retry_after": 1.0})),
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({"id": "m1"}))).into_response()
+                }
+            }
+        })
+    })
+    .await;
+    let discord = Discord {
+        base,
+        token: "fixture".into(),
+    };
+    assert_eq!(
+        discord.file("C1", "report.bin", b"payload".to_vec()).await,
+        Ok(())
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // Telegram 429 with parameters.retry_after -> retries in-place and succeeds.
+    let tg_attempts = Arc::new(AtomicUsize::new(0));
+    let tg_seen = tg_attempts.clone();
+    let tg_base = serve(|_| {
+        Router::new().fallback(move || {
+            let n = tg_seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"ok": false, "parameters": {"retry_after": 1}})),
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({"ok": true, "result": {}}))).into_response()
+                }
+            }
+        })
+    })
+    .await;
+    let tg = Api {
+        base: tg_base,
+        token: "1:t".into(),
+    };
+    assert_eq!(
+        tg.file("42", "report.bin", b"payload".to_vec()).await,
+        Ok(())
+    );
+    assert_eq!(tg_attempts.load(Ordering::SeqCst), 2);
+
+    // Slack 429 on files.completeUploadExternal -> retries only completion without re-uploading bytes!
+    let upload_calls = Arc::new(AtomicUsize::new(0));
+    let complete_calls = Arc::new(AtomicUsize::new(0));
+    let (up_c, comp_c) = (upload_calls.clone(), complete_calls.clone());
+    let slack_base = serve(|base| {
+        let upload_url = format!("{base}/upload-bin");
+        Router::new()
+            .route(
+                "/files.getUploadURLExternal",
+                post(move || {
+                    let u = upload_url.clone();
+                    async move { Json(json!({"ok": true, "upload_url": u, "file_id": "F1"})) }
+                }),
+            )
+            .route(
+                "/upload-bin",
+                post(move || {
+                    up_c.fetch_add(1, Ordering::SeqCst);
+                    async move { "ok" }
+                }),
+            )
+            .route(
+                "/files.completeUploadExternal",
+                post(move || {
+                    let n = comp_c.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(reqwest::header::RETRY_AFTER, "1")],
+                                Json(json!({"ok": false, "error": "ratelimited"})),
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+                        }
+                    }
+                }),
+            )
+    })
+    .await;
+    let slack_client = Slack {
+        base: slack_base,
+        bot: "xoxb-1".into(),
+        app: "xapp-1".into(),
+    };
+    assert_eq!(
+        slack_client
+            .file("D1", "large.bin", b"big-data".to_vec())
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        upload_calls.load(Ordering::SeqCst),
+        1,
+        "must not re-upload file body"
+    );
+    assert_eq!(complete_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn secret_and_command_questions_prompt_in_app_and_do_not_hijack_inbound_or_approvals() {
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
+    let calls = Calls::default();
+    let base = serve(|_| recorded(&calls, |_, _| json!({"ok": true}))).await;
+    let client: Client = Arc::new(Slack {
+        base,
+        bot: "xoxb-1".into(),
+        app: "xapp-1".into(),
+    });
+
+    let action_id = "abcd1234-1111-4111-8111-111111111111";
+    {
+        let mut c = a.db.lock().unwrap();
+        // Routine tab has a pending secret question -> pending() must emit Asked notice, NOT the secret prompt,
+        // and inbound_tab() must ignore it so user messages go to main "".
+        c.execute(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('routine-tab','b')",
+            [],
+        )
+        .unwrap();
+        bot_workbench::enqueue(&a, &mut c, "b", "routine:r:1", "check", "check", "routine")
+            .unwrap();
+        let r_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id='routine:r:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,'routine-tab')",
+            [&r_task],
+        )
+        .unwrap();
+        approvals::ask(
+            &a,
+            &c,
+            "b",
+            &r_task,
+            json!([{"question":"Paste your STRIPE_SECRET_KEY","options":[],"secret":"STRIPE_SECRET_KEY"}]),
+        )
+        .unwrap();
+
+        // Main thread has a Slack turn with BOTH a command question AND a pending inline approval action.
+        bot_workbench::enqueue(&a, &mut c, "b", "slack:1.1", "setup", "setup", "user").unwrap();
+        let s_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id='slack:1.1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        approvals::ask(
+            &a,
+            &c,
+            "b",
+            &s_task,
+            json!([{"question":"Run sudo installer","options":[],"command":"sudo make install"}]),
+        )
+        .unwrap();
+
+        let req = json!({
+            "connector": "permission",
+            "method": "TOOL",
+            "path": "/Write",
+            "body": {"input": {"file_path": "/tmp/ok.txt"}, "rule": ""}
+        });
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
+            params![action_id, s_task, req.to_string(), crate::time_util::now() + 3600],
+        )
+        .unwrap();
+        event(
+            &c,
+            &s_task,
+            "connector_action",
+            json!({"action_id": action_id, "connector": "permission", "method": "TOOL", "path": "/Write"}),
+        )
+        .unwrap();
+
+        let top = latest_event(&c).unwrap();
+        let out = pending(&a, &c, "b", "slack", 0, top, true).unwrap();
+        let texts: Vec<String> = out
+            .iter()
+            .filter_map(|(_, item)| match item {
+                Out::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![ASKED.to_owned(), ASKED.to_owned()]);
+        assert!(!texts.iter().any(|t| t.contains("STRIPE_SECRET_KEY")));
+        assert!(!texts.iter().any(|t| t.contains("sudo make install")));
+        assert_eq!(inbound_tab(&a, &c, "b", String::new()), "");
+
+        c.execute(
+            "UPDATE channel_links SET event_cursor=?1 WHERE id='l'",
+            [top],
+        )
+        .unwrap();
+    }
+
+    // Because the open question on main is a `command` question (not chat-answerable),
+    // a bare "allow" MUST still approve the pending permission action instead of being suppressed!
+    assert!(hear(&a, "b", "l", &client, said("D1", "1.2", "允许")).await);
+    {
+        let c = a.db.lock().unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM connector_actions WHERE id=?1",
+                [action_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "executed");
+    }
+
+    // Also verify coded approval ("approve <prefix>") works even when a normal chat-answerable question IS open!
+    let coded_id = "ef567890-2222-4222-8222-222222222222";
+    {
+        let c = a.db.lock().unwrap();
+        let s_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id='slack:1.1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        approvals::ask(
+            &a,
+            &c,
+            "b",
+            &s_task,
+            json!([{"question":"Pick environment","options":["staging","prod"]}]),
+        )
+        .unwrap();
+        let req = json!({
+            "connector": "permission",
+            "method": "TOOL",
+            "path": "/Write",
+            "body": {"input": {"file_path": "/tmp/coded.txt"}, "rule": ""}
+        });
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
+            params![coded_id, s_task, req.to_string(), crate::time_util::now() + 3600],
+        )
+        .unwrap();
+        event(
+            &c,
+            &s_task,
+            "connector_action",
+            json!({"action_id": coded_id, "connector": "permission", "method": "TOOL", "path": "/Write"}),
+        )
+        .unwrap();
+        let top = latest_event(&c).unwrap();
+        c.execute(
+            "UPDATE channel_links SET event_cursor=?1 WHERE id='l'",
+            [top],
+        )
+        .unwrap();
+    }
+    assert!(hear(&a, "b", "l", &client, said("D1", "1.3", "approve ef5678")).await);
+    let coded_status: String =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM connector_actions WHERE id=?1",
+                [coded_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(coded_status, "executed");
+    wait_workers(&a).await;
+}

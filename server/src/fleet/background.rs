@@ -41,9 +41,67 @@ pub fn start(
     title: &str,
 ) -> Result<String, String> {
     let tx = c.transaction().map_err(|e| e.to_string())?;
-    let queued = start_in(a, &tx, bot, task, job, title)?;
+    let queued = start_in(a, &tx, bot, task, job, None, title)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(queued)
+}
+
+fn is_run_active(c: &Connection, task_id: &str, status: &str) -> rusqlite::Result<bool> {
+    if matches!(status, "queued" | "running") {
+        return Ok(true);
+    }
+    if delegation::stopped(c, task_id)? {
+        return Ok(false);
+    }
+    let has_newer_bg: bool = c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM delegations d
+             JOIN background_runs b ON b.task_id=d.task_id
+             JOIN tasks t ON t.id=b.task_id
+             WHERE d.parent_task=?1
+               AND (t.status IN ('queued','running')
+                    OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status IN ('pending','approved'))
+                    OR EXISTS(SELECT 1 FROM delegations d2 WHERE d2.parent_task=t.id))
+         )",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    if has_newer_bg {
+        return Ok(false);
+    }
+    let waiting_action: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status IN ('pending','approved'))",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    if waiting_action {
+        return Ok(true);
+    }
+    Ok(delegation::active_descendants(c, task_id)? > 0)
+}
+
+fn active_count(c: &Connection, bot: &str) -> rusqlite::Result<i64> {
+    let mut q = c.prepare_cached(
+        "SELECT b.task_id, t.status
+         FROM background_runs b
+         JOIN tasks t ON t.id=b.task_id
+         WHERE t.bot_id=?1
+           AND (t.status IN ('queued','running')
+                OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status IN ('pending','approved'))
+                OR EXISTS(SELECT 1 FROM delegations d WHERE d.parent_task=t.id AND d.task_id NOT IN (SELECT task_id FROM background_runs)))",
+    )?;
+    let rows = q
+        .query_map([bot], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0i64;
+    for (id, status) in rows {
+        if is_run_active(c, &id, &status)? {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn start_in(
@@ -52,6 +110,7 @@ fn start_in(
     bot: &str,
     task: &str,
     job: &str,
+    supplement: Option<(&str, &str)>,
     title: &str,
 ) -> Result<String, String> {
     let c = tx;
@@ -85,13 +144,7 @@ fn start_in(
     if let Some(reason) = over_cap(c, bot, a.hooks.policy().shared(a)) {
         return Err(reason);
     }
-    let going: i64 = c
-        .query_row(
-            "SELECT count(*) FROM background_runs b JOIN tasks t ON t.id=b.task_id WHERE t.bot_id=?1 AND t.status IN ('queued','running')",
-            [bot],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let going = active_count(c, bot).map_err(|e| e.to_string())?;
     if going >= LIMIT {
         return Err(format!(
             "后台已经有 {LIMIT} 件在做了。等其中一件做完再交，或者这件自己接着做。"
@@ -101,8 +154,14 @@ fn start_in(
     if hops >= delegation::MAX_HOPS {
         return Err("这件事已经转了太多手，自己做完或者告诉用户。".into());
     }
+    let body = match supplement {
+        Some((prior, more)) => format!(
+            "{prior}\n\n（补充：{more}\n上一轮做这件事时为了这条补充停了下来，已经做的改动还在。先看看做到哪了，再按补充接着做完。）"
+        ),
+        None => job.to_owned(),
+    };
     let prompt = format!(
-        "（这是你在一段对话里交给后台的活「{title}」。你看不到那段对话，用户也看不到这里；这一轮最后的回复会自动送回那段对话，所以最后写清楚结果。不要再交给后台。）\n\n{job}"
+        "（这是你在一段对话里交给后台的活「{title}」。你看不到那段对话，用户也看不到这里；这一轮最后的回复会自动送回那段对话，所以最后写清楚结果。不要再交给后台。）\n\n{body}"
     );
     let queued = delegation::send(
         a,
@@ -190,6 +249,35 @@ fn pick(c: &Connection, bot: &str, task: &str, title: &str) -> Result<(String, S
     }
 }
 
+fn finish_stop(
+    a: &crate::App,
+    owner_bot: &str,
+    stopped_tasks: Vec<String>,
+    mut stopped_bots: Vec<String>,
+) {
+    for task in stopped_tasks {
+        crate::signal_stop(a, &task);
+    }
+    stopped_bots.retain(|b| b != owner_bot);
+    stopped_bots.sort();
+    stopped_bots.dedup();
+    if !stopped_bots.is_empty() {
+        a.sync.bump_bots();
+        a.sync.bump_waiting();
+        for b in &stopped_bots {
+            a.sync.bump_chat(b);
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let a = a.clone();
+            runtime.spawn(async move {
+                for b in stopped_bots {
+                    bot_workbench::drain(&a, &b);
+                }
+            });
+        }
+    }
+}
+
 pub fn stop(
     a: &crate::App,
     c: &mut Connection,
@@ -199,8 +287,13 @@ pub fn stop(
 ) -> Result<String, String> {
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let (id, title) = pick(&tx, bot, task, title)?;
-    crate::halt(a, &tx, &id).map_err(|e| e.to_string())?;
+    let mut stopped_tasks = Vec::new();
+    let stopped_bots = crate::halt_tasks(&tx, &id, crate::STOP_REQUESTED, |t| {
+        stopped_tasks.push(t.to_owned());
+    })
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    finish_stop(a, bot, stopped_tasks, stopped_bots);
     Ok(title)
 }
 
@@ -215,25 +308,29 @@ pub fn add(
     more: &str,
 ) -> Result<String, String> {
     let more = more.trim();
-    if more.is_empty() {
-        return Err("写清楚要补充什么。".into());
+    if more.is_empty() || more.len() > 32000 {
+        return Err(if more.is_empty() {
+            "写清楚要补充什么。".into()
+        } else {
+            "task 要写清楚要做的事（1–32000 字节）。".into()
+        });
     }
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let (id, title) = pick(&tx, bot, task, title)?;
-    let job = instructions(&tx, &id).map_err(|e| e.to_string())?;
-    let job = format!(
-        "{job}\n\n（补充：{more}\n上一轮做这件事时为了这条补充停了下来，已经做的改动还在。先看看做到哪了，再按补充接着做完。）"
-    );
-    let mut stopped = Vec::new();
-    crate::halt_tasks(&tx, &id, crate::STOP_REQUESTED, |task| {
-        stopped.push(task.to_owned());
+    let prior = instructions(&tx, &id).map_err(|e| e.to_string())?;
+    let content = if prior.is_empty() {
+        more.to_owned()
+    } else {
+        format!("{prior}\n\n{more}")
+    };
+    let mut stopped_tasks = Vec::new();
+    let stopped_bots = crate::halt_tasks(&tx, &id, crate::STOP_REQUESTED, |t| {
+        stopped_tasks.push(t.to_owned());
     })
     .map_err(|e| e.to_string())?;
-    start_in(a, &tx, bot, task, &job, &title)?;
+    start_in(a, &tx, bot, task, &content, Some((&prior, more)), &title)?;
     tx.commit().map_err(|e| e.to_string())?;
-    for task in stopped {
-        crate::signal_stop(a, &task);
-    }
+    finish_stop(a, bot, stopped_tasks, stopped_bots);
     Ok(title)
 }
 
@@ -248,7 +345,9 @@ fn instructions(c: &Connection, task: &str) -> rusqlite::Result<String> {
          )
          SELECT t.prompt FROM previous p JOIN tasks t ON t.id=p.task_id
          JOIN bot_messages m ON m.task_id=t.id
-         WHERE json_extract(m.payload,'$.hidden') IS NULL ORDER BY t.rowid",
+         WHERE json_extract(m.payload,'$.hidden') IS NULL
+           AND m.origin NOT IN ('system','report')
+         ORDER BY t.rowid",
     )?;
     let prompts = query
         .query_map([task], |r| r.get::<_, String>(0))?
@@ -264,18 +363,34 @@ pub fn going(
     thread: &str,
     author: Option<&str>,
 ) -> rusqlite::Result<Vec<Value>> {
-    // Prefer the few active rows over scanning this Bot's entire history in date order.
-    c.prepare_cached(&format!(
-        "SELECT b.task_id,b.title FROM tasks t INDEXED BY tasks_bot_status
-         CROSS JOIN background_runs b ON t.id=b.task_id CROSS JOIN bot_messages m ON m.task_id=t.id
-         WHERE t.bot_id=?1 AND t.status IN ('queued','running') AND m.author IS ?3
-           AND {}=?2 ORDER BY t.created_at,t.rowid",
+    let mut q = c.prepare_cached(&format!(
+        "SELECT b.task_id, b.title, t.status
+         FROM background_runs b
+         JOIN tasks t ON t.id=b.task_id
+         JOIN bot_messages m ON m.task_id=t.id
+         WHERE t.bot_id=?1 AND m.author IS ?3 AND {}=?2
+           AND (t.status IN ('queued','running')
+                OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status IN ('pending','approved'))
+                OR EXISTS(SELECT 1 FROM delegations d WHERE d.parent_task=t.id AND d.task_id NOT IN (SELECT task_id FROM background_runs)))
+         ORDER BY t.created_at,t.rowid",
         bot_workbench::threads::of("b.parent_task"),
-    ))?
-    .query_map(params![bot, thread, author], |r| {
-        Ok(json!({"task_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
-    })?
-    .collect()
+    ))?;
+    let rows = q
+        .query_map(params![bot, thread, author], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (id, title, status) in rows {
+        if is_run_active(c, &id, &status)? {
+            out.push(json!({"task_id": id, "title": title}));
+        }
+    }
+    Ok(out)
 }
 
 /// The oldest queued background run of `bot` no worker has taken yet (`registered`).

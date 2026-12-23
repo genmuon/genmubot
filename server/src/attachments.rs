@@ -120,9 +120,15 @@ fn attachment_in(
         "SELECT COALESCE((SELECT thread_id FROM attachment_threads WHERE attachment_id=a.id),'')
            FROM attachments a WHERE a.id=?1
            AND NOT EXISTS(SELECT 1 FROM events e WHERE e.kind='bot_file' AND json_extract(e.data,'$.file.id')=a.id)
+           AND (EXISTS(SELECT 1 FROM attachment_threads WHERE attachment_id=a.id)
+                OR NOT EXISTS(SELECT 1 FROM task_attachments WHERE attachment_id=a.id))
          UNION SELECT COALESCE(x.thread_id,'') FROM task_attachments t LEFT JOIN thread_tasks x ON x.task_id=t.task_id
            WHERE t.attachment_id=?1
-         UNION SELECT COALESCE(x.thread_id,'') FROM events e LEFT JOIN thread_tasks x ON x.task_id=e.task_id
+         UNION SELECT COALESCE(
+             (SELECT COALESCE(px.thread_id,'') FROM background_runs b LEFT JOIN thread_tasks px ON px.task_id=b.parent_task WHERE b.task_id=e.task_id),
+             x.thread_id,
+             ''
+         ) FROM events e LEFT JOIN thread_tasks x ON x.task_id=e.task_id
            WHERE e.kind='bot_file' AND json_extract(e.data,'$.file.id')=?1",
     )?;
     let mut rows = statement.query([id])?;
@@ -269,6 +275,20 @@ fn check_central_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<
     Ok(())
 }
 
+pub(super) fn check_central_draft_write(
+    a: &App,
+    headers: &HeaderMap,
+    thread: &str,
+) -> Result<(), ApiError> {
+    if a.hooks.policy().shared(a)
+        && !a.hooks.policy().admin(headers)
+        && (thread.is_empty() || !a.hooks.policy().central_can_see_thread(a, headers, thread))
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+
 pub async fn upload_route(
     State(a): State<App>,
     Path(bot): Path<String>,
@@ -277,6 +297,7 @@ pub async fn upload_route(
     bytes: axum::body::Bytes,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
+    check_central_draft_write(&a, &headers, &file.thread)?;
     upload(State(a), Path(bot), Query(file), bytes).await
 }
 pub async fn upload(
@@ -434,16 +455,22 @@ pub async fn list_route(
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
     let shared_widget = widget_read.is_some() && a.hooks.policy().shared(&a);
-    list_for(a, bot, query, shared_widget).await
+    list_for(a, bot, query, Some(&headers), shared_widget).await
 }
 pub async fn list(
     State(a): State<App>,
     Path(bot): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult {
-    list_for(a, bot, query, false).await
+    list_for(a, bot, query, None, false).await
 }
-async fn list_for(a: App, bot: String, query: ListQuery, shared_widget: bool) -> ApiResult {
+async fn list_for(
+    a: App,
+    bot: String,
+    query: ListQuery,
+    headers: Option<&HeaderMap>,
+    shared_widget: bool,
+) -> ApiResult {
     let status = query.status.as_deref().unwrap_or("sent");
     if !["draft", "sent"].contains(&status) {
         return Err(bad("附件状态只能是 draft 或 sent"));
@@ -453,10 +480,21 @@ async fn list_for(a: App, bot: String, query: ListQuery, shared_widget: bool) ->
     if shared_widget && status == "draft" {
         return Ok(Json(json!({"attachments":[]})));
     }
+    let restrict_member = !shared_widget
+        && headers.is_some_and(|h| a.hooks.policy().shared(&a) && !a.hooks.policy().admin(h));
     // What was sent is the library; a draft is still in the owner's composer.
     if status == "sent" {
         special::walled(&c, &bot)?;
     } else {
+        if restrict_member
+            && !headers.is_some_and(|h| {
+                a.hooks
+                    .policy()
+                    .central_can_see_thread(&a, h, &query.thread)
+            })
+        {
+            return Err(missing());
+        }
         validate_draft_thread(&c, &owner, &query.thread)?;
     }
     let draft_thread = (status == "draft").then_some(query.thread.as_str());
@@ -471,6 +509,18 @@ async fn list_for(a: App, bot: String, query: ListQuery, shared_widget: bool) ->
         for file in attachments {
             let id = file["id"].as_str().unwrap_or_default();
             if !attachment_in(&c, id, |thread| thread.starts_with("u-"))? {
+                visible.push(file);
+            }
+        }
+        attachments = visible;
+    } else if restrict_member && status == "sent" {
+        let h = headers.expect("restrict_member implies headers");
+        let mut visible = Vec::with_capacity(attachments.len());
+        for file in attachments {
+            let id = file["id"].as_str().unwrap_or_default();
+            if attachment_in(&c, id, |thread| {
+                a.hooks.policy().central_can_see_thread(&a, h, thread)
+            })? {
                 visible.push(file);
             }
         }

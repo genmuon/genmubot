@@ -294,6 +294,9 @@ pub fn back(
     if stopped(c, task)? {
         return Ok(None);
     }
+    if status == "completed" && active_descendants(c, task)? > 0 {
+        return Ok(None);
+    }
     let alive: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_metadata WHERE bot_id=?1 AND deleted_at IS NULL)",
         [&from],
@@ -319,14 +322,17 @@ pub fn back(
             .map(|(source, text)| (source, quote(&text)))
             .unwrap_or((parent, String::new())),
     };
-    let parent = c
-        .query_row(
+    let parent = if background.is_some() {
+        c.query_row(
             "SELECT parent_task FROM background_runs WHERE task_id=?1",
-            [&parent],
+            [task],
             |r| r.get(0),
         )
         .optional()?
-        .unwrap_or(parent);
+        .unwrap_or(parent)
+    } else {
+        parent
+    };
     let worker: String = match &background {
         Some(title) => format!("后台任务「{title}」"),
         None => c.query_row(
@@ -339,7 +345,7 @@ pub fn back(
     let content = format!("{asked}{content}");
     let payload =
         json!({"from":background.as_deref().unwrap_or(&worker),"task_id":task,"status":outcome});
-    if report(
+    let Some(queued) = report(
         a,
         c,
         &parent,
@@ -350,11 +356,50 @@ pub fn back(
         payload,
         hops,
     )?
-    .is_none()
-    {
+    else {
+        if background.is_some() && outcome != "waiting" {
+            forward_background_files(c, task, &parent)?;
+        }
         return Ok(None);
+    };
+    if background.is_some() && outcome != "waiting" {
+        forward_background_files(c, task, &queued)?;
     }
     Ok(Some(from))
+}
+
+fn forward_background_files(
+    c: &Connection,
+    background_task: &str,
+    target_task: &str,
+) -> rusqlite::Result<()> {
+    let mut q = c.prepare(
+        "WITH RECURSIVE previous(task_id) AS (
+             SELECT ?1 UNION SELECT d.parent_task FROM previous p
+             JOIN delegations d ON d.task_id=p.task_id
+             JOIN background_runs b ON b.task_id=d.parent_task
+         )
+         SELECT e.data, COALESCE(json_extract(e.data,'$.file.id'),'')
+         FROM events e
+         JOIN previous p ON p.task_id=e.task_id
+         WHERE e.kind='bot_file'
+         ORDER BY e.id",
+    )?;
+    let rows = q
+        .query_map([background_task], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    for (raw, file_id) in rows {
+        if !file_id.is_empty() && !seen.insert(file_id) {
+            continue;
+        }
+        if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+            event(c, target_task, "bot_file", data)?;
+        }
+    }
+    Ok(())
 }
 
 /// What a finished job says back: its status as a report shows it, the report's text and the
@@ -436,8 +481,14 @@ pub(super) fn report(
         Err(_) => return Err(rusqlite::Error::InvalidQuery),
     };
     c.execute(
-        "INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES(?1,?2,NULL,?3)",
+        "INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+         VALUES(?1,?2,(SELECT from_bot FROM delegations WHERE task_id=?2),?3)",
         params![queued, parent, hops],
+    )?;
+    c.execute(
+        "INSERT OR IGNORE INTO background_runs(task_id,parent_task,title)
+         SELECT ?1,parent_task,title FROM background_runs WHERE task_id=?2",
+        params![queued, parent],
     )?;
     // The answer comes back in the tab that asked for the work.
     c.execute(

@@ -901,7 +901,63 @@ fn pending_approval_summary(
 pub fn latest_event(c: &Connection) -> rusqlite::Result<i64> {
     c.query_row("SELECT COALESCE(max(id),0) FROM events", [], |r| r.get(0))
 }
-fn question(c: &Connection, action: &str) -> rusqlite::Result<Option<String>> {
+
+/// Climbs same-bot continuation parents across `delegations` (`d.from_bot IS NULL`, covering
+/// `bot_ask`, `background_start`, and `team_relays` report turns) and app-decided
+/// `connector_actions` (`action:{id}` excluding `action:ch:*`) up to depth 16 to resolve the
+/// root conversation turn that started the chain.
+fn root_task_sql(task_expr: &str) -> String {
+    format!(
+        "(WITH RECURSIVE climb(id, bot_id, depth) AS (
+             SELECT t0.id, t0.bot_id, 0 FROM tasks t0 WHERE t0.id = {task_expr}
+             UNION ALL
+             SELECT pt.id, climb.bot_id, climb.depth + 1
+             FROM climb
+             LEFT JOIN bot_messages cm ON cm.task_id = climb.id
+             LEFT JOIN delegations d ON d.task_id = climb.id AND d.from_bot IS NULL
+             LEFT JOIN connector_actions ca
+               ON cm.request_id LIKE 'action:%'
+              AND cm.request_id NOT LIKE 'action:ch:%'
+              AND ca.id = substr(cm.request_id, 8)
+             JOIN tasks pt
+               ON pt.id = COALESCE(d.parent_task, ca.task_id)
+              AND pt.bot_id = climb.bot_id
+              AND pt.id <> climb.id
+             WHERE climb.depth < 16
+         )
+         SELECT id FROM climb ORDER BY depth DESC LIMIT 1)"
+    )
+}
+
+enum QuestionState {
+    NotQuestion,
+    Resolved,
+    AppOnly,
+    Inline(String),
+}
+
+fn question_items_app_only(request: &Value) -> bool {
+    request
+        .pointer("/body/questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| item["secret"].is_string() || item["command"].is_string())
+}
+
+fn question_is_app_only_by_id(c: &Connection, action: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM connector_actions a, json_each(a.request,'$.body.questions')
+             WHERE a.id=?1
+               AND (json_type(value,'$.secret') IS 'text' OR json_type(value,'$.command') IS 'text')
+         )",
+        [action],
+        |r| r.get(0),
+    )
+}
+
+fn question_state(c: &Connection, action: &str) -> rusqlite::Result<QuestionState> {
     let request: Option<String> = c
         .query_row(
             "SELECT request FROM connector_actions WHERE id=?1 AND connector=?2",
@@ -909,9 +965,18 @@ fn question(c: &Connection, action: &str) -> rusqlite::Result<Option<String>> {
             |r| r.get(0),
         )
         .optional()?;
-    let Some(request) = request.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
-        return Ok(None);
+    let Some(raw) = request else {
+        return Ok(QuestionState::NotQuestion);
     };
+    if !card_waiting(c, action)? {
+        return Ok(QuestionState::Resolved);
+    }
+    let Ok(request) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(QuestionState::AppOnly);
+    };
+    if question_items_app_only(&request) {
+        return Ok(QuestionState::AppOnly);
+    }
     let mut text = Vec::new();
     for item in request
         .pointer("/body/questions")
@@ -924,7 +989,7 @@ fn question(c: &Connection, action: &str) -> rusqlite::Result<Option<String>> {
             text.push(format!("{}. {}", number + 1, option.as_str().unwrap_or("")));
         }
     }
-    Ok(Some(text.join("\n")))
+    Ok(QuestionState::Inline(text.join("\n")))
 }
 fn asked(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
@@ -941,10 +1006,10 @@ fn card_waiting(c: &Connection, action: &str) -> rusqlite::Result<bool> {
     )
 }
 /// What belongs in the chat called `from`: answers to its own messages, channel-approved
-/// continuation runs (`action:ch:{from}:{action_id}`), and what routines found. Work the owner
-/// started in the app stays there, but with `cards` a card waiting in it is still announced
-/// without what it says so someone away hears the Bot is waiting on them. Reading events keeps
-/// this right across a restart.
+/// continuation runs (`action:ch:{from}:{action_id}`), same-bot continuation chains (`bot_ask` /
+/// `background_start` / `team_relays` reports and app-decided approvals), and what routines found.
+/// Work the owner started in the app stays there, but with `cards` a card waiting in it is still
+/// announced without what it says so someone away hears the Bot is waiting on them.
 pub fn pending(
     a: &App,
     c: &Connection,
@@ -957,22 +1022,24 @@ pub fn pending(
     let lang = crate::settings::language(c).map_or("zh", |(code, _)| code);
     let direct_prefix = format!("{from}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(from));
-    let mut q = c.prepare(
+    let root_sql = root_task_sql("t.id");
+    let sql = format!(
         "SELECT e.id,e.task_id,e.kind,e.data,x.provider,
-         (m.origin IN ('routine','quiet') OR ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id))),
-         ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)),
-         m.request_id
+         (rm.origin IN ('routine','quiet') OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))),
+         ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id)),
+         rm.request_id
          FROM events e
          JOIN tasks t ON t.id=e.task_id
-         JOIN bot_messages m ON m.task_id=t.id
+         JOIN bot_messages rm ON rm.task_id={root_sql}
          JOIN task_context x ON x.task_id=t.id
          WHERE t.bot_id=?1 AND e.id>?2 AND e.id<=?3
          AND e.kind IN ('completed','failed','bot_file','connector_action')
-         AND (m.origin IN ('routine','quiet')
-              OR ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id))
+         AND (rm.origin IN ('routine','quiet')
+              OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))
               OR (?6 AND e.kind='connector_action'))
-         ORDER BY e.id",
-    )?;
+         ORDER BY e.id"
+    );
+    let mut q = c.prepare(&sql)?;
     let rows = q
         .query_map(
             params![bot, after, top, direct_prefix, approved_prefix, cards],
@@ -1038,27 +1105,32 @@ pub fn pending(
             }),
             "connector_action" => {
                 let action_id = data["action_id"].as_str().unwrap_or("");
-                if let Some(q) = question(c, action_id)? {
-                    Some(Out::Text(q))
-                } else if cards && channel_owned {
-                    match pending_approval_summary(a, c, action_id, &data)? {
-                        PendingApprovalState::Waiting(summary) => Some(Out::Approval {
-                            text: format_approval_prompt(
-                                lang,
-                                &summary,
-                                &short_action_code(action_id),
+                match question_state(c, action_id)? {
+                    QuestionState::Inline(q) => Some(Out::Text(q)),
+                    QuestionState::AppOnly => Some(Out::Text(
+                        channel_text(lang, ChannelPhrase::Asked).to_owned(),
+                    )),
+                    QuestionState::Resolved => None,
+                    QuestionState::NotQuestion if data["connector"] == approvals::QUESTION => None,
+                    QuestionState::NotQuestion if cards && channel_owned => {
+                        match pending_approval_summary(a, c, action_id, &data)? {
+                            PendingApprovalState::Waiting(summary) => Some(Out::Approval {
+                                text: format_approval_prompt(
+                                    lang,
+                                    &summary,
+                                    &short_action_code(action_id),
+                                ),
+                                action_id: action_id.to_owned(),
+                            }),
+                            PendingApprovalState::Resolved => None,
+                            PendingApprovalState::AppOnly | PendingApprovalState::Missing => Some(
+                                Out::Text(channel_text(lang, ChannelPhrase::Waiting).to_owned()),
                             ),
-                            action_id: action_id.to_owned(),
-                        }),
-                        PendingApprovalState::Resolved => None,
-                        PendingApprovalState::AppOnly | PendingApprovalState::Missing => Some(
-                            Out::Text(channel_text(lang, ChannelPhrase::Waiting).to_owned()),
-                        ),
+                        }
                     }
-                } else {
-                    Some(Out::Text(
+                    QuestionState::NotQuestion => Some(Out::Text(
                         channel_text(lang, ChannelPhrase::Waiting).to_owned(),
-                    ))
+                    )),
                 }
             }
             _ => None,
@@ -1070,14 +1142,17 @@ pub fn pending(
 pub fn replying(c: &Connection, bot: &str, from: &str) -> rusqlite::Result<bool> {
     let direct_prefix = format!("{from}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(from));
+    let root_sql = root_task_sql("t.id");
     c.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM tasks t
-             JOIN bot_messages m ON m.task_id=t.id
-             WHERE t.bot_id=?1 AND t.status='running'
-               AND (m.request_id LIKE ?2 OR m.request_id LIKE ?3)
-               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)
-         )",
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks t
+                 JOIN bot_messages rm ON rm.task_id={root_sql}
+                 WHERE t.bot_id=?1 AND t.status='running'
+                   AND (rm.request_id LIKE ?2 OR rm.request_id LIKE ?3)
+                   AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id)
+             )"
+        ),
         params![bot, direct_prefix, approved_prefix],
         |r| r.get(0),
     )
@@ -1266,12 +1341,22 @@ pub struct Me {
     /// Where the owner finds it to send the code.
     pub open: Option<String>,
 }
-async fn bytes_of(request: reqwest::RequestBuilder) -> Result<Vec<u8>, u16> {
-    let response = request.send().await.map_err(|_| 0u16)?;
-    if !response.status().is_success() {
-        return Err(response.status().as_u16());
+async fn send_checked(request: reqwest::RequestBuilder) -> Result<Vec<u8>, RetryErr> {
+    let response = request.send().await.map_err(|_| RetryErr::status(0))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = parse_retry_after(response.headers(), None);
+        return Err(RetryErr::with_retry_after(status.as_u16(), retry_after));
     }
-    Ok(response.bytes().await.map_err(|_| 0u16)?.to_vec())
+    Ok(response
+        .bytes()
+        .await
+        .map_err(|_| RetryErr::status(0))?
+        .to_vec())
+}
+
+async fn bytes_of(request: reqwest::RequestBuilder) -> Result<Vec<u8>, u16> {
+    send_checked(request).await.map_err(|err| err.status)
 }
 
 struct Link {
@@ -1436,16 +1521,26 @@ async fn hear_incoming(
     };
     let thread = inbound_tab(a, &a.db(), bot, main);
     // Inline approval / rejection from the already-paired private chat on personal bots only.
-    // Skip interception whenever a pending QUESTION card is open on this bot/thread so the
-    // user's reply reaches `bot_workbench::send` / `approvals::answer_in_chat`.
+    // Suppress bare un-coded decision words only when there is unambiguously one chat-answerable
+    // (non-secret, non-command) open question on this bot/thread so the reply answers it.
     if heard.files.is_empty() && !a.hooks.policy().shared(a) {
-        let has_open_question = {
-            let c = a.db();
-            approvals::workbench_questions(&c, bot, &thread, None)
-                .map(|q| !q.is_empty())
-                .unwrap_or(false)
-        };
-        if !has_open_question {
+        let suppress_for_question = parse_channel_approval(&heard.text).is_some_and(|decision| {
+            decision.code.is_none() && {
+                let c = a.db();
+                approvals::workbench_questions(&c, bot, &thread, None)
+                    .and_then(|open| {
+                        let mut answerable = 0usize;
+                        for (qid, _) in open {
+                            if !question_is_app_only_by_id(&c, &qid)? {
+                                answerable += 1;
+                            }
+                        }
+                        Ok(answerable == 1)
+                    })
+                    .unwrap_or(false)
+            }
+        });
+        if !suppress_for_question {
             match try_channel_approval(
                 a,
                 bot,
@@ -1560,6 +1655,11 @@ fn inbound_tab(a: &App, c: &Connection, bot: &str, main: String) -> String {
                      SELECT {} AS tab,a.created_at,a.rowid AS n FROM connector_actions a
                      WHERE a.bot_id=?1 AND a.connector=?2 AND a.status='pending'
                        AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=a.task_id AND d.from_bot IS NOT NULL)
+                       AND NOT EXISTS(
+                           SELECT 1 FROM json_each(a.request,'$.body.questions')
+                           WHERE json_type(value,'$.secret') IS 'text'
+                              OR json_type(value,'$.command') IS 'text'
+                       )
                  ) q
                  WHERE q.tab=?3 OR (EXISTS(SELECT 1 FROM thread_tasks tt JOIN bot_messages m ON m.task_id=tt.task_id
                                            WHERE tt.thread_id=q.tab AND m.request_id LIKE 'routine:%')
@@ -1583,16 +1683,17 @@ fn pending_approvals_for_channel(
 ) -> rusqlite::Result<Vec<PendingActionItem>> {
     let direct_prefix = format!("{channel_kind}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
-    let mut q = c.prepare(
+    let root_sql = root_task_sql("a.task_id");
+    let sql = format!(
         "SELECT a.id,a.connector,a.request,COALESCE(CAST(strftime('%s',a.created_at) AS INTEGER),0)
          FROM connector_actions a
-         JOIN bot_messages m ON m.task_id=a.task_id
+         JOIN bot_messages rm ON rm.task_id={root_sql}
          WHERE a.bot_id=?1
            AND a.status='pending'
            AND a.expires_at>?2
            AND a.connector<>?3
-           AND (m.request_id LIKE ?4 OR m.request_id LIKE ?5)
-           AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id)
+           AND (rm.request_id LIKE ?4 OR rm.request_id LIKE ?5)
+           AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id OR rr.task_id=rm.task_id)
            AND EXISTS(
                SELECT 1 FROM events e
                JOIN channel_links l
@@ -1603,8 +1704,9 @@ fn pending_approvals_for_channel(
                  AND json_extract(e.data,'$.action_id')=a.id
                  AND e.id <= l.event_cursor
            )
-         ORDER BY a.created_at DESC,a.id DESC",
-    )?;
+         ORDER BY a.created_at DESC,a.id DESC"
+    );
+    let mut q = c.prepare(&sql)?;
     let rows = q
         .query_map(
             params![
@@ -1647,18 +1749,21 @@ fn non_pending_action_matches_prefix(
     let direct_prefix = format!("{channel_kind}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
     let id_like = format!("{}%", prefix.to_ascii_lowercase());
+    let root_sql = root_task_sql("a.task_id");
     c.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM connector_actions a
-             JOIN bot_messages m ON m.task_id=a.task_id
-             WHERE a.bot_id=?1
-               AND a.connector<>?2
-               AND (a.status<>'pending' OR a.expires_at<=?3)
-               AND (m.request_id LIKE ?4 OR m.request_id LIKE ?5)
-               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id)
-               AND LOWER(a.id) LIKE ?6
-             LIMIT 1
-         )",
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM connector_actions a
+                 JOIN bot_messages rm ON rm.task_id={root_sql}
+                 WHERE a.bot_id=?1
+                   AND a.connector<>?2
+                   AND (a.status<>'pending' OR a.expires_at<=?3)
+                   AND (rm.request_id LIKE ?4 OR rm.request_id LIKE ?5)
+                   AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id OR rr.task_id=rm.task_id)
+                   AND LOWER(a.id) LIKE ?6
+                 LIMIT 1
+             )"
+        ),
         params![
             bot,
             approvals::QUESTION,
@@ -1678,26 +1783,29 @@ fn latest_bot_event_was_action_decision(
 ) -> rusqlite::Result<bool> {
     let direct_prefix = format!("{channel_kind}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
+    let root_sql = root_task_sql("t.id");
     c.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM events e
-             JOIN tasks t ON t.id=e.task_id
-             JOIN bot_messages m ON m.task_id=t.id
-             JOIN connector_actions ca ON ca.id=json_extract(e.data,'$.action_id')
-             WHERE t.bot_id=?1
-               AND (m.request_id LIKE ?2 OR m.request_id LIKE ?3)
-               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)
-               AND ca.connector<>?4
-               AND e.kind IN ('connector_action_started','connector_action_finished')
-               AND COALESCE(json_extract(e.data,'$.automatic'),0)=0
-               AND COALESCE(json_extract(e.data,'$.status'),'')<>'answered'
-               AND e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds')
-               AND NOT EXISTS(
-                   SELECT 1 FROM events e2
-                   JOIN tasks t2 ON t2.id=e2.task_id
-                   WHERE t2.bot_id=?1 AND e2.id > e.id AND e2.kind IN ('completed','failed','stopped')
-               )
-         )",
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM events e
+                 JOIN tasks t ON t.id=e.task_id
+                 JOIN bot_messages rm ON rm.task_id={root_sql}
+                 JOIN connector_actions ca ON ca.id=json_extract(e.data,'$.action_id')
+                 WHERE t.bot_id=?1
+                   AND (rm.request_id LIKE ?2 OR rm.request_id LIKE ?3)
+                   AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id)
+                   AND ca.connector<>?4
+                   AND e.kind IN ('connector_action_started','connector_action_finished')
+                   AND COALESCE(json_extract(e.data,'$.automatic'),0)=0
+                   AND COALESCE(json_extract(e.data,'$.status'),'')<>'answered'
+                   AND e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds')
+                   AND NOT EXISTS(
+                       SELECT 1 FROM events e2
+                       JOIN tasks t2 ON t2.id=e2.task_id
+                       WHERE t2.bot_id=?1 AND e2.id > e.id AND e2.kind IN ('completed','failed','stopped')
+                   )
+             )"
+        ),
         params![bot, direct_prefix, approved_prefix, approvals::QUESTION],
         |r| r.get(0),
     )

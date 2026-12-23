@@ -1289,4 +1289,116 @@ fn coloured_words_are_found_and_leave_only_their_words_behind() {
     assert_eq!(reply::readable("a ` b [c](tone:info)"), "a ` b c");
     assert_eq!(reply::readable("`a\nb` [词](tone:info)"), "`a\nb` 词");
     assert_eq!(reply::readable("[[1] a](tone:info)"), "[1] a");
+    // Empty or whitespace-only tone names are rejected, while trimmed case-insensitive ASCII names work.
+    for empty_tone in ["[a](tone:)", "[a](tone:   )"] {
+        assert!(reply::tones(empty_tone).is_empty(), "{empty_tone}");
+        assert_eq!(reply::readable(empty_tone), empty_tone);
+    }
+    let mixed_case = "Alert: [掉了 40%](tone: DANGER ) and [ok](TONE:Success)";
+    let mixed_marks = reply::tones(mixed_case);
+    assert_eq!(mixed_marks.len(), 2);
+    assert_eq!(mixed_marks[0].name, "danger");
+    assert_eq!(mixed_marks[1].name, "success");
+    assert_eq!(reply::readable(mixed_case), "Alert: 掉了 40% and ok");
+}
+
+#[test]
+fn card_normalization_handles_row_notes_and_strips_inline_tones() {
+    let raw = json!({
+        "t": "card",
+        "p": { "title": "iPhone [掉了 40%](tone:danger)" },
+        "c": [
+            {
+                "t": "row",
+                "p": {
+                    "title": "PR #42 [urgent](tone: DANGER )",
+                    "tag": "[Open](tone:success)",
+                    "notes": [
+                        "2 checks",
+                        { "text": "[review](tone:warning)", "tone": " WARNING " },
+                        ["ready", "Success"],
+                        { "tone": "warning" }
+                    ],
+                    "value": "[+12%](tone:success)"
+                }
+            },
+            {
+                "t": "pairs",
+                "p": {
+                    "title": "[Summary](tone:accent)",
+                    "items": [["[Spend](tone:muted)", "[$51.48](tone:warning)"]]
+                }
+            },
+            "[Plain child](tone:info)"
+        ]
+    });
+    let parsed = reply::parse(&raw.to_string()).expect("card parses");
+    assert_eq!(parsed["p"]["title"], "iPhone 掉了 40%");
+    let row = &parsed["c"][0];
+    assert_eq!(row["p"]["title"], "PR #42 urgent");
+    assert_eq!(row["p"]["tag"], "Open");
+    assert_eq!(row["p"]["value"], "+12%");
+    assert_eq!(
+        row["p"]["notes"],
+        json!([
+            ["2 checks", ""],
+            ["review", "warning"],
+            ["ready", "success"]
+        ])
+    );
+    assert_eq!(parsed["c"][1]["p"]["items"], json!([["Spend", "$51.48"]]));
+    assert_eq!(parsed["c"][2]["p"]["value"], "Plain child");
+
+    let md = reply::markdown(&parsed);
+    assert!(
+        md.contains("- PR #42 urgent · Open · 2 checks · review · ready — +12%"),
+        "{md}"
+    );
+    assert!(!md.contains("tone:"), "{md}");
+
+    // Direct markdown() on unparsed row JSON also reads string and object notes.
+    let unparsed_row = json!({
+        "t": "row",
+        "p": {
+            "title": "Build",
+            "notes": ["2 checks", { "text": "review", "tone": "warning" }]
+        }
+    });
+    assert_eq!(
+        reply::markdown(&unparsed_row),
+        "- Build · 2 checks · review"
+    );
+}
+
+#[test]
+fn sendable_strips_cat_actions_unwraps_internal_links_and_keeps_projected_cards() {
+    let reply_with_cat = "试试这样：\n\n```genmubot-cat-actions\n[{\"type\":\"open\",\"target\":\"models\",\"label\":\"打开模型设置\"}]\n```";
+    assert_eq!(reply::readable(reply_with_cat), "试试这样：");
+    assert_eq!(reply::sendable(reply_with_cat), "试试这样：");
+
+    // Literal examples inside an outer Markdown fence stay intact.
+    let literal = "````md\n```genmubot-cat-actions\n[]\n```\n````";
+    assert_eq!(reply::readable(literal), literal);
+    assert_eq!(reply::sendable(literal), literal);
+
+    // Internal space/company links and workspace file chips unwrap to label text, while https stays.
+    let links = "详见 [季报](<genmubot-space:mine/Report (Q3).md>)、[制度](genmubot-company:hr/policy.md)、\
+[main.rs](src/main.rs:12)、[`reply.rs`](reply.rs:233) 和 [官网](https://genmubot.com/docs)，\
+代码 `[keep.rs](src/keep.rs:1)` 不变。";
+    assert_eq!(
+        reply::sendable(links),
+        "详见 季报、制度、main.rs、`reply.rs` 和 [官网](https://genmubot.com/docs)，代码 `[keep.rs](src/keep.rs:1)` 不变。"
+    );
+
+    // Valid card followed by an empty or malformed card must NOT revert the valid card back to raw JSON.
+    let valid = r#"{"t":"stat","p":{"label":"Revenue","value":"$120"}}"#;
+    for trailing_bad in ["", "{}", r#"{"t":"card","c":[]}"#, "{broken"] {
+        let multi = format!(
+            "Report:\n```genmubot-card\n{valid}\n```\n```genmubot-card\n{trailing_bad}\n```"
+        );
+        let sent = reply::sendable(&multi);
+        assert!(sent.contains("Revenue: $120"), "{trailing_bad} -> {sent}");
+        assert!(!sent.contains("\"stat\""), "{trailing_bad} -> {sent}");
+        assert!(!sent.contains("genmubot-card"), "{trailing_bad} -> {sent}");
+    }
 }

@@ -440,6 +440,12 @@ fn long_replies_split_on_utf16_units() {
 #[test]
 fn a_reply_keeps_its_lines_without_its_marks() {
     assert_eq!(readable("# 标题\n\n- **一**\n二"), "标题\n\n一\n二");
+    let rich = "详见 [**文档**](https://genmubot.com/docs) 与 [https://example.com](https://example.com)\n\
+```diff\n  fn main() {\n-     old_call();\n+     new_call();\n  }\n```\n结束";
+    assert_eq!(
+        readable(rich),
+        "详见 文档 (https://genmubot.com/docs) 与 https://example.com\n  fn main() {\n-     old_call();\n+     new_call();\n  }\n结束"
+    );
 }
 #[tokio::test]
 async fn a_lost_connection_retries_but_a_refusal_moves_on() {

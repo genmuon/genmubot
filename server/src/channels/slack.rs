@@ -149,8 +149,7 @@ impl ExternalChannel for Slack {
                 if number > 0 {
                     tokio::time::sleep(BUSY).await;
                 }
-                // Slack's own marks for &, < and >, which would otherwise start a link or a mention.
-                let text = crate::mail::escape(part);
+                let text = mrkdwn(part);
                 let form = [("channel", chat), ("text", text.as_str())];
                 insist(|| self.call(&self.bot, "chat.postMessage", &form)).await?;
             }
@@ -165,29 +164,20 @@ impl ExternalChannel for Slack {
     ) -> BoxFuture<'a, Result<(), u16>> {
         Box::pin(async move {
             let length = bytes.len().to_string();
-            let ticket = self
-                .call(
-                    &self.bot,
-                    "files.getUploadURLExternal",
-                    &[("filename", name), ("length", &length)],
-                )
-                .await
-                .map_err(|err| err.status)?;
+            let ticket_form = [("filename", name), ("length", length.as_str())];
+            let ticket =
+                insist(|| self.call(&self.bot, "files.getUploadURLExternal", &ticket_form)).await?;
             let (Some(url), Some(file)) =
                 (ticket["upload_url"].as_str(), ticket["file_id"].as_str())
             else {
                 return Err(400);
             };
-            bytes_of(HTTP.post(url).body(bytes)).await?;
+            insist(|| send_checked(HTTP.post(url).body(bytes.clone()))).await?;
             let files = json!([{"id":file,"title":name}]).to_string();
-            self.call(
-                &self.bot,
-                "files.completeUploadExternal",
-                &[("files", &files), ("channel_id", chat)],
-            )
-            .await
-            .map(|_| ())
-            .map_err(|err| err.status)
+            let complete_form = [("files", files.as_str()), ("channel_id", chat)];
+            insist(|| self.call(&self.bot, "files.completeUploadExternal", &complete_form))
+                .await
+                .map(|_| ())
         })
     }
     fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
@@ -256,6 +246,251 @@ impl ExternalChannel for Slack {
         !newer(id, seen)
     }
 }
+fn parse_slack_link(after_bracket: &str) -> Option<(&str, usize)> {
+    let inner = after_bracket.strip_prefix('(')?;
+    let trimmed = inner.trim_start_matches([' ', '\t']);
+    let lead_ws = inner.len() - trimmed.len();
+    if let Some(after_lt) = trimmed.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        if after_lt[..gt].contains(['\r', '\n']) {
+            return None;
+        }
+        let target = &after_lt[..gt];
+        let rest = after_lt[gt + 1..].trim_start_matches([' ', '\t']);
+        if !rest.starts_with(')') {
+            return None;
+        }
+        let mid_ws = after_lt[gt + 1..].len() - rest.len();
+        return Some((target, 1 + lead_ws + 1 + gt + 1 + mid_ws + 1));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\r' | b'\n' | b' ' | b'\t' => return None,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&trimmed[..i], 1 + lead_ws + i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn escape_slack_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '|' => out.push_str("%7C"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        _ => out.push(ch),
+    }
+}
+
+fn find_bold_close(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' => return None,
+            b'\\' => i += 2,
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                i += ticks;
+                while i < bytes.len() {
+                    if matches!(bytes[i], b'\r' | b'\n') {
+                        return None;
+                    }
+                    let run = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                    if run == ticks {
+                        i += ticks;
+                        break;
+                    }
+                    i += run.max(1);
+                }
+            }
+            b'*' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn mrkdwn_inline(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            out.push('\\');
+            push_escaped_char(&mut out, bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|b| **b == b'`').count();
+            let start = i + ticks;
+            let limit = text[start..]
+                .find("\n\n")
+                .map_or(bytes.len(), |end| start + end);
+            let mut close = start;
+            let mut found = None;
+            while close < limit {
+                let run = bytes[close..].iter().take_while(|b| **b == b'`').count();
+                if run == ticks {
+                    found = Some(close + ticks);
+                    break;
+                }
+                close += run.max(1);
+            }
+            if let Some(end) = found {
+                out.push_str(&crate::mail::escape(&text[i..end]));
+                i = end;
+                continue;
+            }
+            out.push_str(&text[i..start]);
+            i = start;
+            continue;
+        }
+        if text[i..].starts_with("**") {
+            let after = &text[i + 2..];
+            if let Some(close) = find_bold_close(after).filter(|&len| len > 0) {
+                out.push('*');
+                out.push_str(&mrkdwn_inline(&after[..close]));
+                out.push('*');
+                i += 2 + close + 2;
+                continue;
+            }
+        }
+        let is_bang_link = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if bytes[i] == b'[' || is_bang_link {
+            let open = i + usize::from(is_bang_link);
+            let mut j = open + 1;
+            let mut bracket_depth = 1usize;
+            let mut close_bracket = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\r' | b'\n' => break,
+                    b'\\' => j += 2,
+                    b'`' => {
+                        let ticks = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                        j += ticks;
+                        while j < bytes.len() {
+                            if matches!(bytes[j], b'\r' | b'\n') {
+                                break;
+                            }
+                            let run = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                            if run == ticks {
+                                j += ticks;
+                                break;
+                            }
+                            j += run.max(1);
+                        }
+                    }
+                    b'[' => {
+                        bracket_depth += 1;
+                        j += 1;
+                    }
+                    b']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            close_bracket = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(end_bracket) = close_bracket {
+                if let Some((target, consumed)) = parse_slack_link(&text[end_bracket + 1..]) {
+                    let target = target.trim();
+                    let lower = target.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        let url = escape_slack_url(target);
+                        let raw_label = &text[open + 1..end_bracket];
+                        if raw_label.trim().is_empty() {
+                            out.push('<');
+                            out.push_str(&url);
+                            out.push('>');
+                        } else {
+                            let label = mrkdwn_inline(raw_label)
+                                .replace('|', "\u{00a6}")
+                                .replace(['\r', '\n'], " ");
+                            out.push('<');
+                            out.push_str(&url);
+                            out.push('|');
+                            out.push_str(&label);
+                            out.push('>');
+                        }
+                        i = end_bracket + 1 + consumed;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().expect("valid char boundary");
+        push_escaped_char(&mut out, ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Converts Markdown bold and external web links to Slack `mrkdwn` outside fenced code blocks
+/// and inline code spans while escaping Slack's special `&`, `<`, and `>` characters.
+pub(super) fn mrkdwn(text: &str) -> String {
+    use genmubot_widget::reply::{fence_closes, fence_opens};
+    let mut out = String::with_capacity(text.len());
+    let mut fence = None;
+    let mut prose_start = 0;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        let end = pos + line.len();
+        if let Some(opened) = fence {
+            out.push_str(&crate::mail::escape(line));
+            if fence_closes(line, opened) {
+                fence = None;
+                prose_start = end;
+            }
+        } else if let Some(opened) = fence_opens(line) {
+            if prose_start < pos {
+                out.push_str(&mrkdwn_inline(&text[prose_start..pos]));
+            }
+            fence = Some(opened);
+            out.push_str(&crate::mail::escape(line));
+            prose_start = end;
+        }
+        pos = end;
+    }
+    if fence.is_none() && prose_start < text.len() {
+        out.push_str(&mrkdwn_inline(&text[prose_start..]));
+    }
+    out
+}
+
 fn unescape(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")

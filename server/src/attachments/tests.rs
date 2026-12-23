@@ -588,3 +588,310 @@ async fn delivered_bytes_match_the_record_even_after_same_size_replacement() {
     std::fs::remove_file(path).unwrap();
     assert!(bytes(&a, "b", id).await.is_err());
 }
+
+struct SharedTeamTestHooks;
+
+impl crate::hooks::PolicyHooks for SharedTeamTestHooks {
+    fn shared(&self, _a: &App) -> bool {
+        true
+    }
+
+    fn admin(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("x-test-admin")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1")
+    }
+
+    fn author(&self, _a: &App, headers: &HeaderMap) -> Option<(String, String)> {
+        let user = headers
+            .get(crate::hooks::TEAM_USER_HEADER)
+            .and_then(|v| v.to_str().ok())?;
+        Some((user.to_owned(), user.to_owned()))
+    }
+
+    fn central_thread_matches(
+        &self,
+        thread: &str,
+        query: crate::hooks::CentralThreadQuery<'_>,
+    ) -> bool {
+        match query {
+            crate::hooks::CentralThreadQuery::CanSee { headers, .. } => {
+                if self.admin(headers) {
+                    return true;
+                }
+                let Some(user) = headers
+                    .get(crate::hooks::TEAM_USER_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return false;
+                };
+                thread == "main" || thread == format!("u-{user}")
+            }
+            _ => false,
+        }
+    }
+}
+
+impl crate::hooks::ServerHooks for SharedTeamTestHooks {
+    fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+        self
+    }
+    fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+        Arc::new(SharedTeamTestHooks)
+    }
+}
+
+fn member_headers(user: &str, admin: bool) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(crate::hooks::TEAM_USER_HEADER, user.parse().unwrap());
+    if admin {
+        h.insert("x-test-admin", "1".parse().unwrap());
+    }
+    h
+}
+
+#[tokio::test]
+async fn shared_workbench_isolates_member_attachments_mail_summaries_and_draft_uploads() {
+    let (mut a, d) = fixture();
+    a.hooks = Arc::new(SharedTeamTestHooks);
+    let project = d.path().canonicalize().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+    std::fs::write(project.join("workspace-note.md"), "shared workspace doc").unwrap();
+
+    let alice = member_headers("alice", false);
+    let bob = member_headers("bob", false);
+    let admin = member_headers("boss", true);
+
+    // 1. Member B cannot upload drafts or attach workspace files into "" or Alice's u-alice thread.
+    for forbidden_thread in ["", "u-alice"] {
+        let up = upload_route(
+            State(a.clone()),
+            Path("b".into()),
+            bob.clone(),
+            Query(Upload {
+                filename: "injected.txt".into(),
+                request_id: None,
+                thread: forbidden_thread.into(),
+            }),
+            axum::body::Bytes::from_static(b"nope"),
+        )
+        .await;
+        assert_eq!(
+            up.unwrap_err().0,
+            StatusCode::NOT_FOUND,
+            "thread={forbidden_thread}"
+        );
+
+        let ws = draft_from_workspace(
+            State(a.clone()),
+            Path("b".into()),
+            bob.clone(),
+            Query(workspace_files::WorkspaceAttachment {
+                path: "workspace-note.md".into(),
+                thread: forbidden_thread.into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            ws.unwrap_err().0,
+            StatusCode::NOT_FOUND,
+            "ws thread={forbidden_thread}"
+        );
+    }
+
+    // 2. Alice uploads a private .eml mail attachment in u-alice and a shared doc in main, then sends both.
+    let raw_mail = concat!(
+        "X-Genmubot-Mail: 1\r\nSubject: Confidential Acquisition\r\n",
+        "From: CEO <ceo@example.test>\r\nTo: alice@example.test\r\n",
+        "Date: Tue, 15 Dec 2026 10:30:00 +0900\r\n\r\nTop secret body."
+    );
+    let alice_draft = upload_route(
+        State(a.clone()),
+        Path("b".into()),
+        alice.clone(),
+        Query(Upload {
+            filename: "deal.eml".into(),
+            request_id: None,
+            thread: "u-alice".into(),
+        }),
+        axum::body::Bytes::copy_from_slice(raw_mail.as_bytes()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let alice_id = alice_draft["id"].as_str().unwrap().to_owned();
+    assert_eq!(alice_draft["mail"]["subject"], "Confidential Acquisition");
+
+    // Bob cannot list Alice's drafts in u-alice.
+    let bob_drafts = list_route(
+        State(a.clone()),
+        Path("b".into()),
+        bob.clone(),
+        Query(ListQuery {
+            status: Some("draft".into()),
+            thread: "u-alice".into(),
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(bob_drafts.unwrap_err().0, StatusCode::NOT_FOUND);
+
+    let main_draft = upload_route(
+        State(a.clone()),
+        Path("b".into()),
+        alice.clone(),
+        Query(Upload {
+            filename: "public.txt".into(),
+            request_id: None,
+            thread: "main".into(),
+        }),
+        axum::body::Bytes::from_static(b"team public"),
+    )
+    .await
+    .unwrap()
+    .0;
+    let main_id = main_draft["id"].as_str().unwrap().to_owned();
+
+    // Mark both attachments sent in their respective threads.
+    {
+        let mut c = a.db.lock().unwrap();
+        let bot = bot_workbench::bot(&a, &c, "b").unwrap();
+        let a_items = prepare(&c, &bot, "u-alice", std::slice::from_ref(&alice_id)).unwrap();
+        let m_items = prepare(&c, &bot, "main", std::slice::from_ref(&main_id)).unwrap();
+        let tx = c.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('u-alice','b'),('main','b'),('u-bob','b');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+               ('t-alice','b','p','completed','ka'),
+               ('t-main','b','p','completed','km');
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES
+               ('t-alice','u-alice'),
+               ('t-main','main');",
+        )
+        .unwrap();
+        attach(&tx, "t-alice", &a_items).unwrap();
+        attach(&tx, "t-main", &m_items).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 3. Bob listing sent attachments sees ONLY main, never Alice's u-alice file or .eml summary.
+    let bob_sent = list_route(
+        State(a.clone()),
+        Path("b".into()),
+        bob.clone(),
+        Query(ListQuery::default()),
+        None,
+    )
+    .await
+    .unwrap()
+    .0;
+    let bob_ids: Vec<&str> = bob_sent["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(bob_ids, [main_id.as_str()]);
+    assert!(!bob_sent.to_string().contains("Confidential Acquisition"));
+
+    // Alice sees both main and her own u-alice sent attachment; Admin sees all too.
+    for viewer in [&alice, &admin] {
+        let seen = list_route(
+            State(a.clone()),
+            Path("b".into()),
+            viewer.clone(),
+            Query(ListQuery::default()),
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(seen["attachments"].as_array().unwrap().len(), 2);
+    }
+
+    // Bob CAN attach workspace files into his own u-bob thread.
+    let bob_ws = draft_from_workspace(
+        State(a.clone()),
+        Path("b".into()),
+        bob.clone(),
+        Query(workspace_files::WorkspaceAttachment {
+            path: "workspace-note.md".into(),
+            thread: "u-bob".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(bob_ws["filename"], "workspace-note.md");
+}
+
+#[tokio::test]
+async fn background_send_file_binds_to_owning_conversation_thread_and_isolates_members() {
+    let (mut a, d) = fixture();
+    a.hooks = Arc::new(SharedTeamTestHooks);
+    std::fs::write(d.path().join("summary.txt"), "alice background output").unwrap();
+
+    let bg_task = {
+        let mut c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bot_metadata(bot_id) VALUES('b');
+             INSERT INTO bot_threads(id,bot_id) VALUES('u-alice','b'),('u-bob','b');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('fg-alice','b','go','running','k-fg');
+             INSERT INTO task_access(task_id,access,computer_use) VALUES('fg-alice','workspace',0);
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES('fg-alice','u-alice');",
+        )
+        .unwrap();
+        crate::fleet::background::start(&a, &mut c, "b", "fg-alice", "Generate summary", "Summary")
+            .unwrap()
+    };
+
+    let shared = share(&a, "b", &bg_task, "summary.txt").await.unwrap();
+    let file_id = shared["id"].as_str().unwrap().to_owned();
+
+    // Stored under u-alice's attachment home and bound to u-alice in attachment_threads (not bg:*).
+    {
+        let c = a.db.lock().unwrap();
+        assert_eq!(attachment_thread(&c, &file_id).unwrap(), "u-alice");
+    }
+    let alice = member_headers("alice", false);
+    let bob = member_headers("bob", false);
+    assert!(download(
+        State(a.clone()),
+        Path(("b".into(), file_id.clone())),
+        Query(DownloadQuery { inline: false }),
+        alice.clone(),
+    )
+    .await
+    .is_ok());
+    assert_eq!(
+        download(
+            State(a.clone()),
+            Path(("b".into(), file_id.clone())),
+            Query(DownloadQuery { inline: false }),
+            bob.clone(),
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
