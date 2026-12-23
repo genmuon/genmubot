@@ -155,6 +155,7 @@ pub(crate) fn extract_command(input: &Value) -> Option<String> {
         ),
         other => other
             .as_str()
+            .filter(|cmd| !cmd.trim().is_empty())
             .or_else(|| input["CommandLine"].as_str())
             .map(str::to_owned),
     };

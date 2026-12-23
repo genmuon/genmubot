@@ -229,7 +229,8 @@ fn format_input(value: &Value) -> Option<String> {
 
 fn extract_result_text(value: &Value, error_only: bool) -> Option<String> {
     match value {
-        Value::Null | Value::Bool(false) => None,
+        Value::Null => None,
+        Value::Bool(false) if error_only => None,
         Value::String(s) => {
             let empty = if error_only {
                 s.trim().is_empty()

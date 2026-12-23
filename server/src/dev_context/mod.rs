@@ -1,6 +1,6 @@
 //! Developer workbench context: bot skills, git/PR/node context, and paired turn step details.
 use crate::attachments::workspace_files::{
-    bounded_bytes, is_link, open_workspace_child, open_workspace_root, shared_fs,
+    bounded_bytes, open_workspace_child, open_workspace_root, shared_fs,
 };
 use crate::{ApiError, ApiResult, App};
 use axum::{
@@ -14,11 +14,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path as FsPath, PathBuf};
-use std::sync::OnceLock;
 
 const GIT_FILE_LIMIT: u64 = 4 * 1024;
 const BREAKDOWN_ITEM_LIMIT: usize = 30;
-const CONNECTOR_TOKENS_ESTIMATE: u64 = 120;
+const SHARED_SKILLS_LIMIT: usize = 16 * 1024;
 
 mod overview;
 mod turn_steps;
@@ -164,7 +163,17 @@ pub async fn dev_context(
         });
 
         let raw_clones = load_bot_clones_db(&c, &bot)?;
-        let context = compute_thread_context(&a, &c, &bot, &q.thread, &project, raw_connectors)?;
+        let context = compute_thread_context(
+            &a,
+            &c,
+            &bot,
+            &q.thread,
+            info["name"].as_str().unwrap_or("Bot"),
+            &project,
+            access_tier,
+            raw_connectors,
+            computer.is_none(),
+        )?;
 
         (
             project,
@@ -302,23 +311,17 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     ((ascii.saturating_mul(25) + non_ascii.saturating_mul(67) + 50) / 100).max(1)
 }
 
-fn bytes_to_tokens(bytes: u64) -> u64 {
-    if bytes == 0 {
-        0
-    } else {
-        (bytes.saturating_add(2) / 3).max(1)
-    }
-}
-
-struct BreakdownHints {
-    is_cat: bool,
-    skills_hidden: bool,
+struct BreakdownInputs {
     workspace_root: Option<PathBuf>,
+    bot_name: String,
     disabled_skills: HashSet<String>,
-    shared_skills: Vec<(String, u64)>,
-    shared_memory_bytes: u64,
-    team_context_bytes: u64,
-    connectors: Vec<String>,
+    shared_skills: Vec<(String, String)>,
+    shared_memory: String,
+    team_context: String,
+    managed_projects_dir: Option<PathBuf>,
+    cat_manual: Option<String>,
+    connectors: Vec<(String, u64)>,
+    system_tools: Vec<(String, u64)>,
 }
 
 struct ThreadContextCore {
@@ -329,7 +332,7 @@ struct ThreadContextCore {
     model: Option<String>,
     continuation: bool,
     last_compacted_at: Option<String>,
-    breakdown: Option<BreakdownHints>,
+    breakdown: Option<BreakdownInputs>,
     spend: crate::usage::Spend,
 }
 
@@ -396,18 +399,25 @@ fn started_model(c: &Connection, task: &str) -> rusqlite::Result<Option<String>>
     .map(Option::flatten)
 }
 
-const REPLY_TEXT_SQL: &str = "SELECT COALESCE(
-    NULLIF(json_extract(e.data, '$.result'), ''),
-    CASE WHEN json_extract(e.data, '$.type') = 'item.completed'
-          AND json_extract(e.data, '$.item.type') = 'agent_message'
-         THEN json_extract(e.data, '$.item.text') END
+/// The text `runner::final_reply` reads from the last 400 output events of task `t`, newest first,
+/// skipping blank ones (every character `str::trim` drops). Needs `task_context tc` and `bots b`.
+const REPLY_TEXT_SQL: &str = "SELECT reply FROM (
+    SELECT e.id, CASE json_extract(e.data, '$.type')
+        WHEN 'result' THEN
+            CASE json_type(e.data, '$.result') WHEN 'text' THEN json_extract(e.data, '$.result') END
+        WHEN 'item.completed' THEN
+            CASE WHEN COALESCE(tc.provider, b.provider) = 'codex'
+                  AND json_extract(e.data, '$.item.type') = 'agent_message'
+                  AND json_type(e.data, '$.item.text') = 'text'
+                 THEN json_extract(e.data, '$.item.text') END
+        END AS reply
+    FROM events e INDEXED BY events_task_cursor
+    WHERE e.task_id = t.id AND e.kind = 'output'
+    ORDER BY e.id DESC LIMIT 400
  )
- FROM events e INDEXED BY events_task_cursor
- WHERE e.task_id = {task} AND e.kind = 'output'
-   AND (json_extract(e.data, '$.type') = 'result'
-        OR (json_extract(e.data, '$.type') = 'item.completed'
-            AND json_extract(e.data, '$.item.type') = 'agent_message'))
- ORDER BY e.id DESC LIMIT 1";
+ WHERE TRIM(reply, char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197,
+                        8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) <> ''
+ ORDER BY id DESC LIMIT 1";
 
 /// Direct indexed SQL estimate when no provider usage event exists yet (at most 200 tasks).
 fn estimate_thread_text_tokens(
@@ -420,7 +430,13 @@ fn estimate_thread_text_tokens(
     let mut total = 0u64;
     if let Some((compact_id, _, _)) = compact {
         let summary: Option<String> = c
-            .prepare_cached(&REPLY_TEXT_SQL.replace("{task}", "?1"))?
+            .prepare_cached(&format!(
+                "SELECT ({REPLY_TEXT_SQL})
+                 FROM tasks t
+                 JOIN bots b ON b.id = t.bot_id
+                 LEFT JOIN task_context tc ON tc.task_id = t.id
+                 WHERE t.id = ?1"
+            ))?
             .query_row([compact_id], |r| r.get(0))
             .optional()?
             .flatten();
@@ -432,14 +448,15 @@ fn estimate_thread_text_tokens(
     let (compact_at, compact_rowid) = compact
         .map(|(_, at, rowid)| (Some(at), Some(rowid)))
         .unwrap_or((None, None));
-    let sub = REPLY_TEXT_SQL.replace("{task}", "t.id");
     let mut stmt = c.prepare(&format!(
-        "SELECT t.prompt, ({sub})
+        "SELECT t.prompt, ({REPLY_TEXT_SQL})
          FROM tasks t
+         JOIN bots b ON b.id = t.bot_id
+         LEFT JOIN task_context tc ON tc.task_id = t.id
          LEFT JOIN bot_messages bm ON bm.task_id = t.id
          WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2
            AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
-           AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+           AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND (?3 IS NULL OR bm.origin <> 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT 200"
     ))?;
@@ -458,13 +475,17 @@ fn estimate_thread_text_tokens(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_thread_context(
     a: &App,
     c: &Connection,
     bot: &str,
     thread: &str,
+    bot_name: &str,
     project: &str,
+    access_tier: crate::runner::Access,
     raw_connectors: Option<Vec<String>>,
+    on_server: bool,
 ) -> rusqlite::Result<ThreadContextCore> {
     let thread_sql = crate::bot_workbench::thread_sql("t.id");
     let bot_provider: String = c
@@ -626,62 +647,87 @@ fn compute_thread_context(
 
     let breakdown = (used_tokens > 0).then(|| {
         let is_cat = crate::cat::is(c, bot).unwrap_or(false);
-        let skills_hidden = is_skills_hidden(c, bot).unwrap_or(true);
-        let (workspace_root, disabled_skills, shared_skills) = if skills_hidden {
-            (None, HashSet::new(), Vec::new())
-        } else {
-            let shared = c
-                .prepare_cached("SELECT name, LENGTH(content) FROM shared_skills WHERE enabled=1 ORDER BY name ASC LIMIT ?1")
-                .and_then(|mut s| {
-                    s.query_map([BREAKDOWN_ITEM_LIMIT as i64], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap_or_default();
-            (
-                resolve_bot_workspace_root(a, project),
-                crate::skills::disabled_for_bot(c, bot).unwrap_or_default(),
-                shared,
+        let (workspace_root, disabled_skills, shared_skills) =
+            if is_skills_hidden(c, bot).unwrap_or(true) {
+                Default::default()
+            } else {
+                (
+                    resolve_bot_workspace_root(a, project),
+                    crate::skills::disabled_for_bot(c, bot).unwrap_or_default(),
+                    crate::skills::enabled_shared_skills(c).unwrap_or_default(),
+                )
+            };
+        let team_context = c
+            .query_row(
+                "SELECT value FROM app_settings WHERE key=?1",
+                [crate::hooks::TEAM_CONTEXT],
+                |r| r.get(0),
             )
-        };
-        let (mut shared_memory_bytes, mut team_context_bytes) = (0u64, 0u64);
-        if let Ok(mut s) =
-            c.prepare_cached("SELECT key, LENGTH(value) FROM app_settings WHERE key IN (?1, ?2)")
-        {
-            if let Ok(rows) = s.query_map(
-                params![crate::memory::SHARED, crate::hooks::TEAM_CONTEXT],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
-            ) {
-                for (k, len) in rows.flatten() {
-                    if k == crate::memory::SHARED {
-                        shared_memory_bytes = len;
-                    } else {
-                        team_context_bytes = len;
-                    }
-                }
-            }
-        }
+            .unwrap_or_default();
+        let managed_projects_dir = c
+            .query_row(
+                "SELECT project FROM managed_bot_workspaces WHERE bot_id=?1",
+                [bot],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|_| !a.hooks.policy().shared(a))
+            .and_then(|p| crate::space::root::projects(FsPath::new(&p).parent()?));
         let connectors = if is_cat {
             Vec::new()
         } else {
             let allowed = crate::bot_config::connector_selection(a, raw_connectors);
             a.connectors
                 .for_bot(a, allowed.as_deref())
-                .into_iter()
-                .take(BREAKDOWN_ITEM_LIMIT)
-                .map(|e| e["name"].as_str().or(e["id"].as_str()).unwrap_or("MCP").to_owned())
+                .iter()
+                .map(|entry| {
+                    let name = entry["name"].as_str().or(entry["id"].as_str());
+                    named_tokens(name.unwrap_or("MCP"), entry)
+                })
                 .collect()
         };
-        BreakdownHints {
-            is_cat,
-            skills_hidden,
+        let tools = if is_cat {
+            crate::bot_tools::cat_definitions()
+        } else {
+            let computer_use = crate::bot_config::computer_use(c, bot);
+            let mut tools = crate::bot_tools::definitions_with_provider(
+                a.tool_provider.as_ref(),
+                computer_use,
+                true,
+                false,
+                crate::bot_config::widgets_enabled(c, bot),
+            );
+            if let Some(list) = tools.as_array_mut() {
+                if crate::runner::asks_permission(access_tier, false) {
+                    list.push(crate::approvals::permission::definition());
+                }
+                if access_tier != crate::runner::Access::ReadOnly
+                    && computer_use
+                    && on_server
+                    && !a.hooks.policy().in_team(a)
+                    && crate::virtual_browser::browser_available()
+                {
+                    list.extend(crate::virtual_browser::bridge::browser_tool_schemas());
+                }
+            }
+            tools
+        };
+        BreakdownInputs {
             workspace_root,
+            bot_name: bot_name.to_owned(),
             disabled_skills,
             shared_skills,
-            shared_memory_bytes,
-            team_context_bytes,
+            shared_memory: crate::memory::shared_text(c).unwrap_or_default(),
+            team_context,
+            managed_projects_dir,
+            cat_manual: is_cat.then(|| crate::cat::manual_for(a, c)),
             connectors,
+            system_tools: tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tool| named_tokens(tool["name"].as_str().unwrap_or("tool"), tool))
+                .collect(),
         }
     });
 
@@ -731,153 +777,117 @@ fn compute_thread_context(
     })
 }
 
-fn cached_static_baselines() -> (u64, u64, u64) {
-    static BASE: OnceLock<(u64, u64, u64)> = OnceLock::new();
-    *BASE.get_or_init(|| {
-        let guide = estimate_text_tokens(&crate::memory::guide("Bot", None))
-            + estimate_text_tokens(crate::mcp::INSTRUCTIONS);
-        let sum_tools = |tools: Value| -> u64 {
-            tools
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|t| estimate_text_tokens(&t.to_string()))
-                        .sum()
-                })
-                .unwrap_or(0)
-        };
-        let std_tools = sum_tools(crate::bot_tools::definitions_with_provider(
-            &crate::bot_tools::NoopToolProvider,
-            false,
-            true,
-            false,
-            true,
-        ));
-        let cat_tools = sum_tools(crate::bot_tools::cat_definitions());
-        (guide, std_tools, cat_tools)
-    })
+fn named_tokens(name: &str, definition: &Value) -> (String, u64) {
+    (
+        name.to_owned(),
+        estimate_text_tokens(&definition.to_string()),
+    )
 }
 
-fn file_size_tokens(root: &FsPath, name: &str, cap: u64) -> u64 {
-    std::fs::symlink_metadata(root.join(name))
-        .ok()
-        .filter(|m| m.is_file() && !is_link(m))
-        .map_or(0, |m| bytes_to_tokens(m.len().min(cap)))
-}
-
-fn local_skill_sizes(root: &FsPath, disabled: &HashSet<String>) -> Vec<(String, u64, bool)> {
-    let dir = root.join("skills");
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+fn read_workspace_text_file(root: &FsPath, filename: &str, max_bytes: u64) -> String {
+    let Ok(root_fd) = open_workspace_root(root) else {
+        return String::new();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let stem = name
-                .strip_suffix(".md")
-                .or_else(|| name.strip_suffix(".MD"))?;
-            if stem.is_empty()
-                || stem.starts_with('.')
-                || disabled.contains(&stem.to_ascii_lowercase())
-            {
-                return None;
-            }
-            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-            let tok = (meta.is_file() && !is_link(&meta))
-                .then(|| bytes_to_tokens(meta.len().min(crate::memory::BOT_LIMIT as u64)))
-                .filter(|&t| t > 0)?;
-            Some((stem.to_owned(), tok, false))
-        })
-        .collect()
+    let Ok(file) = open_workspace_child(&root_fd, OsStr::new(filename), false) else {
+        return String::new();
+    };
+    let Ok(bytes) = bounded_bytes(file, max_bytes, "workspace text file too large") else {
+        return String::new();
+    };
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
-fn scale_breakdown(weights: &[u64; 6], total: u64) -> [u64; 6] {
+fn scale_breakdown_tokens(weights: &[u64], total: u64) -> Vec<u64> {
     let sum: u64 = weights.iter().copied().sum();
     if sum == 0 || total == 0 {
-        return [0; 6];
+        return vec![0; weights.len()];
     }
-    let mut scaled = [0u64; 6];
+    let mut scaled = Vec::with_capacity(weights.len());
+    let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(weights.len());
     let mut assigned = 0u64;
-    for i in 0..6 {
-        scaled[i] = (u128::from(weights[i]) * u128::from(total) / u128::from(sum)) as u64;
-        assigned += scaled[i];
+    for (idx, &w) in weights.iter().enumerate() {
+        let num = u128::from(w) * u128::from(total);
+        let floor = (num / u128::from(sum)) as u64;
+        let rem = num % u128::from(sum);
+        scaled.push(floor);
+        assigned = assigned.saturating_add(floor);
+        remainders.push((idx, rem));
     }
-    if let Some(slot) = (0..6).max_by_key(|&i| weights[i]) {
-        scaled[slot] += total.saturating_sub(assigned);
+    let mut leftover = total.saturating_sub(assigned) as usize;
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (idx, _) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if weights[idx] > 0 {
+            scaled[idx] = scaled[idx].saturating_add(1);
+            leftover -= 1;
+        }
     }
     scaled
 }
 
-fn build_context_breakdown(used_tokens: u64, turns: u64, hints: BreakdownHints) -> Vec<Value> {
-    let (guide_tok, std_tools_tok, cat_tools_tok) = cached_static_baselines();
-    let raw_tools = if hints.is_cat {
-        cat_tools_tok
-    } else {
-        std_tools_tok
-    };
-    let mcp_items: Vec<Value> = hints
-        .connectors
-        .iter()
-        .map(|name| json!({ "name": name, "tokens": CONNECTOR_TOKENS_ESTIMATE }))
-        .collect();
-    let raw_mcp = (hints.connectors.len() as u64).saturating_mul(CONNECTOR_TOKENS_ESTIMATE);
+/// A category's largest entries as JSON, largest first, and what they add up to.
+fn ranked_items(mut entries: Vec<(String, u64)>) -> (u64, Vec<Value>) {
+    entries.retain(|(_, tokens)| *tokens > 0);
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(BREAKDOWN_ITEM_LIMIT);
+    (
+        entries.iter().map(|(_, tokens)| tokens).sum(),
+        entries
+            .into_iter()
+            .map(|(name, tokens)| json!({ "name": name, "tokens": tokens }))
+            .collect(),
+    )
+}
 
-    let mut prompt_items = vec![json!({ "name": "Genmubot 运行指令", "tokens": guide_tok })];
-    let mut raw_prompt = guide_tok;
-    let mut memory_items = Vec::new();
-    let mut raw_memory = 0u64;
-    let mut skill_entries = Vec::new();
-    let push_item = |items: &mut Vec<Value>, acc: &mut u64, name: &str, tok: u64| {
-        if tok > 0 {
-            *acc += tok;
-            items.push(json!({ "name": name, "tokens": tok }));
-        }
-    };
-
-    if let Some(root) = hints.workspace_root.as_deref() {
-        let cap = crate::memory::PROMPT_LIMIT as u64;
-        push_item(
-            &mut prompt_items,
-            &mut raw_prompt,
-            "AGENTS.md",
-            file_size_tokens(root, "AGENTS.md", cap),
+fn build_context_breakdown(used_tokens: u64, turns: u64, inp: BreakdownInputs) -> Vec<Value> {
+    let guide = crate::memory::guide(&inp.bot_name, inp.managed_projects_dir.as_deref());
+    let mut prompt = vec![
+        (
+            "Genmubot 运行指令".to_owned(),
+            estimate_text_tokens(&guide) + estimate_text_tokens(crate::mcp::INSTRUCTIONS),
+        ),
+        ("公司说明".into(), estimate_text_tokens(&inp.team_context)),
+        (
+            "操作手册".into(),
+            inp.cat_manual.as_deref().map_or(0, estimate_text_tokens),
+        ),
+    ];
+    let mut memory = vec![("共享记忆".into(), estimate_text_tokens(&inp.shared_memory))];
+    let mut skill_entries: Vec<(String, u64, bool)> = Vec::new();
+    if let Some(root) = inp.workspace_root.as_deref() {
+        let read = |name| read_workspace_text_file(root, name, crate::memory::BOT_LIMIT as u64);
+        prompt.push(("AGENTS.md".into(), estimate_text_tokens(&read("AGENTS.md"))));
+        // A new conversation is given only this much of it.
+        let notes = read("MEMORY.md");
+        let notes = notes.trim();
+        let shown = &notes[..notes.floor_char_boundary(crate::memory::PROMPT_LIMIT)];
+        memory.push(("MEMORY.md".into(), estimate_text_tokens(shown)));
+        skill_entries.extend(
+            crate::skills::enabled_skill_tokens(root, &inp.disabled_skills)
+                .into_iter()
+                .filter(|(_, tokens)| *tokens > 0)
+                .map(|(title, tokens)| (title, tokens, false)),
         );
-        push_item(
-            &mut memory_items,
-            &mut raw_memory,
-            "MEMORY.md",
-            file_size_tokens(root, "MEMORY.md", cap),
-        );
-        if !hints.skills_hidden {
-            skill_entries = local_skill_sizes(root, &hints.disabled_skills);
-        }
     }
-    push_item(
-        &mut prompt_items,
-        &mut raw_prompt,
-        "公司说明",
-        bytes_to_tokens(hints.team_context_bytes),
-    );
-    push_item(
-        &mut memory_items,
-        &mut raw_memory,
-        "共享记忆",
-        bytes_to_tokens(hints.shared_memory_bytes),
-    );
 
     let local_names: HashSet<String> = skill_entries
         .iter()
-        .map(|(n, _, _)| n.to_ascii_lowercase())
+        .map(|(name, _, _)| name.to_ascii_lowercase())
         .collect();
-    for (name, bytes) in hints.shared_skills {
+    let mut room = SHARED_SKILLS_LIMIT;
+    for (name, content) in inp.shared_skills {
         let low = name.to_ascii_lowercase();
-        let tok = bytes_to_tokens(bytes);
-        if tok > 0 && !hints.disabled_skills.contains(&low) && !local_names.contains(&low) {
-            skill_entries.push((name, tok, true));
+        if inp.disabled_skills.contains(&low) || local_names.contains(&low) {
+            continue;
+        }
+        let content = content.trim();
+        let shown = &content[..content.floor_char_boundary(room)];
+        room -= shown.len();
+        let tokens = estimate_text_tokens(shown);
+        if tokens > 0 {
+            skill_entries.push((name, tokens, true));
         }
     }
     skill_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -888,9 +898,14 @@ fn build_context_breakdown(used_tokens: u64, turns: u64, hints: BreakdownHints) 
         .map(|(name, tokens, shared)| json!({ "name": name, "tokens": tokens, "shared": shared }))
         .collect();
 
+    let (raw_mcp, mcp_items) = ranked_items(inp.connectors);
+    let (raw_tools, tool_items) = ranked_items(inp.system_tools);
+    let (raw_prompt, prompt_items) = ranked_items(prompt);
+    let (raw_memory, memory_items) = ranked_items(memory);
+
     let raw_static = raw_mcp + raw_tools + raw_prompt + raw_skills + raw_memory;
     let totals = if used_tokens >= raw_static {
-        [
+        vec![
             used_tokens - raw_static,
             raw_mcp,
             raw_tools,
@@ -904,7 +919,7 @@ fn build_context_breakdown(used_tokens: u64, turns: u64, hints: BreakdownHints) 
         } else {
             used_tokens / 4
         };
-        scale_breakdown(
+        scale_breakdown_tokens(
             &[
                 msg_w, raw_mcp, raw_tools, raw_prompt, raw_skills, raw_memory,
             ],
@@ -915,7 +930,7 @@ fn build_context_breakdown(used_tokens: u64, turns: u64, hints: BreakdownHints) 
     let defs: [(&str, u64, Option<Vec<Value>>, bool); 6] = [
         ("messages", totals[0], None, turns > 0),
         ("mcp_tools", totals[1], Some(mcp_items), false),
-        ("system_tools", totals[2], None, false),
+        ("system_tools", totals[2], Some(tool_items), false),
         ("system_prompt", totals[3], Some(prompt_items), false),
         ("skills", totals[4], Some(skill_items), false),
         ("memory", totals[5], Some(memory_items), false),
@@ -951,8 +966,12 @@ fn finalize_thread_context(core: ThreadContextCore) -> Value {
     if let Some(max) = core.max_tokens {
         out["free_tokens"] = json!(max.saturating_sub(core.used_tokens));
     }
-    if let Some(hints) = core.breakdown {
-        out["breakdown"] = json!(build_context_breakdown(core.used_tokens, core.turns, hints));
+    if let Some(inputs) = core.breakdown {
+        out["breakdown"] = json!(build_context_breakdown(
+            core.used_tokens,
+            core.turns,
+            inputs
+        ));
     }
     out
 }

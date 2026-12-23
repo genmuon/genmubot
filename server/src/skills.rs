@@ -776,6 +776,7 @@ pub struct ScannedSkill {
     pub stem: String,
     pub file: String,
     pub meta: SkillMetadata,
+    pub estimated_tokens: u64,
 }
 
 fn skill_meta_display(
@@ -793,13 +794,29 @@ fn skill_meta_display(
     (title, clip_chars(&raw_summary, max_chars))
 }
 
+const BOT_SKILL_LIMIT: usize = 100;
+
+/// The title and token estimate of each workspace skill this Bot has on.
+pub(crate) fn enabled_skill_tokens(
+    root: &std::path::Path,
+    disabled: &HashSet<String>,
+) -> Vec<(String, u64)> {
+    read_workspace_skills(root, BOT_SKILL_LIMIT, MAX_BYTES as u64)
+        .into_iter()
+        .filter(|skill| !disabled.contains(&skill.stem.to_ascii_lowercase()))
+        .map(|skill| {
+            let (title, _) = skill_meta_display(skill.meta, &skill.stem, false, 0);
+            (title, skill.estimated_tokens)
+        })
+        .collect()
+}
+
 /// Lists local workspace skills and enabled shared skills for `GET /api/bots/{id}/skills`.
 pub(crate) fn bot_skills_list(
     root: Option<&std::path::Path>,
     disabled: &HashSet<String>,
     shared_skills: Vec<(String, String)>,
 ) -> Vec<Value> {
-    const BOT_SKILL_LIMIT: usize = 100;
     const BOT_SKILL_SUMMARY_CHARS: usize = 120;
     let mut items: Vec<Value> = root
         .map(|dir| {
@@ -895,6 +912,7 @@ pub fn read_workspace_skills(
         out.push(ScannedSkill {
             stem: stem.to_owned(),
             file: filename.to_owned(),
+            estimated_tokens: crate::dev_context::estimate_text_tokens(&text),
             meta: parse_markdown_metadata(&text),
         });
     }

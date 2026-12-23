@@ -574,11 +574,14 @@ fn context_meter_names_the_model_of_the_engine_whose_usage_it_shows() {
         }
     }
     let c = a.read_db();
+    let access = crate::runner::Access::Workspace;
     for (n, turns) in threads.iter().enumerate() {
         let newest = turns.iter().rposition(|&(_, _, usage)| usage);
         let want = newest.filter(|&i| turns[i].1 == 1).map(|i| models[i]);
         let thread = format!("th{n}");
-        let context = compute_thread_context(&a, &c, "b1", &thread, "", None).unwrap();
+        let context =
+            compute_thread_context(&a, &c, "b1", &thread, "Dev Bot", "", access, None, true)
+                .unwrap();
         assert_eq!(
             (context.model.as_deref(), context.max_tokens),
             (want, want.map(|_| 200_000)),
@@ -590,7 +593,8 @@ fn context_meter_names_the_model_of_the_engine_whose_usage_it_shows() {
 /// What the ring shows for the test Bot's `thread`.
 fn ring(a: &App, thread: &str) -> u64 {
     let c = a.read_db();
-    compute_thread_context(a, &c, "b1", thread, "", None)
+    let access = crate::runner::Access::Workspace;
+    compute_thread_context(a, &c, "b1", thread, "Dev Bot", "", access, None, true)
         .unwrap()
         .used_tokens
 }
@@ -1019,7 +1023,7 @@ async fn dev_context_reports_real_breakdown_items_and_reconciles_totals() {
             .unwrap_or_else(|| panic!("missing breakdown category {key}"))
     };
     assert!(find("messages")["tokens"].as_u64().unwrap() > 100_000);
-    assert!(find("system_tools")["tokens"].as_u64().unwrap() > 0);
+    assert!(find("system_tools")["items"].as_array().unwrap().len() >= 5);
 
     let prompt_names: Vec<&str> = find("system_prompt")["items"]
         .as_array()
@@ -1045,9 +1049,9 @@ async fn dev_context_reports_real_breakdown_items_and_reconciles_totals() {
         .iter()
         .filter_map(|i| i["name"].as_str())
         .collect();
-    assert!(skill_names.contains(&"deploy"));
+    assert!(skill_names.contains(&"Deploy Guide"));
     assert!(skill_names.contains(&"code-review"));
-    assert!(!skill_names.contains(&"disabled_one"));
+    assert!(!skill_names.contains(&"Disabled Skill"));
 }
 
 struct TraceCounter {
@@ -1343,4 +1347,157 @@ async fn dev_context_totals_every_run_of_the_conversation() {
         thread_context(&a, "t2").await["spend"],
         json!({"tokens": 999, "api_usd": 0.0, "api_unpriced": 0})
     );
+}
+
+/// The breakdown counts the text a Bot is given: whole characters, only the skills it can read,
+/// and the tools its own settings give it.
+#[tokio::test]
+async fn context_breakdown_counts_what_the_bot_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("skills")).unwrap();
+    let a = test_app(&ws);
+    let agents = "你是一个专注的工程师。".repeat(200);
+    let notes = "偏好简短回复。".repeat(100);
+    let shared_notes = "公司在大阪。".repeat(100);
+    let deploy = format!("# Deploy Guide\n{}", "Run the checks. ".repeat(20));
+    std::fs::write(ws.join("AGENTS.md"), &agents).unwrap();
+    std::fs::write(ws.join("MEMORY.md"), &notes).unwrap();
+    std::fs::write(ws.join("skills/deploy.md"), &deploy).unwrap();
+    std::fs::write(ws.join("skills/too-big.md"), "x".repeat(90_000)).unwrap();
+    {
+        let c = a.db();
+        crate::memory::set_shared(&c, &shared_notes, "owner").unwrap();
+        // The skills this Bot has off come first by name.
+        for i in 0..30 {
+            let name = format!("a{i:02}");
+            c.execute(
+                "INSERT INTO shared_skills(name, content, enabled) VALUES(?1, 'body', 1)",
+                [&name],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO bot_disabled_skills(bot_id, skill) VALUES('b1', ?1)",
+                [&name],
+            )
+            .unwrap();
+        }
+        for (name, content) in [
+            ("b-long", "b".repeat(12_000)),
+            ("c-cut", "c".repeat(12_000)),
+        ] {
+            c.execute(
+                "INSERT INTO shared_skills(name, content, enabled) VALUES(?1, ?2, 1)",
+                [name, &content],
+            )
+            .unwrap();
+        }
+        let usage = json!({"type": "result", "result": "ok", "usage": {"input_tokens": 120_000}});
+        context_turn(&c, "th", "t1", &[("output", usage)]);
+    }
+    let items = |context: &Value, key: &str| -> Vec<(String, u64)> {
+        let rows = context["breakdown"].as_array().unwrap();
+        rows.iter()
+            .filter(|row| row["key"] == key)
+            .flat_map(|row| row["items"].as_array().unwrap())
+            .map(|item| {
+                let name = item["name"].as_str().unwrap().to_owned();
+                (name, item["tokens"].as_u64().unwrap())
+            })
+            .collect()
+    };
+    let row = |name: &str, text: &str| (name.to_owned(), estimate_text_tokens(text));
+
+    let context = thread_context(&a, "th").await;
+    assert!(items(&context, "system_prompt").contains(&row("AGENTS.md", &agents)));
+    let mut memory = items(&context, "memory");
+    memory.sort();
+    assert_eq!(
+        memory,
+        [row("MEMORY.md", &notes), row("共享记忆", &shared_notes)]
+    );
+    assert_eq!(
+        items(&context, "skills"),
+        [
+            row("b-long", &"b".repeat(12_000)),
+            row("c-cut", &"c".repeat(16 * 1024 - 12_000)),
+            row("Deploy Guide", &deploy),
+        ]
+    );
+    let tools = items(&context, "system_tools");
+    assert!(tools.iter().any(|(name, _)| name == "island_save"));
+
+    a.db()
+        .execute_batch(
+            "INSERT INTO bot_metadata(bot_id, widgets_enabled) VALUES('b1', 0)
+             ON CONFLICT(bot_id) DO UPDATE SET widgets_enabled = 0",
+        )
+        .unwrap();
+    let context = thread_context(&a, "th").await;
+    let tools = items(&context, "system_tools");
+    assert!(!tools.is_empty() && !tools.iter().any(|(name, _)| name == "island_save"));
+
+    crate::settings::set(&a.db(), "cat_bot", "b1").unwrap();
+    let context = thread_context(&a, "th").await;
+    let prompt = items(&context, "system_prompt");
+    assert!(prompt.iter().any(|(name, _)| name == "操作手册"));
+}
+
+/// Without usage, the ring reads the reply the turn's own engine gave, whatever blank or foreign
+/// events follow it.
+#[test]
+fn context_meter_without_usage_skips_blank_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    let long = "word ".repeat(400);
+    let message = |text: &str| json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}});
+    let result = |text: Value| json!({"type": "result", "result": text});
+    let read = estimate_text_tokens("work") + estimate_text_tokens(&long);
+    for (task, provider, events, want) in [
+        ("empty", "codex", [message(&long), result(json!(""))], read),
+        (
+            "blank",
+            "codex",
+            [message(&long), message(" \n\u{3000}")],
+            read,
+        ),
+        ("none", "codex", [message(&long), result(Value::Null)], read),
+        (
+            "claude",
+            "claude",
+            [result(json!(long)), result(json!(""))],
+            read,
+        ),
+        ("foreign", "claude", [message(&long), result(json!(""))], 1),
+    ] {
+        {
+            let c = a.db();
+            c.execute("UPDATE bots SET provider = ?1 WHERE id = 'b1'", [provider])
+                .unwrap();
+            context_turn(&c, task, task, &events.map(|event| ("output", event)));
+        }
+        assert_eq!(ring(&a, task), want, "{task}");
+    }
+}
+
+#[tokio::test]
+async fn turn_steps_keep_a_false_result_and_a_command_line_beside_an_empty_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    let block = |kind: &str, block: Value| json!({"type": kind, "message": {"content": [block]}});
+    let input = json!({"command": "", "CommandLine": "dir"});
+    let call = json!({"type": "tool_use", "id": "1", "name": "Bash", "input": input});
+    let answer = json!({"type": "tool_result", "tool_use_id": "1", "content": false});
+    let events = [
+        ("output", block("assistant", call)),
+        ("output", block("user", answer)),
+    ];
+    context_turn(&a.db(), "th", "t1", &events);
+    let path = Path(("b1".into(), "t1".into()));
+    let trace = turn_steps(State(a), path, HeaderMap::new())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(trace["steps"][0]["command"], "dir");
+    assert_eq!(trace["steps"][0]["output"], "false");
 }
