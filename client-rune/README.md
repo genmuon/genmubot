@@ -160,8 +160,10 @@ list (全部, 密钥, …) are not page tabs: they stay above the list they filt
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
 and side by side, or one table with a column for each thing compared. A table of figures has a
-rule between its columns that runs unbroken from the names to the last line. A Bot's question
-gives each answer a numbered key of its own (`ChoiceGroup::apart`); options in a form share one
+rule between its columns that runs unbroken from the names to the last line. Figures that open a
+card stand large; further down they are lines of its list. A row's subtitle stands beside its
+title, never under it, and a chart carries its own name. A Bot's question gives each answer a
+numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track.
 
 Robot path assets are in `assets/art/`; the bundled fonts and their OFL license are in
