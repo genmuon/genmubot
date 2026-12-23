@@ -339,9 +339,13 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
 
 #[cfg(test)]
 mod font_tests {
-    /// The whole setup would also swap the process-wide artwork wake under the tests beside these.
-    fn title_font_only(state: &mut crate::model::State, _: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        super::register_title_font(&state.language);
+    /// The app's fonts alone: the full setup would also take the process-wide picture wake
+    /// from a test that is waiting on it.
+    fn font_spec() -> rune::AppSpec<crate::model::State> {
+        let mut spec = super::workbench(|_, _, _| false);
+        spec.setup = Some(|state, _| super::register_title_font(&state.language));
+        spec.view = |_, _| rune::el();
+        spec
     }
 
     #[test]
@@ -355,9 +359,7 @@ mod font_tests {
             return;
         }
 
-        let mut spec = super::workbench(|_, _, _| false);
-        spec.view = |_, _| rune::el();
-        spec.setup = Some(title_font_only);
+        let spec = font_spec();
         // Interactive windows defer system fallbacks. Plain headless tests load them synchronously.
         let mut rt = fonts::face_weights::with_boot_async_system_fallbacks(
             std::sync::Arc::new(|| {}),
@@ -402,9 +404,7 @@ mod font_tests {
 
     #[test]
     fn title_faces_follow_the_language_and_reach_new_windows() {
-        let mut spec = super::workbench(|_, _, _| false);
-        spec.view = |_, _| rune::el();
-        spec.setup = Some(title_font_only);
+        let spec = font_spec();
         let mut rt = spec
             .with_state(crate::model::State {
                 language: "ja".into(),
