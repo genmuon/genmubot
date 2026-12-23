@@ -607,6 +607,19 @@ pub fn reply_data(s: &mut State) {
     );
     s.messages[0]["text"] = json!(question);
     s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+    let ask = json!([{"question":loc(
+        s,
+        "苹果端重启后转化掉得很明显，你打算怎么处理？",
+        "iPhone installs fell after the restart. What would you like to do?",
+        "再開後に iPhone の獲得が大きく減りました。どうしますか？",
+    ),"options":[
+        loc(s, "查苹果端转化配置和近期变更记录", "Check the iPhone tracking setup and recent changes", "iPhone の計測設定と最近の変更を調べる"),
+        loc(s, "把苹果日预算降到 $80（约 12,920 日元）并排查原因", "Cut the iPhone budget to $80 a day and look for the cause", "iPhone の予算を1日$80（約12,920円）に下げて原因を調べる"),
+        loc(s, "明天此时回来复核苹果端归因是否补齐", "Check again this time tomorrow for late reports", "明日の同じ時間に反映を確認する"),
+        loc(s, "先不动，继续观察", "Leave it and keep watching", "そのまま様子を見る"),
+    ],"multiple":false}]);
+    s.messages.push(json!({"id":"q-data","role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
+        "action":{"id":"q-data","payload_hash":"shown","status":"pending","request":{"body":{"questions":ask}}}}));
 }
 
 /// An editable invitation. Its only actions are local edits, copy and reset.

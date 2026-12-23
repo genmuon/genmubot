@@ -157,6 +157,11 @@ glyph, the others' names on hover. When the page is narrower than `ICONIC` (520p
 `view/company.rs`) the chosen one drops its name too, so the row stays one line. Filters of a
 list (全部, 密钥, …) are not page tabs: they stay above the list they filter.
 
+In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
+Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
+and side by side, or one table with a column for each thing compared. A Bot's question gives each
+answer a key of its own (`ChoiceGroup::apart`); options in a form share one track.
+
 Robot path assets are in `assets/art/`; the bundled fonts and their OFL license are in
 `assets/fonts/`.
 

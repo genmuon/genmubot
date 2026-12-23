@@ -2974,13 +2974,15 @@ fn reply_card_reads_top_down_as_one_form() {
         let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
         assert!(title[1] < field[1] && source[1] > field[1]);
         assert!(source[1] + source[3] <= card[1] + card[3] + 0.5);
-        // A titled form keeps restore beside pin. The remaining action is copy.
+        // The title is the key that keeps the card; restore stands at the other end.
+        // The remaining action is copy.
         let reset = answer_key(&rt, "answer-reset-");
         let restore = rect(&rt, &reset);
         let pin = rect(&rt, &answer_key(&rt, "answer-pin-"));
         assert!((center(title) - center(restore)).abs() < 0.5);
         assert!((center(pin) - center(restore)).abs() < 0.5);
-        assert!(pin[0] - restore[0] - restore[2] >= 7.5);
+        assert!(pin[0] <= title[0] && title[0] + title[2] <= pin[0] + pin[2]);
+        assert!(restore[0] - pin[0] - pin[2] >= 7.5);
         let copy = rect(&rt, &answer_key(&rt, "widget-button-"));
         assert!(copy[1] > field[1] && copy[1] < source[1]);
         // One width whatever the sentence above it, and never wider than the screen.

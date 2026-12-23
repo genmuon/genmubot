@@ -1052,9 +1052,15 @@ pub(super) fn message_row_indexed(
     if prose {
         content = content.gap(8.0);
     }
+    // A question is answered in its bubble: it takes a card's room, not a sentence's.
+    let (side, rise) = if role == "question" {
+        (16.0, 14.0)
+    } else {
+        (10.0, 6.0)
+    };
     if !bare {
         content =
-            crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
+            crate::theme::raised_on(k, content.px(side).py(rise), crate::theme::raised_fill(k));
     }
     let speaks = bot_reply || role == "question";
     // Keep actual replies above the message. Dropped items sit together below it.
@@ -2713,9 +2719,10 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                             .focus_return(answer.clone()),
                     );
                 }
-                let mut field = col().key(answer).gap(6.0);
+                let mut field = col().key(answer).gap(12.0);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
+                        .apart()
                         .multiple(multiple)
                         .keeps_focus(super::conversation::typing(s, super::quota::PHONE))
                         .disabled(!s.ready || s.busy);
@@ -2835,8 +2842,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 }
                 body.push(
                     col()
-                        .min_w(s.widgets.reply_room.get().clamp(0., 320.))
-                        .gap(6.0)
+                        // Its bubble is this much tighter than a reply's.
+                        .min_w((s.widgets.reply_room.get() - 12.).clamp(0., 320.))
+                        .gap(12.0)
                         .child(heading)
                         .child(field),
                 );
@@ -2979,7 +2987,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             .key(key)
             .w_full()
             .min_w(0.0)
-            .gap(if terminal_card_view { 10.0 } else { 8.0 })
+            .gap(12.0)
             .children(body)
             .child(
                 row()

@@ -92,10 +92,12 @@ pub(super) fn answer(
     };
     let root = root_path(path, node);
     let content = |cx: &Cx| {
-        if field_row(node) {
+        let kind = node["t"].as_str().unwrap_or_default();
+        if let Some(board) = board(cx, node) {
+            board.key(format!("widget-{kind}-{root}"))
+        } else if field_row(node) {
             let mut rows = Vec::new();
             push_fields(&mut rows, cx, node, &root);
-            let kind = node["t"].as_str().unwrap_or_default();
             let list = panels::list(k, rows);
             if matches!(kind, "pairs" | "rows" | "spread") {
                 return list.key(format!("widget-{kind}-{root}"));
@@ -234,13 +236,8 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     if matches!(kind, "columns" | "spread" | "grid")
         && let Some(groups) = pair_groups(cells)
     {
-        match compare(&inset, &groups) {
-            Some(table) => rows.extend(table),
-            None => {
-                for (name, items) in groups {
-                    push_pairs(rows, &inset, name, items);
-                }
-            }
+        for (name, items) in groups {
+            push_pairs(rows, &inset, name, items);
         }
         return;
     }
@@ -336,13 +333,13 @@ fn group_name(k: &Kit, name: &str) -> El {
 fn push_pairs(rows: &mut Vec<El>, cx: &Cx, name: Option<&str>, items: &[Value]) {
     rows.extend(name.map(|name| {
         panels::settings_line()
-            .py(6.)
+            .py(8.)
             .child(group_name(cx.k, name).role("heading"))
     }));
     rows.extend(
         items
             .iter()
-            .map(|pair| panels::settings_line().py(6.).child(pair_readout(cx, pair))),
+            .map(|pair| panels::settings_line().py(8.).child(pair_readout(cx, pair))),
     );
 }
 
@@ -382,23 +379,86 @@ fn note_face(k: &Kit) -> rune::TextStyle {
     crate::theme::tnum(font(k, 12., 400.))
 }
 
-/// Notes on one line, or one to a line when they would break in the middle.
-fn note_words(k: &Kit, notes: &[String], room: f32) -> String {
-    let line = notes.join(" / ");
-    if rune::text::measure(&line, &[], note_face(k), None).0.ceil() > room {
-        notes.join("\n")
-    } else {
-        line
-    }
-}
-
-fn figure_face(k: &Kit) -> rune::TextStyle {
-    crate::theme::tnum(font(k, 13., 600.))
+/// Each figure's notes on one line, or one to a line for all of them when any would break.
+fn note_words(k: &Kit, notes: &[&[String]], room: f32) -> Vec<String> {
+    let line = |notes: &[String]| notes.join(" / ");
+    let long = notes.iter().any(|notes| {
+        rune::text::measure(&line(notes), &[], note_face(k), None)
+            .0
+            .ceil()
+            > room
+    });
+    notes
+        .iter()
+        .map(|notes| {
+            if long {
+                line(notes).replace(" / ", "\n")
+            } else {
+                line(notes)
+            }
+        })
+        .collect()
 }
 
 fn figure_name(k: &Kit, label: &str) -> El {
     text(label.to_owned())
         .font(font(k, 13., 400.))
+        .color(k.c.text_muted)
+        .wrap_anywhere()
+}
+
+/// Where a figure's own number ends: what follows is its unit (`53 USD`) or a second figure
+/// (`$105 / $300`), and stands lighter.
+fn lead(value: &str) -> usize {
+    if let Some(at) = value.find(" / ") {
+        return at;
+    }
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '%' | '％');
+    let end = value.rfind(digits).map_or(value.len(), |at| {
+        at + value[at..].chars().next().map_or(0, char::len_utf8)
+    });
+    if value[end..].trim().chars().count() <= 4 {
+        end
+    } else {
+        value.len()
+    }
+}
+
+/// The lighter part of a figure at `size`: its unit, or its second number.
+fn amount_rest(k: &Kit, value: &str, size: f32) -> Vec<rune::text::Span> {
+    let (lead, len) = (lead(value), value.len());
+    if lead == len {
+        return Vec::new();
+    }
+    let mut rest = rune::text::Span::new(lead, len).weight(400.);
+    if !value[lead..].contains(|c: char| c.is_ascii_digit()) {
+        rest = rest.color(k.c.text_muted);
+        rest.size = Some(size.min(crate::theme::line(k, 13.)));
+    }
+    vec![rest]
+}
+
+/// The room a figure takes as [`amount`] draws it: its lighter part can be the wider face.
+fn amount_width(k: &Kit, value: &str, size: f32) -> f32 {
+    let face = crate::theme::tnum(font(k, size, 600.));
+    rune::text::measure(value, &amount_rest(k, value, size), face, None)
+        .0
+        .ceil()
+}
+
+/// A figure at `size`, its unit or second part lighter.
+fn amount(k: &Kit, value: String, size: f32) -> El {
+    let rest = amount_rest(k, &value, size);
+    text(value)
+        .font(crate::theme::tnum(font(k, size, 600.)))
+        .color(k.c.text_base)
+        .wrap_anywhere()
+        .spans(rest)
+}
+
+fn note_text(k: &Kit, note: String) -> El {
+    text(note)
+        .font(note_face(k))
         .color(k.c.text_muted)
         .wrap_anywhere()
 }
@@ -412,27 +472,142 @@ fn figure(k: &Kit, value: String, note: String, start: bool) -> El {
     };
     col()
         .min_w(0.)
-        .child(
-            text(value)
-                .font(figure_face(k))
-                .color(k.c.text_base)
-                .wrap_anywhere()
+        .gap(2.)
+        .child(amount(k, value, 13.).w_full().align(align))
+        .children((!note.is_empty()).then(|| note_text(k, note).w_full().align(align)))
+}
+
+/// Several things measured side by side.
+fn compared(node: &Value) -> bool {
+    matches!(node["t"].as_str(), Some("columns" | "spread" | "grid"))
+        && pair_groups(node.list("c")).is_some()
+}
+
+/// A reply's data on a card of its own: a few figures to take in at a glance, or several
+/// things compared. `None` leaves the node to the list.
+fn board(cx: &Cx, node: &Value) -> Option<El> {
+    let list = |(name, items): &Group| {
+        let inset = Cx {
+            room: (cx.room - 2. * SIDE).max(0.),
+            ..*cx
+        };
+        let head = name.map(|name| band(cx.k).child(group_name(cx.k, name).role("heading")));
+        let lines = glance(cx, items).map_or_else(
+            || {
+                items
+                    .iter()
+                    .map(|pair| line_of().child(pair_readout(&inset, pair)))
+                    .collect()
+            },
+            |figures| vec![figures],
+        );
+        frame(cx.k, head, lines)
+    };
+    if compared(node) {
+        let groups = pair_groups(node.list("c"))?;
+        return Some(compare(cx, &groups).unwrap_or_else(|| {
+            col()
                 .w_full()
-                .align(align),
-        )
-        .children((!note.is_empty()).then(|| {
-            text(note)
-                .font(note_face(k))
-                .color(k.c.text_muted)
-                .wrap_anywhere()
-                .w_full()
-                .align(align)
-        }))
+                .gap(GAP * 1.5)
+                .children(groups.iter().map(list))
+        }));
+    }
+    let group = named_pairs(node)?;
+    (!group.1.is_empty()).then(|| list(&group))
+}
+
+/// The side inset of a card of data.
+const SIDE: f32 = 14.;
+
+fn line_of() -> El {
+    row().w_full().px(SIDE).py(10.)
+}
+
+/// The names over a card of data, on their own ground.
+fn band(k: &Kit) -> El {
+    use crate::theme::radius::MD;
+    row()
+        .w_full()
+        .px(SIDE)
+        .py(8.)
+        .corners([MD, MD, 0., 0.])
+        .fill(crate::theme::well_fill(k))
+}
+
+/// Lines of data with a rule between them that stops short of the card's edges.
+fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
+    let mut card = crate::theme::card(k).w_full().children(head);
+    for (i, line) in lines.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(
+                row()
+                    .w_full()
+                    .px(SIDE)
+                    .child(crate::theme::hairline(k))
+                    .a11y_hidden(),
+            );
+        }
+        card = card.child(line);
+    }
+    card
+}
+
+/// Two to four short figures side by side, large. `None` when any is words, a date or a time,
+/// or does not fit its share of the card.
+fn glance(cx: &Cx, items: &[Value]) -> Option<El> {
+    let k = cx.k;
+    if !(2..=4).contains(&items.len()) {
+        return None;
+    }
+    let each = cx.room / items.len() as f32;
+    let room = each - 2. * SIDE;
+    let mut cells = Vec::new();
+    for pair in items {
+        let label = pair[0].as_str().unwrap_or_default();
+        let (name, mut notes) = aside(label).unwrap_or_else(|| (label.to_owned(), Vec::new()));
+        let (value, more) = figure_note(pair[1].as_str().unwrap_or_default());
+        notes.extend(more);
+        let number = value.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', ' ']);
+        let plain = number.starts_with(|c: char| c.is_ascii_digit())
+            && !number.contains(['-', ':', '：', '/', '年', '月']);
+        if !plain || amount_width(k, &value, 20.) > room {
+            return None;
+        }
+        cells.push((name, value, notes, color(k, pair[2].as_str())));
+    }
+    let notes: Vec<_> = cells.iter().map(|cell| cell.2.as_slice()).collect();
+    let notes = note_words(k, &notes, room);
+    let mut line = row().w_full().py(12.).items_start();
+    for (i, ((name, value, _, mark), note)) in cells.into_iter().zip(notes).enumerate() {
+        if i > 0 {
+            line = line.child(crate::theme::column_rule(k, 0.));
+        }
+        line = line.child(
+            col()
+                .grow(1.)
+                .w(0.)
+                .min_w(0.)
+                .px(SIDE)
+                .gap(4.)
+                .role("group")
+                .label(format!("{name}: {value} {note}").trim_end().to_owned())
+                .child(
+                    row()
+                        .gap(6.)
+                        .center_y()
+                        .children(mark.map(tone_dot))
+                        .child(figure_name(k, &name).shrink()),
+                )
+                .child(amount(k, value, 20.))
+                .children((!note.is_empty()).then(|| note_text(k, note))),
+        );
+    }
+    Some(line)
 }
 
 /// The same figures of several things, one column each: the names stand over the columns and
 /// each measure is said once. `None` when they measure different things, or have no room.
-fn compare(cx: &Cx, groups: &[Group]) -> Option<Vec<El>> {
+fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
     let k = cx.k;
     // "Installs" and "Installs (live)" are one measure; what differs goes with the figure.
     let measure = |pair: &Value| {
@@ -462,6 +637,10 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<Vec<El>> {
     }
     struct Line {
         name: String,
+        /// The name as the Bot wrote it.
+        whole: String,
+        /// What the name says in brackets, when every column says the same.
+        aside: String,
         cells: Vec<(String, Vec<String>, Option<Color>)>,
     }
     let lines: Vec<Line> = lines
@@ -470,12 +649,11 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<Vec<El>> {
             let mut asides = cells.iter().flatten().map(|pair| measure(pair).1);
             let first = asides.next().unwrap_or_default();
             let same = asides.all(|aside| aside == first);
-            let whole = cells
-                .iter()
-                .flatten()
-                .next()
-                .and_then(|pair| pair[0].as_str());
+            let whole = cells.iter().flatten().next();
+            let whole = whole.filter(|_| same).and_then(|pair| pair[0].as_str());
             Line {
+                whole: whole.unwrap_or(&name).to_owned(),
+                name,
                 cells: cells
                     .iter()
                     .map(|pair| match pair {
@@ -488,42 +666,65 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<Vec<El>> {
                         }
                     })
                     .collect(),
-                name: whole.filter(|_| same).map_or(name, str::to_owned),
+                aside: if same {
+                    first.join(" / ")
+                } else {
+                    String::new()
+                },
             }
         })
         .collect();
     let wide = |words: &str, face| rune::text::measure(words, &[], face, None).0.ceil();
+    let gap = GAP * 1.5;
     let count = groups.len() as f32;
+    let room = cx.room - 2. * SIDE;
     let names = lines
         .iter()
-        .map(|line| wide(&line.name, font(k, 13., 400.)))
+        .map(|line| wide(&line.name, font(k, 13., 400.)).max(wide(&line.aside, note_face(k))))
         .fold(0f32, f32::max)
         // A long name takes a second line before it takes a figure's room.
-        .min(cx.room / (count + 1.));
-    let cell = (cx.room - names - GAP * 1.5 * count) / count;
+        .min(room / (count + 1.));
     let figures = lines
         .iter()
         .flat_map(|line| &line.cells)
         .map(|(value, _, mark)| {
-            wide(value, figure_face(k)) + if mark.is_some() { 8. + GAP } else { 0. }
+            amount_width(k, value, 13.) + if mark.is_some() { 8. + GAP } else { 0. }
         })
         .fold(72f32, f32::max);
-    if figures > cell {
+    let beside = (room - names - gap * count) / count;
+    let under = (room - gap * (count - 1.)) / count;
+    // Without room beside its figures, a measure's name stands over them.
+    let (cell, over) = if figures <= beside {
+        (beside, false)
+    } else if figures <= under {
+        (under, true)
+    } else {
         return None;
-    }
-    let line = || panels::settings_line().py(6.).gap(GAP * 1.5).items_start();
+    };
+    let align = if over {
+        rune::Align::Start
+    } else {
+        rune::Align::End
+    };
     let head = groups.iter().any(|(name, _)| name.is_some()).then(|| {
-        line()
-            .child(el().w(names))
-            .children(groups.iter().map(|(name, _)| {
-                group_name(k, name.unwrap_or_default())
-                    .w(cell)
-                    .align(rune::Align::End)
-            }))
+        band(k)
+            .gap(gap)
+            .children((!over).then(|| el().w(names)))
+            .children(
+                groups
+                    .iter()
+                    .map(|(name, _)| group_name(k, name.unwrap_or_default()).w(cell).align(align)),
+            )
     });
-    Some(
-        head.into_iter()
-            .chain(lines.into_iter().map(|Line { name, cells }| {
+    let lines = lines
+        .into_iter()
+        .map(
+            |Line {
+                 name,
+                 whole,
+                 aside,
+                 cells,
+             }| {
                 // One sentence for a screen reader, each figure under its column's name.
                 let said = groups
                     .iter()
@@ -537,26 +738,54 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<Vec<El>> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                line()
-                    .label(format!("{name}: {said}"))
-                    .child(figure_name(k, &name).w(names))
-                    .children(cells.into_iter().map(|(value, notes, mark)| {
-                        let room = cell - if mark.is_some() { 8. + GAP } else { 0. };
-                        let e = figure(k, value, note_words(k, &notes, room), false);
+                let marked = cells.iter().any(|cell| cell.2.is_some());
+                let room = cell - if marked { 8. + GAP } else { 0. };
+                let notes: Vec<_> = cells.iter().map(|cell| cell.1.as_slice()).collect();
+                let notes = note_words(k, &notes, room);
+                let label = format!("{whole}: {said}");
+                let named = if over {
+                    figure_name(k, &whole)
+                } else {
+                    col()
+                        .gap(2.)
+                        .child(figure_name(k, &name))
+                        .children((!aside.is_empty()).then(|| note_text(k, aside)))
+                };
+                let cells = cells
+                    .into_iter()
+                    .zip(notes)
+                    .map(|((value, _, mark), note)| {
+                        let e = figure(k, value, note, over);
                         match mark {
-                            Some(ink) => row()
-                                .w(cell)
-                                .gap(GAP)
-                                .items_start()
-                                .justify_end()
-                                .child(tone_dot(ink).mt(5.))
-                                .child(e.shrink()),
+                            Some(ink) => {
+                                let line = row().w(cell).gap(GAP).items_start();
+                                if over { line } else { line.justify_end() }
+                                    .child(tone_dot(ink).mt(5.))
+                                    .child(e.shrink())
+                            }
                             None => e.w(cell),
                         }
-                    }))
-            }))
-            .collect(),
-    )
+                    });
+                if over {
+                    line_of().label(label).child(
+                        col()
+                            .w_full()
+                            .gap(4.)
+                            .child(named)
+                            .child(row().w_full().gap(gap).items_start().children(cells)),
+                    )
+                } else {
+                    line_of()
+                        .label(label)
+                        .gap(gap)
+                        .items_start()
+                        .child(named.w(names))
+                        .children(cells)
+                }
+            },
+        )
+        .collect();
+    Some(frame(k, head, lines))
 }
 
 fn tone_dot(ink: Color) -> El {
@@ -597,6 +826,17 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
         .peekable();
     while let Some((i, child)) = parts.next() {
         if vertical && cx.reply.is_some() && field_row(child) {
+            // Figures that lead into more fields are lines of that form.
+            let leads = parts
+                .peek()
+                .is_some_and(|(_, next)| field_row(next) && !compared(next));
+            if !nested
+                && (compared(child) || !leads)
+                && let Some(board) = board(cx, child)
+            {
+                items.push(board.key(format!("reply-fields-{path}-{i}")));
+                continue;
+            }
             let mut rows = Vec::new();
             let group = if nested {
                 Cx {
@@ -607,13 +847,8 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 *cx
             };
             push_fields(&mut rows, &group, child, &child_path(path, i, child));
-            // Things compared stand in a card of their own, under their names.
-            let alone = |v: &Value| {
-                matches!(v["t"].as_str(), Some("columns" | "spread" | "grid"))
-                    && pair_groups(v.list("c")).is_some()
-            };
             while let Some((j, next)) =
-                parts.next_if(|(_, next)| !alone(child) && field_row(next) && !alone(next))
+                parts.next_if(|(_, next)| field_row(next) && !compared(next))
             {
                 push_fields(&mut rows, &group, next, &child_path(path, j, next));
             }
@@ -1209,7 +1444,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
             .radius(crate::theme::radius::MD)
     }
     .w_full()
-    .gap(GAP);
+    .gap(if cx.reply.is_some() { GAP * 1.5 } else { GAP });
     // A cover reaches the card's top and side edges, cut to one shape so cards line up.
     if let Some(cover) = str_of(node, "cover") {
         let top = crate::theme::radius::MD;
@@ -1289,14 +1524,18 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
         let title_row = match fold_key {
             None if cx.reply.is_some() => {
                 let reset = title_reset(cx, node);
-                let tools = (reset || cx.handle.is_some()).then(|| {
-                    row()
+                let reset = reset.then(|| answers::reset_icon(cx.s, k, cx.id));
+                match cx.handle {
+                    // The title is the key that keeps the card.
+                    Some(handle) => row()
+                        .w_full()
                         .gap(GAP)
                         .center_y()
-                        .children(reset.then(|| answers::reset_icon(cx.s, k, cx.id)))
-                        .children(cx.handle.cloned())
-                });
-                panels::heading_text(k, title.to_owned(), tools)
+                        .justify_between()
+                        .child(handle.clone())
+                        .children(reset),
+                    None => panels::heading_text(k, title.to_owned(), reset),
+                }
             }
             None => words,
             Some(fold) => {
@@ -3371,18 +3610,18 @@ fn readout(cx: &Cx, label: &str, value: String, reserve: f32) -> El {
     let (value, notes) = figure_note(&value);
     let wide = |words: &str, face| rune::text::measure(words, &[], face, None).0.ceil();
     let name = wide(label, font(k, 13., 400.));
-    let own = wide(&value, figure_face(k)).max(reserve);
+    let own = amount_width(k, &value, 13.).max(reserve);
     if own + name + GAP > cx.room {
         // Words that need the whole line read on from their name, not from the far edge.
         return col()
             .w_full()
             .gap(2.)
             .children((!label.is_empty()).then(|| figure_name(k, label)))
-            .child(figure(k, value, note_words(k, &notes, cx.room), true).w_full());
+            .child(figure(k, value, note_words(k, &[&notes], cx.room).concat(), true).w_full());
     }
     // The note may take what the name leaves, then wraps under its figure.
     let left = cx.room - name - GAP;
-    let note = note_words(k, &notes, left);
+    let note = note_words(k, &[&notes], left).concat();
     let noted = note
         .lines()
         .map(|line| wide(line, note_face(k)))
@@ -4012,7 +4251,11 @@ mod tests {
     fn named_pairs_side_by_side_are_one_table_and_stack_without_room() {
         fn shown(cells: Value, room: f32) -> Vec<(String, [f32; 4])> {
             struct App(Value, f32);
-            let card = json!({"t":"card","p":{},"c":[{"t":"columns","p":{},"c":cells}]});
+            let parts = match cells.as_array() {
+                Some(one) if one.len() == 1 => cells,
+                _ => json!([{"t":"columns","p":{},"c":cells}]),
+            };
+            let card = json!({"t":"card","p":{},"c":parts});
             let mut rt = rune::Runtime::new(
                 App(card, room),
                 |app: &App, _: &mut rune::Cx<App>| {
@@ -4066,13 +4309,38 @@ mod tests {
             assert_eq!(at(&table, "$105.21")[1], at(&table, "$51.48")[1]);
             // A measure only one of them has keeps its line, with a dash for the other.
             assert_eq!(count(&table, "–"), 2);
+            // Without room beside the figures, a measure stands over them, still said once.
+            let over = shown(named.clone(), 200.);
+            let (spend, figure) = (at(&over, "Spend"), at(&over, "$105.21"));
+            assert!(spend[1] < figure[1]);
+            assert_eq!(figure[1], at(&over, "$51.48")[1]);
+            assert_eq!(at(&over, "iPhone")[0], at(&over, "$51.48")[0]);
+            assert!(over.iter().all(|e| ends(e.1) <= 200.5), "{over:?}");
             // Too narrow for two columns: a list for each, under its name, nothing cut.
-            let narrow = shown(named, 200.);
+            let narrow = shown(named, 160.);
             assert_eq!(count(&narrow, "Spend"), 2);
             assert!(at(&narrow, "Android")[1] < at(&narrow, "$105.21")[1]);
             assert!(at(&narrow, "$2.02")[1] < at(&narrow, "iPhone")[1]);
-            assert!(narrow.iter().all(|e| ends(e.1) <= 200.5), "{narrow:?}");
+            assert!(narrow.iter().all(|e| ends(e.1) <= 160.5), "{narrow:?}");
         }
+        // A few figures alone stand large, side by side; with a time or words they are a list.
+        let pairs = |items: Value| json!([{"t":"pairs","p":{"title":"Today","items":items}}]);
+        let glance = shown(
+            pairs(json!([
+                ["Spend", "$156.69 (about 25,305)"],
+                ["Used", "34.8%"],
+                ["Installs", "53 次"]
+            ])),
+            520.,
+        );
+        assert_eq!(at(&glance, "$156.69")[1], at(&glance, "53 次")[1]);
+        assert!(at(&glance, "Spend")[1] < at(&glance, "$156.69")[1]);
+        assert!(at(&glance, "$156.69")[1] < at(&glance, "about 25,305")[1]);
+        let timed = shown(pairs(json!([["Starts", "15:00"], ["Seats", "12"]])), 520.);
+        assert!(at(&timed, "15:00")[1] < at(&timed, "12")[1]);
+        let tight = json!([["Spend", "$156.69"], ["Used", "34.8%"], ["Installs", "53"]]);
+        let tight = shown(pairs(tight), 200.);
+        assert!(at(&tight, "$156.69")[1] < at(&tight, "34.8%")[1]);
         // Different measures are not a table.
         let apart = shown(
             json!([{"t":"pairs","p":{"title":"Disk","items":[["Free","12"]]}},{"t":"pairs","p":{"title":"Mail","items":[["Unread","3"]]}}]),
