@@ -879,17 +879,17 @@ fn every_tool_declares_an_input_schema() {
             .as_array()
             .unwrap()
             .len(),
-        20
+        21
     );
     assert_eq!(
         definitions(false, true, false, true)
             .as_array()
             .unwrap()
             .len(),
-        32
+        33
     );
     let tools = definitions(true, true, false, true);
-    assert_eq!(tools.as_array().unwrap().len(), 47);
+    assert_eq!(tools.as_array().unwrap().len(), 48);
     assert!(tools
         .as_array()
         .unwrap()
@@ -1904,6 +1904,181 @@ fn slim_mcp_tool_schemas_preserve_required_keywords_and_stay_compact() {
     let total_bytes = tools.to_string().len() + json!(browser).to_string().len();
     assert!(
         total_bytes < 28 * 1024,
-        "full 53-tool MCP schema bundle should stay compact (< 28 KiB), got {total_bytes} bytes"
+        "full MCP schema bundle should stay compact (< 28 KiB), got {total_bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn shared_skill_read_returns_enabled_skill_and_enforces_disabled_and_cat_blocks() {
+    assert!(allowed_in_coordinated_plan(
+        &NoopToolProvider,
+        "shared_skill_read"
+    ));
+
+    let (a, run) = fixture(Access::ReadOnly, None);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO shared_skills(name,content,enabled) VALUES
+             ('deploy-guide','# Deploy Guide\nStep 1: run checks.',1),
+             ('WeeklyReview','# Weekly\nSummarize metrics.',1),
+             ('paused-skill','# Paused\nNot active.',0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_disabled_skills(bot_id,skill) VALUES('b','weeklyreview')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Read-only bot can read an enabled shared skill.
+    let ok = run("shared_skill_read".into(), json!({"name": "deploy-guide"}))
+        .await
+        .unwrap();
+    assert_eq!(ok["name"], "deploy-guide");
+    assert_eq!(ok["content"], "# Deploy Guide\nStep 1: run checks.");
+
+    // Disabled-for-bot check is case-insensitive.
+    let disabled_err = run("shared_skill_read".into(), json!({"name": "WeeklyReview"}))
+        .await
+        .unwrap_err();
+    assert!(
+        disabled_err.contains("停用"),
+        "expected disabled-for-bot error, got: {disabled_err}"
+    );
+
+    // Globally disabled or missing shared skills are rejected.
+    assert!(
+        run("shared_skill_read".into(), json!({"name": "paused-skill"}),)
+            .await
+            .is_err()
+    );
+    assert!(run("shared_skill_read".into(), json!({"name": "missing"}))
+        .await
+        .is_err());
+
+    // Special cat bot cannot call shared_skill_read.
+    {
+        let c = a.db.lock().unwrap();
+        crate::settings::set(&c, "cat_bot", "b").unwrap();
+    }
+    let cat_err = run("shared_skill_read".into(), json!({"name": "deploy-guide"}))
+        .await
+        .unwrap_err();
+    assert_eq!(cat_err, "Unknown tool");
+}
+
+#[tokio::test]
+async fn ask_user_wakes_sync_hub_and_uses_language_neutral_guidance() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    let before = a.sync.snapshot(Some("b"));
+
+    let res = run(
+        "ask_user".into(),
+        json!({
+            "questions": [{
+                "question": "Which target should we deploy to?",
+                "options": ["Staging", "Production"]
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["status"], "asked");
+    let message = res["message"].as_str().unwrap();
+    assert!(
+        !message.contains("收到。"),
+        "ask_user guidance must not hardcode a Chinese reply token: {message}"
+    );
+
+    let after = a.sync.snapshot(Some("b"));
+    assert!(after.waiting > before.waiting, "waiting revision must bump");
+    assert!(after.bots > before.bots, "bots revision must bump");
+    assert!(after.chat > before.chat, "chat revision must bump");
+}
+
+#[tokio::test]
+async fn main_thread_bot_ask_unlocks_owner_outputs_writes_without_cross_bot_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_ws = dir.path().join("other-bot");
+    std::fs::create_dir_all(other_ws.join("outputs")).unwrap();
+    std::fs::write(other_ws.join("MEMORY.md"), "Terms: always say Acme.").unwrap();
+    std::fs::write(other_ws.join("outputs/brief.md"), "Old brief").unwrap();
+
+    let (a, _run) = fixture(Access::Full, None);
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES
+             ('other','OtherBot','codex',?1),
+             ('b2','SecondBot','codex','/tmp')",
+            [other_ws.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('other',?1)",
+            [other_ws.to_str().unwrap()],
+        )
+        .unwrap();
+        // Main-thread (no thread_tasks row) prior turn on bot 'b' delegated to 'other' and completed.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+             ('t_parent','b','ask other','completed','kp'),
+             ('t_child','other','answer b','completed','kc'),
+             ('t_next','b','update brief','running','kn'),
+             ('t_b2','b2','unrelated write','running','kb2')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('t_child','t_parent','b',1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Bot 'b' on main thread "" already consulted 'other' via bot_ask, so first write succeeds.
+    let run_b = executor(
+        a.clone(),
+        "b".into(),
+        "t_next".into(),
+        Access::Full,
+        None,
+        true,
+        None,
+    );
+    run_b(
+        "space_write".into(),
+        json!({"path": "bots/other/outputs/brief.md", "text": "Acme updated brief"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(other_ws.join("outputs/brief.md")).unwrap(),
+        "Acme updated brief"
+    );
+
+    // Unrelated bot 'b2' on its own main thread "" is NOT unlocked by 'b''s delegation.
+    let run_b2 = executor(
+        a.clone(),
+        "b2".into(),
+        "t_b2".into(),
+        Access::Full,
+        None,
+        true,
+        None,
+    );
+    let err = run_b2(
+        "space_write".into(),
+        json!({"path": "bots/other/outputs/brief.md", "text": "Unauthorized overwrite"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("always say Acme"),
+        "expected memory alignment block for unrelated bot, got: {err}"
     );
 }

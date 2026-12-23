@@ -252,6 +252,9 @@ fn format_shared_prompt(rows: Vec<(String, String)>, excluded: &HashSet<String>)
         return out.trim_end().to_owned();
     }
 
+    const SHARED_COMPACT_HINT: &str =
+        "执行下方共享技能前，先调用 shared_skill_read({\"name\": \"...\"}) 读取完整步骤。";
+    out.push_str(SHARED_COMPACT_HINT);
     for (name, content) in active {
         let meta = parse_markdown_metadata(&content);
         let summary_line = one_line_skill_summary(&meta);
@@ -766,7 +769,10 @@ pub fn read_workspace_skills(
     max_count: usize,
     max_bytes: u64,
 ) -> Vec<ScannedSkill> {
-    let Ok(root_fd) = workspace_files::open_workspace_root(root) else {
+    let Ok(resolved_root) = resolve_workspace_root(root, false) else {
+        return Vec::new();
+    };
+    let Ok(root_fd) = workspace_files::open_workspace_root(&resolved_root) else {
         return Vec::new();
     };
     let Ok(skills_dir) =
@@ -1836,6 +1842,10 @@ mod tests {
         .unwrap();
         let small = shared_prompt_text_for_bot(&c, "b").unwrap();
         assert!(small.contains("## alpha\n# Alpha\nRun exact step 1."));
+        assert!(
+            !small.contains("shared_skill_read"),
+            "verbatim shared skills should not include compact read hint: {small}"
+        );
 
         // Large set (> 3,072 bytes, 26 skills A..Z) renders a compact index keeping Z instead of dropping N..Z!
         for ch in b'b'..=b'z' {
@@ -1853,6 +1863,11 @@ mod tests {
             .unwrap();
         }
         let compact = shared_prompt_text_for_bot(&c, "b").unwrap();
+        assert!(
+            compact.starts_with("执行下方共享技能前")
+                && compact.contains("shared_skill_read({\"name\": \"...\"})"),
+            "compacted shared skills index must instruct model to call shared_skill_read: {compact}"
+        );
         assert!(compact.contains("- **alpha**: Run exact step 1."));
         assert!(compact.contains("- **skill-z**: Summary line for z workflow."));
         assert!(!compact.contains("Detailed step body"));

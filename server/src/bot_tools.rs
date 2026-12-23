@@ -97,6 +97,7 @@ pub fn allowed_in_coordinated_plan(provider: &dyn ToolProvider, name: &str) -> b
             | "connector_tools"
             | "connector_call"
             | "chat_search"
+            | "shared_skill_read"
             | "space_list"
             | "space_search"
             | "space_read"
@@ -889,17 +890,21 @@ impl Scope {
         {
             return true;
         }
-        c.query_row(
+        let sql = format!(
             "SELECT EXISTS(
                 SELECT 1 FROM delegations d
                 JOIN tasks child ON child.id=d.task_id
-                JOIN thread_tasks tt ON tt.task_id=d.parent_task
+                JOIN tasks parent ON parent.id=d.parent_task
                 WHERE child.bot_id=?1 AND child.status='completed'
-                  AND tt.thread_id=(SELECT thread_id FROM thread_tasks WHERE task_id=?2 LIMIT 1)
+                  AND parent.bot_id=?3
+                  AND {}={}
             )",
-            params![owner, self.task],
-            |r| r.get::<_, bool>(0),
-        )
+            bot_workbench::threads::of("d.parent_task"),
+            bot_workbench::threads::of("?2"),
+        );
+        c.query_row(&sql, params![owner, self.task, self.bot], |r| {
+            r.get::<_, bool>(0)
+        })
         .unwrap_or(false)
     }
 
@@ -1371,48 +1376,67 @@ impl Scope {
                         q.cwd = Some(valid_terminal_cwd(cwd)?);
                     }
                 }
-                let c = self.app.db.lock().unwrap();
-                #[cfg(unix)]
-                if (asks_for_key || asks_for_command) && self.app.hooks.policy().shared(&self.app) {
-                    let admin = self
-                        .app
-                        .hooks
-                        .policy()
-                        .author_of(&c, &self.task)
-                        .map_err(|_| "Could not read the question's author")?;
-                    if !admin.as_deref().is_some_and(|author| {
+                let (action, room, thread) = {
+                    let c = self.app.db.lock().unwrap();
+                    #[cfg(unix)]
+                    if (asks_for_key || asks_for_command)
+                        && self.app.hooks.policy().shared(&self.app)
+                    {
+                        let admin = self
+                            .app
+                            .hooks
+                            .policy()
+                            .author_of(&c, &self.task)
+                            .map_err(|_| "Could not read the question's author")?;
+                        if !admin.as_deref().is_some_and(|author| {
+                            self.app
+                                .hooks
+                                .vault()
+                                .card_author_is_admin(&self.app, author)
+                        }) || self
+                            .app
+                            .hooks
+                            .policy()
+                            .central_member_turn(&self.app, &c, &self.task)
+                        {
+                            return Err(if asks_for_key {
+                                "只有管理员发起的团队 Bot 任务可以请求密钥"
+                            } else {
+                                "只有管理员发起的团队 Bot 任务可以请求在终端执行命令"
+                            }
+                            .into());
+                        }
+                    }
+                    if asks_for_key
+                        && self.app.hooks.policy().in_team(&self.app)
+                        && !self.app.hooks.policy().shared(&self.app)
+                        && !crate::vault::personal_task_authorized(&c, &self.task)
+                            .map_err(|_| "Could not read the question's author")?
+                    {
+                        return Err(
+                            "这轮任务未确认由工作台本人发起，请重新发送消息后保存密钥".into()
+                        );
+                    }
+                    let action =
+                        approvals::ask(&self.app, &c, &self.bot, &self.task, json!(questions))
+                            .map_err(|_| "Could not save the question".to_string())?;
+                    let room = rooms::room_of(&c, &self.task);
+                    let thread = if self.app.hooks.policy().shared(&self.app) {
                         self.app
                             .hooks
-                            .vault()
-                            .card_author_is_admin(&self.app, author)
-                    }) || self
-                        .app
-                        .hooks
-                        .policy()
-                        .central_member_turn(&self.app, &c, &self.task)
-                    {
-                        return Err(if asks_for_key {
-                            "只有管理员发起的团队 Bot 任务可以请求密钥"
-                        } else {
-                            "只有管理员发起的团队 Bot 任务可以请求在终端执行命令"
-                        }
-                        .into());
-                    }
-                }
-                if asks_for_key
-                    && self.app.hooks.policy().in_team(&self.app)
-                    && !self.app.hooks.policy().shared(&self.app)
-                    && !crate::vault::personal_task_authorized(&c, &self.task)
-                        .map_err(|_| "Could not read the question's author")?
-                {
-                    return Err("这轮任务未确认由工作台本人发起，请重新发送消息后保存密钥".into());
-                }
-                let action = approvals::ask(&self.app, &c, &self.bot, &self.task, json!(questions))
-                    .map_err(|_| "Could not save the question".to_string())?;
+                            .policy()
+                            .central_task_thread(&c, &self.task)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (action, room, thread)
+                };
+                approvals::bump_created(&self.app, &self.bot, room.as_deref(), &thread);
                 Ok(json!({
                     "status":"asked",
                     "action_id":action["id"],
-                    "message":"问题已经显示给用户。不要复述问题或选项，若必须输出文本只回「收到。」并立即结束这一轮；用户的回答会作为新消息发给你。"
+                    "message":"问题已经显示给用户。不要复述问题或选项，不要输出多余文字，直接结束这一轮（若运行环境要求必须输出文本，仅用用户的语言回复一句极简等待短语即可）；用户的回答会作为新消息发给你。"
                 }))
             }
             approvals::permission::TOOL => {
@@ -1605,6 +1629,34 @@ impl Scope {
                     &self.task,
                     arguments["query"].as_str().unwrap_or(""),
                 )
+            }
+            "shared_skill_read" => {
+                let name = arguments["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Give the shared skill name")?;
+                let c = self.app.read_db();
+                if special::is(&c, &self.bot).unwrap_or(false) {
+                    return Err("Unknown tool".into());
+                }
+                let disabled = crate::skills::disabled_for_bot(&c, &self.bot)
+                    .map_err(|_| "Could not check disabled skills")?;
+                if disabled.contains(&name.to_ascii_lowercase()) {
+                    return Err(format!("共享技能「{name}」已对当前 Bot 停用。"));
+                }
+                let found: Option<(String, String)> = c
+                    .query_row(
+                        "SELECT name, content FROM shared_skills WHERE name=?1 AND enabled=1",
+                        [name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|_| "Could not read shared skill")?;
+                let Some((exact_name, content)) = found else {
+                    return Err(format!("找不到已启用的共享技能「{name}」。"));
+                };
+                Ok(json!({ "name": exact_name, "content": content }))
             }
             "routine_list" => {
                 let c = self.app.db.lock().unwrap();

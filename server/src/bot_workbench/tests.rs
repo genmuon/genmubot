@@ -8361,3 +8361,533 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
     assert!(history.contains("## Sample report\nSpend was $1,234 for 2,345 installs."));
     assert!(!history.contains("助手：Understood."));
 }
+
+#[test]
+fn plan_resumes_native_session_across_remark_notice_and_pre_claim_stopped_task() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    c.execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
+        .unwrap();
+
+    // Turn 1: claimed and completed with a native session under vendor "anthropic" on remote node.
+    let t1 = saved_task(&a, &mut c, "r-1", "First turn", "completed");
+    event(
+        &c,
+        &t1,
+        "running",
+        json!({
+            "provider": "claude",
+            "vendor": "anthropic",
+            "execution_node": "node-1",
+            "execution_owner": "alice"
+        }),
+    )
+    .unwrap();
+    event(
+        &c,
+        &t1,
+        "output",
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "session_id": "sess-live-1",
+            "result": "Done 1"
+        }),
+    )
+    .unwrap();
+
+    let entry_id: i64 = c
+        .query_row(
+            "SELECT id FROM bot_chat_entries WHERE task_id=?1 ORDER BY id DESC LIMIT 1",
+            [&t1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Insert a remark notice (origin = 'notice') right after t1.
+    messages::remark(&a, &mut c, "b", entry_id, "Feedback noted", None).unwrap();
+    // Also mark the remark notice as forgotten to ensure deleting a notice never breaks resume.
+    let notice_task: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE origin='notice' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO forgotten_turns(task_id, bot_id) VALUES(?1, 'b')",
+        [&notice_task],
+    )
+    .unwrap();
+
+    // Insert a pre-claim stopped task (no running event, no output event).
+    let _stopped = saved_task(&a, &mut c, "r-stopped", "Cancelled before claim", "stopped");
+
+    // Next turn should resume sess-live-1 for both vendor-backed and remote-node execution.
+    let next = saved_task(&a, &mut c, "r-next", "Continue working", "queued");
+    let vendor_plan =
+        execution::plan_start(&c, "b", &next, Some("claude"), Some("anthropic"), None).unwrap();
+    assert_eq!(vendor_plan.resume_id.as_deref(), Some("sess-live-1"));
+    assert!(vendor_plan.fork.is_none());
+
+    let remote_plan = execution::plan_start(
+        &c,
+        "b",
+        &next,
+        Some("claude"),
+        Some("anthropic"),
+        Some(("node-1", Some("alice"))),
+    )
+    .unwrap();
+    assert_eq!(remote_plan.resume_id.as_deref(), Some("sess-live-1"));
+    assert!(remote_plan.fork.is_none());
+}
+
+#[test]
+fn handoff_reply_resets_across_fallback_recovers_stopped_assistant_and_skips_stream_deltas() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    c.execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
+        .unwrap();
+
+    // 1. Pre-fallback ask_user + stale reply must be reset on kind='fallback'.
+    let t_fb = saved_task(&a, &mut c, "r-fb", "Do failover task", "completed");
+    event(
+        &c,
+        &t_fb,
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "STALE_PRE_FALLBACK_TEXT"},
+                    {"type": "tool_use", "id": "tu-1", "name": "ask_user", "input": {}}
+                ]
+            }
+        }),
+    )
+    .unwrap();
+    event(
+        &c,
+        &t_fb,
+        "output",
+        json!({"type": "result", "subtype": "success", "result": "STALE_PRE_FALLBACK_RESULT"}),
+    )
+    .unwrap();
+    event(&c, &t_fb, "fallback", json!({"provider": "claude"})).unwrap();
+    // Before post-fallback output arrives, last_reply must NOT leak STALE_PRE_FALLBACK_RESULT.
+    assert_eq!(last_reply(&c, &t_fb, "claude").unwrap(), None);
+    event(
+        &c,
+        &t_fb,
+        "output",
+        json!({"type": "result", "subtype": "success", "result": "POST_FALLBACK_ANSWER"}),
+    )
+    .unwrap();
+    // Append >400 stream_event rows after result to verify last_reply still finds the result.
+    for i in 0..450 {
+        event(
+            &c,
+            &t_fb,
+            "output",
+            json!({"type": "stream_event", "seq": i}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        last_reply(&c, &t_fb, "claude").unwrap().as_deref(),
+        Some("POST_FALLBACK_ANSWER")
+    );
+
+    // 2. Non-Codex stopped turn without `result` recovers string and array assistant content.
+    let t_stop = saved_task(&a, &mut c, "r-stop", "Long analysis", "stopped");
+    event(
+        &c,
+        &t_stop,
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {"content": "PARTIAL_STRING_ASSISTANT_REPLY"}
+        }),
+    )
+    .unwrap();
+
+    let next = saved_task(&a, &mut c, "r-next", "Continue", "queued");
+    let history = handoff(&c, "b", &next).unwrap().unwrap();
+    assert!(history.contains("POST_FALLBACK_ANSWER"), "{history}");
+    assert!(!history.contains("STALE_PRE_FALLBACK_TEXT"), "{history}");
+    assert!(!history.contains("STALE_PRE_FALLBACK_RESULT"), "{history}");
+    assert!(
+        history.contains("PARTIAL_STRING_ASSISTANT_REPLY"),
+        "{history}"
+    );
+}
+
+#[test]
+fn handed_off_dynamically_allocates_budget_and_preserves_reply_tail() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    c.execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
+        .unwrap();
+
+    // Older turn: very short prompt, very long reply with distinct head and tail markers.
+    let t_old = saved_task(&a, &mut c, "r-old", "Short prompt.", "completed");
+    let long_reply = format!(
+        "REPLY_HEAD_MARKER\n{}\nREPLY_TAIL_CONCLUSION_MARKER",
+        "middle filler line\n".repeat(1200)
+    );
+    event(
+        &c,
+        &t_old,
+        "output",
+        json!({"type": "result", "subtype": "success", "result": long_reply}),
+    )
+    .unwrap();
+
+    // Newer turn consumes most of HANDOFF_LIMIT so t_old enters partial-turn truncation.
+    let t_new = saved_task(&a, &mut c, "r-new", "Newer prompt", "completed");
+    let big_newer_reply = "N".repeat(HANDOFF_LIMIT - 4_000);
+    event(
+        &c,
+        &t_new,
+        "output",
+        json!({"type": "result", "subtype": "success", "result": big_newer_reply}),
+    )
+    .unwrap();
+
+    let next = saved_task(&a, &mut c, "r-next", "Now continue", "queued");
+    let history = handoff(&c, "b", &next).unwrap().unwrap();
+    assert!(history.len() <= HANDOFF_LIMIT + 300);
+    assert!(
+        history.contains("Short prompt."),
+        "short prompt should stay intact: {history}"
+    );
+    assert!(
+        history.contains("REPLY_HEAD_MARKER"),
+        "reply head should be preserved"
+    );
+    assert!(
+        history.contains("REPLY_TAIL_CONCLUSION_MARKER"),
+        "head+tail dynamic budget should preserve reply tail"
+    );
+}
+
+#[tokio::test]
+async fn edit_queued_resume_refreshes_created_at_after_intervening_turn() {
+    let (a, _d) = fixture();
+    let (t_held, t_mid) = {
+        let mut c = a.db();
+        let t_held = saved_task(&a, &mut c, "r-held", "Held message", "queued");
+        c.execute(
+            "UPDATE tasks SET created_at='2026-05-01T08:00:00.000Z' WHERE id=?1",
+            [&t_held],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bot_messages
+             SET continuation='queued',
+                 continuation_reason='held',
+                 created_at='2026-05-01T08:00:00.000Z',
+                 payload=json_set(payload,'$.content','Held message','$.queue',json('true'),'$.queued_prompt',json('{}'))
+             WHERE task_id=?1",
+            [&t_held],
+        )
+        .unwrap();
+
+        let t_mid = saved_task(&a, &mut c, "r-mid", "Intervening turn", "completed");
+        c.execute(
+            "UPDATE tasks SET created_at='2026-05-01T08:05:00.000Z' WHERE id=?1",
+            [&t_mid],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bot_messages SET created_at='2026-05-01T08:05:00.000Z' WHERE task_id=?1",
+            [&t_mid],
+        )
+        .unwrap();
+        event(
+            &c,
+            &t_mid,
+            "output",
+            json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Intervening answer"}}),
+        )
+        .unwrap();
+        (t_held, t_mid)
+    };
+
+    let _ = messages::edit_queued(
+        State(a.clone()),
+        Path(("b".into(), t_held.clone())),
+        Query(serde_json::from_value(json!({})).unwrap()),
+        HeaderMap::new(),
+        Ok(Json(
+            serde_json::from_value(json!({
+                "expected": "Held message",
+                "content": "Held message",
+                "resume": true
+            }))
+            .unwrap(),
+        )),
+    )
+    .await
+    .unwrap();
+
+    let c = a.db();
+    let (held_task_at, held_msg_at): (String, String) = c
+        .query_row(
+            "SELECT t.created_at, m.created_at
+             FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+             WHERE t.id=?1",
+            [&t_held],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mid_task_at: String = c
+        .query_row("SELECT created_at FROM tasks WHERE id=?1", [&t_mid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        held_task_at > mid_task_at,
+        "resumed held task ({held_task_at}) must order after intervening turn ({mid_task_at})"
+    );
+    assert!(
+        held_msg_at > mid_task_at,
+        "resumed held bot_message ({held_msg_at}) must order after intervening turn ({mid_task_at})"
+    );
+}
+
+#[tokio::test]
+async fn fork_and_compact_fallback_preserve_fork_of_fork_pre_ask_follow_ups_and_attachments() {
+    let (a, _d) = fixture();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
+            .unwrap();
+
+        // Turn 1: rich reply (>1,400 bytes) + pre-ask_user deliverable + >400 stream_event rows.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t1','b','RAW_TEMPLATE_T1','completed','k1','2026-05-01T08:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", "tab-q", "t1").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m1','b','r1','t1','{\"display_content\":\"Visible goal one\"}','fresh','','user')",
+            [],
+        )
+        .unwrap();
+        let long_deliverable = format!(
+            "PRE_ASK_DELIVERABLE_HEAD {} PRE_ASK_DELIVERABLE_TAIL",
+            "analysis details ".repeat(90)
+        );
+        event(
+            &c,
+            "t1",
+            "output",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": long_deliverable},
+                        {"type": "tool_use", "id": "tu-ask", "name": "mcp__genmubot__ask_user", "input": {}}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        event(
+            &c,
+            "t1",
+            "output",
+            json!({"type": "result", "subtype": "success", "result": "Waiting."}),
+        )
+        .unwrap();
+        for i in 0..420 {
+            event(&c, "t1", "output", json!({"type": "stream_event", "i": i})).unwrap();
+        }
+
+        // Turn 2: silent quiet turn without bot_chat_entries (must be excluded).
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-quiet','b','SILENT_QUIET_CHECK','completed','kq','2026-05-01T08:01:00.000Z')",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", "tab-q", "t-quiet").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('mq','b','rq','t-quiet','{}','fresh','','quiet')",
+            [],
+        )
+        .unwrap();
+
+        // Turn 3: attachment-only turn (empty prompt, attached filename).
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-att','b','','completed','ka','2026-05-01T08:02:00.000Z')",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", "tab-q", "t-att").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('ma','b','ra','t-att','{}','native','','user')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status,stored_path)
+             VALUES('att-1','b','quarterly-report.pdf',X'25504446',4,'0000','sent','attachments/quarterly-report.pdf')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_attachments(task_id,attachment_id,position) VALUES('t-att','att-1',0)",
+            [],
+        )
+        .unwrap();
+        event(
+            &c,
+            "t-att",
+            "output",
+            json!({"type": "result", "subtype": "success", "result": "Reviewed quarterly report."}),
+        )
+        .unwrap();
+
+        // Turn 4: merged follow-up turn.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-fu','b','Also double check Q4 totals','completed','kfu','2026-05-01T08:03:00.000Z')",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", "tab-q", "t-fu").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('mfu','b','rfu','t-fu','{\"follow_up\":\"t-att\"}','native','follow_up','user')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. Fork tab-q up to t-fu -> branch 1.
+    let Json(fork1) = threads::fork_thread(
+        State(a.clone()),
+        Path("b".into()),
+        HeaderMap::new(),
+        Json(threads::ForkThreadRequest {
+            source_thread: Some("tab-q".into()),
+            up_to_task_id: "t-fu".into(),
+            title: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let branch1 = fork1["thread"].as_str().unwrap().to_owned();
+    let sum1 = fork1["summary"].as_str().unwrap();
+    assert!(sum1.contains("Visible goal one"), "{sum1}");
+    assert!(!sum1.contains("RAW_TEMPLATE_T1"), "{sum1}");
+    assert!(sum1.contains("PRE_ASK_DELIVERABLE_HEAD"), "{sum1}");
+    assert!(sum1.contains("PRE_ASK_DELIVERABLE_TAIL"), "{sum1}");
+    assert!(!sum1.contains("Waiting."), "{sum1}");
+    assert!(!sum1.contains("SILENT_QUIET_CHECK"), "{sum1}");
+    assert!(sum1.contains("quarterly-report.pdf"), "{sum1}");
+    assert!(
+        sum1.contains("上一轮进行中的补充") && sum1.contains("Also double check Q4 totals"),
+        "{sum1}"
+    );
+
+    // 2. Add a turn in branch 1 and fork branch 1 -> branch 2 (fork-of-fork).
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-b1','b','Branch one follow-on task','completed','kb1',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 second'))",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", &branch1, "t-b1").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('mb1','b','rb1','t-b1','{}','handoff','','user')",
+            [],
+        )
+        .unwrap();
+        event(
+            &c,
+            "t-b1",
+            "output",
+            json!({"type": "result", "subtype": "success", "result": "Branch one reply."}),
+        )
+        .unwrap();
+    }
+    let Json(fork2) = threads::fork_thread(
+        State(a.clone()),
+        Path("b".into()),
+        HeaderMap::new(),
+        Json(threads::ForkThreadRequest {
+            source_thread: Some(branch1.clone()),
+            up_to_task_id: "t-b1".into(),
+            title: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let sum2 = fork2["summary"].as_str().unwrap();
+    assert!(
+        sum2.contains("此前分叉上下文：")
+            && sum2.contains("PRE_ASK_DELIVERABLE_HEAD")
+            && sum2.contains("PRE_ASK_DELIVERABLE_TAIL"),
+        "fork-of-fork must preserve full prior fork context beyond old 900B cap: {sum2}"
+    );
+    assert!(sum2.contains("Branch one follow-on task"), "{sum2}");
+
+    // 3. Compaction fallback on tab-q prefers display_content, skips follow_up for latest goal,
+    //    excludes silent quiet turns, preserves pre-ask deliverable and attachment filename.
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-cmp','b','compact','running','kcmp','2026-05-01T10:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", "tab-q", "t-cmp").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('mcmp','b','rcmp','t-cmp','{}','native','','compact')",
+            [],
+        )
+        .unwrap();
+        assert!(threads::fallback_compact_summary(&c, "t-cmp").unwrap());
+        let fb = last_reply(&c, "t-cmp", "claude").unwrap().unwrap();
+        assert!(fb.contains("### 当前目标\nVisible goal one"), "{fb}");
+        assert!(!fb.contains("RAW_TEMPLATE_T1"), "{fb}");
+        assert!(!fb.contains("SILENT_QUIET_CHECK"), "{fb}");
+        assert!(fb.contains("PRE_ASK_DELIVERABLE_TAIL"), "{fb}");
+        assert!(fb.contains("quarterly-report.pdf"), "{fb}");
+        assert!(fb.contains("上一轮进行中的补充"), "{fb}");
+
+        // 4. Compaction fallback on a freshly forked thread skips the handoff seed for latest goal.
+        let branch2 = fork2["thread"].as_str().unwrap();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+             VALUES('t-cmp-b2','b','compact','running','kcmpb2',strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 seconds'))",
+            [],
+        )
+        .unwrap();
+        threads::place(&c, "b", branch2, "t-cmp-b2").unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('mcmpb2','b','rcmpb2','t-cmp-b2','{}','native','','compact')",
+            [],
+        )
+        .unwrap();
+        assert!(threads::fallback_compact_summary(&c, "t-cmp-b2").unwrap());
+        let fb_b2 = last_reply(&c, "t-cmp-b2", "claude").unwrap().unwrap();
+        assert!(!fb_b2.contains("### 当前目标"), "{fb_b2}");
+        assert!(fb_b2.contains("此前分叉上下文："), "{fb_b2}");
+    }
+}

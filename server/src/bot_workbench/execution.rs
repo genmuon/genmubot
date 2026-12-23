@@ -200,13 +200,38 @@ pub fn clip(text: &str, limit: usize) -> String {
     format!("{}…", &text[..text.floor_char_boundary(limit)])
 }
 pub fn last_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Result<Option<String>> {
+    last_reply_filtered(c, task, Some(provider), false)
+}
+
+fn last_reply_filtered(
+    c: &Connection,
+    task: &str,
+    provider: Option<&str>,
+    skip_failed: bool,
+) -> rusqlite::Result<Option<String>> {
     let mut q = c.prepare_cached(
-        "SELECT data FROM events WHERE task_id=?1 AND kind='output' ORDER BY id DESC LIMIT 400",
+        "SELECT kind, data FROM events
+         WHERE task_id=?1
+           AND (kind='fallback'
+                OR (kind='output' AND json_extract(data,'$.type') IN ('result','item.completed')))
+         ORDER BY id DESC LIMIT 400",
     )?;
     let mut rows = q.query([task])?;
     while let Some(row) = rows.next()? {
-        if let Ok(v) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) {
-            if let Some(reply) = runner::final_reply(provider, &v) {
+        if row.get_ref(0)?.as_str()? == "fallback" {
+            break;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?) {
+            if skip_failed
+                && (super::output_failed(&v)
+                    || (v["type"] == "result"
+                        && v.get("subtype")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s != "success")))
+            {
+                continue;
+            }
+            if let Some(reply) = runner::final_reply(provider.unwrap_or("codex"), &v) {
                 return Ok(Some(reply));
             }
         }
@@ -224,59 +249,97 @@ fn is_ask_user_call(name: &str, input: &Value) -> bool {
 }
 
 /// Preserves pre-`ask_user` deliverables across engines whose final `result` event only contains a
-/// short closing line emitted after `ask_user` returned.
+/// short closing line emitted after `ask_user` returned, resets state across `fallback` boundaries,
+/// and recovers non-Codex `assistant` text when a turn stopped without a `result` event.
 fn handoff_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Result<Option<String>> {
+    handoff_reply_inner(c, task, Some(provider), false)
+}
+
+/// Reply extraction for fork and compaction fallback summaries: shares `handoff_reply` semantics
+/// while filtering out failed output events so error traces are never presented as good replies.
+pub(super) fn summary_reply(
+    c: &Connection,
+    task: &str,
+    provider: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    handoff_reply_inner(c, task, provider, true)
+}
+
+fn handoff_reply_inner(
+    c: &Connection,
+    task: &str,
+    provider: Option<&str>,
+    skip_failed: bool,
+) -> rusqlite::Result<Option<String>> {
     let mut q = c.prepare_cached(
-        "SELECT data FROM events WHERE task_id=?1 AND kind='output'
-         AND json_extract(data,'$.type') IN ('assistant','item.started','item.updated','item.completed','fallback')
+        "SELECT kind, data FROM events
+         WHERE task_id=?1
+           AND (kind='fallback'
+                OR (kind='output'
+                    AND json_extract(data,'$.type') IN ('assistant','item.started','item.updated','item.completed')))
          ORDER BY id ASC",
     )?;
     let mut rows = q.query([task])?;
     let mut pre_ask = Vec::<String>::new();
+    let mut assistant_text = Vec::<String>::new();
     let mut saw_ask = false;
     while let Some(row) = rows.next()? {
-        let Ok(v) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) else {
+        if row.get_ref(0)?.as_str()? == "fallback" {
+            pre_ask.clear();
+            assistant_text.clear();
+            saw_ask = false;
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?) else {
             continue;
         };
         match v["type"].as_str() {
-            Some("fallback") => {
-                pre_ask.clear();
-                saw_ask = false;
-            }
-            Some("assistant") if v["is_error"] != true && v["error"].is_null() => {
-                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
-                    if !saw_ask {
-                        let text = blocks
+            Some("assistant") if !super::output_failed(&v) && v["truncated"] != true => {
+                if let Some(content) = v.pointer("/message/content") {
+                    let text = match content {
+                        Value::String(s) => s.trim().to_owned(),
+                        Value::Array(blocks) => blocks
                             .iter()
                             .filter(|b| b["type"] == "text")
                             .filter_map(|b| b["text"].as_str())
                             .map(str::trim)
                             .filter(|t| !t.is_empty())
                             .collect::<Vec<_>>()
-                            .join("\n");
-                        if !text.is_empty() {
-                            pre_ask.push(text);
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    if !text.is_empty() {
+                        if !saw_ask {
+                            pre_ask.push(text.clone());
                         }
+                        assistant_text.push(text);
                     }
-                    if blocks.iter().any(|b| {
-                        b["type"] == "tool_use"
-                            && b["name"]
-                                .as_str()
-                                .is_some_and(|name| is_ask_user_call(name, &b["input"]))
-                    }) {
-                        saw_ask = true;
+                    if let Some(blocks) = content.as_array() {
+                        if blocks.iter().any(|b| {
+                            b["type"] == "tool_use"
+                                && b["name"]
+                                    .as_str()
+                                    .is_some_and(|name| is_ask_user_call(name, &b["input"]))
+                        }) {
+                            saw_ask = true;
+                        }
                     }
                 }
             }
-            Some("item.started" | "item.updated" | "item.completed") => {
+            Some("item.started" | "item.updated" | "item.completed")
+                if !super::output_failed(&v) =>
+            {
                 let item = &v["item"];
-                if !saw_ask && v["type"] == "item.completed" && item["type"] == "agent_message" {
+                if v["type"] == "item.completed" && item["type"] == "agent_message" {
                     if let Some(text) = item["text"]
                         .as_str()
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
                     {
-                        pre_ask.push(text.to_owned());
+                        if !saw_ask {
+                            pre_ask.push(text.to_owned());
+                        }
+                        assistant_text.push(text.to_owned());
                     }
                 }
                 if item["type"] == "mcp_tool_call"
@@ -293,7 +356,13 @@ fn handoff_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Result
     if saw_ask && !pre_ask.is_empty() {
         return Ok(Some(pre_ask.join("\n\n")));
     }
-    last_reply(c, task, provider)
+    if let Some(reply) = last_reply_filtered(c, task, provider, skip_failed)? {
+        return Ok(Some(reply));
+    }
+    if !assistant_text.is_empty() {
+        return Ok(Some(assistant_text.join("\n\n")));
+    }
+    Ok(None)
 }
 /// Follow only the user's actual resends. A generated id, a fresh message
 /// with the same words or a different author/tab never inherits a receipt.
@@ -920,12 +989,24 @@ fn handed_off(
         if left >= HANDOFF_PART_MIN {
             carried.push(id);
             carried.extend(noted);
-            // What the labels leave, split between the prompt and the reply (`clip` adds an
-            // ellipsis of 3 bytes).
-            let half = left.saturating_sub(render("", "").len() + 3) / 2;
+            // Dynamically split remaining budget between prompt and reply so short prompts
+            // leave more room for long replies (and vice versa), preserving head and tail.
+            let avail = left.saturating_sub(render("", "").len() + 6);
+            let (prompt_budget, reply_budget) = if follow_up {
+                (avail, 0)
+            } else {
+                let half = avail / 2;
+                if prompt.len() <= half {
+                    (prompt.len(), avail - prompt.len())
+                } else if reply.len() <= half {
+                    (avail - reply.len(), reply.len())
+                } else {
+                    (half, avail - half)
+                }
+            };
             turns.push(render(
-                &compact_tool_output(&prompt, half),
-                &clip(&reply, half),
+                &compact_tool_output(&prompt, prompt_budget),
+                &compact_tool_output(&reply, reply_budget),
             ));
         }
         break;
@@ -1150,7 +1231,8 @@ fn plan(
          LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
            AND json_extract(e.data,'$.ephemeral_cli')=1
          WHERE t.bot_id=?1 AND t.id<>?2 AND t.status NOT IN ('queued','running')
-         AND (t.status<>'usage' OR e.id IS NOT NULL) AND NOT {}
+         AND (t.status<>'usage' OR e.id IS NOT NULL)
+         AND COALESCE(m.origin,'')<>'notice' AND NOT {}
          AND {}={} ORDER BY t.created_at DESC,t.rowid DESC",
         deleted("t.id"),
         derived("t", "m"),
@@ -1196,6 +1278,16 @@ fn plan(
             let id = turn.id.as_str();
             if turn.compacted || turn.ephemeral {
                 break 'resume None;
+            }
+            if turn.claimed.is_none()
+                && !turn.interrupted
+                && native_session(c, id)?.is_none()
+                && !(turn.native && turn.needs_checkpoint)
+            {
+                // A task stopped before it was ever claimed never ran on any engine or vendor,
+                // so it has no `running` event and never entered the native session.
+                passed.push(turn);
+                continue;
             }
             // Always verify the previous turn's effective vendor (from its latest running/fallback
             // event) matches the current turn's vendor, for both personal and company bots. This

@@ -1554,10 +1554,23 @@ pub async fn edit_queued(
         if edit.expected != current || edit.content != current {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }
-        tx.execute(
-            "UPDATE bot_messages SET continuation_reason='',payload=json_remove(payload,'$.queued_prompt.receipt') WHERE task_id=?1 AND continuation_reason='held'",
-            [&task],
+        let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })?;
+        let resumed = tx.execute(
+            "UPDATE bot_messages
+             SET continuation_reason='',
+                 payload=json_remove(payload,'$.queued_prompt.receipt'),
+                 created_at=?2
+             WHERE task_id=?1 AND continuation_reason='held'",
+            params![task, now],
         )?;
+        if resumed > 0 {
+            tx.execute(
+                "UPDATE tasks SET created_at=?2 WHERE id=?1",
+                params![task, now],
+            )?;
+        }
     } else if edit.content != current {
         if edit.expected != current {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));

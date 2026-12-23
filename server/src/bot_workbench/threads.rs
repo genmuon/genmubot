@@ -1035,16 +1035,29 @@ pub async fn close(
 
 const HANDOFF_MAX_TURNS: usize = 24;
 const HANDOFF_MAX_BYTES: usize = 24 * 1024;
+const SUMMARY_PROMPT_MAX: usize = 2_000;
+const SUMMARY_REPLY_MAX: usize = 4_000;
+const SUMMARY_PRIOR_MAX: usize = 8_192;
+const SUMMARY_PRIOR_MIN: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryKind {
+    Normal,
+    Compact,
+    Handoff,
+}
 
 struct SummaryTurn {
     id: String,
     prompt: String,
     provider: Option<String>,
-    compact: bool,
+    kind: SummaryKind,
+    follow_up: bool,
 }
 
-// Both queries yield newest first. A completed compaction replaces all earlier turns. A summary
-// made before a turn it covers was deleted is left out, and the turns before it go in instead.
+// Both queries yield newest first. A completed compaction or prior fork seed replaces all earlier
+// turns. A summary made before a turn it covers was deleted is left out, and the turns before it
+// go in instead.
 fn summary_turns(
     c: &Connection,
     mut rows: rusqlite::Rows<'_>,
@@ -1052,25 +1065,76 @@ fn summary_turns(
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {
         let origin = row.get::<_, String>(3)?;
-        let compact = origin == "compact";
-        if compact && row.get::<_, String>(4)? != "completed" {
-            continue;
-        }
+        let status = row.get::<_, String>(4)?;
+        let kind = match origin.as_str() {
+            "compact" => {
+                if status != "completed" {
+                    continue;
+                }
+                SummaryKind::Compact
+            }
+            "handoff" => {
+                if status != "completed" {
+                    continue;
+                }
+                SummaryKind::Handoff
+            }
+            _ => SummaryKind::Normal,
+        };
         let id: String = row.get(0)?;
-        if (compact || origin == "handoff") && super::execution::derived_gone(c, &id)? {
+        if kind != SummaryKind::Normal && super::execution::derived_gone(c, &id)? {
             continue;
         }
         turns.push(SummaryTurn {
             id,
             prompt: row.get(1)?,
             provider: row.get(2)?,
-            compact,
+            kind,
+            follow_up: row.get(5)?,
         });
-        if compact {
+        if kind != SummaryKind::Normal {
             break;
         }
     }
     Ok(turns)
+}
+
+fn turn_attachment_names(c: &Connection, task_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT a.filename
+         FROM task_attachments ta
+         JOIN attachments a ON a.id = ta.attachment_id
+         WHERE ta.task_id = ?1
+         ORDER BY ta.position ASC
+         LIMIT 10",
+    )?;
+    let names = stmt
+        .query_map([task_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let scrubbed = crate::upgrade::without_secrets(name.trim());
+            super::clip(scrubbed.trim(), 120)
+        })
+        .filter(|name| !name.is_empty())
+        .collect())
+}
+
+fn format_summary_prompt(clean_prompt: &str, attachments: &[String], max_bytes: usize) -> String {
+    let prompt_trimmed = clean_prompt.trim();
+    let att_note = if attachments.is_empty() {
+        String::new()
+    } else {
+        format!("[附件：{}]", attachments.join("、"))
+    };
+    let combined = match (prompt_trimmed.is_empty(), att_note.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => att_note,
+        (false, true) => prompt_trimmed.to_owned(),
+        (false, false) => format!("{prompt_trimmed} {att_note}"),
+    };
+    crate::bridge_extras::compact_tool_output(&combined, max_bytes)
 }
 
 fn append_summary(
@@ -1083,26 +1147,49 @@ fn append_summary(
     let mut turn_lines = Vec::new();
     let mut used = 0usize;
     for turn in turns {
-        let reply = match &turn.provider {
-            Some(provider) => super::last_reply(c, &turn.id, provider)?,
-            None => fork_turn_reply(c, &turn.id)?,
-        }
-        .unwrap_or_default();
+        let reply = super::execution::summary_reply(c, &turn.id, turn.provider.as_deref())?
+            .unwrap_or_default();
         let clean_reply = crate::upgrade::without_secrets(reply.trim());
-        let entry = if turn.compact {
-            let s = super::clip(clean_reply.trim(), 2400);
-            if s.is_empty() {
-                continue;
+        let remaining = body_budget.saturating_sub(used);
+        let entry = match turn.kind {
+            SummaryKind::Compact | SummaryKind::Handoff => {
+                let prefix = if turn.kind == SummaryKind::Compact {
+                    "- 此前已压缩摘要："
+                } else {
+                    "- 此前分叉上下文："
+                };
+                if remaining < SUMMARY_PRIOR_MIN {
+                    break;
+                }
+                let prior_cap = SUMMARY_PRIOR_MAX.min(remaining.saturating_sub(prefix.len() + 1));
+                let s = crate::bridge_extras::compact_tool_output(clean_reply.trim(), prior_cap);
+                if s.is_empty() {
+                    continue;
+                }
+                format!("{prefix}{s}\n")
             }
-            format!("- 此前已压缩摘要：{s}\n")
-        } else {
-            let clean_prompt = crate::upgrade::without_secrets(turn.prompt.trim());
-            let p = super::clip(clean_prompt.trim(), 500);
-            let r = super::clip(clean_reply.trim(), 900);
-            if r.is_empty() {
-                format!("- 用户：{p}\n")
-            } else {
-                format!("- 用户：{p}\n  助手：{r}\n")
+            SummaryKind::Normal if turn.follow_up => {
+                let clean_prompt = crate::upgrade::without_secrets(turn.prompt.trim());
+                let attachments = turn_attachment_names(c, &turn.id)?;
+                let p = format_summary_prompt(&clean_prompt, &attachments, SUMMARY_PROMPT_MAX);
+                if p.is_empty() {
+                    continue;
+                }
+                format!("- 用户（上一轮进行中的补充，已并入上一轮）：{p}\n")
+            }
+            SummaryKind::Normal => {
+                let clean_prompt = crate::upgrade::without_secrets(turn.prompt.trim());
+                let attachments = turn_attachment_names(c, &turn.id)?;
+                let p = format_summary_prompt(&clean_prompt, &attachments, SUMMARY_PROMPT_MAX);
+                let r = crate::bridge_extras::compact_tool_output(
+                    clean_reply.trim(),
+                    SUMMARY_REPLY_MAX,
+                );
+                if r.is_empty() {
+                    format!("- 用户：{p}\n")
+                } else {
+                    format!("- 用户：{p}\n  助手：{r}\n")
+                }
             }
         };
         if used + entry.len() > body_budget {
@@ -1189,7 +1276,14 @@ fn build_handoff_summary(
 ) -> rusqlite::Result<(String, Option<String>)> {
     let thread_sql = of("t.id");
     let mut stmt = c.prepare(&format!(
-        "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3), COALESCE(bm.origin, ''), t.status
+        "SELECT t.id,
+                COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt),
+                COALESCE(tc.provider, ?3),
+                COALESCE(bm.origin, ''),
+                t.status,
+                COALESCE(bm.continuation_reason, '') = 'follow_up'
+                    AND NOT EXISTS(SELECT 1 FROM forgotten_turns f
+                        WHERE f.task_id = json_extract(bm.payload, '$.follow_up'))
          FROM tasks t
          JOIN tasks k ON k.id = ?5
          LEFT JOIN task_context tc ON tc.task_id = t.id
@@ -1199,6 +1293,8 @@ fn build_handoff_summary(
            AND {thread_sql} = ?2
            AND (t.created_at < k.created_at OR (t.created_at = k.created_at AND t.rowid < k.rowid))
            AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND json_extract(bm.payload, '$.hidden') IS NULL))
+           AND NOT (bm.origin IN ('quiet', 'room') AND t.status = 'completed'
+               AND NOT EXISTS(SELECT 1 FROM bot_chat_entries e WHERE e.task_id = t.id))
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?4"
@@ -1215,7 +1311,9 @@ fn build_handoff_summary(
     )?;
     let latest_prompt = rows
         .iter()
-        .find(|turn| !turn.compact && !turn.prompt.trim().is_empty())
+        .find(|turn| {
+            turn.kind == SummaryKind::Normal && !turn.follow_up && !turn.prompt.trim().is_empty()
+        })
         .map(|turn| {
             crate::upgrade::without_secrets(turn.prompt.trim())
                 .trim()
@@ -1634,43 +1732,6 @@ fn scrub_path(path: &str) -> String {
     crate::upgrade::without_secrets(&scrubbed)
 }
 
-fn fork_turn_reply(c: &Connection, task_id: &str) -> rusqlite::Result<Option<String>> {
-    let mut stmt = c.prepare(
-        "SELECT data FROM events WHERE task_id = ?1 AND kind = 'output' ORDER BY id DESC LIMIT 400",
-    )?;
-    for data in stmt.query_map([task_id], |r| r.get::<_, String>(0))? {
-        let Ok(v) = serde_json::from_str::<Value>(&data?) else {
-            continue;
-        };
-        if super::output_failed(&v) {
-            continue;
-        }
-        if v["type"] == "result" {
-            if v.get("subtype")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s != "success")
-            {
-                continue;
-            }
-            if let Some(reply) = crate::runner::final_reply("claude", &v) {
-                return Ok(Some(reply));
-            }
-        } else if let Some(reply) = crate::runner::final_reply("codex", &v) {
-            return Ok(Some(reply));
-        } else if v["type"] == "assistant" && v["truncated"] != true {
-            let text = v
-                .pointer("/message/content")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| bot_config::display_text(&v));
-            if let Some(reply) = text.filter(|s| !s.trim().is_empty()) {
-                return Ok(Some(reply));
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn visible_first_prompt(
     c: &Connection,
     bot: &str,
@@ -1712,7 +1773,10 @@ fn build_fork_summary(
                 COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt),
                 NULL,
                 COALESCE(bm.origin, ''),
-                t.status
+                t.status,
+                COALESCE(bm.continuation_reason, '') = 'follow_up'
+                    AND NOT EXISTS(SELECT 1 FROM forgotten_turns f
+                        WHERE f.task_id = json_extract(bm.payload, '$.follow_up'))
          FROM tasks t
          INNER JOIN bot_messages bm ON bm.task_id = t.id
          WHERE t.bot_id = ?1
@@ -1722,6 +1786,8 @@ fn build_fork_summary(
            AND bm.origin <> 'notice'
            AND json_extract(bm.payload, '$.hidden') IS NULL
            AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
+           AND NOT (bm.origin IN ('quiet', 'room') AND t.status = 'completed'
+               AND NOT EXISTS(SELECT 1 FROM bot_chat_entries e WHERE e.task_id = t.id))
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?5"

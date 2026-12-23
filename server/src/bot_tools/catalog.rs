@@ -223,6 +223,12 @@ pub fn definitions_with_provider(
             "additionalProperties":false,
             "properties":{"query":{"type":"string","description":"检索词或短语"}}
         })),
+        tool("shared_skill_read", "按名称读取共享技能完整步骤（共享技能被折叠为目录时，执行前先调用）。", json!({
+            "type":"object",
+            "required":["name"],
+            "additionalProperties":false,
+            "properties":{"name":{"type":"string","description":"共享技能名称"}}
+        })),
         tool("routine_list", "列出本 Bot 的定时任务。", empty.clone()),
         tool("routine_create","新建定时或触发任务：周期填本机时区五段 cron（schedule），单次填 at，监听资料变更填 watch。", json!({
             "type":"object",
