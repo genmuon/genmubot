@@ -1029,6 +1029,7 @@ fn proof(item: &Value) -> Value {
     json!([
         item["status"],
         item["verified_at"],
+        item["grant_id"],
         item["account"],
         item["error"]
     ])

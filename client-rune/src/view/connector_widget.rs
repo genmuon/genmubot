@@ -809,11 +809,18 @@ fn forget_drafts(s: &mut State, kind: &str) {
             pull::CARD
         }
         "notion" => {
+            let scope = slot(kind);
             w.notion_drafts.retain(|card| card.kind != kind);
-            if w.notion.kind != kind {
+            w.query[scope] = Default::default();
+            w.searched[scope] = None;
+            discard_paths(s, |path| {
+                let (index, base) = route(path);
+                index == scope && base.starts_with(NOTION)
+            });
+            if s.connector_widgets.notion.kind != kind {
                 return;
             }
-            w.notion = Default::default();
+            s.connector_widgets.notion = Default::default();
             notion::CARD
         }
         "calendar" => {
@@ -853,8 +860,14 @@ pub(super) fn account_changed(s: &mut State, team_scope: bool, id: &str, next: O
         .find(|(k, _, _)| team(k) == team_scope && app(k) == id)
         && let Some(old) = connector(s, kind)
         && next.is_none_or(|new| {
-            new["account"] != old["account"]
-                || new["status"] == "disconnected" && old["status"] != "disconnected"
+            // Notion displays a tool count, which can change without a new sign-in.
+            let replaced =
+                if id == "notion" && (!new["grant_id"].is_null() || !old["grant_id"].is_null()) {
+                    new["grant_id"] != old["grant_id"]
+                } else {
+                    new["account"] != old["account"]
+                };
+            replaced || new["status"] == "disconnected" && old["status"] != "disconnected"
         })
     {
         forget_drafts(s, kind);

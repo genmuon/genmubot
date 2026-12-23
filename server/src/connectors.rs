@@ -667,7 +667,7 @@ impl Hub {
             Auth::OnePassword => "1password",
             Auth::Token => "token",
         };
-        json!({
+        let mut row = json!({
             "id": c.id,
             "name": c.name,
             "category": c.category,
@@ -742,7 +742,14 @@ impl Hub {
                 }
                 field
             }).collect::<Vec<_>>()
-        })
+        });
+        if c.id == "notion" {
+            row["grant_id"] = json!(saved
+                .fields
+                .get("grant_id")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()));
+        }
+        row
     }
     pub fn save(&self, id: &str, values: &Map<String, Value>) -> Result<(), String> {
         let c = self.connector(id)?;
