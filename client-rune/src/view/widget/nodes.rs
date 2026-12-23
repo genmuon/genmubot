@@ -279,8 +279,8 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     }
     let mut line = panels::settings_line();
     match kind {
-        "columns" | "grid" | "input" | "filter" | "stat" | "steps" | "text" => line = line.py(4.),
-        "ring" | "progress" | "bars" | "line" => line = line.py(8.),
+        "columns" | "grid" | "input" | "filter" | "stat" | "text" => line = line.py(4.),
+        "steps" | "ring" | "progress" | "bars" | "line" => line = line.py(8.),
         _ => {}
     }
     rows.push(line.child(part(&inset, node, path).grow(1.).min_w(0.)));
@@ -512,8 +512,33 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
                 .children(groups.iter().map(list))
         }));
     }
+    if let Some(figures) = stat_pairs(node) {
+        return glance(cx, &figures).map(|figures| frame(cx.k, None, vec![figures]));
+    }
     let group = named_pairs(node)?;
     (!group.1.is_empty()).then(|| list(&group))
+}
+
+/// Plain figures side by side, as pairs: nothing to press, none picked out.
+fn stat_pairs(node: &Value) -> Option<Vec<Value>> {
+    let cells = node.list("c");
+    let plain = |cell: &Value| {
+        let p = props(cell);
+        cell["t"] == "stat"
+            && p["selected"] != true
+            && ["press", "when"].iter().all(|key| p[key].is_null())
+    };
+    (matches!(node["t"].as_str(), Some("columns" | "spread" | "grid")) && cells.iter().all(plain))
+        .then(|| {
+            let pair = |cell| {
+                serde_json::json!([
+                    str_of(cell, "label"),
+                    stat_amount(cell, true),
+                    props(cell)["tone"]
+                ])
+            };
+            cells.iter().map(pair).collect()
+        })
 }
 
 /// The side inset of a card of data.
@@ -548,18 +573,12 @@ fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: [f32; 2]
     line
 }
 
-/// Lines of data with a rule between them that stops short of the card's edges.
+/// Lines of data with a rule between them, from edge to edge as in every other list.
 fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
     let mut card = crate::theme::card(k).w_full().children(head);
     for (i, line) in lines.into_iter().enumerate() {
         if i > 0 {
-            card = card.child(
-                row()
-                    .w_full()
-                    .px(SIDE)
-                    .child(crate::theme::hairline(k))
-                    .a11y_hidden(),
-            );
+            card = card.child(crate::theme::hairline(k));
         }
         card = card.child(line);
     }
@@ -1988,10 +2007,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     }
     .min_h(if cx.reply.is_none() {
         36.
-    } else if ends.clone().next().is_some()
-        || str_of(node, "meta").is_some()
-        || str_of(node, "tag").is_some()
-    {
+    } else if ends.clone().next().is_some() {
         40.
     } else {
         32.
@@ -2030,90 +2046,83 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
             )
         });
     }
-    // What an app's own widget says under the title instead of a tag: `[words, tone]` each. Such
-    // a row is a letter's in the mailbox: a title on one line, and under it a line ending in its meta.
-    let notes = props(node)["notes"].as_array().filter(|n| !n.is_empty());
-    let title = text(str_of(node, "title").unwrap_or_default().to_owned())
-        .font(font(k, 13.0, 500.0))
-        .color(k.c.text_base)
-        .wrap_anywhere();
-    let mut lines = col()
-        .grow(1.)
-        .shrink()
-        .gap(1.)
-        .child(if cx.reply.is_some() {
-            title
-        } else {
-            title.max_lines(if notes.is_some() { 1 } else { 2 })
-        });
-    // A tag is a small badge at the front of the meta line: a PR's state, say.
+    // A title and what tells it apart stand on one line: the title and its tag from the left,
+    // then the notes, the meta and the figure against the right edge.
+    let reply = cx.reply.is_some();
+    let wide = |words: &str, face| rune::text::measure(words, &[], face, None).0.ceil();
     let has_tag = str_of(node, "tag").is_some();
     let tag = has_tag.then(|| status(cx, node, "tag"));
-    let meta = str_of(node, "meta").map(|meta| {
-        let value = text(meta.to_owned())
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted);
-        if cx.reply.is_some() {
-            value.wrap_anywhere()
-        } else {
-            value.max_lines(1)
+    let words = str_of(node, "title").unwrap_or_default();
+    let title_face = font(k, 13., 500.);
+    let small = font(k, 12., 400.);
+    let mut asides = Vec::new();
+    for note in props(node).list("notes") {
+        if let Some(words) = note[0].as_str().filter(|words| !words.is_empty()) {
+            let ink = ink(k, note[1].as_str()).unwrap_or(k.c.text_muted);
+            asides.push((words, small, ink));
         }
-    });
-    let notes = notes.map(|notes| {
-        // The line wraps between two of them instead of cutting one short.
-        let mut said = row().gaps(0.0, 12.0).flex_wrap().min_w(0.0);
-        for note in notes {
-            let Some(words) = note[0].as_str().filter(|words| !words.is_empty()) else {
-                continue;
-            };
-            said = said.child(
-                text(words)
-                    .font(font(k, 12.0, 400.0))
-                    .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted))
-                    .wrap_anywhere()
-                    .shrink(),
-            );
-        }
-        said
-    });
-    if cx.reply.is_some() {
-        // Notes and dates are independent lines. The whole group can shrink beside a total.
-        lines = lines
-            .children(tag.map(|t| t.self_start()))
-            .children(notes)
-            .children(meta);
-    } else if let Some(said) = notes {
-        let mut sub = row().gap(if has_tag { 6.0 } else { 8.0 }).w_full();
-        if has_tag {
-            sub = sub.center_y();
-        }
-        lines = lines.child(sub.children(tag).child(said.grow(1.)).children(meta));
-    } else if tag.is_some() || meta.is_some() {
-        lines = lines.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .w_full()
-                .children(tag)
-                .children(meta.map(|meta| meta.grow(1.0).min_w(0.0))),
-        );
+    }
+    if let Some(meta) = str_of(node, "meta") {
+        asides.push((meta, small, k.c.text_muted));
     }
     let mut end = None;
     if let Some(value) = str_of(node, "value") {
-        let color = if has_tag {
-            k.c.text_base
-        } else {
-            ink(k, props(node)["tone"].as_str()).unwrap_or(k.c.text_base)
-        };
+        let own = ink(k, props(node)["tone"].as_str()).filter(|_| !has_tag);
+        let ink = own.unwrap_or(k.c.text_base);
         let face = crate::theme::tnum(font(k, 13., 500.));
-        let figure = text(value.to_owned()).font(face).color(color);
-        if cx.reply.is_some() && rune::text::measure(value, &[], face, None).0 + 128. > cx.room {
-            lines = lines.child(figure.wrap_anywhere());
+        if reply && wide(value, face) + 128. > cx.room {
+            asides.push((value, face, ink));
         } else {
-            end = Some(figure.max_lines(1));
+            end = Some((value, face, ink));
         }
     }
-    e = e.child(lines).children(end);
+    let taken = [("icon", 24.), ("logo", 40.), ("image", 48.)]
+        .iter()
+        .filter(|(part, _)| str_of(node, part).is_some())
+        .map(|(_, width)| width)
+        .sum::<f32>()
+        + end.map_or(0., |(value, face, _)| wide(value, face) + 8.)
+        + str_of(node, "tag").map_or(0., |tag| wide(tag, small) + 24.)
+        + 48. * ends.clone().count() as f32;
+    let left = cx.room - taken - wide(words, title_face) - 8.;
+    let title = text(words.to_owned())
+        .font(title_face)
+        .color(k.c.text_base)
+        .shrink();
+    let line = row()
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .gap(8.)
+        .center_y()
+        .child(if reply {
+            title.wrap_anywhere()
+        } else {
+            title.max_lines(if asides.is_empty() { 2 } else { 1 })
+        })
+        .children(tag);
+    // Beside a long title the rest keeps to a column of its own and turns there.
+    let aside = (!asides.is_empty()).then(|| {
+        let said = asides.into_iter().map(|(words, face, ink)| {
+            let said = text(words.to_owned())
+                .font(face)
+                .color(ink)
+                .align(rune::Align::End)
+                .shrink()
+                .min_w(0.);
+            if reply {
+                said.wrap_anywhere()
+            } else {
+                said.max_lines(1)
+            }
+        });
+        let said = row().gaps(0., 8.).justify_end().children(said);
+        let said = if reply { said.flex_wrap() } else { said };
+        said.max_w(left.max(cx.room * 0.45)).shrink()
+    });
+    e = e.child(line).children(aside).children(
+        end.map(|(value, face, ink)| text(value.to_owned()).font(face).color(ink).max_lines(1)),
+    );
     // What the row ends in: a switch and a tick lose their words, the row's title names them.
     let separate = cx.reply.is_some()
         && (ends.clone().count() > 1
@@ -2285,7 +2294,6 @@ fn steps(cx: &Cx, node: &Value) -> El {
     let rail = |on: bool, shown: bool| {
         el().grow(1.0)
             .h(2.0)
-            .radius(crate::theme::radius::PILL)
             .fill(if !shown {
                 Color::TRANSPARENT
             } else if on {
@@ -3255,7 +3263,20 @@ fn sample(cx: &Cx, node: &Value, key: &str, values: &[f32]) -> El {
     if node["t"] == "bars" {
         item = item.key(format!("{key}-bar-0"));
     }
-    col().w_full().role("img").label(description).child(item)
+    let item = col().w_full().role("img").label(description).child(item);
+    named_chart(cx, node, item)
+}
+
+/// A chart under its name, when the Bot gave it one.
+fn named_chart(cx: &Cx, node: &Value, chart: El) -> El {
+    match str_of(node, "label").or_else(|| str_of(node, "title")) {
+        Some(name) => col()
+            .w_full()
+            .gap(GAP)
+            .child(group_name(cx.k, name))
+            .child(chart),
+        None => chart,
+    }
 }
 
 /// Bars in a band (default 64pt, or `p.height` clamped 48..=220), round-cornered, standing on zero
@@ -3340,11 +3361,12 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         let val = format_chart_value(values[i]);
         wrap = wrap.child(chart_readout(cx, node, key, val, i, values.len()));
     }
-    col()
+    let chart = col()
         .w_full()
         .gap(4.0)
         .child(wrap)
-        .children(labels(cx, node, Some(values.len())))
+        .children(labels(cx, node, Some(values.len())));
+    named_chart(cx, node, chart)
 }
 
 /// The colours several lines take, in order; prelude.js's LEGEND names the same ones.
@@ -3499,11 +3521,12 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             wrap = wrap.child(chart_readout(cx, node, key, vals.join(", "), i, max_len));
         }
     }
-    col()
+    let chart = col()
         .w_full()
         .gap(4.0)
         .child(wrap)
-        .children(labels(cx, node, None))
+        .children(labels(cx, node, None));
+    named_chart(cx, node, chart)
 }
 
 fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
@@ -4746,6 +4769,60 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("widget-fold-r").is_none());
         assert!(texts(&rt).contains(&"Visible".to_owned()));
+    }
+
+    #[test]
+    fn a_reply_puts_a_subtitle_beside_its_title_and_names_its_charts() {
+        struct App(Value, f32);
+        let shown = |parts: Value, room: f32| -> Vec<(String, [f32; 4])> {
+            let card = json!({"t":"card","p":{},"c":parts});
+            let mut rt = rune::Runtime::new(
+                App(card, room),
+                |app: &App, _: &mut rune::Cx<App>| {
+                    let k = crate::theme::kit(false);
+                    let s = State::default();
+                    answer(&s, &k, (&Arc::new(app.0.clone()), ""), "", "r", app.1, None).w(app.1)
+                },
+                (room, 900.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let all = rt.elements().into_iter();
+            all.filter_map(|e| Some((e.text?, e.rect))).collect()
+        };
+        let at = |all: &[(String, [f32; 4])], words: &str| {
+            all.iter()
+                .find(|e| e.0 == words)
+                .unwrap_or_else(|| panic!("{words}: {all:?}"))
+                .1
+        };
+        let middle = |r: [f32; 4]| r[1] + r[3] / 2.;
+        let long = "waiting for the lawyer to send back the marked copy with all of the changes";
+        let rows = json!([{"t":"rows","p":{},"c":[
+            {"t":"row","p":{"title":"Quote","meta":"today, before 18:00"}},
+            {"t":"row","p":{"title":"Contract","tag":"Open","meta":long,"value":"$5"}},
+        ]}]);
+        for room in [300., 560.] {
+            let all = shown(rows.clone(), room);
+            for (title, meta) in [("Quote", "today, before 18:00"), ("Contract", long)] {
+                let (title, meta) = (at(&all, title), at(&all, meta));
+                assert!((middle(title) - middle(meta)).abs() < 1., "{room}: {all:?}");
+                assert!(meta[0] >= title[0] + title[2], "{room}: {all:?}");
+                assert!(meta[0] + meta[2] <= room, "{room}: {all:?}");
+            }
+        }
+        // Plain figures side by side are read at a glance, however the Bot grouped them.
+        let figures = json!([{"t":"grid","p":{},"c":[
+            {"t":"stat","p":{"label":"Orders","value":"128"}},
+            {"t":"stat","p":{"label":"Refunds","value":"3"}},
+        ]}]);
+        let all = shown(figures, 560.);
+        assert_eq!(at(&all, "128")[1], at(&all, "3")[1]);
+        assert!(at(&all, "Orders")[1] < at(&all, "128")[1]);
+        for kind in ["bars", "line"] {
+            let chart = json!([{"t":kind,"p":{"label":"Weekly orders","values":[1, 2, 3]}}]);
+            at(&shown(chart, 560.), "Weekly orders");
+        }
     }
 
     #[test]

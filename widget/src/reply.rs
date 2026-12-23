@@ -188,6 +188,11 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
         }
         "text" | "badge" | "empty" => out.extend(s("value").map(str::to_owned)),
         "bars" | "line" => {
+            out.extend(
+                s("label")
+                    .or_else(|| s("title"))
+                    .map(|t| format!("**{t}**")),
+            );
             let labels = list(&p["labels"]);
             let values = list(&p["values"]);
             let series = values.first().is_some_and(Value::is_array);
