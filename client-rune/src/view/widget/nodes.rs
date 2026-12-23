@@ -534,6 +534,18 @@ fn band(k: &Kit) -> El {
         .fill(crate::theme::well_fill(k))
 }
 
+/// Cells side by side with a rule between each two. `reach` as for `column_rule`.
+fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: f32) -> El {
+    let mut line = line.gap(GAP * 1.5).items_start();
+    for (i, cell) in cells.into_iter().enumerate() {
+        if i > 0 {
+            line = line.child(crate::theme::column_rule(k, reach));
+        }
+        line = line.child(cell);
+    }
+    line
+}
+
 /// Lines of data with a rule between them that stops short of the card's edges.
 fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
     let mut card = crate::theme::card(k).w_full().children(head);
@@ -675,7 +687,8 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
         })
         .collect();
     let wide = |words: &str, face| rune::text::measure(words, &[], face, None).0.ceil();
-    let gap = GAP * 1.5;
+    // A rule with the same room on both sides stands between two columns.
+    let gap = 2. * GAP * 1.5 + 1.;
     let count = groups.len() as f32;
     let room = cx.room - 2. * SIDE;
     let names = lines
@@ -707,14 +720,11 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
         rune::Align::End
     };
     let head = groups.iter().any(|(name, _)| name.is_some()).then(|| {
-        band(k)
-            .gap(gap)
-            .children((!over).then(|| el().w(names)))
-            .children(
-                groups
-                    .iter()
-                    .map(|(name, _)| group_name(k, name.unwrap_or_default()).w(cell).align(align)),
-            )
+        let names = (!over).then(|| el().w(names)).into_iter();
+        let heads = groups
+            .iter()
+            .map(|(name, _)| group_name(k, name.unwrap_or_default()).w(cell).align(align));
+        ruled(k, band(k), names.chain(heads), 8.)
     });
     let lines = lines
         .into_iter()
@@ -767,20 +777,17 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
                         }
                     });
                 if over {
-                    line_of().label(label).child(
-                        col()
-                            .w_full()
-                            .gap(4.)
-                            .child(named)
-                            .child(row().w_full().gap(gap).items_start().children(cells)),
-                    )
-                } else {
                     line_of()
                         .label(label)
-                        .gap(gap)
-                        .items_start()
-                        .child(named.w(names))
-                        .children(cells)
+                        .child(col().w_full().gap(4.).child(named).child(ruled(
+                            k,
+                            row().w_full(),
+                            cells,
+                            0.,
+                        )))
+                } else {
+                    let cells = std::iter::once(named.w(names)).chain(cells);
+                    ruled(k, line_of().label(label), cells, 10.)
                 }
             },
         )
