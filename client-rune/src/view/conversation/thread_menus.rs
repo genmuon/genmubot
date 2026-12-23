@@ -470,20 +470,9 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                     || "thread-pinned".into(),
                     |id| format!("thread-pinned-{id}"),
                 );
-                Some(
-                    rune::icon(&icons::PIN, 14.0)
-                        .key(pin_key)
-                        .color(k.c.icon_base)
-                        .a11y_hidden(),
-                )
+                Some(icons::coin(k, &icons::PIN, 22.0).key(pin_key))
             } else if index != 0 && team {
-                Some(icons::hover_glyph(
-                    &icons::USER,
-                    16.0,
-                    1.8,
-                    [k.c.icon_base, k.c.text_accent],
-                    false,
-                ))
+                Some(icons::coin(k, &icons::USER, 22.0))
             } else {
                 None
             };

@@ -6,10 +6,6 @@ use rune_kit::Kit;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-pub(super) fn mark(id: &str, k: &Kit) -> El {
-    mark_sized(id, 22.0, k)
-}
-
 pub(crate) fn mark_sized(id: &str, size: f32, k: &Kit) -> El {
     if let Some((ink, glyph)) = MARKS.iter().find(|(_, glyph)| glyph.name == id) {
         return drawn(ink, glyph, size, k);
@@ -44,7 +40,13 @@ pub(in crate::view::panels) fn png_pixels(
     name: &'static str,
     bytes: &'static [u8],
 ) -> Option<Pixels> {
-    static DECODED: OnceLock<Mutex<HashMap<&'static str, Option<Pixels>>>> = OnceLock::new();
+    decoded(name, bytes).map(|(pixels, _)| pixels)
+}
+
+/// The image, and whether its own colour reaches all four sides.
+fn decoded(name: &'static str, bytes: &'static [u8]) -> Option<(Pixels, bool)> {
+    type Decoded = HashMap<&'static str, Option<(Pixels, bool)>>;
+    static DECODED: OnceLock<Mutex<Decoded>> = OnceLock::new();
     DECODED
         .get_or_init(Default::default)
         .lock()
@@ -54,15 +56,40 @@ pub(in crate::view::panels) fn png_pixels(
             let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
                 .ok()?
                 .into_rgba8();
+            let (w, h) = image.dimensions();
+            let sides = [(w / 2, 1), (w / 2, h - 2), (1, h / 2), (w - 2, h / 2)];
+            let full = sides.into_iter().all(|(x, y)| {
+                let [r, g, b, a] = image.get_pixel(x, y).0;
+                a > 200 && r.min(g).min(b) < 236
+            });
             let pixels = Pixels::new();
-            pixels.set(image.width(), image.height(), image.into_raw());
-            Some(pixels)
+            pixels.set(w, h, image.into_raw());
+            Some((pixels, full))
         })
         .clone()
 }
 
-/// A vendor's own icon on white, as its site shows it: many are a dark drawing on nothing,
-/// which a dark page would swallow.
+/// A brand's mark on a coin. A picture with a ground of its own covers the disc; one on white
+/// stands on a white disc.
+pub(crate) fn coin(id: &str, size: f32, k: &Kit) -> El {
+    let glyph = crate::theme::coin_glyph(size);
+    let Some(&(name, bytes)) = PICTURES.iter().find(|(name, _)| *name == id) else {
+        return crate::theme::coin(k, size, mark_sized(id, glyph, k));
+    };
+    match decoded(name, bytes) {
+        Some((pixels, true)) => {
+            let disc = crate::theme::coin_disc(size);
+            let picture = el()
+                .size(disc, disc)
+                .radius(crate::theme::radius::PILL)
+                .clip_rounded(crate::theme::radius::PILL)
+                .pixels_fit(&pixels, SurfaceFit::Fit);
+            crate::theme::coin_on(k, size, Some(Color::WHITE), picture)
+        }
+        _ => crate::theme::coin_on(k, size, Some(Color::WHITE), picture(name, bytes, glyph)),
+    }
+}
+
 fn picture(name: &'static str, bytes: &'static [u8], size: f32) -> El {
     let plate = el()
         .size(size, size)
@@ -202,6 +229,20 @@ static PICTURES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/brands.r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_covers_the_coin_only_when_its_colour_reaches_every_side() {
+        let full = |id: &str| {
+            let &(name, bytes) = PICTURES.iter().find(|(name, _)| *name == id).unwrap();
+            decoded(name, bytes).unwrap().1
+        };
+        for id in ["tinyfish", "lemlist", "quo", "amplitude"] {
+            assert!(full(id), "{id}");
+        }
+        for id in ["feishu", "alphavantage", "you"] {
+            assert!(!full(id), "{id}");
+        }
+    }
 
     #[test]
     fn every_bundled_picture_decodes_and_none_hides_behind_a_drawn_mark() {

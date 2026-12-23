@@ -1530,7 +1530,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
             source = source.child(self::logo(cx, logo, false, None));
         }
         if let Some(glyph) = str_of(node, "icon").and_then(glyph) {
-            source = source.child(rune::icon(glyph, 14.0).color(k.c.icon_base));
+            source = source.child(crate::view::icons::coin(k, glyph, 22.0));
         }
         if let Some(words) = str_of(node, "source") {
             source = source.child(
@@ -1675,7 +1675,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .children(mark.map(|glyph| rune::icon(glyph, 14.0).color(k.c.icon_base)))
+                .children(mark.map(|glyph| crate::view::icons::coin(k, glyph, 22.0)))
                 .child(
                     text(source.to_owned())
                         .font(font(k, 12.0, 400.0))
@@ -1957,12 +1957,12 @@ fn icon(k: &Kit, node: &Value) -> El {
         None => k.c.text_base,
         tone => ink(k, tone).unwrap_or(k.c.text_base),
     };
-    match p["size"].as_str() {
-        Some("small") => rune::icon(glyph, 14.0),
-        Some("large") => rune::icon(glyph, 24.0),
-        _ => rune::icon(glyph, 16.0),
-    }
-    .color(ink)
+    let size = match p["size"].as_str() {
+        Some("small") => 22.0,
+        Some("large") => 40.0,
+        _ => 28.0,
+    };
+    crate::view::icons::coin_in(k, glyph, size, [ink, ink], false)
 }
 
 fn toggle(cx: &Cx, node: &Value) -> crate::theme::Toggle {
@@ -2066,17 +2066,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         e = e.child(self::logo(cx, logo, false, None));
     }
     if let Some(glyph) = str_of(node, "icon").and_then(glyph) {
-        e = e.child(if inert {
-            rune::icon(glyph, 16.0).color(k.c.icon_base)
-        } else {
-            super::super::icons::hover_glyph(
-                glyph,
-                16.0,
-                1.8,
-                [k.c.icon_base, k.c.text_accent],
-                false,
-            )
-        });
+        e = e.child(crate::view::icons::coin(k, glyph, 24.0));
     }
     // A title and what tells it apart stand on one line: the title and its tag from the left,
     // then the notes, the meta and the figure against the right edge.

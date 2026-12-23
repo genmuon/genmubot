@@ -633,7 +633,7 @@ fn pin_handle(
             if recent.is_some() { 24. } else { 28. },
             k,
             if pinned {
-                crate::view::icon_key::Look::accent()
+                crate::view::icon_key::Look::on()
             } else {
                 Default::default()
             },

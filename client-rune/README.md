@@ -131,6 +131,13 @@ Every resting icon is `k.c.icon_base`; `icon_muted` and `icon_faint` are the sam
 changes colour only with its state: chosen, success, warning, danger, or on a filled key. Brand
 marks keep their own colours.
 
+An icon that stands on its own is a coin (`theme::coin`): a round, slightly raised disc in a
+shallow ring. That covers icon buttons, navigation, menus, the head of a list row and the default
+owner avatar; brand and file marks sit on the same coin. Its glyph follows its size
+(`theme::coin_glyph`). A switch that is on, or a key whose panel is open, tints the disc
+(`Look::on`). Arrows, ticks, spinners, the glyph inside a text key or a tab, and a glyph inside a
+field stay bare. Do not draw a square plate behind an icon.
+
 Flow keeps the reading area clear. The two corners use the theme's lights (`theme::flow_light`);
 every theme has some, silver in Graphite, because glass needs light to show through it. Their
 brightness gently varies on the existing paint clock. With reduced motion, both lights stay at
@@ -160,7 +167,8 @@ Sizes written into a view come from Genmubot UI's scales, and `src/scale_tests.r
 that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15, 16 inside a
 key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a named constant
 with the reason beside it (an emoji's glyph, the composer's 34pt keys). The first-run pages set
-their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32.
+their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32. A coin leads a
+menu or navigation row at 22, a rail or header at 24, a list row at 28 and a card at 32.
 Everything focusable wears `theme::focus_ring`; the same file fails on a function that makes
 something focusable without it.
 

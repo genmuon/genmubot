@@ -929,6 +929,8 @@ fn the_usage_rail_opens_one_live_report_with_limits_ranges_and_bots() {
     assert!(rt.find("island-more-usage").is_none());
     assert!(rt.find("usage-page-usage").is_some() && rt.find("usage-page-storage").is_some());
     let (x, y) = rt.find("usage-widget-header").unwrap();
+    // Clear of the page tabs, which keep their own presses.
+    let x = x + 40.;
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.);

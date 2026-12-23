@@ -1785,50 +1785,44 @@ pub(super) fn heading_mark(s: &State, k: &Kit, id: &str) -> Option<El> {
     if detached(s, id) {
         return None;
     }
-    pane_bookmark(s, id).map(|item| bookmark_mark(s, k, &item, 16.0).mr(4.0).a11y_hidden())
+    pane_bookmark(s, id).map(|item| bookmark_mark(s, k, &item, 24.0).mr(4.0).a11y_hidden())
 }
 
-fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+/// A bookmark's mark on a round key of `size` points.
+fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+    let px = crate::theme::coin_glyph(size);
     match item.id {
         id if id == SPACE
             || matches!(
-                glance::link(_s, id).map(|l| &l.target),
+                glance::link(s, id).map(|l| &l.target),
                 Some(glance::Destination::Folder { .. })
             ) =>
         {
-            rune::icon(&super::panels::icons::FOLDER, size)
-                .color(k.c.icon_base)
-                .group_color(k.c.text_accent)
+            icons::coin(k, &super::panels::icons::FOLDER, size)
         }
-        USAGE => super::panels::usage::widget_mark(_s, k, size),
-        COLLAB => rune::icon(&icons::USERS, size)
-            .color(k.c.icon_base)
-            .group_color(k.c.text_accent),
-        BOT => rune::icon(&super::panels::icons::BOT, size)
-            .color(k.c.icon_base)
-            .group_color(k.c.text_accent),
+        USAGE => super::panels::usage::widget_mark(s, k, size),
+        COLLAB => icons::coin(k, &icons::USERS, size),
+        BOT => icons::coin(k, &super::panels::icons::BOT, size),
         _ if item.emoji.is_empty()
             && let Some(kind) = item.connector =>
         {
-            super::panels::connections::brand_mark_sized(
-                super::connector_widget::app(kind),
-                size,
-                k,
-            )
+            super::panels::connections::brands::coin(super::connector_widget::app(kind), size, k)
         }
-        _ if item.emoji.is_empty() => rune::icon(
-            if item.mail {
+        _ if item.emoji.is_empty() => {
+            let glyph = if item.mail {
                 &super::panels::icons::MAIL
             } else {
                 &icons::LAYOUT_DASHBOARD
-            },
+            };
+            icons::coin(k, glyph, size)
+        }
+        _ => crate::theme::coin(
+            k,
             size,
-        )
-        .color(k.c.icon_base)
-        .group_color(k.c.text_accent),
-        _ => text(item.emoji)
-            .font(font(k, size, 400.0))
-            .color(k.c.text_muted),
+            text(item.emoji)
+                .font(crate::theme::ui(px, 400.0))
+                .color(k.c.text_muted),
+        ),
     }
 }
 
@@ -1888,12 +1882,12 @@ fn desktop_mark(
     size: f32,
     initial: Option<String>,
 ) -> (El, Option<El>) {
-    let icon = || bookmark_mark(s, k, item, size).font(crate::theme::ui(size, 400.0));
+    let icon = || bookmark_mark(s, k, item, size);
     let Some(letter) = initial else {
         return (icon(), None);
     };
     let placeholder = item.emoji.is_empty() && !item.mail && item.connector.is_none();
-    let unit = size / 15.0;
+    let unit = size / 24.0;
     let (side, size, weight) = if placeholder {
         (16.0 * unit, 11.0 * unit, 600.0)
     } else {
@@ -1916,11 +1910,7 @@ fn desktop_mark(
                 .group_color(k.c.text_accent),
         );
     if placeholder {
-        (
-            cue.radius(crate::theme::radius::XS)
-                .fill(k.c.text_base.alpha(0.08)),
-            None,
-        )
+        (crate::theme::coin(k, 24.0 * unit, cue), None)
     } else {
         let corner = cue
             .absolute(
@@ -2598,7 +2588,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .role("button")
                 .focusable(true)
                 .h(STEP)
-                .px(6.0)
+                .px(4.0)
                 .gap(4.0)
                 .center_y()
                 .min_w(0.0)
@@ -2606,7 +2596,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .hover_group()
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
-                .child(returning(s, &id, bookmark_mark(s, k, item, 16.0), away))
+                .child(returning(s, &id, bookmark_mark(s, k, item, 22.0), away))
                 .children((!icon_only).then(|| {
                     text(item.name.clone())
                         .font(style)
@@ -2638,7 +2628,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     b
                 }
             });
-            let (mark, corner) = desktop_mark(s, k, item, 15.0, initials.remove(item.id));
+            let (mark, corner) = desktop_mark(s, k, item, 24.0, initials.remove(item.id));
             rail_key(
                 s,
                 k,
@@ -2732,13 +2722,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         k,
         "island-add",
         &tr("新建挂件"),
-        super::icons::hover_glyph(
-            &icons::PLUS,
-            16.0,
-            1.8,
-            [k.c.icon_base, k.c.text_accent],
-            false,
-        ),
+        icons::coin(k, &icons::PLUS, 24.0),
         None,
         [],
     )
@@ -3333,13 +3317,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     let mut rows = vec![
         entry(
             "island-add-mail".into(),
-            super::icons::hover_glyph(
-                &super::panels::icons::MAIL,
-                20.0,
-                1.8,
-                [k.c.icon_base, k.c.text_accent],
-                false,
-            ),
+            icons::coin(k, &super::panels::icons::MAIL, 32.0),
             tr("邮箱"),
             if s.mail.session.is_none() {
                 "当前环境暂不可用"
@@ -3365,7 +3343,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     for (kind, name, brief) in add_choices(s) {
         let app = connector::app(kind);
         let enabled = s.ready && !s.busy;
-        let mark = || super::panels::connections::brand_mark_sized(app, 20.0, k);
+        let mark = || super::panels::connections::brands::coin(app, 32.0, k);
         let name = if room < 210.0 && app == "calendar" {
             tr("日历")
         } else {
@@ -3474,13 +3452,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 .label(name.clone())
                 .help(tr(template.brief));
                 let key = if icons_fit {
-                    key.child(super::icons::hover_glyph(
-                        glyph,
-                        16.0,
-                        1.8,
-                        [k.c.icon_base, k.c.text_accent],
-                        false,
-                    ))
+                    key.child(icons::coin(k, glyph, 22.0))
                 } else {
                     key.center()
                 };
@@ -3834,7 +3806,7 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
     let target = panels::settings_line()
         .h(44.)
         .gap(8.)
-        .child(rune::icon(&icons::PIN, 16.).color(k.c.icon_base))
+        .child(icons::coin(k, &icons::PIN, 28.))
         .child(
             text(name)
                 .key("name")
@@ -4129,7 +4101,7 @@ mod tests {
         let end = label.rect[0] + label.rect[2];
         assert!(label.text_cut);
         assert!(
-            (x + w - end - 6.0).abs() < 1.0,
+            (x + w - end - 4.0).abs() < 1.0,
             "button ends at {}, text at {end}",
             x + w
         );
@@ -5062,11 +5034,10 @@ mod tests {
         let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
         rt.frame(0.0);
         let cue = |rt: &Runtime<State>, id: &str| {
-            let path = format!("island-bookmark-{id}/face/glyph/initial/");
+            let path = format!("island-bookmark-{id}/face/glyph/");
             rt.elements()
                 .into_iter()
-                .find(|e| e.path.contains(&path))
-                .and_then(|e| e.text)
+                .find(|e| e.path.contains(&path) && e.path.contains("/initial/"))
         };
         for (id, letter) in [
             ("a", "D"),
@@ -5076,11 +5047,9 @@ mod tests {
             ("e", "1"),
             ("f", "2"),
         ] {
-            assert_eq!(cue(&rt, id).as_deref(), Some(letter));
-            let icon = rt
-                .presented(&format!("island-bookmark-{id}/face/glyph/initial"))
-                .unwrap()
-                .0;
+            let shown = cue(&rt, id).unwrap();
+            assert_eq!(shown.text.as_deref(), Some(letter));
+            let icon = shown.rect;
             let [left, top, ..] = rt.presented(&format!("island-bookmark-{id}")).unwrap().0;
             assert!(icon[0] >= left && icon[0] + icon[2] <= left + COLUMN);
             assert!(icon[1] >= top && icon[1] + icon[3] <= top + STEP);
@@ -5096,9 +5065,9 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert!(rt.find("island-bookmark-a/open-pane").is_some());
-        assert_eq!(cue(&rt, "b").as_deref(), Some("S"));
-        assert_eq!(cue(&rt, "e").as_deref(), Some("1"));
-        assert_eq!(cue(&rt, "f").as_deref(), Some("2"));
+        assert_eq!(cue(&rt, "b").unwrap().text.as_deref(), Some("S"));
+        assert_eq!(cue(&rt, "e").unwrap().text.as_deref(), Some("1"));
+        assert_eq!(cue(&rt, "f").unwrap().text.as_deref(), Some("2"));
         rt.state.islands.retain(|row| row["id"] != "a");
         rt.invalidate();
         rt.frame(0.0);

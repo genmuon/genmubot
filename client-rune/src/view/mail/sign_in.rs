@@ -40,11 +40,9 @@ pub(super) fn begin_relogin(s: &mut State) {
 /// The provider's mark: the brand's own for the four it has, the mail glyph for the rest.
 pub(super) fn logo(provider: &str, k: &Kit) -> El {
     if matches!(provider, "gmail" | "icloud" | "qq" | "aliyun") {
-        crate::view::panels::connections::brand_mark_sized(provider, 16.0, k)
+        crate::view::panels::connections::brands::coin(provider, 22.0, k)
     } else {
-        rune::icon(&crate::view::panels::icons::MAIL, 16.0)
-            .color(k.c.icon_base)
-            .a11y_hidden()
+        crate::view::icons::coin(k, &crate::view::panels::icons::MAIL, 22.0)
     }
 }
 

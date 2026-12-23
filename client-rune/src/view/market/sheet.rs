@@ -905,16 +905,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
 }
 
 fn skill_lead(k: &Kit, title: String, description: &str, enabled: bool) -> (El, El) {
-    let icon_box = el()
-        .size(32.0, 32.0)
-        .radius(crate::theme::radius::MD)
-        .fill(k.c.layer_02)
-        .center()
-        .child(
-            rune::icon(&icons::ZAP, 16.0)
-                .color(k.c.icon_base)
-                .opacity(if enabled { 1.0 } else { 0.5 }),
-        );
+    let icon_box = icons::coin(k, &icons::ZAP, 32.0).opacity(if enabled { 1.0 } else { 0.5 });
     let title = text(title)
         .font(crate::theme::font(k, 13.0, 500.0))
         .color(if enabled {

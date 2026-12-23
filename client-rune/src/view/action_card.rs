@@ -18,16 +18,6 @@ pub(crate) static QUESTION: Icon = Icon {
     body: r#"<path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z"/><path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M10.125 8.875C10.125 7.83947 10.9645 7 12 7C13.0355 7 13.875 7.83947 13.875 8.875C13.875 9.56245 13.505 10.1635 12.9534 10.4899C12.478 10.7711 12 11.1977 12 11.75V13"/><circle cx="12" cy="16" r="1.15" fill="currentColor"/>"#,
 };
 
-/// The app's mark on a raised 32pt key.
-pub(crate) fn app_mark(mark: El, k: &Kit) -> El {
-    crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
-        .size(32.0, 32.0)
-        .radius(crate::theme::radius::MD)
-        .center()
-        .child(mark)
-        .a11y_hidden()
-}
-
 /// How it ended, beside the words that say it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Ending {

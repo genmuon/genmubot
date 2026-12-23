@@ -2843,13 +2843,7 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
     } else {
         "管理"
     };
-    let lead = row()
-        .size(28.0, 28.0)
-        .center()
-        .radius(theme::radius::MD)
-        .fill(k.c.bg_accent.alpha(0.12))
-        .child(rune::icon(kind.glyph(), 16.0).color(k.c.icon_base))
-        .a11y_hidden();
+    let lead = super::icons::coin(k, kind.glyph(), 28.0);
     let label = item
         .subtitle
         .map(str::to_owned)

@@ -2020,7 +2020,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 .gap(6.0)
                 .shrink()
                 .center_y()
-                .child(rune::icon(super::markdown::file_mark(&name), 16.0).color(k.c.icon_base))
+                .child(icons::coin(k, super::markdown::file_mark(&name), 24.0))
                 .child(caption)
                 .on_press(move |s: &mut State| {
                     if preview {
@@ -2073,13 +2073,8 @@ fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El
         .center()
         .radius(crate::theme::radius::PILL)
         .hover_group()
-        .hover(crate::theme::hover_fill(k))
-        .press(k.c.pressed)
-        .child(
-            rune::icon(icons::for_button(glyph, true), 14.0)
-                .color(k.c.icon_base)
-                .group_color(k.c.text_accent),
-        )
+        .press_scale(0.92)
+        .child(icons::coin(k, glyph, 24.0))
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             s.motion.record_anchor(&anchor, rect);
             tx.live_only();
@@ -2636,7 +2631,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
 }
 
 fn action_card(s: &State, m: &Value, k: &Kit) -> El {
-    use super::action_card::{ActionCard, QUESTION, app_mark, shelf_note};
+    use super::action_card::{ActionCard, QUESTION, shelf_note};
     use super::choice_group::{Choice, ChoiceGroup};
     let question = m["role"] == "question";
     let action = &m["action"];
@@ -2705,10 +2700,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .min_w(0.0)
                     .gap(10.0)
                     .center_y()
-                    .child(app_mark(
-                        rune::icon(&super::icons::TERMINAL, 16.0).color(k.c.icon_base),
-                        k,
-                    ))
+                    .child(icons::coin(k, &super::icons::TERMINAL, 32.0))
                     .child(header_copy),
             );
             if pending {
@@ -3095,7 +3087,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     }
     let card = ActionCard {
         key: format!("action-{id}"),
-        app: app.unwrap_or_else(|| app_mark(rune::icon(&QUESTION, 20.0).color(k.c.icon_base), k)),
+        app: app.unwrap_or_else(|| icons::coin(k, &QUESTION, 32.0)),
         title: title.unwrap_or_else(|| {
             text(tr("需要你的批准"))
                 .font(font(k, 13.0, 600.0))

@@ -90,6 +90,11 @@ pub fn mark(id: &str, k: &Kit) -> El {
     mark_at(id, k, 16.0)
 }
 
+/// The mark on its round key.
+pub(crate) fn coin(id: &str, size: f32, k: &Kit) -> El {
+    crate::theme::coin(k, size, mark_at(id, k, crate::theme::coin_glyph(size)))
+}
+
 /// The same mark at `size` points.
 pub fn mark_at(id: &str, k: &Kit, size: f32) -> El {
     if let Some((name, bytes)) = color_image(id, k.dark)

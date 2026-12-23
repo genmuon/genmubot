@@ -29,7 +29,6 @@ pub(super) use extras::{begin as begin_reply_models, model_anchor, model_menu, r
 pub(super) use extras::{composer_speed, model_chips};
 pub use extras::{heading, heading_with};
 use general::general;
-pub(crate) use providers::provider_mark;
 use providers::providers;
 pub(super) use search::height as search_height;
 pub(super) use usage::hover as usage_hover;

@@ -49,28 +49,22 @@ pub(crate) fn token(
     active: bool,
 ) -> El {
     let lit = docked || active;
-    badge(k, id, docked, lit).child(
-        rune::icon(icon, if docked { 14.0 } else { 16.0 }).color(if lit {
-            k.c.submit_icon
-        } else {
-            k.c.icon_base
-        }),
+    let size = badge_size(docked);
+    let ink = if lit { k.c.submit_icon } else { k.c.icon_base };
+    let glyph = rune::icon(icon, theme::coin_glyph(size)).color(ink);
+    badge(
+        id,
+        docked,
+        theme::coin_on(k, size, lit.then_some(k.c.bg_accent), glyph),
     )
 }
 
-fn badge(k: &Kit, id: Option<String>, docked: bool, lit: bool) -> El {
-    let size = if docked { 20.0 } else { 24.0 };
-    let glyph = el()
-        .size(size, size)
-        .radius(if docked {
-            theme::radius::PILL
-        } else {
-            theme::radius::MD
-        })
-        .transition(Transition::none())
-        .a11y_hidden()
-        .fill(if lit { k.c.bg_accent } else { theme::tint(k) })
-        .center();
+fn badge_size(docked: bool) -> f32 {
+    if docked { 20.0 } else { 24.0 }
+}
+
+fn badge(id: Option<String>, docked: bool, coin: El) -> El {
+    let glyph = coin.transition(Transition::none());
     match id {
         Some(id) => glyph
             .key(format!("{id}-{}", if docked { "slot" } else { "row" }))
@@ -195,11 +189,11 @@ impl<'a> Checklist<'a> {
             .iter()
             .find(|tool| !crate::presentation::BUILT_IN.contains(&tool.as_str()));
         if let Some(app) = app.filter(|app| panels::connections::brands::has_mark(app)) {
-            return badge(k, key, docked, false).child(panels::connections::brands::mark_sized(
-                app,
-                if docked { 16.0 } else { 20.0 },
-                k,
-            ));
+            return badge(
+                key,
+                docked,
+                panels::connections::brands::coin(app, badge_size(docked), k),
+            );
         }
         let icon = match app.or_else(|| tools.first()).map(String::as_str) {
             Some("mail") => &panels::icons::MAIL,

@@ -2887,17 +2887,9 @@ fn pressable(s: &State, k: &Kit, line: El) -> El {
     goes_on_typing(s, super::list_row::states(k, line.px(8.0), false))
 }
 
-/// A row's mark where a Bot row has its avatar: a coloured one at the avatar's size, a plain
-/// icon on a rounded tile.
+/// A row's mark where a Bot row has its avatar.
 fn tile(k: &Kit, mark: marks::Mark) -> El {
-    let lead = el().size(36.0, 36.0).center().a11y_hidden();
-    if mark.coloured() {
-        lead.child(mark.el(32.0, k))
-    } else {
-        lead.radius(crate::theme::radius::MD)
-            .fill(k.c.text_base.alpha(0.07))
-            .child(mark.el(20.0, k))
-    }
+    mark.coin(36.0, k)
 }
 
 fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
@@ -3491,7 +3483,7 @@ fn file(k: &Kit, item: &Value) -> El {
     let size = item["size"]
         .as_u64()
         .map(super::composer_attachments::file_size);
-    let lead = mark(item).el(24.0, k);
+    let lead = mark(item).coin(32.0, k);
     col()
         .w_full()
         .child(crate::theme::card(k).min_w(0.0).px(10.0).child(list_row(
@@ -3606,7 +3598,7 @@ fn search(s: &State, k: &Kit, edit: &TextEdit) -> El {
                 .iter()
                 .map(|item| {
                     let path = item["path"].as_str().unwrap_or_default();
-                    let lead = mark(item).el(24.0, k);
+                    let lead = mark(item).coin(32.0, k);
                     let under = item["snippet"]
                         .as_str()
                         .map_or_else(|| place_name(s, path), str::to_owned);
@@ -3720,7 +3712,7 @@ fn trash(s: &State, k: &Kit) -> El {
                 .map(|item| {
                     let id = item["id"].as_str().unwrap_or_default().to_owned();
                     let path = item["path"].as_str().unwrap_or_default().to_owned();
-                    let lead = mark(item).el(24.0, k);
+                    let lead = mark(item).coin(32.0, k);
                     let (back, gone) = ((path.clone(), id.clone()), item.clone());
                     let trailing = row()
                         .gap(2.0)
@@ -3960,9 +3952,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                         .iter()
                         .filter_map(Value::as_str)
                         .collect();
-                    let lead = rune::icon(&HISTORY, 20.0)
-                        .color(k.c.icon_base)
-                        .a11y_hidden();
+                    let lead = icons::coin(k, &HISTORY, 28.0);
                     let look = (path.to_owned(), id.clone());
                     pressable(
                         s,

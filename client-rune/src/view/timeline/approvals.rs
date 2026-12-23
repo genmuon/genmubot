@@ -628,9 +628,9 @@ impl<'a> DetailRows<'a> {
         self.body.extend(els);
     }
 
-    fn parts(self, mark: El, title: String, detail: Option<El>) -> Parts {
+    fn parts(self, app: El, title: String, detail: Option<El>) -> Parts {
         Parts {
-            app: super::super::action_card::app_mark(mark, self.k),
+            app,
             title: heading(title, self.k),
             detail,
             body: self.body,
@@ -638,8 +638,8 @@ impl<'a> DetailRows<'a> {
     }
 
     fn icon_parts(self, glyph: &'static rune::Icon, title: String, detail: Option<El>) -> Parts {
-        let mark = rune::icon(glyph, 20.0).color(self.k.c.icon_base);
-        self.parts(mark, title, detail)
+        let app = icons::coin(self.k, glyph, 32.0);
+        self.parts(app, title, detail)
     }
 
     fn company_parts(
@@ -653,8 +653,8 @@ impl<'a> DetailRows<'a> {
     }
 
     fn brand_parts(self, id: &str, title: String, detail: Option<El>) -> Parts {
-        let mark = super::super::panels::connections::brand_mark(id, self.k);
-        self.parts(mark, title, detail)
+        let app = super::super::panels::connections::brands::coin(id, 32.0, self.k);
+        self.parts(app, title, detail)
     }
 }
 

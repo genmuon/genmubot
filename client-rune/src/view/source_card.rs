@@ -232,7 +232,7 @@ pub(super) fn mail_card(s: &State, file: &Value, k: &Kit, width: f32, trailing: 
     } else {
         format!("{sender}\u{2003}{date}")
     };
-    let mark = rune::icon(&panels::icons::MAIL, 20.0).color(k.c.icon_base);
+    let mark = icons::coin(k, &panels::icons::MAIL, 28.0);
     let mut button = row().key(if trailing.is_some() {
         format!("attachment-open-{id}")
     } else {
@@ -346,11 +346,9 @@ pub(super) fn widget_card(
         .or(quote.name.as_deref())
         .unwrap_or("");
     let mark = match connector_widget::app(&card.kind) {
-        "mail" => rune::icon(&panels::icons::MAIL, 20.0).color(k.c.icon_base),
-        "widget" => rune::icon(&icons::LAYOUT_DASHBOARD, 20.0)
-            .color(k.c.icon_base)
-            .group_color(k.c.text_accent),
-        app => panels::connections::brand_mark_sized(app, 20.0, k),
+        "mail" => icons::coin(k, &panels::icons::MAIL, 28.0),
+        "widget" => icons::coin(k, &icons::LAYOUT_DASHBOARD, 28.0),
+        app => panels::connections::brands::coin(app, 28.0, k),
     };
     let mark = match connector_widget::team_icon(&card.kind, k) {
         Some(team) => row().center_y().gap(3.0).child(mark).child(team),

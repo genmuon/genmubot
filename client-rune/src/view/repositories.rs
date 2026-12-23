@@ -287,7 +287,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
                         .disabled(off)
                         .gap(8.0)
                         .center_y()
-                        .child(rune::icon(&icons::GITHUB, 14.0).color(k.c.icon_base))
+                        .child(icons::coin(k, &icons::GITHUB, 22.0))
                         .child(
                             text(repo.clone())
                                 .font(font(k, 13.0, 400.0))

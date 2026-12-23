@@ -517,14 +517,14 @@ pub(super) fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: 
     ];
     let key =
         |name: &str, label: &str, glyph, on: bool, action: Box<dyn Fn(&mut rune::TextEdit)>| {
-            let button = crate::view::icon_key::icon_key(
+            crate::view::icon_key::icon_key(
                 format!("mail-format-{name}"),
                 tr(label),
                 glyph,
                 28.0,
                 k,
                 if on {
-                    crate::view::icon_key::Look::secondary()
+                    crate::view::icon_key::Look::on()
                 } else {
                     crate::view::icon_key::Look::default()
                 }
@@ -536,12 +536,7 @@ pub(super) fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: 
                     }
                 }),
             )
-            .shrink();
-            if on {
-                button
-            } else {
-                button.fill(rune::Color::TRANSPARENT)
-            }
+            .shrink()
         };
     let mut bar = row().key("mail-format").gap(1.0).center_y();
     for (name, label, glyph, mark) in marks {
@@ -636,6 +631,7 @@ pub(super) fn foot_row(
             let label = rune::text::measure(&words, &[], font, None).0;
             label + 16.0 + 6.0 + 2.0 * 12.0 <= available
         };
+        let closed = (!active).then(|| crate::view::icons::coin(k, glyph, icon_width));
         let button = crate::theme::Button::new(tr(aloud))
             .variant(if active {
                 ButtonVariant::Submit
@@ -664,8 +660,8 @@ pub(super) fn foot_row(
                     .key(format!("{key}-label"))
                     .center_y()
                     .child(
-                        rune::icon(glyph, 16.0)
-                            .color(color)
+                        closed
+                            .unwrap_or_else(|| rune::icon(glyph, 16.0).color(color))
                             .key(format!("{key}-glyph"))
                             .motion(motion)
                             .a11y_hidden(),
@@ -679,7 +675,14 @@ pub(super) fn foot_row(
         let button = if open {
             button.grow(1.0).max_w(190.0)
         } else {
-            button.px(0.0).w(icon_width)
+            let button = button.px(0.0).w(icon_width);
+            if active {
+                button
+            } else {
+                button
+                    .fill(rune::Color::TRANSPARENT)
+                    .hover(rune::Color::TRANSPARENT)
+            }
         };
         let button = if let Some(tip) = help {
             button.help(tip)

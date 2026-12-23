@@ -144,7 +144,7 @@ pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
             let label_w = rune::text::measure(&label, &[], font(k, 12.0, 600.0), None)
                 .0
                 .ceil();
-            let show_active_label = chosen && (label_w + 152.0 <= width);
+            let show_active_label = chosen && (label_w + 160.0 <= width);
             let tab = tabs::held(strip, key, false, choose, |choose| {
                 tabs::tab(
                     k,
@@ -1486,7 +1486,7 @@ fn limit_list_with(
         };
         let mut mark = row().gap(6.0).center_y().min_w(0.0);
         if let Some(provider) = group["provider"].as_str() {
-            mark = mark.child(super::providers::provider_mark(provider, k).a11y_hidden());
+            mark = mark.child(super::providers::brands::coin(provider, 22.0, k));
         }
         let heading = mark.child(
             text(&title)

@@ -38,6 +38,7 @@ pub(super) fn source(s: &State) -> (Option<&Value>, Option<String>) {
     (limits_board(s), None)
 }
 
+/// The least of what is left as a ring, or the chart on its round key.
 pub(in crate::view) fn widget_mark(s: &State, k: &Kit, size: f32) -> El {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let (Some(board), _) = source(s)
@@ -45,13 +46,11 @@ pub(in crate::view) fn widget_mark(s: &State, k: &Kit, size: f32) -> El {
             .into_iter()
             .min_by_key(|ring| ring.left)
     {
-        return crate::desktop::edge::ring_mark(k, &ring, size);
+        return crate::desktop::edge::ring_mark(k, &ring, (size * 0.84).round());
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = s;
-    rune::icon(&icons::CHART_COLUMN, size)
-        .color(k.c.icon_base)
-        .group_color(k.c.text_accent)
+    icons::coin(k, &icons::CHART_COLUMN, size)
 }
 
 pub(in crate::view) fn widget_rows(s: &State) -> Vec<(String, String, String)> {

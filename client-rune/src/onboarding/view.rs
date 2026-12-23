@@ -494,7 +494,11 @@ pub(super) fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Color::TRANSPARENT
         })
         .hover(crate::theme::hover_fill(k))
-        .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.icon_base))
+        .child(crate::view::icons::coin(
+            k,
+            &crate::view::icons::GLOBE,
+            28.0,
+        ))
         .child(
             text(shown)
                 .font(crate::theme::font(k, 15.0, 500.0))
@@ -771,7 +775,7 @@ impl ChoiceDetail {
 }
 
 fn mark_spacing(compact: bool) -> (f32, f32) {
-    if compact { (14.0, 4.0) } else { (16.0, 8.0) }
+    if compact { (16.0, 1.0) } else { (20.0, 3.0) }
 }
 
 const MODEL_TILE: f32 = 28.0;
@@ -822,7 +826,7 @@ fn subscription_marks(k: &Kit, o: &Onboarding, compact: bool) -> ChoiceDetail {
             continue;
         };
         names.push(item["name"].as_str().unwrap_or(id));
-        let mark = crate::view::panels::providers::provider_mark_at(id, k, size);
+        let mark = crate::view::panels::providers::brands::coin(id, size, k);
         marks = marks.child(mark.key(format!("onboarding-mark-{id}")));
     }
     ChoiceDetail {
@@ -854,10 +858,9 @@ pub(super) fn choice_card(
         .or(below.as_ref())
         .map_or_else(|| name.clone(), |line| format!("{name}, {line}"));
     let (ink, muted, glyph) = (k.c.text_base, k.c.text_muted, k.c.icon_base);
-    let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
-    let tile = if server { 36.0 } else { MODEL_TILE };
+    let coin = crate::view::icons::coin(k, mark, if server { 36.0 } else { MODEL_TILE });
     let choice = crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
@@ -868,14 +871,7 @@ pub(super) fn choice_card(
                 .min_w(0.0)
                 .gap(if compact { 6.0 } else { 12.0 })
                 .center_y()
-                .child(
-                    el().size(tile, tile)
-                        .radius(crate::theme::radius::MD)
-                        .fill(wash)
-                        .center()
-                        .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(glyph))
-                        .a11y_hidden(),
-                )
+                .child(coin)
                 .child(
                     col()
                         .grow(1.0)
@@ -912,8 +908,8 @@ pub(super) fn choice_card(
 
 fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {
     use crate::theme;
+    use crate::view;
     use crate::view::field::{field, field_error};
-    use crate::view::{self, panels::provider_mark};
 
     const SELECT: &str = "onboarding-vendor";
     let o = &s.onboarding;
@@ -927,9 +923,9 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     let custom_allowed = crate::capabilities::node_custom_vendors(s);
     let mark = |id: &str| {
         if id == "custom" {
-            icon(&view::icons::GLOBE, 16.0).color(k.c.icon_base)
+            view::icons::coin(k, &view::icons::GLOBE, 22.0)
         } else {
-            provider_mark(id, k)
+            view::panels::providers::brands::coin(id, 22.0, k)
         }
     };
     let open = !busy && view::select_open(s, SELECT);
@@ -1168,14 +1164,7 @@ fn model_row(
         .min_h(52.0)
         .px(12.0)
         .gap(12.0)
-        .child(
-            el().size(32.0, 32.0)
-                .radius(crate::theme::radius::SM)
-                .fill(crate::theme::tint(k))
-                .center()
-                .child(crate::view::panels::provider_mark(&id, k))
-                .a11y_hidden(),
-        )
+        .child(crate::view::panels::providers::brands::coin(&id, 32.0, k))
         .child(labels.grow(1.0).min_w(0.0))
         .children(
             (selected && id != "opencode")

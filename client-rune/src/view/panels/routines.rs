@@ -894,9 +894,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             .to_owned();
         let avatar_el = match bot {
             Some(b) => crate::art::avatar(s, b, 20.0, k.dark),
-            None => icon(&super::icons::BOT, 16.0)
-                .color(k.c.icon_base)
-                .a11y_hidden(),
+            None => crate::view::icons::coin(k, &super::icons::BOT, 22.0),
         };
         col()
             .w_full()

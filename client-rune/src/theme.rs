@@ -717,6 +717,94 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     layers
 }
 
+/// The round key an app's or a model maker's mark stands on: a domed disc set in a shallow ring.
+/// The ring is sunk into the page and catches light along its lower lip; the disc rises out of
+/// it, lit from above.
+pub fn coin(k: &Kit, size: f32, mark: El) -> El {
+    coin_on(k, size, None, mark)
+}
+
+/// How wide the disc of a coin is inside its ring.
+pub fn coin_disc(size: f32) -> f32 {
+    size - 2.0 * (size * 0.075).round().max(2.0)
+}
+
+/// How large a glyph is drawn on a coin: 12 at 22, 13 at 24, 15 at 28, 17 at 32, 20 at 40.
+pub fn coin_glyph(size: f32) -> f32 {
+    (size * 0.46 + 2.0).round()
+}
+
+/// [`coin`] with a disc of the mark's own ground, in dark too.
+pub fn coin_on(k: &Kit, size: f32, ground: Option<Color>, mark: El) -> El {
+    let ink = cast(k);
+    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
+        y,
+        blur,
+        spread,
+        color,
+        inset,
+        ..Default::default()
+    };
+    let face = face_fill(k).alpha(1.0);
+    let (seat, faces, lip, cast, light) = if k.dark {
+        (
+            Color::BLACK.alpha(0.30),
+            [
+                mix_srgb(face, Color::WHITE, 0.15),
+                mix_srgb(face, Color::BLACK, 0.12),
+            ],
+            [
+                sh(1.0, 1.5, 0.0, Color::BLACK.alpha(0.40), true),
+                sh(0.75, 0.0, 0.0, Color::WHITE.alpha(0.12), false),
+            ],
+            [
+                sh(0.0, 0.0, 0.5, Color::BLACK.alpha(0.45), false),
+                sh(1.5, 2.5, 0.0, Color::BLACK.alpha(0.50), false),
+            ],
+            [
+                sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.20), true),
+                sh(-1.0, 1.0, 0.0, Color::BLACK.alpha(0.28), true),
+            ],
+        )
+    } else {
+        (
+            ink.alpha(0.055),
+            [Color::WHITE, mix_srgb(face, ink, 0.07)],
+            [
+                sh(0.75, 1.5, 0.0, ink.alpha(0.14), true),
+                sh(0.75, 0.0, 0.0, Color::WHITE.alpha(0.90), false),
+            ],
+            [
+                sh(0.0, 0.0, 0.5, ink.alpha(0.12), false),
+                sh(1.5, 2.5, 0.0, ink.alpha(0.20), false),
+            ],
+            [
+                sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.55), true),
+                sh(-1.0, 1.5, 0.0, ink.alpha(0.12), true),
+            ],
+        )
+    };
+    let [top, foot] = ground.map_or(faces, |ground| [ground, mix_srgb(ground, ink, 0.07)]);
+    let disc = coin_disc(size);
+    let round = |e: El, size: f32| e.size(size, size).radius(radius::PILL);
+    // The light lies over the mark, which may cover the whole disc.
+    let dome = light
+        .into_iter()
+        .fold(round(el().absolute(0.0, 0.0), disc), El::box_shadow);
+    let raised = cast
+        .into_iter()
+        .fold(round(el(), disc), El::box_shadow)
+        .linear_gradient(std::f32::consts::PI, [(0.0, top), (1.0, foot)])
+        .center()
+        .child(mark)
+        .child(dome);
+    lip.into_iter()
+        .chain(contrast_edge(k, k.c.border_base))
+        .fold(round(el(), size).fill(seat).center(), El::box_shadow)
+        .child(raised)
+        .a11y_hidden()
+}
+
 const DANGER_GHOST_FILL: f32 = 0.12;
 const DANGER_GHOST_HOVER: f32 = 0.16;
 

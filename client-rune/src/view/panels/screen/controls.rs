@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::State;
 use crate::view::confirm_dialog::{self, Confirm};
-use crate::view::icon_key::{Look, round_icon_key};
+use crate::view::icon_key::{Look, icon_key};
 use crate::view::menu::Menu;
 use crate::view::{hung_menu, icons, select_open, toggle_select};
 use genmubot_client_core::i18n::t;
@@ -304,7 +304,7 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
             },
         ));
         bar = bar
-            .child(round_icon_key(
+            .child(icon_key(
                 "screen-zoom-out",
                 tr("缩小视图"),
                 &icons::MINUS,
@@ -315,7 +315,7 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
                     super::set_zoom(s, (s.screen.zoom - 0.25).max(1.0));
                 },
             ))
-            .child(round_icon_key(
+            .child(icon_key(
                 "screen-zoom-in",
                 tr("放大视图"),
                 &icons::PLUS,
@@ -326,7 +326,7 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
                     super::set_zoom(s, (s.screen.zoom + 0.25).min(3.0));
                 },
             ))
-            .child(round_icon_key(
+            .child(icon_key(
                 "screen-zoom-fit",
                 tr("适应"),
                 &icons::MAXIMIZE2,

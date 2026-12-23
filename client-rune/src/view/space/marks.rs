@@ -35,9 +35,10 @@ impl Mark {
         mark.a11y_hidden()
     }
 
-    /// Whether it carries its own colour, so nothing behind it has to set it off.
-    pub(crate) fn coloured(self) -> bool {
-        self.ink.is_some()
+    /// The mark on its round key.
+    pub(crate) fn coin(self, size: f32, k: &Kit) -> El {
+        let glyph = (size * 0.56).round();
+        crate::theme::coin(k, size, self.el(glyph, k))
     }
 }
 
@@ -214,7 +215,6 @@ mod tests {
         ] {
             assert_eq!(mark(kind, name).ink, Some(ink), "{name}");
         }
-        assert!(!mark("trash", "回收站").coloured());
         // Every drawing parses to something visible.
         for icon in [
             &SHEET, &FOLDER, &LINES, &GRID, &PDF, &W, &X, &P, &PICTURE, &NOTE, &PLAY, &ZIP, &CODE,

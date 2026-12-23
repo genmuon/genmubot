@@ -295,14 +295,14 @@ fn chat_tools(
             format!("{label}, {context}, {title}")
         };
         Some(
-            super::icon_key::round_icon_key(
+            super::icon_key::icon_key(
                 "chat-side-toggle",
                 label,
                 &icons::PANEL_RIGHT,
                 key_size,
                 k,
                 if open {
-                    super::icon_key::Look::accent()
+                    super::icon_key::Look::on()
                 } else {
                     super::icon_key::Look::default()
                 },
@@ -392,7 +392,7 @@ fn chat_tools(
     if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
         keys.push(
-            round_icon_button(
+            icon_button(
                 MORE_MENU,
                 tr("更多操作"),
                 &icons::DOTS,
@@ -493,7 +493,7 @@ fn chat_tools(
         .child(if help {
             help_back(k, 36.0)
         } else {
-            round_icon_button(
+            icon_button(
                 "back-bots",
                 tr(if room {
                     "返回协作列表"
@@ -518,7 +518,7 @@ fn chat_tools(
 }
 
 fn help_back(k: &Kit, size: f32) -> El {
-    round_icon_button(
+    icon_button(
         "help-back",
         tr("返回"),
         &icons::ARROW_LEFT,
@@ -989,7 +989,7 @@ pub(super) fn chat(
                 .pin(Some(0.0), None, Some(0.0), Some(8.0))
                 .justify_center()
                 .child(crate::theme::surface(
-                    round_icon_button_tx(
+                    icon_button_tx(
                         "chat-latest",
                         tr("回到最新"),
                         &icons::CHEVRON_DOWN,

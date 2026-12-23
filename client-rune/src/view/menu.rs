@@ -10,6 +10,8 @@ use crate::theme::font;
 
 const PAD: f32 = 4.0;
 pub(super) const ROW: f32 = 28.0;
+/// The round key an item's icon stands on.
+pub(super) const LEAD: f32 = 22.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
 pub(super) const SHEET_ROW: f32 = 48.0;
 /// A row whose detail stands beside its label, or under it when one line cannot hold both.
@@ -284,15 +286,16 @@ impl<S: 'static> Menu<S> {
                     let w = detail.as_deref().map_or(w, |detail| {
                         w + 8.0 + rune::text::measure(detail, &[], small, None).0
                     });
-                    let glyphs = [
-                        icon.is_some() || lead.is_some(),
-                        trailing.is_some(),
-                        *checked == Some(true),
-                    ]
-                    .into_iter()
-                    .filter(|on| *on)
-                    .count() as f32;
-                    widest = widest.max(w + 16.0 + glyphs * 24.0);
+                    let lead = if icon.is_some() || lead.is_some() {
+                        LEAD + 8.0
+                    } else {
+                        0.0
+                    };
+                    let glyphs = [trailing.is_some(), *checked == Some(true)]
+                        .into_iter()
+                        .filter(|on| *on)
+                        .count() as f32;
+                    widest = widest.max(w + 16.0 + lead + glyphs * 24.0);
                     height += item_height(self.row, detail, stacks(k, self.cap, caption, detail));
                 }
                 Entry::Sep => height += SEP,
@@ -360,11 +363,8 @@ impl<S: 'static> Menu<S> {
                         detail,
                         stacked,
                         lead.map(|lead| *lead).or(icon.map(|g| {
-                            if disabled {
-                                rune::icon(g, 16.0).color(ink)
-                            } else {
-                                super::icons::hover_glyph(g, 16.0, 1.8, [glyph_ink, over], false)
-                            }
+                            let rest = if disabled { ink } else { glyph_ink };
+                            super::icons::coin_in(k, g, LEAD, [rest, over], false)
                         })),
                         trailing.map(glyph),
                         danger,

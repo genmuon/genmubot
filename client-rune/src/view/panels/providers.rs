@@ -99,8 +99,7 @@ impl State {
     }
 }
 
-pub(super) mod brands;
-pub(crate) use brands::mark as provider_mark;
+pub(crate) mod brands;
 pub(crate) use brands::mark_at as provider_mark_at;
 mod choices;
 mod vendor;
@@ -1014,7 +1013,7 @@ fn list_row(
             s.edits.insert("providers-open".into(), TextEdit::new(&pid));
             tx.instant();
         })
-        .child(brands::mark_at(id, k, 20.0))
+        .child(brands::coin(id, 28.0, k))
         .child(copy)
         .child(
             rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
@@ -1039,7 +1038,7 @@ fn head(
         .min_w(116.0)
         .gap(10.0)
         .center_y()
-        .child(brands::mark_at(mark, k, 20.0))
+        .child(brands::coin(mark, 28.0, k))
         .child(
             row()
                 .grow(1.0)

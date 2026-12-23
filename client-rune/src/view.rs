@@ -1485,14 +1485,7 @@ pub fn empty_state(s: &State, k: &Kit, glyph: &'static rune::Icon, title: &str, 
         .radius(crate::theme::radius::MD)
         .fill(crate::theme::well_fill(k))
         .box_shadow(crate::theme::well_shade(k))
-        .child(
-            crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
-                .size(32.0, 32.0)
-                .radius(crate::theme::radius::MD)
-                .center()
-                .child(rune::icon(glyph, 24.0).color(k.c.icon_base))
-                .a11y_hidden(),
-        )
+        .child(icons::coin(k, glyph, 40.0))
         .child(
             text(title.to_owned())
                 .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
@@ -1625,7 +1618,7 @@ pub fn nav_row(
     let glyph_ink = if current { ink } else { k.c.icon_base };
     let over = icons::action_hover_ink(k, ink);
     let over = if over == ink { k.c.text_weak } else { over };
-    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [glyph_ink, over], current).instant_changes();
+    let symbol = icons::coin_in(k, glyph, 22.0, [glyph_ink, over], current).instant_changes();
     let entry = row()
         .key(key)
         .label(title)
@@ -2547,26 +2540,7 @@ pub fn icon_button(
     )
 }
 
-fn round_icon_button(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    glyph: &'static rune::Icon,
-    size: f32,
-    k: &Kit,
-    action: impl Fn(&mut State) + 'static,
-) -> El {
-    icon_key::round_icon_key(
-        key,
-        label,
-        glyph,
-        size,
-        k,
-        icon_key::Look::default(),
-        action,
-    )
-}
-
-fn round_icon_button_tx(
+fn icon_button_tx(
     key: impl Into<String>,
     label: impl Into<String>,
     glyph: &'static rune::Icon,
@@ -2574,7 +2548,7 @@ fn round_icon_button_tx(
     k: &Kit,
     action: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
-    icon_key::round_icon_key_tx(
+    icon_key::icon_key_tx(
         key,
         label,
         glyph,
