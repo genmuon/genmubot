@@ -88,7 +88,7 @@ A node's JSON is `{"t": type, "p": {props}, "c": [children]}`; an event prop is 
 | select | `select({value, options, change, key})` | options: `["a"]` or `[{value, label}]` | Dropdown |
 | toggle | `toggle({label, value, change, key})` | | Switch |
 | check | `check({label, value, change, key})` | | Checklist row: a checkmark and text; checked items fade and are struck through |
-| slider | `slider({label, value, min, max, step, change, key})` | label is shown beside it | Slider |
+| slider | `slider({label, value, min, max, step, change, key})` | label is shown above it, with the value at the right end | Slider |
 | tabs | `tabs({value, options, change, key})` | options as in select | A row of segmented tabs, the selected one darker; change receives the selected value |
 | bars | `bars([numbers...], [labels...], {height})` | height in points, from 48 to 220. With as many labels as numbers, each label sits under its bar; otherwise they are spread evenly from left to right | Bar chart with rounded bars, starting at 0 (negative values go down), the last bar darker |
 | line | `line([numbers...], [labels...], {height})` or `line([[numbers...], [numbers...]], [labels...], {height})` | height in points, from 48 to 220. Labels are spread evenly from left to right; at most four lines | Line chart, vertical range from the minimum to the maximum. A single line has a light fill below it; several lines share one vertical range and use accent, success, warning and danger in turn; write the legend with colored pairs |
