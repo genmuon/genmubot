@@ -183,8 +183,10 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                         .help_when_truncated(&assignment),
                 );
             if let Some(idx) = i.checked_sub(1) {
-                node.role("button")
-                    .label(format!("{name} · {assignment}"))
+                keeps_typing(node, crate::view::quota::PHONE)
+                    .focus_return("coord-back")
+                    .role("button")
+                    .label(format!("{name}, {assignment}"))
                     .focusable(true)
                     .focus_halo(k, radius::MD)
                     .radius(radius::MD)

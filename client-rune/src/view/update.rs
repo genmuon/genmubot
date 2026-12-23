@@ -415,7 +415,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                         s.update_command = Some(command);
                     }
                 })
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("desktop-update-action"),
         );
     }
@@ -451,7 +451,7 @@ pub(super) fn close_news(s: &mut State) -> bool {
 }
 
 fn history_line(k: &Kit, words: String) -> El {
-    let prefix = "· ";
+    let prefix = "• ";
     let line_text = format!("{prefix}{words}");
     let mut copy = text(line_text)
         .font(font(k, 12.0, 400.0).lh(line(k, 18.5)))
@@ -549,7 +549,7 @@ fn news_section_heading_style(k: &Kit) -> rune::TextStyle {
     font(k, 13.0, 600.0).lh(line(k, 18.0))
 }
 
-fn news_item(k: &Kit, words: String, bullet_color: rune::Color) -> El {
+fn news_item(k: &Kit, words: String) -> El {
     let body_style = news_body_style(k);
     let mut copy = text(words.clone())
         .font(body_style)
@@ -571,27 +571,19 @@ fn news_item(k: &Kit, words: String, bullet_color: rune::Color) -> El {
         .child(
             text("•")
                 .font(font(k, 13.0, 600.0).lh(line(k, 21.0)))
-                .color(bullet_color)
+                .color(k.c.text_muted)
                 .a11y_hidden(),
         )
         .child(copy)
 }
 
-fn news_section(
-    k: &Kit,
-    key: &'static str,
-    icon: &'static rune::Icon,
-    title: String,
-    accent: rune::Color,
-    items: &[String],
-) -> El {
+fn news_section(k: &Kit, key: &'static str, title: String, items: &[String]) -> El {
     let header = row()
         .w_full()
         .px(NEWS_SECTION_PAD_X)
         .py(NEWS_SECTION_HEAD_PAD_Y)
         .gap(7.0)
         .center_y()
-        .child(rune::icon(icon, 14.0).color(accent).a11y_hidden())
         .child(
             text(title)
                 .role("heading")
@@ -603,12 +595,7 @@ fn news_section(
         .px(NEWS_SECTION_PAD_X)
         .py(NEWS_SECTION_BODY_PAD_Y)
         .gap(NEWS_SECTION_ITEM_GAP)
-        .children(
-            items
-                .iter()
-                .cloned()
-                .map(|words| news_item(k, words, accent)),
-        );
+        .children(items.iter().cloned().map(|words| news_item(k, words)));
     crate::theme::card(k)
         .key(key)
         .child(header)
@@ -687,7 +674,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     });
     let summary = release_summary(version, language);
     let subtitle = match (date, summary) {
-        (Some(day), Some(sum)) => Some(format!("{day} · {sum}")),
+        (Some(day), Some(sum)) => Some(format!("{day}\u{2003}{sum}")),
         (Some(day), None) => Some(day),
         (None, Some(sum)) => Some(sum),
         (None, None) => None,
@@ -724,9 +711,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         sections.push(news_section(
             k,
             "release-notes-section-features",
-            &super::icons::SPARKLES,
             tr("新功能"),
-            k.c.text_accent,
             &grouped.features,
         ));
     }
@@ -734,9 +719,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         sections.push(news_section(
             k,
             "release-notes-section-improvements",
-            &super::icons::ZAP,
             tr("优化"),
-            crate::theme::status(k.dark, crate::theme::Kind::Info).fill,
             &grouped.improvements,
         ));
     }
@@ -777,7 +760,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
                 .key("release-notes-history"),
         )
         .child(
-            crate::theme::Button::new(tr("知道了"))
+            crate::theme::Button::new(tr("关闭"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut State| {

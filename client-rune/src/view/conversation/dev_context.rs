@@ -202,7 +202,7 @@ impl DevContextMeter {
                 let used_s = format_context_tokens(self.used_tokens);
                 let max_s = format_context_tokens(max);
                 match self.pct {
-                    Some(pct) => format!("{used_s} / {max_s} · {pct}%"),
+                    Some(pct) => format!("{used_s} / {max_s}\u{2003}{pct}%"),
                     None => format!("{used_s} / {max_s}"),
                 }
             }
@@ -410,6 +410,8 @@ pub(super) fn dev_context_pills(
             .a11y_hidden()
     };
     let name_font = font(k, 12.0, 500.0);
+    // Like the side panel's tabs, the repository and the ring leave the message box the keyboard.
+    let typing = typing(s, super::quota::PHONE);
 
     // The repository: its glyph and short name; the branch, worktree and node on hover.
     if chips && (ctx.repo.is_some() || ctx.branch.is_some()) {
@@ -436,7 +438,7 @@ pub(super) fn dev_context_pills(
         if let Some((node, true)) = ctx.node {
             about.push(tr(node));
         }
-        let about = about.join(" · ");
+        let about = about.join(", ");
         let open = super::chat_side::shows(s, crate::model::ChatSideTab::Changes);
         let chip = capsule_chip(k, "dev-capsule-repo", Some(about.clone()))
             // The tooltip would cover the tab it opened.
@@ -454,6 +456,7 @@ pub(super) fn dev_context_pills(
                     .max_w(120.0)
                     .truncate(),
             );
+        let chip = chip.preserve_focus_on_press(typing);
         pills.push(chip.on_press(|s: &mut State| {
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
         }));
@@ -493,7 +496,7 @@ pub(super) fn dev_context_pills(
     // Where it runs earns a chip only while that computer is offline.
     if let (true, Some((node_name, false))) = (chips, ctx.node) {
         let label = tr(node_name);
-        let offline_label = genmubot_client_core::i18n::t("{0} · 不在线", &[&label]);
+        let offline_label = format!("{label}\u{2003}{}", tr("不在线"));
         let readiness = bot.and_then(crate::model::development_readiness_for);
         let clickable = !s.chat_only() || readiness.is_some();
         let mut chip = capsule_chip(
@@ -562,6 +565,7 @@ pub(super) fn dev_context_pills(
             })
             .px(5.0)
             .gap(4.0)
+            .preserve_focus_on_press(typing)
             .child(context_ring(share, ink, k));
         if let (Some(pct), false) = (meter.pct, tone == ContextTone::Normal) {
             chip = chip.child(

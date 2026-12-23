@@ -277,7 +277,7 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         "continuation": true
     }))
     .unwrap();
-    assert_eq!(normal.label(), "128k / 200k · 64%");
+    assert_eq!(normal.label(), "128k / 200k\u{2003}64%");
     assert_eq!(normal.tone(), ContextTone::Normal);
 
     let warn = DevContextMeter::parse(&json!({
@@ -1577,6 +1577,42 @@ fn window_key_global_shortcuts_cover_search_new_thread_cycle_and_bot_switch() {
 }
 
 #[test]
+fn only_a_pointer_on_a_computer_hands_the_keyboard_to_the_next_chat() {
+    use super::composer::by_pointer;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
+
+    let mut rt = Runtime::new(
+        State::default(),
+        |_, _| {
+            row().key("row").size(40.0, 40.0).focusable(true).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    let (computer, phone) = (by_pointer(tx, false), by_pointer(tx, true));
+                    s.status = format!("computer {computer}, phone {phone}");
+                },
+            )
+        },
+        (40.0, 40.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("row").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.status, "computer true, phone false");
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.status, "computer false, phone false");
+
+    let mut s = State::default();
+    s.composer.focused = true;
+    assert!(typing(&s, false) && !typing(&s, true));
+}
+
+#[test]
 fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
     use crate::model::{PendingSend, QueuedMessage, SendOrigin};
     use rune::{Env, Runtime};
@@ -1629,7 +1665,7 @@ fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        let expected = format!("{} · {label}", tr("正在发送"));
+        let expected = format!("{}\u{2003}{label}", tr("正在发送"));
         assert!(
             rt.elements()
                 .iter()

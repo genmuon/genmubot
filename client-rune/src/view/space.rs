@@ -10,6 +10,7 @@ pub(crate) mod page;
 pub(crate) mod scenes;
 pub(crate) mod sheet;
 
+use super::conversation::goes_on_typing;
 use super::*;
 use crate::model::segment as query;
 pub(crate) use genmubot_client_core::live::Link;
@@ -1734,13 +1735,13 @@ fn place_name(s: &State, path: &str) -> String {
         .into_iter()
         .map(|(_, name)| name)
         .collect::<Vec<_>>()
-        .join(" / ")
+        .join(" › ")
 }
 
 pub(crate) fn title(item: &Value) -> String {
     // A file's history names the file after the word, so a long name is what gets cut.
     if item["kind"] == "history" && item["of"].is_object() {
-        return genmubot_client_core::i18n::t("历史 · {0}", &[&title(&item["of"])]);
+        return format!("{}\u{2003}{}", tr("历史"), title(&item["of"]));
     }
     let name = item["name"].as_str().unwrap_or_default();
     if item["fixed"] == true {
@@ -2015,6 +2016,10 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 k,
                 toggle_search,
             )
+            // Closing the search takes its field away, and the key takes the focus from it.
+            .preserve_focus_on_press(
+                !super::quota::PHONE && space.search.as_ref().is_none_or(|edit| !edit.focused),
+            )
         }))
         .children(writable.then(|| {
             s.motion.mark_mounted_anchor(ADD);
@@ -2229,7 +2234,7 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
         None => tr("资料空间"),
     };
     let crumb = |key: &str, label: String, shown: El| {
-        row()
+        goes_on_typing(s, row())
             .key(key)
             .role("button")
             .label(label)
@@ -2464,7 +2469,7 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
                 .into_iter()
                 .map(|(_, name)| name)
                 .collect::<Vec<_>>()
-                .join(" / ");
+                .join(" › ");
             push(path.clone(), label);
         }
     }
@@ -2482,7 +2487,7 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
             .into_iter()
             .map(|(_, name)| name)
             .collect::<Vec<_>>()
-            .join(" / ");
+            .join(" › ");
         push(path, label);
     }
     out
@@ -2509,7 +2514,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                         s.space.batch_moving = false;
                         s.space.batch_confirm_delete = false;
                     })
-                    .build(k)
+                    .build_beside_chat(s, k)
                     .key("space-select-toggle"),
             );
     }
@@ -2575,7 +2580,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                                 }
                             }
                         })
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("space-select-all"),
                     )
                     .child(
@@ -2583,7 +2588,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                             .control_size(rune_kit::ControlSize::Small)
                             .variant(rune_kit::ButtonVariant::Ghost)
                             .on_press(|s: &mut State| s.space.exit_selection())
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-select-done"),
                     ),
             )
@@ -2601,7 +2606,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                                 s.space.batch_confirm_delete = false;
                                 s.space.batch_moving = !s.space.batch_moving;
                             })
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-batch-move")
                     }))
                     .child(
@@ -2613,7 +2618,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                                 s.space.batch_moving = false;
                                 s.space.batch_confirm_delete = !s.space.batch_confirm_delete;
                             })
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-batch-delete"),
                     ),
             ),
@@ -2647,7 +2652,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                             .control_size(rune_kit::ControlSize::Small)
                             .variant(rune_kit::ButtonVariant::Ghost)
                             .on_press(|s: &mut State| s.space.batch_moving = false)
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-batch-move-cancel"),
                     ),
             );
@@ -2662,6 +2667,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
             for (dest, label) in destinations {
                 let target = dest.clone();
                 let item = pressable(
+                    s,
                     k,
                     row()
                         .key(format!("space-batch-move-to-{dest}"))
@@ -2745,7 +2751,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                             .control_size(rune_kit::ControlSize::Small)
                             .variant(rune_kit::ButtonVariant::Ghost)
                             .on_press(|s: &mut State| s.space.batch_confirm_delete = false)
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-batch-delete-cancel"),
                     )
                     .child(
@@ -2774,7 +2780,7 @@ fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'
                                     s.dispatch(action);
                                 }
                             })
-                            .build(k)
+                            .build_beside_chat(s, k)
                             .key("space-batch-delete-confirm"),
                     ),
             );
@@ -2802,7 +2808,7 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
                         .on_press(move |s: &mut State| {
                             s.space.remove_listing(&path);
                         })
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("space-retry")
                         .self_start(),
                 );
@@ -2877,8 +2883,8 @@ fn listed(_: &Kit, rows: Vec<El>) -> El {
 }
 
 /// A list row's states, as a Bot row has them (`list_row::pressable`).
-fn pressable(k: &Kit, line: El) -> El {
-    super::list_row::states(k, line.px(8.0), false)
+fn pressable(s: &State, k: &Kit, line: El) -> El {
+    goes_on_typing(s, super::list_row::states(k, line.px(8.0), false))
 }
 
 /// A row's mark where a Bot row has its avatar: a coloured one at the avatar's size, a plain
@@ -2915,7 +2921,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" · ");
+    .join("\u{2003}");
     if s.space.selecting {
         let checked = actions && s.space.selected_paths.contains(&path);
         let lead = if actions {
@@ -2943,7 +2949,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
         let toggle_path = path.clone();
         return super::list_row::states(
             k,
-            row_el
+            goes_on_typing(s, row_el)
                 .px(8.0)
                 .role("checkbox")
                 .checked(checked)
@@ -2991,6 +2997,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     });
     let target = item.clone();
     let mut line = pressable(
+        s,
         k,
         list_row(
             k,
@@ -3455,7 +3462,7 @@ fn rename(s: &State, k: &Kit, path: &str) -> El {
                 .control_size(rune_kit::ControlSize::Small)
                 .disabled(!s.ready || s.space.busy() || s.space.name.text.trim().is_empty())
                 .on_press(save)
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("space-rename-save"),
         )
 }
@@ -3604,11 +3611,12 @@ fn search(s: &State, k: &Kit, edit: &TextEdit) -> El {
                         .as_str()
                         .map_or_else(|| place_name(s, path), str::to_owned);
                     let name = match item["bot"].as_str() {
-                        Some(bot) => format!("{bot} · {}", title(item)),
+                        Some(bot) => format!("{bot}\u{2003}{}", title(item)),
                         None => title(item),
                     };
                     let target = item.clone();
                     pressable(
+                        s,
                         k,
                         list_row(
                             k,
@@ -3666,7 +3674,7 @@ fn moving(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
                         .control_size(rune_kit::ControlSize::Small)
                         .variant(rune_kit::ButtonVariant::Ghost)
                         .on_press(|s: &mut State| s.space.moving = None)
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("space-move-cancel"),
                 )
                 .child(
@@ -3683,7 +3691,7 @@ fn moving(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
                                 s.dispatch(action);
                             }
                         })
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("space-move-here"),
                 ),
         )
@@ -3727,7 +3735,7 @@ fn trash(s: &State, k: &Kit) -> El {
                                         s.dispatch(action);
                                     }
                                 })
-                                .build(k)
+                                .build_beside_chat(s, k)
                                 .key(format!("space-restore-{id}")),
                         )
                         .child(icon_button_off(
@@ -3838,7 +3846,7 @@ fn recent(s: &State, k: &Kit) -> El {
                 crate::theme::Button::new(tr("重试"))
                     .control_size(rune_kit::ControlSize::Small)
                     .on_press(|s: &mut State| s.space.recent = None)
-                    .build(k)
+                    .build_beside_chat(s, k)
                     .key("space-recent-retry")
                     .self_start(),
             ),
@@ -3863,7 +3871,7 @@ fn recent(s: &State, k: &Kit) -> El {
                     .flatten()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
-                    .join(" · ");
+                    .join("\u{2003}");
                     let mut menu_item = item.clone();
                     menu_item["edit"] = false.into();
                     let has_menu = (!phone && kind != "folder")
@@ -3922,7 +3930,8 @@ fn recent(s: &State, k: &Kit) -> El {
                         line = line.child(more);
                     }
                     let target = item.clone();
-                    let mut line = pressable(k, line).on_press(move |s: &mut State| go(s, &target));
+                    let mut line =
+                        pressable(s, k, line).on_press(move |s: &mut State| go(s, &target));
                     if has_menu {
                         line = line.on_secondary_press(move |s: &mut State, at, _| {
                             open_menu(s, &menu_item, Some(at))
@@ -3961,6 +3970,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                         .a11y_hidden();
                     let look = (path.to_owned(), id.clone());
                     pressable(
+                        s,
                         k,
                         list_row(
                             k,
@@ -4035,7 +4045,7 @@ fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, Strin
             .variant(rune_kit::ButtonVariant::Submit)
             .disabled(off)
             .on_press(send(false))
-            .build(k)
+            .build_beside_chat(s, k)
             .key("space-version-back"),
     );
     if whole {
@@ -4048,7 +4058,7 @@ fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, Strin
                 .variant(rune_kit::ButtonVariant::Ghost)
                 .disabled(off)
                 .on_press(send(true))
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("space-version-undo"),
         );
     }
@@ -4137,7 +4147,7 @@ fn table_lines(text: &str) -> String {
                     (!shown.is_empty()).then(|| format!("{}: {shown}", field.name))
                 })
                 .collect::<Vec<_>>()
-                .join(" · ")
+                .join("\u{2003}")
         })
         .collect::<Vec<_>>()
         .join("\n")

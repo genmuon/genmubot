@@ -109,10 +109,10 @@ pub(in crate::view) fn widget_rows(s: &State) -> Vec<(String, String, String)> {
             let title = if label.is_empty() || label == provider {
                 provider
             } else {
-                format!("{provider} · {label}")
+                format!("{provider}\u{2003}{label}")
             };
             let detail = match &computer {
-                Some(name) if !reset.is_empty() => format!("{reset} · {name}"),
+                Some(name) if !reset.is_empty() => format!("{reset}\u{2003}{name}"),
                 Some(name) => name.clone(),
                 None => reset,
             };
@@ -151,7 +151,7 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
                     )
             })
             .on_press(|s| s.turn_edge_computer(1))
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-computer-next")
             .max_w(width * 0.60)
             .help(tr("切换")),

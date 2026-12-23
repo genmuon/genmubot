@@ -367,9 +367,8 @@ fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
         // The menu is still open, or just closed. A real navigation wins. What a menu of the
         // rail asks leaves the card where it is.
-        let asks = key == "main"
-            && s.panel.is_none()
-            && (island_dock::dialog_size(s).is_some() || mail::deleting(s));
+        let asks = s.panel.is_none()
+            && (island_dock::dialog_size(s).is_some() || mail::widget_question(s).is_some());
         return (asks || panel(s).is_none()) && s.popouts.observed_stage == s.stage.open;
     }
     let widget = Some(key).filter(|key| *key != "main");
@@ -463,6 +462,34 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         },
         _ => None,
     }
+}
+
+/// Keep a widget's modal on its source surface while an independent card is open.
+pub(super) fn widget_questions(
+    s: &State,
+    k: &rune_kit::Kit,
+    key: Option<&str>,
+    size: [f32; 2],
+    reduced: bool,
+) -> Vec<El> {
+    if !card_apart(s) {
+        return Vec::new();
+    }
+    let owner = |id| island_dock::menu_window(s, id);
+    if let Some((id, from_header)) = mail::widget_question(s) {
+        let source = if from_header { owner(id) } else { None };
+        return if source == key {
+            mail::confirm_layer(s, k, size, reduced)
+        } else {
+            Vec::new()
+        };
+    }
+    if island_dock::menu_widget(s).and_then(owner) == key {
+        return island_dock::popup(s, k, size[0], size[1])
+            .into_iter()
+            .collect();
+    }
+    Vec::new()
 }
 
 pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
@@ -927,6 +954,20 @@ fn escape(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// A question's window opens at one size. Large text, a long name or an error that comes later
+/// would push the keys out of it, so it grows with its words like the card in the app.
+pub(super) fn grow_to(s: &State, body: El, [w, h]: [f32; 2], need: f32) -> El {
+    let zoom = crate::theme::zoom(s);
+    // As tall as the words need, so its layout changes when they do.
+    let ruler = el().key("grows").absolute(0., 0.).size(0., need);
+    body.child(ruler.on_layout_tx(move |_: &mut State, _, tx| {
+        if need > h + 1.0 {
+            tx.resize_window_instant((w * zoom, need * zoom));
+        }
+        tx.live_only();
+    }))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let key = cx.window_key();
     let Some(host) = s.popouts.by_key(key) else {
@@ -957,7 +998,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if standalone_prompt {
         el().absolute(0., 0.)
     } else {
-        super::sheet_body(s, &k, page, w, w, false)
+        let body = super::sheet_body(s, &k, page, w, w, false);
+        if matches!(page, "bot-menu" | conversation::CLOSE_THREAD_PANEL) {
+            let (_, need, ..) = super::sheet_rect(s, &k, page, [1180., 800.], false);
+            grow_to(s, body, size, need)
+        } else {
+            body
+        }
     };
     let body = if s.popouts.child(key).is_some() {
         body.inert()
@@ -1062,6 +1109,29 @@ mod tests {
         rt.update(|s, _| setup(s));
         rt.frame(0.);
         rt
+    }
+
+    #[test]
+    fn bot_deletion_starts_on_cancel_not_on_the_file_toggle() {
+        let mut rt = runtime(|s| {
+            s.bots = vec![serde_json::json!({"id":"two","name":"Two"})];
+            crate::view::bot_menu::open(s, "two");
+            s.bot_menu.deleting = true;
+        });
+        let window = check(&mut rt, "bot-delete-cancel");
+        rt.with_window(&window, |w| {
+            w.window_focus(true);
+            w.frame(0.);
+            let focus = w.elements().into_iter().find(|e| e.focused);
+            assert_eq!(
+                focus.and_then(|e| e.key).as_deref(),
+                Some("bot-delete-cancel")
+            );
+            w.key(KeyEvent::from(Key::Text(" ".into())));
+            w.frame(0.);
+            assert!(!w.state.bot_menu.delete_files);
+        })
+        .unwrap();
     }
 
     fn native_close(rt: &mut Runtime<State>, key: &str) {
@@ -1542,6 +1612,54 @@ mod tests {
         assert!(rt.shared_window_keys().is_empty());
     }
 
+    /// Its keys and lists have the focus of their own window, whatever is being typed in the
+    /// other. Escape in the main window still closes what floats over the chat.
+    #[test]
+    fn a_card_in_its_own_window_keeps_its_focus_beside_a_half_typed_message() {
+        let mut rt = runtime(|s| {
+            fixtures::settings(s);
+            s.panel = Some("providers".into());
+        });
+        let key = check(&mut rt, "vendor-add-trigger");
+        let tap = |w: &mut Runtime<State>, key: &str| {
+            let (x, y) = w.find(key).unwrap();
+            w.pointer_down(x, y);
+            w.pointer_up(x, y);
+            w.frame(0.);
+        };
+        tap(&mut rt, "composer-input/scroll/input");
+        assert!(rt.state.composer.focused);
+        let focused = |w: &Runtime<State>| w.elements().into_iter().find(|e| e.focused)?.key;
+        rt.with_window(&key, |w| {
+            w.on_key = Some(crate::view::window_key);
+            tap(w, "vendor-add-trigger");
+            assert!(w.state.edits.contains_key(crate::view::SELECT_OPEN));
+            escape(w);
+            w.settle_all();
+            w.frame(0.);
+            assert_eq!(focused(w).as_deref(), Some("vendor-add-trigger"));
+        })
+        .unwrap();
+        let mut rt = runtime(fixtures::mail_letter);
+        let key = check(&mut rt, "mail-archive");
+        tap(&mut rt, "composer-input/scroll/input");
+        rt.with_window(&key, |w| {
+            tap(w, "mail-archive");
+            assert!(focused(w).is_some());
+        })
+        .unwrap();
+        rt.on_key = Some(crate::view::window_key);
+        rt.set_viewport((800., 760.), 1.);
+        rt.update(|s, _| s.chat_side = true);
+        rt.frame(0.);
+        assert!(rt.find("chat-side").is_some());
+        escape(&mut rt);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("chat-side").is_none());
+        assert!(rt.state.popouts.top().is_some());
+    }
+
     #[test]
     fn native_close_leaves_the_connector_open_after_dismissing_a_menu_or_confirmation() {
         for (fixture, control, overlay) in [
@@ -1649,6 +1767,37 @@ mod tests {
                 rt.frame(0.);
                 assert!(rt.shared_window_keys().is_empty(), "{reader}");
             }
+        }
+    }
+
+    /// The card is not over the chat, so the side panel that floats there closes first.
+    #[test]
+    fn escape_closes_the_side_panel_of_a_narrow_window_beside_a_card() {
+        for setup in [
+            fixtures::mail_letter as fn(&mut State),
+            fixtures::github_connector,
+        ] {
+            let mut rt = runtime(setup);
+            assert!(rt.state.popouts.top().is_some());
+            rt.on_key = Some(crate::view::window_key);
+            rt.set_viewport((800., 700.), 1.);
+            rt.update(|s, _| {
+                s.chat_side = true;
+                s.composer.focused = true;
+                s.queue_reply(1, crate::composition::ReplyFrom::Bot, "hello", None);
+            });
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_some());
+            let quoted = |s: &State| s.selected_references().reply.is_some();
+            assert!(quoted(&rt.state));
+            escape(&mut rt);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_none() && quoted(&rt.state));
+            assert!(rt.state.popouts.top().is_some() && rt.state.composer.focused);
+            escape(&mut rt);
+            assert!(!quoted(&rt.state));
         }
     }
 
@@ -1814,10 +1963,131 @@ mod tests {
         ] {
             let mut rt = runtime(setup);
             let key = check(&mut rt, element);
+            rt.with_window(&key, |w| {
+                assert!(
+                    w.elements()
+                        .iter()
+                        .any(|e| (e.role == "dialog" || e.role == "alertdialog")
+                            && !e.label.as_deref().unwrap_or_default().is_empty()),
+                    "{element}"
+                );
+            })
+            .unwrap();
             native_close(&mut rt, &key);
             rt.frame(0.);
             assert!(rt.shared_window_keys().is_empty(), "{element}");
             assert!(prompt(&rt.state).is_none());
+        }
+    }
+
+    #[test]
+    fn a_question_grows_its_window_before_its_keys_leave_it() {
+        use super::super::{bot_details, bot_menu};
+        use crate::mail_operations::Confirmation;
+        use serde_json::json;
+        const WORDS: &str =
+            "The account has changed, so nothing was deleted. Read it again first. ";
+        fn mailbox(s: &mut State) {
+            s.ui_size = 80.;
+            fixtures::mail_inbox(s);
+            mail::delete_mailbox(s, "fixture-mail");
+        }
+        fn bots(s: &mut State) {
+            s.ui_size = 80.;
+            s.font_size = 18.;
+            // With a Bot list there is Kitty, whose key stands in the row of an error.
+            s.bots_loaded = true;
+            s.bots = vec![
+                json!({"id":"one","name":"One"}),
+                json!({"id":"two","name":"Two"}),
+            ];
+            s.select_bot("one".into());
+        }
+        fn delete_bot(s: &mut State) {
+            bots(s);
+            bot_menu::open(s, "two");
+            s.bot_menu.deleting = true;
+        }
+        fn close_chat(s: &mut State) {
+            bots(s);
+            s.threads = vec![json!({"id":"saved","title":"Saved"})];
+            s.thread = Some("saved".into());
+            s.closing_thread = s.composition_scope();
+            s.panel = Some(conversation::CLOSE_THREAD_PANEL.into());
+        }
+        fn beside_the_chat(s: &mut State) {
+            bots(s);
+            s.chat_side = true;
+            s.bot_details.bot = Some("one".into());
+            s.bot_details.confirm = Some(bot_details::Confirmation::FullAccess);
+        }
+        type Set = fn(&mut State);
+        let longer: [(Set, [&str; 2], &[Set]); 4] = [
+            (
+                mailbox,
+                ["mail-confirm-cancel", "mail-confirm-accept"],
+                &[
+                    // An address of many lines in any font, then what stopped it.
+                    |s| {
+                        if let Some(Confirmation::DeleteMailbox(scope)) = &mut s.mail.confirmation {
+                            scope.address =
+                                Some(format!("{}@example.invalid", "owner.".repeat(50)));
+                        }
+                    },
+                    |s| s.mail.error = Some("邮箱账号已变化，请重新读取后操作。".into()),
+                ],
+            ),
+            (
+                delete_bot,
+                ["bot-delete-cancel", "bot-delete-confirm"],
+                &[|s| s.bot_menu.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                close_chat,
+                ["thread-close-cancel", "thread-close-confirm"],
+                &[|s| s.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                beside_the_chat,
+                ["bot-confirm-cancel", "bot-confirm-accept"],
+                &[|s| {
+                    let name = "studio.".repeat(60);
+                    let ask = bot_details::Confirmation::MoveComputer(None, name, true);
+                    s.bot_details.confirm = Some(ask);
+                }],
+            ),
+        ];
+        for (setup, keys, longer) in longer {
+            let mut rt = runtime(setup);
+            let key = check(&mut rt, keys[1]);
+            let grows = |w: &mut Runtime<State>| {
+                w.frame(0.);
+                w.frame(0.);
+                // A headless window leaves the size it asks for to whoever drives it.
+                let asked = w.host.window_frame.take().and_then(|frame| frame.size);
+                if let Some(size) = asked {
+                    w.set_viewport(size, 1.);
+                    w.frame(0.);
+                    w.frame(0.);
+                    assert!(w.host.window_frame.is_none(), "it asks once");
+                }
+                let bottom = |key: &str| {
+                    let [_, y, _, h] = w.presented(key).unwrap().0;
+                    y + h
+                };
+                for key in keys {
+                    assert!(bottom(key) < bottom("card-window"), "{key}");
+                }
+                asked.is_some()
+            };
+            rt.with_window(&key, |w| {
+                assert!(!grows(w), "ordinary words fit: {keys:?}");
+                for longer in longer {
+                    w.update(|s, _| longer(s));
+                    assert!(grows(w), "{keys:?}");
+                }
+            })
+            .unwrap();
         }
     }
 

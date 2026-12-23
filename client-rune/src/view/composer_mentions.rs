@@ -188,7 +188,7 @@ fn space_choices(s: &State, query: &str, folder: &str) -> Vec<Choice> {
                 .iter()
                 .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
-                .join(" / "),
+                .join(" › "),
             kind: ChoiceKind::SpaceFolder {
                 path: folder.rsplit_once('/').map_or("", |(up, _)| up).into(),
             },
@@ -552,11 +552,11 @@ pub(super) fn plugin_name(s: &State, id: &str) -> String {
 pub(in crate::view) fn sent_chips(s: &State, mentions: &Value, k: &Kit) -> Option<El> {
     let mut chips: Vec<(String, Option<String>)> = Vec::new();
     if let Some(model) = mentions["model"]["model"].as_str() {
-        chips.push((model.to_owned(), Some(tr("模型 · 仅本条"))));
+        chips.push((model.to_owned(), Some(tr("仅本条"))));
     }
     for id in mentions.list("plugins") {
         if let Some(id) = id.as_str() {
-            chips.push((plugin_name(s, id), Some(tr("插件 · 仅本条"))));
+            chips.push((plugin_name(s, id), Some(tr("仅本条"))));
         }
     }
     for widget in mentions.list("widgets") {
@@ -608,7 +608,7 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
     if let Some(model) = &mentions.model {
         line = line.child(chip(
             "mention-clear-model",
-            &format!("{} · {}", model.model, tr("仅本条")),
+            &format!("{}\u{2003}{}", model.model, tr("仅本条")),
             k,
             |s| {
                 if let Some(mut refs) = s.selected_references().mentions {
@@ -621,7 +621,7 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
     for plugin in mentions.plugins.into_iter().flatten() {
         line = line.child(chip(
             format!("mention-clear-plugin-{plugin}"),
-            &format!("{} · {}", plugin_name(s, &plugin), tr("插件 · 仅本条")),
+            &format!("{}\u{2003}{}", plugin_name(s, &plugin), tr("仅本条")),
             k,
             {
                 let id = plugin.clone();
@@ -665,7 +665,7 @@ fn chip(
     k: &Kit,
     remove: impl Fn(&mut State) + 'static,
 ) -> El {
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .focusable(true)

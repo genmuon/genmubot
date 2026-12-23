@@ -303,8 +303,11 @@ fn appearance_at_startup_waits_for_confirmation_and_is_shown() {
     let mut rt = rune::Runtime::new(s, scene, (480.0, 640.0), rune::Env::new(false, 1.0));
     rt.frame(0.0);
     let said: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(said.contains(&"Genmubot · 外观".to_owned()), "{said:?}");
-    assert!(said.contains(&"确认".to_owned()), "{said:?}");
+    assert!(
+        said.contains(&"Genmubot\u{2003}外观".to_owned()),
+        "{said:?}"
+    );
+    assert!(said.contains(&"批准".to_owned()), "{said:?}");
 }
 
 #[test]
@@ -450,11 +453,11 @@ fn a_request_to_genmubot_is_confirmed_in_the_owners_words() {
     rt.frame(0.0);
     let said: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(
-        said.contains(&"Genmubot · 给 Bot 发消息".to_owned()),
+        said.contains(&"Genmubot\u{2003}给 Bot 发消息".to_owned()),
         "{said:?}"
     );
     assert!(
-        said.contains(&"bots / Synthetic Bot / messages".to_owned()),
+        said.contains(&"bots › Synthetic Bot › messages".to_owned()),
         "{said:?}"
     );
 }

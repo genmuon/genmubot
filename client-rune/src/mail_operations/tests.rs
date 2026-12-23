@@ -104,6 +104,7 @@ fn scope() -> Scope {
         session: 7,
         island: "mail-1".into(),
         address: Some("owner@example.invalid".into()),
+        login_id: String::new(),
         folder: "INBOX".into(),
         revision: 1,
     }
@@ -1806,6 +1807,58 @@ fn settings_logout_reopens_status_without_reading_mail() {
     assert!(
         matches!(state.actions.front(), Some(MailAction::ReadStatus(scope)) if scope.island == "mail-1" && scope.address.is_none())
     );
+}
+
+#[test]
+fn deleting_a_mailbox_signs_out_only_the_account_it_was_asked_about() {
+    let listed = json!({"islands":[{"id":"mail-1","kind":"mail"},{"id":"other"}]});
+    for signed_in in [true, false] {
+        let (mut account, mut asked) = (status(), scope());
+        if !signed_in {
+            account["address"] = Value::Null;
+            asked.address = None;
+        }
+        let t = Fake::new();
+        t.reply("GET", "/islands", listed.clone());
+        t.reply("GET", "/mail/mail-1/status", account);
+        if signed_in {
+            t.reply("POST", "/mail/mail-1/logout", json!({"islands":[]}));
+        }
+        t.reply("DELETE", "/islands/mail-1", json!({"deleted":true}));
+        let done = execute(&t, MailAction::DeleteMailbox(asked));
+        assert!(matches!(done, Ok(Outcome::LoggedOut(left)) if left == [json!({"id":"other"})]));
+        assert!(t.replies.borrow().is_empty());
+    }
+    let mut asked = scope();
+    asked.login_id = "original".into();
+    let mut account = status();
+    account["login_id"] = json!("original");
+    let t = Fake::new();
+    t.reply("GET", "/islands", listed.clone());
+    t.reply("GET", "/mail/mail-1/status", account.clone());
+    t.fail("POST", "/mail/mail-1/logout", "changed after reading");
+    assert!(execute(&t, MailAction::DeleteMailbox(asked)).is_err());
+    assert_eq!(
+        t.calls.borrow().last().unwrap().2,
+        json!({"expected":{"address":"owner@example.invalid", "login_id":"original"}})
+    );
+    let t = Fake::new();
+    t.reply("GET", "/islands", listed.clone());
+    t.reply("GET", "/mail/mail-1/status", account.clone());
+    assert!(execute(&t, MailAction::DeleteMailbox(scope())).is_err());
+
+    account["address"] = json!("new@example.invalid");
+    account["login_id"] = json!("");
+    let t = Fake::new();
+    t.reply("GET", "/islands", listed);
+    t.reply("GET", "/mail/mail-1/status", account);
+    assert!(execute(&t, MailAction::DeleteMailbox(scope())).is_err());
+
+    // The answer to the first try was lost, or another device was faster: it is gone.
+    let t = Fake::new();
+    t.reply("GET", "/islands", json!({"islands":[{"id":"other"}]}));
+    let done = execute(&t, MailAction::DeleteMailbox(scope()));
+    assert!(matches!(done, Ok(Outcome::LoggedOut(left)) if left == [json!({"id":"other"})]));
 }
 
 #[test]

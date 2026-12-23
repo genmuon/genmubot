@@ -1349,7 +1349,7 @@ pub(crate) fn dialogue_with_models_and_tasks(
                     if label.is_empty() {
                         message
                     } else {
-                        format!("{label} · {message}")
+                        format!("{label}\u{2003}{message}")
                     }
                 }
                 _ => continue,

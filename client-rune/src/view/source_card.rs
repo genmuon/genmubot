@@ -164,9 +164,9 @@ fn compact(
     button: El,
     trailing: Option<El>,
 ) -> El {
-    let button = button
+    let button = super::icon_key::keeps_typing(button, super::quota::PHONE)
         .role("button")
-        .label(format!("{title} · {detail}"))
+        .label(format!("{title}, {detail}"))
         .focusable(true)
         .focus_halo(k, crate::theme::radius::MD)
         .min_w(0.0)
@@ -240,7 +240,7 @@ pub(super) fn mail_card(s: &State, file: &Value, k: &Kit, width: f32, trailing: 
     let detail = if date.is_empty() {
         sender
     } else {
-        format!("{sender} · {date}")
+        format!("{sender}\u{2003}{date}")
     };
     let mark = rune::icon(&panels::icons::MAIL, 20.0).color(k.c.text_accent);
     let mut button = row().key(if trailing.is_some() {
@@ -268,7 +268,9 @@ pub(super) fn mail_card(s: &State, file: &Value, k: &Kit, width: f32, trailing: 
 }
 
 fn line_label(s: &str) -> String {
-    s.split_whitespace()
+    // The wide space between two facts stays.
+    s.split(|c: char| c.is_whitespace() && c != '\u{2003}')
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -318,7 +320,7 @@ pub(super) fn describe(kind: &str, node: &Value, name: &str) -> WidgetCard {
             let state = row["notes"][0][0].as_str().unwrap_or("");
             card.meta = line_label(&format!(
                 "{repo} #{number}{}{}",
-                if state.is_empty() { "" } else { " · " },
+                if state.is_empty() { "" } else { "\u{2003}" },
                 state
             ));
             card.target = target.into();
@@ -330,7 +332,7 @@ pub(super) fn describe(kind: &str, node: &Value, name: &str) -> WidgetCard {
                 .flatten()
                 .filter(|v| !v.is_empty())
                 .collect::<Vec<_>>();
-            card.meta = line_label(&meta.join(" · "));
+            card.meta = line_label(&meta.join("\u{2003}"));
             if target != "https://calendar.google.com" {
                 card.target = target.into();
             }
@@ -572,7 +574,7 @@ mod tests {
         }}]});
         let card = describe("team-calendar", &node, "Calendar");
         assert_eq!(card.title, "Weekly meeting");
-        assert_eq!(card.meta, "Monday · 09:00");
+        assert_eq!(card.meta, "Monday\u{2003}09:00");
         assert_eq!(card.kind, "team-calendar");
         assert!(card.target.is_empty());
         let wire = serde_json::to_string(&card).unwrap();

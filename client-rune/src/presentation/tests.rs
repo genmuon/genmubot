@@ -2088,7 +2088,7 @@ fn task_execution_uses_the_recorded_attempt_before_and_after_the_reply() {
         row["execution_permission"] == true
             && row["text"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("Genmubot 连接器 · "))
+                .is_some_and(|s| s.starts_with("Genmubot 连接器\u{2003}"))
     }));
     assert!(!json!(rows).to_string().contains("private-"));
 }

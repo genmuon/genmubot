@@ -1,4 +1,5 @@
 //! Approval details from the redacted chat projection.
+use super::super::{icon_key::keeps_typing, quota::PHONE};
 use super::*;
 use crate::mail_operations::{Folder, Mailbox, Scope, role_name};
 use genmubot_client_core::i18n::{t, t_server};
@@ -321,7 +322,7 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
     if whole {
         shown.extend(place(request));
         // A tool's own name is in the verb.
-        let place = value(request, "path").trim_matches('/').replace('/', " / ");
+        let place = value(request, "path").trim_matches('/').replace('/', " › ");
         if value(request, "method") != "TOOL" && !place.is_empty() {
             shown.push((0, tr("位置"), place));
         }
@@ -378,7 +379,7 @@ fn leaves(action: &Value) -> Vec<(String, String, Value)> {
             if name.is_empty() {
                 key
             } else {
-                format!("{name} · {key}")
+                format!("{name}\u{2003}{key}")
             }
         };
         match value {
@@ -563,6 +564,7 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         .min_w(0.)
         .gap(8.)
         .key("approval-editor")
+        .focus_return(format!("edit-{id}"))
         .children((!shown.is_empty()).then(|| facts(shown, k)))
         .children((!fields.is_empty()).then(|| panels::list(k, fields)))
 }
@@ -599,7 +601,7 @@ impl<'a> DetailRows<'a> {
         caption: &str,
         val: impl std::fmt::Display,
     ) {
-        self.line(key, format!("{} · {val}", tr(caption)));
+        self.line(key, format!("{}\u{2003}{val}", tr(caption)));
     }
 
     fn opt_dot(&mut self, key: impl rune::memo::IntoMemoKey, caption: &str, val: &str) {
@@ -689,7 +691,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             }
         }
         return rows.company_parts(
-            format!("{} · {}", tr("公司空间"), tr(operation)),
+            format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
             "approval-target",
             value(change, "path"),
         );
@@ -716,7 +718,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             })
         {
             detail = Some(
-                label(format!("{} · {target}", tr("SSH 服务器")), k)
+                label(format!("{}\u{2003}{target}", tr("SSH 服务器")), k)
                     .key("approval-deployment-target"),
             );
             rows.dot("approval-deployment-address", "服务器地址", address);
@@ -733,7 +735,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 if operation["operation"] == "command" {
                     rows.copy(
                         "approval-ssh-command",
-                        format!("SSH · {}", value(operation, "command")),
+                        format!("SSH\u{2003}{}", value(operation, "command")),
                     );
                 } else {
                     rows.line("approval-ssh-operation", tr("上传"));
@@ -748,12 +750,12 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                     if let Some(destination) = operation["replace"].as_str() {
                         rows.copy(
                             "approval-ssh-replace",
-                            format!("{} · {destination}", tr("替换")),
+                            format!("{}\u{2003}{destination}", tr("替换")),
                         );
                     }
                     rows.copy(
                         "approval-ssh-digest",
-                        format!("SHA-256 · {}", value(&request["body"], "file_sha256")),
+                        format!("SHA-256\u{2003}{}", value(&request["body"], "file_sha256")),
                     );
                 }
             }
@@ -1107,7 +1109,7 @@ pub(super) fn buttons(
     } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
-        choices.push(
+        choices.push(keeps_typing(
             crate::theme::Button::new(tr("修改"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(disabled)
@@ -1120,8 +1122,10 @@ pub(super) fn buttons(
                     s.edits.insert(start.clone(), rune::TextEdit::default());
                 })
                 .build_wrapped(k)
-                .key(format!("edit-{id}")),
-        );
+                .key(format!("edit-{id}"))
+                .focus_return(format!("edit-cancel-{id}")),
+            PHONE,
+        ));
     }
     let custom_card = s.hooks.decorators().approval_card(action);
     choices.push(decision(
@@ -1160,8 +1164,14 @@ fn edit_buttons(
 ) -> Vec<El> {
     let prefix = editing_key(id);
     let close = move |s: &mut State| {
-        s.edits
-            .retain(|key, _| key != &prefix && !key.starts_with(&format!("{prefix}/")));
+        let mut typed = false;
+        s.edits.retain(|key, edit| {
+            let form = key == &prefix || key.starts_with(&format!("{prefix}/"));
+            typed |= form && edit.focused;
+            !form
+        });
+        // Whoever typed in the form goes on in the message box, as after a queued message.
+        s.composer.focused |= typed && !PHONE;
     };
     let cancel = close.clone();
     let (bot, approval, payload_hash) = (
@@ -1172,40 +1182,49 @@ fn edit_buttons(
     let ready = changes(s, action, id).is_some();
     let action = action.clone();
     vec![
-        crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Ghost)
-            .disabled(disabled)
-            .on_press(cancel)
-            .build_wrapped(k)
-            .key(format!("edit-cancel-{id}")),
-        crate::theme::Button::new(tr("保存并批准"))
-            .variant(ButtonVariant::Submit)
-            .disabled(disabled || is_expired(&action) || !ready)
-            .on_press(move |s: &mut State| {
-                let Some(changes) = changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
-                else {
-                    return;
-                };
-                // Nothing changed is a plain yes, so nothing records an edit that was not made.
-                s.dispatch(if changes.is_empty() {
-                    Action::Approve {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        allow: true,
-                    }
-                } else {
-                    Action::ApproveEdited {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        changes: Value::Array(changes),
-                    }
-                });
-                close(s);
-            })
-            .build_wrapped(k)
-            .key(format!("edit-approve-{id}")),
+        keeps_typing(
+            crate::theme::Button::new(tr("取消"))
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
+                .on_press(cancel)
+                .build_wrapped(k)
+                .key(format!("edit-cancel-{id}"))
+                .focus_return(format!("edit-{id}")),
+            PHONE,
+        ),
+        keeps_typing(
+            crate::theme::Button::new(tr("保存并批准"))
+                .variant(ButtonVariant::Submit)
+                .disabled(disabled || is_expired(&action) || !ready)
+                .on_press(move |s: &mut State| {
+                    let Some(changes) =
+                        changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
+                    else {
+                        return;
+                    };
+                    // Nothing changed is a plain yes, so nothing records an edit that was not made.
+                    s.dispatch(if changes.is_empty() {
+                        Action::Approve {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            allow: true,
+                        }
+                    } else {
+                        Action::ApproveEdited {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            changes: Value::Array(changes),
+                        }
+                    });
+                    close(s);
+                })
+                .build_wrapped(k)
+                .key(format!("edit-approve-{id}"))
+                .focus_return(format!("edit-{id}")),
+            PHONE,
+        ),
     ]
 }
 
@@ -1217,16 +1236,19 @@ fn decision(
     action: Action,
     k: &Kit,
 ) -> El {
-    crate::theme::Button::new(label)
-        .variant(variant)
-        .disabled(disabled)
-        .on_press(move |s: &mut State| {
-            if s.ready && !s.busy {
-                s.dispatch(action.clone());
-            }
-        })
-        .build_wrapped(k)
-        .key(key)
+    keeps_typing(
+        crate::theme::Button::new(label)
+            .variant(variant)
+            .disabled(disabled)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    s.dispatch(action.clone());
+                }
+            })
+            .build_wrapped(k)
+            .key(key),
+        PHONE,
+    )
 }
 
 pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {
@@ -1490,7 +1512,7 @@ fn report(body: &Value, k: &Kit) -> El {
         .map(|key| value(body, key))
         .filter(|fact| !fact.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ");
+        .join("\u{2003}");
     let mut rows = DetailRows::new(k);
     rows.copy("approval-report-summary", value(body, "summary"));
     rows.line("approval-report-facts", facts);
@@ -1556,13 +1578,7 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         .filter(|session| s.backend_session == Some(*session))
         .filter(|_| pending && s.ready && !island.is_empty())
         .filter(|_| mailbox.is_none_or(|b| !b.relogin && (b.status.is_none() || b.needs_refresh)))
-        .map(|session| Scope {
-            session,
-            island: island.into(),
-            address: mailbox.and_then(|b| b.status.as_ref()?.address.clone()),
-            folder: "INBOX".into(),
-            revision: mailbox.map(|b| b.revision).unwrap_or(1),
-        });
+        .map(|session| Scope::new(session, island, "INBOX", mailbox));
     let sender = status
         .and_then(|status| status.address.as_deref())
         .map(str::to_owned)
@@ -1575,7 +1591,7 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
                 "邮箱尚未打开。"
             })
         });
-    let sender = label(format!("{} · {sender}", tr("发件人")), k).key("approval-mail-sender");
+    let sender = label(format!("{}\u{2003}{sender}", tr("发件人")), k).key("approval-mail-sender");
     let sender = if let Some(scope) = read {
         col()
             .w_full()
@@ -1666,8 +1682,8 @@ fn mail_target(mailbox: Option<&Mailbox>, folder: Option<&str>, name: &str, id: 
         .and_then(|message| message.subject.as_deref())
         .filter(|subject| !subject.is_empty());
     match subject {
-        Some(subject) => format!("{name} · #{id} · {subject}"),
-        None => format!("{name} · #{id}"),
+        Some(subject) => format!("{name}\u{2003}#{id}\u{2003}{subject}"),
+        None => format!("{name}\u{2003}#{id}"),
     }
 }
 
@@ -1683,7 +1699,7 @@ struct MailChange {
 
 impl MailChange {
     fn view(self, k: &Kit) -> El {
-        let mut account = label(format!("{} · {}", self.address, self.folder), k);
+        let mut account = label(format!("{}\u{2003}{}", self.address, self.folder), k);
         if !self.reads.is_empty() {
             let reads = self.reads;
             // Drawn-layout callbacks only run for a new node or a changed rect.
@@ -1752,13 +1768,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         .mail
         .session
         .filter(|session| s.backend_session == Some(*session))
-        .map(|session| Scope {
-            session,
-            island: island.into(),
-            address: mailbox.and_then(|b| b.status.as_ref()?.address.clone()),
-            folder: folder.into(),
-            revision: mailbox.map(|b| b.revision).unwrap_or(1),
-        });
+        .map(|session| Scope::new(session, island, folder, mailbox));
     let fetched = |path: &str| {
         let (asked, value) = mailbox?.approval_reads.get(path)?;
         scope.as_ref().filter(|scope| {
@@ -1816,7 +1826,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         if changes.is_empty() {
             tr("修改邮件")
         } else {
-            changes.join(" · ")
+            changes.join("\u{2003}")
         }
     };
     let subject = |subject: Option<&str>| {

@@ -152,10 +152,11 @@ pub(in crate::view) fn schedule_summary(routine: &Value) -> String {
     match routine["watch"].as_str() {
         Some(path) => watch_label(path),
         // A one-off (`@once` on the server) says when, or that it has run.
-        None if ran_once => tr("一次 · 已运行"),
-        None if one_off => genmubot_client_core::i18n::t(
-            "一次 · {0}",
-            &[&moment(routine["next_run_at"].as_i64().unwrap_or(0))],
+        None if ran_once => format!("{}\u{2003}{}", tr("一次"), tr("已运行")),
+        None if one_off => format!(
+            "{}\u{2003}{}",
+            tr("一次"),
+            moment(routine["next_run_at"].as_i64().unwrap_or(0))
         ),
         None => schedule(routine["schedule"].as_str().unwrap_or("")),
     }
@@ -213,7 +214,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         && !one_off
         && let Some(at) = routine["next_run_at"].as_i64()
     {
-        subtitle += &genmubot_client_core::i18n::t(" · 下次 {0}", &[&moment(at)]);
+        subtitle.push('\u{2003}');
+        subtitle += &genmubot_client_core::i18n::t("下次 {0}", &[&moment(at)]);
     }
 
     let bot_pill = (mode == CardMode::Center).then(|| {
@@ -249,8 +251,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .color(k.c.text_base)
                     .truncate(),
             )
-            .on_press(move |s: &mut State| {
-                jump_to_bot(s, &jump_bot_id, None);
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if jump_to_bot(s, &jump_bot_id, None) {
+                    super::super::conversation::type_next(s, tx);
+                }
             })
     });
 
@@ -285,8 +289,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
     let toggle_rid = rid.clone();
     let toggle_bot = bot_id.clone();
     let control = if paused {
-        super::super::panels::small_action(
+        super::super::panels::beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Neutral,
             &format!("{prefix}-resume-{rid}"),
             "恢复运行",
             disabled,
@@ -417,8 +423,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .gap(6.0)
                     .justify_end()
                     .flex_wrap()
-                    .child(super::super::panels::small_action(
+                    .child(super::super::panels::beside_chat(
+                        s,
                         k,
+                        rune_kit::ButtonVariant::Neutral,
                         &format!("{prefix}-retry-{rid}"),
                         retry_label,
                         disabled,
@@ -475,8 +483,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             let retry_req = runs_request_path(&rid, &bot_id, is_team_bot);
             runs_body = runs_body
                 .child(copy(err.clone(), k).color(crate::theme::danger(k)))
-                .child(super::super::panels::small_action(
+                .child(super::super::panels::beside_chat(
+                    s,
                     k,
+                    rune_kit::ButtonVariant::Neutral,
                     &format!("{prefix}-runs-retry-{rid}"),
                     "重试",
                     disabled,
@@ -502,7 +512,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 let jump_bot = bot_id.clone();
                 let jump_thread = run.str_nonempty("thread").map(str::to_owned);
                 let time_label = run["at"].as_i64().map(|at| match &duration {
-                    Some(dur) => format!("{} · {dur}", moment(at)),
+                    Some(dur) => format!("{}\u{2003}{dur}", moment(at)),
                     None => moment(at),
                 });
                 let retry_failed = (raw_status == "failed").then(|| {
@@ -539,14 +549,22 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     ))
                     .children(time_label.map(|label| muted(label, k).grow(1.0).min_w(0.0)))
                     .children(retry_failed)
-                    .child(super::super::text_link(
-                        k,
-                        &format!("{prefix}-run-jump-{rid}-{index}"),
-                        &tr("跳到对话"),
-                        move |s| {
-                            jump_to_bot(s, &jump_bot, jump_thread.as_deref());
-                        },
-                    ));
+                    .child(
+                        super::super::link_capsule(
+                            k,
+                            &format!("{prefix}-run-jump-{rid}-{index}"),
+                            &tr("跳到对话"),
+                            k.c.text_accent,
+                            None,
+                        )
+                        .on_press(
+                            move |s: &mut State, tx: &mut rune::Tx| {
+                                if jump_to_bot(s, &jump_bot, jump_thread.as_deref()) {
+                                    super::super::conversation::type_next(s, tx);
+                                }
+                            },
+                        ),
+                    );
                 let record = col()
                     .key(format!("{prefix}-run-{rid}-{index}"))
                     .w_full()

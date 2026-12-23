@@ -198,7 +198,8 @@ fn sent(s: &State, k: &Kit, bot: &str, listed: &[Value]) -> El {
         let size = item["size_bytes"]
             .as_u64()
             .map(super::super::composer_attachments::file_size);
-        let subtitle = size.map_or_else(|| source.clone(), |size| format!("{source} · {size}"));
+        let subtitle =
+            size.map_or_else(|| source.clone(), |size| format!("{source}\u{2003}{size}"));
         let kind = attachment_kind(name);
         let open = kind.map(|_| {
             let (bot, file, title) = (target.clone(), file.clone(), title.clone());
@@ -292,7 +293,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
             row()
                 .key("bot-library-parent")
                 .role("button")
-                .label(format!("{} · {folder}", tr("返回")))
+                .label(format!("{}, {folder}", tr("返回")))
                 .focusable(s.ready)
                 .focus_halo(k, crate::theme::radius::MD)
                 .w_full()

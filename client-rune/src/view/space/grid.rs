@@ -1338,7 +1338,7 @@ fn field_menu(s: &State, k: &Kit, path: &str, field: &Field) -> Menu {
                 s.grid.name = TextEdit::new("");
                 s.grid.menu = Some(Open::Fill(id.clone()));
             })
-            .icon(&icons::SPARKLES);
+            .icon(&super::super::panels::icons::BOT);
     }
     (if s.grid.sure {
         menu.item("grid-field-sure", tr("确认删除"), move |s| {
@@ -1398,7 +1398,7 @@ fn fill_menu(s: &State, k: &Kit, path: &str, field: &Field) -> Menu {
                 s.space.handed = Some(name.clone());
                 close(s);
             })
-            .icon(&icons::SPARKLES);
+            .icon(&super::super::panels::icons::BOT);
     }
     menu
 }

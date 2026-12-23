@@ -198,7 +198,7 @@ fn said_for(step: &Value, view: StepView) -> String {
                 None => tr("更新文件"),
             },
             "command" => match friendly_command(raw) {
-                Some(cmd) => format!("{} · {cmd}", tr("运行脚本或命令")),
+                Some(cmd) => format!("{}\u{2003}{cmd}", tr("运行脚本或命令")),
                 None => tr("运行脚本或命令"),
             },
             "search" => match friendly_search(raw) {
@@ -322,8 +322,8 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
         );
     }
     let label = match &error {
-        Some(error) => format!("{line} · {} · {error}", tr("失败")),
-        None if preview && failed => format!("{line} · {}", tr("失败")),
+        Some(error) => format!("{line}, {}, {error}", tr("失败")),
+        None if preview && failed => format!("{line}, {}", tr("失败")),
         None => line,
     };
     let mut item = row()
@@ -334,7 +334,7 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
         .child(el().size(16.0, 18.0).center().child(mark))
         .child(words);
     if let StepView::Developer(Some(opened)) = view {
-        item = item
+        item = super::icon_key::keeps_typing(item, super::quota::PHONE)
             .role("button")
             .expanded(opened)
             .focusable(true)
@@ -443,9 +443,10 @@ fn step_metrics(trace: &Value, step: &Value) -> Vec<String> {
             .and_then(|calls| calls.iter().enumerate().find(|(_, v)| v["id"] == id))
     {
         if let Some(ms) = call["duration_ms"].as_f64() {
-            fields.push(t(
-                "模型请求 #{0} · {1}",
-                &[&(at + 1).to_string(), &duration(ms)],
+            fields.push(format!(
+                "{}\u{2003}{}",
+                t("模型请求 #{0}", &[&(at + 1).to_string()]),
+                duration(ms)
             ));
         }
         if let Some(retries) = call["retries"].as_u64().filter(|r| *r > 0) {
@@ -510,12 +511,15 @@ fn step_detail(
             line = line.w_full();
             msg = msg.wrap_anywhere().min_w(0.0).grow(1.0);
         }
-        line.child(msg).child(button_off(
-            format!("{key}-{}", btn.0),
-            tr(btn.1),
-            k,
-            !s.ready,
-            move |s: &mut State| request_steps(s, &path),
+        line.child(msg).child(super::conversation::goes_on_typing(
+            s,
+            button_off(
+                format!("{key}-{}", btn.0),
+                tr(btn.1),
+                k,
+                !s.ready,
+                move |s: &mut State| request_steps(s, &path),
+            ),
         ))
     };
     let Some(cached) = s.panel_cache.get(steps_path) else {
@@ -695,7 +699,7 @@ pub(super) fn count(steps: &[Value], completed: bool) -> String {
     if failed > 0 {
         count.push(t("{0} 步失败", &[&failed.to_string()]));
     }
-    count.join(" · ")
+    count.join("\u{2003}")
 }
 
 pub(super) fn open_virtual_browser_link(s: &State, k: &Kit, key: String) -> Option<El> {
@@ -1080,7 +1084,7 @@ fn normal_mode_surfaces_specific_command_search_and_single_line_error_targets() 
     assert!(
         texts
             .iter()
-            .any(|t| t.contains("运行脚本或命令 · cargo nextest"))
+            .any(|t| t.contains("运行脚本或命令\u{2003}cargo nextest"))
     );
     assert!(!texts.iter().any(|t| t.contains("--workspace")));
     assert!(texts.iter().any(|t| t.contains("搜索 delta_only")));

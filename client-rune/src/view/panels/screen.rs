@@ -83,11 +83,11 @@ impl Quality {
         }
     }
 
-    pub(super) fn detail(self) -> &'static str {
+    pub(super) fn detail(self) -> String {
         match self {
-            Quality::Smooth => "30 fps · 1280px · 4 Mbps",
-            Quality::Hd => "60 fps · 1920px · 10 Mbps",
-            Quality::Original => "120 fps · 原分辨率 · 25 Mbps",
+            Quality::Smooth => "30 fps\u{2003}1280px\u{2003}4 Mbps".into(),
+            Quality::Hd => "60 fps\u{2003}1920px\u{2003}10 Mbps".into(),
+            Quality::Original => format!("120 fps\u{2003}{}\u{2003}25 Mbps", tr("原分辨率")),
         }
     }
 

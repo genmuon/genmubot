@@ -324,6 +324,11 @@ fn reply_click_cannot_turn_into_send_on_the_same_pointer_release() {
         rt.state.mail.actions.front(),
         Some(MailAction::Send { .. })
     ));
+    // On its way out it takes no more words.
+    let sent = rt.state.mail.compose().unwrap().text.text.clone();
+    click(&mut rt, "mail-draft-text-mail-1");
+    rt.ime(rune::Ime::Commit("PS".into()));
+    assert_eq!(rt.state.mail.compose().unwrap().text.text, sent);
 }
 /// The words drawn inside the element with this key.
 fn words(rt: &Runtime<State>, key: &str) -> Vec<String> {
@@ -774,6 +779,92 @@ fn permanent_delete_waits_for_a_separate_bound_confirmation_click() {
         rt.state.mail.actions.front(),
         Some(MailAction::Delete(_))
     ));
+}
+#[test]
+fn the_question_before_a_mailbox_goes_names_it_and_all_that_goes_with_it() {
+    let unsent = "尚未发送的内容会丢失。取消后可以继续编辑。";
+    let said = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        words(rt, "mail-confirmation").join("\n")
+    };
+    let mut s = fixture();
+    s.panel = None;
+    s.islands[0]["name"] = "工作邮箱".into();
+    s.mail.error = Some("旧错误".into());
+    s.mail.activate(None);
+    delete_mailbox(&mut s, "mail-1");
+    assert!(s.mail.actions.is_empty());
+    let mut rt = runtime(s);
+    let asked = said(&mut rt);
+    assert!(asked.contains("工作邮箱") && asked.contains("owner@example.invalid"));
+    assert!(!asked.contains(unsent) && !asked.contains("旧错误"));
+    rt.update(|s, _| s.mail.reply().unwrap());
+    assert!(
+        !said(&mut rt).contains(unsent),
+        "nobody wrote in this draft"
+    );
+    rt.update(|s, _| s.mail.compose_mut().unwrap().text = rune::TextEdit::new("未发"));
+    assert!(said(&mut rt).contains(unsent));
+
+    // It stays while the mailbox goes, and tells what stopped it.
+    click(&mut rt, "mail-confirm-accept");
+    let sent = rt.state.mail.actions.pop_front();
+    assert!(matches!(sent, Some(MailAction::DeleteMailbox(_))));
+    rt.update(|s, _| s.mail.error = Some("删不掉".into()));
+    let failed = said(&mut rt);
+    assert!(failed.contains("删不掉") && failed.contains("owner@example.invalid"));
+
+    // One nothing is known about yet is read before it can go.
+    let mut s = fixture();
+    s.mail.boxes.clear();
+    delete_mailbox(&mut s, "mail-1");
+    assert!(s.mail.confirming() && s.mail.busy_for("mail-1"));
+    let read = s.mail.actions.pop_front();
+    assert!(matches!(read, Some(MailAction::ReadStatus(_))));
+}
+#[test]
+fn the_question_before_a_mailbox_goes_can_be_left_until_it_is_answered() {
+    let cancel = "mail-confirm-cancel";
+    for (answered, key) in [
+        (false, Some(cancel)),
+        (false, None),
+        (true, Some(cancel)),
+        (true, None),
+    ] {
+        let mut s = fixture();
+        s.panel = None;
+        if !answered {
+            // Its account is read first, which takes long behind a server that does not answer.
+            s.mail.boxes.clear();
+        }
+        delete_mailbox(&mut s, "mail-1");
+        if answered {
+            s.mail.confirm().unwrap();
+        }
+        let mut rt = runtime(s);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.mail.busy);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("mail-confirm-accept") && e.disabled)
+        );
+        match key {
+            Some(key) => click(&mut rt, key),
+            None => {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(0.0);
+            }
+        }
+        assert_eq!(rt.state.mail.confirming(), answered, "{key:?}");
+    }
 }
 #[test]
 fn relogin_picks_the_form_by_domain() {
@@ -1833,4 +1924,64 @@ fn a_letter_date_is_written_in_the_owner_language() {
     let full = |language| when(Some("2026-11-09T12:00:00Z"), language, true);
     assert!(full("zh").starts_with("2026年11月"), "{}", full("zh"));
     assert!(full("en").starts_with("November "), "{}", full("en"));
+}
+
+#[test]
+fn refreshing_the_inbox_keeps_the_draft_keyboard() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-show-cc");
+    rt.ime(rune::Ime::Commit("start".into()));
+    rt.frame(0.);
+    rt.update(|s, _| {
+        s.mail.refocused();
+        s.mail.refresh_changed("mail-1");
+    });
+    rt.frame(0.);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Refresh { .. })
+    ));
+    rt.ime(rune::Ime::Commit(" end".into()));
+    rt.frame(0.);
+    assert_eq!(rt.state.mail.compose().unwrap().cc.text, "start end");
+}
+
+#[test]
+fn a_removed_mailbox_dismisses_its_open_letter() {
+    let mut s = fixture();
+    assert!(!card_done(&s));
+    crate::view::connector_widget::replace_islands(&mut s, vec![]);
+    assert!(card_done(&s));
+}
+
+#[test]
+fn a_keyboard_star_keeps_its_place_while_marking() {
+    let mut rt = runtime(docked_inbox());
+    rt.set_full_keyboard_access(true);
+    rt.update(|_, tx| tx.focus("mail-star-1", true));
+    rt.frame(0.);
+    let focused = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("mail-star-1") && el.focused)
+    };
+    let space = |rt: &mut Runtime<State>| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.);
+    };
+    assert!(focused(&rt), "before marking");
+    space(&mut rt);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Mark { .. })
+    ));
+    assert!(focused(&rt), "during marking");
+    space(&mut rt);
+    assert!(rt.state.mail.card.is_none());
+    assert_eq!(rt.state.mail.actions.len(), 1);
 }

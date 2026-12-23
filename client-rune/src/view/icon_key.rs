@@ -215,6 +215,17 @@ pub(crate) fn icon_key_in<S: 'static>(
     )
 }
 
+/// Leaves the keyboard where it is when this key is pressed, so a half-typed message goes on.
+/// On a phone the press still folds the on-screen keyboard.
+pub(crate) fn keeps_typing(key: El, phone: bool) -> El {
+    if phone {
+        return key;
+    }
+    // A key that is switched off takes a press only as `hit`. Without it the second press of a
+    // double-click lands on nothing, and that takes the focus away.
+    key.hit().preserve_focus_on_press(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn icon_key_in_radius<S: 'static>(
     key: impl rune::memo::IntoMemoKey,
@@ -264,7 +275,7 @@ fn icon_key_in_radius<S: 'static>(
         .center()
         // A key in a draggable header keeps the arrow, not the header's grab hand.
         .cursor(rune::Cursor::Default);
-    let base = hook(base);
+    let base = hook(keeps_typing(base, super::quota::PHONE));
     let rest = if clay {
         crate::theme::clay_tint(k)
     } else {
@@ -435,6 +446,35 @@ mod tests {
                 move_to(&mut rt, (192.0, 72.0));
                 assert_eq!(drawn_ink(&rt, key), before, "{mode}: {key}");
             }
+        }
+    }
+
+    #[test]
+    fn a_press_leaves_the_field_being_typed_in_focused_except_on_a_phone() {
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            let k = crate::theme::with_system(s, false);
+            let key = |name: &'static str, phone| {
+                let key = row().key(name).size(40.0, 40.0).focusable(true);
+                keeps_typing(key, phone).on_press(move |s: &mut State| s.status = name.into())
+            };
+            row()
+                .child(key("computer", false))
+                .child(key("phone", true))
+                .child(
+                    rune::text_input(&s.composer, crate::theme::font(&k, 13.0, 400.0))
+                        .key("field")
+                        .size(80.0, 40.0)
+                        .on_edit(|s: &mut State| &mut s.composer),
+                )
+        }
+        for (name, kept) in [("computer", true), ("phone", false)] {
+            let mut rt = Runtime::new(State::default(), view, (200.0, 80.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            press(&mut rt, "field");
+            assert!(rt.state.composer.focused);
+            press(&mut rt, name);
+            assert_eq!(rt.state.status, name);
+            assert_eq!(rt.state.composer.focused, kept, "{name}");
         }
     }
 

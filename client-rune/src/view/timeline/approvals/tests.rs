@@ -292,7 +292,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
             vec![
                 "提交",
                 "位置",
-                "v1 / pages",
+                "v1 › pages",
                 "notify",
                 "是",
                 "page id",
@@ -314,8 +314,8 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
                 "发邮件",
                 "合成信件",
                 "发给 to@example.invalid，抄送 cc@example.invalid",
-                "发件人 · me@example.invalid",
-                "回信地址 · back@example.invalid",
+                "发件人\u{2003}me@example.invalid",
+                "回信地址\u{2003}back@example.invalid",
                 "正文",
             ],
         ),
@@ -514,11 +514,11 @@ fn a_gmail_send_keeps_the_actual_account_place_and_query() {
     let card = words(&rt, "action-a");
     for said in [
         "发邮件",
-        "账号 · owner@example.invalid",
+        "账号\u{2003}owner@example.invalid",
         "周五聚餐",
         "七点见",
         "位置",
-        "users / sender@example.invalid / messages / send",
+        "users › sender@example.invalid › messages › send",
         "fields",
         "id,threadId",
         "prettyPrint",
@@ -557,7 +557,7 @@ fn a_gmail_request_that_is_not_a_send_keeps_its_place_and_query() {
     let card = words(&rt, "action-a");
     for one in [
         "提交",
-        "users / me / messages / import",
+        "users › me › messages › import",
         "processForCalendar",
         "是",
         "导入的信",
@@ -993,9 +993,18 @@ fn outgoing_mail_approval_names_the_sender_and_targets_before_decision() {
     assert_eq!(shown("approval-mail-subject"), "合成信件");
     assert!(shown("approval-mail-recipients").contains("cc@example.invalid"));
     for (key, expected) in [
-        ("approval-mail-sender", "发件人 · sender@example.invalid"),
-        ("approval-mail-reply-target", "回复 · Work · #19 · 原信主题"),
-        ("approval-mail-draft-target", "替换草稿 · 草稿箱 · #7"),
+        (
+            "approval-mail-sender",
+            "发件人\u{2003}sender@example.invalid",
+        ),
+        (
+            "approval-mail-reply-target",
+            "回复\u{2003}Work\u{2003}#19\u{2003}原信主题",
+        ),
+        (
+            "approval-mail-draft-target",
+            "替换草稿\u{2003}草稿箱\u{2003}#7",
+        ),
     ] {
         assert_eq!(shown(key), expected);
     }
@@ -1053,7 +1062,7 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
         };
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人 · 正在读取")
+            Some("发件人\u{2003}正在读取")
         );
         mail.update(|state, _| {
             let b = state.mail.boxes.get_mut("unopened").unwrap();
@@ -1066,11 +1075,11 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
         mail.frame(0.0);
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人 · sender@example.invalid")
+            Some("发件人\u{2003}sender@example.invalid")
         );
         assert_eq!(
             shown(&mail, "approval-mail-reply-target").as_deref(),
-            Some("回复 · <original@example.invalid>")
+            Some("回复\u{2003}<original@example.invalid>")
         );
         assert!(mail.find("approval-mail-draft-target").is_none());
         assert!(mail.find("approval-payload").is_none());
@@ -1209,7 +1218,10 @@ fn a_report_card_lists_what_goes_and_sends_only_on_the_owners_word() {
     assert_eq!(shown(&rt, "approval-title").as_deref(), Some("问题报告"));
     for (key, text) in [
         ("approval-report-summary", "邮箱挂件打不开"),
-        ("approval-report-facts", "0.6.14 · macos-aarch64 · zh"),
+        (
+            "approval-report-facts",
+            "0.6.14\u{2003}macos-aarch64\u{2003}zh",
+        ),
         ("approval-report-steps", "1. 点邮箱"),
         ("approval-report-actual", "一直转圈"),
         ("approval-report-later", "没见过的字段"),

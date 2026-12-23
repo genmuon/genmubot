@@ -110,6 +110,9 @@ pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
 pub(crate) struct Saved {
     links: Vec<links::Link>,
     stacks: BTreeSet<String>,
+    /// Only for desktops that have room for a single pane. Never sync the phone page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) front: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,6 +147,7 @@ impl Glance {
             .retain(|v| v.valid() && seen.insert(v.id.clone()));
         saved.links.truncate(64);
         saved.stacks.retain(|name| name.len() < 64);
+        saved.front = saved.front.filter(|id| !id.is_empty() && id.len() <= 256);
         *self = Self {
             saved,
             ..Default::default()
@@ -199,6 +203,12 @@ pub(super) fn mail_panes(s: &State) -> Vec<String> {
 
 fn allowed(s: &State, id: &str) -> bool {
     id != BOT && (visible_pane(s, id) || link(s, id).is_some_and(|l| l.target.available(s)))
+}
+
+pub(super) fn dismiss_for(s: &mut State, pane: &str) {
+    if current(s).is_some_and(|id| links::target(s, id) == pane) {
+        escape(s);
+    }
 }
 
 pub(in crate::view) fn escape(s: &mut State) -> bool {

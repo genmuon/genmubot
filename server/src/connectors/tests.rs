@@ -4666,3 +4666,56 @@ async fn mcp_is_read_distrusts_added_servers_and_requires_strict_bool_hint_exhau
         );
     }
 }
+
+#[test]
+fn notion_only_replaces_its_grant_id_on_sign_in() {
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, "notion");
+    let status = || hub.status(&a, "notion").unwrap();
+    assert!(status()["grant_id"].is_null());
+    assert!(hub
+        .save("notion", json!({"grant_id":"other"}).as_object().unwrap())
+        .is_err());
+    let first = json!({"access_token":"initial"});
+    hub.keep_tokens("notion", &first, None).unwrap();
+    let grant = status()["grant_id"].clone();
+    assert!(uuid::Uuid::parse_str(grant.as_str().unwrap()).is_ok());
+    let stored = hub.store.get("notion").unwrap();
+    let fresh = json!({"access_token":"refreshed"});
+    hub.keep_tokens("notion", &fresh, Some(&stored.fields))
+        .unwrap();
+    assert_eq!(status()["grant_id"], grant);
+    hub.keep_tokens("notion", &fresh, None).unwrap();
+    assert_ne!(status()["grant_id"], grant);
+}
+
+#[tokio::test]
+async fn a_notion_401_cannot_refresh_or_invalidate_a_replacement_workspace() {
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, "notion");
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *hub.test_base.lock().unwrap() = Some(format!("http://{}", listen.local_addr().unwrap()));
+    let swap = async {
+        let (mut stream, _) = listen.accept().await.unwrap();
+        drop(listen);
+        assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+        hub.keep_tokens(
+            "notion",
+            &json!({"access_token":"other","refresh_token":"renew"}),
+            None,
+        )
+        .unwrap();
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let write = hub.notion_page_tool(&a, "notion-create-pages", json!({}), None);
+    let (result, ()) = tokio::join!(write, swap);
+    assert!(result.is_err());
+    let saved = hub.store.get("notion").unwrap();
+    assert_eq!(saved.fields["expires_at"], "0");
+    assert!(saved.error.is_none());
+}

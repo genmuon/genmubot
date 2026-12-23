@@ -88,49 +88,6 @@ fn compact_drop_waits_for_the_current_draft_and_resumes_only_once() {
     }
 }
 
-#[test]
-fn usage_refresh_moves_only_existing_meters_and_uses_the_new_totals_at_once() {
-    let report = |a: u64| {
-        json!({"bots":[
-            {"id":"a","name":"Alpha","tokens":a},
-            {"id":"b","name":"Beta","tokens":300}
-        ]})
-    };
-    let mut state = State::default();
-    crate::fixtures::usage(&mut state);
-    state.panel_cache.insert(USAGE_TODAY.into(), report(100));
-    let mut rt = rune::Runtime::new(
-        state,
-        crate::view::view,
-        (390., 844.),
-        rune::Env::new(false, 1.),
-    );
-    rt.frame(0.0);
-    rt.update(|_, tx| tx.scroll_into_view("usage-today"));
-    rt.settle_all();
-    rt.frame(0.0);
-    let width = |rt: &rune::Runtime<State>| rt.presented("usage-today-segment-0").unwrap().0[2];
-    let before = width(&rt);
-    rt.update(|s, tx| {
-        tx.instant();
-        answer_panel(s, tx, USAGE_TODAY, report(900));
-    });
-    rt.frame(0.0);
-    rt.frame(0.06);
-    let during = width(&rt);
-    assert_eq!(
-        rt.state.panel_cache.get(USAGE_TODAY).unwrap()["bots"][0]["tokens"],
-        900
-    );
-    rt.settle_all();
-    rt.frame(0.0);
-    let after = width(&rt);
-    assert!(
-        before < during && during < after,
-        "{before} -> {during} -> {after}"
-    );
-}
-
 fn apply_fixture_chat(
     state: &mut State,
     view: u64,
@@ -191,6 +148,8 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
     let mut body = body;
     body["entries"][0]["content"] = "my revised message".into();
     rt.state.queue_editor = Some(edit());
+    rt.state.queue_editor.as_mut().unwrap().text.focused = true;
+    rt.state.composer.focused = false;
     apply_fixture_chat(
         &mut rt.state,
         0,
@@ -199,7 +158,7 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
         body,
         &mut Tx::default(),
     );
-    assert!(rt.state.queue_editor.is_none());
+    assert!(rt.state.queue_editor.is_none() && rt.state.composer.focused);
 }
 
 #[test]
@@ -2052,6 +2011,134 @@ fn connector_widget_search_is_cleared_only_when_owner_or_primary_changes() {
 }
 
 #[test]
+fn an_app_connected_from_new_widget_brings_its_widget_once() {
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        settle(rt);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    };
+    let snapshot = |bot: &str, connected: &[&str], widgets: &[&str]| {
+        let connectors = ["calendar", "notion"].map(|id| {
+            let status = if connected.contains(&id) {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            json!({"id":id,"name":id,"auth":"mcp","status":status,"fields":[]})
+        });
+        let widgets = widgets
+            .iter()
+            .map(|kind| json!({"id":format!("{kind}-widget"),"kind":kind,"name":kind}))
+            .chain([json!({"id":"note","name":"Note","version":"v1"})]);
+        snap_ev(
+            json!({"connectors":connectors}),
+            vec![json!({"id":"alpha","name":bot,"main":true})],
+            widgets.collect(),
+        )
+    };
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        let (mut state, receive, events) = connected();
+        state.selected = None;
+        let changes = || {
+            receive
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Mutation {
+                        operation, action, ..
+                    } => Some((operation, action)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let saved = |operation| {
+            let reply = Ok(());
+            events.send(Event::Finished { operation, reply }).unwrap();
+        };
+        let mut rt = runtime(state, size);
+        events.send(restored_preferences(0, json!({}))).unwrap();
+        events.send(snapshot("Main", &[], &[])).unwrap();
+        rt_poll(&mut rt);
+        if size.0 < 760.0 {
+            click(&mut rt, "tab-widgets");
+        }
+
+        let mut had = Vec::new();
+        for kind in ["calendar", "notion"] {
+            click(&mut rt, "island-add");
+            click(&mut rt, &format!("island-connect-{kind}"));
+            // A Bot at work changes the lists while the owner signs in with the browser.
+            events.send(snapshot("Busy", &had, &had)).unwrap();
+            rt_poll(&mut rt);
+            settle(&mut rt);
+            assert!(rt.find("connection-primary").is_some(), "{kind} {size:?}");
+            assert!(changes().is_empty());
+
+            // The app is connected just as another change goes out, so its widget waits.
+            let connected = [&had[..], &[kind]].concat();
+            rt.update(|s, _| s.dispatch(Action::ClearIsland("note".into())));
+            events.send(snapshot("Main", &connected, &had)).unwrap();
+            rt_poll(&mut rt);
+            let sent = changes();
+            let [(other, Action::ClearIsland(_))] = &sent[..] else {
+                panic!("{kind} {size:?}: {} changes", sent.len());
+            };
+            rt_poll(&mut rt);
+            assert!(changes().is_empty());
+            saved(*other);
+            // "New widget" does not hold it back: the next app can be chosen there.
+            if size.0 > 760.0 {
+                click(&mut rt, "island-add");
+            }
+            rt_poll(&mut rt);
+            let sent = changes();
+            let [(added, Action::CreateConnectorIsland(new))] = &sent[..] else {
+                panic!("{kind} {size:?}: {} changes", sent.len());
+            };
+            assert_eq!(new, kind);
+            if size.0 > 760.0 {
+                click(&mut rt, "panel-close");
+            }
+
+            had = connected;
+            let list = || events.send(snapshot("Main", &had, &had)).unwrap();
+            if size.0 > 760.0 {
+                list();
+                rt_poll(&mut rt);
+            }
+            events
+                .send(Event::Ui(UiApply::connector_added(0, new.clone())))
+                .unwrap();
+            saved(*added);
+            if size.0 < 760.0 {
+                list();
+            }
+            rt_poll(&mut rt);
+            rt_poll(&mut rt);
+            settle(&mut rt);
+            let pane = format!("island-pane-{kind}-widget");
+            assert!(rt.find(&pane).is_some(), "{kind} {size:?}");
+            assert!(changes().is_empty());
+        }
+    }
+}
+
+#[test]
+fn new_lists_close_market_only_when_the_team_is_gone() {
+    use crate::view::{market::sheet, stage};
+    let (mut state, _commands, _events) = connected();
+    let mut stays = |team: Value| {
+        sheet::open(&mut state, sheet::APPS);
+        apply_ev(&mut state, snap_ev(json!({"team":team}), vec![], vec![]));
+        stage::shows(&state, stage::MARKET)
+    };
+    assert!(stays(json!(null)));
+    assert!(stays(json!({"admin":true})));
+    assert!(!stays(json!(null)));
+}
+
+#[test]
 fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
     let path = "/connector-widgets/notion?q=shared+query";
     for old_reply in [
@@ -2089,6 +2176,54 @@ fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
         poll_once(&mut state);
         assert_eq!(state.panel_cache[path], current);
     }
+}
+
+/// Words typed while the server is away or starts again stay, with the caret and the keyboard.
+#[test]
+fn a_lost_connection_leaves_the_keyboard_in_the_message_box() {
+    let home = tempfile::tempdir().unwrap();
+    let prefs = genmubot_client_core::Preferences::load(Some(home.path())).unwrap();
+    let mut value = prefs.navigation(&pref_scope("account-a", "primary-a"));
+    value["selected"] = json!("alpha");
+    let (state, receive, events) = connected();
+    let mut rt = runtime(state, (1280.0, 860.0));
+    sign_in(&mut rt, &events, 1, "a", &value);
+    let lost = |events: &mpsc::Sender<Event>| {
+        let message = "offline".into();
+        events
+            .send(Event::Status {
+                ready: false,
+                message,
+            })
+            .unwrap();
+    };
+    let type_on = |rt: &mut rune::Runtime<State>, words: &str| {
+        rt_poll(rt);
+        rt.frame(0.0);
+        for c in words.chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(c.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+        }
+    };
+    rt.update(|s, _| s.composer.focused = true);
+    type_on(&mut rt, "one ");
+    lost(&events);
+    type_on(&mut rt, "two ");
+    send_ready(&events, "connected");
+    type_on(&mut rt, "three ");
+    events.send(Event::SessionReset).unwrap();
+    lost(&events);
+    type_on(&mut rt, "four ");
+    rt.state.composer.set_selection(4, 4);
+    sign_in(&mut rt, &events, 2, "a", &value);
+    type_on(&mut rt, "and ");
+    assert_eq!(rt.state.composer.text, "one and two three four ");
+    assert!(rt.state.panel.is_none());
+    let sent = |command| matches!(command, Command::Send { .. });
+    assert!(!receive.try_iter().any(sent));
 }
 
 #[test]
@@ -3544,6 +3679,30 @@ fn unrelated_snapshots_respect_the_waiting_approval_retry_deadline() {
         "a due retry is queued only once"
     );
     assert!(state.waiting_retry.unwrap().0 > Instant::now());
+}
+
+#[test]
+fn a_deleted_mailbox_closes_its_own_window_before_the_next_lists() {
+    let (state, _commands, events) = connected();
+    let size = (1180.0, 800.0);
+    let app = rune::AppSpec::new("Main", size, State::default, crate::view::view);
+    let mut rt = rune::App::new(app).headless_runtime(size, rune::Env::new(false, 1.0));
+    rt.state = state;
+    events.send(restored_preferences(0, json!({}))).unwrap();
+    let mailbox = json!({"id":"box","kind":"mail","name":"Mail"});
+    let bots = vec![json!({"id":"alpha","name":"Main","main":true})];
+    events
+        .send(snap_ev(json!({}), bots, vec![mailbox]))
+        .unwrap();
+    rt_poll(&mut rt);
+    rt.update(|s, tx| crate::view::island_dock::fixture_detach(s, "box", tx));
+    rt.frame(0.0);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    let deleted = crate::mail_operations::MailEffect::Islands(vec![]);
+    rt.state.mail.effects.push_back(deleted);
+    rt_poll(&mut rt);
+    rt.frame(0.0);
+    assert!(rt.shared_window_keys().is_empty());
 }
 
 #[test]

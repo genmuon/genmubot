@@ -465,14 +465,14 @@ fn memory_kind_label(kind: &str) -> String {
 fn format_space_path(path: &str) -> String {
     let trimmed = path.trim().trim_matches('/');
     if let Some(rest) = trimmed.strip_prefix("mine/") {
-        format!("{}/{rest}", tr("我的资料"))
+        format!("{} › {}", tr("我的资料"), rest.replace('/', " › "))
     } else if trimmed == "mine" {
         tr("我的资料")
     } else if let Some(rest) = trimmed
         .strip_prefix("company/")
         .or_else(|| trimmed.strip_prefix("files/"))
     {
-        format!("{}/{rest}", tr("公司资料"))
+        format!("{} › {}", tr("公司资料"), rest.replace('/', " › "))
     } else if matches!(trimmed, "company" | "files") {
         tr("公司资料")
     } else {
@@ -510,7 +510,7 @@ fn scope_tab_entries(
         (
             SearchScope::Memory,
             "search-scope-memory",
-            &icons::SPARKLES,
+            &icons::BOOKMARK,
             "记忆与技能",
             counts.memory,
         ),
@@ -892,7 +892,10 @@ fn bot_row(
         // An sm avatar is 24pt.
         .child(crate::art::avatar(s, bot, 24.0, k.dark))
         .child(description)
-        .on_press(press)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            press(s);
+            crate::view::conversation::type_next(s, tx);
+        })
 }
 
 fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> El {
@@ -964,7 +967,7 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
         .filter(|text| !text.is_empty());
     let shown_path = format_space_path(&hit.path);
     let subtitle = match snippet {
-        Some(snippet) => format!("{shown_path} · {snippet}"),
+        Some(snippet) => format!("{shown_path}\u{2003}{snippet}"),
         None => shown_path,
     };
     let description = col()
@@ -1017,11 +1020,11 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         kind_label.clone()
     };
     let title = match bot {
-        Some(bot) if hit.kind != "shared_memory" => format!("{bot} · {base_name}"),
+        Some(bot) if hit.kind != "shared_memory" => format!("{bot}\u{2003}{base_name}"),
         _ => base_name,
     };
     let (glyph, tint) = match hit.kind.as_str() {
-        "skill" => (&icons::SPARKLES, k.c.text_accent),
+        "skill" => (&icons::ZAP, k.c.text_accent),
         "persona" => (&icons::USER, k.c.text_weak),
         "shared_memory" => (&super::icons::USERS_GROUP, k.c.text_accent),
         _ => (&super::icons::FILE_TEXT, k.c.text_weak),

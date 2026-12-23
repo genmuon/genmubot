@@ -24,6 +24,17 @@ struct Cx<'a> {
     /// The width this part has to itself: the pane's, less what cards, columns and grids
     /// around it take.
     room: f32,
+    /// Inside a row that is pressed as a whole.
+    in_row: bool,
+}
+
+/// Pressing a control of a card leaves the keyboard in a message being typed.
+fn keeps_typing(cx: &Cx, key: El) -> El {
+    crate::view::conversation::goes_on_typing(cx.s, key)
+}
+
+fn typing(cx: &Cx) -> bool {
+    crate::view::conversation::typing(cx.s, crate::view::quota::PHONE)
 }
 
 /// What each of `n` equal shares of `room` gets, with a gap between them.
@@ -43,6 +54,7 @@ pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     let root = root_path("r", node);
     part(
         &Cx {
+            in_row: false,
             s,
             k,
             id,
@@ -68,6 +80,7 @@ pub(super) fn answer(
 ) -> El {
     let titled = node["t"] == "card" && str_of(node, "title").is_some();
     let mut cx = Cx {
+        in_row: false,
         s,
         k,
         id,
@@ -423,7 +436,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             // The words start at the card's edge, as a check's do; the tint runs past them.
             let title = super::super::list_row::states(
                 k,
-                row()
+                keeps_typing(cx, row())
                     .role("button")
                     .focusable(true)
                     .self_stretch()
@@ -502,6 +515,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     move |_: &State, i| format!("widget-slot-{key_path}.{i}").into(),
                     move |s: &State, i| {
                         let cx = Cx {
+                            in_row: false,
                             s,
                             k: &kit,
                             id: &id,
@@ -643,8 +657,14 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "button" => return row().child(button(cx, node).key(key)),
         "input" => input(cx, node, &key),
         "select" => select(cx, node, &key),
-        "toggle" if cx.reply.is_some() => toggle(cx, node).build(k).w_full().min_h(32.0),
-        "toggle" => toggle(cx, node).build(k).w_full(),
+        "toggle" => {
+            let switch = keeps_typing(cx, toggle(cx, node).build(k)).w_full();
+            if cx.reply.is_some() {
+                switch.min_h(32.0)
+            } else {
+                switch
+            }
+        }
         "check" => check(cx, node, true),
         "slider" => slider(cx, node, &key),
         "tabs" | "filter" => tabs(cx, node, &key),
@@ -657,7 +677,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "link" => {
             let url = str_of(node, "url").unwrap_or_default().to_owned();
             let id = cx.id.to_owned();
-            text(str_of(node, "label").unwrap_or(&url).to_owned())
+            let link = text(str_of(node, "label").unwrap_or(&url).to_owned());
+            keeps_typing(cx, link)
                 .role("link")
                 .focusable(true)
                 .focus_ring(1.5, 1.0, k.c.border_focus)
@@ -857,7 +878,9 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
                     .min_w(0.0)
                     .wrap_anywhere()
             }));
-        let active = |cell: El| super::super::list_row::states(k, cell.focusable(true), false);
+        let active = |cell: El| {
+            super::super::list_row::states(k, keeps_typing(cx, cell).focusable(true), false)
+        };
         group = group.child(if link {
             let url = str_of(item, "url").unwrap_or_default().to_owned();
             let id = cx.id.to_owned();
@@ -987,7 +1010,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                 let (toggled, flip) = crate::view::connector_widget::folding(cx.s, cx.id, fold);
                 let folded = initial_folded ^ toggled;
                 shut = folded;
-                row()
+                keeps_typing(cx, row())
                     .key(format!("widget-fold-{path}"))
                     .role("button")
                     .label(title.to_owned())
@@ -1076,7 +1099,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     }
     let press = handler(node, "press");
     if press.is_some() {
-        body = body
+        body = keeps_typing(cx, body)
             .role("button")
             .focusable(true)
             .focus_halo(k, crate::theme::radius::MD)
@@ -1402,7 +1425,7 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
         e = e.size(32., 32.).center();
     }
     match field_event(cx, node, "change") {
-        Some(f) => super::super::list_row::states(k, e.focusable(true), false)
+        Some(f) => super::super::list_row::states(k, keeps_typing(cx, e).focusable(true), false)
             .on_press(move |s: &mut State| f(s, Value::Bool(!on))),
         None => e,
     }
@@ -1500,12 +1523,13 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     });
     let notes = notes.map(|notes| {
         // The line wraps between two of them instead of cutting one short.
-        let mut said = row().gaps(0.0, 4.0).flex_wrap().min_w(0.0);
-        for (i, note) in notes.iter().enumerate() {
-            let words = note[0].as_str().unwrap_or_default();
-            let more = if i + 1 < notes.len() { " ·" } else { "" };
+        let mut said = row().gaps(0.0, 12.0).flex_wrap().min_w(0.0);
+        for note in notes {
+            let Some(words) = note[0].as_str().filter(|words| !words.is_empty()) else {
+                continue;
+            };
             said = said.child(
-                text(format!("{words}{more}"))
+                text(words)
                     .font(font(k, 12.0, 400.0))
                     .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted))
                     .wrap_anywhere()
@@ -1572,10 +1596,8 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         let at = child_path(path, i, child);
         line = line.child(match child["t"].as_str() {
             Some("toggle") if !separate => {
-                let switch = toggle(cx, child)
-                    .hide_label()
-                    .build(k)
-                    .key(format!("widget-toggle-{at}"));
+                let switch = toggle(cx, child).hide_label().build(k);
+                let switch = keeps_typing(cx, switch).key(format!("widget-toggle-{at}"));
                 if cx.reply.is_some() {
                     switch.min_h(32.)
                 } else {
@@ -1583,13 +1605,22 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
                 }
             }
             Some("check") if !separate => check(cx, child, false).key(format!("widget-check-{at}")),
-            _ => part(cx, child, &at),
+            _ => part(
+                &Cx {
+                    in_row: !inert,
+                    ..*cx
+                },
+                child,
+                &at,
+            ),
         });
     }
     let e = match above {
         Some(title) => col().w_full().child(title).child(line).pb(4.),
         None => line,
     };
+    // Also a row that is only carried into the chat.
+    let e = e.preserve_focus_on_press(typing(cx));
     let e = match (press, open) {
         (Some(h), _) => e.on_press(fire_on(cx, h, Value::Null)),
         (None, Some(url)) => {
@@ -1897,8 +1928,12 @@ fn stat(cx: &Cx, node: &Value) -> El {
         // list_row::states lifts a selected row onto another face; the accent already marks it.
         Some(h) => carry_card(
             cx,
-            super::super::list_row::states(k, e.role("button").focusable(true), false)
-                .on_press(fire_on(cx, h, Value::Null)),
+            super::super::list_row::states(
+                k,
+                keeps_typing(cx, e).role("button").focusable(true),
+                false,
+            )
+            .on_press(fire_on(cx, h, Value::Null)),
             node,
             false,
         ),
@@ -1910,7 +1945,8 @@ fn button(cx: &Cx, node: &Value) -> El {
     use rune_kit::ButtonVariant as V;
     let p = props(node);
     if let Some((root, owner)) = cx.reply {
-        return answers::button(cx.s, cx.k, (cx.id, cx.pane), root, owner, p);
+        let button = answers::button(cx.s, cx.k, (cx.id, cx.pane), root, owner, p);
+        return keeps_typing(cx, button);
     }
     let variant = if p["tone"] == "danger" {
         V::Danger
@@ -1939,9 +1975,11 @@ fn button(cx: &Cx, node: &Value) -> El {
     let disabled = p["disabled"] == true;
     match handler(node, "press") {
         Some(h) if !disabled => b = b.on_press(fire_on(cx, h, Value::Null)),
+        // Switched off, it leaves the press to the row around it.
+        _ if cx.in_row => return b.disabled(true).build(cx.k),
         _ => b = b.disabled(true),
     }
-    b.build(cx.k)
+    keeps_typing(cx, b.build(cx.k))
 }
 
 fn edit_key(cx: &Cx, key: &str) -> String {
@@ -2152,7 +2190,7 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
         .unwrap_or_default();
     let mine = format!("{SELECT_PREFIX}{}\n{key}", cx.id);
     let open = super::super::select_open(cx.s, &mine);
-    row().w_full().child(super::super::select_field(
+    let field = super::super::select_field(
         cx.k,
         &format!("{mine}-trigger"),
         &shown,
@@ -2160,7 +2198,8 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
         open,
         handler(node, "change").is_none(),
         move |s: &mut State| super::super::toggle_select(s, &mine),
-    ))
+    );
+    row().w_full().child(keeps_typing(cx, field))
 }
 
 /// The open widget select's list, mounted over the window as the app's other selects are.
@@ -2411,7 +2450,9 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     let need = super::super::tabs::text_width(cx.k, choices.iter().map(|(_, s)| s.as_str()));
     let field = if cx.reply.is_some() && need > cx.room {
         use super::super::choice_group::{Choice, ChoiceGroup};
-        let mut group = ChoiceGroup::new(&strip_id, name).disabled(disabled);
+        let mut group = ChoiceGroup::new(&strip_id, name)
+            .keeps_focus(typing(cx))
+            .disabled(disabled);
         for (i, (value, label)) in choices.into_iter().enumerate() {
             group = group.choice(Choice::new(
                 format!("{key}-{i}"),
@@ -2424,7 +2465,7 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     } else {
         let mut strip = super::super::tabs::choices(cx.k, &strip_id, &name);
         for (i, (value, label)) in choices.into_iter().enumerate() {
-            strip = strip.child(super::super::tabs::choice_on(
+            let tab = super::super::tabs::choice_on(
                 cx.k,
                 &strip_id,
                 &format!("{key}-{i}"),
@@ -2432,7 +2473,8 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
                 value == current,
                 disabled,
                 choose(value),
-            ));
+            );
+            strip = strip.child(keeps_typing(cx, tab));
         }
         if cx.reply.is_none() {
             return row().w_full().child(strip.shrink().min_w(0.0).scroll_x());
@@ -2581,7 +2623,7 @@ fn chart_readout(cx: &Cx, node: &Value, key: &str, value: String, i: usize, coun
         Some(name) if labels.len() == count => {
             // Keep the number in sight even if the axis label takes several lines.
             if cx.reply.is_some() && rune::text::measure(name, &[], face, None).0 > cx.room * 0.5 {
-                format!("{value} · {name}")
+                format!("{value}\u{2003}{name}")
             } else {
                 format!("{name}: {value}")
             }
@@ -2649,7 +2691,7 @@ fn sample(cx: &Cx, node: &Value, key: &str, values: &[f32]) -> El {
             .iter()
             .map(|v| format_chart_value(*v))
             .collect::<Vec<_>>()
-            .join(" / ")
+            .join(", ")
     };
     let description = if name.is_empty() {
         figure.clone()
@@ -2901,7 +2943,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .filter_map(|s| s.get(i).copied().map(format_chart_value))
             .collect();
         if !vals.is_empty() {
-            wrap = wrap.child(chart_readout(cx, node, key, vals.join(" / "), i, max_len));
+            wrap = wrap.child(chart_readout(cx, node, key, vals.join(", "), i, max_len));
         }
     }
     col()
@@ -3757,6 +3799,7 @@ mod tests {
             {"t":"input","p":{"key":"note-a","value":"alpha"}}
         ]});
         let cx = Cx {
+            in_row: false,
             s: &s,
             k: &crate::theme::kit(false),
             id: "w",

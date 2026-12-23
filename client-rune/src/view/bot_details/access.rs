@@ -77,7 +77,7 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
         row()
             .key(APPROVAL_MENU)
             .role("button")
-            .label(format!("{} · {}", tr("批准方式"), tr(caption)))
+            .label(format!("{}, {}", tr("批准方式"), tr(caption)))
             .expanded(open)
             .focusable(!disabled)
             .disabled(disabled)
@@ -480,8 +480,10 @@ fn runtime_selects(
         rows.extend(status);
         if needs_return {
             let target = id.clone();
-            rows.push(line("", k).child(panels::small_action(
+            rows.push(line("", k).child(panels::beside_chat(
+                s,
                 k,
+                rune_kit::ButtonVariant::Neutral,
                 "bot-computer-return",
                 "迁回当前工作台",
                 disabled || stop_pending,
@@ -754,7 +756,7 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         .padding(8.0)
         .gap(4.0)
         .key("bot-computer-copy-status")
-        .child(muted(format!("{caption} · {target_name}"), k).wrap_anywhere());
+        .child(muted(format!("{caption}\u{2003}{target_name}"), k).wrap_anywhere());
     if let Some(error) = moving.str_nonempty("error") {
         let translated = genmubot_client_core::i18n::t_server(error);
         let translated = error
@@ -771,16 +773,24 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         let bot_id = bot["id"].as_str()?.to_owned();
         let target = target.map(str::to_owned);
         contents = contents.child(
-            panels::small_action(k, "bot-computer-copy-retry", "重试", disabled, move |s| {
-                queue(
-                    s,
-                    BotAction::SetComputer {
-                        bot: bot_id.clone(),
-                        computer: target.clone(),
-                        copy: true,
-                    },
-                );
-            })
+            panels::beside_chat(
+                s,
+                k,
+                rune_kit::ButtonVariant::Neutral,
+                "bot-computer-copy-retry",
+                "重试",
+                disabled,
+                move |s| {
+                    queue(
+                        s,
+                        BotAction::SetComputer {
+                            bot: bot_id.clone(),
+                            computer: target.clone(),
+                            copy: true,
+                        },
+                    );
+                },
+            )
             .self_start(),
         );
     }
@@ -859,8 +869,10 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
     let reading = s.bot_details.reading.contains(&path);
     let report = current_report(s, bot, &path);
     let request_path = path.clone();
-    let mut items = vec![row().w_full().padding(8.0).child(panels::small_action(
+    let mut items = vec![row().w_full().padding(8.0).child(panels::beside_chat(
+        s,
         k,
+        rune_kit::ButtonVariant::Neutral,
         "bot-development-readiness",
         if reading {
             "正在处理"
@@ -1065,7 +1077,7 @@ fn ssh_target_row(
             .filter(|(field, _)| target[*field] == true)
             .map(|(_, label)| tr(label))
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join("\u{2003}");
         return Some(
             col()
                 .w_full()
@@ -1175,7 +1187,7 @@ fn ssh_target_row(
             ssh_grant_chip(
                 k,
                 format!("bot-ssh-target-{id}-{field}"),
-                format!("{name} · {label}"),
+                format!("{name}, {label}"),
                 label,
                 on,
                 disabled || restricted,
@@ -1671,7 +1683,7 @@ fn computer_grants<'a>(
                         .grow(1.0)
                         .min_w(0.0)
                         .child(copy(name, k))
-                        .child(muted(format!("{computer_name} · {expiry}"), k)),
+                        .child(muted(format!("{computer_name}\u{2003}{expiry}"), k)),
                 )
                 .child(
                     button(

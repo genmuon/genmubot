@@ -544,14 +544,14 @@ fn error(s: &State, path: &str, k: &Kit) -> Option<El> {
 /// The categories shown in the Bot settings navigator.
 fn settings_pages() -> [(Tab, &'static str, &'static rune::Icon); 6] {
     use super::{
-        icons::{SEND, SPARKLES},
+        icons::{BOOKMARK, SEND},
         panels::icons as glyphs,
     };
     [
         (Tab::Profile, "bot-tab-profile", &glyphs::BOT),
         (Tab::Access, "bot-tab-access", &glyphs::SHIELD_CHECK),
         (Tab::Channels, "bot-tab-channels", &SEND),
-        (Tab::Memory, "bot-tab-memory", &SPARKLES),
+        (Tab::Memory, "bot-tab-memory", &BOOKMARK),
         (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
         (Tab::Routines, "bot-tab-routines", &glyphs::CALENDAR_CLOCK),
     ]
@@ -1215,6 +1215,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     let card = if side_renaming {
         let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
         col()
+            .focus_return(name_key)
             .gap(3.0)
             .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))
@@ -1324,6 +1325,11 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         && let Some(bot) = side_target(s)
         && let Some((dialog, height)) = confirm(s, k, bot, 400.0_f32.min(view[0] - 40.0))
     {
+        let dialog = if super::popout::in_prompt(s) {
+            super::popout::grow_to(s, dialog, view, height)
+        } else {
+            dialog
+        };
         // ConfirmDialog is locked while its action is in flight.
         return vec![super::panels::stacked(s, k, dialog, height, view, |s| {
             if !locked(s) {
@@ -1534,7 +1540,8 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
         queue(s, action);
     };
     let words = error.as_deref().unwrap_or(&body);
-    let mut height = super::confirm_dialog::height(s, k, &title, words, width);
+    let mut height = super::confirm_dialog::height(s, k, &title, words, width)
+        + super::confirm_dialog::wrapped_footer_height(k, &caption, width);
     let mut body = super::confirm_dialog::consequence(k, words);
     if error.is_some() {
         body = body.color(crate::theme::danger(k)).role("alert");

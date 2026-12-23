@@ -1,6 +1,6 @@
 //! Virtual browser chrome toolbar & live interactive view, shared between the docked
 //! `chat_side` Browser tab and the full-screen `screen::PAGE` CardWindow.
-use super::super::{small_action, small_primary, tr};
+use super::super::{beside_chat, tr};
 use super::{Ask, TOUCH, ask, can_input, failure, is_virtual, picture, typing};
 use crate::model::State;
 use crate::view::{icon_key, icons};
@@ -157,6 +157,8 @@ pub(super) fn nav_action(s: &mut State, action: &'static str) {
     }
     if ask(s, Ask::Browser(json!({"action": action}))) {
         s.screen.browser.navigating = true;
+        // An address still being typed in would not follow the page.
+        s.screen.browser.url_draft.focused = false;
     }
 }
 
@@ -233,8 +235,10 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
     };
 
     let takeover = if held {
-        small_primary(
+        beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Submit,
             "virtual-browser-takeover",
             "交还给 Bot",
             !s.ready || control_busy,
@@ -243,8 +247,10 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
             },
         )
     } else {
-        small_action(
+        beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Neutral,
             "virtual-browser-takeover",
             "接管操作",
             !s.ready || control_busy,
@@ -321,8 +327,10 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
             |s| nav_action(s, "close"),
         )
     } else {
-        small_action(
+        beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Neutral,
             "virtual-browser-close",
             "结束会话",
             !s.ready || navigating,
@@ -355,7 +363,7 @@ fn watch_hint(k: &Kit) -> El {
         )
         .child(
             text(tr(
-                "Bot 正在操作虚拟浏览器 · 点「接管操作」可手动登录或处理验证",
+                "Bot 正在操作虚拟浏览器，点「接管操作」可手动登录或处理验证",
             ))
             .font(crate::theme::font(k, 12.0, 400.0))
             .color(k.c.text_weak)

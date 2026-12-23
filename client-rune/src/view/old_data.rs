@@ -42,7 +42,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     &[&count("bots"), &count("conversations")],
                 ),
                 None,
-                vec![(tr("好"), ButtonVariant::Submit, Reply::Close)],
+                vec![(tr("关闭"), ButtonVariant::Submit, Reply::Close)],
             ),
             "failed" => (
                 tr("导入以前的对话没有完成"),
@@ -81,7 +81,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                         s.panel_cache.remove(PATH);
                     }
                 })
-                .build(k)
+                .build_beside_chat(s, k)
                 .key(format!("old-data-{i}"))
         },
     ));

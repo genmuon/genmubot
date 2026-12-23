@@ -1,5 +1,6 @@
 //! Commander rooms keep the conversation and composer. When a plan is running
 //! or awaiting review, the execution board projects the server's plan snapshot.
+use super::icon_key::keeps_typing;
 use super::*;
 use crate::theme::{self, Button, radius};
 use genmubot_client_core::i18n::t;
@@ -149,11 +150,12 @@ fn tool_button(
     k: &Kit,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    Button::new(label)
+    let button = Button::new(label)
         .variant(ButtonVariant::Neutral)
         .on_press(on_press)
         .build_wrapped(k)
-        .key(key.into())
+        .key(key.into());
+    keeps_typing(button, super::quota::PHONE)
 }
 
 fn control(s: &State, k: &Kit, p: &Value, action: &'static str, index: Option<usize>) -> El {
@@ -180,7 +182,7 @@ fn control_with_key(
     let plan_id = p["plan_id"].as_str().unwrap_or_default().to_owned();
     let phase = p["phase"].clone();
     let disabled = !s.ready || s.busy;
-    Button::new(label)
+    let button = Button::new(label)
         .variant(if primary {
             ButtonVariant::Submit
         } else {
@@ -205,7 +207,8 @@ fn control_with_key(
             }
         })
         .build_wrapped(k)
-        .key(key)
+        .key(key);
+    keeps_typing(button, super::quota::PHONE)
 }
 
 fn adjust(k: &Kit, proposed: bool) -> El {
@@ -277,7 +280,7 @@ fn detail(k: &Kit, s: &State, p: &Value, i: usize) -> El {
         .collect::<Vec<_>>();
     if !upstream.is_empty() {
         card = card.child(
-            text(format!("{} · {}", tr("前置任务"), upstream.join(" / ")))
+            text(format!("{}\u{2003}{}", tr("前置任务"), upstream.join(", ")))
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
@@ -409,12 +412,14 @@ fn active_step<'a>(s: &'a State, task: &Value) -> Option<&'a str> {
 }
 
 fn action_card(k: &Kit) -> El {
-    list_row::states(k, theme::card(k).role("button").focusable(true), false)
+    let card = theme::card(k).role("button").focusable(true);
+    list_row::states(k, keeps_typing(card, super::quota::PHONE), false)
 }
 
 fn task_card(s: &State, k: &Kit, task: &Value, i: usize, lane: usize) -> El {
     let card = action_card(k)
         .key(format!("coord-task-{i}"))
+        .focus_return("coord-back")
         .label(title(task))
         .on_press(move |s: &mut State| inspect(s, i))
         .gap(8.0)
@@ -582,6 +587,7 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32, max_lane_h: f32) -> El {
                 .children(report.map(|(_, label)| {
                     action_card(k)
                         .key("coord-report")
+                        .focus_return("coord-back")
                         .label(tr(label))
                         .on_press(open_records)
                         .px(12.0)
@@ -613,8 +619,9 @@ fn updates(s: &State, k: &Kit, p: &Value, narrow: bool) -> El {
         card = card.max_w(timeline::REPLY_WIDTH);
     }
     card.child(
-        list_row::pressable(k, false)
+        keeps_typing(list_row::pressable(k, false), super::quota::PHONE)
             .key("coord-records")
+            .focus_return("coord-back")
             .w_full()
             .min_h(36.0)
             .px(12.0)
@@ -645,16 +652,14 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
     let phase = p.str_nonempty("phase").unwrap_or_default();
     let mut tools = row().gap(8.0).center_y().flex_wrap().justify_end();
     if s.collaboration_ui.records || s.collaboration_ui.flow || selected(s, p).is_some() {
-        tools = tools.child(tool_button(
-            "coord-back",
-            tr("返回看板"),
-            k,
-            return_to_workspace,
-        ));
+        let back = tool_button("coord-back", tr("返回看板"), k, return_to_workspace);
+        tools = tools.child(back.focus_return("coord-flow"));
     } else {
-        tools = tools.child(tool_button("coord-flow", tr("分工图"), k, |s| {
+        let flow = tool_button("coord-flow", tr("分工图"), k, |s| {
             s.collaboration_ui.flow = true
-        }));
+        });
+        // One takes the place of the other, and so does its focus.
+        tools = tools.child(flow.focus_return("coord-back"));
     }
     tools = match phase {
         "running" if p.str_nonempty("report").is_none() => {

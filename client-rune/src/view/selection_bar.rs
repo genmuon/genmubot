@@ -546,7 +546,7 @@ fn button<S: 'static>(s: &State, k: &Kit, id: &str) -> Option<(String, String, E
     }
     let (label, glyph) = match id {
         "translate" => (tr("翻译"), &icons::GLOBE),
-        "explain" => (tr("解释"), &icons::SPARKLES),
+        "explain" => (tr("解释"), &icons::INFO),
         "summarize" => (tr("总结"), &more::FILE_TEXT),
         "search" => (tr("搜索"), &icons::SEARCH),
         "copy" => (tr("复制"), &icons::COPY),
@@ -874,11 +874,8 @@ pub(crate) fn window<S: 'static>(
         .children(context_row)
         .child(list);
     if let Some(notice) = w.notice {
-        body = body.child(super::notice::danger_in(
-            k,
-            notice,
-            move |s: &mut S, question| act(s, Do::AskCat(question)),
-        ));
+        let ask = move |s: &mut S, question| act(s, Do::AskCat(question));
+        body = body.child(super::notice::danger_in(k, notice, true, ask));
     }
     crate::theme::surface(body.child(line), s, k, 16)
 }

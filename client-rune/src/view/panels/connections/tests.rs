@@ -51,6 +51,64 @@ impl crate::hooks::ClientHooks for Admin {
 }
 
 #[test]
+fn team_catalog_refresh_and_late_replies_drop_only_the_replaced_accounts_draft() {
+    use crate::view::connector_widget::notion;
+    fn title(s: &State) -> &str {
+        &s.connector_widgets.notion.title.as_ref().unwrap().text
+    }
+    for (callback, same_label) in [(false, false), (true, false), (false, true)] {
+        let catalog = |account, status| {
+            let mut item = json!({"id":"notion","account":account,"status":status});
+            if same_label {
+                item["grant_id"] = json!(account);
+                item["account"] = json!("2 tools");
+            }
+            json!({"connectors":[item]})
+        };
+        let mut s = state("notion");
+        s.hooks = std::sync::Arc::new(Admin);
+        s.connections.team = true;
+        s.panel_cache
+            .insert(TEAM.into(), catalog("first", "connected"));
+        notion::create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("private draft"));
+        notion::create(&mut s, "team-notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("shared draft"));
+        notion::close(&mut s);
+
+        crate::controller::apply_panel(&mut s, TEAM.into(), Ok(catalog("first", "connected")));
+        notion::create(&mut s, "team-notion");
+        assert_eq!(title(&s), "shared draft");
+        notion::close(&mut s);
+
+        if callback {
+            let scope = Scope {
+                session: 7,
+                id: "notion".into(),
+                serial: 1,
+                kind: Kind::Disconnect,
+                team: true,
+            };
+            s.connections.pending = Some(scope.clone());
+            select(&mut s, None);
+            let reply = catalog("first", "disconnected")["connectors"][0].clone();
+            assert!(finish(
+                &mut s,
+                &scope,
+                Ok(Answer::Connector(reply)),
+                Instant::now()
+            ));
+        } else {
+            crate::controller::apply_panel(&mut s, TEAM.into(), Ok(catalog("second", "connected")));
+        }
+        notion::create(&mut s, "team-notion");
+        assert_eq!(title(&s), "", "callback={callback}");
+        notion::create(&mut s, "notion");
+        assert_eq!(title(&s), "private draft");
+    }
+}
+
+#[test]
 fn reconnect_stays_in_the_original_scope_and_preserves_an_open_editor() {
     let mut s = State {
         ready: true,
@@ -1132,6 +1190,84 @@ fn a_refused_oauth_ends_the_wait_with_the_web_notice() {
         s.connections.error.as_deref(),
         Some(tr("授权没有完成，请再试一次。").as_str())
     );
+}
+
+#[test]
+fn a_page_left_or_a_failed_sign_in_brings_no_widget_later() {
+    type Leave = fn(&mut Runtime<State>);
+    let ways: [(&str, Leave); 13] = [
+        ("signed in", |_| {}),
+        ("signed in, though no browser opened", |rt| {
+            rt.state.connections.error = Some("synthetic".into())
+        }),
+        ("signed in, then closed", |rt| {
+            rt.state.boot["connectors"][1]["status"] = "connected".into();
+            rt.state.ready = false;
+            crate::view::stage::close(&mut rt.state);
+        }),
+        ("card closed", |rt| crate::view::stage::close(&mut rt.state)),
+        ("back to the list", |rt| assert!(back(&mut rt.state))),
+        ("another app", |rt| {
+            select(&mut rt.state, Some("github".into()))
+        }),
+        ("another page", |rt| {
+            rt.state.stage.market = crate::view::market::sheet::SKILLS
+        }),
+        ("cancelled", |rt| tap(rt, "connection-auth-cancel")),
+        ("refused", |rt| {
+            rt.state.boot["connectors"][1]["authorization_failed"] = json!(["synthetic"])
+        }),
+        ("timed out", |rt| {
+            let late = Instant::now() + AUTH_TIME;
+            assert!(poll(&mut rt.state, late, &mut Tx::default()));
+        }),
+        ("not started", |rt| {
+            cancel_wait(&mut rt.state);
+            request(&mut rt.state, Kind::Connect);
+            let scope = take_write(&mut rt.state).scope;
+            let failed = Err("offline".into());
+            assert!(finish(&mut rt.state, &scope, failed, Instant::now()));
+        }),
+        ("another account", |rt| {
+            reset_session(&mut rt.state);
+            rt.state.boot["connectors"][1]["status"] = "connected".into();
+        }),
+        ("added elsewhere", |rt| {
+            rt.state.islands = vec![json!({"id":"pages","kind":"notion"})];
+            rt.state.boot["connectors"][1]["status"] = "connected".into();
+        }),
+    ];
+    for (way, leave) in ways {
+        let mut s = state("github");
+        // The card may still be open on the team's apps; the widget is the owner's own.
+        s.connections.team = true;
+        connect_widget(&mut s, "notion");
+        request(&mut s, Kind::Connect);
+        let connect = take_write(&mut s);
+        let url = json!({"url":"https://example.test/oauth/authorize?state=synthetic"});
+        let auth = connect.decode(Ok(url)).unwrap();
+        assert!(finish(&mut s, &connect.scope, Ok(auth), Instant::now()));
+        let mut rt = Runtime::new(s, whole, (720.0, 800.0), Env::new(false, 1.0));
+        leave(&mut rt);
+        let s = &mut rt.state;
+        let mut added = 0;
+        for _ in 0..2 {
+            poll(s, Instant::now(), &mut Tx::default());
+            add_widget(s);
+            added += std::mem::take(&mut s.actions)
+                .iter()
+                .filter(|action| {
+                    matches!(action, Action::Scoped { action, .. }
+                        if matches!(**action, Action::CreateConnectorIsland(_)))
+                })
+                .count();
+            s.ready = true;
+            // Much later the app is connected after all, and has no widget.
+            s.boot["connectors"][1]["status"] = "connected".into();
+            s.islands.clear();
+        }
+        assert_eq!(added, usize::from(way.starts_with("signed in")), "{way}");
+    }
 }
 
 #[test]

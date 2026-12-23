@@ -29,6 +29,7 @@ pub(super) struct MailView<'a> {
     ui: &'a MailUi,
     pub current: Option<String>,
     pub busy: bool,
+    pub draft_leaving: bool,
     pub session: Option<u32>,
     pub boxes: &'a HashMap<String, Mailbox>,
     pub drafts: &'a HashMap<String, Compose>,
@@ -57,13 +58,12 @@ impl MailView<'_> {
     }
     pub fn scope(&self) -> Option<Scope> {
         let b = self.mailbox()?;
-        Some(Scope {
-            session: self.session?,
-            island: self.current.clone()?,
-            address: b.status.as_ref().and_then(|status| status.address.clone()),
-            folder: b.folder.clone(),
-            revision: b.revision,
-        })
+        Some(Scope::new(
+            self.session?,
+            self.current.as_deref()?,
+            &b.folder,
+            Some(b),
+        ))
     }
     pub fn can_reconcile_transfer(&self, target: &ChatTarget) -> bool {
         self.scope().is_some_and(|scope| {
@@ -94,6 +94,7 @@ impl<'a> View<'a> {
             },
             mail: MailView {
                 ui,
+                draft_leaving: id.as_deref().is_some_and(|id| state.mail.draft_leaving(id)),
                 current: id,
                 busy,
                 session: state.mail.session,

@@ -531,8 +531,10 @@ const SHELF: usize = 100;
 /// no `q` the owner's sidebar as they arranged it, section by section.
 pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiResult {
     let words = search.q.trim();
+    let grant_id = a.connectors.notion_grant_id();
     if words.is_empty() && !search.fresh && notion_linked(&a) {
-        if let Some(cached) = cached_notion(&a) {
+        if let Some(cached) = cached_notion(&a).filter(|value| value["grant_id"] == json!(grant_id))
+        {
             return Ok(Json(cached));
         }
     }
@@ -555,7 +557,12 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     if !words.is_empty() {
         let tool = search_tool(&names).ok_or_else(|| bad("Notion 没有提供搜索。"))?;
         let reply = call(tool, json!({"query": words})).await?;
-        return Ok(Json(json!({"pages": pages(&reply, PAGES, false)})));
+        if a.connectors.notion_grant_id() != grant_id {
+            return Err(bad("授权会话已经改变。"));
+        }
+        return Ok(Json(
+            json!({"pages": pages(&reply, PAGES, false), "grant_id":grant_id}),
+        ));
     }
     // The sidebar says which sections, in which order; a Notion that cannot say, or would not
     // this time, has the usual. The teamspaces are asked at the same time, not after it.
@@ -596,7 +603,11 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
                 .iter()
                 .map(|(id, name)| json!({"id": id, "name": name}))
                 .collect();
-            let payload = json!({"sections": sections, "teamspaces": teamspaces});
+            if a.connectors.notion_grant_id() != grant_id {
+                return Err(bad("授权会话已经改变。"));
+            }
+            let payload =
+                json!({"sections": sections, "teamspaces": teamspaces, "grant_id":grant_id});
             if failed.is_none() && tabs.is_ok() && teams_reply.is_ok() {
                 store_notion_cache(&a, cache_gen, payload.clone());
             }
@@ -716,6 +727,7 @@ fn pages(reply: &Value, most: usize, section: bool) -> Vec<Value> {
 
 #[derive(Deserialize)]
 pub struct PageAt {
+    grant_id: Option<uuid::Uuid>,
     id: String,
 }
 
@@ -738,7 +750,15 @@ fn page_id(given: &str) -> Option<String> {
 
 /// One of Notion's tools, by the end of its name, with the owner's sign-in. What Notion says
 /// when it refuses (a page it will not change, one that is gone) is what the owner reads.
-async fn notion_tool(a: &App, end: &str, body: Value) -> Result<Value, crate::ApiError> {
+async fn notion_tool(
+    a: &App,
+    end: &str,
+    body: Value,
+    grant_id: Option<uuid::Uuid>,
+) -> Result<Value, crate::ApiError> {
+    if a.connectors.notion_grant_id() != grant_id {
+        return Err(bad("授权会话已经改变。"));
+    }
     let tools = a
         .connectors
         .tool_catalog(a, "notion")
@@ -748,19 +768,11 @@ async fn notion_tool(a: &App, end: &str, body: Value) -> Result<Value, crate::Ap
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .find(|name| name.ends_with(end))
-        .ok_or_else(|| bad("Notion 没有提供这项操作。"))?
-        .to_owned();
-    let request = connectors::Request {
-        connector: "notion".into(),
-        method: "TOOL".into(),
-        path: format!("/{tool}"),
-        query: BTreeMap::new(),
-        body: Some(body),
-    };
+        .ok_or_else(|| bad("Notion 没有提供这项操作。"))?;
     // Whole, not cut to what a bot reads: a long page is still one the owner reads here.
     let data = a
         .connectors
-        .call_tool(a, &request)
+        .notion_page_tool(a, tool, body, grant_id)
         .await
         .map_err(connector_error)?;
     if data["isError"] == true {
@@ -808,14 +820,16 @@ fn page(reply: &Value) -> Option<Value> {
 /// `GET /api/connector-widgets/notion/page?id=`: one page to read in place of opening Notion.
 pub async fn notion_page(State(a): State<App>, Query(at): Query<PageAt>) -> ApiResult {
     let id = page_id(&at.id).ok_or_else(|| bad("这不是 Notion 页面。"))?;
-    let reply = notion_tool(&a, "fetch", json!({"id": id})).await?;
-    page(&reply)
-        .map(Json)
-        .ok_or_else(|| bad("Notion 没有返回这个页面。"))
+    let grant_id = a.connectors.notion_grant_id();
+    let reply = notion_tool(&a, "fetch", json!({"id": id}), grant_id).await?;
+    let mut page = page(&reply).ok_or_else(|| bad("Notion 没有返回这个页面。"))?;
+    page["grant_id"] = json!(grant_id);
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
 pub struct PageWrite {
+    grant_id: Option<uuid::Uuid>,
     id: Option<String>,
     #[serde(default)]
     title: String,
@@ -834,7 +848,7 @@ pub async fn notion_save(State(a): State<App>, Json(body): Json<PageWrite>) -> A
     if let Some(id) = &body.id {
         let id = page_id(id).ok_or_else(|| bad("这不是 Notion 页面。"))?;
         let change = json!({"page_id": id, "command": "replace_content", "new_str": body.content, "allow_async": false});
-        notion_tool(&a, "update-page", change).await?;
+        notion_tool(&a, "update-page", change, body.grant_id).await?;
         let title = body.title.trim();
         if body.title_changed && !title.is_empty() {
             let rename = json!({
@@ -843,7 +857,7 @@ pub async fn notion_save(State(a): State<App>, Json(body): Json<PageWrite>) -> A
                 "properties": {"title": title},
                 "allow_async": false,
             });
-            notion_tool(&a, "update-page", rename).await?;
+            notion_tool(&a, "update-page", rename, body.grant_id).await?;
         }
         clear_notion_cache(&a);
         return Ok(Json(json!({"id": id})));
@@ -865,7 +879,7 @@ pub async fn notion_save(State(a): State<App>, Json(body): Json<PageWrite>) -> A
     } else {
         json!({"pages": [page], "creation_mode": "draft", "allow_async": false})
     };
-    let reply = notion_tool(&a, "create-pages", made).await?;
+    let reply = notion_tool(&a, "create-pages", made, body.grant_id).await?;
     clear_notion_cache(&a);
     // The new page's address, so it opens next.
     let url = told(&reply).find_map(|told| told["pages"][0]["url"].as_str().map(str::to_owned));
@@ -880,6 +894,7 @@ pub async fn notion_delete(State(a): State<App>, Json(at): Json<PageAt>) -> ApiR
         &a,
         "delete-pages",
         json!({"page_ids": [id], "user_confirmed": true}),
+        at.grant_id,
     )
     .await?;
     clear_notion_cache(&a);
@@ -1673,11 +1688,59 @@ mod tests {
         .unwrap();
         assert_eq!(list_count.load(Ordering::SeqCst), 2);
 
+        let workspace = uuid::Uuid::new_v4();
+        a.connectors
+            .store
+            .update("notion", |entry| {
+                entry
+                    .fields
+                    .insert("grant_id".into(), workspace.to_string());
+            })
+            .unwrap();
+        let create = |grant: Option<uuid::Uuid>| {
+            let page = serde_json::from_value(json!({
+                "title":"Draft", "content":"For this workspace only", "grant_id": grant
+            }))
+            .unwrap();
+            notion_save(State(a.clone()), Json(page))
+        };
+        let before = calls.lock().unwrap().len();
+        for stale in [None, Some(uuid::Uuid::new_v4())] {
+            assert!(create(stale).await.is_err());
+            assert_eq!(calls.lock().unwrap().len(), before);
+        }
+        let Json(reconnected) = notion(
+            State(a.clone()),
+            Query(Search {
+                q: String::new(),
+                fresh: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reconnected["grant_id"], json!(workspace));
+        let _ = create(Some(workspace)).await.unwrap();
+        assert!(calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .get("grant_id")
+            .is_none());
+        a.connectors
+            .store
+            .update("notion", |entry| {
+                entry.fields.remove("grant_id");
+            })
+            .unwrap();
+
         // Save existing page with `title_changed: true` calls both replace_content and update_properties and clears cache.
         let page_hex = "0123456789abcdef0123456789abcdef";
         let _ = notion_save(
             State(a.clone()),
             Json(PageWrite {
+                grant_id: None,
                 id: Some(page_hex.into()),
                 title: "Renamed".into(),
                 content: "Body".into(),
@@ -1700,6 +1763,7 @@ mod tests {
         let Json(created) = notion_save(
             State(a.clone()),
             Json(PageWrite {
+                grant_id: None,
                 id: None,
                 title: "Child".into(),
                 content: "Hi".into(),
@@ -1723,6 +1787,7 @@ mod tests {
         let bad_parent = notion_save(
             State(a.clone()),
             Json(PageWrite {
+                grant_id: None,
                 id: None,
                 title: "Bad parent".into(),
                 content: "Hi".into(),
@@ -1745,6 +1810,7 @@ mod tests {
         let _ = notion_delete(
             State(a.clone()),
             Json(PageAt {
+                grant_id: None,
                 id: page_hex.into(),
             }),
         )

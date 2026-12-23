@@ -256,7 +256,7 @@ fn reply_item(
     let meta = if end.is_empty() {
         name.to_owned()
     } else {
-        format!("{end} · {name}")
+        format!("{end}\u{2003}{name}")
     };
     let card = source_card::summary("widget", &title, &meta);
     let quote = widget::markdown(&quoted);
@@ -547,6 +547,10 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
 }
 
 impl Row {
+    pub(super) fn opens_chat(&self) -> bool {
+        matches!(self.visit, Visit::Collaboration(_))
+    }
+
     pub(super) fn visit(&self, s: &mut State, id: &str) {
         if !allowed(s, id) {
             return;

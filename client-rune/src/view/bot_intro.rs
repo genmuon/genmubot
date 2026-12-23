@@ -264,7 +264,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
     let header = row()
         .key(format!("bot-intro-header-{id}"))
         .role("button")
-        .label(format!("{} · {}", name, tr("打开聊天")))
+        .label(format!("{}, {}", name, tr("打开聊天")))
         .focusable(true)
         .focus_halo(k, crate::theme::radius::MD)
         .hover(crate::theme::hover_fill(k))
@@ -285,10 +285,11 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                 .truncate(),
         )
         .child(rune::icon(&super::icons::CHEVRON_RIGHT, 14.).color(k.c.text_muted))
-        .on_press(move |s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             dismiss(s);
             super::sidebar::reveal_chat(s);
             s.select_bot(jump.clone());
+            super::conversation::type_next(s, tx);
         });
     // The anchor fits physical window edges. Also constrain the card in the
     // scaled canvas, leaving the Bot name visible when the body scrolls.

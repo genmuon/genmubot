@@ -593,7 +593,7 @@ fn a_failed_folder_copy_keeps_the_active_node_and_can_retry_its_target() {
     rt.frame(0.0);
     assert!(rt.find("bot-computer-copy-status").is_some());
     assert!(rt.elements().into_iter().any(|node| {
-        node.text.as_deref() == Some("复制失败 · Studio")
+        node.text.as_deref() == Some("复制失败\u{2003}Studio")
             && node.path.contains("bot-computer-copy-status")
     }));
     tap(&mut rt, "bot-computer-copy-retry");
@@ -765,7 +765,7 @@ fn revoked_personal_bot_can_only_return_its_folder() {
         });
     });
     rt.frame(0.0);
-    assert!(shows(&rt, "复制失败 · 当前工作台"));
+    assert!(shows(&rt, "复制失败\u{2003}当前工作台"));
     assert!(rt.find("bot-computer-return").is_none());
     tap(&mut rt, "bot-computer-copy-retry");
     assert!(returned(&rt));

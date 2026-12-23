@@ -126,16 +126,16 @@ fn preferred_options(p: &Value) -> Vec<(String, String)> {
         .filter(|(id, _)| !is_hidden(p, &hidden, id))
     {
         let label = if options.iter().any(|(_, label)| label == &name) {
-            format!("{name} · {mid}")
+            format!("{name}\u{2003}{mid}")
         } else {
             name
         };
         let is_grouped_base = grouped.is_some_and(|(_, base, _)| base == mid);
         options.push((mid, label.clone()));
         if is_grouped_base && let Some((_, _, effort)) = grouped {
-            let saved = format!("{label} · {}", effort_label(effort));
+            let saved = format!("{label}\u{2003}{}", effort_label(effort));
             let saved = if options.iter().any(|(_, existing)| existing == &saved) {
-                format!("{saved} · {pref}")
+                format!("{saved}\u{2003}{pref}")
             } else {
                 saved
             };
@@ -497,7 +497,7 @@ pub(super) fn choices(
                     .filter(|lvl| efforts.iter().any(|e| e == lvl))
                     .map(effort_label)
                     .collect::<Vec<_>>()
-                    .join(" · ")
+                    .join("\u{2003}")
             };
             let toggle_key = expand_key.clone();
             let header = row()
