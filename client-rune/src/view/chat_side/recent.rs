@@ -49,8 +49,9 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-recent", "近期交互", items.len());
+    let section = col().gap(4.).child(head);
     if !open {
-        return Some((head, 24.));
+        return Some((section, 24.));
     }
     let show_source = items.iter().any(|item| {
         s.normalize_bot_thread(bot, item.str_nonempty("thread")) != s.thread.as_deref()
@@ -161,7 +162,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         });
     }
     Some((
-        col().gap(4.).child(head).child(
+        section.child(
             crate::view::panels::list(k, rows)
                 .role("list")
                 .clip_rounded(crate::theme::radius::MD),

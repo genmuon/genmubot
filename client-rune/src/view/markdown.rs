@@ -50,6 +50,7 @@ struct RenderedCacheKey {
     reveal: bool,
     from_hash: u64,
     block_keys_hash: u64,
+    room: u32,
 }
 
 struct RenderedCacheEntry {
@@ -596,6 +597,13 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         hasher.finish()
     };
     let typed = matches!(prose, Prose::Typed);
+    // The width a message's words have: a table whose longest words do not fit in it scrolls
+    // sideways instead of cutting them, and every other table keeps wrapping in its cells.
+    let room = match prose {
+        Prose::Plain => 0.0,
+        Prose::Typed => super::timeline::said_room(s),
+        Prose::Reply { .. } => s.widgets.reply_room.get(),
+    };
     let reveal = streaming && reply && !s.motion.reduced_motion();
     let mut body = col().min_w(0.0).gap(if reply { 12.0 } else { size * 0.7 });
     let parsed = cached_segments_for(source, streaming);
@@ -674,6 +682,8 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     block_keys.hash(&mut hasher);
                     hasher.finish()
                 };
+                // Words without a table stay cached while a window or a pane is resized.
+                let room = if source.contains('|') { room } else { 0.0 };
                 let cache_key = RenderedCacheKey {
                     source_hash: *source_hash,
                     source_len: source.len(),
@@ -682,6 +692,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     reveal,
                     from_hash,
                     block_keys_hash,
+                    room: room.to_bits(),
                 };
                 let render_cache = if streaming {
                     &STREAMING_RENDERED_CACHE
@@ -712,6 +723,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         md.streaming_motion(false)
                     };
                     let built = md
+                        // Code in a list or a quote keeps wrapping.
+                        .scroll_wide(room > 0.0)
+                        .wrap_code(room > 0.0)
                         .block_keys(block_keys.clone())
                         .selectable(true)
                         .on_link({
@@ -728,7 +742,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                                 super::context_menu::open(s, target, at)
                             }
                         })
-                        .render_str(&style, md_src);
+                        .render_str(&style.clone().text_width(room), md_src);
                     render_cache.with(|cache| {
                         cache
                             .borrow_mut()
@@ -1085,6 +1099,37 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("code-fold-1").is_some());
         assert!(rt.find("code-expand-1").is_none());
+    }
+
+    #[test]
+    fn a_table_that_fits_keeps_its_columns_and_a_sentence_in_a_cell_still_wraps() {
+        use rune::{Env, Runtime};
+        let cells = |value: &str, room: f32| {
+            let mut state = State::default();
+            state.composer.text = format!("| Key | Value |\n|---|---|\n| a | {value} |");
+            state.widgets.reply_room.set(room);
+            let mut rt = Runtime::new(
+                state,
+                |s, _| {
+                    let kit = crate::theme::kit(false);
+                    let words = reply(s, &s.composer.text, false, &kit, None, false, None);
+                    col().w_full().child(col().w(540.0).child(words))
+                },
+                (900.0, 600.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements()
+                .iter()
+                .filter(|e| matches!(e.role, "columnheader" | "cell"))
+                .map(|e| e.rect)
+                .collect::<Vec<_>>()
+        };
+        let small = cells("b", 540.0);
+        assert_eq!((small.len(), &small), (4, &cells("b", 0.0)));
+        let long = cells(&"word ".repeat(80), 540.0);
+        assert!(long.iter().all(|[x, _, w, _]| x + w <= 540.0), "{long:?}");
+        assert!(long[3][3] > 2.0 * small[3][3], "{long:?}");
     }
 
     #[test]

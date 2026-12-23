@@ -326,7 +326,7 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         (0, 0.0, 0)
     );
 
-    // The ring opens its menu, whose item dispatches Action::HandoffThread.
+    // The ring opens its tab, whose button dispatches Action::HandoffThread.
     let mut s = State {
         developer: true,
         ready: true,
@@ -352,28 +352,29 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            let pills = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
-            let menu = context_menu(s, &k).map(|m| m.build(&k));
+            let (pills, ring) = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
+            let side = s
+                .chat_side
+                .then(|| super::super::chat_side::panel(s, &k, 600.0));
             col()
-                .children(toolbar(pills, Vec::new(), &k))
-                .children(menu)
+                .children(toolbar(pills, Vec::from_iter(ring), Vec::new(), &k))
+                .children(side)
         },
-        (720.0, 320.0),
+        (720.0, 720.0),
         rune::Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.find("dev-capsule-handoff").is_some());
     let (cx, cy) = rt.find(CONTEXT_MENU).expect("context ring should render");
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(0.0);
     assert!(rt.state.chat_side);
     assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Context);
-    rt.state.panel = Some(CONTEXT_MENU.into());
+    rt.settle_all();
     rt.frame(0.0);
     let (hx, hy) = rt
-        .find("dev-capsule-handoff")
-        .expect("handoff item should render");
+        .find("chat-side-context-handoff")
+        .expect("handoff button should render");
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
     rt.frame(0.0);

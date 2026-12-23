@@ -23,6 +23,7 @@ pub(crate) use changes::{github_ci_read, github_preview_answered};
 pub use popout::file_dialog;
 pub(crate) mod chat_drop;
 mod chat_side;
+pub(crate) use chat_side::remember as remember_chat_side;
 pub mod checkbox;
 pub mod choice_group;
 mod code_block;
@@ -81,7 +82,9 @@ pub(crate) use update::release_lead_end;
 pub(crate) use update::{Release, release_history, startup};
 pub mod widget;
 use conversation::chat;
-pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
+pub(crate) use conversation::{
+    CLOSE_THREAD_PANEL, dev_context_path, sync_dev_context, sync_side_reads,
+};
 use sidebar::{owner_bar, sidebar, tab_bar};
 pub(crate) use timeline::message_search_target;
 
@@ -908,7 +911,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let mut clear = 0.0_f32;
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
-        // Beside the chat while that leaves the chat 420pt, over its right edge in less.
+        // Beside the chat while that leaves it as wide as the panes on the left do, over its
+        // right edge in less.
         let side_open = !narrow && !collaboration_page && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
         if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
@@ -932,16 +936,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .min_h(0.0),
         );
+        // The panel has one place in the window, docked or not, so its edge can be pulled across
+        // the limit without being taken away. Docked, the row only keeps its room free.
         if side {
-            body = body.child(
-                col()
-                    .instant_changes()
-                    .h_full()
-                    .min_h(0.0)
-                    .pt(side_top - 10.0)
-                    .child(chat_side::panel(s, &k, side_room)),
-            );
-        } else if side_open {
+            body = body.child(el().instant_changes().w(side_w).a11y_hidden());
+        }
+        if side_open {
             side_over = Some(
                 col()
                     .instant_changes()
@@ -2591,11 +2591,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "更多操作",
         ),
-        conversation::CONTEXT_MENU => (
-            conversation::context_menu(s, k)?,
-            Some(panel.to_owned()),
-            "压缩上下文",
-        ),
         conversation::SEND_MENU => (
             conversation::send_menu(s),
             s.menu_at
@@ -2665,13 +2660,15 @@ fn menu_layer(
             || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
     let list = list.sheet(sheet);
     let size = list.size(k);
-    let activity = (thread_drawer && s.thread_tools.is_none())
-        .then(|| chat_side::activity(s, k))
-        .flatten();
-    let with_activity = activity.is_some();
-    let scrolled = |list: menu::Menu, activity: Option<El>| {
+    let sections = if thread_drawer && s.thread_tools.is_none() {
+        chat_side::drawer_sections(s, k)
+    } else {
+        [None, None]
+    };
+    let with_sections = sections.iter().any(Option::is_some);
+    let scrolled = |list: menu::Menu, [above, below]: [Option<El>; 2]| {
         let viewport = col().w_full().min_h(0.0);
-        let viewport = if activity.is_some() {
+        let viewport = if above.is_some() || below.is_some() {
             viewport.shrink()
         } else {
             viewport.h_full()
@@ -2682,11 +2679,12 @@ fn menu_layer(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .children(above)
                 .child(list.build(k))
-                .children(activity.map(|section| section.px(10.0).pb(10.0))),
+                .children(below),
         )
     };
-    let content = scrolled(list, activity);
+    let content = scrolled(list, sections);
     let sheet_motion = || {
         motion::overlay_transition(
             rune::Transition::offset(0.0, 24.0).combined(rune::Transition::opacity()),
@@ -2705,7 +2703,7 @@ fn menu_layer(
         content
     };
     let corners = [crate::theme::corner(s, 10); 4];
-    let content = if with_activity {
+    let content = if with_sections {
         col()
             .min_h(0.0)
             .child(content.w_full().shrink().clip_corners(corners))
@@ -2728,7 +2726,7 @@ fn menu_layer(
             .map_or(8.0, |[_, y, _, h]| y + h + 6.0);
         let room = (view[1] - top - 8.0).max(0.0);
         let drawer = surface.absolute(view[0] - w - 8.0, top).w(w);
-        let drawer = if with_activity {
+        let drawer = if with_sections {
             drawer.max_h(room)
         } else {
             drawer.h((size[1] + chat_side::THREAD_HEADER).min(room))
@@ -2749,10 +2747,7 @@ fn menu_layer(
             })
             || matches!(
                 panel,
-                "composer-model"
-                    | bot_details::APPROVAL_MENU
-                    | conversation::MORE_MENU
-                    | conversation::CONTEXT_MENU
+                "composer-model" | bot_details::APPROVAL_MENU | conversation::MORE_MENU
             );
         let align = if end {
             rune::Align::End
@@ -2846,7 +2841,10 @@ fn menu_layer(
         let sub = groups.size(k);
         let (key, title) = bot_menu::aside_row(s);
         let submenu = crate::theme::surface(
-            clip_inside(scrolled(groups, None), [crate::theme::corner(s, 12); 4]),
+            clip_inside(
+                scrolled(groups, [None, None]),
+                [crate::theme::corner(s, 12); 4],
+            ),
             s,
             k,
             12,

@@ -1027,7 +1027,6 @@ pub(crate) fn sync_docked(s: &mut State) {
     if let Some(bot) = crate::view::chat_side::terminal_bot_id(s) {
         attach_bot_docked(s, &bot, false);
     } else {
-        s.chat_side_tab = crate::model::ChatSideTab::Overview;
         leave_docked(s);
     }
 }
@@ -1119,7 +1118,10 @@ pub(crate) fn sync_virtual_browser_docked(s: &mut State) {
     {
         attach_virtual_browser_docked(s, &bot_id);
     } else {
-        s.chat_side_tab = crate::model::ChatSideTab::Overview;
+        // A browser that ended takes its tab along. One left behind in another chat keeps it.
+        if s.screen.virtual_dock.is_some() && !s.screen.browser.active {
+            s.chat_side_tab = crate::model::ChatSideTab::Overview;
+        }
         leave_virtual_browser_docked(s);
     }
 }

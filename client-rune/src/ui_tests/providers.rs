@@ -2226,37 +2226,43 @@ fn avatar_intros_ignore_departed_or_changed_bots_and_old_sessions() {
 
 #[test]
 fn a_single_shared_thread_shows_members_the_process_without_bot_settings() {
-    let mut s = state();
-    s.developer = false;
-    s.bots[0]["team"] = json!({"role":"member","private":false});
-    s.messages = vec![
-        json!({"id":"reply-old","role":"assistant","task_id":"old","text":"Done.",
+    // A computer has the whole panel, whose key closes it again. A phone has the drawer.
+    for (size, close) in [
+        ((1120.0, 780.0), "chat-side-toggle"),
+        ((390.0, 844.0), "chat-side-close"),
+    ] {
+        let mut s = state();
+        s.developer = false;
+        s.bots[0]["team"] = json!({"role":"member","private":false});
+        s.messages = vec![
+            json!({"id":"reply-old","role":"assistant","task_id":"old","text":"Done.",
             "activity":{"elapsed_secs":4,"finished":true},
             "run_steps":[{"kind":"command","text":"cargo test --all","status":"done"}]}),
-        json!({"id":"reply-now","role":"assistant","task_id":"now","streaming":true,
+            json!({"id":"reply-now","role":"assistant","task_id":"now","streaming":true,
             "activity":{"started_ms":1000},
             "run_steps":[{"kind":"read","text":"src/main.rs","status":"running"}]}),
-    ];
-    s.thinking = vec![("now".into(), "alpha".into(), String::new())];
-    let mut rt = runtime(s, (1120.0, 780.0));
-    rt.hidden(&["plan-now", "plan-done-old"]);
-    rt.tap_key("chat-side-toggle");
-    rt.hidden(&[
-        "thread-main",
-        "thread-private",
-        "thread-menu-new",
-        "bot-side-home",
-    ]);
-    for key in ["plan-now", "plan-done-old"] {
-        assert!(has_key_in(&rt, key, "chat-side/"));
+        ];
+        s.thinking = vec![("now".into(), "alpha".into(), String::new())];
+        let mut rt = runtime(s, size);
+        rt.hidden(&["plan-now", "plan-done-old"]);
+        rt.tap_key("chat-side-toggle");
+        rt.hidden(&[
+            "thread-main",
+            "thread-private",
+            "thread-menu-new",
+            "bot-side-home",
+        ]);
+        for key in ["plan-now", "plan-done-old"] {
+            assert!(has_key_in(&rt, key, "chat-side/"));
+        }
+        assert!(rt.find("plan-now").unwrap().1 < rt.find("plan-done-old").unwrap().1);
+        rt.tap_key("plan-done-old");
+        assert!(has_key_in(&rt, "run-steps-old-0", "chat-side/"));
+        assert!(!rt.shows("cargo test --all"));
+        rt.tap_key(close);
+        rt.hidden(&["run-steps-old-0", "plan-now", "plan-done-old"]);
+        assert!(rt.shows("Done.") && rt.has("thinking-now"));
     }
-    assert!(rt.find("plan-now").unwrap().1 < rt.find("plan-done-old").unwrap().1);
-    rt.tap_key("plan-done-old");
-    assert!(has_key_in(&rt, "run-steps-old-0", "chat-side/"));
-    assert!(!rt.shows("cargo test --all"));
-    rt.tap_key("chat-side-close");
-    rt.hidden(&["run-steps-old-0", "plan-now", "plan-done-old"]);
-    assert!(rt.shows("Done.") && rt.has("thinking-now"));
 }
 
 #[test]

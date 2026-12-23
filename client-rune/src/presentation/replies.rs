@@ -176,6 +176,9 @@ impl Reply<'_> {
                 );
             }
             if let Some((_, mut plan)) = plan {
+                if message["speaker"].is_null() {
+                    message["speaker"] = plan["speaker"].take();
+                }
                 message["steps"] = plan["steps"].take();
                 message["activity"] = plan["activity"].take();
                 message["run_steps"] = plan["run_steps"].take();

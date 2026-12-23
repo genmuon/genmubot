@@ -586,7 +586,6 @@ pub(super) fn sheet_panel(s: &State) -> Option<&str> {
         | super::bot_details::APPROVAL_MENU
         | conversation::THREAD_MENU
         | conversation::MORE_MENU
-        | conversation::CONTEXT_MENU
         | conversation::SEND_MENU
         | island_dock::MENU
         | space::MENU

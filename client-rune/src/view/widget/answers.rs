@@ -21,6 +21,11 @@ pub(crate) struct Replies {
 }
 
 impl Replies {
+    /// The cache lost what stands beside the chat: it is read again.
+    pub(crate) fn read_again(&mut self) {
+        (self.recent_read, self.bookmarks_read, self.dev_context_read) = (None, None, None);
+    }
+
     pub(super) fn values(&self, id: &str) -> Option<&Value> {
         self.fields
             .iter()

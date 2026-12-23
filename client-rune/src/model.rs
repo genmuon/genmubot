@@ -738,7 +738,7 @@ pub enum TeamReply {
 
 /// Active tab inside the right-hand `chat_side` panel (Developer Mode unlocks Changes & Terminal;
 /// an active personal virtual browser unlocks Browser even outside Developer Mode).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
 pub enum ChatSideTab {
     #[default]
     Overview,
@@ -747,6 +747,15 @@ pub enum ChatSideTab {
     Changes,
     Terminal,
     Browser,
+}
+
+/// How `chat_side` stands, as this device keeps it for the next start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct ChatSideSaved {
+    pub open: bool,
+    pub tab: ChatSideTab,
+    /// `[chat_side_width, chat_side_wide_width, chat_side_height]`.
+    pub size: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -1539,7 +1548,7 @@ pub struct State {
     pub(crate) chat_anchor: Option<(String, f32)>,
     pub(crate) chat_positions: HashMap<String, (String, f32)>,
     pub chat_side: bool,
-    /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
+    /// The tab chosen last in `chat_side`. A chat that does not have it shows Overview.
     pub chat_side_tab: ChatSideTab,
     /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context` / `Changes`; `0.0` uses `280pt`).
     pub chat_side_width: f32,
@@ -1552,6 +1561,10 @@ pub struct State {
     /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_wide_width, chat_side_height]`
     /// preferences when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
     pub chat_side_drag: Option<([f32; 2], [f32; 3])>,
+    /// `chat_side` as the last wide window left it.
+    pub chat_side_saved: ChatSideSaved,
+    /// `chat_side_saved` was read at the start and waits for a wide window to bring it back.
+    pub chat_side_restore: bool,
     /// Active personal virtual browser metadata from `GET /api/bots/{id}/chat`.
     pub virtual_browser: Option<Value>,
     /// Per-conversation Developer Plan Mode toggle (keyed by `draft_key()`).
@@ -1855,6 +1868,8 @@ impl Default for State {
             chat_side_height: 0.0,
             chat_side_drawn: 0.0,
             chat_side_drag: None,
+            chat_side_saved: ChatSideSaved::default(),
+            chat_side_restore: false,
             virtual_browser: None,
             plan_mode: HashMap::new(),
             slash_active: 0,
@@ -2871,13 +2886,12 @@ impl State {
         }
     }
 
+    /// A page that did not change is not delivered, so the open conversation's figures are read
+    /// again at once. Every other conversation reads its own when it is opened.
     pub(crate) fn invalidate_dev_context(&mut self, bot: &str) {
-        let base = crate::view::dev_context_path(bot, None);
-        let prefix = format!("{base}?thread=");
-        self.panel_cache
-            .retain(|key, _| key != &base && !key.starts_with(&prefix));
         if self.selected.as_deref() == Some(bot) {
             self.replies.dev_context_read = None;
+            crate::view::sync_dev_context(self);
         }
     }
 
@@ -3376,11 +3390,7 @@ impl State {
     fn dismiss_chat_menu(&mut self) {
         if matches!(
             self.panel.as_deref(),
-            Some(
-                crate::view::conversation::THREAD_MENU
-                    | crate::view::conversation::MORE_MENU
-                    | crate::view::conversation::CONTEXT_MENU
-            )
+            Some(crate::view::conversation::THREAD_MENU | crate::view::conversation::MORE_MENU)
         ) {
             self.panel = None;
         }

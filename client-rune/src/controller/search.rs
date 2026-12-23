@@ -292,6 +292,10 @@ mod tests {
             )
         });
         rt.frame(0.0);
+        // Beside the page, the opened conversation reads its context figures and saved messages.
+        rt.state.actions.retain(|action| {
+            !matches!(action, Action::Scoped { action, .. } if matches!(action.as_ref(), Action::ReadPanel(_)))
+        });
         assert!(
             matches!(rt.state.actions.as_slice(), [Action::Scoped {session:17,action}]
                 if matches!(action.as_ref(),Action::FindOlder(next) if next==&location))

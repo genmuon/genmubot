@@ -306,7 +306,7 @@ pub(super) fn dev_capsule_visible(s: &State, bot: Option<&Value>, narrow: bool) 
             .is_some()
 }
 
-pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
+pub(crate) fn sync_dev_context(s: &mut State) -> bool {
     if !s.ready || s.fixture {
         return false;
     }
@@ -321,11 +321,12 @@ pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
     }
     let path = dev_context_path(bot_id, s.thread.as_deref());
     let stamp = (s.chat_view, s.backend_session);
-    if s.panel_cache.contains_key(&path) || s.replies.dev_context_read == Some(stamp) {
+    if s.replies.dev_context_read == Some(stamp) {
         return false;
     }
     s.replies.dev_context_read = Some(stamp);
-    s.panel_cache.insert(path.clone(), Value::Null);
+    // Old figures stay in sight until the answer.
+    s.panel_cache.entry(path.clone()).or_default();
     s.dispatch(Action::ReadPanel(path));
     true
 }
@@ -386,7 +387,7 @@ pub(super) fn context_ring(share: f32, ink: rune::Color, k: &Kit) -> El {
 /// The toolbar's chips, few and icon-led. A developer's, while `chips` has room for them:
 /// the repository (its branch, worktree and where it runs in its hover help), the PR and the run
 /// location only while it is offline. Everyone's: the context ring, once there is usage to show,
-/// which offers Compact context.
+/// which opens the side panel's Context tab.
 pub(super) fn dev_context_pills(
     s: &State,
     k: &Kit,
@@ -395,10 +396,10 @@ pub(super) fn dev_context_pills(
     narrow: bool,
     settings_width: f32,
     chips: bool,
-) -> Vec<El> {
+) -> (Vec<El>, Option<El>) {
     let mut pills: Vec<El> = Vec::new();
     let Some(ctx) = dev_context(s, bot_id, bot, narrow) else {
-        return pills;
+        return (pills, None);
     };
     let chips = chips && s.developer;
     let success_dot = crate::theme::status(k.dark, crate::theme::Kind::Success).fill;
@@ -436,8 +437,14 @@ pub(super) fn dev_context_pills(
             about.push(tr(node));
         }
         let about = about.join(" · ");
+        let open = super::chat_side::shows(s, crate::model::ChatSideTab::Changes);
         let chip = capsule_chip(k, "dev-capsule-repo", Some(about.clone()))
-            .help(format!("{about}\n{}", tr("查看代码变更")))
+            // The tooltip would cover the tab it opened.
+            .help(if open {
+                String::new()
+            } else {
+                format!("{about}\n{}", tr("查看代码变更"))
+            })
             .child(rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden())
             .child(
                 text(shown)
@@ -528,7 +535,7 @@ pub(super) fn dev_context_pills(
     }
 
     // The context ring: quiet while there is room, its share in words once it runs high.
-    if let Some(meter) = ctx.context {
+    let ring = ctx.context.map(|meter| {
         let tone = meter.tone();
         let ink = match tone {
             ContextTone::Normal => k.c.text_accent,
@@ -537,39 +544,21 @@ pub(super) fn dev_context_pills(
         };
         let used = genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]);
         let share = meter.pct.map_or(0.0, |pct| pct as f32 / 100.0);
-        let side = !narrow
-            && bot.is_some_and(|b| !b["members"].is_array())
-            && (!s.chat_only() || (s.developer && bot.is_some_and(|b| b["team"].is_object())));
-        let expanded = if side {
-            s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Context
-        } else {
-            s.panel.as_deref() == Some(CONTEXT_MENU)
-        };
-        s.motion.mark_mounted_anchor(CONTEXT_MENU);
+        let expanded = super::chat_side::shows(s, crate::model::ChatSideTab::Context);
         let mut chip = capsule_chip(k, CONTEXT_MENU, Some(used.clone()))
-            .help(format!(
-                "{used}\n{}",
-                tr(if side {
-                    "查看上下文详情"
-                } else {
-                    "压缩上下文"
-                })
-            ))
-            .expanded(expanded)
-            .on_press(move |s: &mut State| {
-                if side {
-                    if s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Context {
-                        super::chat_side::close(s);
-                    } else {
-                        super::chat_side::open_tab(s, crate::model::ChatSideTab::Context);
-                    }
-                } else {
-                    open_panel(s, CONTEXT_MENU, None);
-                }
+            // The open tab says it all, and the tooltip would cover its title.
+            .help(if expanded {
+                String::new()
+            } else {
+                format!("{used}\n{}", tr("查看上下文详情"))
             })
-            .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                s.motion.record_anchor(CONTEXT_MENU, rect);
-                tx.live_only();
+            .expanded(expanded)
+            .on_press(|s: &mut State| {
+                if super::chat_side::shows(s, crate::model::ChatSideTab::Context) {
+                    super::chat_side::close(s);
+                } else {
+                    super::chat_side::open_tab(s, crate::model::ChatSideTab::Context);
+                }
             })
             .px(5.0)
             .gap(4.0)
@@ -583,90 +572,7 @@ pub(super) fn dev_context_pills(
                     .a11y_hidden(),
             );
         }
-        pills.push(chip);
-    }
-    pills
-}
-
-pub(in crate::view) fn context_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
-    let id = s.selected.as_deref()?;
-    let bot = s.bots.iter().find(|b| b["id"] == id);
-    let meter = dev_context(s, id, bot, false)?.context?;
-    let summarizing = s.compact_running();
-    let can_compact = s.can_compact_thread(id) && meter.turns > 0;
-    let busy = !can_compact
-        || summarizing
-        || s.handoff_in_flight.is_some()
-        || s.busy
-        || s.running
-        || !s.ready;
-    let label = if summarizing {
-        tr("正在压缩…")
-    } else {
-        tr("压缩上下文")
-    };
-    let used_summary = genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]);
-    let mut meta_parts = Vec::new();
-    if meter.max_tokens.is_some() {
-        meta_parts.push(genmubot_client_core::i18n::t(
-            "{0} 轮",
-            &[&meter.turns.to_string()],
-        ));
-    }
-    if let Some(model) = meter.model.as_deref().filter(|m| !m.is_empty()) {
-        meta_parts.push(model.to_owned());
-    }
-    let mut summary_col = col()
-        .key("dev-capsule-context-summary")
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .gap(2.0)
-        .child(
-            text(used_summary)
-                .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                .color(k.c.text_base)
-                .max_lines(1)
-                .truncate(),
-        );
-    let summary_h = if !meta_parts.is_empty() {
-        summary_col = summary_col.child(
-            text(meta_parts.join(" · "))
-                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                .color(k.c.text_muted)
-                .max_lines(1)
-                .truncate(),
-        );
-        44.0
-    } else {
-        28.0
-    };
-    let disabled_reason = if !summarizing && busy {
-        if s.running || s.busy {
-            Some(tr("回复完成后可压缩"))
-        } else if meter.turns == 0 {
-            Some(tr("新对话暂无可压缩内容"))
-        } else if !can_compact {
-            Some(tr("当前对话暂不支持压缩"))
-        } else if !s.ready {
-            Some(tr("后台尚未连接"))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut list = menu::Menu::new(268.0)
-        .raw(summary_col, 260.0, summary_h)
-        .sep()
-        .item("dev-capsule-handoff", label, |s: &mut State| {
-            super::panels::close(s);
-            s.queue_handoff_thread();
-        })
-        .icon(&icons::SPARKLES)
-        .disabled(busy);
-    if let Some(reason) = disabled_reason {
-        list = list.detail(reason);
-    }
-    Some(list)
+        chip
+    });
+    (pills, ring)
 }

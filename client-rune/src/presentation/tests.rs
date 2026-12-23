@@ -1059,6 +1059,22 @@ fn group_speaker_comes_from_the_task_record() {
 }
 
 #[test]
+fn a_task_list_stopped_before_any_words_still_has_its_speaker() {
+    let mut list = output(
+        2,
+        "room",
+        json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","name":"TodoWrite","input":{"todos":[{"content":"检查","status":"in_progress"}]}
+        }]}}),
+    );
+    list["task"] = json!({"bot_id":"member-a","status":"stopped"});
+    let rows = bubbles(&[prompt(1, "room", "开始"), list], &[]);
+    assert_eq!(rows[1]["steps"][0][0], "检查");
+    assert_eq!(rows[1]["text"], "");
+    assert_eq!(rows[1]["speaker"], "member-a");
+}
+
+#[test]
 fn quiet_markers_and_group_emoji_do_not_become_dialogue() {
     let mut quiet = assistant(2, "quiet", "[[nothing-to-re");
     quiet["origin"] = json!("quiet");
