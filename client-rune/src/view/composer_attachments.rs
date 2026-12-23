@@ -670,7 +670,7 @@ fn chip(
                 text(name)
                     .font(font(k, 12.0, 400.0))
                     .color(k.c.text_base)
-                    .max_lines(1)
+                    .truncate_middle()
                     .min_w(0.0)
                     .shrink(),
             )

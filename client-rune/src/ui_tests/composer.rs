@@ -123,9 +123,18 @@ fn creating_a_bot_captures_the_selected_group_and_keeps_the_default_engine() {
         rect(&rt, "new-bot-group-trigger"),
         rect(&rt, "new-bot-approval-select-trigger"),
     );
-    // One field to a row, their controls in one column.
-    assert_eq!((group[0], group[2]), (approval[0], approval[2]));
-    assert!(approval[1] >= group[1] + group[3]);
+    let (template, name) = (
+        rect(&rt, "new-bot-template-trigger"),
+        rect(&rt, "field-new-bot-name"),
+    );
+    // No names stand beside the fields: each starts at the card's edge, the template on a line
+    // of its own and the other two sharing the next. The face leads, over them all.
+    assert_eq!((template[0], template[2]), (name[0], name[2]));
+    assert_eq!((group[0], group[1]), (name[0], approval[1]));
+    assert!((group[2] - approval[2]).abs() < 1.0 && group[1] >= template[1] + template[3]);
+    let face = rect(&rt, "new-bot-avatar");
+    assert!(face[2] >= 3.0 * name[3] && face[1] + face[3] <= name[1]);
+    assert!((face[0] + face[2] * 0.5 - name[0] - name[2] * 0.5).abs() < 1.0);
     rt.clicks(&[
         "new-bot-group-trigger",
         "option1",

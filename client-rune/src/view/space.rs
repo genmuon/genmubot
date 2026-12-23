@@ -3906,7 +3906,7 @@ fn recent(s: &State, k: &Kit) -> El {
                     let title = text(name.clone())
                         .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * 1.4)))
                         .color(k.c.text_base)
-                        .max_lines(1);
+                        .truncate_middle();
                     let words = super::titled_with(k, title, &said, sub);
                     let mut line = row()
                         .key(format!("space-recent-item-{path}"))

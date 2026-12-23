@@ -713,8 +713,7 @@ fn named(
                 .font(font(k, 13.0, 400.0))
                 .color(k.c.text_base)
                 .min_w(0.0)
-                .max_lines(1)
-                .truncate()
+                .truncate_middle()
                 .shrink(),
         )
         .on_press(press);

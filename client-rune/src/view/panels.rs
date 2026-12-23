@@ -1595,34 +1595,45 @@ fn new_bot(s: &State, k: &Kit) -> El {
     // Only an active import owns the draft. A different save still blocks submission.
     let draft_locked = s.local_chats.locked();
     let locked = s.busy || draft_locked;
-    let mut face = crate::theme::raise_on(
-        k,
-        el().key("new-bot-avatar")
-            .role("button")
-            .label(tr("选择 Bot 头像"))
-            .focusable(!locked)
-            .disabled(locked)
-            .expanded(s.new_bot_look.editing())
-            .size(32.0, 32.0)
-            .radius(crate::theme::radius::MD),
-        crate::theme::lifted_fill(k),
-    )
-    .center()
-    .focus_halo(k, crate::theme::radius::MD)
-    .child(crate::art::avatar(
-        s,
-        &s.new_bot_look.preview(&value(s, PRESET_EMOJI, "🤖")),
-        24.0,
-        k.dark,
-    ))
-    .on_press(|s: &mut State| s.new_bot_look.begin_edit());
+    // The face leads the dialog: it is what tells one Bot from the next everywhere else.
+    let mut face = el()
+        .key("new-bot-avatar")
+        .role("button")
+        .label(tr("选择 Bot 头像"))
+        .help(tr("选择 Bot 头像"))
+        .focusable(!locked)
+        .disabled(locked)
+        .expanded(s.new_bot_look.editing())
+        .size(NEW_BOT_FACE, NEW_BOT_FACE)
+        .radius(crate::theme::radius::LG)
+        .focus_halo(k, crate::theme::radius::LG)
+        .child(crate::art::avatar(
+            s,
+            &s.new_bot_look.preview(&value(s, PRESET_EMOJI, "🤖")),
+            NEW_BOT_FACE,
+            k.dark,
+        ))
+        .child(
+            crate::theme::raise_on(
+                k,
+                row()
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(crate::theme::radius::PILL),
+                // Opaque: it lies over the face.
+                crate::theme::neutral_25(k),
+            )
+            .child(rune::icon(&icons::PENCIL, 14.0).color(k.c.icon_base))
+            .absolute(NEW_BOT_FACE - 28.0, NEW_BOT_FACE - 28.0)
+            .a11y_hidden(),
+        )
+        .on_press(|s: &mut State| s.new_bot_look.begin_edit());
     if locked {
         face = face.opacity(0.45);
     }
     let name_field = input_well(s, k, "new-bot-name", "Bot 名称", "", |input| {
         input.placeholder(tr("名称"))
     })
-    .grow(1.0)
     .disabled(draft_locked);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
     let purpose_field = col()
@@ -1645,27 +1656,17 @@ fn new_bot(s: &State, k: &Kit) -> El {
     let template = new_bot_templates(s)
         .into_iter()
         .find(|(_, _, words)| *words == purpose.text)
-        .map_or_else(|| tr("无"), |(name, _, _)| name);
-    let named = |label: &str, control: El| super::field::field(k, tr(label), false, control);
-    let mut rows = vec![
-        named(
-            "名称",
-            row().gap(8.0).center_y().child(face).child(name_field),
-        ),
-        named(
-            "模板",
-            super::select_field(
-                k,
-                "new-bot-template-trigger",
-                &tr("模板"),
-                &template,
-                super::select_open(s, PRESET),
-                locked,
-                |s| super::toggle_select(s, PRESET),
-            ),
-        ),
-        named("用途", purpose_field),
-    ];
+        .map(|(name, _, _)| name);
+    let mut picks = vec![new_bot_select(
+        k,
+        &icons::FILE_TEXT,
+        PRESET,
+        "模板",
+        template.as_deref(),
+        super::select_open(s, PRESET),
+        locked,
+    )];
+    let mut more = Vec::new();
     let team = team_bot(s);
     let scope = if team { selected_team_scope(s) } else { None };
     if team {
@@ -1721,13 +1722,17 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 ),
             ),
         ];
-        rows.push(team_scope_field(
-            s,
+        picks.push(new_bot_select(
             k,
-            scope.as_ref().map_or("—", |(_, label)| label.as_str()),
+            &icons::USERS_GROUP,
+            SCOPE,
+            "共享给",
+            scope.as_ref().map(|(_, label)| label.as_str()),
+            super::select_open(s, SCOPE),
+            s.busy,
         ));
-        rows.extend(team_scope_retry(s, k));
-        rows.extend(switches);
+        more.extend(team_scope_retry(s, k));
+        more.push(super::divided(k, switches.into()).gap(FORM_GAP));
     }
     if !team {
         let new_group = (value(s, "new-bot-group-id", "") == NEW_GROUP).then(|| {
@@ -1736,25 +1741,40 @@ fn new_bot(s: &State, k: &Kit) -> El {
             })
             .key("new-bot-group-name")
         });
-        rows.push(named(
-            "分组",
-            col()
-                .gap(6.0)
-                .child(new_bot_group(s, k, None))
-                .children(new_group),
-        ));
-        rows.push(named("批准方式", new_bot_approval(s, k, None)));
         if new_bot_provider_choices(s).len() > 1 {
-            rows.push(named("引擎", new_bot_provider(s, k, None)));
+            picks.push(new_bot_provider(s, k, None));
         }
+        picks.push(new_bot_group(s, k, None));
+        picks.push(new_bot_approval(s, k, None));
+        more.extend(new_group);
         if crate::capabilities::local_chat_import(s) && s.local_chats.expanded() {
-            rows.push(super::local_chats::picker(s, k).py(4.0));
+            more.push(super::local_chats::picker(s, k).py(4.0));
         }
     }
-    let body = crate::theme::card(k)
-        .px(10.0)
-        .py(6.0)
-        .child(super::divided(k, rows).gap(FORM_GAP));
+    let odd = picks.len() % 2 == 1;
+    // Every field says what it is itself, so no names stand beside them.
+    let fields = crate::theme::card(k)
+        .padding(10.0)
+        .gap(8.0)
+        .child(name_field)
+        .child(purpose_field)
+        .child(row().w_full().flex_wrap().gaps(8.0, 8.0).children(
+            picks.into_iter().enumerate().map(|(at, pick)| {
+                // With an odd number the template has a line of its own, over the pairs.
+                let least = if odd && at == 0 {
+                    2.0 * NEW_BOT_PICK + 20.0
+                } else {
+                    NEW_BOT_PICK
+                };
+                pick.grow(1.0).flex_basis(least).min_w(0.0)
+            }),
+        ))
+        .children(more);
+    let body = col()
+        .w_full()
+        .gap(16.0)
+        .child(row().w_full().justify_center().child(face))
+        .child(fields);
     // What Create still waits for, first field first.
     let missing = if !s.local_chats.has_picks() && name.trim().is_empty() {
         Some("new-bot-name")
@@ -2162,65 +2182,32 @@ const PURPOSE_EXAMPLE: &str = "例如：每天整理收件箱，提醒我回复�
 pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     let team = team_bot(s);
     let importing = !team && crate::capabilities::local_chat_import(s) && s.local_chats.expanded();
-    // Name, template, then sharing or group and approval; what it is for is the tall one.
-    let fields = if team {
-        3
-    } else {
-        4 + usize::from(new_bot_provider_choices(s).len() > 1)
-    };
     let inner = width - 24.0 - super::parts::SCROLL_ROOM - 20.0;
-    // Too narrow for both, a field's name takes a line of its own above it.
-    let label = super::field::label_width(k);
-    let stacked = inner < label + super::field::BETWEEN + super::field::CONTROL;
-    let name_line = if stacked { 32.0 } else { 0.0 };
-    // How many lines words take in `room`; one long word is broken across them.
-    let lines = |words: &str, size: f32, weight: f32, room: f32| {
-        let face = crate::theme::font(k, size, weight);
-        let (width, one) = rune::text::measure(words, &[], face, None);
-        let wrapped = rune::text::measure(words, &[], face, Some(room)).1;
-        ((wrapped / one).round().max((width / room).ceil()), one)
-    };
-    let room = if stacked { inner } else { label };
-    // Three lines, or the example's own where it runs longer; the well pads it by 11 a side.
-    let writing = if stacked {
-        inner
+    // The example's own lines where they run past three; the well pads them by 11 a side.
+    let example = tr(PURPOSE_EXAMPLE);
+    let face = crate::theme::font(k, 13.0, 400.0);
+    let one = rune::text::measure(&example, &[], face, None).1;
+    let lines = rune::text::measure(&example, &[], face, Some(inner - 22.0)).1 / one;
+    let purpose = lines.round().max(3.0) * 1.6 * 13.0 * s.font_size.max(12.0) / 14.0 + 16.0;
+    let picks = if team {
+        2
     } else {
-        inner - label - super::field::BETWEEN
-    } - 22.0;
-    let purpose = lines(&tr(PURPOSE_EXAMPLE), 13.0, 400.0, writing).0.max(3.0)
-        * 1.6
-        * 13.0
-        * s.font_size.max(12.0)
-        / 14.0
-        + 16.0;
-    // A name longer than its column wraps; past the control's 32pt it makes the row taller.
-    let named = ["名称", "模板", "分组", "批准方式", "引擎", "共享给"];
-    let shown = if team {
-        &[0, 1, 5][..]
-    } else {
-        &[0, 1, 2, 3, 4][..fields]
+        3 + usize::from(new_bot_provider_choices(s).len() > 1)
     };
-    let wrapped = shown
-        .iter()
-        .map(|&at| lines(&tr(named[at]), 13.0, 500.0, room))
-        .map(|(lines, one)| (lines * one - 32.0).max(0.0))
-        .sum::<f32>();
-    let mut height = fields as f32 * (32.0 + name_line) + purpose + name_line + wrapped;
-    let mut rows = fields + 1;
+    let columns = (((inner + 8.0) / (NEW_BOT_PICK + 8.0)) as usize).clamp(1, picks);
+    let mut height =
+        NEW_BOT_FACE + 16.0 + 32.0 + 8.0 + purpose + picks.div_ceil(columns) as f32 * (32.0 + 8.0);
     if team {
-        height += 2.0 * 36.0;
-        rows += 2;
+        height += 8.0 + 2.0 * 40.0 + 2.0 * FORM_GAP + 1.0;
     }
     if importing {
-        height += 276.0;
-        rows += 1;
+        height += 8.0 + 276.0;
     }
     if value(s, "new-bot-group-id", "") == NEW_GROUP {
-        height += 38.0;
+        height += 8.0 + 32.0;
     }
-    height += (rows - 1) as f32 * (2.0 * FORM_GAP + 1.0);
     // The title, the shelf and what stands around the card.
-    height += 110.0 + (s.font_size - 14.0).max(0.0) * 1.5;
+    height += 118.0 + (s.font_size - 14.0).max(0.0) * 1.5;
     if team_bot(s) {
         // Each switch's hint wraps beside it (the row's 10pt sides, 8pt gap, 36pt switch):
         // room for every line past its first.
@@ -2334,17 +2321,50 @@ pub(super) fn team_scope_choices(s: &State) -> Vec<(String, String)> {
     choices
 }
 
-fn team_scope_field(s: &State, k: &Kit, shown: &str) -> El {
-    let field = super::select_field(
+/// The new-bot dialog's face, and the least one of its selects is squeezed to before it takes a
+/// line of its own.
+const NEW_BOT_FACE: f32 = 112.0;
+const NEW_BOT_PICK: f32 = 150.0;
+
+/// One of the new-bot dialog's selects: its icon stands for its name, which hovering it and a
+/// screen reader still give. With nothing chosen it says the name itself, as a hint.
+fn new_bot_select(
+    k: &Kit,
+    icon: &'static rune::Icon,
+    key: &str,
+    label: &str,
+    shown: Option<&str>,
+    open: bool,
+    disabled: bool,
+) -> El {
+    let target = key.to_owned();
+    super::select_trigger(
         k,
-        "new-bot-team-scope-trigger",
-        &tr("共享给"),
-        shown,
-        super::select_open(s, SCOPE),
-        s.busy,
-        |s| super::toggle_select(s, SCOPE),
-    );
-    super::field::field(k, tr("共享给"), false, field)
+        row()
+            .key(format!("{key}-trigger"))
+            .label(tr(label))
+            .help(tr(label))
+            .a11y_value(shown.unwrap_or_default().to_owned()),
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(rune::icon(icon, 16.0).color(k.c.icon_base).a11y_hidden())
+            .child(
+                text(shown.map_or_else(|| tr(label), str::to_owned))
+                    .font(crate::theme::font(k, 13.0, 400.0))
+                    .color(if shown.is_some() {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+        open,
+        disabled,
+        move |s| super::toggle_select(s, &target),
+    )
 }
 
 /// The group choice that makes a new group by the name typed under it.
@@ -2435,15 +2455,7 @@ fn new_bot_provider(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
         }
         return el();
     }
-    super::select_field(
-        k,
-        "new-bot-provider-trigger",
-        &tr("引擎"),
-        &shown,
-        open,
-        disabled,
-        move |s| super::toggle_select(s, key),
-    )
+    new_bot_select(k, &icons::BOXES, key, "引擎", Some(&shown), open, disabled)
 }
 
 const APPROVALS: [&str; 3] = ["ask", "auto", "never"];
@@ -2460,6 +2472,7 @@ fn new_bot_approval(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
     half_select(
         s,
         k,
+        &icons::SHIELD_CHECK,
         "new-bot-approval-select",
         "批准方式",
         labels,
@@ -2475,11 +2488,12 @@ fn new_bot_approval(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
 /// Minimum menu width for New Bot selects so menus size naturally and fit phone viewports.
 const HALF: f32 = 183.0;
 
-/// A select filling its half of the row; with `layer` only its open list, mounted there.
+/// One of the dialog's selects; with `layer` only its open list, mounted there.
 #[allow(clippy::too_many_arguments)]
 fn half_select(
     s: &State,
     k: &Kit,
+    icon: &'static rune::Icon,
     key: &str,
     label: &str,
     labels: Vec<String>,
@@ -2505,16 +2519,7 @@ fn half_select(
         }
         return el();
     }
-    let target = key.to_owned();
-    super::select_field(
-        k,
-        &format!("{key}-trigger"),
-        &tr(label),
-        &shown,
-        open,
-        disabled,
-        move |s| super::toggle_select(s, &target),
-    )
+    new_bot_select(k, icon, key, label, Some(&shown), open, disabled)
 }
 
 fn new_bot_group(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
@@ -2540,6 +2545,7 @@ fn new_bot_group(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
     half_select(
         s,
         k,
+        &icons::FOLDER,
         "new-bot-group",
         "分组",
         labels,
