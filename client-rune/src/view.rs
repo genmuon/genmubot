@@ -1705,7 +1705,7 @@ pub fn day(s: &State, date: chrono::NaiveDate) -> String {
     }
 }
 
-/// A select: a raised 32pt field, its value on the left and a chevron at the end.
+/// A select: the same 32pt well as a text field, its value on the left and a chevron at the end.
 pub fn select_field(
     k: &Kit,
     key: &str,
@@ -1740,23 +1740,21 @@ pub(crate) fn select_trigger(
     disabled: bool,
     toggle: impl Fn(&mut State) + 'static,
 ) -> El {
-    let field = crate::theme::raise_on(
+    let field = crate::theme::well_state(
         k,
         field
             .role("combobox")
             .expanded(open)
             .focusable(!disabled)
             .disabled(disabled)
+            .focus_halo(k, crate::theme::radius::MD)
             .h(32.0)
-            .pl(10.0)
             .pr(8.0)
             .gap(6.0)
-            .center_y()
-            .radius(crate::theme::radius::MD),
-        select_fill(k, open),
+            .center_y(),
+        crate::theme::Field::new(open).disabled(disabled),
     )
-    .focus_halo(k, crate::theme::radius::MD)
-    .hover(crate::theme::key_hover(k))
+    .pl(10.0)
     .child(value.grow(1.0).min_w(0.0))
     .child(menu_chevron(open, 14.0).key("chevron").color(k.c.icon_base))
     .on_press(toggle);
@@ -1770,17 +1768,6 @@ fn menu_chevron(open: bool, size: f32) -> El {
         .rotate(if open { std::f32::consts::PI } else { 0.0 })
         .rotate_motion(motion::CONTROL_SPRING)
         .a11y_hidden()
-}
-
-/// Input.css .ui-select: --gm-raised-fill. While its list is open the key keeps the fill it had
-/// under the pointer: the list's scrim takes the pointer, and the key would fade back the moment
-/// it is pressed.
-fn select_fill(k: &Kit, open: bool) -> Color {
-    if open {
-        crate::theme::key_hover(k)
-    } else {
-        crate::theme::face_fill(k)
-    }
 }
 
 pub const SELECT_OPEN: &str = "select-sm-open";

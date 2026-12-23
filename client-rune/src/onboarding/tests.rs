@@ -1589,9 +1589,16 @@ fn team_and_email_buttons_match_and_the_bot_settings_share_one_form() {
             )
         };
         let login = screen("login");
+        // The other ways in are one row of equal keys under the main one, as tall as it is.
         let [x, _, width, height] = login.presented("onboarding-auth").unwrap().0;
-        let [tx, _, tw, th] = login.presented("onboarding-team").unwrap().0;
-        assert_eq!([tx, tw, th], [x, width, height]);
+        let ways = ["google", "apple", "team"]
+            .map(|way| login.presented(&format!("onboarding-{way}")).unwrap().0);
+        for [_, y, w, h] in ways {
+            assert!((w - (width - 16.0) / 3.0).abs() < 0.5, "{ways:?}");
+            assert_eq!([y, h], [ways[0][1], height]);
+        }
+        assert!((ways[0][0] - x).abs() < 0.5);
+        assert!((ways[2][0] + ways[2][2] - x - width).abs() < 0.5);
 
         let mut bot = screen("bot-details");
         let form = bot.presented("onboarding-bot-form").unwrap().0;
@@ -2078,14 +2085,14 @@ fn increased_contrast_draws_the_full_line_around_sign_in_boxes_and_buttons() {
         for key in ["onboarding-email", "onboarding-google"] {
             let elements = rt.elements();
             let control = elements.iter().find(|e| e.key.as_deref() == Some(key));
-            let edge = control.unwrap().border_color.unwrap();
-            assert_eq!(edge == line, on, "{key} {edge:?} {line:?}");
+            let edge = control.unwrap().border_color;
+            assert_eq!(edge == Some(line), on, "{key} {edge:?} {line:?}");
         }
     }
 }
 
 #[test]
-fn enter_in_a_sign_in_box_presses_the_steps_button_only_when_it_could_be_pressed() {
+fn enter_in_a_sign_in_box_goes_on_or_back_to_what_is_wrong() {
     let enter = |rt: &mut rune::Runtime<State>| {
         rt.key(rune::KeyEvent {
             key: rune::Key::Enter,
@@ -2460,7 +2467,14 @@ fn custom_vendor_keeps_labels_and_places_errors_under_their_fields() {
         let error = rt.presented("onboarding-vendor-error").unwrap().0;
         for (label, input) in [(label("API 地址"), url), (label("API Key"), key)] {
             assert!((input[3] - 32.0).abs() < 0.5);
-            assert!((input[1] - label[1] - label[3] - 4.0).abs() < 0.5);
+            // Beside its field where the card has room, over it where it has not.
+            let beside = label[0] + label[2] <= input[0];
+            assert_eq!(beside, size.0 > 400.0, "{label:?} {input:?}");
+            if beside {
+                assert!((label[1] + label[3] / 2.0 - input[1] - input[3] / 2.0).abs() < 1.0);
+            } else {
+                assert!(label[1] + label[3] <= input[1]);
+            }
         }
         assert!(error[1] >= url[1] + url[3] && error[1] + error[3] <= label("API Key")[1]);
         assert!(!shown(&rt, "synthetic-draft"));

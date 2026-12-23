@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Local, NaiveDate, TimeZone};
 use genmubot_client_core::i18n::{t, t_server};
 use rune::{El, TextEdit, col, el, icon, row, text};
-use rune_kit::{Kit, TextArea, TextInput};
+use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
 
 use crate::model::{Action, RoutineChange, State};
@@ -606,7 +606,16 @@ pub(super) fn question(s: &State, k: &Kit) -> Option<super::Question> {
 }
 
 pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
-    let mut layer = Vec::new();
+    let mut layer: Vec<El> = s
+        .panel_cache
+        .get(PATH)
+        .and_then(|page| page["routines"].as_array())
+        .into_iter()
+        .flatten()
+        .find_map(|routine| shared::more_menu(s, k, routine, shared::CardMode::Center))
+        .into_iter()
+        .flatten()
+        .collect();
     if let Some(form) = &s.routines.form
         && !form.bot_locked
         && super::super::select_open(s, BOT_PICKER_KEY)
@@ -868,6 +877,12 @@ fn bot_picker(
     )
 }
 
+fn form_mut(s: &mut State) -> &mut RoutineForm {
+    s.routines
+        .form
+        .get_or_insert_with(|| RoutineForm::new(String::new(), false))
+}
+
 fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
     let locked = !s.ready || s.busy;
     let editing = form.editing_id.is_some();
@@ -877,11 +892,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         tr("新建定时任务")
     };
 
-    let field_label = |label: &str| {
-        text(tr(label))
-            .font(font(k, 12.0, 500.0))
-            .color(k.c.text_weak)
-    };
+    let named = |label: &str, control: El| super::super::field::field(k, tr(label), false, control);
 
     let bot_section = if form.bot_locked {
         let bot = s
@@ -898,46 +909,31 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 .color(k.c.icon_base)
                 .a11y_hidden(),
         };
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(field_label("所属 Bot"))
-            .child(
-                row()
-                    .key("routines-form-bot-locked")
-                    .w_full()
-                    .min_h(32.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(crate::theme::radius::MD)
-                    .fill(crate::theme::tint(k))
-                    .child(avatar_el)
-                    .child(
-                        text(bot_name)
-                            .font(font(k, 13.0, 500.0))
-                            .color(k.c.text_base),
-                    ),
-            )
+        named(
+            "所属 Bot",
+            row()
+                .key("routines-form-bot-locked")
+                .gap(8.0)
+                .center_y()
+                .child(avatar_el)
+                .child(
+                    text(bot_name)
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_base)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
     } else {
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(field_label("所属 Bot"))
-            .child(bot_picker(s, k, form, None))
+        named("所属 Bot", bot_picker(s, k, form, None))
     };
 
     let form_input = |heading,
                       (edit, label, ph, key): (&TextEdit, &str, String, &str),
-                      grow: bool,
                       field: fn(&mut RoutineForm) -> &mut TextEdit| {
-        let base = if grow {
-            col().grow(1.0).min_w(0.0)
-        } else {
-            col().w_full()
-        };
-        base.gap(4.0).child(field_label(heading)).child(
-            crate::theme::well(
+        named(
+            heading,
+            crate::theme::well_state(
                 k,
                 TextInput::new(edit)
                     .label(tr(label))
@@ -945,16 +941,10 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                     .width(None)
                     .height(32.0)
                     .disabled(locked)
-                    .on_edit(move |s: &mut State| {
-                        field(
-                            s.routines
-                                .form
-                                .get_or_insert_with(|| RoutineForm::new(String::new(), false)),
-                        )
-                    })
+                    .on_edit(move |s: &mut State| field(form_mut(s)))
                     .plain()
                     .build(k),
-                edit.focused,
+                super::super::field::state(s, key, edit),
             )
             .key(key),
         )
@@ -967,7 +957,6 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             tr("例如：每日简报"),
             "routines-form-name",
         ),
-        false,
         |f| &mut f.name,
     );
 
@@ -991,13 +980,12 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         form_input(
             "时间 (HH:MM)",
             (&form.time, "时间", "09:00".into(), "routines-form-time"),
-            true,
             |f| &mut f.time,
         )
     };
 
     let schedule_inputs = match form.mode {
-        ScheduleMode::Daily | ScheduleMode::Workdays => time_input(),
+        ScheduleMode::Daily | ScheduleMode::Workdays => vec![time_input()],
         ScheduleMode::Weekly => {
             const DAYS: [(u8, &str); 7] = [
                 (1, "周一"),
@@ -1027,15 +1015,12 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             let weekdays = row()
                 .w_full()
                 .child(weekdays.shrink().min_w(0.0).scroll_x());
-            col().w_full().gap(8.0).child(weekdays).child(time_input())
+            vec![named("星期", weekdays), time_input()]
         }
-        ScheduleMode::Hourly => text(tr("每小时整点运行（0 * * * *）"))
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted),
-        ScheduleMode::Once => row()
-            .w_full()
-            .gap(10.0)
-            .child(form_input(
+        // The line under the plan says when.
+        ScheduleMode::Hourly => Vec::new(),
+        ScheduleMode::Once => vec![
+            form_input(
                 "日期 (YYYY-MM-DD)",
                 (
                     &form.date,
@@ -1043,11 +1028,11 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                     "2026-12-08".into(),
                     "routines-form-date",
                 ),
-                true,
                 |f| &mut f.date,
-            ))
-            .child(time_input()),
-        ScheduleMode::Watch => form_input(
+            ),
+            time_input(),
+        ],
+        ScheduleMode::Watch => vec![form_input(
             "监听路径",
             (
                 &form.watch_path,
@@ -1055,10 +1040,9 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 "mine/...".into(),
                 "routines-form-watch",
             ),
-            false,
             |f| &mut f.watch_path,
-        ),
-        ScheduleMode::Custom => form_input(
+        )],
+        ScheduleMode::Custom => vec![form_input(
             "Cron 表达式（5 段）",
             (
                 &form.custom_cron,
@@ -1066,9 +1050,8 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 "0 9 * * 1-5".into(),
                 "routines-form-cron",
             ),
-            false,
             |f| &mut f.custom_cron,
-        ),
+        )],
     };
 
     let preview_result = form.preview();
@@ -1090,11 +1073,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         .key("routines-schedule-preview")
         .w_full()
         .gap(6.0)
-        .px(10.0)
-        .py(6.0)
         .center_y()
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
         .child(icon(glyph, 14.0).color(g_col).a11y_hidden())
         .child(
             text(msg)
@@ -1104,73 +1083,64 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 .min_w(0.0),
         );
 
-    let prompt_field = col()
-        .w_full()
-        .gap(4.0)
-        .child(field_label("任务内容"))
-        .child(
-            TextArea::new(&form.prompt)
-                .label(tr("任务内容"))
-                .placeholder(tr("告诉 Bot 每次触发时要做什么"))
-                .width(None)
-                .auto_grow(3, 6)
-                .disabled(locked)
-                .on_edit(|s: &mut State| {
-                    &mut s
-                        .routines
-                        .form
-                        .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                        .prompt
-                })
-                .on_key(|s: &mut State, event, _| {
-                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                        return false;
-                    }
-                    if let Some(form) = s.routines.form.as_mut() {
-                        form.prompt.insert("\n");
-                    }
-                    true
-                })
-                .build(k)
-                .w_full()
-                .key("routines-form-prompt"),
-        );
+    let prompt_field = named(
+        "任务内容",
+        super::super::parts::Textarea::new(&form.prompt)
+            .label(tr("任务内容"))
+            .placeholder(tr("告诉 Bot 每次触发时要做什么"))
+            .rows(3)
+            .asked(s, "routines-form-prompt")
+            .disabled(locked)
+            .on_edit(|s: &mut State| &mut form_mut(s).prompt)
+            .build(k)
+            .key("routines-form-prompt"),
+    );
 
     let quiet_row = col()
         .w_full()
-        .gap(4.0)
-        .child(super::list(
-            k,
-            vec![super::settings_row(
-                "有事才说",
-                crate::theme::Toggle::new(form.quiet)
-                    .label(tr("有事才说"))
-                    .hide_label()
-                    .disabled(locked)
-                    .on_toggle(|s: &mut State| {
-                        if let Some(form) = s.routines.form.as_mut() {
-                            form.quiet = !form.quiet;
-                        }
-                    })
-                    .build(k)
-                    .key("routines-form-quiet"),
-                k,
-            )],
-        ))
+        .gap(2.0)
+        .py(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(super::general::label("有事才说", k).grow(1.0))
+                .child(
+                    crate::theme::Toggle::new(form.quiet)
+                        .label(tr("有事才说"))
+                        .hide_label()
+                        .disabled(locked)
+                        .on_toggle(|s: &mut State| {
+                            if let Some(form) = s.routines.form.as_mut() {
+                                form.quiet = !form.quiet;
+                            }
+                        })
+                        .build(k)
+                        .key("routines-form-quiet"),
+                ),
+        )
         .child(
             text(tr(
                 "开启后，仅在有新发现或需要处理时发消息，无事时静默记录。",
             ))
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted)
-            .px(4.0)
             .wrap_anywhere(),
         );
 
     let validation_error = build_body_for(s, form).err();
-    let can_submit = !locked && validation_error.is_none();
-    let footer_hint =
-        validation_error.filter(|hint| preview_error.as_deref() != Some(hint.as_str()));
+    let missing = if form.name.text.trim().is_empty() {
+        Some("routines-form-name")
+    } else if form.prompt.text.trim().is_empty() {
+        Some("routines-form-prompt")
+    } else {
+        None
+    };
+    let can_submit = !locked && (missing.is_some() || validation_error.is_none());
+    // A blank name or task is marked in its own field when the key is pressed.
+    let footer_hint = validation_error
+        .filter(|hint| missing.is_none() && preview_error.as_deref() != Some(hint.as_str()));
     let buttons = row()
         .w_full()
         .gap(8.0)
@@ -1189,7 +1159,18 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             "routines-form-submit",
             if editing { "保存" } else { "创建" },
             !can_submit,
-            |s| {
+            move |s| {
+                if let Some(key) = missing {
+                    super::super::field::ask_for(s, key, |s| {
+                        let form = form_mut(s);
+                        if key == "routines-form-name" {
+                            &mut form.name
+                        } else {
+                            &mut form.prompt
+                        }
+                    });
+                    return;
+                }
                 let Some(form) = s.routines.form.as_ref() else {
                     return;
                 };
@@ -1209,6 +1190,10 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 }
             },
         ));
+    let plan = col().gap(6.0).child(mode_strip).child(preview_el);
+    let mut rows = vec![bot_section, name_field, named("执行计划", plan)];
+    rows.extend(schedule_inputs);
+    rows.extend([prompt_field, quiet_row]);
     let footer = col()
         .w_full()
         .gap(6.0)
@@ -1232,20 +1217,10 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 .color(k.c.text_base),
         )
         .child(
-            super::card(k)
-                .child(bot_section)
-                .child(name_field)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(8.0)
-                        .child(field_label("执行计划"))
-                        .child(mode_strip)
-                        .child(schedule_inputs)
-                        .child(preview_el),
-                )
-                .child(prompt_field)
-                .child(quiet_row),
+            crate::theme::card(k)
+                .px(10.0)
+                .py(6.0)
+                .child(super::super::divided(k, rows).gap(super::FORM_GAP)),
         )
         .child(footer)
 }
@@ -1507,6 +1482,7 @@ mod tests {
 
         // Run now
         rt.state.actions.clear();
+        tap(&mut rt, "routine-more-r-daily-trigger");
         tap(&mut rt, "routines-run-r-daily");
         assert!(rt.state.actions.iter().any(|a| matches!(
             a,
@@ -1518,13 +1494,16 @@ mod tests {
 
         // Delete requires confirmation
         rt.state.actions.clear();
+        tap(&mut rt, "routine-more-r-daily-trigger");
         tap(&mut rt, "routines-delete-r-daily");
         assert!(rt.state.actions.is_empty());
         assert!(rt.find("routines-delete-confirm").is_some());
         // The page behind the question is still drawn, but a press there only puts the question away.
-        tap(&mut rt, "routines-run-r-daily");
+        tap(&mut rt, "routine-more-r-daily-trigger");
+        assert!(rt.find("routines-run-r-daily").is_none());
         assert!(rt.state.actions.is_empty());
         assert!(rt.find("routines-delete-confirm").is_none());
+        tap(&mut rt, "routine-more-r-daily-trigger");
         tap(&mut rt, "routines-delete-r-daily");
         tap(&mut rt, "routines-delete-confirm");
         assert!(rt.state.actions.iter().any(|a| matches!(
@@ -1595,6 +1574,7 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+        tap(&mut rt, "routine-more-r-daily-trigger");
         tap(&mut rt, "routines-edit-r-daily");
         assert!(rt.find("routines-builder").is_some());
         assert!(rt.find("routines-form-bot-locked").is_some());
@@ -1856,34 +1836,25 @@ mod tests {
     }
 
     #[test]
-    fn form_validation_hint_shows_missing_fields_and_avoids_duplicating_schedule_errors() {
+    fn a_blank_field_is_marked_when_create_is_pressed_and_schedule_errors_show_once() {
         let mut s = sample_state();
         let form = RoutineForm::new("bot-a".into(), false);
         s.routines.form = Some(form);
 
         let mut rt = Runtime::new(s, render, (360.0, 1200.0), Env::new(false, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("routines-form-validation-hint").is_some());
-        let hint_text = |rt: &Runtime<State>| {
-            rt.elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("routines-form-validation-hint"))
-                .and_then(|e| e.text)
-        };
-        assert_eq!(
-            hint_text(&rt).as_deref(),
-            Some(tr("请输入任务名称").as_str())
-        );
-
-        // Filling name advances hint to missing prompt.
+        assert!(rt.find("routines-form-validation-hint").is_none());
+        // Pressing the lit key goes to the first blank field, and sends nothing.
+        tap(&mut rt, "routines-form-submit");
+        let form = |rt: &Runtime<State>| rt.state.routines.form.clone().unwrap();
+        assert!(form(&rt).name.focused && !form(&rt).prompt.focused);
         rt.update(|s, _| {
             s.routines.form.as_mut().unwrap().name = TextEdit::new("每日简报");
         });
         rt.frame(0.0);
-        assert_eq!(
-            hint_text(&rt).as_deref(),
-            Some(tr("请输入任务内容").as_str())
-        );
+        tap(&mut rt, "routines-form-submit");
+        assert!(form(&rt).prompt.focused);
+        assert!(rt.state.actions.is_empty() && rt.state.error.is_none());
 
         // Invalid schedule already shown in routines-schedule-preview is not duplicated in footer.
         rt.update(|s, _| {

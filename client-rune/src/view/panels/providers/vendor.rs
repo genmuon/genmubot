@@ -215,6 +215,17 @@ pub(super) fn row(
             && (!key_value.trim().is_empty() || (!target_changed && (has_key || local)))
     };
     let enabled = !locked(s) && valid;
+    // What Save still waits for.
+    let missing = if valid || local_preset {
+        None
+    } else if !is_preset && url.trim().is_empty() {
+        Some(url_key.clone())
+    } else if (is_preset || suggested_name.is_some()) && key_value.trim().is_empty() {
+        Some(key_key.clone())
+    } else {
+        None
+    };
+    let pressable = !locked(s) && (valid || missing.is_some());
     let save = {
         let computer = s.providers_computer.clone();
         let (name_key, engine_key, url_key, key_key) = (
@@ -227,7 +238,19 @@ pub(super) fn row(
         let attempt_key = attempt_key.clone();
         let saved_engine = engine.to_owned();
         move |s: &mut State| {
-            if !valid || locked(s) || s.providers_computer != computer {
+            if locked(s) || s.providers_computer != computer {
+                return;
+            }
+            if let Some(key) = &missing {
+                let secure = *key == key_key;
+                crate::view::field::ask_for(s, key, |s| {
+                    let edit = s.edits.entry(key.clone()).or_default();
+                    edit.set_secure(secure);
+                    edit
+                });
+                return;
+            }
+            if !valid {
                 return;
             }
             let api_key = current(s, &key_key, "");
@@ -401,7 +424,7 @@ pub(super) fn row(
             },
             save.clone(),
         )
-        .disabled(!enabled),
+        .disabled(!pressable),
     );
     let inline_save = is_preset && id != "vertex";
     if is_preset && local_preset {

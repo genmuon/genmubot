@@ -480,15 +480,12 @@ pub fn field_with(
     initial: &str,
     configure: impl FnOnce(TextInput) -> TextInput,
 ) -> El {
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(
-            text(tr(name))
-                .font(crate::theme::font(k, 12.0, 500.0))
-                .color(k.c.text_weak),
-        )
-        .child(input_well(s, k, key, name, initial, configure))
+    super::field::field(
+        k,
+        tr(name),
+        false,
+        input_well(s, k, key, name, initial, configure),
+    )
 }
 
 pub fn input_well(
@@ -500,7 +497,11 @@ pub fn input_well(
     configure: impl FnOnce(TextInput) -> TextInput,
 ) -> El {
     let (field, focused) = bound_text_input(s, k, key, name, initial, 32.0, configure);
-    crate::theme::well(k, field, focused).key(format!("field-{key}"))
+    let mut state = crate::theme::Field::new(focused);
+    if let Some(edit) = s.edits.get(key) {
+        state = super::field::state(s, key, edit);
+    }
+    crate::theme::well_state(k, field, state).key(format!("field-{key}"))
 }
 
 pub fn value(s: &State, key: &str, fallback: &str) -> String {
@@ -1584,8 +1585,11 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
 /// A phone's settings rows are a finger tall.
 pub const MOBILE_ROW: f32 = 40.0;
 
-/// The new-bot dialog: a small dialog, the avatar key beside the name, the group, a link to
-/// start from local chats, and Cancel / Create on the footer shelf.
+/// Between a form's rows and the hairlines that part them.
+pub(in crate::view) const FORM_GAP: f32 = 4.5;
+
+/// The new-bot dialog: one card of fields, a link to start from local chats at its foot, and
+/// Cancel / Create on the footer shelf.
 fn new_bot(s: &State, k: &Kit) -> El {
     let name = value(s, "new-bot-name", "");
     // Only an active import owns the draft. A different save still blocks submission.
@@ -1622,64 +1626,45 @@ fn new_bot(s: &State, k: &Kit) -> El {
     .disabled(draft_locked);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
     let purpose_field = col()
-        .w_full()
         .gap(4.0)
         .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .center_y()
-                .child(
-                    field_label(k, "这个 Bot 要帮你做什么？")
-                        .min_w(0.)
-                        .grow(1.)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    super::select_field(
-                        k,
-                        "new-bot-template-trigger",
-                        &tr("模板"),
-                        &tr("模板"),
-                        super::select_open(s, PRESET),
-                        locked,
-                        |s| super::toggle_select(s, PRESET),
-                    )
-                    .w(108.),
-                ),
-        )
-        .child(
-            rune_kit::TextArea::new(&purpose)
+            super::parts::Textarea::new(&purpose)
                 .label(tr("这个 Bot 要帮你做什么？"))
-                .placeholder(tr("例如：每天整理收件箱，提醒我回复重要的邮件"))
-                .width(None)
-                .auto_grow(3, 6)
+                .placeholder(tr(PURPOSE_EXAMPLE))
+                .rows(3)
                 .disabled(draft_locked)
                 .on_edit(|s: &mut State| s.edits.entry(PURPOSE.to_owned()).or_default())
-                // Return is a new line in what it is for.
-                .on_key(|s: &mut State, event, _| {
-                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                        return false;
-                    }
-                    s.edits.entry(PURPOSE.to_owned()).or_default().insert("\n");
-                    true
-                })
                 .build(k)
-                .w_full()
                 .key("field-new-bot-purpose"),
         )
         .children(
             (purpose.text.chars().count() > 4000)
                 .then(|| super::field::field_error(k, tr("内容不能超过 4000 字"))),
         );
+    // The template in use is the one whose words are in the box below.
+    let template = new_bot_templates(s)
+        .into_iter()
+        .find(|(_, _, words)| *words == purpose.text)
+        .map_or_else(|| tr("无"), |(name, _, _)| name);
+    let named = |label: &str, control: El| super::field::field(k, tr(label), false, control);
     let mut rows = vec![
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(face)
-            .child(name_field),
-        purpose_field,
+        named(
+            "名称",
+            row().gap(8.0).center_y().child(face).child(name_field),
+        ),
+        named(
+            "模板",
+            super::select_field(
+                k,
+                "new-bot-template-trigger",
+                &tr("模板"),
+                &template,
+                super::select_open(s, PRESET),
+                locked,
+                |s| super::toggle_select(s, PRESET),
+            ),
+        ),
+        named("用途", purpose_field),
     ];
     let team = team_bot(s);
     let scope = if team { selected_team_scope(s) } else { None };
@@ -1690,7 +1675,6 @@ fn new_bot(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .min_h(36.0)
-                .px(10.0)
                 .py(5.0)
                 .gap(8.0)
                 .center_y()
@@ -1707,7 +1691,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 })
                 .child(trailing)
         };
-        let switches = vec![
+        let switches = [
             hinted_row(
                 "允许私密聊天",
                 TEAM_HINTS[0],
@@ -1743,46 +1727,45 @@ fn new_bot(s: &State, k: &Kit) -> El {
             scope.as_ref().map_or("—", |(_, label)| label.as_str()),
         ));
         rows.extend(team_scope_retry(s, k));
-        rows.push(list(k, switches));
+        rows.extend(switches);
     }
-    let half = |label: &str, select: El| {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(4.0)
-            .child(field_label(k, label))
-            .child(select)
-    };
     if !team {
-        rows.push(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(half("分组", new_bot_group(s, k, None)))
-                .child(half("批准方式", new_bot_approval(s, k, None))),
-        );
-        if value(s, "new-bot-group-id", "") == NEW_GROUP {
-            rows.push(
-                input_well(s, k, "new-bot-group-name", "新分组名称", "", |input| {
-                    input.placeholder(tr("新分组")).disabled(draft_locked)
-                })
-                .key("new-bot-group-name"),
-            );
-        }
+        let new_group = (value(s, "new-bot-group-id", "") == NEW_GROUP).then(|| {
+            input_well(s, k, "new-bot-group-name", "新分组名称", "", |input| {
+                input.placeholder(tr("新分组")).disabled(draft_locked)
+            })
+            .key("new-bot-group-name")
+        });
+        rows.push(named(
+            "分组",
+            col()
+                .gap(6.0)
+                .child(new_bot_group(s, k, None))
+                .children(new_group),
+        ));
+        rows.push(named("批准方式", new_bot_approval(s, k, None)));
         if new_bot_provider_choices(s).len() > 1 {
-            rows.push(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(field_label(k, "引擎"))
-                    .child(new_bot_provider(s, k, None)),
-            );
+            rows.push(named("引擎", new_bot_provider(s, k, None)));
         }
-        if crate::capabilities::local_chat_import(s) {
-            rows.push(super::local_chats::picker(s, k));
+        if crate::capabilities::local_chat_import(s) && s.local_chats.expanded() {
+            rows.push(super::local_chats::picker(s, k).py(4.0));
         }
     }
-    let body = super::divided(k, rows).gap(4.5);
+    let body = crate::theme::card(k)
+        .px(10.0)
+        .py(6.0)
+        .child(super::divided(k, rows).gap(FORM_GAP));
+    // What Create still waits for, first field first.
+    let missing = if !s.local_chats.has_picks() && name.trim().is_empty() {
+        Some("new-bot-name")
+    } else if !team
+        && value(s, "new-bot-group-id", "") == NEW_GROUP
+        && value(s, "new-bot-group-name", "").trim().is_empty()
+    {
+        Some("new-bot-group-name")
+    } else {
+        None
+    };
     let create = submit(
         k,
         "create-bot",
@@ -1791,12 +1774,13 @@ fn new_bot(s: &State, k: &Kit) -> El {
             || !s.ready
             || !s.new_bot_look.valid()
             || (team && scope.is_none())
-            || (!s.local_chats.has_picks() && name.trim().is_empty())
-            || (value(s, "new-bot-group-id", "") == NEW_GROUP
-                && value(s, "new-bot-group-name", "").trim().is_empty())
             || !s.local_chats.ready_to_create(picked_provider(s).as_deref())
             || value(s, PURPOSE, "").chars().count() > 4000,
-        |s| {
+        move |s| {
+            if let Some(key) = missing {
+                super::field::ask_for(s, key, |s| s.edits.entry(key.to_owned()).or_default());
+                return;
+            }
             let name = value(s, "new-bot-name", "").trim().to_owned();
             let purpose = value(s, PURPOSE, "").trim().to_owned();
             let emoji = value(s, PRESET_EMOJI, "🤖");
@@ -1859,13 +1843,22 @@ fn new_bot(s: &State, k: &Kit) -> El {
             "创建新 Bot"
         }),
         body,
-        vec![
-            ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
-                s.edits.retain(|key, _| !key.starts_with("new-bot-"));
-                close(s);
-            }),
-            create,
-        ],
+        (!team && crate::capabilities::local_chat_import(s))
+            .then(|| {
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(super::local_chats::picker_toggle(s, k))
+            })
+            .into_iter()
+            .chain([
+                ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
+                    s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+                    close(s);
+                }),
+                create,
+            ])
+            .collect(),
         Some(close),
     )
 }
@@ -2162,34 +2155,72 @@ pub(in crate::view) fn modal_layer(
     [shade, crate::theme::page_probe(s), sheet]
 }
 
+/// What stands in the box for what a Bot is for; the dialog's height makes room for its lines.
+const PURPOSE_EXAMPLE: &str = "例如：每天整理收件箱，提醒我回复重要的邮件";
+
 /// The new-bot dialog's height, `width` wide: it hugs its content.
 pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
-    let mut height = if team_bot(s) {
-        398.0
-    } else if crate::capabilities::local_chat_import(s) {
-        329.0
+    let team = team_bot(s);
+    let importing = !team && crate::capabilities::local_chat_import(s) && s.local_chats.expanded();
+    // Name, template, then sharing or group and approval; what it is for is the tall one.
+    let fields = if team {
+        3
     } else {
-        292.0
+        4 + usize::from(new_bot_provider_choices(s).len() > 1)
     };
-    let prompt = tr("这个 Bot 要帮你做什么？");
-    let space = (width - 24. - super::parts::SCROLL_ROOM - 114.).max(1.);
-    height += rune::text::measure(&prompt, &[], crate::theme::font(k, 12., 500.), Some(space))
-        .1
-        .max(32.)
-        - 12.;
-    if !team_bot(s) && new_bot_provider_choices(s).len() > 1 {
-        height += 62.0;
+    let inner = width - 24.0 - super::parts::SCROLL_ROOM - 20.0;
+    // Too narrow for both, a field's name takes a line of its own above it.
+    let label = super::field::label_width(k);
+    let stacked = inner < label + super::field::BETWEEN + super::field::CONTROL;
+    let name_line = if stacked { 32.0 } else { 0.0 };
+    // How many lines words take in `room`; one long word is broken across them.
+    let lines = |words: &str, size: f32, weight: f32, room: f32| {
+        let face = crate::theme::font(k, size, weight);
+        let (width, one) = rune::text::measure(words, &[], face, None);
+        let wrapped = rune::text::measure(words, &[], face, Some(room)).1;
+        ((wrapped / one).round().max((width / room).ceil()), one)
+    };
+    let room = if stacked { inner } else { label };
+    // Three lines, or the example's own where it runs longer; the well pads it by 11 a side.
+    let writing = if stacked {
+        inner
+    } else {
+        inner - label - super::field::BETWEEN
+    } - 22.0;
+    let purpose = lines(&tr(PURPOSE_EXAMPLE), 13.0, 400.0, writing).0.max(3.0)
+        * 1.6
+        * 13.0
+        * s.font_size.max(12.0)
+        / 14.0
+        + 16.0;
+    // A name longer than its column wraps; past the control's 32pt it makes the row taller.
+    let named = ["名称", "模板", "分组", "批准方式", "引擎", "共享给"];
+    let shown = if team {
+        &[0, 1, 5][..]
+    } else {
+        &[0, 1, 2, 3, 4][..fields]
+    };
+    let wrapped = shown
+        .iter()
+        .map(|&at| lines(&tr(named[at]), 13.0, 500.0, room))
+        .map(|(lines, one)| (lines * one - 32.0).max(0.0))
+        .sum::<f32>();
+    let mut height = fields as f32 * (32.0 + name_line) + purpose + name_line + wrapped;
+    let mut rows = fields + 1;
+    if team {
+        height += 2.0 * 36.0;
+        rows += 2;
     }
-    // Larger text makes the title and the fields a little taller; team Bot hints also shrink
-    // slightly down to the 12pt minimum font size so the dialog still hugs its content.
-    height += if team_bot(s) {
-        (s.font_size - 14.0).max(-2.0) * 7.5
-    } else {
-        (s.font_size - 14.0).max(0.0) * 4.0
-    };
-    if !team_bot(s) && crate::capabilities::local_chat_import(s) && s.local_chats.expanded() {
+    if importing {
         height += 276.0;
+        rows += 1;
     }
+    if value(s, "new-bot-group-id", "") == NEW_GROUP {
+        height += 38.0;
+    }
+    height += (rows - 1) as f32 * (2.0 * FORM_GAP + 1.0);
+    // The title, the shelf and what stands around the card.
+    height += 110.0 + (s.font_size - 14.0).max(0.0) * 1.5;
     if team_bot(s) {
         // Each switch's hint wraps beside it (the row's 10pt sides, 8pt gap, 36pt switch):
         // room for every line past its first.
@@ -2313,15 +2344,7 @@ fn team_scope_field(s: &State, k: &Kit, shown: &str) -> El {
         s.busy,
         |s| super::toggle_select(s, SCOPE),
     );
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(
-            text(tr("共享给"))
-                .font(crate::theme::font(k, 12.0, 500.0))
-                .color(k.c.text_weak),
-        )
-        .child(field)
+    super::field::field(k, tr("共享给"), false, field)
 }
 
 /// The group choice that makes a new group by the name typed under it.
@@ -2421,13 +2444,6 @@ fn new_bot_provider(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
         disabled,
         move |s| super::toggle_select(s, key),
     )
-}
-
-/// A dialog field's name over it.
-fn field_label(k: &Kit, label: &str) -> El {
-    text(tr(label))
-        .font(crate::theme::font(k, 12.0, 500.0))
-        .color(k.c.text_weak)
 }
 
 const APPROVALS: [&str; 3] = ["ask", "auto", "never"];

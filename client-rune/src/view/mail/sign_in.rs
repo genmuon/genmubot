@@ -220,7 +220,8 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
         if let Some(placeholder) = placeholder {
             field = field.placeholder(placeholder);
         }
-        crate::theme::well(k, field.build(k), edit.focused).key(key.to_owned())
+        crate::theme::well_state(k, field.build(k), crate::view::field::state(s, key, edit))
+            .key(key.to_owned())
     };
     rows.push(crate::view::field::field(
         k,
@@ -241,9 +242,13 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             "mail-microsoft",
             "用 Microsoft 账号登录",
             None,
-            blocked || crate::view::quota::PHONE || !f.address.text.contains('@'),
+            blocked || crate::view::quota::PHONE,
             k,
             |s| {
+                if !s.mail.login.address.text.contains('@') {
+                    ask_for_address(s);
+                    return;
+                }
                 let address = s.mail.login.address.text.trim().to_owned();
                 invoke(s, |scope| MailAction::Microsoft { scope, address });
             },
@@ -322,10 +327,6 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             ),
         ));
     }
-    let invalid = blocked
-        || !f.address.text.contains('@')
-        || f.password.text.is_empty()
-        || (custom && (f.incoming.text.trim().is_empty() || f.outgoing.text.trim().is_empty()));
     rows.push(
         row().w_full().child(
             primary(
@@ -333,9 +334,23 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 "mail-login-submit",
                 "登录邮箱",
                 None,
-                invalid,
+                blocked,
                 k,
-                |s| {
+                move |s| {
+                    use crate::view::field::ask_for;
+                    let f = &s.mail.login;
+                    if !f.address.text.contains('@') {
+                        return ask_for_address(s);
+                    }
+                    if f.password.text.is_empty() {
+                        return ask_for(s, "mail-login-password", |s| &mut s.mail.login.password);
+                    }
+                    if custom && f.incoming.text.trim().is_empty() {
+                        return ask_for(s, "mail-login-incoming", |s| &mut s.mail.login.incoming);
+                    }
+                    if custom && f.outgoing.text.trim().is_empty() {
+                        return ask_for(s, "mail-login-outgoing", |s| &mut s.mail.login.outgoing);
+                    }
                     let attempt = s.mail.login.take_attempt();
                     match (attempt, s.mail.scope()) {
                         (Ok(attempt), Some(scope)) => {
@@ -353,4 +368,8 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
         ),
     );
     crate::view::divided(k, rows).gap(3.5)
+}
+
+fn ask_for_address(s: &mut State) {
+    crate::view::field::ask_for(s, "mail-login-address", |s| &mut s.mail.login.address);
 }

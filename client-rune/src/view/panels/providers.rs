@@ -1312,13 +1312,12 @@ pub fn field_with(
             edit.set_secure(secure);
             edit
         });
-    let focused = edit.focused;
-    crate::theme::well(
+    crate::theme::well_state(
         k,
         configure(if secure { input.secure() } else { input })
             .plain()
             .build(k),
-        focused,
+        crate::view::field::state(s, &element_key, &edit),
     )
     .key(element_key)
 }

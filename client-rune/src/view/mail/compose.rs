@@ -743,15 +743,27 @@ pub(super) fn compose_tools(s: &View<'_>, k: &Kit) -> El {
             },
         ));
     }
+    let to = format!(
+        "mail-draft-to-{}",
+        s.mail.current.as_deref().unwrap_or_default()
+    );
     tools.child(el().grow(1.0)).child(
         primary(
             s,
             "mail-compose-send",
             "发送",
             Some(&crate::view::icons::SEND),
-            blocked || d.to.text.trim().is_empty() || unsure || keep_formatting,
+            blocked || unsure || keep_formatting,
             k,
-            |s| {
+            move |s| {
+                // Nobody to send it to yet: the press goes to that line.
+                if s.mail
+                    .compose()
+                    .is_some_and(|d| d.to.text.trim().is_empty())
+                {
+                    crate::view::field::ask_for(s, &to, |s| &mut s.mail.compose_mut().unwrap().to);
+                    return;
+                }
                 let result = s.mail.submit(false);
                 action_result(s, result);
             },
@@ -774,6 +786,7 @@ pub(super) fn draft_input(
         "cc" => &d.cc,
         _ => &d.subject,
     };
+    let key = format!("mail-draft-{field}-{id}");
     let edit_id = id.to_string();
     let change_id = id.to_string();
     let input = TextInput::new(edit)
@@ -804,9 +817,9 @@ pub(super) fn draft_input(
         input.help(tr("多个地址用逗号隔开…"))
     };
     if edit.focused && !blocked {
-        crate::theme::well(k, input, true)
+        crate::theme::well_state(k, input, crate::view::field::state(s, &key, edit))
     } else {
         input
     }
-    .key(format!("mail-draft-{field}-{id}"))
+    .key(key)
 }

@@ -8,6 +8,7 @@ use crate::model::State;
 use crate::theme::FocusHalo as _;
 use crate::theme::tr;
 use crate::view::checkbox::Checkbox;
+use crate::view::field::ask_for;
 use crate::view::quota::PHONE;
 use crate::view::steps;
 use rune::{Color, El, TextEdit, col, el, icon, row, text};
@@ -295,9 +296,10 @@ pub(super) const CARD_PADDING: f32 = 28.0;
 const COMPACT_PADDING: f32 = 12.0;
 pub(super) const INPUT_INSET: f32 = 12.0;
 
-/// The Genmu Account Centre field: a 48pt white well with a hairline edge that turns ink
-/// while focused (auth.css `.auth-web .auth-field input`).
+/// The app's own field at the first run's 48pt. `state` is how it stands: see
+/// [`crate::view::field::state`].
 pub(super) fn input(
+    s: &State,
     k: &Kit,
     key: &str,
     label: &str,
@@ -306,10 +308,21 @@ pub(super) fn input(
     // Enter does what the step's main button does, while that button can be pressed.
     submit: Option<fn(&mut State)>,
 ) -> El {
-    input_with(k, key, label, value, edit, std::convert::identity, submit)
+    input_with(
+        s,
+        k,
+        key,
+        label,
+        value,
+        edit,
+        std::convert::identity,
+        submit,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn input_with(
+    s: &State,
     k: &Kit,
     key: &str,
     label: &str,
@@ -318,14 +331,6 @@ pub(super) fn input_with(
     configure: impl FnOnce(TextInput) -> TextInput,
     submit: Option<fn(&mut State)>,
 ) -> El {
-    let edge = if value.focused {
-        (2.0, k.c.text_base)
-    } else {
-        (
-            1.0,
-            crate::theme::control_line(k, k.c.text_base.alpha(0.16)),
-        )
-    };
     let field = TextInput::new(value)
         .label(label)
         .placeholder(label)
@@ -339,19 +344,18 @@ pub(super) fn input_with(
             }
         })
         .plain();
-    el().key(key)
-        .w_full()
-        .h(48.0)
-        .radius(crate::theme::radius::MD)
-        .pl(INPUT_INSET)
-        .center_y()
-        .fill(if k.dark {
-            crate::theme::tint(k)
-        } else {
-            Color::WHITE
-        })
-        .border(edge.0, edge.1)
-        .child(configure(field).build(k).w_full())
+    let state = crate::view::field::state(s, key, value);
+    let well = el().key(key).w_full().h(48.0).center_y();
+    let well = crate::theme::well_state(k, well, state).pl(INPUT_INSET);
+    let well = if k.is_increased_contrast() {
+        well.border(
+            1.0,
+            crate::theme::control_line(k, k.c.text_base.alpha(0.16)),
+        )
+    } else {
+        well
+    };
+    well.child(configure(field).build(k).w_full())
 }
 
 /// Keep the address recognizable on narrow screens without changing the delivery target.
@@ -378,6 +382,55 @@ pub(super) fn styled_button(
         .on_press(press)
         .build(k)
         .key(key)
+}
+
+/// The main keys of the first run's forms: each goes to the field it still waits for.
+fn sign_in(s: &mut State) {
+    if valid_email(&s.onboarding.email.text) {
+        s.onboarding.submit_email();
+    } else {
+        ask_for(s, "onboarding-email", |s| &mut s.onboarding.email);
+    }
+}
+
+fn verify(s: &mut State) {
+    if valid_code(s.onboarding.code.text.trim()) {
+        s.onboarding.verify();
+    } else {
+        ask_for(s, "onboarding-code", |s| &mut s.onboarding.code);
+    }
+}
+
+fn submit_cli_code(s: &mut State) {
+    if providers::valid_code(&s.onboarding.cli_code.text) {
+        s.onboarding.submit_cli_code();
+    } else {
+        ask_for(s, "onboarding-cli-code", |s| &mut s.onboarding.cli_code);
+    }
+}
+
+fn team_submit(s: &mut State) {
+    let hooks = crate::hooks::default_hooks();
+    let f = &s.onboarding.team;
+    let company = f.company.text.trim();
+    let named = f.names(hooks.as_ref()).is_some();
+    let wrong_company = hooks
+        .session()
+        .team_login()
+        .is_some_and(|t| t.company_invalid(company));
+    if !named && (company.is_empty() || wrong_company) {
+        ask_for(s, "onboarding-team-company", |s| {
+            &mut s.onboarding.team.company
+        });
+    } else if !named {
+        ask_for(s, "onboarding-team-user", |s| &mut s.onboarding.team.user);
+    } else if f.secret().is_none() {
+        ask_for(s, "onboarding-team-password", |s| {
+            &mut s.onboarding.team.password
+        });
+    } else {
+        s.onboarding.team_submit();
+    }
 }
 
 /// `input`'s Enter: the step's main action, only while its button could be pressed.
@@ -650,10 +703,38 @@ pub(super) fn provider_button(
     name: &'static str,
     busy: bool,
 ) -> El {
-    let logo = providers::logo(s, provider);
     let title = genmubot_client_core::i18n::t("使用 {0} 继续", &[name]);
-    // Account Centre `.auth-method`: a white pill, the mark and the name, ink on white in
-    // both themes so the Google and Apple marks keep their own colours.
+    way_in(
+        k,
+        &format!("onboarding-{provider}"),
+        title,
+        providers::logo(s, provider),
+        name.to_owned(),
+        busy,
+        move |s| {
+            let locale = genmubot_client_core::i18n::current().to_owned();
+            if s.onboarding.terms {
+                s.onboarding.browser_via = Some(provider);
+                s.onboarding.call(Call::BrowserStart { provider, locale });
+            } else {
+                s.onboarding.error = Some(tr("请先同意用户协议和隐私政策。"));
+            }
+        },
+    )
+}
+
+/// One of the other ways in, side by side under the email form: Account Centre `.auth-method`,
+/// a white pill, the mark and the name, ink on white in both themes so the Google and Apple
+/// marks keep their own colours.
+fn way_in(
+    k: &Kit,
+    key: &str,
+    title: String,
+    mark: El,
+    name: String,
+    busy: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
     let ink = color("#17171c");
     crate::theme::Button::new(&title)
         .variant(ButtonVariant::Neutral)
@@ -663,20 +744,12 @@ pub(super) fn provider_button(
             row()
                 .gap(8.0)
                 .center()
-                .child(logo)
-                .child(text(name).font(style).color(ink))
+                .child(mark)
+                .child(text(name).font(style).color(ink).max_lines(1).truncate())
         })
-        .on_press(move |s: &mut State| {
-            let locale = genmubot_client_core::i18n::current().to_owned();
-            if s.onboarding.terms {
-                s.onboarding.browser_via = Some(provider);
-                s.onboarding.call(Call::BrowserStart { provider, locale });
-            } else {
-                s.onboarding.error = Some(tr("请先同意用户协议和隐私政策。"));
-            }
-        })
+        .on_press(press)
         .build(k)
-        .key(format!("onboarding-{provider}"))
+        .key(key)
         .w(0.0)
         .grow(1.0)
         .h(48.0)
@@ -913,7 +986,7 @@ pub(super) fn choice_card(
 fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {
     use crate::theme;
     use crate::view;
-    use crate::view::field::{field, field_error};
+    use crate::view::field::{field, field_error, state};
 
     const SELECT: &str = "onboarding-vendor";
     let o = &s.onboarding;
@@ -992,7 +1065,20 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         |s| view::toggle_select(s, SELECT),
     );
     let key_optional = active.is_some_and(crate::composition::models::is_key_optional_vendor);
-    let ready = !busy && (active.is_some() || custom_allowed) && o.vendor_ready();
+    let chosen = !busy && (active.is_some() || custom_allowed);
+    let ready = chosen && o.vendor_ready();
+    // What Continue still waits for.
+    let missing = if ready {
+        None
+    } else if active.is_none() && o.vendor_url.text.trim().is_empty() {
+        Some("onboarding-vendor-url")
+    } else if o.vendor_key.text.trim().is_empty()
+        && (active.is_some() || crate::model::api_address(&o.vendor_url.text).is_some())
+    {
+        Some("onboarding-vendor-key")
+    } else {
+        None
+    };
     let keys_page = active
         .and_then(|preset| preset["keys_page"].as_str())
         .filter(|_| !key_optional)
@@ -1022,10 +1108,19 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             }))
             .plain()
             .build(k);
-        let state = theme::Field::new(value.focused)
-            .invalid(error.is_some())
+        let state = state(s, key, value);
+        let state = state
+            .invalid(state.invalid || error.is_some())
             .disabled(busy);
-        field(k, label, false, theme::well_state(k, input, state).key(key))
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(field(
+                k,
+                label,
+                false,
+                theme::well_state(k, input, state).key(key),
+            ))
             .children(error.map(alert))
     };
     let mut form = col()
@@ -1093,8 +1188,17 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         k,
         "onboarding-vendor-save",
         &save_caption,
-        !ready,
-        |s| s.onboarding.submit_vendor_key(),
+        !(ready || (chosen && missing.is_some())),
+        move |s| match missing {
+            Some(key) => ask_for(s, key, |s| {
+                if key == "onboarding-vendor-url" {
+                    &mut s.onboarding.vendor_url
+                } else {
+                    &mut s.onboarding.vendor_key
+                }
+            }),
+            None => s.onboarding.submit_vendor_key(),
+        },
     ))
 }
 
@@ -1208,6 +1312,7 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32
         .gap(8.0)
         .center_y()
         .child(el().grow(1.0).min_w(0.0).child(input(
+            s,
             k,
             "onboarding-bot-name",
             &tr("名字"),
@@ -1638,46 +1743,53 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             }
         }
         Phase::Login => {
-            let invalid = !valid_email(&o.email.text);
             card = card
                 .child(input(
+                    s,
                     k,
                     "onboarding-email",
                     &tr("邮箱地址"),
                     &o.email,
                     |o| &mut o.email,
-                    when(!(busy || invalid), |s| s.onboarding.submit_email()),
+                    when(!busy, sign_in),
                 ))
                 .child(primary(
                     k,
                     "onboarding-auth",
                     &tr("登录或注册"),
-                    busy || invalid,
-                    |s| s.onboarding.submit_email(),
-                ))
-                // A sub-account's company agreed to the terms; its page has no tick.
-                .child(pill_button(
-                    k,
-                    "onboarding-team",
-                    &tr("团队登录"),
                     busy,
-                    |s| s.onboarding.open_team(None),
+                    sign_in,
                 ))
                 .child(or_line(k))
                 .child(
-                    row().w_full().gap(8.0).children(
-                        [("google", "Google"), ("apple", "Apple")]
-                            .into_iter()
-                            .map(|(id, name)| provider_button(s, k, id, name, busy)),
-                    ),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .children(
+                            [("google", "Google"), ("apple", "Apple")]
+                                .into_iter()
+                                .map(|(id, name)| provider_button(s, k, id, name, busy)),
+                        )
+                        // A sub-account's company agreed to the terms; its page has no tick.
+                        .child(way_in(
+                            k,
+                            "onboarding-team",
+                            tr("团队登录"),
+                            rune::icon(&crate::view::icons::USERS, 20.0)
+                                .color(color("#17171c"))
+                                .a11y_hidden(),
+                            tr("团队"),
+                            busy,
+                            |s| s.onboarding.open_team(None),
+                        )),
                 )
                 .child(terms(k, o.terms));
         }
-        Phase::Team => card = team_page(k, card, o),
+        Phase::Team => card = team_page(s, k, card, o),
         Phase::Verify => {
-            let valid = valid_code(o.code.text.trim());
             card = card
                 .child(input_with(
+                    s,
                     k,
                     "onboarding-code",
                     &tr("六位验证码"),
@@ -1708,15 +1820,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                             .placeholder(code_hint(recipient, hint, room))
                             .text_style(hint)
                     },
-                    when(!(busy || !valid), |s| s.onboarding.verify()),
+                    when(!busy, verify),
                 ))
-                .child(primary(
-                    k,
-                    "onboarding-auth",
-                    &tr("继续"),
-                    busy || !valid,
-                    |s| s.onboarding.verify(),
-                ))
+                .child(primary(k, "onboarding-auth", &tr("继续"), busy, verify))
                 .child(actions([
                     button(
                         k,
@@ -2001,6 +2107,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             if waiting && o.job_status["takes_code"] == true {
                 card = card
                     .child(input(
+                        s,
                         k,
                         "onboarding-cli-code",
                         &tr("授权码"),
@@ -2009,16 +2116,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                             o.cli_revision = o.cli_revision.saturating_add(1);
                             &mut o.cli_code
                         },
-                        when(!(busy || !providers::valid_code(&o.cli_code.text)), |s| {
-                            s.onboarding.submit_cli_code()
-                        }),
+                        when(!busy, submit_cli_code),
                     ))
                     .child(primary(
                         k,
                         "onboarding-cli-code-submit",
                         &tr("提交授权码"),
-                        busy || !providers::valid_code(&o.cli_code.text),
-                        |s| s.onboarding.submit_cli_code(),
+                        busy,
+                        submit_cli_code,
                     ));
             }
             if !confirming && let Some(answer) = o.cli_feedback() {
@@ -2382,7 +2487,7 @@ pub(super) fn team_heading(k: &Kit, heading: &str, busy: bool) -> El {
         .child(sub_heading(k, heading.to_owned()).wrap_anywhere())
 }
 
-pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
+pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
     let busy = o.busy;
     if o.account.is_some() {
         let message = if o.error.is_some() {
@@ -2429,10 +2534,10 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         );
     }
     let hooks = crate::hooks::default_hooks();
-    let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
-    let submit = when(!busy && ready, |s| s.onboarding.team_submit());
+    let submit = when(!busy, team_submit);
     // Each field is named above it, once: a name inside it would go as soon as it is filled in. The
-    // field already carries the name for screen readers.
+    // field already carries the name for screen readers. Its longest name is a whole phrase, so
+    // the first run's narrow card keeps the names above.
     let named = |name: &str, field: El| {
         col()
             .w_full()
@@ -2447,6 +2552,7 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         .child(named(
             &company,
             input_with(
+                s,
                 k,
                 "onboarding-team-company",
                 &company,
@@ -2467,6 +2573,7 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         .child(named(
             &user,
             input_with(
+                s,
                 k,
                 "onboarding-team-user",
                 &user,
@@ -2487,6 +2594,7 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
         .child(named(
             &password,
             input_with(
+                s,
                 k,
                 "onboarding-team-password",
                 &password,
@@ -2501,8 +2609,8 @@ pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
             k,
             "onboarding-team-submit",
             &tr("登录"),
-            busy || !ready,
-            |s| s.onboarding.team_submit(),
+            busy,
+            team_submit,
         ))
 }
 

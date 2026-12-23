@@ -183,9 +183,7 @@ fn dispatch_routine(s: &mut State, mode: CardMode, bot_id: &str, change: Routine
 }
 
 pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: CardMode) -> El {
-    use super::super::panels::routines::{
-        PAGE, PATH, fix_button, jump_to_bot, open_edit, runs_path, runs_request_path,
-    };
+    use super::super::panels::routines::{fix_button, jump_to_bot, runs_path, runs_request_path};
     let rid = routine["id"].as_str().unwrap_or("").to_owned();
     let bot_id = routine["bot_id"].as_str().unwrap_or("").to_owned();
     let bot_value = s.bots.iter().find(|b| b["id"].as_str() == Some(&bot_id));
@@ -260,73 +258,56 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let title_size = if mode == CardMode::Center { 14.0 } else { 13.0 };
     let title_lh = if mode == CardMode::Center { 19.6 } else { 18.2 };
-    let title_block = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(if mode == CardMode::Center { 4.0 } else { 0.0 })
-        .child(
-            row()
-                .w_full()
-                .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(name.clone())
-                        .font(font(k, title_size, 500.0).lh(crate::theme::line(k, title_lh)))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                )
-                .children(bot_pill),
-        )
-        .child(
-            text(subtitle)
-                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
+    let title_block = super::super::titled(
+        k,
+        row()
+            .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
+            .center_y()
+            .child(
+                text(name.clone())
+                    .font(font(k, title_size, 500.0).lh(crate::theme::line(k, title_lh)))
+                    .color(k.c.text_base)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            )
+            .children(bot_pill),
+        &subtitle,
+        k.c.text_muted,
+    );
 
     let toggle_rid = rid.clone();
     let toggle_bot = bot_id.clone();
-    let control = if paused {
-        super::super::panels::beside_chat(
-            s,
-            k,
-            rune_kit::ButtonVariant::Neutral,
-            &format!("{prefix}-resume-{rid}"),
-            "恢复运行",
-            disabled,
-            move |s| {
-                dispatch_routine(
-                    s,
-                    mode,
-                    &toggle_bot,
-                    RoutineChange::Update {
-                        id: toggle_rid.clone(),
-                        body: json!({ "enabled": true }),
-                    },
-                );
-            },
-        )
-    } else {
-        crate::theme::Toggle::new(enabled)
-            .label(genmubot_client_core::i18n::t("启用 {0}", &[&name]))
-            .hide_label()
-            .disabled(disabled || ran_once)
-            .on_toggle(move |s: &mut State| {
-                dispatch_routine(
-                    s,
-                    mode,
-                    &toggle_bot,
-                    RoutineChange::Update {
-                        id: toggle_rid.clone(),
-                        body: json!({ "enabled": !enabled }),
-                    },
-                );
-            })
-            .build(k)
-            .key(format!("{prefix}-enabled-{rid}"))
-    };
+    // One paused for failing reads as off: its switch, or 恢复并重试 below, starts it again.
+    let on = enabled && !paused;
+    let control = crate::theme::Toggle::new(on)
+        .label(genmubot_client_core::i18n::t("启用 {0}", &[&name]))
+        .hide_label()
+        .disabled(disabled || ran_once)
+        .on_toggle(move |s: &mut State| {
+            dispatch_routine(
+                s,
+                mode,
+                &toggle_bot,
+                RoutineChange::Update {
+                    id: toggle_rid.clone(),
+                    body: json!({ "enabled": !on }),
+                },
+            );
+        })
+        .build(k)
+        .key(format!("{prefix}-enabled-{rid}"));
+    let more = more_key(mode, &rid);
+    let more_trigger = super::super::icon_key::icon_key(
+        format!("{more}-trigger"),
+        tr("更多操作"),
+        &super::super::icons::DOTS,
+        28.0,
+        k,
+        super::super::icon_key::Look::default(),
+        move |s: &mut State| super::super::toggle_select(s, &more),
+    )
+    .help(tr("更多操作"));
 
     let (hx, hy) = if mode == CardMode::Center {
         (12.0, 8.0)
@@ -342,7 +323,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             .gap(if mode == CardMode::Center { 10.0 } else { 8.0 })
             .center_y()
             .child(title_block)
-            .child(control),
+            .child(control)
+            .child(more_trigger),
     );
 
     if mode == CardMode::Center && !prompt.trim().is_empty() {
@@ -355,8 +337,6 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .pb(8.0),
         );
     }
-
-    card = card.child(crate::theme::hairline(k));
 
     let quiet_rid = rid.clone();
     let quiet_bot = bot_id.clone();
@@ -377,11 +357,6 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         })
         .build(k)
         .key(format!("{prefix}-quiet-{rid}"));
-    card = card.child(match mode {
-        CardMode::BotDetails => line("有事才说", k).child(quiet_toggle),
-        CardMode::Center => super::super::panels::settings_row("有事才说", quiet_toggle, k),
-    });
-
     if failures > 0 {
         let warning = if paused {
             tr("连续失败 3 次，已自动暂停")
@@ -395,74 +370,78 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         } else {
             "立即重试"
         };
-        let mut block = col()
-            .key(format!("{prefix}-error-{rid}"))
-            .w_full()
-            .gap(6.0)
-            .px(10.0)
-            .pb(8.0)
-            .role("alert")
-            .child(
-                copy(warning, k)
-                    .color(crate::theme::danger(k))
-                    .w_full()
-                    .min_w(0.0),
-            );
-        if !last_error.is_empty() {
-            block = block.child(
-                copy(last_error, k)
-                    .color(crate::theme::danger(k))
-                    .w_full()
-                    .min_w(0.0),
-            );
-        }
+        let ink = crate::theme::danger(k);
+        let words = |line: String| copy(line, k).color(ink).w_full().min_w(0.0);
         card = card.child(
-            block.child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .justify_end()
-                    .flex_wrap()
-                    .child(super::super::panels::beside_chat(
-                        s,
-                        k,
-                        rune_kit::ButtonVariant::Neutral,
-                        &format!("{prefix}-retry-{rid}"),
-                        retry_label,
-                        disabled,
-                        move |s| {
-                            dispatch_routine(
-                                s,
-                                mode,
-                                &retry_bot,
-                                RoutineChange::Retry(retry_rid.clone()),
-                            );
-                        },
-                    ))
-                    .child(fix_button(
-                        s,
-                        k,
-                        format!("{prefix}-ai-fix-{rid}"),
-                        &bot_id,
-                        routine,
-                    )),
-            ),
+            row()
+                .key(format!("{prefix}-error-{rid}"))
+                .w_full()
+                .flex_wrap()
+                .center_y()
+                .gap(6.0)
+                .px(hx)
+                .py(6.0)
+                .fill(k.c.danger.bg.alpha(k.c.danger.bg.a * 0.5))
+                .role("alert")
+                .child(
+                    col()
+                        .grow(1.0)
+                        .flex_basis(180.0)
+                        .min_w(0.0)
+                        .child(words(warning))
+                        .children((!last_error.is_empty()).then(|| words(last_error))),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(fix_button(
+                            s,
+                            k,
+                            format!("{prefix}-ai-fix-{rid}"),
+                            &bot_id,
+                            routine,
+                        ))
+                        .child(super::super::panels::beside_chat(
+                            s,
+                            k,
+                            rune_kit::ButtonVariant::Neutral,
+                            &format!("{prefix}-retry-{rid}"),
+                            retry_label,
+                            disabled,
+                            move |s| {
+                                dispatch_routine(
+                                    s,
+                                    mode,
+                                    &retry_bot,
+                                    RoutineChange::Retry(retry_rid.clone()),
+                                );
+                            },
+                        )),
+                ),
         );
     }
+
+    card = card.child(crate::theme::hairline(k)).child(match mode {
+        CardMode::BotDetails => line("有事才说", k).child(quiet_toggle),
+        CardMode::Center => super::super::panels::settings_row("有事才说", quiet_toggle, k),
+    });
 
     let is_team_bot = s.is_team_bot(&bot_id);
     let expanded = s.routines.runs.contains(&rid);
     let runs_rid = rid.clone();
     let runs_cache = runs_path(&rid);
     let runs_req = runs_request_path(&rid, &bot_id, is_team_bot);
-    card = card.child(
-        row().mx(10.0).mb(8.0).child(
-            super::super::quiet_disclosure(
-                k,
-                format!("{prefix}-runs-{rid}"),
-                tr("运行记录"),
-                expanded,
-            )
+    card = card.child(crate::theme::hairline(k)).child(
+        line("运行记录", k)
+            .key(format!("{prefix}-runs-{rid}"))
+            .role("button")
+            .label(tr("运行记录"))
+            .expanded(expanded)
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::MD)
+            .hover(crate::theme::hover_fill(k))
+            .justify_between()
+            .child(super::super::disclosure_chevron(k, expanded))
             .on_press(move |s: &mut State| {
                 if s.routines.runs.remove(&runs_rid) {
                     s.routines.runs_errors.remove(&runs_cache);
@@ -472,7 +451,6 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 s.routines.runs_errors.remove(&runs_cache);
                 s.dispatch(Action::ReadPanel(runs_req.clone()));
             }),
-        ),
     );
 
     if expanded {
@@ -584,93 +562,116 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .w_full()
                 .pl(22.0)
                 .pr(10.0)
-                .mb(8.0)
+                .my(8.0)
                 .child(el().w(1.0).h_full().fill(crate::theme::separator(k)))
                 .child(runs_body.pl(10.0).py(2.0).grow(1.0).min_w(0.0)),
         );
     }
 
-    let run_rid = rid.clone();
-    let run_bot = bot_id.clone();
-    let run_disabled = disabled || paused || ran_once;
-    let run_now = super::super::text_link(
-        k,
-        &format!("{prefix}-run-{rid}"),
-        &tr("立即运行"),
-        move |s| {
-            if paused || ran_once {
-                return;
-            }
-            dispatch_routine(s, mode, &run_bot, RoutineChange::Run(run_rid.clone()));
-        },
-    );
+    card
+}
 
-    let edit_snapshot = routine.clone();
-    let edit_bot = bot_id.clone();
-    let edit_link = super::super::tinted_link(
-        k,
-        &format!("{prefix}-edit-{rid}"),
-        &tr("编辑"),
-        k.c.text_base,
-        move |s| {
-            if card_disabled(s, mode, &edit_bot) {
-                return;
-            }
-            open_edit(s, &edit_snapshot);
-            if mode == CardMode::BotDetails {
-                super::super::panels::open(s, PAGE, Some(PATH));
-            }
-        },
-    );
+const MORE: &str = "routine-more";
 
-    let del_rid = rid.clone();
-    let del_bot = bot_id.clone();
-    let del_name = name.clone();
-    let delete_link = super::super::tinted_link(
-        k,
-        &format!("{prefix}-delete-{rid}"),
-        &tr("删除"),
-        crate::theme::danger(k),
-        move |s| {
-            if card_disabled(s, mode, &del_bot) {
+fn more_key(mode: CardMode, rid: &str) -> String {
+    match mode {
+        CardMode::BotDetails => format!("bot-{MORE}-{rid}"),
+        CardMode::Center => format!("{MORE}-{rid}"),
+    }
+}
+
+/// What the card's ··· key opens, over the page.
+pub(in crate::view) fn more_menu(
+    s: &State,
+    k: &Kit,
+    routine: &Value,
+    mode: CardMode,
+) -> Option<[El; 2]> {
+    use super::super::panels::routines::{PAGE, PATH, open_edit};
+    let rid = routine["id"].as_str()?.to_owned();
+    let key = more_key(mode, &rid);
+    if !super::super::select_open(s, &key) {
+        return None;
+    }
+    let bot_id = routine["bot_id"].as_str().unwrap_or("").to_owned();
+    let name = routine["name"].as_str().unwrap_or("").to_owned();
+    let prefix = match mode {
+        CardMode::BotDetails => "bot-routine",
+        CardMode::Center => "routines",
+    };
+    let ran_once = routine["schedule"] == "@once" && routine["last_run_at"].is_i64();
+    let paused = routine["enabled"] != true && routine["failure_count"].as_u64() >= Some(3);
+    let disabled = card_disabled(s, mode, &bot_id);
+    let close = |s: &mut State| {
+        s.edits.remove(super::super::SELECT_OPEN);
+    };
+    let (run_rid, run_bot) = (rid.clone(), bot_id.clone());
+    let (edit_bot, snapshot) = (bot_id.clone(), routine.clone());
+    let delete_id = format!("{prefix}-delete-{rid}");
+    let list = super::super::menu::Menu::new(320.0)
+        .item(
+            format!("{prefix}-run-{rid}"),
+            tr("立即运行"),
+            move |s: &mut State| {
+                close(s);
+                dispatch_routine(s, mode, &run_bot, RoutineChange::Run(run_rid.clone()));
+            },
+        )
+        .icon(&super::super::icons::PLAY)
+        .disabled(disabled || paused || ran_once)
+        .item(
+            format!("{prefix}-edit-{rid}"),
+            tr("编辑"),
+            move |s: &mut State| {
+                close(s);
+                if card_disabled(s, mode, &edit_bot) {
+                    return;
+                }
+                open_edit(s, &snapshot);
+                if mode == CardMode::BotDetails {
+                    super::super::panels::open(s, PAGE, Some(PATH));
+                }
+            },
+        )
+        .icon(&super::super::panels::icons::PENCIL)
+        .disabled(disabled)
+        .sep()
+        .item(delete_id, tr("删除"), move |s: &mut State| {
+            close(s);
+            if card_disabled(s, mode, &bot_id) {
                 return;
             }
             match mode {
                 CardMode::BotDetails => {
-                    s.bot_details.confirm = Some(Confirmation::DeleteRoutine(del_rid.clone()));
+                    s.bot_details.confirm = Some(Confirmation::DeleteRoutine(rid.clone()));
                 }
                 CardMode::Center => {
-                    s.routines.confirm_delete =
-                        Some((del_rid.clone(), del_bot.clone(), del_name.clone()));
+                    s.routines.confirm_delete = Some((rid.clone(), bot_id.clone(), name.clone()));
                 }
             }
-        },
-    );
+        })
+        .icon(&super::super::icons::TRASH_2)
+        .danger()
+        .disabled(disabled);
+    Some(super::super::hung_menu(
+        s,
+        k,
+        &key,
+        &tr("更多操作"),
+        list,
+        0.0,
+    ))
+}
 
-    let dim = |link: El, off: bool| {
-        if off {
-            link.disabled(true).opacity(0.45)
-        } else {
-            link
-        }
+/// The open ··· menu of a card on the Bot's own page.
+pub(super) fn menu(s: &State, k: &Kit) -> Option<Vec<El>> {
+    let bot = match s.panel {
+        None => super::side_target(s)?["id"].as_str()?,
+        Some(_) => s.bot_details.bot.as_deref()?,
     };
-
-    card.child(crate::theme::hairline(k)).child(
-        row()
-            .w_full()
-            .min_h(32.0)
-            .pl(10.0)
-            .pr(if mode == CardMode::Center { 6.0 } else { 4.0 })
-            .py(2.0)
-            .gap(4.0)
-            .center_y()
-            .justify_end()
-            .flex_wrap()
-            .fill(crate::theme::well_fill(k))
-            .child(dim(run_now, run_disabled))
-            .child(dim(edit_link, disabled))
-            .child(dim(delete_link, disabled)),
-    )
+    for_bot(s, bot)?
+        .find_map(|(_, routine)| more_menu(s, k, routine, CardMode::BotDetails))
+        .map(Vec::from)
 }
 
 fn for_bot<'a>(s: &'a State, bot: &'a str) -> Option<impl Iterator<Item = (&'a str, &'a Value)>> {
@@ -708,19 +709,19 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         .gap(6.0)
         .center_y()
         .justify_end()
+        .child(super::super::panels::quiet_action(
+            k,
+            "bot-routines-all",
+            "全部",
+            !s.ready,
+            super::super::panels::routines::open,
+        ))
         .child(super::super::panels::small_primary(
             k,
             "bot-routines-new",
             "新建",
             disabled,
             move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
-        ))
-        .child(super::super::panels::small_action(
-            k,
-            "bot-routines-all",
-            "全部",
-            !s.ready,
-            super::super::panels::routines::open,
         ));
     let path = Resource::Routines(id.into()).path();
     let mut page = col()
@@ -839,6 +840,7 @@ mod tests {
             bots: vec![bot.clone()],
             ..State::default()
         };
+        state.bot_details.bot = Some("bot-1".into());
         state.panel_cache.insert(
             Resource::Routines("bot-1".into()).path(),
             json!({
@@ -856,18 +858,21 @@ mod tests {
         );
         let mut rt = Runtime::new(
             state,
-            |s, _| view(s, &crate::theme::kit(false), &s.bots[0]),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                el().w_full()
+                    .h_full()
+                    .child(view(s, &k, &s.bots[0]))
+                    .children(menu(s, &k).into_iter().flatten())
+            },
             (420.0, 480.0),
             Env::new(false, 1.0),
         );
         rt.settle_all();
         rt.frame(0.0);
-        let (x, y) = rt
-            .find("bot-routine-edit-r-42")
-            .expect("missing bot-routine-edit-r-42");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
+        for key in ["bot-routine-more-r-42-trigger", "bot-routine-edit-r-42"] {
+            crate::view::market::tests::tap(&mut rt, key);
+        }
 
         assert_eq!(
             rt.state.panel.as_deref(),

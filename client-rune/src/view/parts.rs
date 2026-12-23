@@ -561,6 +561,7 @@ pub struct Textarea {
     rows: usize,
     max_rows: usize,
     disabled: bool,
+    invalid: bool,
     limit: Option<usize>,
     on_edit: Option<EditFn>,
     on_change: Option<ChangeFn>,
@@ -575,6 +576,7 @@ impl Textarea {
             rows: 2,
             max_rows: 14,
             disabled: false,
+            invalid: false,
             limit: None,
             on_edit: None,
             on_change: None,
@@ -600,6 +602,11 @@ impl Textarea {
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// Drawn as [`super::field::state`] finds the field called `key`.
+    pub fn asked(mut self, s: &State, key: &str) -> Self {
+        self.invalid = super::field::state(s, key, &self.edit).invalid;
         self
     }
     pub fn limit(mut self, limit: usize) -> Self {
@@ -716,7 +723,9 @@ impl Textarea {
                 )
                 .child(foot);
         }
-        let shell = crate::theme::well(k, shell, self.edit.focused && !self.disabled);
+        let state = crate::theme::Field::new(self.edit.focused && !self.disabled)
+            .invalid(self.invalid && !self.disabled);
+        let shell = crate::theme::well_state(k, shell, state);
         if self.disabled {
             shell.opacity(0.45)
         } else {

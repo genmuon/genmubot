@@ -582,7 +582,8 @@ pub fn ring_room(scroll: El) -> El {
     scroll.mx(-RING).my(-RING).px(RING).py(RING)
 }
 
-/// Input.css with every state: focus is --gm-focus-ring around the well; a wrong value keeps the
+/// Input.css with every state: the field being typed in is the lit one, white in light and deeper
+/// than the rest in dark, with --gm-focus-ring around it; a wrong value keeps the
 /// well, tinted with the danger surface and edged in 1pt of red, its ring red when focused;
 /// disabled is the bare well, no shadow and no hover (a disabled kit field dims its own text). The
 /// shake on turning wrong is left out: Rune's keyframe sequences only carry opacity and scale.
@@ -604,6 +605,8 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
         // A well is translucent. Mix the error tint over the opaque sheet
         // so that premultiplied channels do not turn a light field charcoal.
         field.fill(mix_srgb(neutral_25(k), k.c.danger.bg, 0.36))
+    } else if state.focused {
+        field.fill(if k.dark { SUNKEN_DARK } else { Color::WHITE })
     } else {
         field.fill(well_fill(k))
     }
@@ -897,6 +900,36 @@ pub(crate) fn knob(k: &Kit, face: Color) -> El {
         })
 }
 
+/// A form's main key stands off its surface: lit along the top, shaded at the foot. Only a solid
+/// fill takes it, since an outer shadow shows through a wash.
+pub(crate) fn key_relief(e: El) -> El {
+    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
+        y,
+        blur,
+        spread,
+        color,
+        inset,
+        ..Default::default()
+    };
+    e.box_shadow(sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.3), true))
+        .box_shadow(sh(-1.5, 1.5, 0.0, Color::BLACK.alpha(0.24), true))
+        .box_shadow(sh(0.0, 0.0, 0.5, Color::BLACK.alpha(0.3), false))
+        .box_shadow(sh(1.5, 2.5, 0.0, Color::BLACK.alpha(0.26), false))
+}
+
+/// What a raised key looks like while held, over its fill and under its words: the light on it
+/// goes, and a dark rim takes its place. The key itself is a `press_group`.
+pub(crate) fn key_sunk(fill: Color, corner: f32) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(corner)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .group_press()
+        .press_fill(mix_oklab(fill, Color::BLACK, 0.12))
+        .press_border(Color::BLACK.alpha(0.3))
+        .a11y_hidden()
+}
+
 /// The accent mark pressed into a slider's key.
 pub(crate) fn knob_mark(k: &Kit) -> El {
     el().radius(radius::PILL)
@@ -1085,7 +1118,8 @@ impl Button {
         self.danger_ink = true;
         self
     }
-    /// Submitting: a Spinner before the label, `aria-busy`, not dimmed, and no second press.
+    /// Submitting: a Spinner in the label's place, so the key keeps its width; `aria-busy`, not
+    /// dimmed, and no second press.
     pub fn loading(mut self, on: bool) -> Self {
         self.loading = on;
         self
@@ -1210,29 +1244,39 @@ impl Button {
             .disabled(self.disabled || self.loading)
             .min_h(h)
             .px(px)
-            .gap(if h < 30.0 { 4.0 } else { 6.0 })
+            .gap(6.0)
             .center()
             .fill(fill)
             .focus_halo(k, corner);
         if !self.disabled
             && let Some(highlight) = highlight
         {
-            e = e.child(flow_band(h, highlight));
-        }
-        if clay && !self.disabled && matches!(self.variant, V::Submit | V::Contrast) {
             // clay.css: the primary key stands on a 3pt base in the deep ink.
-            e = e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3));
+            e = if clay && matches!(self.variant, V::Submit | V::Contrast) {
+                e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3))
+            } else {
+                key_relief(e)
+            };
+            e = e
+                .press_group()
+                .child(flow_band(highlight))
+                .child(key_sunk(fill, corner));
         }
-        if self.loading {
-            e = e.child(
-                rune_kit::Spinner::new()
-                    .size(if h < 30.0 { 12.0 } else { 16.0 })
-                    .color(color)
-                    .build(k)
-                    .a11y_hidden(),
-            );
-        }
-        e = e.child(label);
+        e = if self.loading {
+            e.child(label.opacity(0.0)).child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .child(
+                        rune_kit::Spinner::new()
+                            .size(16.0)
+                            .color(color)
+                            .build(k)
+                            .a11y_hidden(),
+                    ),
+            )
+        } else {
+            e.child(label)
+        };
         if self.disabled {
             return e.opacity(0.45);
         }
@@ -1278,22 +1322,22 @@ pub(crate) fn action_highlight(k: &Kit) -> Color {
 }
 
 /// A faint band drifts across a primary key, one tile a loop (9s).
-pub(crate) fn flow_band(h: f32, highlight: Color) -> El {
+pub(crate) fn flow_band(highlight: Color) -> El {
     use crate::view::motion::{BAND_TILE, band};
     let clear = highlight.alpha(0.0);
     let tile = |_| {
-        rune::el().w(BAND_TILE).h(h).linear_gradient(
+        rune::el().w(BAND_TILE).h_full().linear_gradient(
             std::f32::consts::FRAC_PI_2,
             [(0.25, clear), (0.5, highlight), (0.75, clear)],
         )
     };
     rune::el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .clip_rounded(h / 2.0)
+        .clip_rounded(radius::PILL)
         .child(
             rune::row()
                 .absolute(0.0, 0.0)
-                .h(h)
+                .h_full()
                 .children((0..4).map(tile))
                 .live_offset(&band()),
         )

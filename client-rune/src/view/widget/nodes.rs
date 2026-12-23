@@ -245,7 +245,7 @@ fn field_row(node: &Value) -> bool {
 }
 
 /// Keep group insets and separators at one level, even inside a disclosure.
-/// Readouts use one row per value. Short editable fields can share a line.
+/// Every value and every field has a row of its own, so their names stand in one column.
 fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     let cells = node.list("c");
     let kind = node["t"].as_str().unwrap_or_default();
@@ -273,6 +273,7 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     if kind == "rows"
         || (matches!(kind, "columns" | "spread" | "grid")
             && (kind == "spread"
+                || cells.iter().any(|v| v["t"] == "input")
                 || cells.iter().all(|v| v["t"] == "stat")
                 || cells
                     .iter()
@@ -2655,12 +2656,14 @@ fn captioned(cx: &Cx, title: Option<&str>, field: El, minimum: f32) -> El {
         .a11y_hidden();
     let caption = caption_column(cx, label, minimum);
     if cx.room >= caption + GAP + minimum {
+        // Beside a box of several lines the name stands with its first.
+        let line = |e: El| e.min_h(32.).center_y();
         return row()
             .w_full()
             .gap(GAP)
-            .center_y()
-            .child(words.w(caption))
-            .child(row().grow(1.).min_w(0.).justify_end().child(field));
+            .items_start()
+            .child(line(row().w(caption)).child(words.min_w(0.)))
+            .child(line(row().grow(1.).min_w(0.)).justify_end().child(field));
     }
     col().w_full().gap(4.).child(words).child(field)
 }

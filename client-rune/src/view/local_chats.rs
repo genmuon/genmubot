@@ -1123,14 +1123,9 @@ fn local_cli_tab(s: &State, k: &Kit, blocked: bool) -> El {
     body
 }
 
-pub(super) fn picker(s: &State, k: &Kit) -> El {
+/// The link on the new-bot dialog's shelf that opens [`picker`] in its card.
+pub(super) fn picker_toggle(s: &State, k: &Kit) -> El {
     let state = &s.local_chats;
-    let allow_cli = crate::capabilities::local_cli_chat_import(s);
-    let active_tab = if state.tab == Tab::LocalCli && !allow_cli {
-        Tab::Paste
-    } else {
-        state.tab
-    };
     let blocked = s.busy || !s.ready || state.locked();
     let label = toggle_label(state);
     let toggle = super::text_link(k, "local-chat-toggle", &label, |s| {
@@ -1149,12 +1144,24 @@ pub(super) fn picker(s: &State, k: &Kit) -> El {
         }
     })
     .expanded(state.expanded);
-    let toggle = if blocked {
+    if blocked {
         toggle.disabled(true).opacity(0.45)
     } else {
         toggle
+    }
+}
+
+/// What to bring along, once the toggle is open or something is picked.
+pub(super) fn picker(s: &State, k: &Kit) -> El {
+    let state = &s.local_chats;
+    let allow_cli = crate::capabilities::local_cli_chat_import(s);
+    let active_tab = if state.tab == Tab::LocalCli && !allow_cli {
+        Tab::Paste
+    } else {
+        state.tab
     };
-    let mut body = col().gap(8.0).w_full().child(row().child(toggle));
+    let blocked = s.busy || !s.ready || state.locked();
+    let mut body = col().gap(8.0).w_full();
     if state.expanded {
         let dialog_w = super::island_dock::window_width(s).min(460.0);
         let iconic = dialog_w < 260.0 + (s.font_size - 14.0).max(0.0) * 12.0;

@@ -821,38 +821,19 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
         .unwrap_or_default();
     let busy = s.busy;
     let can_save = !busy && !name.trim().is_empty() && !content_edit.text.trim().is_empty();
-    let content_field = col()
-        .w_full()
-        .gap(4.0)
-        .child(
-            text(tr("技能内容"))
-                .font(crate::theme::font(k, 12.0, 500.0))
-                .color(k.c.text_weak),
-        )
-        .child(
-            rune_kit::TextArea::new(&content_edit)
-                .label(tr("技能内容"))
-                .placeholder(tr("用 Markdown 写明适用场景与步骤…"))
-                .width(None)
-                .auto_grow(3, 8)
-                .disabled(busy)
-                .on_edit(|s: &mut State| {
-                    s.edits.entry(SHARED_SKILL_CONTENT.to_owned()).or_default()
-                })
-                .on_key(|s: &mut State, event, _| {
-                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                        return false;
-                    }
-                    s.edits
-                        .entry(SHARED_SKILL_CONTENT.to_owned())
-                        .or_default()
-                        .insert("\n");
-                    true
-                })
-                .build(k)
-                .w_full()
-                .key("field-shared-skill-content"),
-        );
+    let content_field = super::super::field::field(
+        k,
+        tr("技能内容"),
+        false,
+        super::super::parts::Textarea::new(&content_edit)
+            .label(tr("技能内容"))
+            .placeholder(tr("用 Markdown 写明适用场景与步骤…"))
+            .rows(3)
+            .disabled(busy)
+            .on_edit(|s: &mut State| s.edits.entry(SHARED_SKILL_CONTENT.to_owned()).or_default())
+            .build(k)
+            .key("field-shared-skill-content"),
+    );
     crate::theme::card(k)
         .key("shared-skill-form")
         .w_full()
@@ -1307,34 +1288,23 @@ fn template_form(s: &State, k: &Kit) -> El {
         .w_full()
         .padding(12.0)
         .gap(3.5)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    super::super::panels::field_with(
-                        s,
-                        k,
-                        TEMPLATE_EMOJI,
-                        "图标",
-                        "🤖",
-                        |input| input.disabled(busy),
-                    )
-                    .w(72.0),
-                )
-                .child(
-                    super::super::panels::field_with(
-                        s,
-                        k,
-                        TEMPLATE_NAME,
-                        "模板名称",
-                        "如：周报助手",
-                        |input| input.disabled(busy),
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
-        )
+        .child(super::super::panels::field_with(
+            s,
+            k,
+            TEMPLATE_EMOJI,
+            "图标",
+            "🤖",
+            |input| input.disabled(busy),
+        ))
+        .child(crate::theme::hairline(k))
+        .child(super::super::panels::field_with(
+            s,
+            k,
+            TEMPLATE_NAME,
+            "模板名称",
+            "如：周报助手",
+            |input| input.disabled(busy),
+        ))
         .child(crate::theme::hairline(k))
         .child(super::super::panels::field_with(
             s,

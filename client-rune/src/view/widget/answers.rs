@@ -485,10 +485,16 @@ pub(super) fn button(
         }
         _ => return el(),
     };
-    // Copy and reset are the reader's own tools. Only a way onward is the main action.
+    // Copy and reset are the reader's own tools. Only a way onward is the main action, or in a
+    // form with no other, copying what was filled in.
     let button = b
         .variant(match p["action"].as_str() {
             Some("reset") => ButtonVariant::Ghost,
+            Some("copy")
+                if any(root, &|node| node["t"] == "input") && !has_primary(s, root, owner) =>
+            {
+                ButtonVariant::Submit
+            }
             Some("copy") => ButtonVariant::Neutral,
             _ if gone || (p["secondary"] == true && has_primary(s, root, owner)) => {
                 ButtonVariant::Neutral

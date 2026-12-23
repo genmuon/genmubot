@@ -83,6 +83,12 @@ screens that differ are brought over as they are next changed.
   template card.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
+- A form is one card, one field to a row with a line between: the label in a column on the left,
+  the control filling the rest (`view::field::field`). A row too narrow for both puts the label
+  above. A form in a Bot's reply is laid out the same way.
+- A form's primary key stays lit while something is still to fill in. Pressing it goes to the
+  first missed field and marks it (`view::field::ask_for`). It is disabled only when pressing it
+  could not help: no permission, offline, a wrong value already marked.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
   share bars nobody can act on. A badge marks an exception, never the normal state.
 - Words never stand on the page's or a panel's own background: figures, facts and sections go on
@@ -90,7 +96,8 @@ screens that differ are brought over as they are next changed.
   from and the time under a message are the exceptions.
 - Borders are few and never nested. No coloured left edge, no decorative icon, and no
   `icons::SPARKLES` for AI, skills or memory.
-- A row that opens something is pressable across its full width and looks so before hover.
+- A row that opens something is pressable across its full width and looks so before hover: a
+  chevron at its end, no Manage or View key. What else can be done to it goes in one `···` menu.
 - Nothing shifts on load, hover or selection, except a strip of glyphs that opens out the pointed
   one's name inside itself (`tabs::named`). The first load shows one still skeleton in the
   shape of the final layout, then the content. Data already held stays on screen instead.
@@ -140,7 +147,14 @@ running text stays bare.
 
 A slider, a progress bar and a switch run in a groove (`theme::groove`) whose lower lip catches the
 light. What fills it is a rounded rod lit from above (`theme::groove_fill`), and what slides along
-it is a raised key whose face falls away towards the foot (`theme::knob`). Buttons stay flat.
+it is a raised key whose face falls away towards the foot (`theme::knob`).
+
+The primary key, the last red key of a deletion and the lit send key stand slightly raised
+(`theme::key_relief`) and sink while pressed (`theme::key_sunk`). Every other button is flat. A
+key that is working keeps its width: the spinner takes the place of its words.
+
+Every field is one well (`theme::well_state`), selects included. The one being typed in changes
+its ground as well as its ring: white in light, deeper than the rest in dark.
 
 Flow keeps the reading area clear. The two corners use the theme's lights (`theme::flow_light`);
 every theme has some, silver in Graphite, because glass needs light to show through it. Their

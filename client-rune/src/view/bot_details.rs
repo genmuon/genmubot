@@ -1336,6 +1336,9 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             }
         })];
     }
+    if let Some(menu) = routines::menu(s, k) {
+        return menu;
+    }
     if s.panel.as_deref() == Some("bot-settings")
         && s.bot_details.confirm.is_none()
         && !s.bot_details.avatar_editing

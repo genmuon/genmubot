@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::model::{Action, State, TeamChange, segment};
-use crate::theme::{self, font, tr};
+use crate::theme::{self, FocusHalo as _, font, tr};
 use crate::view::{
     icons, muted, panels,
     panels::{field_with, small_action, small_primary, value},
@@ -1224,7 +1224,7 @@ pub(crate) fn key_input(
             .px(8.0)
             .py(7.0)
             .child(rune::auto_grow(field, 1, 8)),
-        theme::Field::new(edit.focused).disabled(disabled),
+        super::field::state(s, key, &edit).disabled(disabled),
     )
     // The well's own 2pt left inset replaces the field's; give its 8pt back.
     .pl(8.0)
@@ -1256,7 +1256,7 @@ fn secret_input(
     {
         key_input(s, k, &key, &label, &placeholder, disabled, submit)
     } else {
-        theme::well(
+        theme::well_state(
             k,
             TextInput::new(&edit)
                 .secure()
@@ -1268,7 +1268,7 @@ fn secret_input(
                 .on_submit(submit)
                 .plain()
                 .build(k),
-            edit.focused,
+            super::field::state(s, &key, &edit),
         )
     };
     crate::view::field::field(k, label, false, input.key(key))
@@ -1448,7 +1448,6 @@ fn extra_fields(
 }
 
 fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str> {
-    let mut incomplete = false;
     for &(key, _) in t.fields() {
         if s.edits.contains_key(&removal_key(key)) {
             continue;
@@ -1468,16 +1467,22 @@ fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str
                     _ => "保险箱项目字段格式无效",
                 });
             }
-        } else if !t.optional(key)
-            && ((!existing && t.default_value(key).is_empty())
-                || (existing && s.edits.contains_key(&loaded_key(key))))
-        {
-            incomplete = true;
         }
     }
-    incomplete
-        .then_some("")
+    template_blank(s, t, existing)
+        .map(|_| "")
         .or_else(|| extra_changes(s, t).err())
+}
+
+/// The first field that has to be filled in and is not.
+fn template_blank(s: &State, t: Template, existing: bool) -> Option<&'static str> {
+    t.fields().iter().map(|&(key, _)| key).find(|key| {
+        !s.edits.contains_key(&removal_key(key))
+            && entered(s, key).is_none()
+            && !t.optional(key)
+            && ((!existing && t.default_value(key).is_empty())
+                || (existing && s.edits.contains_key(&loaded_key(key))))
+    })
 }
 
 fn switch_mail_template(s: &mut State, from: Template, to: Template) {
@@ -1552,7 +1557,7 @@ fn credential_fields(
             key_input(s, k, &id, &label, &placeholder, input_disabled, submit)
         } else {
             let edit = s.edit(&id);
-            theme::well(
+            theme::well_state(
                 k,
                 TextInput::new(&edit)
                     .label(&label)
@@ -1563,7 +1568,7 @@ fn credential_fields(
                     .on_submit(submit)
                     .plain()
                     .build(k),
-                edit.focused,
+                crate::view::field::state(s, &id, &edit),
             )
         };
         let optional = t.optional(key) && key != "out_port";
@@ -1597,7 +1602,7 @@ fn credential_fields(
         };
         crate::view::field::field(k, label, optional && key != "user", control)
     };
-    let mut content = col().w_full().gap(9.0);
+    let mut rows = Vec::new();
     if !existing && matches!(t, Template::Imap | Template::Pop3 | Template::Smtp) {
         let protocols = [
             (Template::Imap, "vault-protocol-imap", "IMAP".to_owned()),
@@ -1617,24 +1622,10 @@ fn credential_fields(
                 )
             },
         ));
-        content = content.child(row().w_full().min_w(0.0).scroll_x().child(switcher));
+        rows.push(row().w_full().min_w(0.0).scroll_x().child(switcher));
     }
-    let mut fields = t.fields().iter().copied().peekable();
-    while let Some(entry) = fields.next() {
-        let mut line = field(entry);
-        if let Some(port) =
-            fields.next_if(|(key, _)| matches!(*key, "in_port" | "out_port" | "port"))
-        {
-            line = row()
-                .w_full()
-                .gap(10.0)
-                .items_end()
-                .child(line.w(0.0).min_w(0.0).grow(1.0))
-                .child(field(port).w(92.0));
-        }
-        content = content.child(line);
-    }
-    content
+    rows.extend(t.fields().iter().copied().map(field));
+    super::divided(k, rows).gap(6.5)
 }
 
 fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -> El {
@@ -1721,14 +1712,29 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     });
     let credential_editable = draft.credential_editable(s, scope);
     let problem = template.and_then(|t| template_error(s, t, draft.existing));
-    let save_disabled = disabled
-        || problem.is_some()
-        || title.is_empty()
+    // What Save still waits for, first field first.
+    let missing = if title.is_empty() {
+        Some(NAME.to_owned())
+    } else if missing_card_number {
+        Some(input_key("value"))
+    } else if missing_value {
+        draft
+            .kind
+            .private_fields()
+            .next()
+            .map(|(key, _)| input_key(key))
+    } else {
+        template
+            .and_then(|t| template_blank(s, t, draft.existing))
+            .map(input_key)
+    };
+    let blocked = disabled
+        || (problem.is_some() && (missing.is_none() || problem != Some("")))
         || duplicate
         || bad_name
-        || missing_value
         || invalid_ssh
         || (draft.legacy && !credential_editable);
+    let save_disabled = blocked || missing.is_some();
     let target = scope.owned();
     let (path, reply) = draft.request(scope);
     let save_draft = draft.clone();
@@ -1811,12 +1817,6 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .disabled(disabled)
         })
     };
-    let single_key_secret = !details
-        && !generating
-        && public_key.is_none()
-        && credential_editable
-        && !draft.legacy
-        && matches!(draft.kind, Kind::Key | Kind::Ssh);
     let mut body = theme::card(k)
         .key("vault-editor")
         .w_full()
@@ -1854,30 +1854,8 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 .children(view_button),
         )
         .child(theme::hairline(k));
-    if single_key_secret {
-        let mut private = draft.kind.private_fields();
-        let secret_el = private.next().map(|(key, label)| {
-            secret_input(
-                s,
-                k,
-                key,
-                label,
-                disabled,
-                draft.existing && !converting,
-                panels::on_submit(!save_disabled, submit.clone()),
-            )
-        });
-        body = body.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(name_field.w(0.0).min_w(0.0).grow(1.0))
-                .children(secret_el.map(|el| el.w(0.0).min_w(0.0).grow(1.0))),
-        );
-    } else {
-        body = body.child(name_field);
-    }
     body = body
+        .child(name_field)
         .children(duplicate.then(|| {
             text(tr("已经有同名的了"))
                 .font(font(k, 12.0, 400.0))
@@ -1896,7 +1874,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .child(crate::theme::hairline(k))
             .child(detail_fields(s, k, draft.kind));
     } else if let Kind::Credential(t) = draft.kind {
-        body = body.child(credential_fields(
+        body = body.child(theme::hairline(k)).child(credential_fields(
             s,
             k,
             t,
@@ -1905,7 +1883,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             !save_disabled,
             submit.clone(),
         ));
-    } else if !single_key_secret && !generating && public_key.is_none() && credential_editable {
+    } else if !generating && public_key.is_none() && credential_editable {
         for (key, label) in draft.kind.private_fields() {
             body = body.child(crate::theme::hairline(k)).child(secret_input(
                 s,
@@ -2002,8 +1980,11 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             } else {
                 "保存"
             },
-            save_disabled,
-            submit,
+            blocked,
+            move |s| match &missing {
+                Some(key) => super::field::ask_for(s, key, |s| s.edit_mut(key)),
+                None => submit(s),
+            },
         )
     });
     body.child(theme::hairline(k)).child(
@@ -2838,11 +2819,6 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
     let public_key = item.public_key.map(str::to_owned);
     let target = scope.owned();
     let enabled = scope.may_view(s) && s.ready && !s.busy;
-    let action = if matches!(scope, Scope::Shared) {
-        "查看"
-    } else {
-        "管理"
-    };
     let lead = row()
         .size(28.0, 28.0)
         .center()
@@ -2876,21 +2852,20 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
         item.title,
         k.c.text_base,
         Some(label),
-        Some(small_action(
-            k,
-            &format!("company-vault-edit-{}", item.id),
-            action,
-            !enabled,
-            open.clone(),
-        )),
+        Some(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.icon_base)
+                .a11y_hidden(),
+        ),
     )
+    .role("button")
+    .label(item.title)
+    .focusable(enabled)
+    .disabled(!enabled)
+    .focus_halo(k, theme::radius::MD)
     .px(10.0)
     .hover(theme::hover_fill(k))
-    .on_press(move |s: &mut State| {
-        if enabled {
-            open(s);
-        }
-    })
+    .on_press(open)
 }
 
 fn category_label(category: Option<Kind>, items: &[Item<'_>]) -> String {
@@ -3413,7 +3388,7 @@ mod oss_tests {
             assert!((secret[1] - remove[1]).abs() < 0.5);
             if width < 400. {
                 assert!(
-                    name[2] >= width - 1. && secret[1] >= name[1] + name[3],
+                    name[0] + name[2] >= width - 1. && secret[1] >= name[1] + name[3],
                     "{width} {name:?} {secret:?}"
                 );
             } else {

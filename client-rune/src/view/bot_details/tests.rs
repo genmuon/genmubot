@@ -281,10 +281,10 @@ fn a_page_keeps_its_header_fixed_over_long_content() {
 
     let header = rt.presented("bot-details-header").unwrap().0;
     let body = rt.presented("bot-details-body").unwrap().0;
-    let first = rt.find("bot-routine-run-routine-0").unwrap();
+    let first = rt.find("bot-routine-runs-routine-0").unwrap();
     rt.wheel(body[0] + 40.0, body[1] + 40.0, -180.0);
     rt.frame(0.0);
-    assert!(rt.find("bot-routine-run-routine-0").unwrap().1 < first.1);
+    assert!(rt.find("bot-routine-runs-routine-0").unwrap().1 < first.1);
     assert_eq!(rt.presented("bot-details-header").unwrap().0, header);
     tap(&mut rt, "bot-details-close");
     assert!(rt.state.panel.is_none());
@@ -299,11 +299,11 @@ fn a_page_keeps_its_header_fixed_over_long_content() {
     let nav = rt.presented("bot-details-nav").unwrap().0;
     let header = rt.presented("bot-details-header").unwrap().0;
     let body = rt.presented("bot-details-body").unwrap().0;
-    let first = rt.find("bot-routine-run-routine-0").unwrap();
+    let first = rt.find("bot-routine-runs-routine-0").unwrap();
     assert!(rt.find("bot-tab-profile").is_some());
     rt.wheel(body[0] + 40.0, body[1] + 40.0, -180.0);
     rt.frame(0.0);
-    assert!(rt.find("bot-routine-run-routine-0").unwrap().1 < first.1);
+    assert!(rt.find("bot-routine-runs-routine-0").unwrap().1 < first.1);
     assert_eq!(rt.presented("bot-details-nav").unwrap().0, nav);
     assert_eq!(rt.presented("bot-details-header").unwrap().0, header);
 }
@@ -1396,9 +1396,13 @@ fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
     s.bot_details.tab = Some(Tab::Routines);
     s.panel_cache.insert("/bots/bot/routines".into(),json!({"routines":[{"id":"daily","bot_id":"bot","name":"Daily","schedule":"0 9 * * *","enabled":false,"quiet":false,"failure_count":3,"last_error":"fixture"}]}));
     let mut rt = Runtime::new(s, view, (820.0, 1800.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-routine-more-daily-trigger");
     tap(&mut rt, "bot-routine-run-daily");
     assert!(rt.state.actions.is_empty());
-    tap(&mut rt, "bot-routine-resume-daily");
+    rt.state.edits.remove(crate::view::SELECT_OPEN);
+    rt.frame(0.0);
+    // Paused, its switch reads as off; turning it on starts it again.
+    tap(&mut rt, "bot-routine-enabled-daily");
     assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
         action,
         Action::Routine {
@@ -1422,6 +1426,7 @@ fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
         Action::ReadPanel(path) if path == "/routines/daily/runs"
     )));
     rt.state.actions.clear();
+    tap(&mut rt, "bot-routine-more-daily-trigger");
     tap(&mut rt, "bot-routine-delete-daily");
     assert!(rt.state.actions.is_empty());
     tap(&mut rt, "bot-confirm-accept");
@@ -1732,7 +1737,7 @@ fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
 }
 
 #[test]
-fn a_failed_routine_message_keeps_the_card_width_above_its_buttons() {
+fn a_failed_routine_message_is_not_squeezed_by_its_buttons() {
     // 300pt is the chat side panel, where the squeezed message showed up.
     for width in [820.0, 300.0] {
         let mut s = state();
@@ -1766,17 +1771,17 @@ fn a_failed_routine_message_keeps_the_card_width_above_its_buttons() {
         let [_, retry_top, ..] = rt.presented("bot-routine-retry-weekly").unwrap().0;
         let [_, _, card_width, _] = rt.presented("bot-routine-weekly").unwrap().0;
         assert!(
-            warning[2] > card_width * 0.8,
-            "{warning:?} in {card_width} at {width}"
-        );
-        assert!(
             error[1] >= warning[1] + warning[3],
             "{error:?} below {warning:?}"
         );
-        assert!(
-            retry_top >= error[1] + error[3],
-            "{retry_top} below {error:?}"
-        );
+        // Beside its buttons where there is room for both, over them where there is not.
+        if width > 400.0 {
+            assert!(warning[2] > card_width * 0.5, "{warning:?} in {card_width}");
+            assert!(retry_top < error[1] + error[3], "{retry_top} {error:?}");
+        } else {
+            assert!(warning[2] > card_width * 0.8, "{warning:?} in {card_width}");
+            assert!(retry_top >= error[1] + error[3], "{retry_top} {error:?}");
+        }
     }
 }
 
