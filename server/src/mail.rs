@@ -1864,6 +1864,7 @@ fn status(store: &Store, island: &str) -> Value {
     let get = |k: &str| e.fields.get(k).cloned().unwrap_or_default();
     json!({
         "address": get("address"),
+        "login_id": get("login_id"),
         "protocol": if get("protocol") == "pop" { "pop" } else { "imap" },
         "name": get("name"),
         "signature": get("signature"),
@@ -2204,17 +2205,6 @@ pub fn changes(store: &Store, island: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Signs in only after both servers have taken the password.
-async fn sign_in(
-    a: &crate::App,
-    hub: &Hub,
-    island: &str,
-    fields: BTreeMap<String, String>,
-) -> Result<String, String> {
-    let address = check(a, hub, &fields).await?;
-    keep(&hub.store, island, fields, &address)?;
-    Ok(address)
-}
 /// Asks both servers whether they take this sign-in. Nothing is kept yet.
 async fn check(a: &App, hub: &Hub, fields: &BTreeMap<String, String>) -> Result<String, String> {
     let mut acct = from_fields(fields)?;
@@ -2268,6 +2258,9 @@ fn keep(
             .collect();
         e.fields = fields;
         e.fields.extend(kept);
+        // A new login can use the same address as a pending deletion.
+        e.fields
+            .insert("login_id".into(), Uuid::new_v4().to_string());
         e.account = Some(address.to_owned());
     })
 }
@@ -2303,10 +2296,11 @@ async fn connect_mailbox(a: &App, island: &str, fields: BTreeMap<String, String>
             }
         })
         .unwrap_or("imap");
-    let address = sign_in(a, &a.connectors, island, fields)
-        .await
-        .map_err(bad)?;
+    let address = check(a, &a.connectors, &fields).await.map_err(bad)?;
+    // Deleting a widget holds the same lock from checking its login through removing the row.
     let c = a.db.lock().unwrap();
+    mail_exists(&c, island)?;
+    keep(&a.connectors.store, island, fields, &address).map_err(bad)?;
     c.execute(
         "UPDATE islands SET name=?2 WHERE id=?1",
         params![island, address.chars().take(24).collect::<String>()],
@@ -2453,12 +2447,51 @@ async fn google_route(State(a): State<App>, Path(island): Path<String>) -> ApiRe
     .into();
     connect_mailbox(&a, &island, fields).await
 }
-pub async fn logout_route(State(a): State<App>, Path(island): Path<String>) -> ApiResult {
-    mail_exists(&a.db.lock().unwrap(), &island)?;
-    a.connectors.store.remove(&[&key(&island)]).map_err(bad)?;
+#[derive(Deserialize)]
+pub struct Logout {
+    expected: Option<ExpectedLogin>,
+}
+#[derive(Deserialize)]
+struct ExpectedLogin {
+    address: String,
+    login_id: String,
+}
+pub async fn logout_route(
+    State(a): State<App>,
+    Path(island): Path<String>,
+    body: Option<Json<Logout>>,
+) -> ApiResult {
+    let c = a.db.lock().unwrap();
+    mail_exists(&c, &island)?;
+    let expected = body.and_then(|Json(body)| body.expected);
+    let id = key(&island);
+    let removed = a
+        .connectors
+        .store
+        .update_entries(&id, |entries| {
+            if let Some(login) = expected {
+                let Some(entry) = entries.get(&id) else {
+                    return Ok(false);
+                };
+                if !entry.fields.contains_key("password")
+                    || entry.fields.get("address") != Some(&login.address)
+                    || entry.fields.get("login_id").map_or("", String::as_str) != login.login_id
+                {
+                    return Ok(false);
+                }
+            }
+            entries.remove(&id);
+            Ok(true)
+        })
+        .map_err(bad)?;
+    if !removed {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "邮箱账号已变化，请重新读取后操作。".into(),
+        ));
+    }
     READ.lock().unwrap().clear();
     IDLE.lock().unwrap().clear();
-    let c = a.db.lock().unwrap();
     c.execute("UPDATE islands SET name='邮箱' WHERE id=?1", [&island])?;
     Ok(Json(islands::list(&a, &c, None)?))
 }

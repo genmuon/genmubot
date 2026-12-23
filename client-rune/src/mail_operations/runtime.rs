@@ -257,10 +257,9 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 let deleting =
                     matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
                         && (unread || !signed_in);
-                let changed_account = b
-                    .status
-                    .as_ref()
-                    .is_some_and(|old| old.address != status.address);
+                let changed_account = b.status.as_ref().is_some_and(|old| {
+                    old.address != status.address || old.login_id != status.login_id
+                });
                 if changed_account {
                     // Keep local drafts, which already carry their original account.
                     *b = Mailbox {
@@ -303,10 +302,9 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                     b.behind = true;
                     return;
                 }
-                let changed_account = b
-                    .status
-                    .as_ref()
-                    .is_some_and(|old| old.address != status.address);
+                let changed_account = b.status.as_ref().is_some_and(|old| {
+                    old.address != status.address || old.login_id != status.login_id
+                });
                 if changed_account || status.address.is_none() {
                     b.pages.clear();
                     b.recent_search_keys.clear();
@@ -1668,6 +1666,25 @@ mod tests {
         let gone = reply(&state, Kind::Mutation, Ok(Outcome::LoggedOut(vec![])));
         complete(&mut state, gone);
         assert!(!state.confirming() && state.boxes.is_empty() && state.drafts.is_empty());
+    }
+
+    #[test]
+    fn signing_back_into_the_same_mailbox_cancels_deletion_and_keeps_the_draft() {
+        let mut state = mailbox();
+        state.drafts.insert(
+            "mail-1".into(),
+            Compose::new(DraftData {
+                text: "unfinished".into(),
+                ..Default::default()
+            }),
+        );
+        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        let mut again = status(&state);
+        again.login_id = "new".into();
+        let changed = reply(&state, Kind::Read, Ok(Outcome::Status(again)));
+        complete(&mut state, changed);
+        assert!(!state.confirming());
+        assert!(state.drafts.contains_key("mail-1"));
     }
 
     #[test]

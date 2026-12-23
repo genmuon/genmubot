@@ -38,6 +38,47 @@ async fn call(a: &App, method: &str, uri: &str, body: Value) -> (StatusCode, Val
     )
 }
 
+#[tokio::test]
+async fn deleting_a_mailbox_cannot_sign_out_a_newer_login() {
+    let a = fixture();
+    let id = add(&a, &a.db(), "a", "邮箱", Some("mail")).unwrap();
+    let login = |address: &str, login_id: Option<&str>| {
+        a.connectors
+            .store
+            .update(&mail::key(&id), |entry| {
+                entry.fields.insert("password".into(), String::new());
+                entry.fields.insert("address".into(), address.into());
+                if let Some(value) = login_id {
+                    entry.fields.insert("login_id".into(), value.into());
+                }
+            })
+            .unwrap();
+    };
+    let logout = format!("/api/mail/{id}/logout");
+    let delete = format!("/api/islands/{id}");
+    let address = "first@example.invalid";
+    login(address, None);
+    let expected = json!({"expected":{"address":address, "login_id":""}});
+    let (code, _) = call(&a, "POST", &logout, expected.clone()).await;
+    assert_eq!(code, StatusCode::OK);
+    for (replacement, login_id) in [("second@example.invalid", None), (address, Some("second"))] {
+        login(replacement, login_id);
+        let (code, _) = call(&a, "POST", &logout, expected.clone()).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let (code, _) = call(&a, "DELETE", &delete, Value::Null).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, state) = call(&a, "GET", &format!("/api/mail/{id}/status"), Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(state["address"], replacement);
+        assert_eq!(state["login_id"], login_id.unwrap_or_default());
+    }
+    let (code, _) = call(&a, "POST", &logout, json!({})).await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, reply) = call(&a, "DELETE", &delete, Value::Null).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(reply["deleted"], true);
+}
+
 #[test]
 fn code_that_does_not_run_is_not_saved() {
     let a = fixture();
