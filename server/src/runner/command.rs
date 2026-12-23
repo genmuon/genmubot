@@ -855,6 +855,11 @@ pub(super) fn ask_args(provider: &str, exits: bool, args: &mut Vec<String>) {
     }
 }
 
+/// Matches `computer_run_command`'s 600s cap (`COMMAND_WAIT` = 615s, `tool_proxy` = 630s) plus
+/// 15s headroom (645s total) so the CLI never aborts an in-flight command before the proxy replies.
+pub(super) const MCP_TOOL_TIMEOUT: Duration =
+    Duration::from_secs(crate::computer::COMMAND_WAIT.as_secs() + 30);
+
 /// The capability lives in a private lease file, so nothing secret reaches argv or env.
 pub(super) fn mcp_command(
     executable: &Path,
@@ -882,7 +887,10 @@ pub(super) fn mcp_args(
             format!("mcp_servers.genmubot.args={}", json!(args)),
             "mcp_servers.genmubot.enabled=true".into(),
             "mcp_servers.genmubot.required=true".into(),
-            "mcp_servers.genmubot.tool_timeout_sec=120".into(),
+            format!(
+                "mcp_servers.genmubot.tool_timeout_sec={}",
+                MCP_TOOL_TIMEOUT.as_secs()
+            ),
             "mcp_servers.genmubot.default_tools_approval_mode=\"approve\"".into(),
         ]
         .into_iter()
@@ -1035,7 +1043,7 @@ pub(super) fn team_opencode_config(
         "policies":policies,
         // The Genmubot bridge speaks MCP 2025-06-18 over stdio.
         "mcp":{"servers":{"genmubot":{
-            "type":"local","command":line,"codemode":false,"protocol":"legacy","timeout":120_000
+            "type":"local","command":line,"codemode":false,"protocol":"legacy","timeout":MCP_TOOL_TIMEOUT.as_millis() as u64
         }}},
         "providers":{"opencode":{"settings":{"apiKey":format!("{{file:{}}}", vendor_key.display())}}}
     })
@@ -1168,8 +1176,60 @@ pub(super) fn cursor_mcp_plugin(
 }
 
 /// The existing Antigravity plugin layout, only used in the Bot's registered workspace.
-/// `sandboxed`: a team sandbox runs as the member's UID with the service's group, so what is
-/// made here is group-readable then, as Cursor's plugin is (`cursor_mcp_plugin`).
+/// `sandboxed`: a team sandbox runs as the member's UID with the service's group, so each turn
+/// writes an isolated group-readable plugin directory beside its lease and bind-mounts it over the
+/// workspace skeleton inside the sandbox without clobbering concurrent turns on the host.
+/// Local non-sandboxed runs serialize access to `<project>/.agents/plugins/genmubot/mcp_config.json`
+/// via a process-wide per-canonical-project async mutex guard held inside [`AntigravityMcp`].
+#[cfg(unix)]
+pub(super) enum AntigravityMcpError {
+    Stopped(String),
+    Unavailable(String),
+}
+
+#[cfg(unix)]
+pub(super) fn antigravity_project_mutex(project: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = locks.lock().unwrap();
+    if let Some(existing) = map.get(&canonical).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let mutex = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(canonical, std::sync::Arc::downgrade(&mutex));
+    mutex
+}
+
+#[cfg(unix)]
+pub(super) async fn acquire_local_antigravity_mcp(
+    project: &Path,
+    executable: &Path,
+    lease: &Path,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<AntigravityMcp, AntigravityMcpError> {
+    if *stop.borrow() {
+        return Err(AntigravityMcpError::Stopped("Stopped before launch".into()));
+    }
+    let mutex = antigravity_project_mutex(project);
+    let guard = tokio::select! {
+        guard = mutex.lock_owned() => {
+            if *stop.borrow() {
+                return Err(AntigravityMcpError::Stopped(STOPPED.into()));
+            }
+            guard
+        }
+        _ = stop.changed() => return Err(AntigravityMcpError::Stopped(STOPPED.into())),
+    };
+    antigravity_mcp_config_with_guard(project, executable, lease, false, Some(guard))
+        .map_err(AntigravityMcpError::Unavailable)
+}
+
 #[cfg(unix)]
 pub(super) fn antigravity_mcp_config(
     project: &Path,
@@ -1177,8 +1237,162 @@ pub(super) fn antigravity_mcp_config(
     lease: &Path,
     sandboxed: bool,
 ) -> Result<AntigravityMcp, String> {
+    antigravity_mcp_config_with_guard(project, executable, lease, sandboxed, None)
+}
+
+#[cfg(unix)]
+fn ensure_antigravity_plugin_skeleton(project: &Path, dir_mode: u32) -> std::io::Result<PathBuf> {
     use crate::attachments::workspace_files as workspace_fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut current = if workspace_fs::shared_fs() {
+        workspace_fs::open_workspace_root(project)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotFound, "Project unavailable"))?
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(project)?
+    };
+    if !current.metadata()?.is_dir() {
+        return Err(std::io::Error::other(
+            "Antigravity plugin path is not a directory",
+        ));
+    }
+
+    let mut path = project.to_owned();
+    for name in [".agents", "plugins", "genmubot"] {
+        path.push(name);
+        let c_name = std::ffi::CString::new(name).expect("static ASCII segment");
+        // SAFETY: `current` is an open directory fd and `c_name` is NUL-terminated.
+        let created = unsafe {
+            libc::mkdirat(
+                current.as_raw_fd(),
+                c_name.as_ptr(),
+                dir_mode as libc::mode_t,
+            )
+        } == 0;
+        if !created {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        // SAFETY: `current` is an open directory fd and `c_name` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) {
+                return Err(std::io::Error::other(
+                    "Antigravity plugin path is not a directory",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `openat` returned a fresh descriptor owned exclusively here.
+        let child = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = child.metadata()?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other(
+                "Antigravity plugin path is not a directory",
+            ));
+        }
+        if created {
+            // SAFETY: `child` is a valid open directory fd owned here.
+            if unsafe { libc::fchmod(child.as_raw_fd(), dir_mode as libc::mode_t) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else if dir_mode & 0o050 == 0o050 {
+            let cur_mode = meta.permissions().mode() & 0o777;
+            if cur_mode & 0o050 != 0o050 {
+                // SAFETY: `child` is a valid open directory fd owned here.
+                let _ =
+                    unsafe { libc::fchmod(child.as_raw_fd(), (cur_mode | 0o050) as libc::mode_t) };
+            }
+        }
+        current = child;
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn is_managed_antigravity_config(
+    bytes: &[u8],
+    config: &Value,
+    executable: &Path,
+    lease: &Path,
+    generated_manifest: Option<bool>,
+    sandboxed: bool,
+) -> std::io::Result<()> {
+    let mut previous: Value = serde_json::from_slice(bytes)?;
+    let foreign = || std::io::Error::other("Existing Antigravity MCP config belongs to the user");
+    let entry = previous
+        .pointer_mut("/mcpServers/genmubot")
+        .ok_or_else(foreign)?;
+    let old_lease = entry
+        .pointer("/args/2")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .ok_or_else(foreign)?;
+    if sandboxed {
+        if !old_lease.is_absolute() {
+            return Err(foreign());
+        }
+    } else if old_lease.parent() != lease.parent() {
+        return Err(foreign());
+    }
+    let old_command = entry["command"]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(foreign)?;
+    if old_command != executable {
+        // A signed app can move, or be replaced by a hot-updated backend.
+        // Only the generated plugin layout qualifies.
+        let app_bin = old_command.ends_with("Contents/MacOS/bin/genmubot");
+        let hot_bin = old_command
+            .file_name()
+            .is_some_and(|name| name == "genmubot")
+            && old_command.parent().is_some_and(|dir| {
+                dir.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("backend-"))
+                    && dir
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == "updates")
+            });
+        if generated_manifest != Some(true) || !old_command.is_absolute() || !(app_bin || hot_bin) {
+            return Err(foreign());
+        }
+    }
+    entry["command"] = config["mcpServers"]["genmubot"]["command"].clone();
+    entry["args"][2] = config["mcpServers"]["genmubot"]["args"][2].clone();
+    if entry["timeoutSeconds"].as_u64().is_some() {
+        entry["timeoutSeconds"] = config["mcpServers"]["genmubot"]["timeoutSeconds"].clone();
+    }
+    if previous != *config {
+        return Err(foreign());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn antigravity_mcp_config_with_guard(
+    project: &Path,
+    executable: &Path,
+    lease: &Path,
+    sandboxed: bool,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<AntigravityMcp, String> {
+    use crate::attachments::workspace_files as workspace_fs;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::{fs, io::Write};
 
     let (dir_mode, file_mode) = if sandboxed {
@@ -1188,33 +1402,14 @@ pub(super) fn antigravity_mcp_config(
     };
 
     let (command, args) = mcp_command(executable, lease)?;
-    let config =
-        json!({"mcpServers":{"genmubot":{"command":command,"args":args,"timeoutSeconds":120}}});
+    let config = json!({"mcpServers":{"genmubot":{
+        "command":command,
+        "args":args,
+        "timeoutSeconds":MCP_TOOL_TIMEOUT.as_secs(),
+    }}});
     let prepare = || -> std::io::Result<AntigravityMcp> {
-        let mut dir = project.to_owned();
-        for name in [".agents", "plugins", "genmubot"] {
-            dir.push(name);
-            match fs::symlink_metadata(&dir) {
-                Ok(meta) if meta.is_dir() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if workspace_fs::shared_fs() {
-                        workspace_fs::create_dir_no_follow(&dir)?;
-                    } else {
-                        fs::create_dir(&dir)?;
-                    }
-                    if sandboxed {
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode))?;
-                    }
-                }
-                Err(error) => return Err(error),
-                Ok(_) => {
-                    return Err(std::io::Error::other(
-                        "Antigravity plugin path is not a directory",
-                    ));
-                }
-            }
-        }
-        let directory = workspace_fs::PinnedPath::directory(&dir)?;
+        let skeleton = ensure_antigravity_plugin_skeleton(project, dir_mode)?;
+        let directory = workspace_fs::PinnedPath::directory(&skeleton)?;
         let dir = directory.as_path();
         let manifest = dir.join("plugin.json");
         let generated_manifest = match read_antigravity_file(&manifest) {
@@ -1227,55 +1422,48 @@ pub(super) fn antigravity_mcp_config(
         let path = dir.join("mcp_config.json");
         let replace = match read_antigravity_file(&path) {
             Ok(bytes) => {
-                let mut previous: Value = serde_json::from_slice(&bytes)?;
-                let foreign =
-                    || std::io::Error::other("Existing Antigravity MCP config belongs to the user");
-                let entry = previous
-                    .pointer_mut("/mcpServers/genmubot")
-                    .ok_or_else(foreign)?;
-                entry
-                    .pointer("/args/2")
-                    .and_then(Value::as_str)
-                    .map(Path::new)
-                    .filter(|old| old.parent() == lease.parent())
-                    .ok_or_else(foreign)?;
-                let old_command = entry["command"]
-                    .as_str()
-                    .map(Path::new)
-                    .ok_or_else(foreign)?;
-                if old_command != executable {
-                    // A signed app can move, or be replaced by a hot-updated backend.
-                    // Only the generated plugin layout qualifies.
-                    let app_bin = old_command.ends_with("Contents/MacOS/bin/genmubot");
-                    let hot_bin = old_command
-                        .file_name()
-                        .is_some_and(|name| name == "genmubot")
-                        && old_command.parent().is_some_and(|dir| {
-                            dir.file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| name.starts_with("backend-"))
-                                && dir
-                                    .parent()
-                                    .and_then(Path::file_name)
-                                    .is_some_and(|name| name == "updates")
-                        });
-                    if generated_manifest != Some(true)
-                        || !old_command.is_absolute()
-                        || !(app_bin || hot_bin)
-                    {
-                        return Err(foreign());
-                    }
-                }
-                entry["command"] = config["mcpServers"]["genmubot"]["command"].clone();
-                entry["args"][2] = json!(args[2]);
-                if previous != config {
-                    return Err(foreign());
-                }
+                is_managed_antigravity_config(
+                    &bytes,
+                    &config,
+                    executable,
+                    lease,
+                    generated_manifest,
+                    sandboxed,
+                )?;
                 true
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
+
+        if sandboxed {
+            let parent = lease
+                .parent()
+                .filter(|input| input.is_dir())
+                .unwrap_or_else(|| Path::new("/tmp"));
+            let plugin_dir = tempfile::Builder::new()
+                .prefix("genmubot-antigravity-")
+                .permissions(fs::Permissions::from_mode(dir_mode))
+                .tempdir_in(parent)?;
+            fs::set_permissions(plugin_dir.path(), fs::Permissions::from_mode(dir_mode))?;
+            for (name, body) in [
+                ("plugin.json", br#"{"name":"genmubot"}"#.as_slice()),
+                ("mcp_config.json", config.to_string().as_bytes()),
+            ] {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(file_mode)
+                    .open(plugin_dir.path().join(name))?;
+                file.set_permissions(fs::Permissions::from_mode(file_mode))?;
+                file.write_all(body)?;
+            }
+            return Ok(AntigravityMcp(AntigravityMcpKind::Sandboxed {
+                plugin_dir,
+                mount_target: skeleton,
+            }));
+        }
+
         if generated_manifest.is_none() {
             let mut fresh = tempfile::NamedTempFile::new_in(dir)?;
             fresh
@@ -1295,7 +1483,11 @@ pub(super) fn antigravity_mcp_config(
         } else {
             fresh.persist_noclobber(&path)?;
         }
-        Ok(AntigravityMcp { directory, bytes })
+        Ok(AntigravityMcp(AntigravityMcpKind::Local {
+            directory,
+            bytes,
+            _guard: guard,
+        }))
     };
     prepare().map_err(|e| format!("Cannot prepare the managed Antigravity MCP plugin: {e}"))
 }
@@ -1322,16 +1514,89 @@ fn read_antigravity_file(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-pub(super) struct AntigravityMcp {
-    directory: crate::attachments::workspace_files::PinnedPath,
-    bytes: Vec<u8>,
+enum AntigravityMcpKind {
+    Local {
+        directory: crate::attachments::workspace_files::PinnedPath,
+        bytes: Vec<u8>,
+        _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    },
+    Sandboxed {
+        plugin_dir: tempfile::TempDir,
+        mount_target: PathBuf,
+    },
 }
+
+#[cfg(unix)]
+pub(super) struct AntigravityMcp(AntigravityMcpKind);
+
+#[cfg(unix)]
+impl AntigravityMcp {
+    #[cfg(test)]
+    pub(super) fn config_dir(&self) -> &Path {
+        match &self.0 {
+            AntigravityMcpKind::Local { directory, .. } => directory.as_path(),
+            AntigravityMcpKind::Sandboxed { plugin_dir, .. } => plugin_dir.path(),
+        }
+    }
+
+    /// Wraps a sandboxed Antigravity CLI launch in `bwrap` so the turn's private plugin directory
+    /// is bind-mounted read-only over `<project>/.agents/plugins/genmubot` inside the sandbox.
+    pub(super) fn wrap_sandbox_command(
+        &self,
+        program: PathBuf,
+        args: &mut Vec<String>,
+    ) -> Result<PathBuf, String> {
+        let AntigravityMcpKind::Sandboxed {
+            plugin_dir,
+            mount_target,
+        } = &self.0
+        else {
+            return Ok(program);
+        };
+        let to_utf8 = |p: &Path, label: &str| {
+            p.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{label} must be UTF-8"))
+        };
+        let source = to_utf8(plugin_dir.path(), "Antigravity plugin path")?;
+        let target = to_utf8(mount_target, "Antigravity workspace plugin path")?;
+        let prog = to_utf8(&program, "Antigravity binary path")?;
+        args.splice(
+            0..0,
+            [
+                "--die-with-parent".to_owned(),
+                "--unshare-user".to_owned(),
+                "--unshare-pid".to_owned(),
+                "--unshare-ipc".to_owned(),
+                "--bind".to_owned(),
+                "/".to_owned(),
+                "/".to_owned(),
+                "--proc".to_owned(),
+                "/proc".to_owned(),
+                "--dev".to_owned(),
+                "/dev".to_owned(),
+                "--ro-bind".to_owned(),
+                source,
+                target,
+                "--".to_owned(),
+                prog,
+            ],
+        );
+        Ok(PathBuf::from("/usr/bin/bwrap"))
+    }
+}
+
 #[cfg(unix)]
 impl Drop for AntigravityMcp {
     fn drop(&mut self) {
-        let path = self.directory.as_path().join("mcp_config.json");
-        if read_antigravity_file(&path).is_ok_and(|bytes| bytes == self.bytes) {
-            let _ = std::fs::remove_file(path);
+        if let AntigravityMcpKind::Local {
+            directory, bytes, ..
+        } = &self.0
+        {
+            let path = directory.as_path().join("mcp_config.json");
+            if read_antigravity_file(&path).is_ok_and(|current| &current == bytes) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }

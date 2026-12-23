@@ -95,7 +95,10 @@ pub(super) fn codex_transcript(
     Ok((path, codex_title(&name, &title, &first), cwd))
 }
 fn claude_files(root: &FsPath) -> Vec<PathBuf> {
-    let Ok(projects) = fs::read_dir(root.join("projects")) else {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(projects) = fs::read_dir(canonical_root.join("projects")) else {
         return Vec::new();
     };
     projects
@@ -105,6 +108,8 @@ fn claude_files(root: &FsPath) -> Vec<PathBuf> {
         .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
         .map(|f| f.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| p.starts_with(&canonical_root))
         .collect()
 }
 fn claude_user_text(v: &Value) -> Option<String> {
@@ -195,30 +200,65 @@ fn known_head(path: &FsPath) -> ClaudeHead {
     );
     head
 }
+const HEAD_SCAN_LINES: usize = 10;
+const HEAD_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+fn apply_claude_head_line(info: &mut ClaudeHead, v: &Value) {
+    if info.cwd.is_none() {
+        info.cwd = v["cwd"].as_str().map(str::to_owned);
+    }
+    if info.entrypoint.is_none() {
+        info.entrypoint = v["entrypoint"].as_str().map(str::to_owned);
+    }
+    match v["type"].as_str() {
+        Some("user") if info.first.is_none() => info.first = claude_user_text(v),
+        Some("custom-title") => info.custom = v["customTitle"].as_str().map(str::to_owned),
+        Some("ai-title") => info.ai = v["aiTitle"].as_str().map(str::to_owned),
+        Some("last-prompt") => info.last = v["lastPrompt"].as_str().map(str::to_owned),
+        Some("relocated") => info.cwd = v["relocatedCwd"].as_str().map(str::to_owned),
+        _ => {}
+    }
+}
+
+fn scan_claude_head_for_cwd(path: &FsPath, info: &mut ClaudeHead) {
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(HEAD_SCAN_BYTES));
+    let mut buf = Vec::new();
+    for _ in 0..HEAD_SCAN_LINES {
+        buf.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            apply_claude_head_line(info, &v);
+            if info.cwd.is_some() {
+                break;
+            }
+        }
+    }
+}
+
 pub(super) fn claude_head(path: &FsPath) -> ClaudeHead {
     let mut info = ClaudeHead::default();
     let Ok((head, tail)) = sample(path) else {
         return info;
     };
-    for chunk in [&head, &tail] {
-        for line in chunk.split(|b| *b == b'\n') {
-            let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if info.cwd.is_none() {
-                info.cwd = v["cwd"].as_str().map(str::to_owned);
-            }
-            if info.entrypoint.is_none() {
-                info.entrypoint = v["entrypoint"].as_str().map(str::to_owned);
-            }
-            match v["type"].as_str() {
-                Some("user") if info.first.is_none() => info.first = claude_user_text(&v),
-                Some("custom-title") => info.custom = v["customTitle"].as_str().map(str::to_owned),
-                Some("ai-title") => info.ai = v["aiTitle"].as_str().map(str::to_owned),
-                Some("last-prompt") => info.last = v["lastPrompt"].as_str().map(str::to_owned),
-                Some("relocated") => info.cwd = v["relocatedCwd"].as_str().map(str::to_owned),
-                _ => {}
-            }
+    for line in head.split(|b| *b == b'\n') {
+        if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            apply_claude_head_line(&mut info, &v);
+        }
+    }
+    if info.cwd.is_none() {
+        scan_claude_head_for_cwd(path, &mut info);
+    }
+    for line in tail.split(|b| *b == b'\n') {
+        if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            apply_claude_head_line(&mut info, &v);
         }
     }
     info

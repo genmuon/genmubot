@@ -302,3 +302,99 @@ fn very_long_sessions_are_listed_from_their_two_ends() {
     assert_eq!(claude_title(&info), "结尾的标题");
     assert_eq!(info.first.as_deref(), Some("开头"));
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_workspace_roots_and_deleted_child_cwds_still_count_as_automated() {
+    let d = tempfile::tempdir().unwrap();
+    let real_own = d.path().join("real-workspaces");
+    let bot_dir = real_own.join("bot-a");
+    fs::create_dir_all(&bot_dir).unwrap();
+    let sym_own = d.path().join("linked-workspaces");
+    std::os::unix::fs::symlink(&real_own, &sym_own).unwrap();
+
+    let canonical_own = real_own.canonicalize().unwrap();
+    let sym_bot = sym_own.join("bot-a");
+    assert!(under(&canonical_own, sym_bot.to_str()));
+    assert!(under(&sym_own, canonical_own.join("bot-a").to_str()));
+
+    // Even after the child bot workspace is deleted, its symlinked parent still resolves to `canonical_own`.
+    fs::remove_dir(&bot_dir).unwrap();
+    assert!(under(&canonical_own, sym_bot.to_str()));
+
+    // A sibling outside `own` via `..` must not match `own`.
+    let escaped = sym_own.join("../outside-project");
+    assert!(!under(&canonical_own, escaped.to_str()));
+}
+
+#[test]
+fn claude_head_extracts_cwd_when_first_line_exceeds_sample_bytes() {
+    let d = tempfile::tempdir().unwrap();
+    let own = d.path().join("bot-workspaces");
+    let bot_cwd = own.join("bot-big");
+    fs::create_dir_all(&bot_cwd).unwrap();
+    let dir = d.path().join("claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+
+    let huge_payload = "x".repeat(SAMPLE_BYTES as usize + 64 * 1024);
+    let line1 = json!({
+        "type": "user",
+        "cwd": bot_cwd.to_str().unwrap(),
+        "entrypoint": "cli",
+        "message": {"content": format!("review payload {huge_payload}")}
+    })
+    .to_string();
+    let line2 = json!({"type": "custom-title", "customTitle": "Big First Line"}).to_string();
+    let file = dir.join("big-session.jsonl");
+    fs::write(&file, format!("{line1}\n{line2}\n")).unwrap();
+
+    let info = claude_head(&file);
+    assert_eq!(info.cwd.as_deref(), bot_cwd.to_str());
+    assert_eq!(claude_title(&info), "Big First Line");
+
+    // Because `cwd` was recovered from the >256 KiB first line, listing hides it under `own`.
+    let found = listing(
+        &roots(d.path()),
+        &own.canonicalize().unwrap(),
+        "claude",
+        "",
+        false,
+    );
+    assert_eq!(found["chats"], json!([]));
+    assert_eq!(found["hidden_automated"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_files_reject_symlinks_escaping_canonical_claude_root() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_session = outside.path().join("leaked-session.jsonl");
+    fs::write(
+        &outside_session,
+        json!({
+            "type": "user",
+            "cwd": "/Users/owner/app",
+            "entrypoint": "claude-desktop",
+            "message": {"content": "outside secret"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let projects = d.path().join("claude/projects");
+    fs::create_dir_all(&projects).unwrap();
+    // Symlink an entire project directory to `outside`.
+    std::os::unix::fs::symlink(outside.path(), projects.join("-outside-escape")).unwrap();
+    // Also symlink a single jsonl file inside a real project directory to `outside_session`.
+    let real_proj = projects.join("-real-proj");
+    fs::create_dir_all(&real_proj).unwrap();
+    std::os::unix::fs::symlink(&outside_session, real_proj.join("file-escape.jsonl")).unwrap();
+
+    let r = roots(d.path());
+    let listed = listing(&r, &d.path().join("own"), "claude", "", true);
+    assert_eq!(listed["chats"], json!([]));
+    assert!(transcript(&r, "claude", "leaked-session", MESSAGE_LIMIT).is_err());
+    assert!(transcript(&r, "claude", "file-escape", MESSAGE_LIMIT).is_err());
+    assert!(transcript_file(&r, "claude", "leaked-session").is_err());
+}

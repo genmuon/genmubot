@@ -1217,7 +1217,11 @@ fn antigravity_takes_back_the_config_a_crashed_run_left_before_a_hot_update() {
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
         written["mcpServers"]["genmubot"],
-        json!({"command":new,"args":["mcp-proxy","--lease",lease],"timeoutSeconds":120})
+        json!({
+            "command": new,
+            "args": ["mcp-proxy", "--lease", lease],
+            "timeoutSeconds": MCP_TOOL_TIMEOUT.as_secs(),
+        })
     );
     drop(config);
     assert!(!path.exists());
@@ -2282,7 +2286,7 @@ fn antigravity_mcp_files_are_group_readable_only_in_a_sandbox() {
         let disk = tempfile::tempdir().unwrap();
         let project = disk.path().join("bot");
         std::fs::create_dir(&project).unwrap();
-        let _config = antigravity_mcp_config(
+        let config = antigravity_mcp_config(
             &project,
             Path::new("/opt/genmubot"),
             &disk.path().join("lease.json"),
@@ -2290,18 +2294,30 @@ fn antigravity_mcp_files_are_group_readable_only_in_a_sandbox() {
         )
         .unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let dir = project.join(".agents/plugins/genmubot");
+        let config_dir = config.config_dir();
         for file in ["plugin.json", "mcp_config.json"] {
-            assert_eq!(mode(&dir.join(file)), file_mode, "{file}, {sandboxed}");
+            assert_eq!(
+                mode(&config_dir.join(file)),
+                file_mode,
+                "{file}, {sandboxed}"
+            );
         }
+        let skeleton = project.join(".agents/plugins/genmubot");
         if sandboxed {
+            assert_eq!(mode(config_dir), dir_mode, "{}", config_dir.display());
+            assert!(
+                !skeleton.join("mcp_config.json").exists(),
+                "sandboxed turn must not write shared mcp_config.json into host project"
+            );
             for dir in [
                 project.join(".agents"),
                 project.join(".agents/plugins"),
-                dir,
+                skeleton,
             ] {
                 assert_eq!(mode(&dir), dir_mode, "{}", dir.display());
             }
+        } else {
+            assert_eq!(config_dir, skeleton);
         }
     }
 }
@@ -2332,6 +2348,216 @@ fn antigravity_cleanup_stays_in_the_directory_opened_before_a_swap() {
         assert!(outside.join(filename).exists());
         assert!(!old.join(filename).exists());
     });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_local_antigravity_mcp_acquisitions_serialize_and_cancel_cleanly() {
+    let disk = tempfile::tempdir().unwrap();
+    let project = disk.path().join("bot");
+    let leases = disk.path().join("leases");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&leases).unwrap();
+    let exe = Path::new("/opt/genmubot");
+    let lease_a = leases.join("turn-a.json");
+    let lease_b = leases.join("turn-b.json");
+    let lease_c = leases.join("turn-c.json");
+    let config_path = project.join(".agents/plugins/genmubot/mcp_config.json");
+
+    let (_stop_a_tx, mut stop_a_rx) = watch::channel(false);
+    let guard_a = match acquire_local_antigravity_mcp(&project, exe, &lease_a, &mut stop_a_rx).await
+    {
+        Ok(g) => g,
+        Err(_) => panic!("turn A acquisition must succeed"),
+    };
+    let read_lease_arg = |p: &Path| -> String {
+        let v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        v["mcpServers"]["genmubot"]["args"][2]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(read_lease_arg(&config_path), lease_a.to_str().unwrap());
+
+    // Turn C starts waiting on the same canonical project, then cancels via `stop`:
+    // it must abort with Stopped without clobbering Turn A's config.
+    let (stop_c_tx, mut stop_c_rx) = watch::channel(false);
+    let proj_c = project.clone();
+    let waiter_c = tokio::spawn(async move {
+        acquire_local_antigravity_mcp(
+            &proj_c,
+            Path::new("/opt/genmubot"),
+            &lease_c,
+            &mut stop_c_rx,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stop_c_tx.send(true).unwrap();
+    match waiter_c.await.unwrap() {
+        Err(AntigravityMcpError::Stopped(msg)) => assert_eq!(msg, STOPPED),
+        _ => panic!("cancelled waiter must return Stopped"),
+    }
+    assert_eq!(read_lease_arg(&config_path), lease_a.to_str().unwrap());
+
+    // Turn B waits until Turn A drops `guard_a`, then writes `lease_b` without early unlink.
+    let (_stop_b_tx, mut stop_b_rx) = watch::channel(false);
+    let proj_b = project.clone();
+    let lease_b_expected = lease_b.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let waiter_b = tokio::spawn(async move {
+        let _ = entered_tx.send(());
+        acquire_local_antigravity_mcp(
+            &proj_b,
+            Path::new("/opt/genmubot"),
+            &lease_b_expected,
+            &mut stop_b_rx,
+        )
+        .await
+    });
+    entered_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !waiter_b.is_finished(),
+        "turn B must wait while turn A holds AntigravityMcp"
+    );
+    assert_eq!(read_lease_arg(&config_path), lease_a.to_str().unwrap());
+
+    // Drop Turn A: Turn A unlinks its own file under the lock, then Turn B acquires and writes `lease_b`.
+    drop(guard_a);
+    let guard_b = match tokio::time::timeout(Duration::from_secs(2), waiter_b)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Ok(g) => g,
+        Err(_) => panic!("turn B acquisition must succeed after turn A drops"),
+    };
+    assert_eq!(read_lease_arg(&config_path), lease_b.to_str().unwrap());
+
+    drop(guard_b);
+    assert!(!config_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_sandboxed_antigravity_configs_isolate_mounts_without_touching_host_config() {
+    let disk = tempfile::tempdir().unwrap();
+    let project = disk.path().join("team-bot");
+    std::fs::create_dir(&project).unwrap();
+    let in_alice = disk.path().join("run-alice/in");
+    let in_bob = disk.path().join("run-bob/in");
+    std::fs::create_dir_all(&in_alice).unwrap();
+    std::fs::create_dir_all(&in_bob).unwrap();
+    let lease_alice = in_alice.join("lease.json");
+    let lease_bob = in_bob.join("lease.json");
+    let exe = Path::new("/opt/genmubot/genmubot");
+
+    let cfg_alice = antigravity_mcp_config(&project, exe, &lease_alice, true).unwrap();
+    let cfg_bob = antigravity_mcp_config(&project, exe, &lease_bob, true).unwrap();
+
+    assert_ne!(cfg_alice.config_dir(), cfg_bob.config_dir());
+    assert_eq!(cfg_alice.config_dir().parent(), Some(in_alice.as_path()));
+    assert_eq!(cfg_bob.config_dir().parent(), Some(in_bob.as_path()));
+
+    let host_skeleton = project.join(".agents/plugins/genmubot");
+    assert!(host_skeleton.is_dir());
+    assert!(!host_skeleton.join("mcp_config.json").exists());
+
+    for (cfg, expected_lease) in [(&cfg_alice, &lease_alice), (&cfg_bob, &lease_bob)] {
+        let raw = std::fs::read(cfg.config_dir().join("mcp_config.json")).unwrap();
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["genmubot"],
+            json!({
+                "command": exe,
+                "args": ["mcp-proxy", "--lease", expected_lease],
+                "timeoutSeconds": 645,
+            })
+        );
+        let mut args = vec!["--output-format".into(), "stream-json".into()];
+        let wrapped = cfg
+            .wrap_sandbox_command(PathBuf::from("agy"), &mut args)
+            .unwrap();
+        assert_eq!(wrapped, PathBuf::from("/usr/bin/bwrap"));
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == cfg.config_dir().to_str().unwrap()
+                && w[2] == host_skeleton.to_str().unwrap()
+        }));
+        assert!(args.windows(2).any(|w| w == ["--", "agy"]));
+    }
+
+    let dir_alice = cfg_alice.config_dir().to_path_buf();
+    let dir_bob = cfg_bob.config_dir().to_path_buf();
+    drop(cfg_alice);
+    assert!(!dir_alice.exists());
+    // Dropping Alice's turn leaves Bob's isolated plugin untouched.
+    assert!(dir_bob.join("mcp_config.json").is_file());
+    drop(cfg_bob);
+    assert!(!dir_bob.exists());
+
+    // A user-committed foreign mcp_config.json in the host workspace is still respected and not shadowed.
+    std::fs::write(
+        host_skeleton.join("mcp_config.json"),
+        r#"{"mcpServers":{"custom":{"command":"node"}}}"#,
+    )
+    .unwrap();
+    assert!(antigravity_mcp_config(&project, exe, &lease_alice, true).is_err());
+}
+
+#[test]
+fn cli_mcp_tool_timeouts_match_645_second_command_budget() {
+    assert_eq!(MCP_TOOL_TIMEOUT.as_secs(), 645);
+    let exe = Path::new("/opt/genmubot");
+    let lease = Path::new("/tmp/lease.json");
+    let codex = mcp_args("codex", exe, lease).unwrap();
+    assert!(codex.contains(&"mcp_servers.genmubot.tool_timeout_sec=645".to_owned()));
+
+    let opencode = team_opencode_config(
+        Access::ReadOnly,
+        &Walls::default(),
+        (
+            "/opt/genmubot".into(),
+            [
+                "mcp-proxy".into(),
+                "--lease".into(),
+                "/tmp/lease.json".into(),
+            ],
+        ),
+        Path::new("/tmp/lease.key"),
+    );
+    assert_eq!(opencode["mcp"]["servers"]["genmubot"]["timeout"], 645_000);
+
+    #[cfg(unix)]
+    {
+        let disk = tempfile::tempdir().unwrap();
+        let project = disk.path().join("bot");
+        let leases = disk.path().join("leases");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&leases).unwrap();
+        // Simulate recovering a pre-upgrade crashed config that had timeoutSeconds=120.
+        let plugin_dir = project.join(".agents/plugins/genmubot");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"genmubot"}"#).unwrap();
+        std::fs::write(
+            plugin_dir.join("mcp_config.json"),
+            json!({"mcpServers":{"genmubot":{
+                "command": exe,
+                "args": ["mcp-proxy", "--lease", leases.join("old.json")],
+                "timeoutSeconds": 120
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let next_lease = leases.join("new.json");
+        let cfg = antigravity_mcp_config(&project, exe, &next_lease, false).unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(plugin_dir.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["mcpServers"]["genmubot"]["timeoutSeconds"], 645);
+        drop(cfg);
+    }
 }
 
 /// A launch of `provider` in a fixture account whose home is `home`; nothing is spawned.

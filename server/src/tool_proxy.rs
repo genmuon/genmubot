@@ -23,6 +23,7 @@ use tokio::sync::{watch, Semaphore};
 
 const CALL_LIMIT: usize = 500;
 const CALL_SECONDS: u64 = 120;
+const ACKNOWLEDGE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const TEAM_RUN_TOOLS: &str = "tools.sock";
 
 /// `dir/name` as a Unix socket's address, which holds about 100 bytes: a run's `in/` with a long
@@ -742,9 +743,22 @@ async fn call_within(
         Err(message) => json!({"ok":false,"error":message}),
     };
     if let Some(path) = &kept {
-        let _ = tokio::fs::write(path, reply.to_string()).await;
+        let _ = write_kept_call_atomic(path, reply.to_string().as_bytes()).await;
     }
     Json(reply).into_response()
+}
+
+async fn write_kept_call_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    if let Err(err) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(())
 }
 /// Proxy mode has no credential lookup; accepts only a numeric loopback endpoint generated above.
 fn validate_endpoint(endpoint: &str) -> Result<(), String> {
@@ -885,11 +899,9 @@ impl ProxyConfig {
         let key = if received { "received" } else { "declined" };
         let body = json!({(key):receipt});
         for _ in 0..2 {
-            if let Ok(Ok(Value::Bool(answer))) = tokio::time::timeout(
-                Duration::from_secs(1),
-                self.post("/checkpoint", body.clone()),
-            )
-            .await
+            if let Ok(Ok(Value::Bool(answer))) =
+                tokio::time::timeout(ACKNOWLEDGE_TIMEOUT, self.post("/checkpoint", body.clone()))
+                    .await
             {
                 return Some(answer);
             }
@@ -1219,5 +1231,127 @@ pub(crate) mod tests {
         // Dropping WarmToolLease removes the warm lease file cleanly.
         drop(lease);
         assert!(!lease_path.exists());
+    }
+
+    #[tokio::test]
+    async fn acknowledge_tolerates_lock_contention_and_unix_socket_restart_blip() {
+        let execute: Executor = Arc::new(|name, body| {
+            assert_eq!(name, CHECKPOINT);
+            Box::pin(async move {
+                // Simulate >1s SQLite write-lock contention that previously timed out at 1s.
+                tokio::time::sleep(Duration::from_millis(1350)).await;
+                Ok(Value::Bool(body["received"].is_string()))
+            })
+        });
+        let lease = ToolLease::start(json!([]), execute, None).await.unwrap();
+        assert_eq!(
+            lease.config().acknowledge("receipt-1", true).await,
+            Some(true)
+        );
+        drop(lease);
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join(crate::hooks::TEAM_RUN_IN);
+            std::fs::create_dir(&input).unwrap();
+            let first_exec: Executor = Arc::new(|_, _| Box::pin(async { Ok(Value::Bool(true)) }));
+            let first = ToolLease::start_sandboxed(
+                json!([]),
+                first_exec,
+                Sandboxed {
+                    dir: dir.path(),
+                    token: None,
+                },
+            )
+            .await
+            .unwrap();
+            let lease_file = first.file().unwrap().to_owned();
+            let cfg = ProxyConfig::from_lease(&lease_file).unwrap();
+            let saved_token = cfg.token.clone();
+            // Simulate service restart: drop listener and remove socket briefly, then bring it back
+            // after 2.2s (spanning a `post_unix` reconnect sleep within the 15s acknowledge budget).
+            drop(first);
+            let _ = std::fs::remove_file(input.join(TEAM_RUN_TOOLS));
+            let dir_path = dir.path().to_owned();
+            let restarter = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let second_exec: Executor = Arc::new(|name, body| {
+                    assert_eq!(name, CHECKPOINT);
+                    Box::pin(async move { Ok(Value::Bool(body["received"] == "receipt-unix")) })
+                });
+                ToolLease::start_sandboxed(
+                    json!([]),
+                    second_exec,
+                    Sandboxed {
+                        dir: &dir_path,
+                        token: Some(saved_token),
+                    },
+                )
+                .await
+                .unwrap()
+            });
+            assert_eq!(cfg.acknowledge("receipt-unix", true).await, Some(true));
+            let _restarted = restarter.await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandboxed_call_outcome_is_cached_atomically_without_temp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(crate::hooks::TEAM_RUN_IN)).unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let execute: Executor = Arc::new(move |name, args| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"tool": name, "n": n, "args": args}))
+            })
+        });
+        let lease = ToolLease::start_sandboxed(
+            json!([{"name": "deploy"}]),
+            execute,
+            Sandboxed {
+                dir: dir.path(),
+                token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let cfg = lease.config().clone();
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let first = cfg
+            .post(
+                "/call",
+                json!({"name": "deploy", "arguments": {"env": "staging"}, "id": call_id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["result"]["n"], 1);
+
+        // Repeat with the same call ID returns cached bytes without re-invoking the executor.
+        let second = cfg
+            .post(
+                "/call",
+                json!({"name": "deploy", "arguments": {"env": "staging"}, "id": call_id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Verify `calls/` holds only `<call_id>` with complete valid JSON and no leftover `.tmp-*` files.
+        let entries: Vec<String> = std::fs::read_dir(dir.path().join("calls"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries, vec![call_id.clone()]);
+        let cached: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("calls").join(call_id)).unwrap())
+                .unwrap();
+        assert_eq!(cached, first);
     }
 }
