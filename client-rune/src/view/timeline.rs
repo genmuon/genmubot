@@ -1101,7 +1101,74 @@ pub(super) fn message_row_indexed(
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
         let row = s.message_key_at(i);
-        for (index, (part, part_key)) in reply_parts(&row, parts).enumerate() {
+        let all_parts: Vec<(&Value, String)> = reply_parts(&row, parts).collect();
+        let reply_finished =
+            m["streaming"] != true && !all_parts.iter().any(|(part, _)| part["streaming"] == true);
+        let has_tools = !m.list("run_steps").is_empty();
+        // When a finished tool-using reply begins with short progress narration parts
+        // (e.g. "Let me check that..."), fold them behind a quiet disclosure so the final answer
+        // leads cleanly while keeping cards, tables, code blocks, and search matches visible.
+        let fold_end = if reply_finished && has_tools && all_parts.len() >= 2 {
+            let max_prefix = all_parts.len() - 1;
+            let count = all_parts[..max_prefix]
+                .iter()
+                .enumerate()
+                .take_while(|(idx, (part, _))| {
+                    let src = part["text"].as_str().unwrap_or("");
+                    let trimmed = src.trim();
+                    highlighted_part != Some(*idx)
+                        && !trimmed.is_empty()
+                        && !super::markdown::has_reply_card(src, false)
+                        && !src.contains("```")
+                        && !src.contains("\n|")
+                })
+                .count();
+            if count > 0
+                && !all_parts[count..]
+                    .iter()
+                    .all(|(part, _)| part["text"].as_str().unwrap_or("").trim().is_empty())
+            {
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if fold_end > 0 {
+            let flag = format!("narration-open-{row}");
+            let open = s.edits.contains_key(&flag);
+            let label = format!("{} ({fold_end})", tr("任务过程"));
+            content = content.child(
+                super::quiet_disclosure(k, format!("narration-toggle-{row}"), label, open)
+                    .self_start()
+                    .ml(-6.0)
+                    .on_press(move |s: &mut State| {
+                        s.toggle_edit_flag(&flag);
+                    }),
+            );
+            if open {
+                for (index, (part, part_key)) in all_parts[..fold_end].iter().enumerate() {
+                    let source = part["text"].as_str().unwrap_or("");
+                    let mut words = super::markdown::reply(
+                        s,
+                        source,
+                        false,
+                        k,
+                        m["speaker"].as_str(),
+                        cat_actions,
+                        Some(part_key),
+                    )
+                    .key(part_key.clone());
+                    if highlighted_part == Some(index) {
+                        words = highlight_search_match(words, k);
+                    }
+                    content = content.child(words);
+                }
+            }
+        }
+        for (offset, (part, part_key)) in all_parts[fold_end..].iter().enumerate() {
+            let index = fold_end + offset;
             let source = part["text"].as_str().unwrap_or("");
             let streaming = part["streaming"] == true;
             let mut words = super::markdown::reply(
@@ -1111,9 +1178,9 @@ pub(super) fn message_row_indexed(
                 k,
                 m["speaker"].as_str(),
                 cat_actions,
-                Some(&part_key),
+                Some(part_key),
             )
-            .key(part_key);
+            .key(part_key.clone());
             if highlighted_part == Some(index) {
                 words = highlight_search_match(words, k);
             }

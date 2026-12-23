@@ -1628,3 +1628,64 @@ fn first_visible_bubble_gets_top_padding_after_hidden_process_rows() {
         "first visible row after hidden plan row must keep pt(26.0): padded={padded_y}, direct={direct_y}"
     );
 }
+
+#[test]
+fn finished_tool_reply_folds_leading_progress_narration_until_expanded() {
+    use serde_json::json;
+    let s = State {
+        ready: true,
+        bots: vec![json!({"id": "ads", "name": "google ads"})],
+        selected: Some("ads".into()),
+        messages: vec![json!({
+            "id": "reply:t1:0",
+            "entry": 10,
+            "role": "assistant",
+            "task_id": "t1",
+            "text": "我去拉一下数据。\n\n最终结论：一切正常。",
+            "parts": [
+                {"id": 10, "text": "我去拉一下数据。"},
+                {"id": 11, "text": "最终结论：一切正常。"}
+            ],
+            "run_steps": [
+                {"kind": "connector", "text": "google-ads", "status": "done"}
+            ]
+        })],
+        ..State::default()
+    };
+    let mut rt = Runtime::new(
+        s,
+        |s, _| message_row(s, 0, &crate::theme::kit(false), 640.0),
+        (640.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let has_text = |rt: &Runtime<State>, needle: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    };
+    assert!(has_text(&rt, "最终结论：一切正常。"));
+    assert!(
+        !has_text(&rt, "我去拉一下数据。"),
+        "leading progress narration should fold by default after completion"
+    );
+    assert!(has_text(&rt, "任务过程 (1)"));
+
+    let toggle = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("narration-toggle-"))
+        })
+        .expect("narration disclosure toggle");
+    let [x, y, w, h] = toggle.rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.1);
+    assert!(
+        has_text(&rt, "我去拉一下数据。"),
+        "clicking disclosure should expand folded progress narration"
+    );
+}

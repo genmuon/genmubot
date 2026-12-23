@@ -3930,3 +3930,56 @@ mod http_error_properties {
         }
     }
 }
+
+#[test]
+fn historical_call_mcp_tool_and_answered_connector_action_render_cleanly() {
+    let mut running = event(2, "t", "running", json!({"provider":"antigravity"}));
+    running["created_at"] = json!("2026-12-23T00:00:00Z");
+    let records = vec![
+        prompt(1, "t", "check ads"),
+        running,
+        output(
+            3,
+            "t",
+            json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use",
+                "id":"agy-1",
+                "name":"call_mcp_tool",
+                "input":{
+                    "ServerName":"genmubot",
+                    "ToolName":"connector_request",
+                    "Arguments":{"connector":"google-ads","method":"POST","path":"/v1/search"}
+                }
+            }]}}),
+        ),
+        output(
+            4,
+            "t",
+            json!({"type":"user","message":{"content":[{
+                "type":"tool_result","tool_use_id":"agy-1","is_error":false
+            }]}}),
+        ),
+        event(
+            5,
+            "t",
+            "connector_action",
+            json!({"action_id":"a1","connector":"github","method":"POST","path":"/repos/a/b"}),
+        ),
+        event(
+            6,
+            "t",
+            "connector_action_finished",
+            json!({"action_id":"a1","status":"answered"}),
+        ),
+        assistant(7, "t", "Done."),
+        event(8, "t", "completed", json!({})),
+    ];
+    let rows = dialogue(&records);
+    let plan = rows.iter().find(|row| row["role"] == "plan").unwrap();
+    let steps = plan["run_steps"].as_array().unwrap();
+    assert_eq!(steps[0]["kind"], "connector");
+    assert_eq!(steps[0]["text"], "google-ads POST /v1/search");
+    assert_eq!(steps[0]["status"], "done");
+    assert_eq!(steps[1]["kind"], "approval");
+    assert_eq!(steps[1]["status"], "done");
+}
