@@ -13,9 +13,7 @@ pub fn open_new_bot(s: &mut State) {
         ));
     }
     // NewBotDialog's name field takes the keys as the dialog opens.
-    let mut name = rune::TextEdit::new("");
-    name.focused = true;
-    s.edits.insert("new-bot-name".into(), name);
+    s.edit_mut("new-bot-name").focused = true;
 }
 
 /// The avatar's menu, hung over the avatar.

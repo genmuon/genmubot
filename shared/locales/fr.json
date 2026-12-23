@@ -3162,6 +3162,7 @@
     "这个资料目录由 Genmubot 的账号切换管理，请正常打开应用后切换账号。": "Ce dossier de profil est géré par le sélecteur de compte de Genmubot. Ouvrez l’app normalement, puis changez de compte.",
     "这个邮箱已退出登录或换了账号，请重新打开邮件。": "Cette boîte mail s’est déconnectée ou a changé de compte. Rouvrez l’e-mail.",
     "这个链接无法安全打开。": "Ce lien ne peut pas être ouvert en toute sécurité.",
+    "这个页面在 Notion 里又改过，保存会覆盖那些改动。": "Cette page a changé entre-temps dans Notion. L’enregistrement écrasera ces modifications.",
     "这个页面尚未接通。": "Cette page n’est pas encore connectée.",
     "这份文件不能在这里编辑": "Ce fichier ne peut pas être modifié ici",
     "这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。": "Ce brouillon appartient à un autre compte mail. Il ne sera envoyé depuis le compte actuel qu’après votre confirmation.",

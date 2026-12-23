@@ -633,7 +633,13 @@ pub fn close(s: &mut State) {
             }
             s.local_chats.close();
             s.new_bot_look = Default::default();
-            s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+            // A name and a purpose typed by hand are there the next time; Cancel drops them.
+            let templates = new_bot_templates(s);
+            s.edits.retain(|key, words| match key.as_str() {
+                "new-bot-name" => templates.iter().all(|(name, ..)| *name != words.text),
+                PURPOSE => templates.iter().all(|(.., purpose)| *purpose != words.text),
+                key => !key.starts_with("new-bot-"),
+            });
             s.edits.remove(super::SELECT_OPEN);
         }
         _ => {}
@@ -1595,8 +1601,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
     let name_field = input_well(s, k, "new-bot-name", "Bot 名称", "", |input| {
         input.placeholder(tr("名称"))
     })
-    .grow(1.0)
-    .disabled(locked);
+    .grow(1.0);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
     let purpose_field = col()
         .w_full()
@@ -1631,7 +1636,6 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 .placeholder(tr("例如：每天整理收件箱，提醒我回复重要的邮件"))
                 .width(None)
                 .auto_grow(3, 6)
-                .disabled(locked)
                 .on_edit(|s: &mut State| s.edits.entry(PURPOSE.to_owned()).or_default())
                 // Return is a new line in what it is for.
                 .on_key(|s: &mut State, event, _| {
@@ -1843,7 +1847,10 @@ fn new_bot(s: &State, k: &Kit) -> El {
         }),
         body,
         vec![
-            ghost_action(k, "new-bot-cancel", "取消", locked, close),
+            ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
+                s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+                close(s);
+            }),
             create,
         ],
         close,

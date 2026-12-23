@@ -157,6 +157,11 @@ pub(crate) struct WidgetState {
     pub(crate) calendar_card: calendar::Card,
     /// The Notion page whose card is open.
     pub(crate) notion: notion::Card,
+    /// Cards put away with words in them that were not sent. Opening the same pull request, page
+    /// or new form again brings them back.
+    pull_drafts: Vec<pull::Draft>,
+    calendar_drafts: Vec<calendar::Card>,
+    notion_drafts: Vec<notion::Card>,
     /// Cards folded shut, by widget and card (`fold` in [`folding`]).
     folded: HashSet<String>,
     /// Per-app (`[github, calendar, notion]`) and per-scope (`[personal, team]`) poll tracking.

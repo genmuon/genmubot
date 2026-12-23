@@ -249,6 +249,46 @@ fn bot_add_opens_only_a_menu_until_a_creation_action_is_chosen() {
 }
 
 #[test]
+fn a_new_bot_half_described_is_there_when_the_dialog_opens_again() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    let open = |rt: &mut Runtime<State>| {
+        rt.clicks(&["new-bot", "bot-add-new"]);
+        assert_eq!(rt.panel(), Some("new-bot"));
+    };
+    let words = |rt: &Runtime<State>| {
+        ["new-bot-name", "new-bot-purpose"].map(|key| {
+            rt.state
+                .edits
+                .get(key)
+                .map_or("", |edit| &edit.text)
+                .to_owned()
+        })
+    };
+    open(&mut rt);
+    commit_ime(&mut rt, "管家");
+    rt.tap_key("field-new-bot-purpose");
+    commit_ime(&mut rt, "记账");
+    key_press(&mut rt, Key::Escape);
+    assert_eq!(rt.panel(), None);
+    open(&mut rt);
+    assert_eq!(words(&rt), ["管家", "记账"]);
+    // The name takes the next words, after those that are there.
+    commit_ime(&mut rt, "二号");
+    assert_eq!(words(&rt), ["管家二号", "记账"]);
+    rt.tap_key("new-bot-cancel");
+    open(&mut rt);
+    assert_eq!(words(&rt), ["", ""]);
+    // A template only looked at leaves nothing behind.
+    rt.tap_key("new-bot-template-trigger");
+    key_press(&mut rt, Key::Down);
+    key_press(&mut rt, Key::Enter);
+    assert!(words(&rt).iter().all(|words| !words.is_empty()));
+    key_press(&mut rt, Key::Escape);
+    open(&mut rt);
+    assert_eq!(words(&rt), ["", ""]);
+}
+
+#[test]
 fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     rt.tap_key("chat-side-toggle");

@@ -64,9 +64,26 @@ struct CreateForm {
     end: TextEdit,
     place: TextEdit,
     description: TextEdit,
+    /// Its fields as the form opened.
+    began: [String; 6],
 }
 
 impl CreateForm {
+    fn fields(&self) -> [&TextEdit; 6] {
+        [
+            &self.title,
+            &self.date,
+            &self.start,
+            &self.end,
+            &self.place,
+            &self.description,
+        ]
+    }
+
+    fn touched(&self) -> bool {
+        self.all_day || self.fields().map(|field| &field.text) != self.began.each_ref()
+    }
+
     fn default_now() -> Self {
         let now = Local::now();
         let (date, start, end) = if now.hour() >= 23 {
@@ -89,7 +106,7 @@ impl CreateForm {
                 end,
             )
         };
-        Self {
+        let mut form = Self {
             title: TextEdit::new(""),
             date: TextEdit::new(date),
             all_day: false,
@@ -97,7 +114,10 @@ impl CreateForm {
             end: TextEdit::new(end),
             place: TextEdit::new(""),
             description: TextEdit::new(""),
-        }
+            began: Default::default(),
+        };
+        form.began = form.fields().map(|field| field.text.clone());
+        form
     }
 }
 
@@ -110,8 +130,17 @@ fn writing(s: &State) -> bool {
     s.connector_widgets.reading.iter().any(|path| writes(path))
 }
 
+/// Takes the card away and keeps a new event that was begun.
+fn put_away(s: &mut State) {
+    let card = std::mem::take(&mut s.connector_widgets.calendar_card);
+    if matches!(&card.mode, Mode::Create(form) if form.touched()) {
+        s.connector_widgets.calendar_drafts.push(card);
+    }
+}
+
 /// Opens an event's detail card.
 pub(crate) fn open(s: &mut State, kind: &'static str, event: &Value) {
+    put_away(s);
     s.connector_widgets.calendar_card = Card {
         kind,
         mode: Mode::Detail(event.clone()),
@@ -122,11 +151,19 @@ pub(crate) fn open(s: &mut State, kind: &'static str, event: &Value) {
 
 /// Opens the quick-create event card.
 pub(crate) fn create(s: &mut State, kind: &'static str) {
-    s.connector_widgets.calendar_card = Card {
+    put_away(s);
+    let saving = writing(s);
+    let drafts = &mut s.connector_widgets.calendar_drafts;
+    // One on its way to the calendar is not begun a second time.
+    let kept = drafts
+        .iter()
+        .position(|card| card.kind == kind && !(saving && card.sent))
+        .map(|i| drafts.remove(i));
+    s.connector_widgets.calendar_card = kept.unwrap_or_else(|| Card {
         kind,
         mode: Mode::Create(Box::new(CreateForm::default_now())),
         ..Card::default()
-    };
+    });
     crate::view::popout::show(s, CARD);
 }
 
@@ -145,15 +182,25 @@ pub(crate) fn close(s: &mut State) {
     if writing(s) {
         return;
     }
-    s.connector_widgets.calendar_card = Card::default();
+    put_away(s);
     if s.panel.as_deref() == Some(CARD) {
         s.panel = None;
     }
 }
 
+/// Closes the card and lets go of what was typed in it.
+fn discard(s: &mut State) {
+    s.connector_widgets.calendar_card.mode = Mode::Closed;
+    close(s);
+}
+
 fn send(s: &mut State, route_path: &str, body: Value, rsvp_status: Option<String>) {
     if !s.ready || writing(s) {
         return;
+    }
+    // Only one is out at a time: an answer that never came is not this one's.
+    for card in &mut s.connector_widgets.calendar_drafts {
+        card.sent = false;
     }
     let kind = s.connector_widgets.calendar_card.kind;
     let card = &mut s.connector_widgets.calendar_card;
@@ -171,10 +218,27 @@ fn send(s: &mut State, route_path: &str, body: Value, rsvp_status: Option<String
 pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let (slot, base) = super::route(path);
     let widget = ["calendar", "team-calendar"][slot];
+    let reply = reply.and_then(|value| {
+        match value["error"].as_str().filter(|msg| !msg.trim().is_empty()) {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(value),
+        }
+    });
     let card = &mut s.connector_widgets.calendar_card;
     if !card.sent {
-        if reply.is_ok() {
-            super::refresh(s, widget);
+        // A form put away since is kept only until its event is in the calendar.
+        let drafts = &mut s.connector_widgets.calendar_drafts;
+        match reply {
+            Ok(_) => {
+                drafts.retain(|card| !card.sent);
+                super::refresh(s, widget);
+            }
+            Err(error) => {
+                if let Some(card) = drafts.iter_mut().find(|card| card.sent) {
+                    card.sent = false;
+                    card.error = Some(error);
+                }
+            }
         }
         return;
     }
@@ -188,11 +252,6 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
             return;
         }
     };
-    if let Some(error) = value["error"].as_str().filter(|msg| !msg.trim().is_empty()) {
-        card.error = Some(error.to_owned());
-        card.error_is_local = false;
-        return;
-    }
     if base == RSVP {
         let next_status = value["status"].as_str().map(str::to_owned).or(pending_rsvp);
         if let (Mode::Detail(event), Some(status)) = (&mut card.mode, next_status) {
@@ -208,7 +267,7 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
         card.status_notice = Some(tr("已更新回复状态。"));
         super::refresh(s, widget);
     } else {
-        close(s);
+        discard(s);
         super::refresh(s, widget);
     }
 }
@@ -679,7 +738,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             "标题",
             "输入日程标题",
             &form.title,
-            blocked,
+            writing(s),
             |f| &mut f.title,
         ))
         .child(crate::theme::hairline(k))
@@ -689,7 +748,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             "日期",
             "YYYY-MM-DD",
             &form.date,
-            blocked,
+            writing(s),
             |f| &mut f.date,
         ))
         .child(crate::theme::hairline(k))
@@ -718,7 +777,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                         "开始时间",
                         "HH:MM",
                         &form.start,
-                        blocked,
+                        writing(s),
                         |f| &mut f.start,
                     )
                     .grow(1.0)
@@ -731,7 +790,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                         "结束时间",
                         "HH:MM",
                         &form.end,
-                        blocked,
+                        writing(s),
                         |f| &mut f.end,
                     )
                     .grow(1.0)
@@ -748,7 +807,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             "地点",
             "会议室或地点（可选）",
             &form.place,
-            blocked,
+            writing(s),
             |f| &mut f.place,
         ))
         .child(crate::theme::hairline(k))
@@ -767,7 +826,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                         .placeholder(tr("补充会议议程或备注（可选）"))
                         .width(None)
                         .auto_grow(2, 5)
-                        .disabled(blocked)
+                        .disabled(writing(s))
                         .on_edit(|s: &mut State| {
                             let card = &mut s.connector_widgets.calendar_card;
                             match &mut card.mode {
@@ -791,7 +850,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                     "calendar-create-cancel",
                     "取消",
                     writing(s),
-                    close,
+                    discard,
                 ))
                 .child(super::super::panels::small_primary(
                     k,

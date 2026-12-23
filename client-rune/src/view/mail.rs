@@ -1414,6 +1414,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let d = s.mail.compose().unwrap();
     let id = s.mail.current.clone().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    // The mailbox reads itself again now and then: the letter takes every word meanwhile.
+    let leaving = s.mail.draft_leaving;
     let mut body = body.gap(10.0).key(format!("mail-compose-{id}"));
     let account = s
         .mail
@@ -1445,7 +1447,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         );
     }
     let mut recipients = row().w_full().center_y().gap(8.0).child(
-        draft_input(s, k, &id, "to", "收件人", blocked)
+        draft_input(s, k, &id, "to", "收件人", leaving)
             .grow(1.0)
             .min_w(0.0),
     );
@@ -1469,7 +1471,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut rows = vec![field("收件人", recipients)];
     if d.show_cc {
         let mut cc = row().w_full().center_y().gap(8.0).child(
-            draft_input(s, k, &id, "cc", "抄送", blocked)
+            draft_input(s, k, &id, "cc", "抄送", leaving)
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -1494,7 +1496,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     rows.push(field(
         "邮件主题",
-        draft_input(s, k, &id, "subject", "邮件主题", blocked),
+        draft_input(s, k, &id, "subject", "邮件主题", leaving),
     ));
     body = body.child(super::grouped(k, rows).key("mail-draft-envelope"));
     let edit_id = id.clone();
@@ -1563,7 +1565,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut document = crate::view::parts::Textarea::new(&d.text)
         .label(tr("正文"))
         .placeholder(tr("正文"))
-        .disabled(blocked || keep_formatting)
+        .disabled(leaving || keep_formatting)
         .on_edit(s.edit(move |s: &mut State| {
             if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
                 &mut d.text
@@ -2364,7 +2366,6 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
     let input = TextInput::new(&b.search)
         .label(tr("搜索邮件"))
         .placeholder(tr("搜索邮件"))
-        .disabled(blocked)
         .on_edit(s.edit(move |s: &mut State| {
             &mut s
                 .mail

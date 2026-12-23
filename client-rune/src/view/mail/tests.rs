@@ -324,6 +324,11 @@ fn reply_click_cannot_turn_into_send_on_the_same_pointer_release() {
         rt.state.mail.actions.front(),
         Some(MailAction::Send { .. })
     ));
+    // On its way out it takes no more words.
+    let sent = rt.state.mail.compose().unwrap().text.text.clone();
+    click(&mut rt, "mail-draft-text-mail-1");
+    rt.ime(rune::Ime::Commit("PS".into()));
+    assert_eq!(rt.state.mail.compose().unwrap().text.text, sent);
 }
 /// The words drawn inside the element with this key.
 fn words(rt: &Runtime<State>, key: &str) -> Vec<String> {
