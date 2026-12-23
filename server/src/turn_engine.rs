@@ -888,6 +888,7 @@ pub(crate) struct TurnInput {
     notes: String,
     feedback: String,
     resume_disk: Option<memory::NoteDiskData>,
+    resumed_session: bool,
 }
 
 impl TurnInput {
@@ -903,13 +904,14 @@ impl TurnInput {
             .as_ref()
             .and_then(|_| reactions::note(c, bot, task).ok())
             .unwrap_or_default();
+        // After a compaction the session holds only the engine's summary of what it was told.
+        let resumed = resumed && !compacted_since_last_turn(c, task).unwrap_or(false);
         let mut input = Self {
             notes: String::new(),
             feedback,
             resume_disk: disk,
+            resumed_session: resumed,
         };
-        // After a compaction the session holds only the engine's summary of what it was told.
-        let resumed = resumed && !compacted_since_last_turn(c, task).unwrap_or(false);
         input.read_notes(a, c, bot, task, resumed);
         input
     }
@@ -922,6 +924,7 @@ impl TurnInput {
         task: &str,
         resumed: bool,
     ) {
+        self.resumed_session = resumed;
         let Some(disk) = &self.resume_disk else {
             return;
         };
@@ -1025,32 +1028,40 @@ impl TurnInput {
         in_room: bool,
         compact: bool,
     ) -> String {
-        let vault = if !compact && a.hooks.policy().shared(a) {
-            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥（邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要读取私密字段到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n"
+        // Static runtime hints ride once per session (and again on compaction, takeover, or
+        // untracked-CLI refresh) inside `<runtime_env>`, which `memory::compact_notes` carries
+        // across history folds so resumed turns stay clean for KV prompt-cache hits.
+        let runtime_env = if !compact && !self.resumed_session {
+            let vault = if a.hooks.policy().shared(a) {
+                "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥（邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要读取私密字段到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。"
+            } else {
+                ""
+            };
+            let env_hint = sandbox_runtime_hint().map(str::trim).unwrap_or("");
+            let agy_links = if provider == "antigravity" {
+                "引用工作目录中的文件时请直接写相对路径（如 `skills/foo.md`），不要输出 `file://` 绝对路径链接。"
+            } else {
+                ""
+            };
+            let questions = if provider == "codex" && !in_room {
+                CODEX_QUESTIONS.trim()
+            } else {
+                ""
+            };
+            let parts: Vec<&str> = [vault, env_hint, agy_links, questions]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("<runtime_env>\n{}\n</runtime_env>\n\n", parts.join("\n"))
+            }
         } else {
-            ""
-        };
-        let env_hint = if !compact {
-            sandbox_runtime_hint().unwrap_or("")
-        } else {
-            ""
-        };
-        let agy_links = if !compact && provider == "antigravity" {
-            "引用工作目录中的文件时请直接写相对路径（如 `skills/foo.md`），不要输出 `file://` 绝对路径链接。\n\n"
-        } else {
-            ""
-        };
-        // Codex's built-in question UI isn't visible here, even on a resumed thread.
-        let questions = if !compact && provider == "codex" && !in_room {
-            CODEX_QUESTIONS
-        } else {
-            ""
+            String::new()
         };
         [
-            vault,
-            env_hint,
-            agy_links,
-            questions,
+            runtime_env.as_str(),
             &self.notes,
             &self.feedback,
             handoff.unwrap_or_default(),
@@ -4093,5 +4104,63 @@ mod tests {
             summary_user.contains("请核对本周发版回归测试结果"),
             "folded Turn 1 user ask was crowded out: {summary_user}"
         );
+    }
+
+    #[test]
+    fn runtime_env_prefixes_ride_once_per_session_and_survive_compaction() {
+        let (a, _dir) = fixture_bot_with_notes();
+        let c = a.db();
+        for tid in ["t-env-1", "t-env-2", "t-env-3"] {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES(?1,'b','hi','completed',?1)",
+                [tid],
+            )
+            .unwrap();
+        }
+        let disk = || {
+            memory::NoteDiskPaths::from_conn(&a, &c, "b")
+                .unwrap()
+                .load()
+        };
+        let fresh = TurnInput::capture(&a, &c, "b", "t-env-1", Some(disk()), false)
+            .render(&a, "codex", "first", None, false, false);
+        assert!(fresh.contains("<runtime_env>\n"), "{fresh}");
+        assert!(fresh.contains(CODEX_QUESTIONS.trim()), "{fresh}");
+        assert!(fresh.contains("\n</runtime_env>\n\n"), "{fresh}");
+
+        event(&c, "t-env-1", "running", json!({})).unwrap();
+        let resumed = TurnInput::capture(&a, &c, "b", "t-env-2", Some(disk()), true)
+            .render(&a, "codex", "second", None, false, false);
+        assert!(!resumed.contains("<runtime_env>"), "{resumed}");
+        assert!(!resumed.contains(CODEX_QUESTIONS.trim()), "{resumed}");
+        assert_eq!(resumed, "second");
+
+        // Compacting older turns carries `<runtime_env>` once into the active prompt.
+        let mut history = [fresh.clone(), resumed.clone(), "third".to_owned()];
+        assert!(memory::compact_notes(history.iter_mut().rev()));
+        assert!(!history[0].contains("<runtime_env>"));
+        assert_eq!(history[2].matches("<runtime_env>\n").count(), 1);
+        assert!(history[2].contains(CODEX_QUESTIONS.trim()));
+
+        // After CLI context compaction, `<runtime_env>` is re-delivered on the next resumed turn.
+        event(&c, "t-env-2", "running", json!({})).unwrap();
+        event(
+            &c,
+            "t-env-2",
+            "output",
+            json!({"type": "item.completed", "item": {"type": "context_compaction", "id": "c"}}),
+        )
+        .unwrap();
+        let after_compact = TurnInput::capture(&a, &c, "b", "t-env-3", Some(disk()), true).render(
+            &a,
+            "antigravity",
+            "after",
+            None,
+            false,
+            false,
+        );
+        assert!(after_compact.contains("<runtime_env>\n"), "{after_compact}");
+        assert!(after_compact.contains("直接写相对路径"), "{after_compact}");
     }
 }

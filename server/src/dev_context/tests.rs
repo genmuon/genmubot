@@ -574,14 +574,11 @@ fn context_meter_names_the_model_of_the_engine_whose_usage_it_shows() {
         }
     }
     let c = a.read_db();
-    let access = crate::runner::Access::Workspace;
     for (n, turns) in threads.iter().enumerate() {
         let newest = turns.iter().rposition(|&(_, _, usage)| usage);
         let want = newest.filter(|&i| turns[i].1 == 1).map(|i| models[i]);
         let thread = format!("th{n}");
-        let context =
-            compute_thread_context(&a, &c, "b1", &thread, "Dev Bot", "", access, None, true)
-                .unwrap();
+        let context = compute_thread_context(&a, &c, "b1", &thread, "", None).unwrap();
         assert_eq!(
             (context.model.as_deref(), context.max_tokens),
             (want, want.map(|_| 200_000)),
@@ -593,8 +590,7 @@ fn context_meter_names_the_model_of_the_engine_whose_usage_it_shows() {
 /// What the ring shows for the test Bot's `thread`.
 fn ring(a: &App, thread: &str) -> u64 {
     let c = a.read_db();
-    let access = crate::runner::Access::Workspace;
-    compute_thread_context(a, &c, "b1", thread, "Dev Bot", "", access, None, true)
+    compute_thread_context(a, &c, "b1", thread, "", None)
         .unwrap()
         .used_tokens
 }
@@ -1023,7 +1019,7 @@ async fn dev_context_reports_real_breakdown_items_and_reconciles_totals() {
             .unwrap_or_else(|| panic!("missing breakdown category {key}"))
     };
     assert!(find("messages")["tokens"].as_u64().unwrap() > 100_000);
-    assert!(find("system_tools")["items"].as_array().unwrap().len() >= 5);
+    assert!(find("system_tools")["tokens"].as_u64().unwrap() > 0);
 
     let prompt_names: Vec<&str> = find("system_prompt")["items"]
         .as_array()
@@ -1049,9 +1045,9 @@ async fn dev_context_reports_real_breakdown_items_and_reconciles_totals() {
         .iter()
         .filter_map(|i| i["name"].as_str())
         .collect();
-    assert!(skill_names.contains(&"Deploy Guide"));
+    assert!(skill_names.contains(&"deploy"));
     assert!(skill_names.contains(&"code-review"));
-    assert!(!skill_names.contains(&"Disabled Skill"));
+    assert!(!skill_names.contains(&"disabled_one"));
 }
 
 struct TraceCounter {

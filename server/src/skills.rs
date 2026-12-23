@@ -776,7 +776,72 @@ pub struct ScannedSkill {
     pub stem: String,
     pub file: String,
     pub meta: SkillMetadata,
-    pub estimated_tokens: u64,
+}
+
+fn skill_meta_display(
+    meta: SkillMetadata,
+    fallback: &str,
+    allow_fm_name: bool,
+    max_chars: usize,
+) -> (String, String) {
+    let title = meta
+        .heading
+        .or(meta.fm_title)
+        .or_else(|| allow_fm_name.then_some(meta.fm_name).flatten())
+        .unwrap_or_else(|| fallback.to_owned());
+    let raw_summary = meta.fm_description.or(meta.first_prose).unwrap_or_default();
+    (title, clip_chars(&raw_summary, max_chars))
+}
+
+/// Lists local workspace skills and enabled shared skills for `GET /api/bots/{id}/skills`.
+pub(crate) fn bot_skills_list(
+    root: Option<&std::path::Path>,
+    disabled: &HashSet<String>,
+    shared_skills: Vec<(String, String)>,
+) -> Vec<Value> {
+    const BOT_SKILL_LIMIT: usize = 100;
+    const BOT_SKILL_SUMMARY_CHARS: usize = 120;
+    let mut items: Vec<Value> = root
+        .map(|dir| {
+            read_workspace_skills(dir, BOT_SKILL_LIMIT, MAX_BYTES as u64)
+                .into_iter()
+                .map(|skill| {
+                    let enabled = !disabled.contains(&skill.stem.to_ascii_lowercase());
+                    let (title, summary) =
+                        skill_meta_display(skill.meta, &skill.stem, false, BOT_SKILL_SUMMARY_CHARS);
+                    json!({
+                        "name": skill.stem,
+                        "file": format!("skills/{}", skill.file),
+                        "title": title,
+                        "summary": summary,
+                        "enabled": enabled,
+                        "shared": false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let local_names: HashSet<String> = items
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_ascii_lowercase))
+        .collect();
+    for (name, content) in shared_skills {
+        if local_names.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let meta = parse_markdown_metadata(&content);
+        let (title, summary) = skill_meta_display(meta, &name, true, BOT_SKILL_SUMMARY_CHARS);
+        items.push(json!({
+            "name": name,
+            "file": format!("shared-skills/{name}.md"),
+            "title": title,
+            "summary": summary,
+            "enabled": true,
+            "shared": true,
+        }));
+    }
+    items
 }
 
 /// Lists markdown skills under `<root>/skills/*.md` without following symlinks.
@@ -830,7 +895,6 @@ pub fn read_workspace_skills(
         out.push(ScannedSkill {
             stem: stem.to_owned(),
             file: filename.to_owned(),
-            estimated_tokens: crate::dev_context::estimate_text_tokens(&text),
             meta: parse_markdown_metadata(&text),
         });
     }
