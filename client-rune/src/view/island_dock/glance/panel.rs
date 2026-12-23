@@ -47,7 +47,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
         .gap(if narrow(s) { 4.0 } else { 6.0 })
         .child(theme::focus_ring(
             k,
-            crate::view::conversation::goes_on_typing(s, row())
+            row()
                 .key(format!("glance-open-{id}"))
                 .focusable(true)
                 .role("button")
@@ -379,7 +379,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         }
         let open = theme::focus_ring(
             k,
-            crate::view::conversation::goes_on_typing(s, row())
+            row()
                 .key(format!("glance-member-{id}"))
                 .role("button")
                 .label(b.name.clone())
@@ -433,12 +433,9 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .children(remove),
         );
     }
-    let split = crate::view::conversation::goes_on_typing(
-        s,
-        button("glance-unstack", tr("拆分书签"), k, move |s| {
-            toggle_stack(s, &first)
-        }),
-    )
+    let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
+        toggle_stack(s, &first)
+    })
     .min_w(0.)
     .shrink();
     let height = members.len() as f32 * 45.0 + 40.0 + 2.0 * inset;

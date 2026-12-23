@@ -1553,8 +1553,8 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
     }
 }
 
-/// Keys that a failure, a long chat, a second computer or a bookmark's preview brings, and what a
-/// press on another key reveals.
+/// Keys that a failure, a long chat or a second computer brings, and what a press on another key
+/// reveals.
 #[test]
 fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
     fn reply(s: &mut State, more: Value) {
@@ -1566,15 +1566,8 @@ fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
         s.messages = vec![row];
         (s.chat_side, s.chat_side_tab) = (true, crate::model::ChatSideTab::Overview);
     }
-    fn stacked(s: &mut State) {
-        fixtures::shelf_glance(s);
-        let folder = s.mail.boxes["fixture-mail"].folder.clone();
-        let target =
-            json!({"kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread"});
-        let saved = json!({"stacks": ["mail"], "links": [{"id": "link-a", "target": target}]});
-        s.island_dock.glance.restore(&saved);
-    }
-    let scenes: [(fn(&mut State), &[&str]); 10] = [
+    type Presses = (fn(&mut State), &'static [&'static str]);
+    let scenes: [Presses; 7] = [
         (
             |s| {
                 fixtures::chat(s);
@@ -1628,12 +1621,6 @@ fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
             },
             &["cat-action-1-0"],
         ),
-        (fixtures::shelf_glance, &["glance-open-fixture-mail"]),
-        (
-            stacked,
-            &["island-bookmark-fixture-mail", "glance-member-link-a"],
-        ),
-        (stacked, &["island-bookmark-fixture-mail", "glance-unstack"]),
         // Its rows are drawn again only when something in them changes.
         (
             |s| {
