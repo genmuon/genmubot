@@ -6006,6 +6006,68 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
 }
 
 #[test]
+fn connecting_moves_nothing_a_saved_start_already_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = pref_scope("owner-a", "primary-a");
+    prepare_snapshot_profile(dir.path(), &scope);
+    let mut prev = State {
+        language: genmubot_client_core::i18n::current().to_owned(),
+        boot: json!({"owner": "owner-a", "primary": "primary-a"}),
+        bots: vec![json!({"id": "alpha", "name": "Alpha"})],
+        islands: vec![json!({"id": "i1", "name": "Mail", "kind": "mail"})],
+        selected: Some("alpha".into()),
+        font_size: 17.0,
+        composer_height: Some(120.0),
+        avatars_bot: false,
+        folded_groups: ["g1".to_owned()].into_iter().collect(),
+        ..State::default()
+    };
+    prev.ui_size += crate::model::UI_SIZE_STEP;
+    prev.usage.wide = !prev.usage.wide;
+    prev.chat_side_saved.open = true;
+    prev.chat_side_saved.size[0] = 444.0;
+    prev.composer = TextEdit::new("Unsent");
+    let settings = saved(&prev);
+    genmubot_client_core::Preferences::load(Some(dir.path()))
+        .unwrap()
+        .save_snapshot(&scope, &settings)
+        .unwrap();
+    assert!(crate::snapshot::save(dir.path(), &prev, &scope));
+    forget_snapshot_language(dir.path());
+
+    let (mut state, _commands, events) = connected();
+    state.onboarding = crate::onboarding::Onboarding::desktop();
+    let bridge = state.bridge.as_mut().unwrap();
+    bridge.profile = Some(dir.path().to_path_buf());
+    bridge.session = None;
+    bridge.workbench = None;
+    bridge.preferences_loaded = false;
+    state.language = prev.language.clone();
+    restore_snapshot(&mut state, dir.path());
+    assert!(state.drafts.is_empty());
+    let mut layout = settings.clone();
+    layout["drafts"] = json!({});
+    assert_eq!(saved(&state), layout);
+    // The panel beside the chat is there from the first measured frame, not after the Bots.
+    state.popouts.width.set(Some(1600.0));
+    crate::view::remember_chat_side(&mut state);
+    assert!(state.chat_side);
+    assert_eq!(state.chat_side_width, 444.0);
+
+    events.send(Event::Connected(5)).unwrap();
+    events
+        .send(prefs_ev(5, "owner-a", "primary-a", settings.clone()))
+        .unwrap();
+    poll_once(&mut state);
+    assert!(state.snapshot_preview && state.chat_side);
+    assert_eq!(saved(&state)["drafts"]["alpha"], "Unsent");
+    let mut after = saved(&state);
+    after["drafts"] = json!({});
+    layout["chatSide"] = after["chatSide"].clone();
+    assert_eq!(after, layout);
+}
+
+#[test]
 fn cold_start_snapshot_wipes_on_scope_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let scope = pref_scope("owner-a", "primary-a");

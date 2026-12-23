@@ -994,7 +994,9 @@ fn update_notice(phase: updater::Phase, was_visible: bool) -> Option<crate::mode
 
 /// Use with `App::on_focus`; updates immediately instead of waiting for the timer.
 pub fn on_focus(state: &mut State, focused: bool, tx: &mut Tx) {
-    if !focused {
+    if focused {
+        crate::view::main_focused(state);
+    } else {
         crate::art::pointer(state, None, false);
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
