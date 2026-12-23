@@ -1486,7 +1486,7 @@ fn limit_list_with(
         };
         let mut mark = row().gap(6.0).center_y().min_w(0.0);
         if let Some(provider) = group["provider"].as_str() {
-            mark = mark.child(super::providers::brands::coin(provider, 22.0, k));
+            mark = mark.child(super::providers::brands::tile(provider, 22.0, k));
         }
         let heading = mark.child(
             text(&title)

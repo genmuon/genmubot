@@ -131,8 +131,9 @@ Every resting icon is `k.c.icon_base`; `icon_muted` and `icon_faint` are the sam
 changes colour only with its state: chosen, success, warning, danger, or on a filled key. Brand
 marks keep their own colours.
 
-A model provider's mark stands on a coin (`theme::coin`, drawn by `providers::brands::coin`): a
-round, slightly raised disc in a shallow ring, 22 in a menu or a usage row, 28 in a list and 32 on
+A model provider's mark stands on a tile (`theme::mark_tile`, drawn by `providers::brands::tile`):
+a slightly raised rounded square in a shallow rim, its corners continuous and meeting in the middle
+of each side like a phone's home screen icon, 22 in a menu or a usage row, 28 in a list and 32 on
 a setup card. Only provider marks do; every other icon keeps its own key or none. The small mark
 beside a model's name in running text stays bare.
 

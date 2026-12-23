@@ -717,10 +717,14 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     layers
 }
 
-/// The round key a model provider's mark stands on: a domed disc set in a shallow ring. The ring is
-/// sunk into the page and catches light along its lower lip; the disc rises out of it, lit from
-/// above.
-pub fn coin(k: &Kit, size: f32, mark: El) -> El {
+/// A mark tile's corner radius over its side: a continuous corner reaches 1.53 radii along each
+/// side, so at this share the corners meet in the middle of it, as on a phone's home screen icon.
+const MARK_TILE_BEND: f32 = 0.327;
+
+/// The key a model provider's mark stands on: a rounded square, slightly domed, set in a shallow
+/// rim. The rim is sunk into the page and catches light along its lower lip; the face rises out of
+/// it, lit from above.
+pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
     let ink = cast(k);
     let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
         y,
@@ -770,27 +774,31 @@ pub fn coin(k: &Kit, size: f32, mark: El) -> El {
         )
     };
     let [top, foot] = faces;
-    let disc = size - 2.0 * (size * 0.075).round().max(2.0);
-    let round = |e: El, size: f32| e.size(size, size).radius(radius::PILL);
+    let inner = size - 2.0 * (size * 0.075).round().max(2.0);
+    let shape = |e: El, size: f32| {
+        e.size(size, size)
+            .radius(size * MARK_TILE_BEND)
+            .continuous_corners()
+    };
     let dome = light
         .into_iter()
-        .fold(round(el().absolute(0.0, 0.0), disc), El::box_shadow);
+        .fold(shape(el().absolute(0.0, 0.0), inner), El::box_shadow);
     let raised = cast
         .into_iter()
-        .fold(round(el(), disc), El::box_shadow)
+        .fold(shape(el(), inner), El::box_shadow)
         .linear_gradient(std::f32::consts::PI, [(0.0, top), (1.0, foot)])
         .center()
         .child(mark)
         .child(dome);
     lip.into_iter()
         .chain(contrast_edge(k, k.c.border_base))
-        .fold(round(el(), size).fill(seat).center(), El::box_shadow)
+        .fold(shape(el(), size).fill(seat).center(), El::box_shadow)
         .child(raised)
         .a11y_hidden()
 }
 
-/// How large a mark is drawn on a coin: 12 at 22, 15 at 28, 17 at 32.
-pub fn coin_glyph(size: f32) -> f32 {
+/// How large a mark is drawn on its tile: 12 at 22, 15 at 28, 17 at 32.
+pub fn mark_tile_glyph(size: f32) -> f32 {
     (size * 0.46 + 2.0).round()
 }
 

@@ -822,7 +822,7 @@ fn subscription_marks(k: &Kit, o: &Onboarding, compact: bool) -> ChoiceDetail {
             continue;
         };
         names.push(item["name"].as_str().unwrap_or(id));
-        let mark = crate::view::panels::providers::brands::coin(id, size, k);
+        let mark = crate::view::panels::providers::brands::tile(id, size, k);
         marks = marks.child(mark.key(format!("onboarding-mark-{id}")));
     }
     ChoiceDetail {
@@ -927,10 +927,10 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     let custom_allowed = crate::capabilities::node_custom_vendors(s);
     let mark = |id: &str| {
         if id == "custom" {
-            let glyph = icon(&view::icons::GLOBE, theme::coin_glyph(22.0));
-            theme::coin(k, 22.0, glyph.color(k.c.icon_base))
+            let glyph = icon(&view::icons::GLOBE, theme::mark_tile_glyph(22.0));
+            theme::mark_tile(k, 22.0, glyph.color(k.c.icon_base))
         } else {
-            view::panels::providers::brands::coin(id, 22.0, k)
+            view::panels::providers::brands::tile(id, 22.0, k)
         }
     };
     let open = !busy && view::select_open(s, SELECT);
@@ -1169,7 +1169,7 @@ fn model_row(
         .min_h(52.0)
         .px(12.0)
         .gap(12.0)
-        .child(crate::view::panels::providers::brands::coin(&id, 32.0, k))
+        .child(crate::view::panels::providers::brands::tile(&id, 32.0, k))
         .child(labels.grow(1.0).min_w(0.0))
         .children(
             (selected && id != "opencode")

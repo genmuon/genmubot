@@ -90,9 +90,9 @@ pub fn mark(id: &str, k: &Kit) -> El {
     mark_at(id, k, 16.0)
 }
 
-/// The mark on its round key.
-pub(crate) fn coin(id: &str, size: f32, k: &Kit) -> El {
-    crate::theme::coin(k, size, mark_at(id, k, crate::theme::coin_glyph(size)))
+/// The mark on its tile.
+pub(crate) fn tile(id: &str, size: f32, k: &Kit) -> El {
+    crate::theme::mark_tile(k, size, mark_at(id, k, crate::theme::mark_tile_glyph(size)))
 }
 
 /// The same mark at `size` points.
