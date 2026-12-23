@@ -565,43 +565,45 @@ pub(in crate::view) fn fix_button(
     .key(key)
 }
 
+pub(super) fn question(s: &State, k: &Kit) -> Option<El> {
+    let (rid, bot_id, name) = s.routines.confirm_delete.clone()?;
+    let dialog = confirm_dialog::Confirm::ask(
+        k,
+        (
+            &t("删除定时任务「{0}」？", &[&name]),
+            &tr("删除后将不再按计划自动运行，无法恢复。"),
+            &tr("删除"),
+        ),
+        ("routines-delete-cancel", "routines-delete-confirm"),
+        (true, s.busy, !s.ready),
+    )
+    .build(
+        s,
+        k,
+        |s| s.routines.confirm_delete = None,
+        move |s| {
+            s.routines.confirm_delete = None;
+            s.dispatch(Action::Routine {
+                bot_id: bot_id.clone(),
+                change: RoutineChange::Delete(rid.clone()),
+            });
+        },
+    );
+    Some(super::question(
+        s,
+        "routines-delete-dialog",
+        dialog,
+        (400.0, false),
+        |s| {
+            if !s.busy {
+                s.routines.confirm_delete = None;
+            }
+        },
+    ))
+}
+
 pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let mut layer = Vec::new();
-    if let Some((rid, bot_id, name)) = s.routines.confirm_delete.clone() {
-        let title = t("删除定时任务「{0}」？", &[&name]);
-        let details = tr("删除后将不再按计划自动运行，无法恢复。");
-        let accept_rid = rid.clone();
-        let accept_bot = bot_id.clone();
-        let dialog = confirm_dialog::Confirm::ask(
-            k,
-            (&title, &details, &tr("删除")),
-            ("routines-delete-cancel", "routines-delete-confirm"),
-            (true, s.busy, !s.ready),
-        )
-        .alert(
-            s,
-            k,
-            |s| s.routines.confirm_delete = None,
-            move |s| {
-                s.routines.confirm_delete = None;
-                s.dispatch(Action::Routine {
-                    bot_id: accept_bot.clone(),
-                    change: RoutineChange::Delete(accept_rid.clone()),
-                });
-            },
-        );
-        let width = 400.0_f32.min(view[0] - 40.0);
-        let height = confirm_dialog::height(s, k, &title, &details, width);
-        layer.push(
-            super::stacked(s, k, dialog, height, view, |s| {
-                if !s.busy {
-                    s.routines.confirm_delete = None;
-                }
-            })
-            .key("routines-delete-dialog"),
-        );
-        return layer;
-    }
     if let Some(form) = &s.routines.form
         && !form.bot_locked
         && super::super::select_open(s, BOT_PICKER_KEY)
@@ -646,19 +648,16 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
 
     let mut body = col().key("routines-panel").w_full().gap(10.0);
     let Some(data) = s.panel_cache.get(PATH) else {
-        return body
-            .child(
-                text(tr("正在读取…"))
-                    .font(font(k, 13.0, 400.0))
-                    .color(k.c.text_muted),
-            )
-            .child(super::small_action(
-                k,
-                "routines-reload",
-                "重新读取",
-                !s.ready || s.busy,
-                refresh,
-            ));
+        if s.error.is_none() {
+            return body.child(crate::view::loading(k));
+        }
+        return body.child(super::small_action(
+            k,
+            "routines-reload",
+            "重新读取",
+            !s.ready || s.busy,
+            refresh,
+        ));
     };
 
     let routines: Vec<&Value> = data

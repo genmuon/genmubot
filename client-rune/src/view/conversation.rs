@@ -677,12 +677,10 @@ pub(super) fn chat(
         && optimistic_send.is_none();
     if empty_history && s.chat_loading {
         scroll = scroll.child(
-            col().grow(1.0).min_h(240.0).center().child(
-                super::parts::spinner(k, 20.0)
-                    .key("chat-loading")
-                    .role("status")
-                    .label(tr("正在读取")),
-            ),
+            col()
+                .grow(1.0)
+                .min_h(240.0)
+                .child(super::loading(k).key("chat-loading")),
         );
     } else if empty_history {
         let is_cat = bot.is_some_and(|b| b["special"] == "cat");

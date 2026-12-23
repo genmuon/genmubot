@@ -50,7 +50,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         company.overlays(s, k, &mut layer);
     }
     if page == Some("providers") {
-        layer = providers::overlays(s, k, view);
+        layer = providers::overlays(s, k);
     } else if page == Some(screen::PAGE) {
         layer = screen::overlays(s, k, view);
     } else if page == Some(routines::PAGE) {
@@ -67,7 +67,6 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         layer
     } else if s.panel.as_deref() == Some("appearance") {
         let mut layers = appearance::colour_card(s, k);
-        layers.extend(general::avatar_dialog(s, k, view));
         general::ask_select(s, k, Some(&mut layers));
         layers
     } else if s.panel.as_deref() == Some("account") {
@@ -128,32 +127,6 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                 let _ = new_bot_provider(s, k, Some(&mut layer));
             }
         }
-        if s.new_bot_look.editing() {
-            let disabled = s.busy || s.local_chats.locked();
-            let cancel = |s: &mut State| s.new_bot_look.cancel_edit();
-            layer.extend(
-                super::bot_avatar::Dialog {
-                    look: &s.new_bot_look,
-                    choices: super::bot_avatar::Choices::Full("🤖"),
-                    disabled,
-                    edit: |s| &mut s.new_bot_look,
-                    use_robot: |_| {},
-                    close: cancel,
-                    buttons: [
-                        ghost_action(k, "bot-avatar-cancel", "取消", disabled, cancel),
-                        primary(
-                            k,
-                            "new-bot-avatar-done",
-                            "确定",
-                            disabled || !s.new_bot_look.valid(),
-                            |s| s.new_bot_look.finish_edit(),
-                        ),
-                    ],
-                    error: s.error.as_deref(),
-                }
-                .build(s, k, view),
-            );
-        }
         layer
     } else {
         usage::peek(s, k)
@@ -171,6 +144,36 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             )
             .collect()
     }
+}
+
+fn new_bot_avatar(s: &State, k: &Kit) -> Option<El> {
+    if !s.new_bot_look.editing() {
+        return None;
+    }
+    let disabled = s.busy || s.local_chats.locked();
+    let cancel = |s: &mut State| s.new_bot_look.cancel_edit();
+    Some(
+        super::bot_avatar::Dialog {
+            look: &s.new_bot_look,
+            choices: super::bot_avatar::Choices::Full("🤖"),
+            disabled,
+            edit: |s| &mut s.new_bot_look,
+            use_robot: |_| {},
+            close: cancel,
+            buttons: [
+                ghost_action(k, "bot-avatar-cancel", "取消", disabled, cancel),
+                primary(
+                    k,
+                    "new-bot-avatar-done",
+                    "确定",
+                    disabled || !s.new_bot_look.valid(),
+                    |s| s.new_bot_look.finish_edit(),
+                ),
+            ],
+            error: s.error.as_deref(),
+        }
+        .in_place(s, k),
+    )
 }
 
 pub fn note(line: &str, k: &Kit) -> El {
@@ -1056,7 +1059,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         return super::room::panel(s, k);
     }
     if page == "new-bot" {
-        return new_bot(s, k);
+        return asking(new_bot(s, k), new_bot_avatar(s, k));
     }
     let mobile = width <= 760.0;
     let viewport = width / crate::theme::zoom(s);
@@ -1256,16 +1259,25 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         } else {
             body
         };
-        super::parts::dialog_scroll(
-            k,
-            col()
-                .key("settings-page-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(body),
+        let question = match page {
+            "providers" => providers::question(s, k),
+            routines::PAGE => routines::question(s, k),
+            "appearance" => general::avatar_editor(s, k),
+            _ => None,
+        };
+        asking(
+            super::parts::dialog_scroll(
+                k,
+                col()
+                    .key("settings-page-scroll")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(body),
+            ),
+            question,
         )
     }));
     // Small print at the card's lower right, under whatever the page scrolls.
@@ -1818,7 +1830,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
             ghost_action(k, "new-bot-cancel", "取消", locked, close),
             create,
         ],
-        close,
+        Some(close),
     )
 }
 
@@ -1830,7 +1842,8 @@ pub(in crate::view) fn dialog_sheet(
     title: &str,
     body: El,
     buttons: Vec<El>,
-    close: fn(&mut State),
+    // None in a page's own place: the sheet around it has the close key and says the error.
+    close: Option<fn(&mut State)>,
 ) -> El {
     let empty = buttons.is_empty();
     let footer = row()
@@ -1842,7 +1855,11 @@ pub(in crate::view) fn dialog_sheet(
         .gap(6.0)
         .center_y()
         .justify_end()
-        .fill(crate::theme::well_fill(k))
+        .fill(if close.is_some() {
+            crate::theme::well_fill(k)
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .children(buttons);
     let header = row()
         .key("settings-page-header")
@@ -1858,20 +1875,22 @@ pub(in crate::view) fn dialog_sheet(
                 .color(k.c.text_base)
                 .grow(1.0),
         )
-        .child(super::icon_button(
-            "panel-close",
-            tr("关闭面板"),
-            &super::icons::X,
-            28.0,
-            k,
-            close,
-        ));
+        .children(close.map(|close| {
+            super::icon_button(
+                "panel-close",
+                tr("关闭面板"),
+                &super::icons::X,
+                28.0,
+                k,
+                close,
+            )
+        }));
     col()
         .key(key)
         .w_full()
         .h_full()
         .child(header)
-        .children(page_alert(s, k, 12.0))
+        .children(close.and_then(|_| page_alert(s, k, 12.0)))
         .child(super::parts::dialog_scroll(
             k,
             col()
@@ -1896,6 +1915,51 @@ pub(in crate::view) fn dialog_sheet(
                 .then(|| [crate::theme::hairline(k), footer])
                 .into_iter()
                 .flatten(),
+        )
+}
+
+/// A page that asks its question, or opens its editor, in its own place rather than in a second
+/// dialog over it. The page stays underneath, unseen, so it is where it was once that closes.
+/// Always the same wrapper: the page keeps its scroll position when a question comes and goes.
+pub(in crate::view) fn asking(page: El, question: Option<El>) -> El {
+    let page = col()
+        .key("page-asking")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(page)
+        .opacity(if question.is_some() { 0.0 } else { 1.0 });
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(page)
+        .children(question)
+}
+
+/// What [`asking`] shows instead of the page: as tall as it needs, or the whole page for an
+/// editor.
+pub(in crate::view) fn question(
+    s: &State,
+    key: &'static str,
+    content: El,
+    (width, editor): (f32, bool),
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut face = col().role("dialog").w(width).max_w_full().max_h_full();
+    if editor {
+        face = face.h_full();
+    }
+    row()
+        .key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        // An editor brings its own inset.
+        .px(if editor { 0.0 } else { 14.0 })
+        .center()
+        .child(
+            face.child(content)
+                .transition(super::motion::dialog_fade(s))
+                .modal(true, close),
         )
 }
 
@@ -2079,6 +2143,14 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
                     - rune::text::measure(&hint, &[], face, None).1
             })
             .sum::<f32>();
+    }
+    if s.new_bot_look.editing() {
+        let picker = super::bot_avatar::dialog_height(
+            &s.new_bot_look,
+            width,
+            super::bot_avatar::FULL_HEIGHT,
+        );
+        height = height.max(picker);
     }
     height
 }

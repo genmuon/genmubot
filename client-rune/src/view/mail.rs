@@ -239,7 +239,7 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
                     account.child(settings(s, k))
                 }
             } else if s.mail.error.is_none() {
-                account.child(note(tr("正在读取"), k).role("status"))
+                account.child(super::loading(k))
             } else {
                 account
             };
@@ -1018,7 +1018,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
                 s.mail.refresh()
             }));
         }
-        return body.child(super::parts::spinner(k, 16.0).key("mail-loading"));
+        return body.child(super::loading(k).key("mail-loading"));
     };
     if status.address.is_none() || b.relogin {
         body = body.child(group(k).child(sign_in(s, k)));
@@ -1052,7 +1052,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
     } else if b.letter.is_some() {
         body.child(letter(s, k))
     } else if s.mail.busy {
-        body.child(super::parts::spinner(k, 16.0).key("mail-loading"))
+        body.child(super::loading(k).key("mail-loading"))
     } else if s.mail.error.is_some() {
         let retry_id = s
             .mail
@@ -2657,13 +2657,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         if s.mail.error.is_some() {
             return body;
         }
-        return body.child(
-            super::parts::spinner(k, 16.0)
-                .key("mail-loading")
-                .role("status")
-                .label(tr("正在读取邮件"))
-                .instant_changes(),
-        );
+        return body.child(super::loading(k).key("mail-loading").instant_changes());
     };
     let visible_count = if starred_only {
         page.list

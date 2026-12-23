@@ -365,13 +365,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
     }
 
     if data.is_none() {
-        content = content.child(
-            text(tr("正在加载…"))
-                .key("backup-loading")
-                .role("status")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted),
-        );
+        content = content.child(crate::view::loading(k).key("backup-loading"));
     } else if backups.is_empty() {
         content = content.child(
             text(tr("还没有工作台备份"))

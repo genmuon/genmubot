@@ -794,14 +794,14 @@ fn set_view(s: &mut State, path: &str, f: impl FnOnce(&mut table::View, &Table))
 
 pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     let Some(link) = super::document(s, path) else {
-        return loading(k);
+        return crate::view::loading(k);
     };
     let (table, built_lines, writable, peers, people, gone, error) = {
         let shared = link.shared.lock().unwrap();
         let Some(replica) = shared.replica.as_ref() else {
             return match shared.error.clone() {
                 Some(error) => col().w_full().child(notice::danger(k, error)),
-                None => loading(k),
+                None => crate::view::loading(k),
             };
         };
         let mut peers: HashMap<(String, String), Vec<(String, Color)>> = HashMap::new();
@@ -969,14 +969,6 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         grid = grid.child(menu);
     }
     grid
-}
-
-fn loading(k: &Kit) -> El {
-    col().w_full().h(120.0).center().child(
-        text(tr("正在读取"))
-            .font(font(k, 13.0, 400.0))
-            .color(k.c.text_muted),
-    )
 }
 
 fn divider(k: &Kit) -> El {

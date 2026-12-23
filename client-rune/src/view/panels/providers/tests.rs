@@ -360,20 +360,14 @@ fn vertex_sync_dialog_keeps_action_buttons_inside_bounds_with_multiline_service_
             TextEdit::new(sa_json).secure(),
         );
 
-        thread_local! {
-            static SYNC_VP: std::cell::Cell<[f32; 2]> =
-                const { std::cell::Cell::new([920.0, 720.0]) };
-        }
-        SYNC_VP.with(|vp| vp.set([w, h]));
         let mut rt = Runtime::new(
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
-                let vp = SYNC_VP.with(std::cell::Cell::get);
-                el().w_full()
-                    .h_full()
-                    .child(providers(s, &k, false))
-                    .children(overlays(s, &k, vp))
+                el().w_full().h_full().child(crate::view::panels::asking(
+                    providers(s, &k, false),
+                    question(s, &k),
+                ))
             },
             (w, h),
             Env::new(false, 1.0),
@@ -692,7 +686,7 @@ fn an_external_install_explains_removal_without_a_doomed_action() {
         TextEdit::new("on"),
     );
     let k = crate::theme::kit(false);
-    assert!(cli_confirmations(&s, &k, [920.0, 720.0]).is_empty());
+    assert!(cli_question(&s, &k).is_none());
     // A longer localized message needs to fit inside the narrow card.
     s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["uninstall_reason"] =
         reason.repeat(2).into();
@@ -791,8 +785,11 @@ fn cli_logout_and_uninstall_confirmations_dispatch_and_effort_pills_stay_single_
             let k = crate::theme::kit(false);
             el().w_full()
                 .h_full()
-                .child(providers(s, &k, false))
-                .children(overlays(s, &k, [920.0, 720.0]))
+                .child(crate::view::panels::asking(
+                    providers(s, &k, false),
+                    question(s, &k),
+                ))
+                .children(overlays(s, &k))
         },
         (920.0, 720.0),
         Env::new(false, 1.0),
@@ -835,7 +832,9 @@ fn cli_logout_and_uninstall_confirmations_dispatch_and_effort_pills_stay_single_
 
     // Clicking uninstall from the `⋯` menu opens confirmation dialog and dispatches uninstall.
     rt.update(|s, _| s.actions.clear());
-    rt.frame(0.0);
+    // The page takes clicks again from the frame after its question closed.
+    rt.frame(0.016);
+    rt.frame(0.016);
     let (mx, my) = rt.find("provider-more-trigger").unwrap();
     rt.pointer_down(mx, my);
     rt.pointer_up(mx, my);

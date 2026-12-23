@@ -3055,7 +3055,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         }
         return match &s.screen.failed {
             Some(failed) => failure(s, k, failed),
-            None => note("正在读取电脑状态…", k),
+            None => crate::view::loading(k),
         };
     }
     let page = col().w_full().gap(10.0);

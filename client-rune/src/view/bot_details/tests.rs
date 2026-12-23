@@ -2708,15 +2708,13 @@ fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access()
     select_tab(&mut s, Tab::Access);
     let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    let loading = [tr("正在读取…"), tr("加载中")];
-    assert_eq!(
+    let loading = |rt: &Runtime<State>| {
         rt.elements()
             .into_iter()
-            .filter_map(|e| e.text)
-            .filter(|text| loading.contains(text))
-            .count(),
-        1
-    );
+            .filter(|e| e.key.as_deref() == Some("reading"))
+            .count()
+    };
+    assert_eq!(loading(&rt), 1);
     rt.update(|s, _| {
         s.panel_cache.insert(
             path.clone(),
@@ -2724,12 +2722,7 @@ fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access()
         );
     });
     rt.frame(0.);
-    assert!(
-        rt.elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .all(|text| !loading.contains(&text))
-    );
+    assert_eq!(loading(&rt), 0);
     rt.update(|s, _| {
         s.panel_cache.insert(path, json!({"connectors":[]}));
         s.bot_details.reading.remove(&mail);

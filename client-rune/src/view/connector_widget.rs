@@ -1589,17 +1589,9 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             );
         } else {
             list = list.raw(
-                row()
-                    .key("github-repos-loading")
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(super::parts::spinner(k, 14.0))
-                    .child(text(tr("正在读取")).font(face).color(k.c.text_muted)),
+                super::loading(k).key("github-repos-loading"),
                 row_width,
-                32.0,
+                78.0,
             );
         }
         return Some(list);

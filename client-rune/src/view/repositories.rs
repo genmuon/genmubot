@@ -347,7 +347,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
         &tr("GitHub 仓库"),
         content,
         Vec::new(),
-        reset,
+        Some(reset),
     );
     super::menu::Menu::new(280.).raw(content, 272., 372.)
 }

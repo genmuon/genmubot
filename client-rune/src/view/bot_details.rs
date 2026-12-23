@@ -662,43 +662,19 @@ pub(super) fn showing_profile(s: &State, bot: &Value) -> bool {
     effective_tab(s, bot, is_mobile(s, 0.0)) == Some(Tab::Profile)
 }
 
-/// Confirmation layer inside the Bot settings sheet: a bottom card on narrow phones, and a
-/// centered 400pt alert card over the dimmed two-column dialog on desktop.
-fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El, mobile: bool) -> El {
-    let dialog_w = if mobile { 0.0 } else { 400.0 };
-    let Some((dialog, _)) = confirm(s, k, bot, dialog_w) else {
-        return sheet;
-    };
-    let dismiss = |s: &mut State| {
-        if !locked(s) {
-            s.bot_details.confirm = None
-        }
-    };
-    let card = crate::theme::surface(col().w_full(), s, k, 7)
-        .child(dialog.clip_rounded(crate::theme::glass_radius(s)))
-        // ConfirmDialog is locked while its action is in flight.
-        .modal(true, dismiss);
-    let holder = if mobile {
-        row()
-            .pin(Some(0.0), None, Some(0.0), Some(14.0))
-            .px(14.0)
-            .child(card)
-    } else {
-        row()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .px(20.0)
-            .child(card.w(400.0).max_w_full())
-    };
-    sheet
-        .child(crate::theme::shade(
-            el().absolute(0.0, 0.0).w_full().h_full().a11y_hidden(),
-            s,
-            k,
-        ))
-        .child(holder.transition(super::motion::dialog_fade(s)))
+/// The settings page, or what it asks or edits in its place.
+fn confirming(s: &State, k: &Kit, bot: &Value, page: El) -> El {
+    let question = confirm(s, k, bot, 400.0)
+        .map(|(dialog, _)| {
+            super::panels::question(s, "bot-question", dialog, (400.0, false), |s| {
+                // ConfirmDialog is locked while its action is in flight.
+                if !locked(s) {
+                    s.bot_details.confirm = None
+                }
+            })
+        })
+        .or_else(|| avatar_dialog(s, k).map(|dialog| dialog.in_place(s, k)));
+    super::panels::asking(page, question)
 }
 
 /// Help still supports shared-memory receipts and provider recovery without a Bot profile.
@@ -871,8 +847,13 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .child(header)
-            .child(super::parts::bare_dialog_scroll(k, content));
-        return confirming(s, k, bot, root.child(page), true);
+            .child(confirming(
+                s,
+                k,
+                bot,
+                super::parts::bare_dialog_scroll(k, content),
+            ));
+        return root.child(page);
     }
 
     let tab = tab.unwrap_or(Tab::Profile);
@@ -923,14 +904,19 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(header)
-        .child(super::parts::dialog_scroll(k, content));
+        .child(confirming(
+            s,
+            k,
+            bot,
+            super::parts::dialog_scroll(k, content),
+        ));
     let page = super::motion::settings_page(
         s,
         tab_slug(tab),
         col().grow(1.0).min_h(0.0).min_w(0.0).child(page),
         0.0,
     );
-    let sheet = row()
+    row()
         .key("bot-details")
         .w_full()
         .h_full()
@@ -938,8 +924,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .min_h(0.0)
         .child(nav)
         .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
-        .child(page);
-    confirming(s, k, bot, sheet, false)
+        .child(page)
 }
 
 fn can_make_main(bot: &Value) -> bool {
@@ -1364,21 +1349,21 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             notes::layers(s, k, bot)
         };
     }
-    avatar_dialog(s, k, view)
+    if s.panel.is_some() {
+        return Vec::new();
+    }
+    avatar_dialog(s, k).map_or_else(Vec::new, |dialog| dialog.build(s, k, view))
 }
 
-/// EditBotAvatarDialog, standing over the settings.
-fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
-    let Some(bot) = s
+/// EditBotAvatarDialog, in the settings page or over the chat's side panel.
+fn avatar_dialog<'a>(s: &'a State, k: &Kit) -> Option<super::bot_avatar::Dialog<'a>> {
+    let bot = s
         .bot_details
         .bot
         .as_deref()
-        .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))
-    else {
-        return Vec::new();
-    };
+        .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))?;
     if !s.bot_details.avatar_editing || !showing(s) {
-        return Vec::new();
+        return None;
     }
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
@@ -1404,7 +1389,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             }
         },
     );
-    super::bot_avatar::Dialog {
+    Some(super::bot_avatar::Dialog {
         look: &s.bot_details.avatar_look,
         choices: super::bot_avatar::Choices::Full(emoji),
         disabled,
@@ -1416,8 +1401,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             save,
         ],
         error: s.error.as_deref(),
-    }
-    .build(s, k, view)
+    })
 }
 
 fn avatar_changes(s: &State) -> serde_json::Map<String, Value> {

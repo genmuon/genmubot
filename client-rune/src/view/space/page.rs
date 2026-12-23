@@ -1795,17 +1795,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         .h_full()
         .min_h(0.0)
         .gap(0.0);
-    let loading = || {
-        col().w_full().grow(1.0).center().child(
-            text(tr("加载中"))
-                .font(font(k, 13.0, 400.0))
-                .color(k.c.text_muted),
-        )
-    };
     // Before the lock below: it takes it too.
     let note = changed_note(s, k, path);
     let Some(link) = super::document(s, path) else {
-        return page.child(loading());
+        return page.child(crate::view::loading(k));
     };
     let shared = link.shared.lock().unwrap();
     let mut page = page;
@@ -1828,7 +1821,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     }
     let editor = s.pages.get(path).filter(|ed| ed.base.is_some());
     let Some(r) = shared.replica.as_ref() else {
-        return page.child(loading());
+        return page.child(crate::view::loading(k));
     };
     let writable = r.writable && !shared.gone;
     // The words as this field has them, so the block typed in stays put between two syncs.

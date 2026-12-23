@@ -218,6 +218,29 @@ pub(crate) fn roll(s: &mut State, edit: fn(&mut State) -> &mut Look, use_robot: 
     use_robot(s);
 }
 
+const LUCKY: &str = "运气不错！你获得了隐藏版头像！";
+
+fn reroll(
+    s: &State,
+    k: &Kit,
+    disabled: bool,
+    edit: fn(&mut State) -> &mut Look,
+    use_robot: fn(&mut State),
+) -> El {
+    super::confirm_dialog::Confirm::ask(
+        k,
+        (&tr(LUCKY), &tr("确认要更换吗？"), &tr("更换")),
+        ("bot-avatar-reroll-cancel", "bot-avatar-reroll-confirm"),
+        (false, false, disabled),
+    )
+    .build(
+        s,
+        k,
+        move |s| edit(s).asking = false,
+        move |s| roll(s, edit, use_robot),
+    )
+}
+
 fn confirmation(
     s: &State,
     k: &Kit,
@@ -229,29 +252,14 @@ fn confirmation(
     if !look.asking {
         return None;
     }
-    let title = tr("运气不错！你获得了隐藏版头像！");
     let dialog = crate::theme::surface(el(), s, k, 7)
         .transition(super::motion::dialog_fade(s))
         .key("bot-avatar-reroll-dialog")
         .role("alertdialog")
-        .label(&title)
+        .label(tr(LUCKY))
         .w_full()
         .max_w(340.0)
-        .child(
-            super::confirm_dialog::Confirm::ask(
-                k,
-                (&title, &tr("确认要更换吗？"), &tr("更换")),
-                ("bot-avatar-reroll-cancel", "bot-avatar-reroll-confirm"),
-                (false, false, disabled),
-            )
-            .build(
-                s,
-                k,
-                move |s| edit(s).asking = false,
-                move |s| roll(s, edit, use_robot),
-            )
-            .clip_rounded(crate::theme::glass_radius(s)),
-        )
+        .child(reroll(s, k, disabled, edit, use_robot).clip_rounded(crate::theme::glass_radius(s)))
         .modal(true, move |s: &mut State| edit(s).asking = false);
     Some(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -521,30 +529,39 @@ pub(crate) struct Dialog<'a> {
 }
 
 impl Dialog<'_> {
-    pub(crate) fn build(self, s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
-        let Self {
-            look,
-            choices,
-            disabled,
-            edit,
-            use_robot,
+    /// The picker in the place of the page that opened it, and its own question in its place.
+    pub(crate) fn in_place(self, s: &State, k: &Kit) -> El {
+        let (look, disabled, edit, use_robot, close) = (
+            self.look,
+            self.disabled,
+            self.edit,
+            self.use_robot,
+            self.close,
+        );
+        let (controls, _) = self.controls(s, k, SHEET_W);
+        let picker = self.sheet(s, k, controls, None);
+        let question = look.asking.then(|| {
+            super::panels::question(
+                s,
+                "bot-avatar-reroll-dialog",
+                reroll(s, k, disabled, edit, use_robot),
+                (340.0, false),
+                move |s| edit(s).asking = false,
+            )
+        });
+        super::panels::question(
+            s,
+            "bot-avatar-editor",
+            super::panels::asking(picker, question),
+            (SHEET_W, true),
             close,
-            buttons,
-            error,
-        } = self;
-        // First-run setup picks an avatar; everywhere else changes one.
-        let title = if matches!(choices, Choices::Appearance) {
-            "选择 Bot 头像"
-        } else {
-            "更改 Bot 头像"
-        };
-        let standalone = super::popout::in_prompt(s);
-        let width = if standalone {
-            view[0]
-        } else {
-            SHEET_W.min(view[0] - 40.)
-        };
-        let (controls, height) = match choices {
+        )
+    }
+
+    fn controls(&self, s: &State, k: &Kit, width: f32) -> (El, f32) {
+        let (look, disabled, edit, use_robot) =
+            (self.look, self.disabled, self.edit, self.use_robot);
+        match self.choices {
             Choices::Full(emoji) => (
                 controls(s, k, look, emoji, disabled, edit, use_robot),
                 dialog_height(look, width, FULL_HEIGHT),
@@ -555,10 +572,51 @@ impl Dialog<'_> {
                 dialog_height(
                     look,
                     width,
-                    470.0 + if error.is_some() { 46.0 } else { 0.0 },
+                    470.0 + if self.error.is_some() { 46.0 } else { 0.0 },
                 ),
             ),
+        }
+    }
+
+    fn sheet(self, s: &State, k: &Kit, controls: El, close: Option<fn(&mut State)>) -> El {
+        // First-run setup picks an avatar; everywhere else changes one.
+        let title = if matches!(self.choices, Choices::Appearance) {
+            "选择 Bot 头像"
+        } else {
+            "更改 Bot 头像"
         };
+        let body = col()
+            .w_full()
+            .gap(10.0)
+            .pl(super::parts::SCROLL_ROOM)
+            .child(controls)
+            .children(self.error.map(|error| super::notice::danger(k, error)));
+        super::panels::dialog_sheet(
+            s,
+            k,
+            "bot-avatar-dialog",
+            &tr(title),
+            body,
+            Vec::from(self.buttons),
+            close,
+        )
+    }
+
+    pub(crate) fn build(self, s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+        let (look, disabled, edit, use_robot, close) = (
+            self.look,
+            self.disabled,
+            self.edit,
+            self.use_robot,
+            self.close,
+        );
+        let standalone = super::popout::in_prompt(s);
+        let width = if standalone {
+            view[0]
+        } else {
+            SHEET_W.min(view[0] - 40.)
+        };
+        let (controls, height) = self.controls(s, k, width);
         // Only the layout family changes the window height. Repaints, manual resizes
         // and switching between hats keep the existing native window and its width.
         let controls = if standalone && (view[1] - height).abs() > 1. {
@@ -570,21 +628,7 @@ impl Dialog<'_> {
         } else {
             controls
         };
-        let body = col()
-            .w_full()
-            .gap(10.0)
-            .pl(super::parts::SCROLL_ROOM)
-            .child(controls)
-            .children(error.map(|error| super::notice::danger(k, error)));
-        let sheet = super::panels::dialog_sheet(
-            s,
-            k,
-            "bot-avatar-dialog",
-            &tr(title),
-            body,
-            Vec::from(buttons),
-            close,
-        );
+        let sheet = self.sheet(s, k, controls, Some(close));
         let mut layers = vec![super::panels::stacked_w(
             s, k, sheet, SHEET_W, height, view, close,
         )];
