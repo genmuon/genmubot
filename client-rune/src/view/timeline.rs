@@ -2039,7 +2039,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 super::content::open_file(s, open_bot.clone(), open_id.clone(), open_name.clone())
             });
     }
-    // A long name gives way to the bubble's width and ends in an ellipsis.
+    // A long name gives way to the bubble's width in the middle, so its kind still shows.
     let mut caption = row().shrink().min_w(0.0).gap(8.0).center_y().child(
         text(&name)
             .font(font(k, 14.0, 500.0))
@@ -2048,7 +2048,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
             } else {
                 k.c.text_base
             })
-            .max_lines(1)
+            .truncate_middle()
             .shrink(),
     );
     if let Some(bytes) = file["size_bytes"].as_u64() {

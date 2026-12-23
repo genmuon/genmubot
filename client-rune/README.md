@@ -86,6 +86,14 @@ screens that differ are brought over as they are next changed.
 - A form is one card, one field to a row with a line between: the label in a column on the left,
   the control filling the rest (`view::field::field`). A row too narrow for both puts the label
   above. A form in a Bot's reply is laid out the same way.
+- The new-bot dialog has no names beside its fields: the face leads it at 112, name and purpose
+  say what they are in their own hints, and a select shows its icon and value, with its name in
+  the tooltip and for screen readers. The team Bot's is the same, and its two switches keep only
+  their names, what they do being in the tooltip. A form of other people's facts (host, port, key) keeps its
+  labels, because a filled field no longer shows its hint.
+- A file's name is cut in the middle (`truncate_middle`), so its kind still shows; other names
+  are cut at the end. An amount or a date is never cut.
+- A mark that lies over a picture, such as the pencil on a face, stands on an opaque ground.
 - A form's primary key stays lit while something is still to fill in. Pressing it goes to the
   first missed field and marks it (`view::field::ask_for`). It is disabled only when pressing it
   could not help: no permission, offline, a wrong value already marked.

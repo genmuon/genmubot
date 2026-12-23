@@ -691,7 +691,7 @@ impl Textarea {
         let body =
             col()
                 .w_full()
-                .px(10.0)
+                .px(9.0)
                 .py(8.0)
                 .child(rune::auto_grow(field, self.rows, self.max_rows));
         let mut shell = col().role("textbox").w_full().child(body);

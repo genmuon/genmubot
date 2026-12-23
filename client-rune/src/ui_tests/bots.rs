@@ -1381,7 +1381,7 @@ fn the_selection_bar_follows_its_words_as_the_chat_scrolls() {
 }
 
 /// How the new-bot dialog at text `size` misses hugging its fields: cut off, or too much room.
-fn new_bot_misfit(size: f32) -> Option<String> {
+fn new_bot_misfit(size: f32, team: bool) -> Option<String> {
     let rect = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
@@ -1392,18 +1392,23 @@ fn new_bot_misfit(size: f32) -> Option<String> {
     let mut s = state();
     s.panel = Some("new-bot".into());
     s.font_size = size;
+    if team {
+        s.ed(crate::view::panels::TEAM_BOT, "on");
+    }
     let rt = runtime(s, (1180.0, 900.0));
     let (shown, body) = (
         rect(&rt, "settings-page-scroll")[3],
         rect(&rt, "panel-body")[3],
     );
-    (body > shown || shown - body >= 24.0).then(|| format!("text {size}: {body} in {shown}"))
+    (body > shown || shown - body >= 24.0)
+        .then(|| format!("text {size}, team {team}: {body} in {shown}"))
 }
 
 #[test]
 fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
     for size in [12.0, 14.0, 17.0, 20.0] {
-        assert_eq!(new_bot_misfit(size), None);
+        assert_eq!(new_bot_misfit(size, false), None);
+        assert_eq!(new_bot_misfit(size, true), None);
     }
 }
 
@@ -1418,7 +1423,9 @@ mod localization_tests {
         for lang in ["en", "de", "fr", "es", "ru", "pt", "it"] {
             genmubot_client_core::i18n::set_language(lang);
             for size in [14.0, 20.0] {
-                misfits.extend(new_bot_misfit(size).map(|m| format!("{lang} {m}")));
+                for team in [false, true] {
+                    misfits.extend(new_bot_misfit(size, team).map(|m| format!("{lang} {m}")));
+                }
             }
         }
         genmubot_client_core::i18n::set_language("zh");
