@@ -979,10 +979,9 @@ pub(crate) fn build_gemini_contents(
                         let response = if r.is_error {
                             json!({"error": r.content})
                         } else {
-                            match serde_json::from_str::<Value>(&r.content) {
-                                Ok(Value::Object(map)) => Value::Object(map),
-                                _ => json!({"result": r.content}),
-                            }
+                            // Always text: parsing a JSON file's contents would lose its
+                            // formatting, key order and large numbers.
+                            json!({"result": r.content})
                         };
                         json!({
                             "functionResponse": {
@@ -1139,9 +1138,6 @@ pub(crate) fn legacy_contents_to_turns(contents: &[Value]) -> Result<Vec<Turn>, 
                 tool_results: Vec::new(),
             });
         }
-    }
-    if turns.is_empty() || turns.iter().any(|t| t.steps.is_empty()) {
-        return Err(NO_HISTORY.into());
     }
     Ok(turns)
 }
@@ -1665,8 +1661,8 @@ pub(crate) async fn call_gemini(
     Ok((outcome, content, secrets))
 }
 
-pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::InProcessConfig {
-    api_bridge::InProcessConfig {
+pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::BridgeConfig {
+    api_bridge::BridgeConfig {
         protocol: Protocol::Gemini,
         fallback_protocols: Vec::new(),
         gemini_vendor: Some(cli.vendor),
@@ -1698,13 +1694,12 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let config = cli_args_to_run_config(cli);
     let mut stdout = tokio::io::stdout();
-    api_bridge::execute_in_process(
+    api_bridge::execute_bridge(
         config,
         &cwd,
         &launch.prompt,
         credential,
         launch.lease_config,
-        None,
         &mut stdout,
     )
     .await

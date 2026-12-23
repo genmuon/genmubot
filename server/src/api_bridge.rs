@@ -7,9 +7,7 @@
 mod responses;
 
 use crate::bridge_extras::progress::{self, ModelCall};
-use crate::bridge_extras::{
-    classify_reqwest_error, read_response_capped, zeroize_string, ShellSandbox,
-};
+use crate::bridge_extras::{classify_reqwest_error, read_response_capped, zeroize_string};
 #[cfg(test)]
 use crate::bridge_extras::{
     is_sensitive_env_key, strip_sensitive_env, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX,
@@ -99,7 +97,7 @@ impl Protocol {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct InProcessConfig {
+pub(crate) struct BridgeConfig {
     pub(crate) protocol: Protocol,
     pub(crate) fallback_protocols: Vec<Protocol>,
     pub(crate) gemini_vendor: Option<VendorKind>,
@@ -133,8 +131,8 @@ struct Config {
     blocked_loopback_ports: Vec<u16>,
 }
 
-impl From<InProcessConfig> for Config {
-    fn from(c: InProcessConfig) -> Self {
+impl From<BridgeConfig> for Config {
+    fn from(c: BridgeConfig) -> Self {
         Self {
             protocol: c.protocol,
             fallback_protocols: c.fallback_protocols,
@@ -471,7 +469,6 @@ impl ToolContext {
             api_key,
             lease_config,
             lease,
-            None,
             0,
             None,
         )
@@ -487,7 +484,6 @@ impl ToolContext {
         api_key: String,
         lease_config: Option<ProxyConfig>,
         lease: Option<&Path>,
-        shell_sandbox: Option<ShellSandbox>,
         subagent_depth: u8,
         warn_prefix: Option<&str>,
     ) -> Self {
@@ -499,7 +495,6 @@ impl ToolContext {
             subagent_depth,
             lease_config,
             lease,
-            shell_sandbox,
             warn_prefix,
         )
         .await;
@@ -2808,7 +2803,6 @@ async fn run_spawn_subagent(
                     &prompt,
                     api_key,
                     None,
-                    None,
                     client,
                     auth_clone.clone(),
                     &mut noop,
@@ -2828,7 +2822,6 @@ async fn run_spawn_subagent(
                                 &ws,
                                 &prompt,
                                 api_key,
-                                None,
                                 None,
                                 client,
                                 auth_clone,
@@ -2874,41 +2867,31 @@ async fn resolve_http_client(base_url: &str) -> Result<Option<reqwest::Client>, 
     }
 }
 
-/// Runs the unified API/Gemini bridge directly in-process using the process-wide pooled HTTP
-/// client, avoiding subprocess fork+exec, runtime startup, and cold TLS handshakes.
-pub(crate) async fn execute_in_process<W: AsyncWrite + Unpin + Send>(
-    in_proc: InProcessConfig,
+/// Runs one unified API/Gemini turn for a bridge subcommand. Call it only from the bridge's own
+/// process: the runner's OS sandbox around that process is what hides protected paths from the
+/// file tools.
+pub(crate) async fn execute_bridge<W: AsyncWrite + Unpin + Send>(
+    run: BridgeConfig,
     workspace: &Path,
     prompt: &str,
     credential: String,
     lease_config: Option<ProxyConfig>,
-    shell_sandbox: Option<ShellSandbox>,
     out: &mut W,
 ) -> Result<(), String> {
     let mut sink = AsyncWriterSink(out);
-    execute_in_process_sink(
-        in_proc,
-        workspace,
-        prompt,
-        credential,
-        lease_config,
-        shell_sandbox,
-        &mut sink,
-    )
-    .await
+    execute_bridge_sink(run, workspace, prompt, credential, lease_config, &mut sink).await
 }
 
-pub(crate) async fn execute_in_process_sink(
-    in_proc: InProcessConfig,
+pub(crate) async fn execute_bridge_sink(
+    run: BridgeConfig,
     workspace: &Path,
     prompt: &str,
     credential: String,
     lease_config: Option<ProxyConfig>,
-    shell_sandbox: Option<ShellSandbox>,
     sink: &mut dyn EventSink,
 ) -> Result<(), String> {
     let cred = bridge_shared::SecretString(credential);
-    let mut config: Config = in_proc.into();
+    let mut config: Config = run.into();
     if config.protocol == Protocol::Gemini {
         config.model = gemini_bridge::normalize_model_id(&config.model);
         if !gemini_bridge::valid_model_id(&config.model) {
@@ -2954,7 +2937,6 @@ pub(crate) async fn execute_in_process_sink(
             cred.as_str()
         },
         lease_config,
-        shell_sandbox,
         client,
         gemini_auth,
         sink,
@@ -2996,7 +2978,6 @@ async fn execute_run<W: AsyncWrite + Unpin + Send>(
             api_key
         },
         lease_config,
-        None,
         client,
         gemini_auth,
         &mut sink,
@@ -3016,7 +2997,6 @@ fn execute_run_inner<'a>(
     prompt: &'a str,
     api_key: &'a str,
     lease_config: Option<ProxyConfig>,
-    shell_sandbox: Option<ShellSandbox>,
     client: &'a reqwest::Client,
     gemini_auth: Option<Arc<tokio::sync::Mutex<GeminiAuth>>>,
     sink: &'a mut dyn EventSink,
@@ -3051,7 +3031,6 @@ fn execute_run_inner<'a>(
             api_key.to_owned(),
             lease_config,
             config.lease.as_deref(),
-            shell_sandbox,
             subagent_depth,
             is_gemini.then_some("gemini-bridge"),
         )

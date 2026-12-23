@@ -4985,7 +4985,6 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         String::new(),
         None,
         None,
-        None,
         1,
         None,
     )

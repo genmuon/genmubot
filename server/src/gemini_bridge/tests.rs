@@ -21,13 +21,12 @@ async fn run_bridge(
     emit: &mut (dyn FnMut(&Value) -> std::io::Result<()> + Send),
 ) -> Result<(), String> {
     let mut sink = FnEventSink(emit);
-    api_bridge::execute_in_process_sink(
+    api_bridge::execute_bridge_sink(
         cli_args_to_run_config(cli),
         &workspace_root,
         &prompt,
         credential,
         lease_config,
-        None,
         &mut sink,
     )
     .await
@@ -67,7 +66,6 @@ async fn execute_builtin_tool(
         offline_commands,
         false,
         0,
-        None,
         None,
         None,
         None,
@@ -502,6 +500,38 @@ fn gemini_session_resume_supports_unified_and_legacy_disk_formats() {
     let wire = build_gemini_contents(&loaded, &[]);
     assert_eq!(wire[1]["parts"][1]["thoughtSignature"], "sig-fc");
     assert_eq!(wire[2]["parts"][0]["functionResponse"]["name"], "read_file");
+
+    // A follow-up saved just before the run stopped has no reply yet: the chat still resumes.
+    let follow_up = json!({"role": "user", "parts": [{"text": "Also check the lockfile"}]});
+    let mut stopped = legacy.as_array().unwrap().clone();
+    stopped.push(follow_up);
+    std::fs::write(dir.path().join("stopped.json"), json!(stopped).to_string()).unwrap();
+    let mut turns = loaded.clone();
+    turns.push(Turn {
+        user: "Also check the lockfile".into(),
+        attachments: Vec::new(),
+        steps: Vec::new(),
+        has_inline_attachments: false,
+    });
+    save_turn_session(Some(dir.path()), "stopped-new", &turns, MAX_HISTORY_TURNS).unwrap();
+    for id in ["stopped", "stopped-new"] {
+        let resumed = load_turn_session(Some(dir.path()), id).unwrap();
+        assert_eq!(resumed.len(), 2, "{id}");
+        assert_eq!(resumed[1].user, "Also check the lockfile", "{id}");
+        let wire = build_gemini_contents(&resumed, &[]);
+        assert_eq!(wire.last().unwrap()["role"], "model", "{id}");
+        assert_eq!(wire[wire.len() - 2]["role"], "user", "{id}");
+    }
+
+    // A JSON file reaches the model as the text on disk, not re-serialized.
+    let file =
+        "{\n  \"version\": 1.0,\n  \"error\": \"none\",\n  \"a\": 12345678901234567890123\n}";
+    let mut read = loaded.clone();
+    read[0].steps[0].tool_results[0].content = file.into();
+    assert_eq!(
+        build_gemini_contents(&read, &[])[2]["parts"][0]["functionResponse"]["response"],
+        json!({"result": file})
+    );
 
     // Oversized save fails without clobbering the previous good checkpoint.
     let good = vec![Turn {

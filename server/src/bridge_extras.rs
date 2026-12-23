@@ -25,9 +25,7 @@ pub use shell::{
     redact_bearer_and_oauth_tokens, run_shell_command, scrub_secrets, strip_sensitive_env,
     zeroize_bytes, zeroize_string, ShellCommandOutput, SENSITIVE_ENV_VARS,
 };
-pub(crate) use shell::{
-    shell_parameters, CommandReply, ShellSandbox, WorkspaceTools, SHELL_DESCRIPTION,
-};
+pub(crate) use shell::{shell_parameters, CommandReply, WorkspaceTools, SHELL_DESCRIPTION};
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
@@ -559,9 +557,10 @@ pub fn estimate_tokens_from_bytes(bytes: usize) -> u64 {
     ((bytes as u64).saturating_add(2)) / 3
 }
 
-/// Looks up the model's context window budget in tokens, falling back conservatively to 128k.
+/// Looks up the model's context window budget in tokens, falling back to 64k: an unlisted model
+/// is often a small local one, and some servers cut an oversized prompt without an error.
 pub fn model_context_budget_tokens(model: &str) -> u64 {
-    crate::usage::context_window_for_model(model).unwrap_or(128_000)
+    crate::usage::context_window_for_model(model).unwrap_or(64_000)
 }
 
 /// Detects provider HTTP 400 error bodies indicating the request exceeded the model's context window.
@@ -578,6 +577,7 @@ pub fn is_context_length_error(err_body: &str) -> bool {
         "token count exceeds",
         "exceeds the context window",
         "context window exceeded",
+        "exceed context limit",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

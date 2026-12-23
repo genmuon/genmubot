@@ -6,7 +6,7 @@ use crate::bridge_extras::progress::{self, ModelCall, Progress};
 use crate::bridge_extras::{
     self, classify_reqwest_error, finish_conversation_summary, finish_summary, remember_tool_name,
     start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes, zeroize_string,
-    CommandReply, InlineAttachment, LaunchEnvelope, ShellSandbox, SubagentTask, WorkspaceTools,
+    CommandReply, InlineAttachment, LaunchEnvelope, SubagentTask, WorkspaceTools,
     COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
     COMPACT_SUMMARY_PREFIX, NO_HISTORY,
 };
@@ -745,7 +745,6 @@ impl BridgeToolset {
         subagent_depth: u8,
         lease_config: Option<ProxyConfig>,
         lease: Option<&Path>,
-        shell_sandbox: Option<ShellSandbox>,
         warn_prefix: Option<&str>,
     ) -> Self {
         let allow_web = access != Access::ReadOnly && !offline_commands;
@@ -794,8 +793,7 @@ impl BridgeToolset {
             });
         }
 
-        let mut local = WorkspaceTools::default();
-        local.shell_sandbox = shell_sandbox;
+        let local = WorkspaceTools::default();
         Self {
             workspace,
             access,
@@ -1205,16 +1203,32 @@ pub(crate) fn load_turn_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn
     let raw: Value = bridge_extras::read_session(dir.ok_or(NO_HISTORY)?, id)?;
     if let Value::Array(contents) = raw {
         // Backward-compatible read of legacy raw Gemini `contents` session files on disk.
-        return crate::gemini_bridge::legacy_contents_to_turns(&contents);
+        return close_last_turn(crate::gemini_bridge::legacy_contents_to_turns(&contents)?);
     }
     let saved: SessionFile = serde_json::from_value(raw).map_err(|_| NO_HISTORY.to_owned())?;
-    if saved.version != 1
-        || saved.turns.is_empty()
-        || saved.turns.iter().any(|t| t.steps.is_empty())
-    {
+    if saved.version != 1 {
         return Err(NO_HISTORY.into());
     }
-    Ok(saved.turns)
+    close_last_turn(saved.turns)
+}
+
+/// A follow-up is saved before its reply, so a run that stopped in between left the last turn
+/// without a step. It gets a stand-in reply: every provider then sees alternating roles.
+fn close_last_turn(mut turns: Vec<Turn>) -> Result<Vec<Turn>, String> {
+    let last = turns.last_mut().ok_or(NO_HISTORY)?;
+    if last.steps.is_empty() {
+        last.steps.push(Step {
+            assistant: vec![ContentBlock::Text {
+                text: crate::gemini_bridge::SYNTHETIC_MODEL_BRIDGE.into(),
+                thought_signature: None,
+            }],
+            tool_results: Vec::new(),
+        });
+    }
+    if turns.iter().any(|t| t.steps.is_empty()) {
+        return Err(NO_HISTORY.into());
+    }
+    Ok(turns)
 }
 
 pub(crate) fn save_turn_session(
