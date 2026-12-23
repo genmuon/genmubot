@@ -403,6 +403,44 @@ impl Hub {
         self.mcp_with_token(self.allow_test(a), c, method, params, &token)
             .await
     }
+    /// Use the token we checked, including on a retry after a 401. A second administrator
+    /// can replace the Notion workspace while the first one still has a page open.
+    pub(crate) async fn notion_page_tool(
+        &self,
+        a: &crate::App,
+        tool: &str,
+        body: Value,
+        grant_id: Option<uuid::Uuid>,
+    ) -> Result<Value, String> {
+        let c = self.connector("notion")?;
+        let params = json!({"name":tool, "arguments":body});
+        let mut token = self.token(a, c).await?;
+        let mut retried = false;
+        loop {
+            let saved = self
+                .store
+                .get(c.vault)
+                .filter(|e| {
+                    notion_grant(e) == grant_id && e.fields.get("access_token") == Some(&token)
+                })
+                .ok_or("授权会话已经改变。")?;
+            let result = self
+                .mcp_with_token(self.allow_test(a), c, "tools/call", params.clone(), &token)
+                .await;
+            if !result
+                .as_ref()
+                .is_err_and(|error| *error == unauthorized(c))
+            {
+                return result;
+            }
+            if retried || !self.expire(c, Some(&token)) {
+                self.lost(c, &unauthorized(c), Some(&saved.fields));
+                return result;
+            }
+            token = self.token_from(a, c, Some(&token)).await?;
+            retried = true;
+        }
+    }
     async fn mcp_with_token(
         &self,
         test_mode: bool,

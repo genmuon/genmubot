@@ -394,9 +394,13 @@ fn bind_source(
             } else if let Some(destination) = carry.over {
                 match destination {
                     Drop::Place { to, side, .. } => {
-                        super::drop_unknown_replies(s);
+                        super::free_hidden_slots(s);
                         let dock = &mut s.island_dock;
-                        dock.layout.place(&id, &to, side, dock.space.get());
+                        if dock.layout.place(&id, &to, side, dock.space.get())
+                            && dock.windows.contains_key(&id)
+                        {
+                            windows::dock(s, &id);
+                        }
                     }
                     Drop::Quote { .. } => super::super::connector_widget::quote(s, &id),
                     Drop::Edit { .. } => begin_edit(s, &id),

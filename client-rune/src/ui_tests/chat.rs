@@ -3086,6 +3086,36 @@ fn a_chat_pull_link_opens_the_github_card_without_a_widget() {
 }
 
 #[test]
+fn a_new_notion_page_waits_for_the_first_workspace_reply() {
+    use crate::view::connector_widget::{answer, notion};
+    for (kind, button, list, grant) in [
+        (
+            "team-notion",
+            "notion-new-team",
+            "/team/connector-widgets/notion?q=",
+            Some("team"),
+        ),
+        ("notion", "notion-new", "/connector-widgets/notion?q=", None),
+    ] {
+        let mut s = state();
+        s.islands = vec![json!({"id":"notes","kind":kind,"name":"Notion"})];
+        let mut rt = runtime(s, (1180.0, 800.0));
+        rt.tap_key("island-bookmark-notes");
+        assert!(rt.read(list));
+        rt.tap_key(button);
+        assert_ne!(rt.panel(), Some(notion::CARD));
+
+        rt.upd(|s| answer(s, list.into(), Ok(json!({"sections":[],"grant_id":grant}))));
+        rt.tap_key(button);
+        assert_eq!(rt.panel(), Some(notion::CARD));
+        rt.upd(|s| s.connector_widgets.notion.title = Some(TextEdit::new("Draft")));
+        rt.tap_key("notion-save");
+        assert!(matches!(last_act(&rt),
+            Some(Action::ConnectorWrite(_, body)) if body["title"] == "Draft" && body["grant_id"].as_str() == grant));
+    }
+}
+
+#[test]
 fn a_notion_page_is_read_edited_made_and_deleted_in_the_app() {
     use crate::view::connector_widget::{answer, notion};
     let mut rt = open_rt((1280.0, 860.0), fixtures::notion_widget);
@@ -3269,6 +3299,38 @@ fn a_missing_team_pr_card_keeps_personal_pr_cards_available() {
 }
 
 #[test]
+fn a_team_feed_drops_only_drafts_for_repositories_that_lost_access() {
+    use crate::view::connector_widget::{answer, pull};
+    let open = |s: &mut State, repo| {
+        assert!(pull::open(s, "gh", &json!({"repo":repo,"number":1})));
+    };
+    for active in ["co/old", "co/current"] {
+        let mut s = state();
+        s.developer = true;
+        s.islands = vec![json!({"id":"gh","kind":"team-github"})];
+        for repo in ["co/old", "co/current"] {
+            open(&mut s, repo);
+            s.edits
+                .insert("pull-review-body".into(), TextEdit::new(repo));
+        }
+        open(&mut s, active);
+        let feed = "/team/project-updates";
+        s.connector_widgets.reading.insert(feed.into());
+        answer(
+            &mut s,
+            feed.into(),
+            Ok(
+                json!({"projects":[{"repo":"co/old","status":"unauthorized"},{"repo":"co/current"}]}),
+            ),
+        );
+        open(&mut s, "co/current");
+        assert_eq!(s.edit("pull-review-body").text, "co/current");
+        open(&mut s, "co/old");
+        assert!(s.edit("pull-review-body").text.is_empty());
+    }
+}
+
+#[test]
 fn a_shared_github_widget_tracks_the_grant_and_discards_in_flight_private_data() {
     use crate::view::{
         connector_widget::{answer, pull, replace_islands},
@@ -3425,6 +3487,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     s.developer = true;
     s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
     s.repositories.chosen = vec!["org/unauthorized".into()];
+    s.backend_session = Some(7);
     let mut rt = runtime(s, (1180.0, 800.0));
     assert!(rt.no("project-updates-entry"), "the sidebar key is gone");
     rt.tap_key("island-add");
@@ -3432,6 +3495,11 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     rt.tap_key("island-add-github");
     assert!(matches!(last_act(&rt),
         Some(Action::CreateConnectorIsland(kind)) if kind == "github"));
+    rt.upd(|s| {
+        let added = crate::controller::UiApply::connector_added(7, "github".into());
+        assert!(added.run(s, &mut rune::Tx::default()));
+    });
+    assert!(rt.no("island-pane-gh"), "the reply waits for the list");
     rt.upd(|s| {
         s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
         super::island_dock::sync(s);

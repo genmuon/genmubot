@@ -423,6 +423,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                     text(b.name.clone())
                         .min_w(0.0)
                         .truncate()
+                        .help_when_truncated(b.name.clone())
                         .color(k.c.text_base)
                         .font(font(k, 13.0, 500.0)),
                 )
@@ -544,7 +545,9 @@ fn visible(s: &State) -> bool {
     s.ready
         && !crate::view::popout::covers_main(s)
         && !popup_open(s)
-        && (!s.island_dock.collapsed || narrow(s))
+        && (!s.island_dock.collapsed
+            || narrow(s)
+            || current(s).is_some_and(|id| pinned_space(s, id) || pinned_usage(s, id)))
 }
 
 /// What closes with the focus inside gives it to the key that leads to the bookmarks. After the
@@ -681,7 +684,12 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
                     .map_or(top + 12.0, |r| r[1] / theme::zoom(s));
                 [rail_x, rail_y]
             });
-        let left = x + space.rail;
+        let left = if dock.collapsed { x } else { x + space.rail };
+        let bottom = if dock.collapsed {
+            (space.height - super::super::OWNER_HEIGHT - 14.).max(top)
+        } else {
+            bottom
+        };
         let w = (MAX_LABEL + LABEL_PAD * 2.).min(space.width - left - PAD);
         // Never move a row under the pointer when the final bookmark opens.
         let y = y.clamp(top, (bottom - STEP).max(top));

@@ -254,16 +254,13 @@ fn chat_tools(
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let show_side = if room && !super::coordination::viewing_history(s) {
-        false
-    } else if room {
-        !narrow || super::chat_side::has_activity(s)
-    } else {
-        can_switch
-            || !narrow
-            || super::chat_side::recent::has_cards(s, bot_id)
-            || super::chat_side::has_activity(s)
-    };
+    let drawer_content =
+        narrow && !can_switch && super::chat_side::has_activity_or_bookmarks(s, bot_id);
+    let show_side = (!room || super::coordination::viewing_history(s))
+        && (!narrow
+            || can_switch
+            || drawer_content
+            || (!room && super::chat_side::recent::has_cards(s, bot_id)));
     if show_side {
         let open = if narrow {
             s.panel.as_deref() == Some(THREAD_MENU)
@@ -288,15 +285,13 @@ fn chat_tools(
                 thread.insert(0, badge);
             }
         }
-        let label = tr(
-            if !narrow || (!can_switch && super::chat_side::has_activity(s)) {
-                "这段对话"
-            } else if can_switch {
-                "切换对话"
-            } else {
-                "近期交互"
-            },
-        );
+        let label = tr(if !narrow || drawer_content {
+            "这段对话"
+        } else if can_switch {
+            "切换对话"
+        } else {
+            "近期交互"
+        });
         // Under the pointer that opened it, a tooltip would cover the panel's title.
         let tooltip = if open {
             String::new()
@@ -485,6 +480,7 @@ fn chat_tools(
                     }
                 },
             )
+            .focus_return(format!("bot-{bot_id}"))
         })
         .child(heading_el)
         .children(tools);

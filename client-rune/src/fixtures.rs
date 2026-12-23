@@ -4098,6 +4098,39 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn mailbox_actions_fit_the_dialog_at_maximum_text_size() {
+        use crate::mail_operations::Confirmation;
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..Default::default()
+            };
+            mail_inbox(&mut s);
+            s.ui_size = 80.;
+            s.font_size = 18.;
+            s.mail.confirmation = Some(Confirmation::DiscardDraft("fixture-mail".into()));
+            let mut rt = Runtime::new(s, window, (320., 720.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [left, top, width, height] = rt.presented("mail-confirmation").expect(lang).0;
+            for key in ["mail-confirm-cancel", "mail-confirm-accept"] {
+                let [x, y, w, h] = rt.presented(key).expect(key).0;
+                assert!(
+                    x >= left
+                        && y >= top
+                        && x + w <= left + width + 1.
+                        && y + h <= top + height + 1.,
+                    "{lang} {key} [{x}, {y}, {w}, {h}] in [{left}, {top}, {width}, {height}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn the_new_mark_fits_its_bookmark_in_every_language_at_the_largest_text_scale() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {

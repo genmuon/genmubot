@@ -310,6 +310,13 @@ pub(crate) fn card_done(s: &State) -> bool {
     let Some(id) = s.mail.card.as_deref() else {
         return true;
     };
+    if !s
+        .islands
+        .iter()
+        .any(|item| item["id"] == id && item["kind"] == "mail")
+    {
+        return true;
+    }
     let Some(ui) = s.mail.ui_for(id) else {
         return true;
     };
@@ -846,6 +853,7 @@ fn assistant(s: &mut State) {
             }
             s.mail.enqueue(MailAction::ReadAssistant(scope));
         } else {
+            s.mail.question_from_header = true;
             s.mail.confirmation = Some(Confirmation::MakeBot(scope));
         }
     }
@@ -868,6 +876,7 @@ pub(super) fn delete_mailbox(state: &mut State, id: &str) {
         if unknown {
             state.mail.enqueue(MailAction::ReadStatus(scope.clone()));
         }
+        state.mail.question_from_header = super::island_dock::menu_widget(state) == Some(id);
         state.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
     }
 }
@@ -1454,7 +1463,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     if !d.show_cc {
         let cc = format!("mail-draft-cc-{id}");
         recipients = recipients.child(
-            text_link(s, "mail-show-cc", tr("抄送"), blocked, k, move |s, tx| {
+            text_link(s, "mail-show-cc", tr("抄送"), leaving, k, move |s, tx| {
                 if let Some(d) = s.mail.compose_mut() {
                     d.show_cc = true;
                     tx.focus_when_shown_in(cc.clone(), "input", false);
@@ -1481,7 +1490,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                 "mail-hide-cc",
                 "收起",
                 &super::icons::X,
-                blocked,
+                leaving,
                 k,
                 |s| {
                     if let Some(d) = s.mail.compose_mut()
@@ -1523,7 +1532,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         clip.on_press(s.tx(pick_files))
     };
     let tools = if rich_text {
-        format_bar(s, k, &d.text, blocked)
+        format_bar(s, k, &d.text, leaving)
     } else {
         row().center_y()
     };
@@ -1592,7 +1601,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             .child(note(format!("-- \n{signature}"), k).font(crate::theme::font(k, 12.0, 400.0)));
     }
     editor = editor.child(super::parts::scrollbar(k, document));
-    if d.text.focused && !blocked && !keep_formatting {
+    if d.text.focused && !leaving && !keep_formatting {
         let line = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.55));
         editor = editor.outline(1.0, 0.0, line);
     }
@@ -3013,11 +3022,11 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
         .role("button")
         .label(tip.clone())
         .help(tip)
-        .focusable(!blocked)
+        .focusable(true)
         .focus_halo(k, crate::theme::radius::SM)
         .child(glyph.a11y_hidden());
     if blocked {
-        button.disabled(true).opacity(0.45)
+        button.aria_disabled(true).opacity(0.45)
     } else {
         button.on_press(s.action(move |s: &mut State| {
             let ids = vec![id.clone()];
@@ -4105,17 +4114,21 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )))
 }
 
-fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {
-    let id = if state.mail.ui.confirmation.is_some() {
-        state.mail.current.clone()
+fn confirming_mailbox(state: &State) -> Option<&str> {
+    if state.mail.ui.confirmation.is_some() {
+        state.mail.current.as_deref()
     } else {
         state
             .mail
             .inactive_ui
             .iter()
             .find(|(_, ui)| ui.confirmation.is_some())
-            .map(|(id, _)| id.clone())
-    }?;
+            .map(|(id, _)| id.as_str())
+    }
+}
+
+fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {
+    let id = confirming_mailbox(state)?.to_owned();
     let settings = state.mail.ui_for(&id)?.settings_page;
     Some(View::new(state, Some(id), settings, fallback))
 }
@@ -4136,9 +4149,15 @@ pub(super) fn dismiss_confirm(state: &mut State) {
 
 /// Whether the open question is to delete a mailbox. It is asked in the workbench, as the dialogs
 /// of the rail are.
-pub(super) fn deleting(s: &State) -> bool {
-    confirmation(s, &MailUi::default())
-        .is_some_and(|view| matches!(view.mail.confirmation, Some(Confirmation::DeleteMailbox(_))))
+/// These two questions come from the widget, even when a letter is open elsewhere.
+pub(super) fn widget_question(s: &State) -> Option<(&str, bool)> {
+    let id = confirming_mailbox(s)?;
+    let ui = s.mail.ui_for(id)?;
+    match ui.confirmation {
+        Some(Confirmation::DeleteMailbox(_)) => Some((id, ui.question_from_header)),
+        Some(Confirmation::MakeBot(_)) if ui.question_from_header => Some((id, true)),
+        _ => None,
+    }
 }
 
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
@@ -4233,7 +4252,7 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
         );
     }
     let first_read = first_read(&s);
-    super::confirm_dialog::Confirm::body(
+    let mut layers = super::confirm_dialog::Confirm::body(
         (&title, body, &tr(action)),
         ("mail-confirm-cancel", "mail-confirm-accept"),
         (
@@ -4252,7 +4271,21 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             action_result(s, result);
         }),
         move |s: &mut State| close(s),
-    )
+    );
+    // Deleting the mailbox removes the trigger itself. The add key survives it.
+    if let Confirmation::DeleteMailbox(scope) = confirm
+        && super::popout::card_apart(state)
+        && let Some(sheet) = layers.pop()
+    {
+        let target =
+            if s.mail.question_from_header && super::island_dock::detached(state, &scope.island) {
+                super::island_dock::more_anchor(&scope.island)
+            } else {
+                "island-add".into()
+            };
+        layers.push(sheet.focus_return(target));
+    }
+    layers
 }
 
 fn chat_target(s: &State) -> Option<ChatTarget> {

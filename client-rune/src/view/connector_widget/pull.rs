@@ -454,6 +454,17 @@ fn show(s: &mut State, mut pull: Pull) {
     super::read(s);
 }
 
+/// An account or permission change must not keep a copy of the active editor.
+pub(super) fn forget(s: &mut State) {
+    for key in [REVIEW_BODY_KEY, INLINE_BODY_KEY, THREAD_REPLY_KEY] {
+        s.edits.remove(key);
+    }
+    let closed = s.connector_widgets.pull.take();
+    if s.panel.as_deref() == Some(CARD) {
+        s.panel = closed.and_then(|card| card.return_panel);
+    }
+}
+
 pub(crate) fn close(s: &mut State) {
     s.panel = put_away(s);
 }
@@ -2500,6 +2511,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pull_drafts_follow_their_repository_scope_and_number() {
+        let mut s = State::default();
+        let open = |s: &mut State, kind, number| {
+            show(s, Pull::new(kind, "org/app".into(), number, false, true))
+        };
+        open(&mut s, "github", 7);
+        s.edits
+            .insert(REVIEW_BODY_KEY.into(), rune::TextEdit::new("pending"));
+        close(&mut s);
+        open(&mut s, "team-github", 7);
+        assert!(s.edit(REVIEW_BODY_KEY).text.is_empty());
+        open(&mut s, "github", 8);
+        assert!(s.edit(REVIEW_BODY_KEY).text.is_empty());
+        open(&mut s, "github", 7);
+        assert_eq!(s.edit(REVIEW_BODY_KEY).text, "pending");
+        s.connector_widgets.pull.as_mut().unwrap().pending_write = Some(WriteKind::Review);
+        open(&mut s, "github", 8);
+        s.edits
+            .insert(REVIEW_BODY_KEY.into(), rune::TextEdit::new("different PR"));
+        wrote(
+            &mut s,
+            &write_path("github", "review"),
+            Ok(json!({"ok":true})),
+        );
+        assert_eq!(s.edit(REVIEW_BODY_KEY).text, "different PR");
+        open(&mut s, "github", 7);
+        assert!(s.edit(REVIEW_BODY_KEY).text.is_empty());
+    }
+
+    #[test]
     fn a_pr_goes_to_a_bot_of_its_own_widget_never_a_room() {
         let s = State {
             selected: Some("help".into()),
@@ -2661,6 +2702,43 @@ mod tests {
         assert!(!writes(
             "/project-updates/pull/files?repo=org%2Fapp&number=1&page=1"
         ));
+    }
+
+    #[test]
+    fn a_new_pull_write_after_reconnect_preserves_the_unconfirmed_draft() {
+        let mut s = State {
+            ready: true,
+            developer: true,
+            ..State::default()
+        };
+        let open = |s: &mut State, number| {
+            show(
+                s,
+                Pull::new("github", "org/app".into(), number, false, true),
+            )
+        };
+        let comment = |s: &mut State, text: &str| {
+            s.edits
+                .insert(REVIEW_BODY_KEY.into(), rune::TextEdit::new(text));
+            send_write(s, WriteKind::Comment, "comment", json!({"body": text}));
+        };
+        open(&mut s, 7);
+        comment(&mut s, "unconfirmed");
+        open(&mut s, 8);
+        // SessionReset abandons the first write before its reply arrives.
+        assert!(writing(&s));
+        s.connector_widgets.reading.clear();
+        comment(&mut s, "confirmed");
+        open(&mut s, 9);
+        super::super::answer(
+            &mut s,
+            write_path("github", "comment"),
+            Ok(json!({"ok":true})),
+        );
+        open(&mut s, 7);
+        assert_eq!(s.edit(REVIEW_BODY_KEY).text, "unconfirmed");
+        open(&mut s, 8);
+        assert!(s.edit(REVIEW_BODY_KEY).text.is_empty());
     }
 
     #[test]

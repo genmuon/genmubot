@@ -270,6 +270,15 @@ impl Drop for Bridge {
 pub(crate) struct UiApply(Option<crate::hooks::UiApplyFn>);
 
 impl UiApply {
+    pub(crate) fn connector_added(session: u32, kind: String) -> Self {
+        Self::for_session(session, move |s| {
+            s.connector_widgets.adding = Some(kind);
+            // The list may have arrived before this acknowledgment.
+            crate::view::island_dock::sync(s);
+            true
+        })
+    }
+
     pub(crate) fn noop() -> Self {
         Self(None)
     }
@@ -1116,6 +1125,12 @@ impl MutationJob {
                 // The ordinary bot snapshot carries the latest plan. Do not race a newer
                 // task update by copying a possibly stale action response over it.
                 Self::mutate_apply(action, |_| UiApply::noop()).surfaces_error()
+            }
+            Action::CreateConnectorIsland(kind) => {
+                Self::mutate_apply(Action::CreateConnectorIsland(kind.clone()), move |_| {
+                    UiApply::connector_added(session, kind)
+                })
+                .surfaces_error()
             }
             Action::ClearIsland(id) => {
                 let cleared_id = id.clone();
@@ -2708,6 +2723,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 if bridge.preferences_loaded {
                     value["desktopWidgets"] = current["desktopWidgets"].clone();
+                    value["shelfPreferences"] = current["shelfPreferences"].clone();
                 }
             }
             bridge.workbench = Some(workbench);
@@ -4676,6 +4692,7 @@ fn apply_snapshot(
             )
         });
     }
+    crate::view::connector_widget::changed_accounts(state, &boot, team_access_changed);
     let team_changed = state.boot["team"] != boot["team"];
     state.boot = boot;
     pictured(state);
@@ -5763,6 +5780,9 @@ fn apply_panel_default(
             }
             if path == crate::view::panels::storage::BACKUPS {
                 state.backup_error = None;
+            }
+            if path == crate::view::panels::connections::TEAM {
+                crate::view::connector_widget::catalog_changed(state, true, &value);
             }
             state.panel_cache.insert(path.to_owned(), value);
             if path == "/computers"

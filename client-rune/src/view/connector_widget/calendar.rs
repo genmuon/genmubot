@@ -19,6 +19,7 @@ pub(crate) struct Card {
     /// The widget it came from: `calendar` or `team-calendar`.
     pub(super) kind: &'static str,
     mode: Mode,
+    calendar_id: Option<String>,
     /// Fallback target if an edit callback fires after leaving `Mode::Create`.
     sink: TextEdit,
     /// Pending write sent from this card instance.
@@ -153,14 +154,18 @@ pub(crate) fn open(s: &mut State, kind: &'static str, event: &Value) {
 pub(crate) fn create(s: &mut State, kind: &'static str) {
     put_away(s);
     let saving = writing(s);
+    let calendar_id = s.connector_widgets.calendar_id[super::slot(kind)].clone();
     let drafts = &mut s.connector_widgets.calendar_drafts;
     // One on its way to the calendar is not begun a second time.
     let kept = drafts
         .iter()
-        .position(|card| card.kind == kind && !(saving && card.sent))
+        .position(|card| {
+            card.kind == kind && card.calendar_id == calendar_id && !(saving && card.sent)
+        })
         .map(|i| drafts.remove(i));
     s.connector_widgets.calendar_card = kept.unwrap_or_else(|| Card {
         kind,
+        calendar_id,
         mode: Mode::Create(Box::new(CreateForm::default_now())),
         ..Card::default()
     });
@@ -218,23 +223,20 @@ fn send(s: &mut State, route_path: &str, body: Value, rsvp_status: Option<String
 pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let (slot, base) = super::route(path);
     let widget = ["calendar", "team-calendar"][slot];
-    let reply = reply.and_then(|value| {
-        match value["error"].as_str().filter(|msg| !msg.trim().is_empty()) {
-            Some(error) => Err(error.to_owned()),
-            None => Ok(value),
-        }
-    });
     let card = &mut s.connector_widgets.calendar_card;
-    if !card.sent {
+    if !card.sent || card.kind != widget {
         // A form put away since is kept only until its event is in the calendar.
         let drafts = &mut s.connector_widgets.calendar_drafts;
         match reply {
             Ok(_) => {
-                drafts.retain(|card| !card.sent);
+                drafts.retain(|card| !card.sent || card.kind != widget);
                 super::refresh(s, widget);
             }
             Err(error) => {
-                if let Some(card) = drafts.iter_mut().find(|card| card.sent) {
+                if let Some(card) = drafts
+                    .iter_mut()
+                    .find(|card| card.sent && card.kind == widget)
+                {
                     card.sent = false;
                     card.error = Some(error);
                 }
@@ -459,15 +461,13 @@ fn build_create_payload(form: &CreateForm, calendar_id: Option<&str>) -> Result<
 }
 
 fn submit_create(s: &mut State) {
-    let (kind, payload) = {
+    let payload = {
         let card = &s.connector_widgets.calendar_card;
         let Mode::Create(form) = &card.mode else {
             return;
         };
-        let cal_id = s.connector_widgets.calendar_id[super::slot(card.kind)].as_deref();
-        (card.kind, build_create_payload(form, cal_id))
+        build_create_payload(form, card.calendar_id.as_deref())
     };
-    let _ = kind;
     match payload {
         Ok(body) => send(s, EVENTS, body, None),
         Err(error) => {
@@ -698,7 +698,10 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     let blocked = writing(s) || !s.ready;
     let empty = form.title.text.trim().is_empty();
     let idx = super::slot(s.connector_widgets.calendar_card.kind);
-    let target_calendar = s.connector_widgets.calendar_id[idx]
+    let target_calendar = s
+        .connector_widgets
+        .calendar_card
+        .calendar_id
         .as_deref()
         .filter(|id| !id.is_empty() && *id != "primary")
         .map(|cid| {
@@ -968,6 +971,63 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_calendar_save_only_updates_its_original_draft() {
+        for (reply, expected) in [
+            (Err("offline".to_owned()), "pending"),
+            (Ok(json!({"error":"offline"})), "pending"),
+            (Ok(json!({"event":{"id":"done"}})), ""),
+        ] {
+            let mut s = State {
+                ready: true,
+                ..State::default()
+            };
+            create(&mut s, "calendar");
+            let Mode::Create(form) = &mut s.connector_widgets.calendar_card.mode else {
+                panic!()
+            };
+            form.title = TextEdit::new("pending");
+            form.all_day = true;
+            submit_create(&mut s);
+            s.connector_widgets.calendar_id[0] = Some("other".into());
+            create(&mut s, "calendar");
+            super::super::answer(&mut s, EVENTS.into(), reply);
+            assert!(s.connector_widgets.calendar_card.error.is_none());
+            assert_eq!(s.panel.as_deref(), Some(CARD));
+            s.connector_widgets.calendar_id[0] = None;
+            create(&mut s, "calendar");
+            let draft = &s.connector_widgets.calendar_card;
+            assert!(matches!(&draft.mode,Mode::Create(form) if form.title.text == expected));
+            assert_eq!(draft.error.is_some(), !expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn calendar_drafts_follow_the_selected_calendar_until_cancelled() {
+        let mut s = State::default();
+        create(&mut s, "calendar");
+        let Mode::Create(f) = &mut s.connector_widgets.calendar_card.mode else {
+            panic!()
+        };
+        f.title = TextEdit::new("pending");
+        close(&mut s);
+        s.connector_widgets.calendar_id[0] = Some("work".into());
+        create(&mut s, "calendar");
+        assert!(
+            matches!(&s.connector_widgets.calendar_card.mode, Mode::Create(f) if f.title.text.is_empty())
+        );
+        s.connector_widgets.calendar_id[0] = None;
+        create(&mut s, "calendar");
+        assert!(
+            matches!(&s.connector_widgets.calendar_card.mode, Mode::Create(f) if f.title.text == "pending")
+        );
+        discard(&mut s);
+        create(&mut s, "calendar");
+        assert!(
+            matches!(&s.connector_widgets.calendar_card.mode, Mode::Create(f) if f.title.text.is_empty())
+        );
+    }
 
     #[test]
     fn calendar_write_routes_match_personal_and_team_scopes() {

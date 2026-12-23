@@ -367,9 +367,8 @@ fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
         // The menu is still open, or just closed. A real navigation wins. What a menu of the
         // rail asks leaves the card where it is.
-        let asks = key == "main"
-            && s.panel.is_none()
-            && (island_dock::dialog_size(s).is_some() || mail::deleting(s));
+        let asks = s.panel.is_none()
+            && (island_dock::dialog_size(s).is_some() || mail::widget_question(s).is_some());
         return (asks || panel(s).is_none()) && s.popouts.observed_stage == s.stage.open;
     }
     let widget = Some(key).filter(|key| *key != "main");
@@ -463,6 +462,34 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         },
         _ => None,
     }
+}
+
+/// Keep a widget's modal on its source surface while an independent card is open.
+pub(super) fn widget_questions(
+    s: &State,
+    k: &rune_kit::Kit,
+    key: Option<&str>,
+    size: [f32; 2],
+    reduced: bool,
+) -> Vec<El> {
+    if !card_apart(s) {
+        return Vec::new();
+    }
+    let owner = |id| island_dock::menu_window(s, id);
+    if let Some((id, from_header)) = mail::widget_question(s) {
+        let source = if from_header { owner(id) } else { None };
+        return if source == key {
+            mail::confirm_layer(s, k, size, reduced)
+        } else {
+            Vec::new()
+        };
+    }
+    if island_dock::menu_widget(s).and_then(owner) == key {
+        return island_dock::popup(s, k, size[0], size[1])
+            .into_iter()
+            .collect();
+    }
+    Vec::new()
 }
 
 pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
@@ -1082,6 +1109,29 @@ mod tests {
         rt.update(|s, _| setup(s));
         rt.frame(0.);
         rt
+    }
+
+    #[test]
+    fn bot_deletion_starts_on_cancel_not_on_the_file_toggle() {
+        let mut rt = runtime(|s| {
+            s.bots = vec![serde_json::json!({"id":"two","name":"Two"})];
+            crate::view::bot_menu::open(s, "two");
+            s.bot_menu.deleting = true;
+        });
+        let window = check(&mut rt, "bot-delete-cancel");
+        rt.with_window(&window, |w| {
+            w.window_focus(true);
+            w.frame(0.);
+            let focus = w.elements().into_iter().find(|e| e.focused);
+            assert_eq!(
+                focus.and_then(|e| e.key).as_deref(),
+                Some("bot-delete-cancel")
+            );
+            w.key(KeyEvent::from(Key::Text(" ".into())));
+            w.frame(0.);
+            assert!(!w.state.bot_menu.delete_files);
+        })
+        .unwrap();
     }
 
     fn native_close(rt: &mut Runtime<State>, key: &str) {
@@ -1913,6 +1963,16 @@ mod tests {
         ] {
             let mut rt = runtime(setup);
             let key = check(&mut rt, element);
+            rt.with_window(&key, |w| {
+                assert!(
+                    w.elements()
+                        .iter()
+                        .any(|e| (e.role == "dialog" || e.role == "alertdialog")
+                            && !e.label.as_deref().unwrap_or_default().is_empty()),
+                    "{element}"
+                );
+            })
+            .unwrap();
             native_close(&mut rt, &key);
             rt.frame(0.);
             assert!(rt.shared_window_keys().is_empty(), "{element}");

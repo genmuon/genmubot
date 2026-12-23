@@ -2763,6 +2763,11 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 button
             }
         };
+        if !rail && matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+            button = button.on_secondary_press(move |s, at, _| {
+                island_dock::open_menu(s, id, Some(at));
+            });
+        }
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
