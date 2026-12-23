@@ -1634,7 +1634,7 @@ pub(super) fn composer(
                     .center_y()
                     .child(
                         rune::icon(&icons::MAP, 14.0)
-                            .color(k.c.icon_base)
+                            .color(k.c.text_accent)
                             .a11y_hidden(),
                     )
                     .child(

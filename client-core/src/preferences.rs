@@ -190,7 +190,15 @@ impl Preferences {
                 }
                 valid_navigation(value)
             }
-            "look" => valid_look(value),
+            "look" => {
+                // The colour settings one theme replaced; they would void the rest.
+                if let Some(look) = value.as_object_mut() {
+                    for key in ["flowPalette", "glassColors", "glassSolid", "glassClay"] {
+                        look.remove(key);
+                    }
+                }
+                valid_look(value)
+            }
             _ => false,
         });
         Ok(Self { values, path })
@@ -794,6 +802,30 @@ mod tests {
         assert_eq!(
             loaded.navigation(&b),
             serde_json::json!({"selected":"other"})
+        );
+    }
+
+    #[test]
+    fn a_look_saved_before_themes_keeps_everything_but_its_old_colours() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".genmubot/app");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("desktop.json"),
+            serde_json::json!({"look":{
+                "flowPalette":"aurora","glassColors":["#112233"],"glassSolid":"#ffffff",
+                "glassClay":"#2f6797","downloadFolder":"/tmp/downloads","ownerBar":["market"],
+                "usageEdgeHidden":["claude"],"themeMode":"dark","glassMode":"clay","glassTint":40
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            Preferences::load(Some(home.path())).unwrap().look(),
+            serde_json::json!({
+                "downloadFolder":"/tmp/downloads","ownerBar":["market"],
+                "usageEdgeHidden":["claude"],"themeMode":"dark","glassMode":"clay","glassTint":40
+            })
         );
     }
 

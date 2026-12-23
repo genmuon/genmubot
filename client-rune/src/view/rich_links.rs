@@ -173,7 +173,7 @@ pub(crate) fn prompt(
                         },
                         13.0,
                     )
-                    .color(k.c.icon_base)
+                    .color(if copied { ink } else { k.c.icon_base })
                     .a11y_hidden(),
                 )
                 .child(text(label).font(font(k, 12.0, 400.0)).color(ink))
