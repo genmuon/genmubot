@@ -727,11 +727,14 @@ fn complete(state: &mut MailState, reply: Reply) {
             }
             // A sign-in still out in the browser says nothing about what is on screen, and what
             // stopped a mailbox from going stays in its question.
-            if !matches!(outcome, Outcome::Pending)
-                && !matches!(kind, Kind::Approval)
-                && !matches!(state.confirmation, Some(Confirmation::DeleteMailbox(_)))
-            {
-                state.error = None;
+            if !matches!(outcome, Outcome::Pending) && !matches!(kind, Kind::Approval) {
+                let ui = match &reply.scope {
+                    Some(scope) => state.ui_mut(&scope.island),
+                    None => state.current_ui_mut(),
+                };
+                if !matches!(ui.confirmation, Some(Confirmation::DeleteMailbox(_))) {
+                    ui.error = None;
+                }
             }
             apply(state, reply.scope.as_ref(), kind, outcome);
         }
@@ -1793,6 +1796,22 @@ mod tests {
         let read = reply(&state, Kind::Read, Ok(Outcome::Status(status(&state))));
         complete(&mut state, read);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn a_successful_read_clears_only_its_own_mailbox_error() {
+        let mut state = mailbox();
+        state.error = Some("First read failed".into());
+        let read = reply(&state, Kind::Read, Ok(Outcome::Status(status(&state))));
+
+        state.boxes.insert("mail-2".into(), Mailbox::default());
+        state.activate(Some("mail-2".into()));
+        state.error = Some("Second read failed".into());
+        complete(&mut state, read);
+
+        assert_eq!(state.current.as_deref(), Some("mail-2"));
+        assert_eq!(state.error.as_deref(), Some("Second read failed"));
+        assert!(state.ui_for("mail-1").unwrap().error.is_none());
     }
 
     #[test]
