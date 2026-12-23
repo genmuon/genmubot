@@ -93,6 +93,25 @@ fn a_change_of_language_reads_the_connector_widgets_again() {
 }
 
 #[test]
+fn a_key_pressed_on_an_unfinished_form_goes_to_the_missed_field_and_marks_it() {
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let marked = |rt: &Runtime<State>| {
+        let edit = &rt.state.edits["new-bot-name"];
+        edit.focused && crate::view::field::state(&rt.state, "new-bot-name", edit).invalid
+    };
+    click(&mut rt, "create-bot");
+    assert!(marked(&rt) && rt.state.actions.is_empty() && rt.state.error.is_none());
+    // The mark goes with the first letter, and the same key now creates.
+    rt.update(|s, _| s.edit_mut("new-bot-name").text = "甲".into());
+    rt.frame(0.0);
+    assert!(!marked(&rt));
+    click(&mut rt, "create-bot");
+    assert_eq!(rt.state.actions.len(), 1);
+}
+
+#[test]
 fn creating_a_bot_captures_the_selected_group_and_keeps_the_default_engine() {
     let mut s = state();
     s.panel = Some("new-bot".into());
@@ -104,7 +123,9 @@ fn creating_a_bot_captures_the_selected_group_and_keeps_the_default_engine() {
         rect(&rt, "new-bot-group-trigger"),
         rect(&rt, "new-bot-approval-select-trigger"),
     );
-    assert_eq!((group[1], group[2]), (approval[1], approval[2]));
+    // One field to a row, their controls in one column.
+    assert_eq!((group[0], group[2]), (approval[0], approval[2]));
+    assert!(approval[1] >= group[1] + group[3]);
     rt.clicks(&[
         "new-bot-group-trigger",
         "option1",

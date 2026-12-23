@@ -429,6 +429,23 @@ fn all_mail_actions_fit_when_the_window_is_narrow_and_zoomed() {
 }
 
 #[test]
+fn send_with_nobody_to_send_to_goes_to_the_recipient_line() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    s.mail.compose_mut().unwrap().to.text.clear();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-compose-send");
+    assert!(rt.state.mail.actions.is_empty());
+    let key = format!(
+        "mail-draft-to-{}",
+        rt.state.mail.current.as_deref().unwrap()
+    );
+    let to = &rt.state.mail.compose().unwrap().to;
+    let field = crate::view::field::state(&rt.state, &key, to);
+    assert!(field.focused && field.invalid);
+}
+
+#[test]
 fn draft_actions_keep_their_positions_when_the_pointer_crosses_the_row() {
     let mut s = fixture();
     s.mail.reply().unwrap();

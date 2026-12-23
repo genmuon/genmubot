@@ -2434,7 +2434,12 @@ fn add_text_field(s: &State, k: &Kit, spec: AddField<'_>, locked: bool) -> El {
         k,
         tr(spec.label),
         spec.optional,
-        crate::theme::well(k, input.build(k), value.focused).key(format!("connection-add-{key}")),
+        crate::theme::well_state(
+            k,
+            input.build(k),
+            super::super::field::state(s, key, &value),
+        )
+        .key(format!("connection-add-{key}")),
     )
 }
 
@@ -2450,6 +2455,7 @@ fn add_textarea_field(s: &State, k: &Kit, spec: AddField<'_>, rows: usize, locke
         .label(tr(spec.label))
         .placeholder(spec.placeholder)
         .rows(rows)
+        .asked(s, key)
         .disabled(locked)
         .on_edit(move |s: &mut State| {
             s.connections
@@ -2603,16 +2609,10 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
     if let Some(error) = s.connections.error.as_deref() {
         fields.push(crate::view::notice::danger(k, error));
     }
-    let (submit_label, ready) = match mode {
-        AddMode::Https => (
-            "添加",
-            available(s) && !typed_in(s, "name").is_empty() && !typed_in(s, "url").is_empty(),
-        ),
-        AddMode::Stdio => (
-            "添加",
-            available(s) && !typed_in(s, "name").is_empty() && !typed_in(s, "command").is_empty(),
-        ),
-        AddMode::Json => ("导入", available(s) && !typed_in(s, "json").is_empty()),
+    let (submit_label, needed): (_, &'static [&'static str]) = match mode {
+        AddMode::Https => ("添加", &["name", "url"]),
+        AddMode::Stdio => ("添加", &["name", "command"]),
+        AddMode::Json => ("导入", &["json"]),
     };
     form.child(crate::view::divided(k, fields).gap(4.5).instant_changes())
         .child(crate::theme::hairline(k))
@@ -2620,8 +2620,15 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
             row().w_full().justify_end().child(
                 crate::theme::Button::new(tr(submit_label))
                     .variant(ButtonVariant::Submit)
-                    .disabled(!ready)
-                    .on_press(add)
+                    .disabled(!available(s))
+                    .on_press(move |s: &mut State| {
+                        match needed.iter().find(|key| typed_in(s, key).is_empty()) {
+                            Some(key) => super::super::field::ask_for(s, key, |s| {
+                                s.connections.edits.entry((*key).to_owned()).or_default()
+                            }),
+                            None => add(s),
+                        }
+                    })
                     .build(k)
                     .key("connection-add-submit"),
             ),

@@ -781,7 +781,7 @@ pub(super) fn offline_trouble(s: &State) -> Option<String> {
 pub(super) fn composer_column(s: &State, narrow: bool, pad_left: f32) -> El {
     col()
         .w_full()
-        .max_w(CHAT_COLUMN)
+        .max_w(chat_column(s))
         .self_center()
         .pl(if narrow { 2.0 } else { pad_left })
         .pr(if narrow {
@@ -1475,37 +1475,35 @@ pub(super) fn composer(
     let diameter = key - 4.0;
     let fill = crate::theme::primary_fill(k);
     let radius = crate::theme::radius::PILL;
+    let lit = stopping || active;
     let face = row()
         .key("composer-primary-face")
         .size(diameter, diameter)
         .center()
         .radius(radius)
-        .fill(if stopping || active {
-            fill
-        } else {
-            k.c.text_base.alpha(0.09)
-        })
-        .children(allowed.then(|| {
-            rune::el()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(radius)
-                .fill(crate::theme::mix_oklab(fill, Color::WHITE, 0.08))
-                .group_opacity(0.0, 1.0)
-        }))
-        .children(
-            (!stopping && active)
-                .then(|| crate::theme::flow_band(diameter, crate::theme::action_highlight(k))),
-        )
-        .child(if asking {
-            super::parts::spinner(k, 16.0).key("quick-action-sending")
-        } else {
-            rune::icon(glyph, glyph_size).color(if stopping || active {
-                k.c.submit_icon
-            } else {
-                k.c.icon_base
-            })
-        })
-        .a11y_hidden();
+        .fill(if lit { fill } else { k.c.text_base.alpha(0.09) });
+    let face = if lit {
+        crate::theme::key_relief(face)
+    } else {
+        face
+    }
+    .children(allowed.then(|| {
+        rune::el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(radius)
+            .fill(crate::theme::mix_oklab(fill, Color::WHITE, 0.08))
+            .group_opacity(0.0, 1.0)
+    }))
+    .children(
+        (!stopping && active).then(|| crate::theme::flow_band(crate::theme::action_highlight(k))),
+    )
+    .children(lit.then(|| crate::theme::key_sunk(fill, radius)))
+    .child(if asking {
+        super::parts::spinner(k, 16.0).key("quick-action-sending")
+    } else {
+        rune::icon(glyph, glyph_size).color(if lit { k.c.submit_icon } else { k.c.icon_base })
+    })
+    .a11y_hidden();
     let primary = row()
         .key(id)
         .role("button")
@@ -1516,6 +1514,7 @@ pub(super) fn composer(
         .focusable(allowed)
         .focus_halo(k, crate::theme::radius::PILL)
         .hover_group()
+        .press_group()
         .press_scale(0.96)
         .child(face)
         .disabled(!allowed)

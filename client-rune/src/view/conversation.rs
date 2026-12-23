@@ -491,7 +491,7 @@ fn chat_tools(
         .center_y()
         .px(0.)
         .child(if help {
-            help_back(k, 36.0)
+            help_back(k, 32.0)
         } else {
             round_icon_button(
                 "back-bots",
@@ -501,7 +501,7 @@ fn chat_tools(
                     "返回 Bot 列表"
                 }),
                 &icons::ARROW_LEFT,
-                36.0,
+                32.0,
                 k,
                 move |s| {
                     s.deselect_bot();
@@ -544,7 +544,11 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
 // Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
 const PILLS_ROOM: f32 = 590.0;
 
-pub(super) const CHAT_COLUMN: f32 = 850.0;
+/// The chat's column: a reply at its widest between 20pt insets, with the owner's avatar beside it,
+/// so replies, the owner's messages and the composer share both edges.
+pub(super) fn chat_column(s: &State) -> f32 {
+    super::timeline::REPLY_WIDTH + 40.0 + super::timeline::owner_gutter(s)
+}
 
 pub(super) fn chat(
     s: &State,
@@ -632,7 +636,7 @@ pub(super) fn chat(
     let pad_left = if narrow {
         pad_right
     } else {
-        let margin = (content_width - CHAT_COLUMN).max(0.0) * 0.5;
+        let margin = (content_width - chat_column(s)).max(0.0) * 0.5;
         pad_right + (reserved - margin).max(0.0)
     };
     let mut surface = col()
@@ -780,7 +784,7 @@ pub(super) fn chat(
     } else if history_visible {
         // Use the same column and bubble insets as the virtual rows.
         s.widgets.reply_room.set(
-            (content_width.min(CHAT_COLUMN) - pad_left - pad_right - gutter)
+            (content_width.min(chat_column(s)) - pad_left - pad_right - gutter)
                 .min(super::timeline::REPLY_WIDTH)
                 - 20.0,
         );
@@ -821,7 +825,7 @@ pub(super) fn chat(
         let total_rows = next_slot;
         let key_index = std::sync::Arc::clone(&timeline_index);
         let render_index = timeline_index;
-        let proposal_width = content_width.min(CHAT_COLUMN) - pad_left - pad_right;
+        let proposal_width = content_width.min(chat_column(s)) - pad_left - pad_right;
         let mut messages = super::virtual_column();
         if s.chat_away {
             // Retain the same rows on either side. Let eager refill use most
@@ -858,7 +862,7 @@ pub(super) fn chat(
                 .role("log")
                 .label(tr("聊天记录"))
                 .w_full()
-                .max_w(CHAT_COLUMN)
+                .max_w(chat_column(s))
                 .self_center()
                 .pt(6.0)
                 .pl(pad_left)

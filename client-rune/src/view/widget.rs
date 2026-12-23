@@ -1641,18 +1641,22 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
             .absolute(0.0, 0.0)
             .on_layout(move |s: &mut State, _| themed(s, &themed_id, dark)),
     );
+    use crate::theme::RING;
     let measured_id = id.to_owned();
     let scroll = col()
         .key("widget-scroll")
-        .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .child(page)
-        .on_layout(move |s: &mut State, rect| measured(s, &measured_id, rect[2]));
-    super::parts::scrollbar(k, scroll)
+        .on_layout(move |s: &mut State, rect| measured(s, &measured_id, rect[2] - RING));
+    // Reaches out by a focused field's ring and pads it back; the scrollbar's own room is
+    // enough on the right.
+    super::parts::scrollbar(k, scroll.pl(RING).pt(RING))
+        .ml(-RING)
+        .mt(-RING)
 }
 
 /// A boxed notice in the pane: a title, lines, and its own controls under them.

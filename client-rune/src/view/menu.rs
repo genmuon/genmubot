@@ -284,6 +284,8 @@ impl<S: 'static> Menu<S> {
                     let w = detail.as_deref().map_or(w, |detail| {
                         w + 8.0 + rune::text::measure(detail, &[], small, None).0
                     });
+                    // A mark of the row's own is up to 22 wide, a glyph 16.
+                    let w = if lead.is_some() { w + 6.0 } else { w };
                     let glyphs = [
                         icon.is_some() || lead.is_some(),
                         trailing.is_some(),

@@ -99,8 +99,7 @@ impl State {
     }
 }
 
-pub(super) mod brands;
-pub(crate) use brands::mark as provider_mark;
+pub(crate) mod brands;
 pub(crate) use brands::mark_at as provider_mark_at;
 mod choices;
 mod vendor;
@@ -918,7 +917,7 @@ fn add_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         let name = tr(preset["name"].as_str().unwrap_or(id));
         list = list
             .item_tx(format!("vendor-add-{id}"), name, open(id.to_owned()))
-            .lead(brands::mark(id, k));
+            .lead(brands::tile(id, 22.0, k));
     }
     if custom {
         list = list.item_tx("vendor-add-new", tr("自定义"), open("new".into()));
@@ -1014,7 +1013,7 @@ fn list_row(
             s.edits.insert("providers-open".into(), TextEdit::new(&pid));
             tx.instant();
         })
-        .child(brands::mark_at(id, k, 20.0))
+        .child(brands::tile(id, 28.0, k))
         .child(copy)
         .child(
             rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
@@ -1039,7 +1038,7 @@ fn head(
         .min_w(116.0)
         .gap(10.0)
         .center_y()
-        .child(brands::mark_at(mark, k, 20.0))
+        .child(brands::tile(mark, 28.0, k))
         .child(
             row()
                 .grow(1.0)
@@ -1313,13 +1312,12 @@ pub fn field_with(
             edit.set_secure(secure);
             edit
         });
-    let focused = edit.focused;
-    crate::theme::well(
+    crate::theme::well_state(
         k,
         configure(if secure { input.secure() } else { input })
             .plain()
             .build(k),
-        focused,
+        crate::view::field::state(s, &element_key, &edit),
     )
     .key(element_key)
 }

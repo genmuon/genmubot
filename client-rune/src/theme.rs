@@ -582,7 +582,8 @@ pub fn ring_room(scroll: El) -> El {
     scroll.mx(-RING).my(-RING).px(RING).py(RING)
 }
 
-/// Input.css with every state: focus is --gm-focus-ring around the well; a wrong value keeps the
+/// Input.css with every state: the field being typed in is the lit one, white in light and deeper
+/// than the rest in dark, with --gm-focus-ring around it; a wrong value keeps the
 /// well, tinted with the danger surface and edged in 1pt of red, its ring red when focused;
 /// disabled is the bare well, no shadow and no hover (a disabled kit field dims its own text). The
 /// shake on turning wrong is left out: Rune's keyframe sequences only carry opacity and scale.
@@ -604,6 +605,8 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
         // A well is translucent. Mix the error tint over the opaque sheet
         // so that premultiplied channels do not turn a light field charcoal.
         field.fill(mix_srgb(neutral_25(k), k.c.danger.bg, 0.36))
+    } else if state.focused {
+        field.fill(if k.dark { SUNKEN_DARK } else { Color::WHITE })
     } else {
         field.fill(well_fill(k))
     }
@@ -717,6 +720,91 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     layers
 }
 
+/// A mark tile's corner radius over its side: a continuous corner reaches 1.53 radii along each
+/// side, so at this share the corners meet in the middle of it, as on a phone's home screen icon.
+const MARK_TILE_BEND: f32 = 0.327;
+
+/// The key a model provider's mark or an answer's number stands on: a rounded square, slightly domed, set in a shallow
+/// rim. The rim is sunk into the page and catches light along its lower lip; the face rises out of
+/// it, lit from above.
+pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
+    let ink = cast(k);
+    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
+        y,
+        blur,
+        spread,
+        color,
+        inset,
+        ..Default::default()
+    };
+    let face = face_fill(k).alpha(1.0);
+    let (seat, faces, lip, cast, light) = if k.dark {
+        (
+            Color::BLACK.alpha(0.30),
+            [
+                mix_srgb(face, Color::WHITE, 0.15),
+                mix_srgb(face, Color::BLACK, 0.12),
+            ],
+            [
+                sh(1.0, 1.5, 0.0, Color::BLACK.alpha(0.40), true),
+                sh(0.75, 0.0, 0.0, Color::WHITE.alpha(0.12), false),
+            ],
+            [
+                sh(0.0, 0.0, 0.5, Color::BLACK.alpha(0.45), false),
+                sh(1.5, 2.5, 0.0, Color::BLACK.alpha(0.50), false),
+            ],
+            [
+                sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.20), true),
+                sh(-1.0, 1.0, 0.0, Color::BLACK.alpha(0.28), true),
+            ],
+        )
+    } else {
+        (
+            ink.alpha(0.055),
+            [Color::WHITE, mix_srgb(face, ink, 0.07)],
+            [
+                sh(0.75, 1.5, 0.0, ink.alpha(0.14), true),
+                sh(0.75, 0.0, 0.0, Color::WHITE.alpha(0.90), false),
+            ],
+            [
+                sh(0.0, 0.0, 0.5, ink.alpha(0.12), false),
+                sh(1.5, 2.5, 0.0, ink.alpha(0.20), false),
+            ],
+            [
+                sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.55), true),
+                sh(-1.0, 1.5, 0.0, ink.alpha(0.12), true),
+            ],
+        )
+    };
+    let [top, foot] = faces;
+    let inner = size - 2.0 * (size * 0.075).round().max(2.0);
+    let shape = |e: El, size: f32| {
+        e.size(size, size)
+            .radius(size * MARK_TILE_BEND)
+            .continuous_corners()
+    };
+    let dome = light
+        .into_iter()
+        .fold(shape(el().absolute(0.0, 0.0), inner), El::box_shadow);
+    let raised = cast
+        .into_iter()
+        .fold(shape(el(), inner), El::box_shadow)
+        .linear_gradient(std::f32::consts::PI, [(0.0, top), (1.0, foot)])
+        .center()
+        .child(mark)
+        .child(dome);
+    lip.into_iter()
+        .chain(contrast_edge(k, k.c.border_base))
+        .fold(shape(el(), size).fill(seat).center(), El::box_shadow)
+        .child(raised)
+        .a11y_hidden()
+}
+
+/// How large a mark is drawn on its tile: 12 at 22, 15 at 28, 17 at 32.
+pub fn mark_tile_glyph(size: f32) -> f32 {
+    (size * 0.46 + 2.0).round()
+}
+
 const DANGER_GHOST_FILL: f32 = 0.12;
 const DANGER_GHOST_HOVER: f32 = 0.16;
 
@@ -752,6 +840,107 @@ pub fn well_shade(k: &Kit) -> rune::Shadow {
         inset: true,
         ..Default::default()
     })
+}
+
+/// The floor of a switch's or slider's track in dark: below the card, where `well_fill` is above.
+const SUNKEN_DARK: Color = Color {
+    a: 0.3,
+    ..Color::BLACK
+};
+
+/// A groove something slides or fills along: a well whose lower lip catches the light.
+pub(crate) fn groove(k: &Kit, e: El) -> El {
+    e.fill(if k.dark && !is_clay(k) {
+        SUNKEN_DARK
+    } else {
+        well_fill(k)
+    })
+    .box_shadow(well_shade(k))
+    .box_shadow(lower_lip(if k.dark { 0.1 } else { 0.7 }))
+}
+
+fn lower_lip(light: f32) -> rune::Shadow {
+    rune::Shadow {
+        y: -0.75,
+        color: Color::WHITE.alpha(light),
+        inset: true,
+        ..Default::default()
+    }
+}
+
+/// The filled part of a groove: a rounded rod of the tone, lit from above.
+pub(crate) fn groove_fill(e: El, tone: Color) -> El {
+    let sh = |y: f32, blur: f32, color: Color| rune::Shadow {
+        y,
+        blur,
+        color,
+        inset: true,
+        ..Default::default()
+    };
+    e.fill(tone)
+        .box_shadow(sh(1.0, 0.5, Color::WHITE.alpha(0.36)))
+        .box_shadow(sh(-1.0, 1.0, Color::BLACK.alpha(0.2)))
+}
+
+/// The key that slides, on a switch or a slider: raised, its face falling away towards the foot.
+pub(crate) fn knob(k: &Kit, face: Color) -> El {
+    raise(k, el())
+        .fill(face)
+        .box_shadow(rune::Shadow {
+            y: -3.0,
+            blur: 5.0,
+            color: Color::BLACK.alpha(0.2),
+            inset: true,
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            spread: 0.5,
+            color: cast(k).alpha(0.14),
+            ..Default::default()
+        })
+}
+
+/// A form's main key stands off its surface: lit along the top, shaded at the foot. Only a solid
+/// fill takes it, since an outer shadow shows through a wash.
+pub(crate) fn key_relief(e: El) -> El {
+    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
+        y,
+        blur,
+        spread,
+        color,
+        inset,
+        ..Default::default()
+    };
+    e.box_shadow(sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.3), true))
+        .box_shadow(sh(-1.5, 1.5, 0.0, Color::BLACK.alpha(0.24), true))
+        .box_shadow(sh(0.0, 0.0, 0.5, Color::BLACK.alpha(0.3), false))
+        .box_shadow(sh(1.5, 2.5, 0.0, Color::BLACK.alpha(0.26), false))
+}
+
+/// What a raised key looks like while held, over its fill and under its words: the light on it
+/// goes, and a dark rim takes its place. The key itself is a `press_group`.
+pub(crate) fn key_sunk(fill: Color, corner: f32) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(corner)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .group_press()
+        .press_fill(mix_oklab(fill, Color::BLACK, 0.12))
+        .press_border(Color::BLACK.alpha(0.3))
+        .a11y_hidden()
+}
+
+/// The accent mark pressed into a slider's key.
+pub(crate) fn knob_mark(k: &Kit) -> El {
+    el().radius(radius::PILL)
+        .fill(k.c.bg_accent)
+        .box_shadow(rune::Shadow {
+            y: 1.0,
+            blur: 1.0,
+            color: Color::BLACK.alpha(0.3),
+            inset: true,
+            ..Default::default()
+        })
 }
 
 /// Switch.css: a 32 × 18 sunken track; on, it fills with the accent and the knob moves 14pt.
@@ -806,7 +995,7 @@ impl Toggle {
         } else {
             let ink = cast(k);
             let fill = if k.dark {
-                Color::BLACK.alpha(0.3)
+                SUNKEN_DARK
             } else {
                 base_ink(false).alpha(0.07)
             };
@@ -825,9 +1014,15 @@ impl Toggle {
                     ..Default::default()
                 }))
         };
+        let track = track.box_shadow(lower_lip(match (self.on, k.dark) {
+            (true, _) => 0.18,
+            (false, true) => 0.1,
+            (false, false) => 0.7,
+        }));
         // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
         // --ui-motion-fast.
-        let knob = raise(k, el())
+        // Liquid Glass UI: the knob settles white on either side.
+        let knob = knob(k, Color::WHITE)
             .key("thumb")
             .animated_changes()
             .transition(rune::Transition::none())
@@ -836,8 +1031,6 @@ impl Toggle {
             .offset(if self.on { 14.0 } else { 0.0 }, 0.0)
             .offset_motion(crate::view::motion::CONTROL_SPRING)
             .radius(crate::theme::radius::PILL)
-            // Liquid Glass UI: the knob settles white on either side.
-            .fill(Color::WHITE)
             .motion(crate::view::parts::fast());
         // A solid theme can use white for the active track. Keep the thumb
         // white and outline it only when its edge would otherwise disappear.
@@ -925,7 +1118,8 @@ impl Button {
         self.danger_ink = true;
         self
     }
-    /// Submitting: a Spinner before the label, `aria-busy`, not dimmed, and no second press.
+    /// Submitting: a Spinner in the label's place, so the key keeps its width; `aria-busy`, not
+    /// dimmed, and no second press.
     pub fn loading(mut self, on: bool) -> Self {
         self.loading = on;
         self
@@ -1050,29 +1244,39 @@ impl Button {
             .disabled(self.disabled || self.loading)
             .min_h(h)
             .px(px)
-            .gap(if h < 30.0 { 4.0 } else { 6.0 })
+            .gap(6.0)
             .center()
             .fill(fill)
             .focus_halo(k, corner);
         if !self.disabled
             && let Some(highlight) = highlight
         {
-            e = e.child(flow_band(h, highlight));
-        }
-        if clay && !self.disabled && matches!(self.variant, V::Submit | V::Contrast) {
             // clay.css: the primary key stands on a 3pt base in the deep ink.
-            e = e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3));
+            e = if clay && matches!(self.variant, V::Submit | V::Contrast) {
+                e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3))
+            } else {
+                key_relief(e)
+            };
+            e = e
+                .press_group()
+                .child(flow_band(highlight))
+                .child(key_sunk(fill, corner));
         }
-        if self.loading {
-            e = e.child(
-                rune_kit::Spinner::new()
-                    .size(if h < 30.0 { 12.0 } else { 16.0 })
-                    .color(color)
-                    .build(k)
-                    .a11y_hidden(),
-            );
-        }
-        e = e.child(label);
+        e = if self.loading {
+            e.child(label.opacity(0.0)).child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .child(
+                        rune_kit::Spinner::new()
+                            .size(16.0)
+                            .color(color)
+                            .build(k)
+                            .a11y_hidden(),
+                    ),
+            )
+        } else {
+            e.child(label)
+        };
         if self.disabled {
             return e.opacity(0.45);
         }
@@ -1118,22 +1322,22 @@ pub(crate) fn action_highlight(k: &Kit) -> Color {
 }
 
 /// A faint band drifts across a primary key, one tile a loop (9s).
-pub(crate) fn flow_band(h: f32, highlight: Color) -> El {
+pub(crate) fn flow_band(highlight: Color) -> El {
     use crate::view::motion::{BAND_TILE, band};
     let clear = highlight.alpha(0.0);
     let tile = |_| {
-        rune::el().w(BAND_TILE).h(h).linear_gradient(
+        rune::el().w(BAND_TILE).h_full().linear_gradient(
             std::f32::consts::FRAC_PI_2,
             [(0.25, clear), (0.5, highlight), (0.75, clear)],
         )
     };
     rune::el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .clip_rounded(h / 2.0)
+        .clip_rounded(radius::PILL)
         .child(
             rune::row()
                 .absolute(0.0, 0.0)
-                .h(h)
+                .h_full()
                 .children((0..4).map(tile))
                 .live_offset(&band()),
         )

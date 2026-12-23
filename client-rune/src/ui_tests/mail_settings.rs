@@ -230,7 +230,7 @@ fn personal_vault_lists_safe_metadata_and_replaces_only_entered_fields() {
         s.edits.remove("vault-search");
         s.actions.clear();
     });
-    rt.tap_key(&format!("company-vault-edit-{id}"));
+    rt.tap_key(&format!("vault-item-{id}"));
     assert!(rt.no("vault-copy-value"));
     rt.tap_key("vault-view");
     let Some(Action::ReadVaultItem { path, ticket }) = last_act(&rt) else {
@@ -338,7 +338,7 @@ fn personal_vault_uses_the_selected_bot_scope_for_each_item() {
     rt.clicks(&["vault-bot-picker", "company-vault-bot-fixture-work"]);
     assert!(!rt.shows("MAIN_WORKSPACE_KEY") && rt.shows("WORK_PARTNER_KEY"));
 
-    rt.tap_key(&format!("company-vault-edit-{ID}"));
+    rt.tap_key(&format!("vault-item-{ID}"));
     rt.tap_key("vault-view");
     let item_path = format!("/vault/bots/fixture-work/items/{ID}");
     assert!(matches!(
@@ -2466,10 +2466,13 @@ fn vault_mail_uses_one_responsive_editor_for_both_servers() {
         rt.tap_key("vault-new-imap");
         assert_eq!(rt.edit("vault-private-in_port"), "993");
         assert_eq!(rt.edit("vault-private-out_port"), "465");
+        // One field to a row, all of them in one column.
+        let column = rect(&rt, "vault-private-in_host");
         for (host, port) in [("in_host", "in_port"), ("out_host", "out_port")] {
-            let [x, y, w, _] = rect(&rt, &format!("vault-private-{host}"));
+            let [x, y, w, h] = rect(&rt, &format!("vault-private-{host}"));
             let [px, py, pw, _] = rect(&rt, &format!("vault-private-{port}"));
-            assert!(x >= 0. && x + w <= px && px + pw <= width && (y - py).abs() < 1.);
+            assert_eq!([x, w, px, pw], [column[0], column[2], column[0], column[2]]);
+            assert!(x >= 0. && x + w <= width && py >= y + h);
         }
         // Switching protocol tabs inside the form updates default incoming port and preserves typed fields.
         set_ed(&mut rt, "vault-private-address", "mail@example.invalid");
@@ -2528,7 +2531,7 @@ fn vault_template_edits_send_only_changed_fields_and_discard_revealed_values() {
         );
     });
     rt.clicks(&["vault-categories", "vault-category-imap"]);
-    rt.tap_key(&format!("company-vault-edit-{id}"));
+    rt.tap_key(&format!("vault-item-{id}"));
     // Opening a template item automatically requests non-sensitive prefill without revealing secrets.
     let Some(Action::ReadVaultItem { path, ticket }) = last_act(&rt) else {
         panic!("prefill detail request")

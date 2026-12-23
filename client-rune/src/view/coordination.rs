@@ -804,7 +804,7 @@ pub(super) fn content(
     page.child(body).child(
         col()
             .w_full()
-            .max_w(conversation::CHAT_COLUMN)
+            .max_w(conversation::chat_column(s))
             .self_center()
             .pl(if narrow { 2.0 } else { centered_left })
             .pr(if narrow {
