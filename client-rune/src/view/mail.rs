@@ -834,13 +834,6 @@ fn signed_in(s: &View<'_>) -> bool {
     })
 }
 
-fn can_delete_mailbox(s: &View<'_>) -> bool {
-    s.mail
-        .mailbox()
-        .and_then(|b| b.status.as_ref())
-        .is_some_and(|status| status.address.is_none())
-}
-
 fn assistant(s: &mut State) {
     if let Some(scope) = s.mail.scope() {
         if s.mail
@@ -858,9 +851,24 @@ fn assistant(s: &mut State) {
     }
 }
 
-fn delete_mailbox(s: &mut State) {
-    if let Some(scope) = s.mail.scope() {
-        s.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
+/// Asks before a mailbox goes, open or not. The question names the account, so it is read when
+/// nothing here knows it yet.
+pub(super) fn delete_mailbox(state: &mut State, id: &str) {
+    let bind = View::new(state, Some(id.to_owned()), false, &MailUi::default())
+        .action(|s: &mut State| s.mail.error = None);
+    bind(state);
+    let unknown = state
+        .mail
+        .boxes
+        .entry(id.to_owned())
+        .or_default()
+        .status
+        .is_none();
+    if let Some(scope) = state.mail.scope() {
+        if unknown {
+            state.mail.enqueue(MailAction::ReadStatus(scope.clone()));
+        }
+        state.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
     }
 }
 
@@ -885,16 +893,6 @@ pub(super) fn header_menu(
             .item("mail-assistant", tr("邮件助手"), pick(assistant))
             .disabled(blocked)
             .group(controls)
-    } else if can_delete_mailbox(&s) {
-        controls.group(
-            menu.item(
-                "mail-delete-mailbox",
-                t("删除 {0}", &[&island_name(&s, id)]),
-                pick(delete_mailbox),
-            )
-            .disabled(blocked)
-            .danger(),
-        )
     } else {
         controls
     }
@@ -1001,16 +999,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             },
         ));
     }
-    super::island_dock::header_actions(
-        s,
-        k,
-        id,
-        "mail-widget-header",
-        head,
-        None,
-        "mail-minimize",
-        s.action(|s| s.mail.hide()),
-    )
+    super::island_dock::header_actions(s, k, id, "mail-widget-header", head, None, "mail-minimize")
 }
 
 fn panel_body(s: &View<'_>, k: &Kit) -> El {
@@ -1425,6 +1414,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let d = s.mail.compose().unwrap();
     let id = s.mail.current.clone().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    // The mailbox reads itself again now and then: the letter takes every word meanwhile.
+    let leaving = s.mail.draft_leaving;
     let mut body = body.gap(10.0).key(format!("mail-compose-{id}"));
     let account = s
         .mail
@@ -1456,7 +1447,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         );
     }
     let mut recipients = row().w_full().center_y().gap(8.0).child(
-        draft_input(s, k, &id, "to", "收件人", blocked)
+        draft_input(s, k, &id, "to", "收件人", leaving)
             .grow(1.0)
             .min_w(0.0),
     );
@@ -1480,7 +1471,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut rows = vec![field("收件人", recipients)];
     if d.show_cc {
         let mut cc = row().w_full().center_y().gap(8.0).child(
-            draft_input(s, k, &id, "cc", "抄送", blocked)
+            draft_input(s, k, &id, "cc", "抄送", leaving)
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -1505,7 +1496,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     rows.push(field(
         "邮件主题",
-        draft_input(s, k, &id, "subject", "邮件主题", blocked),
+        draft_input(s, k, &id, "subject", "邮件主题", leaving),
     ));
     body = body.child(super::grouped(k, rows).key("mail-draft-envelope"));
     let edit_id = id.clone();
@@ -1574,7 +1565,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut document = crate::view::parts::Textarea::new(&d.text)
         .label(tr("正文"))
         .placeholder(tr("正文"))
-        .disabled(blocked || keep_formatting)
+        .disabled(leaving || keep_formatting)
         .on_edit(s.edit(move |s: &mut State| {
             if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
                 &mut d.text
@@ -1602,7 +1593,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     editor = editor.child(super::parts::scrollbar(k, document));
     if d.text.focused && !blocked && !keep_formatting {
-        editor = editor.outline(1.0, 0.0, k.c.bg_accent.alpha(0.55));
+        let line = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.55));
+        editor = editor.outline(1.0, 0.0, line);
     }
     if !d.files.is_empty() {
         let rows = d
@@ -2374,7 +2366,6 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
     let input = TextInput::new(&b.search)
         .label(tr("搜索邮件"))
         .placeholder(tr("搜索邮件"))
-        .disabled(blocked)
         .on_edit(s.edit(move |s: &mut State| {
             &mut s
                 .mail
@@ -3010,7 +3001,8 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
     let glyph = if flagged {
         rune::icon(&super::icons::STAR, 14.0).color(star_color(k))
     } else {
-        rune::icon(&super::icons::STAR_EDGE, 14.0).color(k.c.text_muted.alpha(0.55))
+        let ink = crate::theme::control_line(k, k.c.text_muted.alpha(0.55));
+        rune::icon(&super::icons::STAR_EDGE, 14.0).color(ink)
     };
     let button = super::icon_key::keeps_typing(el(), super::quota::PHONE)
         .key(key)
@@ -3288,7 +3280,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
             .max_w(width)
             .center_y()
             .radius(crate::theme::radius::PILL)
-            .fill(crate::theme::face_fill(k))
+            .fill(crate::theme::cover_fill(s, k))
             .child(lead)
             .child(
                 text(subject)
@@ -4128,12 +4120,25 @@ fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> 
     Some(View::new(state, Some(id), settings, fallback))
 }
 
+/// Nobody has read this mailbox yet, so a question about it waits for nothing but that read. It
+/// can take long behind another mailbox, and holds back only the key that acts, not the way out.
+fn first_read(s: &View<'_>) -> bool {
+    s.mail.busy && s.mail.mailbox().is_none_or(|b| b.status.is_none())
+}
+
 pub(super) fn dismiss_confirm(state: &mut State) {
     if let Some(view) = confirmation(state, &MailUi::default())
-        && !view.mail.busy
+        && (!view.mail.busy || first_read(&view))
     {
         view.action(|s| s.mail.confirmation = None)(state);
     }
+}
+
+/// Whether the open question is to delete a mailbox. It is asked in the workbench, as the dialogs
+/// of the rail are.
+pub(super) fn deleting(s: &State) -> bool {
+    confirmation(s, &MailUi::default())
+        .is_some_and(|view| matches!(view.mail.confirmation, Some(Confirmation::DeleteMailbox(_))))
 }
 
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
@@ -4145,7 +4150,7 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
     let Some(confirm) = s.mail.confirmation.as_ref() else {
         return Vec::new();
     };
-    let (title, details, action, danger) = match confirm {
+    let (title, mut details, action, danger) = match confirm {
         Confirmation::Delete(intent) if intent.ids.len() == 1 => (
             t(
                 "彻底删除「{0}」？",
@@ -4176,12 +4181,27 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             "退出登录",
             true,
         ),
-        Confirmation::DeleteMailbox(scope) => (
-            t("删除「{0}」挂件？", &[&island_name(&s, &scope.island)]),
-            tr("将从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。"),
-            "删除",
-            true,
-        ),
+        Confirmation::DeleteMailbox(scope) => {
+            let mut details = match &scope.address {
+                Some(address) => t(
+                    "将退出 {0}，并从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。",
+                    &[address],
+                ),
+                None => tr("将从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。"),
+            };
+            if s.mail.compose().is_some_and(|draft| !draft.untouched()) {
+                details = format!(
+                    "{details}\n{}",
+                    tr("尚未发送的内容会丢失。取消后可以继续编辑。")
+                );
+            }
+            (
+                t("删除「{0}」挂件？", &[&island_name(&s, &scope.island)]),
+                details,
+                "删除",
+                true,
+            )
+        }
         Confirmation::MakeBot(scope) => (
             t(
                 "给 {0} 做一个邮件助手？",
@@ -4200,11 +4220,27 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
     };
     let cancel = s.action(|s: &mut State| s.mail.confirmation = None);
     let close = std::rc::Rc::new(dismiss_confirm);
-    super::confirm_dialog::Confirm::ask(
-        k,
-        (&title, &details, &tr(action)),
+    let mut body = col()
+        .w_full()
+        .child(super::confirm_dialog::consequence(k, details.clone()));
+    if let (Confirmation::DeleteMailbox(_), Some(error)) = (confirm, &s.mail.error) {
+        let error = genmubot_client_core::i18n::t_server(error);
+        details = format!("{details}\n{error}");
+        body = body.child(
+            super::confirm_dialog::consequence(k, error)
+                .color(crate::theme::danger(k))
+                .role("alert"),
+        );
+    }
+    let first_read = first_read(&s);
+    super::confirm_dialog::Confirm::body(
+        (&title, body, &tr(action)),
         ("mail-confirm-cancel", "mail-confirm-accept"),
-        (danger, s.mail.busy, !s.ready || s.mail.session.is_none()),
+        (
+            danger,
+            s.mail.busy && !first_read,
+            first_read || !s.ready || s.mail.session.is_none(),
+        ),
     )
     .layer(
         (state, k, &details),

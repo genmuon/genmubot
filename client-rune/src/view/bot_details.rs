@@ -1340,6 +1340,11 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         && let Some(bot) = side_target(s)
         && let Some((dialog, height)) = confirm(s, k, bot, 400.0_f32.min(view[0] - 40.0))
     {
+        let dialog = if super::popout::in_prompt(s) {
+            super::popout::grow_to(s, dialog, view, height)
+        } else {
+            dialog
+        };
         // ConfirmDialog is locked while its action is in flight.
         return vec![super::panels::stacked(s, k, dialog, height, view, |s| {
             if !locked(s) {

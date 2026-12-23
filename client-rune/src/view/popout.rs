@@ -127,8 +127,8 @@ pub(crate) struct Cards {
     observed_stage: Option<&'static str>,
     observed_prompt: Option<&'static str>,
     source: Option<String>,
-    /// A detached menu can coexist with a card that uses the same panel slot.
-    /// Only its originating widget sees the menu during its Rune turn.
+    /// A menu can coexist with a card that uses the same panel slot from its own window.
+    /// Only the workbench or widget it was opened in sees the menu during its Rune turn.
     widget_menu: Option<(String, String)>,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
@@ -351,20 +351,34 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
 pub(crate) fn enter(s: &mut State, key: Option<&str>) {
     if let Some((owner, menu)) = &mut s.popouts.widget_menu
         && Some(owner.as_str()) == key
-        && let Some(page) = &mut s.panel
     {
-        std::mem::swap(page, menu);
+        if let Some(page) = &mut s.panel {
+            std::mem::swap(page, menu);
+        } else {
+            // The card was done between two turns. Only the menu stays.
+            s.panel = Some(std::mem::take(menu));
+            s.popouts.widget_menu = None;
+            s.popouts.panel = None;
+        }
     }
 }
 
 fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
-        // The menu is still open, or just closed. A real navigation wins.
-        return panel(s).is_none();
+        // The menu is still open, or just closed. A real navigation wins. What a menu of the
+        // rail asks leaves the card where it is.
+        let asks = key == "main"
+            && s.panel.is_none()
+            && (island_dock::dialog_size(s).is_some() || mail::deleting(s));
+        return (asks || panel(s).is_none()) && s.popouts.observed_stage == s.stage.open;
     }
+    let widget = Some(key).filter(|key| *key != "main");
+    // A dialog in its own window is no card. It has no page that a menu could stand beside.
     s.popouts.panel().is_some()
-        && widget_menu_open(s, Some(key))
-        && s.island_dock.by_key(key).is_some()
+        && (s.popouts.observed.as_deref())
+            .is_some_and(|page| !needs_window(s, &s.popouts.panel, Some(page)))
+        && widget_menu_open(s, widget)
+        && widget.is_none_or(|key| s.island_dock.by_key(key).is_some())
 }
 
 pub(crate) fn leave(s: &mut State, key: Option<&str>) {
@@ -401,6 +415,24 @@ fn observe(s: &mut State, key: Option<&str>) {
         s.popouts.observed_stage = s.stage.open;
         s.popouts.observed_prompt = dialog;
         s.popouts.source = key.map(String::from);
+    }
+}
+
+/// Whether this menu is open, also while the card beside it has the shared slot.
+pub(crate) fn menu_open(s: &State, menu: &str) -> bool {
+    let aside = s.popouts.widget_menu.as_ref();
+    s.panel.as_deref() == Some(menu) || aside.is_some_and(|(_, name)| name == menu)
+}
+
+/// Ends this menu if it is open, also while the card beside it has the shared slot.
+pub(crate) fn end_menu(s: &mut State, menu: &str) {
+    if menu_open(s, menu) {
+        if s.panel.as_deref() == Some(menu) {
+            s.panel = None;
+        } else {
+            s.popouts.widget_menu = None;
+        }
+        s.menu_at = None;
     }
 }
 
@@ -457,11 +489,6 @@ pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
     }
     if let Some(id) = menu_pane(s) {
         return island_dock::menu_window(s, id) == key;
-    }
-    if s.menu_over.is_some()
-        && let Some(card) = s.popouts.panel()
-    {
-        return key == Some(card.key());
     }
     if s.popouts.observed == s.panel
         && let Some(source) = s.popouts.source.as_deref()
@@ -900,6 +927,20 @@ fn escape(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// A question's window opens at one size. Large text, a long name or an error that comes later
+/// would push the keys out of it, so it grows with its words like the card in the app.
+pub(super) fn grow_to(s: &State, body: El, [w, h]: [f32; 2], need: f32) -> El {
+    let zoom = crate::theme::zoom(s);
+    // As tall as the words need, so its layout changes when they do.
+    let ruler = el().key("grows").absolute(0., 0.).size(0., need);
+    body.child(ruler.on_layout_tx(move |_: &mut State, _, tx| {
+        if need > h + 1.0 {
+            tx.resize_window_instant((w * zoom, need * zoom));
+        }
+        tx.live_only();
+    }))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let key = cx.window_key();
     let Some(host) = s.popouts.by_key(key) else {
@@ -916,6 +957,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
     let [w, h] = size;
+    crate::theme::observe(s, cx);
     let k = crate::theme::with_system(s, cx.system_dark());
     let _ask_cat = super::notice::scope_ask_cat(sidebar::can_ask_cat(s));
     super::lens::begin(s, key);
@@ -929,7 +971,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if standalone_prompt {
         el().absolute(0., 0.)
     } else {
-        super::sheet_body(s, &k, page, w, w, false)
+        let body = super::sheet_body(s, &k, page, w, w, false);
+        if matches!(page, "bot-menu" | conversation::CLOSE_THREAD_PANEL) {
+            let (_, need, ..) = super::sheet_rect(s, &k, page, [1180., 800.], false);
+            grow_to(s, body, size, need)
+        } else {
+            body
+        }
     };
     let body = if s.popouts.child(key).is_some() {
         body.inert()
@@ -1311,6 +1359,188 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_in_the_workbench_leaves_a_card_open_in_its_own_window() {
+        fn settings(s: &mut State) {
+            fixtures::shelf(s);
+            s.panel = Some("appearance".into());
+            s.glass_mode = "solid".into();
+            s.edits
+                .insert("custom-solid".into(), rune::TextEdit::new("#123456"));
+        }
+        for (setup, card) in [
+            (settings as fn(&mut State), "colour-card"),
+            (
+                |s| {
+                    fixtures::shelf(s);
+                    let pull = serde_json::json!({"repo": "example/studio", "number": 21});
+                    connector_widget::pull::open(s, "fixture-github", &pull);
+                },
+                "pull-card",
+            ),
+        ] {
+            let mut rt = runtime(setup);
+            let window = check(&mut rt, card);
+            let page = rt.state.panel.clone();
+            for trigger in [
+                "island-bookmark-fixture-mail",
+                conversation::MORE_MENU,
+                "composer-model",
+            ] {
+                let (x, y) = rt
+                    .find(trigger)
+                    .unwrap_or_else(|| panic!("missing {trigger} beside {card}"));
+                if trigger.starts_with("island-") {
+                    rt.secondary_down(x, y);
+                    rt.secondary_up(x, y);
+                } else {
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                }
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some(), "{trigger}");
+                assert_eq!(check(&mut rt, card), window, "{trigger}");
+                rt.with_window(&window, |w| assert!(w.find("workbench-menu").is_none()))
+                    .unwrap();
+                escape(&mut rt);
+                assert!(rt.find("workbench-menu").is_none(), "{trigger}");
+                assert_eq!(rt.state.panel, page, "{trigger}");
+                assert_eq!(check(&mut rt, card), window, "{trigger}");
+            }
+            // What a menu opens still takes the card's place.
+            for (open, name) in [
+                (
+                    (|s| panels::open(s, "providers", None)) as fn(&mut State),
+                    "settings",
+                ),
+                (|s| stage::open(s, stage::MARKET), stage::MARKET_CARD),
+            ] {
+                rt.update(|s, _| s.panel = Some(conversation::MORE_MENU.into()));
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some(), "{name}");
+                rt.update(|s, _| open(s));
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_none());
+                assert_eq!(rt.shared_window_keys().len(), 1, "{name}");
+                assert_eq!(
+                    rt.state
+                        .popouts
+                        .panel
+                        .as_ref()
+                        .or(rt.state.popouts.stage.as_ref())
+                        .map(|h| h.name.as_ref()),
+                    Some(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_click_menu_opens_in_the_window_that_was_clicked() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            let file = serde_json::json!({"id": "sample", "bot_id": "fixture-main", "filename": "sample.csv"});
+            s.messages
+                .push(serde_json::json!({"id": "sample", "role": "file", "file": file}));
+            let pull = serde_json::json!({"repo": "example/studio", "number": 21});
+            connector_widget::pull::open(s, "fixture-github", &pull);
+        });
+        let card = check(&mut rt, "pull-card");
+        fn right_click(rt: &mut Runtime<State>, key: &str) {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+            rt.frame(0.);
+        }
+        let menu = |rt: &mut Runtime<State>| {
+            rt.frame(0.);
+            let inside = rt.with_window(&card, |w| {
+                w.frame(0.);
+                w.find("workbench-menu").is_some()
+            });
+            (rt.find("workbench-menu").is_some(), inside.unwrap())
+        };
+        right_click(&mut rt, "file-card-sample");
+        assert_eq!(menu(&mut rt), (true, false));
+        escape(&mut rt);
+        assert_eq!(menu(&mut rt), (false, false));
+        rt.with_window(&card, |w| right_click(w, "pull-card-title"))
+            .unwrap();
+        assert_eq!(menu(&mut rt), (false, true));
+        assert_eq!(rt.state.popouts.top().unwrap().key(), card);
+    }
+
+    #[test]
+    fn a_menu_beside_a_card_still_receives_the_list_it_waits_for() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.boot = serde_json::json!({"connectors": [{"id": "github", "status": "connected"}]});
+            s.panel = Some("settings".into());
+        });
+        let window = rt.state.popouts.top().unwrap().key().to_owned();
+        rt.update(|s, _| crate::view::repositories::open_picker(s));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            let Some(crate::model::Action::ReadRepositories(read)) = s.actions.pop() else {
+                panic!("no repository read");
+            };
+            // Replies arrive between turns, with the card's page back in place.
+            leave(s, tx.window_key());
+            assert_eq!(s.panel.as_deref(), Some("settings"));
+            let names = serde_json::json!([{"name": "example/studio"}]);
+            assert!(crate::view::repositories::apply(s, read, Ok(names)));
+            enter(s, tx.window_key());
+        });
+        rt.frame(0.);
+        assert!(rt.find("repository-example/studio").is_some());
+        assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+    }
+
+    #[test]
+    fn a_card_that_is_done_goes_away_beside_an_open_menu() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.panel = Some("new-bot".into());
+        });
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        rt.update(|s, _| s.panel = Some(conversation::MORE_MENU.into()));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            leave(s, tx.window_key());
+            // The reply says that the Bot is there.
+            assert_eq!(s.panel.take().as_deref(), Some("new-bot"));
+            enter(s, tx.window_key());
+        });
+        rt.frame(0.);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("workbench-menu").is_some());
+        escape(&mut rt);
+        assert!(rt.state.panel.is_none());
+    }
+
+    #[test]
+    fn settings_chosen_from_a_menu_come_forward_when_they_are_already_open() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.panel = Some("settings".into());
+        });
+        let window = rt.state.popouts.top().unwrap().key().to_owned();
+        rt.window_focus(true);
+        assert_eq!(rt.focused_window_key(), Some("main"));
+        for key in ["settings-entry", "owner-menu-settings"] {
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+        assert_eq!(rt.focused_window_key(), Some(window.as_str()));
+    }
+
+    #[test]
     fn a_reader_over_connectors_returns_to_the_same_market_window() {
         let mut rt = runtime(fixtures::github_connector);
         let market = check(&mut rt, "market-sheet");
@@ -1687,6 +1917,117 @@ mod tests {
             rt.frame(0.);
             assert!(rt.shared_window_keys().is_empty(), "{element}");
             assert!(prompt(&rt.state).is_none());
+        }
+    }
+
+    #[test]
+    fn a_question_grows_its_window_before_its_keys_leave_it() {
+        use super::super::{bot_details, bot_menu};
+        use crate::mail_operations::Confirmation;
+        use serde_json::json;
+        const WORDS: &str =
+            "The account has changed, so nothing was deleted. Read it again first. ";
+        fn mailbox(s: &mut State) {
+            s.ui_size = 80.;
+            fixtures::mail_inbox(s);
+            mail::delete_mailbox(s, "fixture-mail");
+        }
+        fn bots(s: &mut State) {
+            s.ui_size = 80.;
+            s.font_size = 18.;
+            // With a Bot list there is Kitty, whose key stands in the row of an error.
+            s.bots_loaded = true;
+            s.bots = vec![
+                json!({"id":"one","name":"One"}),
+                json!({"id":"two","name":"Two"}),
+            ];
+            s.select_bot("one".into());
+        }
+        fn delete_bot(s: &mut State) {
+            bots(s);
+            bot_menu::open(s, "two");
+            s.bot_menu.deleting = true;
+        }
+        fn close_chat(s: &mut State) {
+            bots(s);
+            s.threads = vec![json!({"id":"saved","title":"Saved"})];
+            s.thread = Some("saved".into());
+            s.closing_thread = s.composition_scope();
+            s.panel = Some(conversation::CLOSE_THREAD_PANEL.into());
+        }
+        fn beside_the_chat(s: &mut State) {
+            bots(s);
+            s.chat_side = true;
+            s.bot_details.bot = Some("one".into());
+            s.bot_details.confirm = Some(bot_details::Confirmation::FullAccess);
+        }
+        type Set = fn(&mut State);
+        let longer: [(Set, [&str; 2], &[Set]); 4] = [
+            (
+                mailbox,
+                ["mail-confirm-cancel", "mail-confirm-accept"],
+                &[
+                    // An address of many lines in any font, then what stopped it.
+                    |s| {
+                        if let Some(Confirmation::DeleteMailbox(scope)) = &mut s.mail.confirmation {
+                            scope.address =
+                                Some(format!("{}@example.invalid", "owner.".repeat(50)));
+                        }
+                    },
+                    |s| s.mail.error = Some("邮箱账号已变化，请重新读取后操作。".into()),
+                ],
+            ),
+            (
+                delete_bot,
+                ["bot-delete-cancel", "bot-delete-confirm"],
+                &[|s| s.bot_menu.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                close_chat,
+                ["thread-close-cancel", "thread-close-confirm"],
+                &[|s| s.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                beside_the_chat,
+                ["bot-confirm-cancel", "bot-confirm-accept"],
+                &[|s| {
+                    let name = "studio.".repeat(60);
+                    let ask = bot_details::Confirmation::MoveComputer(None, name, true);
+                    s.bot_details.confirm = Some(ask);
+                }],
+            ),
+        ];
+        for (setup, keys, longer) in longer {
+            let mut rt = runtime(setup);
+            let key = check(&mut rt, keys[1]);
+            let grows = |w: &mut Runtime<State>| {
+                w.frame(0.);
+                w.frame(0.);
+                // A headless window leaves the size it asks for to whoever drives it.
+                let asked = w.host.window_frame.take().and_then(|frame| frame.size);
+                if let Some(size) = asked {
+                    w.set_viewport(size, 1.);
+                    w.frame(0.);
+                    w.frame(0.);
+                    assert!(w.host.window_frame.is_none(), "it asks once");
+                }
+                let bottom = |key: &str| {
+                    let [_, y, _, h] = w.presented(key).unwrap().0;
+                    y + h
+                };
+                for key in keys {
+                    assert!(bottom(key) < bottom("card-window"), "{key}");
+                }
+                asked.is_some()
+            };
+            rt.with_window(&key, |w| {
+                assert!(!grows(w), "ordinary words fit: {keys:?}");
+                for longer in longer {
+                    w.update(|s, _| longer(s));
+                    assert!(grows(w), "{keys:?}");
+                }
+            })
+            .unwrap();
         }
     }
 

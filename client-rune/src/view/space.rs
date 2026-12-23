@@ -300,6 +300,11 @@ impl SpaceState {
         self.trail.last().map_or("", |(path, _)| path)
     }
 
+    /// The pane lists this folder, with no search, trash or recent changes over it.
+    pub(crate) fn lists(&self, path: &str) -> bool {
+        self.folder() == path && self.inside().is_none() && self.search.is_none()
+    }
+
     // A file is in its card, so the pane keeps the actions of its folder.
     fn inside(&self) -> Option<&Value> {
         self.shown.as_ref().filter(|item| !carded(item))
@@ -456,7 +461,7 @@ impl SpaceState {
         self.deleting = None;
     }
 
-    fn exit_selection(&mut self) {
+    pub(super) fn exit_selection(&mut self) {
         self.selecting = false;
         self.selected_paths.clear();
         self.batch_moving = false;
@@ -2036,7 +2041,6 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         header,
         None,
         "space-minimize",
-        |s| s.space.exit_selection(),
     );
     let mut body = col()
         .key("space-body")

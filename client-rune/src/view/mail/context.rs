@@ -29,6 +29,7 @@ pub(super) struct MailView<'a> {
     ui: &'a MailUi,
     pub current: Option<String>,
     pub busy: bool,
+    pub draft_leaving: bool,
     pub session: Option<u32>,
     pub boxes: &'a HashMap<String, Mailbox>,
     pub drafts: &'a HashMap<String, Compose>,
@@ -94,6 +95,7 @@ impl<'a> View<'a> {
             },
             mail: MailView {
                 ui,
+                draft_leaving: id.as_deref().is_some_and(|id| state.mail.draft_leaving(id)),
                 current: id,
                 busy,
                 session: state.mail.session,

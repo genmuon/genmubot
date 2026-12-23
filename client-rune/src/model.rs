@@ -1273,6 +1273,9 @@ pub struct State {
     pub(crate) caption_window: Option<rune::WindowHandle>,
     pub onboarding: crate::onboarding::Onboarding,
     pub motion: crate::view::MotionState,
+    /// The system's Increase contrast and Reduce transparency (`theme::observe`).
+    pub(crate) increased_contrast: Cell<bool>,
+    pub(crate) reduced_transparency: Cell<bool>,
     pub(crate) characters: crate::art::behavior::Characters,
     pub composition: crate::composition::DraftBook,
     pub mention_picker: crate::composition::Picker,
@@ -1659,6 +1662,8 @@ impl Default for State {
             caption_window: None,
             onboarding: crate::onboarding::Onboarding::default(),
             motion: Default::default(),
+            increased_contrast: Default::default(),
+            reduced_transparency: Default::default(),
             characters: Default::default(),
             composition: Default::default(),
             mention_picker: Default::default(),

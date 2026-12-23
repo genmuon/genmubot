@@ -29,7 +29,7 @@ const TEXT_LIMIT: usize = 64 * 1024;
 const UNREACHABLE: &str = "连不上邮件服务器，检查服务器地址和端口";
 const REFUSED: &str = "邮箱拒绝了这个账号或密码";
 const OUTGOING: &str = "发信服务器拒绝了这个账号或密码";
-const GOOGLE_REFUSED: &str = "Gmail 拒绝了这次谷歌登录，到设置的连接器里重新连接 Gmail";
+const GOOGLE_REFUSED: &str = "Gmail 拒绝了这次谷歌登录，到「市场」→「应用」里重新连接 Gmail";
 const MICROSOFT_REFUSED: &str = "Outlook 拒绝了这次登录，确认在 Microsoft 页面登录的就是这个邮箱";
 /// What the owner set in Settings, kept beside the login and kept through a new one.
 const SETTINGS: [&str; 7] = [
@@ -2438,7 +2438,7 @@ async fn google_route(State(a): State<App>, Path(island): Path<String>) -> ApiRe
         .map_err(bad)?;
     let address = profile["data"]["emailAddress"]
         .as_str()
-        .ok_or_else(|| bad("Gmail 没有给出邮箱地址，到设置的连接器里重新连接 Gmail"))?;
+        .ok_or_else(|| bad("Gmail 没有给出邮箱地址，到「市场」→「应用」里重新连接 Gmail"))?;
     let fields = [
         ("protocol", "imap"),
         ("address", address),

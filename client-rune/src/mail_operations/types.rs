@@ -1228,6 +1228,15 @@ impl MailState {
                 .iter()
                 .any(|action| action.scope().is_some_and(|scope| scope.island == id))
     }
+    /// The letter being written is on its way out or into the drafts folder.
+    pub fn draft_leaving(&self, id: &str) -> bool {
+        self.in_flight_draft
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == id) || self.actions.iter().any(|action| {
+            matches!(action, MailAction::Send { scope, .. } | MailAction::SaveDraft { scope, .. }
+                    if scope.island == id)
+        })
+    }
     pub fn owner_busy(&self) -> bool {
         self.current.as_deref().is_some_and(|id| self.busy_for(id))
     }
@@ -1538,9 +1547,12 @@ impl MailState {
     }
     /// Called for each mailbox on screen, including a dock pane that doesn't own the keyboard.
     pub fn refresh_changed(&mut self, id: &str) {
+        // Behind a question about deleting it, a read would lock the keys and drop its error.
         if self.busy_for(id)
             || self.actions.len() >= 8
-            || self.ui_for(id).is_some_and(|ui| ui.settings_page)
+            || self.ui_for(id).is_some_and(|ui| {
+                ui.settings_page || matches!(ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+            })
         {
             return;
         }
@@ -1981,7 +1993,13 @@ impl MailState {
                 self.enqueue(MailAction::Delete(intent));
             }
             Confirmation::Logout(scope) => self.enqueue(MailAction::Logout(scope)),
-            Confirmation::DeleteMailbox(scope) => self.enqueue(MailAction::DeleteMailbox(scope)),
+            Confirmation::DeleteMailbox(scope) => {
+                // The question stays until the mailbox is gone, and says what stopped it.
+                self.ui.confirmation = Some(Confirmation::DeleteMailbox(scope.clone()));
+                if !self.owner_busy() {
+                    self.enqueue(MailAction::DeleteMailbox(scope));
+                }
+            }
             Confirmation::MakeBot(scope) => self.enqueue(MailAction::MakeBot(scope)),
             Confirmation::DiscardDraft(id) => {
                 self.drafts.remove(&id);

@@ -38,7 +38,7 @@ His curves and durations can stay as they are; there is no need to force them on
 
 ## 3. Baseline rules (review checks only these six)
 
-1. **Reduced motion.** When the system has `prefers-reduced-motion: reduce` on, show the last frame directly: write `animation: none` in CSS (or restyle to the last frame), and ask `moves()` (`web/src/ui/motion.ts`) first in JS. Loops stop. Rapidly repeating flashes must meet [WCAG 2.2 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html).
+1. **Reduced motion.** When the system has `prefers-reduced-motion: reduce` on, show the last frame directly: write `animation: none` in CSS (or restyle to the last frame), and ask `moves()` first in JS. Loops stop. Rapidly repeating flashes must meet [WCAG 2.2 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html).
 2. **Never block the user.** While an animation plays, buttons still work and text can still be read. Decorative layers (particles, sparkles, ripples) get `pointer-events: none` and `aria-hidden`. Never delay a request, a page change or focus to wait for an animation to finish. A button people need to press must not itself move for more than 260ms, or neither users nor e2e tests can hit it.
 3. **No jank.** Animate only `transform`, `opacity`, `clip-path`, `mask`, `filter` and `stroke-*` where possible. `width`, `height`, `top` and `left` may only move inside small icons with a fixed size and `contain: layout`, and must never push the surrounding layout. Loops belong only to the scene tier, and stop when the page is hidden or off screen (`content-visibility: auto` or `animation-play-state: paused`).
 4. **Glass.** Never put `clip-path`, `mask`, `filter`, `perspective` or `will-change` on an ancestor of `.ui-glass`: they break the glass refraction. Children inside the glass may move freely.
@@ -47,7 +47,7 @@ His curves and durations can stay as they are; there is no need to force them on
 
 ### Native bookmark rail
 
-The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell. Entering the name opens the preview.
+The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell, or 300 ms while a hover preview or list is open. Resting for 735 ms opens the preview; the Bot list's bookmark only shows its name.
 
 ## 4. Risk tier
 

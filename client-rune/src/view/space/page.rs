@@ -1708,7 +1708,7 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
             .h(14.0)
             .radius(radius::PILL)
             .fill(if selected {
-                k.c.bg_accent
+                crate::theme::accent_line(k, k.c.bg_accent)
             } else {
                 Color::TRANSPARENT
             })
@@ -2194,7 +2194,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         let bar = if let Some(peer) = here.first() {
             peer.2
         } else if is_editing {
-            k.c.bg_accent
+            crate::theme::accent_line(k, k.c.bg_accent)
         } else {
             Color::TRANSPARENT
         };
@@ -2208,7 +2208,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             el().w(2.5)
                 .self_stretch()
                 .radius(radius::XS)
-                .fill(k.c.bg_accent.alpha(0.45))
+                .fill(crate::theme::accent_line(k, k.c.bg_accent.alpha(0.45)))
                 .group_opacity(0.0, 1.0)
                 .a11y_hidden()
         } else {

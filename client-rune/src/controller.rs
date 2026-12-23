@@ -3006,6 +3006,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .pending_operations
         .values()
         .any(|pending| matches!(pending, PendingOperation::Blocking));
+    // After the page and the changes have settled, as nothing may wake another poll.
+    crate::view::panels::connections::add_widget(state);
     state.with_runtime(|rt, s| rt.before_drain_actions(s));
     for action in std::mem::take(&mut state.actions) {
         let (expected, action) = match action {
@@ -3805,7 +3807,8 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
     for effect in std::mem::take(&mut state.mail.effects) {
         match effect {
             MailEffect::Islands(islands) => {
-                crate::view::connector_widget::replace_islands(state, islands)
+                crate::view::connector_widget::replace_islands(state, islands);
+                crate::view::island_dock::sync(state);
             }
             MailEffect::OpenMailbox(id) => crate::view::island_dock::open_mail(state, &id),
             MailEffect::Opened(island) => {
@@ -4633,10 +4636,11 @@ fn apply_snapshot(
 ) -> bool {
     let was_preview = state.snapshot_preview;
     state.clear_snapshot_preview();
-    let saved = state
-        .bots_loaded
-        .then(|| crate::view::island_dock::saved(&state.islands, &islands))
-        .flatten();
+    let saved = if state.bots_loaded {
+        crate::view::island_dock::saved(&state.islands, &islands)
+    } else {
+        Vec::new()
+    };
     let changed = !state.bots_loaded
         || state.boot != boot
         || state.bots != bots
@@ -4675,7 +4679,10 @@ fn apply_snapshot(
     let team_changed = state.boot["team"] != boot["team"];
     state.boot = boot;
     pictured(state);
-    if state.team().is_none() {
+    // An account without a company has Market too, and new lists are no reason to close it.
+    if state.team().is_none()
+        && (team_changed || !crate::view::stage::shows(state, crate::view::stage::MARKET))
+    {
         crate::view::stage::close(state);
     }
     state.with_runtime(|rt, s| {
@@ -4719,9 +4726,10 @@ fn apply_snapshot(
     state.mail.changed_elsewhere(&islands);
     crate::view::connector_widget::replace_islands(state, islands);
     crate::view::island_dock::sync(state);
-    if let Some(id) = saved {
-        crate::view::island_dock::open_saved(state, &id);
+    if let [id] = saved.as_slice() {
+        crate::view::island_dock::open_saved(state, id);
     }
+    crate::view::island_dock::mark_saved(state, saved);
     let live_panel = match crate::view::panels::active_page(state) {
         Some("providers") => {
             if state.moves_bots()
@@ -5371,7 +5379,7 @@ pub(crate) fn apply_prepared_chat(
     }
     state.threads = prepared.threads;
     state.main_pending_approvals = prepared.main_pending_approvals;
-    if state.panel.as_deref() == Some("composer-model")
+    if crate::view::popout::menu_open(state, "composer-model")
         && state.company_conversation_model["policy_revision"]
             != prepared.company_model["policy_revision"]
     {
@@ -6880,7 +6888,8 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
             .map(|count| count as u8);
     }
     if value.get("dockColumns").is_some() {
-        state.island_dock.layout = crate::view::island_dock::Layout::restore(&value["dockColumns"]);
+        state.island_dock.layout.columns =
+            crate::view::island_dock::Layout::restore(&value["dockColumns"]).columns;
     }
     if value.get("dockSecondWidth").is_some() || value.get("dockHeights").is_some() {
         let current = saved(state);

@@ -183,7 +183,6 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
         header,
         None,
         "usage-minimize",
-        |_| {},
     );
     let inner = (width - 24.).max(1.);
     #[cfg(any(target_os = "macos", target_os = "windows"))]

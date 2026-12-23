@@ -2200,7 +2200,7 @@ fn unread_divider_row(s: &State) -> Option<usize> {
 }
 
 fn unread_divider(k: &Kit) -> El {
-    let line_color = k.c.bg_accent.alpha(0.35);
+    let line_color = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.35));
     row()
         .key("unread-divider")
         .w_full()
@@ -2213,7 +2213,7 @@ fn unread_divider(k: &Kit) -> El {
                 .py(2.0)
                 .radius(crate::theme::radius::PILL)
                 .fill(crate::theme::accent_wash(k, crate::theme::raised_fill(k)))
-                .border(0.5, k.c.bg_accent.alpha(0.35))
+                .border(0.5, line_color)
                 .child(
                     text(tr("以下为新消息"))
                         .font(font(k, 12.0, 500.0).lh(line(k, 16.0)))
@@ -2582,7 +2582,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
         .child(
             el().size(2.0, 32.0)
                 .radius(crate::theme::radius::PILL)
-                .fill(k.c.bg_accent)
+                .fill(crate::theme::accent_line(k, k.c.bg_accent))
                 .a11y_hidden(),
         )
         .child(

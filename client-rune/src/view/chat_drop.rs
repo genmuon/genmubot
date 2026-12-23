@@ -118,6 +118,7 @@ impl Carry {
         self.session == s.backend_session
             && self.view == s.chat_view
             && s.ready
+            && !super::conversation::archived(s)
             && target(s).is_some_and(|bot| bot["id"] == self.bot)
             && self.item.available(s)
             && (matches!(self.item, Item::Card { .. })
@@ -300,7 +301,10 @@ pub(super) fn phone_target(s: &State, k: &Kit) -> Option<El> {
                 .fill(crate::theme::raised_fill(k))
                 .border(
                     if active { 2.0 } else { 1.0 },
-                    k.c.text_accent.alpha(if active { 1.0 } else { 0.4 }),
+                    crate::theme::accent_line(
+                        k,
+                        k.c.text_accent.alpha(if active { 1.0 } else { 0.4 }),
+                    ),
                 )
                 .child(crate::art::avatar_in::<State>(s, bot, 30.0, k.dark))
                 .child(

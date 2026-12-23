@@ -144,10 +144,15 @@ pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
 static SHIMMER: [(f32, f32); 4] = [(0.0, 0.5), (0.06, 1.0), (0.14, 0.5), (1.0, 0.5)];
 
 /// Text Shimmer: a band of light crosses a short line left to right, one character after
-/// another, then rests until the next pass 2.2s later. Reduced motion shows the plain line.
+/// another, then rests until the next pass 2.2s later. Reduced motion shows the plain line, and
+/// so does increased contrast: letters at rest are see-through. A screen reader hears the row's
+/// label instead.
 pub(crate) fn shimmer(k: &Kit, line: &str, reduced: bool) -> El {
-    if reduced {
-        return text(line).font(font(k, 12.0, 400.0)).color(k.c.text_muted);
+    if reduced || k.is_increased_contrast() {
+        return text(line)
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .a11y_hidden();
     }
     let count = line.chars().count().max(1) as f32;
     // Known limit: one element per character, so Latin loses its kerning and a row too narrow
@@ -447,7 +452,8 @@ impl Slider {
                     .a11y_hidden(),
             )
             .children(defined.then(|| {
-                el().key("fill")
+                let fill = el()
+                    .key("fill")
                     .animated_changes()
                     .transition(rune::Transition::none())
                     .size(THUMB / 2.0 + at * travel, 6.0)
@@ -461,7 +467,8 @@ impl Slider {
                         ..Default::default()
                     })
                     .motion(slide)
-                    .a11y_hidden()
+                    .a11y_hidden();
+                crate::theme::accent_edge(k, fill)
             }));
         if let Some(every) = self.ticks.filter(|every| *every > 0.0 && max > min) {
             let first = (min / every).ceil() * every;
@@ -748,10 +755,11 @@ impl Textarea {
 /// handle is pointed at, held or focused from the keyboard. `axis_x` is a left–right pull.
 pub(crate) fn resize_bar(k: &Kit, axis_x: bool, held: bool) -> El {
     let (w, h) = if axis_x { (4.0, 40.0) } else { (40.0, 4.0) };
+    let line = crate::theme::accent_line(k, k.c.bg_accent);
     let bar = el()
         .size(w, h)
         .radius(crate::theme::radius::PILL)
-        .fill(k.c.bg_accent)
+        .fill(line)
         .a11y_hidden();
     let bar = if held {
         bar
@@ -763,7 +771,7 @@ pub(crate) fn resize_bar(k: &Kit, axis_x: bool, held: bool) -> El {
         el().size(w, h)
             .absolute(0.0, 0.0)
             .radius(crate::theme::radius::PILL)
-            .focus_ring(2.0, -2.0, k.c.bg_accent)
+            .focus_ring(2.0, -2.0, line)
             .a11y_hidden(),
     )
 }
@@ -812,8 +820,8 @@ pub fn bare_scrollbars_xy(k: &Kit, viewport: El) -> El {
 
 pub(super) fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::from_kit(k)
-        .thumb(k.c.text_muted.alpha(0.28))
-        .thumb_hover(k.c.bg_accent)
+        .thumb(crate::theme::control_line(k, k.c.text_muted.alpha(0.28)))
+        .thumb_hover(crate::theme::accent_line(k, k.c.bg_accent))
         .width(4.0)
         .hover_width(4.0)
 }

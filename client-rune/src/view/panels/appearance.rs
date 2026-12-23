@@ -222,8 +222,16 @@ pub(crate) fn colour_controls(
     compact_width: Option<f32>,
     show_palette: bool,
 ) -> El {
+    let hidden = (s.glass_mode == "flow" && crate::theme::system_opaque(s)).then(|| {
+        note("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景", k)
+            .px(10.0)
+            .pb(6.0)
+            .key("appearance-glass-note")
+    });
+    // The theme first; light or dark is a choice only the flowing theme has.
     let mut colours = group(k)
         .child(mode_row(s, k, compact_width, true).key("appearance-glass-row"))
+        .children(hidden)
         .child(divider(k).key("appearance-glass-div"));
     if s.glass_mode == "flow" {
         colours = colours
@@ -1202,6 +1210,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_theme_row_says_when_a_system_setting_hides_the_glass() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, cx| {
+                crate::theme::observe(s, cx);
+                view(s, cx)
+            },
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
+        let said = |rt: &mut Runtime<State>| {
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            rt.presented("appearance-glass-note").is_some()
+        };
+        assert!(!said(&mut rt));
+        rt.set_system_reduced_transparency(true);
+        assert!(said(&mut rt));
+        tap(&mut rt, "glass-mode-solid");
+        assert!(!said(&mut rt), "a solid theme looks as chosen");
+        tap(&mut rt, "glass-mode-flow");
+        assert!(said(&mut rt));
+        rt.set_system_reduced_transparency(false);
+        assert!(!said(&mut rt));
     }
 
     #[test]

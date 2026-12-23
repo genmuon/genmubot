@@ -1305,7 +1305,8 @@ pub(super) fn composer(
                 pill = pill.hover_group();
             }
             if plan_active {
-                pill = pill.border(0.5, k.c.bg_accent.alpha(0.38));
+                let line = crate::theme::control_line(k, k.c.bg_accent.alpha(0.38));
+                pill = pill.border(0.5, line);
             }
             pill
         }));

@@ -13,9 +13,7 @@ pub fn open_new_bot(s: &mut State) {
         ));
     }
     // NewBotDialog's name field takes the keys as the dialog opens.
-    let mut name = rune::TextEdit::new("");
-    name.focused = true;
-    s.edits.insert("new-bot-name".into(), name);
+    s.edit_mut("new-bot-name").focused = true;
 }
 
 /// The avatar's menu, hung over the avatar.
@@ -156,7 +154,7 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
             rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, badge)
                 .label(name)
                 .disabled(!s.ready)
-                .on_press(toggle_company),
+                .on_press(island_dock::once(toggle_company)),
         );
     }
     let mut button =
@@ -395,6 +393,15 @@ fn collaboration_news(s: &State) -> News {
     rooms
 }
 
+/// What the bookmarks of the Bots and the group chats have to say together, in words and marks.
+pub(super) fn hidden_news(s: &State, k: &Kit) -> Option<(String, El)> {
+    let (mut news, rooms) = (news(s), collaboration_news(s));
+    news.unread |= rooms.unread;
+    news.pending += rooms.pending;
+    let marks = bookmark_marks(&news, k)?;
+    Some((attention_words(news)?, marks))
+}
+
 pub(super) fn collaboration_has_news(s: &State) -> bool {
     let rooms = collaboration_news(s);
     rooms.unread || rooms.pending > 0
@@ -408,24 +415,8 @@ pub(super) fn collaboration_marks(s: &State, k: &Kit, island: bool) -> Option<El
     if !island {
         return collaboration_dot(s, k).map(|dot| dot.key("island-badge-collaboration"));
     }
-    let rooms = collaboration_news(s);
-    (rooms.working || rooms.unread || rooms.pending > 0).then(|| {
-        row()
-            .key("island-badge-collaboration")
-            .center_y()
-            .min_w(0.0)
-            .gap(6.0)
-            .children(rooms.working.then(|| {
-                text(tr("工作中"))
-                    .key("rooms-working")
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_muted)
-                    .min_w(0.0)
-                    .truncate()
-            }))
-            .children(unread_dot(rooms.unread, k))
-            .children(approval_badge(rooms.pending, k))
-    })
+    island_marks(collaboration_news(s), "rooms-working", k)
+        .map(|marks| marks.key("island-badge-collaboration"))
 }
 
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
@@ -473,16 +464,8 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             !s.ready || s.busy || !can_create,
             |s| super::room::open(s, None),
         ));
-    let header = island_dock::header_actions(
-        s,
-        k,
-        COLLAB,
-        "rooms-header",
-        header,
-        None,
-        "rooms-minimize",
-        |_| {},
-    );
+    let header =
+        island_dock::header_actions(s, k, COLLAB, "rooms-header", header, None, "rooms-minimize");
     let query = s
         .collaboration_filter
         .as_ref()
@@ -997,7 +980,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         head,
         None,
         "sidebar-minimize",
-        |_| {},
     );
     let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
     if narrow
@@ -1076,7 +1058,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
             .gap(8.0)
             .radius(crate::theme::radius::MD)
             .fill(crate::theme::well_fill(k))
-            .border(1.0, k.c.bg_accent.alpha(0.35))
+            .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.35)))
             .child(
                 text(genmubot_client_core::i18n::t("{0}的工作台", &[&name]))
                     .font(font(k, 13.0, 600.0))
@@ -1140,7 +1122,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .gap(2.0)
                 .radius(crate::theme::radius::MD)
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
-                .border(1.0, k.c.bg_accent.alpha(0.42));
+                .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.42)));
             let heading = &rows[0];
             card =
                 card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));
@@ -2435,52 +2417,68 @@ fn news(s: &State) -> News {
     news
 }
 
+/// What the Bot list has to say in words.
+pub(super) fn news_words(s: &State) -> Option<String> {
+    attention_words(news(s))
+}
+
 pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
     attention_dot(news(s), k)
 }
 
-fn attention_dot(news: News, k: &Kit) -> Option<El> {
+/// What waits for the owner comes first.
+fn attention_words(news: News) -> Option<String> {
     if news.pending > 0 {
-        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
-        Some(super::badge::dot(label, k))
+        let count = news.pending.to_string();
+        Some(genmubot_client_core::i18n::t("{0} 项等你处理", &[&count]))
     } else {
-        unread_dot(news.unread, k)
+        news.unread.then(|| tr("未读"))
     }
+}
+
+fn attention_dot(news: News, k: &Kit) -> Option<El> {
+    attention_words(news).map(|label| super::badge::dot(label, k))
+}
+
+fn bookmark_marks(news: &News, k: &Kit) -> Option<El> {
+    (news.pending > 0 || news.unread).then(|| {
+        el().w_full()
+            .h_full()
+            .center()
+            .children((news.pending > 0).then(|| {
+                let label =
+                    genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
+                super::badge::bookmark_count(news.pending, true, k).label(label)
+            }))
+            .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
+    })
 }
 
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     let news = news(s);
     if !island {
-        return (news.pending > 0 || news.unread).then(|| {
-            el().w_full()
-                .h_full()
-                .center()
-                .children((news.pending > 0).then(|| {
-                    let label = genmubot_client_core::i18n::t(
-                        "{0} 项等你处理",
-                        &[&news.pending.to_string()],
-                    );
-                    super::badge::bookmark_count(news.pending, true, k).label(label)
-                }))
-                .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
-        });
+        return bookmark_marks(&news, k);
     }
-    let working = news.working;
-    (working || news.unread || news.pending > 0).then(|| {
+    island_marks(news, "bots-working", k)
+}
+
+/// The dot and the count come first: the buttons under the pointer cover the end of the line.
+fn island_marks(news: News, words: &'static str, k: &Kit) -> Option<El> {
+    (news.working || news.unread || news.pending > 0).then(|| {
         row()
             .center_y()
             .min_w(0.0)
             .gap(6.0)
-            .children(working.then(|| {
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
+            .children(news.working.then(|| {
                 text(tr("工作中"))
-                    .key("bots-working")
+                    .key(words)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted)
                     .min_w(0.0)
                     .truncate()
             }))
-            .children(unread_dot(news.unread, k))
-            .children(approval_badge(news.pending, k))
     })
 }
 
@@ -2680,7 +2678,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 tx.live_only();
             })
             .label(me)
-            .on_press(open_owner_menu),
+            .on_press(island_dock::once(open_owner_menu)),
     ];
     let upgrade = if rail {
         panels::providers::cli_upgrade(s).map(|(title, ready)| {
@@ -2702,7 +2700,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             button
                 .label(title)
                 .disabled(!ready)
-                .on_press(panels::providers::start_cli_upgrade)
+                .on_press(island_dock::once(panels::providers::start_cli_upgrade))
         })
     } else {
         panels::cli_upgrade_button(s, k)
@@ -2737,22 +2735,22 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 rail_glyph(k, icon, selected)
             };
             let key = rail_key(s, k, key, &name, mark, None, [])
-                .label(name.clone())
+                .label(name)
                 .disabled(off);
             if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+                let key = super::island_dock::mark_open(s, k, key, id);
                 super::island_dock::bookmark_button(s, k, key, id)
             } else {
-                key.on_press(press)
+                key.on_press(island_dock::once(press))
             }
         } else {
-            let button = icon_button_off(key, name.clone(), icon, size, k, off, press);
+            let button = icon_button_off(key, name, icon, size, k, off, press);
             if selected {
                 crate::theme::chosen(k, button)
             } else {
                 button
             }
-        }
-        .label(name);
+        };
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)

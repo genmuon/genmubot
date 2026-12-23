@@ -63,7 +63,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
       <img src="docs/assets/readme/card-widgets-zh.webp" alt="QuickJS 原生沙箱挂件与内置 IMAP/POP3 邮件客户端" width="100%" />
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-en.webp" alt="灵动岛：在屏幕顶部直接选选项、批准请求" width="100%" />
+      <img src="docs/assets/readme/card-island-en.webp" alt="灵动岛：一眼看到 Bot 在工作或在等你，点一下打开列表" width="100%" />
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **Rust + [Rune](https://github.com/anomalyco/rune) 原生桌面端（`client-rune/`）** — 基于 [Rune](https://github.com/anomalyco/rune) 的 GPU 加速 macOS / Windows / Linux 原生界面，零 Electron 内存膨胀，具备液态毛玻璃渲染与物理弹簧动效。（仅在 macOS / Windows 预览富文本邮件或文档时按需拉起系统 WebView；Linux 端预览由系统默认应用打开。）
 - **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
 - **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
-- **灵动岛与桌面挂件** — Bot 列表和任意挂件都能拖出主窗口放到桌面，还能缩成圆形图标或灵动岛。Bot 做完、出错或需要你时，灵动岛会展开，不用切换应用就能选选项、批准请求。
+- **灵动岛与桌面挂件** — Bot 列表和任意挂件都能拖出主窗口放到桌面，还能缩成圆形图标。Bot 列表、用量、邮箱、GitHub 和日历也可以变成灵动岛。Bot 在工作或有事等你处理时，Bot 列表的灵动岛会展开，显示“工作中”或待处理数量；点一下打开列表，再进入对话处理。
 - **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
   2. **导入文件**：原生解析 ChatGPT / Claude 官方 `.zip`、`conversations.json`、`memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules` 及开放社区迁移 JSON；
