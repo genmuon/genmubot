@@ -83,6 +83,7 @@ fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Va
     Some(initial)
 }
 
+#[cfg(test)]
 pub(crate) fn reply_card(
     s: &State,
     k: &Kit,
@@ -90,6 +91,18 @@ pub(crate) fn reply_card(
     streaming: bool,
     id: &str,
     from: Option<&str>,
+) -> Option<El> {
+    reply_card_highlighted(s, k, source, streaming, id, from, false)
+}
+
+pub(crate) fn reply_card_highlighted(
+    s: &State,
+    k: &Kit,
+    source: &str,
+    streaming: bool,
+    id: &str,
+    from: Option<&str>,
+    highlighted: bool,
 ) -> Option<El> {
     let node = parsed(source, streaming, s.replies.values(id))?;
     let owner = s
@@ -122,7 +135,13 @@ pub(crate) fn reply_card(
             .color(k.c.text_muted)
             .wrap_anywhere()
     });
-    Some(col().gap(6.).child(card).children(note))
+    let mut block = col().gap(6.).child(card).children(note);
+    if highlighted {
+        block = block
+            .radius(crate::theme::radius::MD)
+            .fill(k.c.bg_accent.alpha(0.16));
+    }
+    Some(block)
 }
 
 /// A source without `every` is read once per opening.

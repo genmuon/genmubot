@@ -802,12 +802,24 @@ fn highlight_html(source: &str, pal: &SyntaxPalette) -> Vec<Span> {
 
 /// A patch's added and removed lines whole, its file and place lines quiet.
 fn highlight_diff(source: &str, k: &Kit) -> Vec<Span> {
-    let (mut out, mut at) = (Vec::new(), 0);
+    let (mut out, mut at, mut in_hunk) = (Vec::new(), 0, false);
     for line in source.split_inclusive('\n') {
         let end = at + line.trim_end().len();
-        let ink = if ["+++", "---", "@@", "diff ", "index "]
-            .iter()
-            .any(|head| line.starts_with(head))
+        let ink = if line.starts_with("diff --git ")
+            || line.starts_with("diff ")
+            || line.starts_with("Index: ")
+        {
+            in_hunk = false;
+            Some(k.c.text_muted)
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+            Some(k.c.text_muted)
+        } else if !in_hunk
+            && (line.starts_with("--- ")
+                || line.starts_with("+++ ")
+                || line.starts_with("---\t")
+                || line.starts_with("+++\t")
+                || line.starts_with("index "))
         {
             Some(k.c.text_muted)
         } else if line.starts_with('+') {

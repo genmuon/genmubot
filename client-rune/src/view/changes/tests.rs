@@ -665,6 +665,8 @@ fn submit_diff_note_preserves_unsent_draft_and_never_replaces_editing_turn() {
             task: "turn-orig".into(),
             saved_text: String::new(),
             saved_references: crate::composition::References::default(),
+            saved_attachments: Vec::new(),
+            saved_repositories: Vec::new(),
         }),
         ..State::default()
     };

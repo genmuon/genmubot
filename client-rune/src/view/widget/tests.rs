@@ -1756,3 +1756,106 @@ mod widget_security_properties {
         }
     }
 }
+
+#[test]
+fn foldable_titled_reply_cards_keep_pin_to_dock_and_reset_controls() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        let k = crate::theme::kit(false);
+        let id = "reply-fold-test";
+        let mut root: Value = serde_json::from_str(&s.composer.text).unwrap();
+        answers::offer_reset(&mut root);
+        let node = Arc::new(reply::resolve(&root, s.replies.values(id), false).into_owned());
+        let handle = Some(answers::handle(s, &k, id, &s.composer.text, &node, "b1"));
+        col()
+            .w(460.0)
+            .child(nodes::answer(s, &k, (&node, "b1"), id, id, 420.0, handle).w(420.0))
+    }
+    let id = "reply-fold-test";
+    for fold_prop in [json!({"fold": true}), json!({"folded": false})] {
+        let mut p = json!({"title": "Deploy Gate"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(fold_prop.as_object().unwrap().clone());
+        let card = json!({
+            "t": "card",
+            "p": p,
+            "c": [
+                {"t": "check", "p": {"label": "Smoke test", "key": "smoke"}}
+            ]
+        });
+        let mut s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Ops"})],
+            selected: Some("b1".into()),
+            ..State::default()
+        };
+        s.composer.text = card.to_string();
+        s.widgets.reply_room.set(420.0);
+        let mut rt = rune::Runtime::new(s, scene, (520.0, 320.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let fold_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("widget-fold-"))
+            })
+            .expect("fold disclosure button");
+        let reset_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("answer-reset-{id}")))
+            .expect("reset icon button");
+        let pin_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("answer-pin-{id}")))
+            .expect("pin handle button");
+
+        assert!(
+            fold_btn.rect[0] + fold_btn.rect[2] <= reset_btn.rect[0] + 0.5
+                && reset_btn.rect[0] + reset_btn.rect[2] <= pin_btn.rect[0] + 0.5,
+            "disclosure, reset, and pin must sit side by side without overlapping: fold={:?} reset={:?} pin={:?}",
+            fold_btn.rect,
+            reset_btn.rect,
+            pin_btn.rect
+        );
+
+        // Toggle checkbox, then reset via header reset_icon.
+        let check = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Smoke test"))
+            .expect("checkbox label")
+            .rect;
+        rt.pointer_down(check[0] + 4.0, check[1] + 4.0);
+        rt.pointer_up(check[0] + 4.0, check[1] + 4.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.replies.values(id).unwrap()["smoke"], true);
+
+        let [rx, ry, rw, rh] = reset_btn.rect;
+        rt.pointer_down(rx + rw * 0.5, ry + rh * 0.5);
+        rt.pointer_up(rx + rw * 0.5, ry + rh * 0.5);
+        rt.frame(0.0);
+        assert!(rt.state.replies.values(id).is_none());
+
+        // Fold the card: pin and reset controls remain accessible on the folded header.
+        let fold_key = fold_btn.key.clone().unwrap();
+        press(&mut rt, &fold_key);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting)
+                .all(|e| e.text.as_deref() != Some("Smoke test")),
+            "card body should hide when folded"
+        );
+        assert!(rt.find(&format!("answer-reset-{id}")).is_some());
+        press(&mut rt, &format!("answer-pin-{id}"));
+        assert!(rt.state.replies.pin(id).is_some());
+    }
+}

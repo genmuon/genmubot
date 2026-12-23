@@ -38,7 +38,7 @@ impl SearchItem {
         }
     }
 
-    fn activate(&self, s: &mut State) {
+    fn activate(&self, s: &mut State, tx: &mut rune::Tx) {
         match self {
             Self::Bot { id, .. } => {
                 super::close(s);
@@ -49,13 +49,42 @@ impl SearchItem {
                 super::close(s);
                 island_dock::show(s, &widget.id);
             }
-            Self::Chat { hit, .. } => {
-                s.follow_search_hit(hit);
-            }
+            Self::Chat { hit, .. } => jump_to_chat_hit(s, tx, hit),
             Self::Space { hit, .. } => open_space_hit(s, hit),
             Self::Memory { hit, .. } => open_memory_hit(s, hit),
         }
     }
+}
+
+fn collapse_preview(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn jump_to_chat_hit(s: &mut State, tx: &mut rune::Tx, hit: &SearchHit) {
+    if s.ready && !s.busy && s.selected.as_deref() == Some(hit.bot_id.as_str()) {
+        let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
+        if s.thread.as_deref() == target_thread
+            && let Some(index) = s
+                .messages
+                .iter()
+                .position(|m| crate::presentation::has_entry(m, hit.entry_id))
+        {
+            crate::view::stage::close(s);
+            crate::view::chat_side::close_overlay(s);
+            if s.is_room_selected() {
+                crate::view::coordination::open_records(s);
+            }
+            s.error = None;
+            s.close_search();
+            s.panel = None;
+            let key = crate::view::timeline::message_search_target(s, index, hit.entry_id, None);
+            s.flash_search_card(index, hit.entry_id, None, tx);
+            tx.instant();
+            tx.scroll_center_in_instant("chat-scroll", key);
+            return;
+        }
+    }
+    s.follow_search_hit(hit);
 }
 
 struct Section {
@@ -559,7 +588,7 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
     if matches!(scope, SearchScope::All | SearchScope::Chat) {
         let chat_count = hits(s).count();
         if chat_count > 0 {
-            content += SECTION_HEADER_H + chat_count as f32 * 44.0;
+            content += SECTION_HEADER_H + chat_count as f32 * 54.0;
         }
     }
     if current && matches!(scope, SearchScope::All | SearchScope::Space) {
@@ -641,7 +670,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         if let Some(item) =
                             items.get(s.search.selected_index).or_else(|| items.first())
                         {
-                            item.activate(s);
+                            item.activate(s, tx);
                             return true;
                         }
                         false
@@ -846,14 +875,46 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
             let Some(bot) = s.work_bots().find(|bot| bot["id"] == hit.bot_id.as_str()) else {
                 return col().key(key);
             };
-            let target = hit.clone();
-            bot_row(s, bot, key, Some(&hit.text), selected, k, move |s| {
-                s.follow_search_hit(&target);
-            })
+            chat_row(s, bot, hit, key, selected, k)
         }
         SearchItem::Space { hit, key } => space_row(hit, key, selected, k),
         SearchItem::Memory { hit, key } => memory_row(s, hit, key, selected, k),
     }
+}
+
+fn chat_row(s: &State, bot: &Value, hit: SearchHit, key: String, selected: bool, k: &Kit) -> El {
+    let name = bot["name"].as_str().unwrap_or("Bot");
+    let preview = collapse_preview(&hit.text);
+    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
+        text(name)
+            .font(font(k, 13.0, 500.0))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .truncate(),
+    );
+    let label = if preview.is_empty() {
+        name.to_owned()
+    } else {
+        let a11y = format!("{name} {preview}");
+        description = description.child(
+            text(preview)
+                .font(font(k, 12.0, 400.0))
+                .color(crate::theme::row_caption(k, selected))
+                .wrap_anywhere()
+                .max_lines(2),
+        );
+        a11y
+    };
+    crate::view::list_row::pressable(k, selected)
+        .key(key)
+        .label(label)
+        .min_h(54.0)
+        .child(crate::art::avatar(s, bot, 24.0, k.dark))
+        .child(description)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            jump_to_chat_hit(s, tx, &hit);
+            crate::view::conversation::type_next(s, tx);
+        })
 }
 
 fn bot_row(
@@ -947,19 +1008,26 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
         .map(str::trim)
         .filter(|text| !text.is_empty());
     let shown_path = format_space_path(&hit.path);
-    let subtitle = match snippet {
+    let subtitle = match snippet.map(collapse_preview).filter(|s| !s.is_empty()) {
         Some(snippet) => format!("{shown_path}\u{2003}{snippet}"),
         None => shown_path,
     };
-    let description = crate::view::titled(
-        k,
+    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
         text(display_name.clone())
             .font(font(k, 13.0, 500.0))
             .color(k.c.text_base)
-            .max_lines(1),
-        &subtitle,
-        crate::theme::row_caption(k, selected),
+            .max_lines(1)
+            .truncate(),
     );
+    if !subtitle.is_empty() {
+        description = description.child(
+            text(subtitle.clone())
+                .font(font(k, 12.0, 400.0))
+                .color(crate::theme::row_caption(k, selected))
+                .wrap_anywhere()
+                .max_lines(2),
+        );
+    }
     let target = hit.clone();
     crate::view::list_row::pressable(k, selected)
         .key(key)
@@ -1522,5 +1590,74 @@ mod tests {
         let wide = height(&state, &k, 600.0);
         let narrow = height(&state, &k, 220.0);
         assert_eq!(narrow, wide);
+    }
+
+    #[test]
+    fn chat_and_space_rows_stack_previews_and_jump_in_place_without_reloading_open_chat() {
+        let mut state = unified_state();
+        state.selected = Some("visible".into());
+        state.chat_view = 9;
+        state.composer = TextEdit::new("keep my draft");
+        state.replace_messages(vec![json!({
+            "id": 42,
+            "entry": 42,
+            "role": "assistant",
+            "text": "First line\n\n   Second line with details"
+        })]);
+        seed_results(&mut state, "First");
+        state.search.hits[0].text = "First line\n\n   Second line with details".into();
+        state.search.space_hits[0].snippet = Some("Line A\n   Line B".into());
+
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let find_text = |needle: &str| {
+            elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing text {needle:?}"))
+                .rect
+        };
+        let chat_preview = find_text("First line Second line with details");
+        let chat_row_rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("search-hit-42"))
+            .unwrap()
+            .rect;
+        assert!(
+            chat_preview[1] > chat_row_rect[1] + 16.0,
+            "chat preview should stack below title"
+        );
+        let space_title = find_text("tokyo-notes.md");
+        let space_preview = elements
+            .iter()
+            .find(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Line A Line B"))
+            })
+            .expect("collapsed space preview")
+            .rect;
+        assert!(
+            space_preview[1] >= space_title[1] + space_title[3] - 1.0,
+            "space preview should stack below title"
+        );
+
+        // Activating a loaded chat hit scrolls in place without reloading or wiping the draft.
+        tap(&mut rt, "search-hit-42");
+        assert!(rt.state.panel.is_none());
+        assert_eq!(rt.state.chat_view, 9);
+        assert_eq!(rt.state.messages.len(), 1);
+        assert!(rt.state.search.location.is_none());
+        assert_eq!(rt.state.search.highlight.map(|(id, _)| id), Some(42));
+        assert_eq!(rt.state.composer.text, "keep my draft");
+        assert!(rt.state.actions.is_empty());
     }
 }

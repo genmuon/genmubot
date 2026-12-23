@@ -5192,6 +5192,40 @@ pub(crate) fn apply_prepared_chat(
     {
         return false;
     }
+    let mut thread = thread;
+    let mut thread_normalized = false;
+    if state.chat_only() && state.thread.is_some() && state.thread == prepared.private_thread {
+        let old_key = state.draft_key();
+        thread = None;
+        state.thread = None;
+        state.remember_thread();
+        let new_key = state.draft_key();
+        let temp_draft = state.drafts.remove(&old_key).unwrap_or_default();
+        if state.composer.text.is_empty() {
+            let restored = state
+                .drafts
+                .get(&new_key)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(temp_draft);
+            if !restored.is_empty() {
+                let was_focused = state.composer.focused;
+                state.composer = TextEdit::new(&restored);
+                state.composer.focused = was_focused;
+                state.composer_edited();
+                state.drafts.insert(new_key, restored);
+            }
+        } else {
+            state.drafts.insert(new_key, state.composer.text.clone());
+        }
+        if let Some(loc) = state.search.location.as_mut()
+            && loc.scope.conversation.bot == bot
+            && Some(loc.scope.conversation.thread.as_str()) == prepared.private_thread.as_deref()
+        {
+            loc.scope.conversation.thread.clear();
+        }
+        thread_normalized = true;
+    }
     if let Some(tab) = thread.as_deref()
         && chat_tab_missing_parts(
             prepared.bot_id.as_deref(),
@@ -5337,9 +5371,10 @@ pub(crate) fn apply_prepared_chat(
         old.len() != new.len() || old.iter().rev().zip(new.iter().rev()).any(|(a, b)| a != b)
     };
     let changed = if fingerprint_matched {
-        read_changed
+        thread_normalized || read_changed
     } else {
-        read_changed
+        thread_normalized
+            || read_changed
             || messages_differ(&state.messages, &prepared.messages)
             || state.queued_messages != prepared.queued
             || state.supplement_task != prepared.supplement
@@ -5914,6 +5949,7 @@ fn apply_sent(
         let _ = state
             .composition
             .set_reply(edit.conversation, edit.saved_references.reply);
+        state.restore_turn_edit_media(&key, edit.saved_attachments, edit.saved_repositories, true);
         if remaining.is_empty() && !edit.saved_text.is_empty() {
             remaining = edit.saved_text;
         }
@@ -6056,7 +6092,23 @@ fn apply_drafts(
             {
                 // This is the complete server list for the conversation. A missing item
                 // was removed or sent elsewhere. Local mutations bump the revision above.
-                state.draft_attachments.insert(scope.key.clone(), files);
+                let visible = if let Some(edit) = state.editing_turn.as_ref().filter(|edit| {
+                    crate::model::conversation_draft_key(&edit.conversation) == scope.key
+                }) {
+                    files
+                        .into_iter()
+                        .filter(|f| {
+                            !f["id"].as_str().is_some_and(|id| {
+                                edit.saved_attachments
+                                    .iter()
+                                    .any(|saved| saved["id"].as_str() == Some(id))
+                            })
+                        })
+                        .collect()
+                } else {
+                    files
+                };
+                state.draft_attachments.insert(scope.key.clone(), visible);
             }
             state.attachment_ready.insert(scope.key.clone());
             state.attachment_errors.remove(&scope.key);
