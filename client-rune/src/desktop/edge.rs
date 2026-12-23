@@ -133,6 +133,7 @@ pub(crate) struct Edge {
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
     /// moved them, which names it for [`NAMED`]; and the turn not yet a notch.
     computer: Option<String>,
+    primary_name: String,
     named: Option<Instant>,
     turned: f32,
 }
@@ -159,6 +160,7 @@ struct Shown {
     boot: Value,
     bots: Vec<Value>,
     computer: Option<String>,
+    primary_name: String,
 }
 
 /// An open storage page with no report yet is loading, not an empty disk.
@@ -544,6 +546,7 @@ impl Bar {
                 boot: Value::Null,
                 bots: Vec::new(),
                 computer,
+                primary_name: crate::view::primary_computer(state, "/computers"),
             };
             // The page's data is copied only while the card shows it.
             if state.usage.edge {
@@ -592,6 +595,7 @@ impl Bar {
                             turn.update(move |edge, tx| edge.wheel(dy, tx))
                         });
                     }
+                    edge.primary_name = shown.primary_name.clone();
                     if edge.computer != shown.computer {
                         edge.named = (!reveal).then(Instant::now);
                         edge.computer = shown.computer.clone();
@@ -711,6 +715,7 @@ impl Edge {
             slide: None,
             press_watch: PressWatch::default(),
             computer: None,
+            primary_name: crate::theme::tr("主服务器"),
             named: None,
             turned: 0.0,
             geo: Geo {
@@ -1403,7 +1408,7 @@ fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
                     let name = edge
                         .computer
                         .clone()
-                        .unwrap_or_else(|| crate::theme::tr("主服务器"));
+                        .unwrap_or_else(|| edge.primary_name.clone());
                     text(name)
                         .key("usage-peek-device")
                         .font(crate::theme::font(k, 12.0, 400.0))
@@ -1486,7 +1491,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         let name = edge
             .computer
             .clone()
-            .unwrap_or_else(|| crate::theme::tr("主服务器"));
+            .unwrap_or_else(|| edge.primary_name.clone());
         bar.child(
             row()
                 .key("usage-edge-computer")

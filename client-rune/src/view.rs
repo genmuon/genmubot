@@ -557,12 +557,41 @@ pub fn open_link(s: &mut State, url: &str) {
 const COMPANY_LINK: &str = "genmubot-company:";
 const COMPANY_LINK_NOTICE: &str = "company-link-notice";
 
-fn primary_computer(s: &State, path: &str) -> String {
-    s.computers(path)
+/// A container's short hostname can change on every restart. Keep the host ID
+/// for routing, never as the default label or as the initial value of a rename.
+pub fn usable_server_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    let container = matches!(name.len(), 12 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+    (!container && !matches!(name, "" | "这台 Mac" | "主服务器")).then_some(name)
+}
+
+pub fn server_display_name(raw: &str) -> String {
+    usable_server_name(raw).map_or_else(|| tr("主服务器"), str::to_owned)
+}
+
+pub(crate) fn primary_computer(s: &State, path: &str) -> String {
+    let machine = s
+        .computers(path)
         .and_then(<[_]>::first)
-        .and_then(|c| c.str_nonempty("name"))
-        .filter(|name| !matches!(*name, "这台 Mac" | "主服务器"))
-        .map_or_else(|| tr("当前工作台"), str::to_owned)
+        .and_then(|c| c.str_nonempty("name"));
+    primary_label(s, machine)
+}
+
+fn primary_label(s: &State, machine: Option<&str>) -> String {
+    if let Some(team) = s.team() {
+        let (me, status, owned) = active_company_records(s);
+        let name = owned
+            .and_then(|t| t["host"]["name"].as_str())
+            .or_else(|| team["server_name"].as_str())
+            .or_else(|| me.and_then(|m| m["server_name"].as_str()))
+            .or_else(|| status.and_then(|m| m["server_name"].as_str()))
+            .or(machine);
+        return server_display_name(name.unwrap_or_default());
+    }
+    match machine {
+        None | Some("这台 Mac" | "主服务器") => tr("当前工作台"),
+        Some(name) => server_display_name(name),
+    }
 }
 
 /// A computer's name as its select and list write it: an offline one says so.
@@ -578,8 +607,10 @@ pub fn active_company(s: &State) -> Option<&str> {
     s.team()?.str_nonempty("company")
 }
 
-pub fn active_company_name(s: &State) -> Option<&str> {
-    let id = active_company(s)?;
+fn active_company_records(s: &State) -> (Option<&Value>, Option<&Value>, Option<&Value>) {
+    let Some(id) = active_company(s) else {
+        return (None, None, None);
+    };
     let me = s
         .hooks
         .policy()
@@ -593,9 +624,15 @@ pub fn active_company_name(s: &State) -> Option<&str> {
         .and_then(|path| s.panel_cache.get(path))
         .filter(|status| status["company"] == id);
     let directory = s.panel_cache.get(panels::OWNED_TEAMS);
-    let directory_name = directory
+    let owned = directory
         .and_then(|directory| directory["teams"].as_array())
-        .and_then(|teams| teams.iter().find(|team| team["id"] == id))
+        .and_then(|teams| teams.iter().find(|team| team["id"] == id));
+    (me, status, owned)
+}
+
+pub fn active_company_name(s: &State) -> Option<&str> {
+    let (me, status, owned) = active_company_records(s);
+    let directory_name = owned
         .and_then(|team| team["name"].as_str())
         .filter(|name| !name.trim().is_empty());
     me.and_then(|me| me["team_name"].as_str())

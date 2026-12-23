@@ -2965,7 +2965,14 @@ fn standing(computer: &Value) -> (&'static str, Tone) {
 /// folds the list again. This device is listed too, marked, but cannot be chosen.
 fn devices(s: &State, k: &Kit) -> Option<El> {
     let found = s.screen.computers.as_ref()?["computers"].as_array()?;
-    let name = |c: &Value| genmubot_client_core::i18n::t_server(c["name"].as_str().unwrap_or(""));
+    let name = |c: &Value| {
+        let raw = c["name"].as_str();
+        if c["id"] == "mac" {
+            crate::view::primary_label(s, raw)
+        } else {
+            genmubot_client_core::i18n::t_server(raw.unwrap_or_default())
+        }
+    };
     let badges = |c: &Value| {
         let (words, tone) = standing(c);
         let mut tags = row().gap(4.0).center_y();

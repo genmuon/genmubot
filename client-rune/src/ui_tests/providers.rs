@@ -2419,3 +2419,60 @@ fn live_and_completed_thoughts_expand_only_in_the_sidebar() {
     rt.tap_key("thinking-toggle-task-think");
     assert!(rt.no("thinking-card-task-think"));
 }
+
+#[test]
+fn primary_computer_filters_container_names_and_scopes_aliases_by_team() {
+    let mut s = state();
+    let path = "/computers";
+    for name in ["abc123def456", &"ABCDef09".repeat(8)] {
+        s.panel_cache.insert(
+            path.into(),
+            json!({"computers":[{"name":name},{"id":"pc","name":"Studio-PC","online":true}]}),
+        );
+        assert_eq!(primary_computer(&s, path), tr("主服务器"));
+        assert_eq!(s.work_computers(path).next().unwrap().1, "Studio-PC");
+    }
+    s.boot = json!({"team":{"company":"a","server_name":"Office NAS"}});
+    assert_eq!(primary_computer(&s, path), "Office NAS");
+    s.panel_cache.insert(
+        panels::OWNED_TEAMS.into(),
+        json!({"teams":[
+            {"id":"b","host":{"name":"Branch"}},
+            {"id":"a","host":{"name":"  Shared NAS  "}}
+        ]}),
+    );
+    assert_eq!(primary_computer(&s, path), "Shared NAS");
+    s.boot["team"] = json!({"company":"b"});
+    assert_eq!(primary_computer(&s, path), "Branch");
+    s.boot["team"] = json!({"company":"c"});
+    assert_eq!(primary_computer(&s, path), tr("主服务器"));
+    s.boot = Value::Null;
+    for name in ["Mac Studio", "DESKTOP-123", "abcdef01234g", "abcdef0123456"] {
+        s.panel_cache
+            .insert(path.into(), json!({"computers":[{"name":name}]}));
+        assert_eq!(primary_computer(&s, path), name);
+    }
+    assert_eq!(primary_computer(&s, "/unknown"), tr("当前工作台"));
+}
+
+#[test]
+fn provider_picker_hides_container_ids_in_the_trigger_and_menu() {
+    for width in [390., 1180.] {
+        let mut s = provider_state();
+        s.ed("settings-mobile-reading", "on");
+        s.put("/computers", json!({"computers":[{"name":"abcdef123456"},{"id":"desktop","name":"Mac Studio","work_online":true}]}));
+        let mut rt = runtime(s, (width, 800.0));
+        assert_texts(&rt, &[&tr("主服务器")]);
+        rt.upd(|s| {
+            s.panel_cache.get_mut("/computers").unwrap()["computers"][0]["name"] =
+                json!("Office NAS")
+        });
+        rt.tap_key("providers-computer-trigger");
+        assert_texts(&rt, &["Office NAS", "Mac Studio"]);
+        assert!(
+            !all_texts(&rt)
+                .iter()
+                .any(|line| line.contains("abcdef123456"))
+        );
+    }
+}
