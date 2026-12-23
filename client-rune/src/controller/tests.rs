@@ -2325,6 +2325,37 @@ fn the_chat_side_of_one_account_does_not_reach_another() {
     }
 }
 
+/// The page of a long task may hold nothing else of it.
+#[test]
+fn the_changes_of_a_group_task_name_the_bot_that_made_them() {
+    let mut rt = runtime(
+        State {
+            backend_session: Some(7),
+            selected: Some("room".into()),
+            ..State::default()
+        },
+        (1280.0, 860.0),
+    );
+    let event = |id: i64, event: Value| {
+        json!({"id": id, "task_id": "t", "kind": "task_event",
+            "created_at": "2026-12-23T01:02:00Z", "event": event})
+    };
+    let files = json!([{"path": "a.rs", "before": "b", "after": "a", "added": 1, "removed": 1,
+        "diff": "-x\n+y\n"}]);
+    let body = json!({"bot": {"id": "room"}, "older": true,
+    "tasks": [{"id": "t", "status": "completed", "bot_id": "member"}],
+    "entries": [
+        event(1, json!({"kind": "file_changes", "data": {"files": files}})),
+        event(2, json!({"kind": "completed", "data": {}})),
+    ]});
+    rt.update(|s, tx| {
+        apply_fixture_chat(s, s.chat_view, "room".into(), None, body, tx);
+    });
+    let rows = &rt.state.messages;
+    let changes = rows.iter().find(|row| row["role"] == "changes").unwrap();
+    assert_eq!(changes["speaker"], "member");
+}
+
 /// The settings are read before the widgets are. The panel waits for those that take its room.
 #[test]
 fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
@@ -2337,8 +2368,15 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
     value["selected"] = json!("alpha");
     value["dockColumns"] = json!([["bots"], ["cal"]]);
     value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
-    for (width, fits) in [(1180.0, false), (1600.0, true)] {
-        let (state, _receive, events) = connected();
+    // What the last session left is shown until then, without the widgets.
+    for (width, fits, left) in [
+        (1180.0, false, false),
+        (1600.0, true, false),
+        (1180.0, false, true),
+        (1600.0, true, true),
+    ] {
+        let (mut state, _receive, events) = connected();
+        state.snapshot_preview = left;
         let mut rt = runtime(state, (width, 860.0));
         send_reconnect(&events, 1, "account-a", "primary-a", value.clone());
         let polls = |rt: &mut rune::Runtime<State>| {

@@ -1851,8 +1851,10 @@ pub(crate) fn dialogue_with_models_and_tasks(
     let rows = rows
         .into_iter()
         .map(|(_, _, mut row)| {
-            if matches!(string(&row, "role"), "assistant" | "file" | "plan")
-                && row["notice"] != true
+            if matches!(
+                string(&row, "role"),
+                "assistant" | "changes" | "file" | "plan"
+            ) && row["notice"] != true
                 && let Some(speaker) = tasks
                     .get(string(&row, "task_id"))
                     .and_then(|task| task["bot_id"].as_str())
