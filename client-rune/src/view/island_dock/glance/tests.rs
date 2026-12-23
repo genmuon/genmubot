@@ -668,6 +668,57 @@ fn a_fast_double_click_on_a_bookmark_counts_once() {
     }
 }
 
+/// Only a press waits for the end of the double-click.
+#[test]
+fn a_page_that_opened_under_the_pointer_scrolls_at_once() {
+    let mut rt = screen(fixtures::shelf, 1180., 420.);
+    let (x, y) = rt.find("usage-entry").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    settle(&mut rt);
+    let words = |rt: &Runtime<State>| -> Vec<f32> {
+        let all = rt.elements().into_iter();
+        all.filter(|e| e.text.is_some() && e.path.contains("usage"))
+            .map(|e| e.rect[1])
+            .collect()
+    };
+    let before = words(&rt);
+    rt.wheel(x, y, -40.);
+    rt.frame(0.1);
+    settle(&mut rt);
+    assert_ne!(words(&rt), before);
+}
+
+/// It takes nothing in, so nothing says it would.
+#[test]
+fn a_letter_carried_over_an_archived_conversation_is_offered_no_place() {
+    for archived in [false, true] {
+        let mut rt = screen(fixtures::shelf, 1280., 780.);
+        rt.update(|s, _| {
+            show(s, MAIL);
+            if archived {
+                s.thread = Some("old".into());
+                s.threads =
+                    vec![serde_json::json!({"id": "old", "title": "Old", "archived": true})];
+            }
+        });
+        settle(&mut rt);
+        rt.update(|s, _| s.mail.actions.clear());
+        settle(&mut rt);
+        let (x, y) = rt.find("mail-message-sample-0").unwrap();
+        let [left, top, w, h] = rect(&rt, "chat-surface");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        for (x, y) in [(x + 12., y + 3.), (left + w * 0.6, top + h * 0.5)] {
+            rt.pointer_move(x, y);
+            rt.frame(0.02);
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.presented("drop-veil").is_some(), !archived);
+    }
+}
+
 #[test]
 fn a_saved_bookmark_puts_its_widget_away_only_while_that_shows_it() {
     for target in [

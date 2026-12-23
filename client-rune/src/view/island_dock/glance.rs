@@ -578,6 +578,8 @@ pub(in crate::view) fn double_click(s: &State, origin: [f32; 2], zoom: f32) -> O
             .size(size, size)
             .preserve_focus_on_press(true)
             .a11y_hidden()
+            .wheel_passes_below()
+            .hover_passes_below()
             .on_press(|_: &mut State| {}),
     )
 }

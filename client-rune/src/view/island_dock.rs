@@ -1910,7 +1910,12 @@ fn open_tab(k: &Kit) -> El {
         .absolute(0.0, 6.0)
         .size(3.0, 20.0)
         .radius(crate::theme::radius::PILL)
-        .fill(k.c.bg_accent)
+        // With Increase contrast on, the accent itself may be too faint for a line.
+        .fill(if k.is_increased_contrast() {
+            k.c.border_focus
+        } else {
+            k.c.bg_accent
+        })
         .inert()
 }
 

@@ -118,6 +118,7 @@ impl Carry {
         self.session == s.backend_session
             && self.view == s.chat_view
             && s.ready
+            && !super::conversation::archived(s)
             && target(s).is_some_and(|bot| bot["id"] == self.bot)
             && self.item.available(s)
             && (matches!(self.item, Item::Card { .. })
