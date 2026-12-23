@@ -108,6 +108,38 @@ class VersionOnly(unittest.TestCase):
             self.git("commit", "-qa", "--amend", "--no-edit")
             self.check(False)
 
+    def test_every_merged_pr_is_accounted_for(self):
+        """A release cannot be cut while a merged PR is in neither a line nor "quiet"."""
+        self.git("reset", "-q", "--hard", self.base)
+        for title in ("Show a card (#7)", "Split a module (#8)", "Not a PR"):
+            self.git("commit", "-q", "--allow-empty", "-m", title)
+        line = dict.fromkeys(bump.LANGUAGES, "Card: It stays open")
+        staged = {"next": [{"kind": "feature", "prs": [7], **line}], "dates": {},
+                  "summaries": {"next": dict.fromkeys(bump.LANGUAGES, "A card that stays")}}
+        run = lambda: subprocess.run([sys.executable, "scripts/bump.py", "patch"], cwd=self.root,
+                                     text=True, capture_output=True)
+
+        self.notes.write_text(json.dumps(staged))
+        self.git("commit", "-qam", "Stage notes (#9)")
+        refused = run()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("2 of 3", refused.stderr)
+        self.assertIn("#8 Split a module", refused.stderr)
+        self.assertNotIn("#7", refused.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        self.notes.write_text(json.dumps({"quiet": [8, 9], **staged}))
+        self.git("commit", "-qam", "Stage notes, again (#9)")
+        base = self.git("rev-parse", "HEAD")
+        done = run()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Not in the notes: #8 Split a module", done.stdout)
+        written = json.loads(self.notes.read_text())
+        self.assertNotIn("quiet", written)
+        self.assertEqual(written[next(iter(written["dates"]))], [{"kind": "feature", **line}])
+        self.git("commit", "-qam", "bump")
+        self.check(True, base)
+
 
 if __name__ == "__main__":
     unittest.main()

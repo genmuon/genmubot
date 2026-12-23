@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 import json
 import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,15 +101,49 @@ def valid_summary(summary):
     return True
 
 
+def merged_prs():
+    """Number and title of every PR merged since the version last changed.
+
+    Known limit: a PR merged while the bump itself waits to merge is not seen by either release.
+    """
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    last = git("log", "-1", "--format=%H", "-G^version = ", "--", "server/Cargo.toml")
+    titles = git("log", "--reverse", "--format=%s", f"{last}..HEAD").splitlines()
+    found = (re.fullmatch(r"(.*) \(#(\d+)\)", title) for title in titles)
+    return {int(match[2]): match[1] for match in found if match}
+
+
+def account_for(merged, lines, quiet):
+    """Take each line's "prs" off it. Every merged PR must be in one of them or in "quiet"."""
+    named = {number for line in lines for number in line.pop("prs", [])}
+    missing = [f"  #{n} {title}" for n, title in merged.items() if n not in named | set(quiet)]
+    if missing:
+        raise SystemExit(
+            f"release-notes.json: {len(missing)} of {len(merged)} merged PRs are not accounted for.\n"
+            'Name each in the "prs" of the line that tells users about it, or in "quiet" when users '
+            "cannot notice it:\n" + "\n".join(missing)
+        )
+    for number in sorted(set(quiet) - named):
+        print(f"Not in the notes: #{number} {merged.get(number, '')}")
+
+
 def date_notes(version):
     """Move staged release notes under "next" (and summaries["next"]) to `version`, dated today."""
     notes = json.loads(NOTES.read_text())
     lines = notes.pop("next", [])
+    quiet = notes.pop("quiet", [])
+    account_for(merged_prs(), lines, quiet)
     summaries = dict(notes.pop("summaries", {}))
     next_summary = summaries.pop("next", None)
     if not lines:
         if next_summary is not None:
             raise SystemExit('release-notes.json: summaries["next"] is set while "next" is empty')
+        if quiet:
+            notes = {"next": [], "summaries": summaries, **notes}
+            NOTES.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n")
         return
     if not valid_summary(next_summary):
         raise SystemExit(

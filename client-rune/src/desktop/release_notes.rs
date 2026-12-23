@@ -95,7 +95,7 @@ mod tests {
         // The card lists every skipped version: a line copied into a later one shows twice.
         let mut said = std::collections::HashSet::new();
         for (version, lines) in &all {
-            if version == "dates" || version == "summaries" {
+            if matches!(version.as_str(), "dates" | "summaries" | "quiet") {
                 continue;
             }
             assert!(
