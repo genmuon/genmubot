@@ -44,14 +44,15 @@ pub(crate) fn hover_control(s: &State, control: &str, inside: bool) {
 pub(crate) fn poll(s: &State, now: f64, tx: &mut rune::Tx) -> bool {
     let sprites_ready = drain_ready_mips(s);
     s.characters.pressed(crate::desktop::primary_pointer_down());
+    let always_active = cfg!(any(target_os = "ios", target_os = "android"))
+        || (s.fixture && s.boot["_rune_fixture_animation"] == true);
     sprites_ready
-        | s.characters.poll(
+        | s.characters.poll_with_focus(
             now,
             // A phone host draws frames only while its view is on screen; without this the clock
             // stays at 0 and every idle face is frozen mid-pose (one name lands mid-spin, upside down).
-            cfg!(any(target_os = "ios", target_os = "android"))
-                || (s.fixture && s.boot["_rune_fixture_animation"] == true)
-                || crate::desktop::visible(),
+            always_active || crate::desktop::visible(),
+            always_active || crate::desktop::focused(),
             tx,
         )
 }
