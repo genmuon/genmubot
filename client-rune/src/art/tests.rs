@@ -133,6 +133,7 @@ fn alignment_runtime(
             boot: json!({"owner_avatar":"🤖"}),
             bots: vec![json!({"id":"bot","name":name,"avatar_emoji":"🤖","avatar_shape":shape,"avatar_angle":-20,"avatar_body":"#ff0000","main":true})],
             selected: Some("bot".into()),
+            thinking: vec![("live".into(), "bot".into(), String::new())],
             messages: (0..12).map(|id| json!({"id":id,"role":"assistant","text":"Avatar alignment\nOriginal artwork\nVisible eyes\nScroll and cached rows"})).collect(),
             images: Some(rune::ImageCache::new(Arc::new(|| {}))),
             glass_mode: "flow".into(),
@@ -240,10 +241,15 @@ fn assert_registered_eyes(rt: &rune::Runtime<State>) -> Vec<rune::ElementInfo> {
         })
         .cloned()
         .collect();
-    assert!(
-        eyes.len() >= 4,
-        "the real workbench must contain multiple complete avatars"
-    );
+    // Scrolling back can unmount the thinking row. The header stays in view.
+    let eye_count = |slot: &str| eyes.iter().filter(|eye| eye.path.contains(slot)).count();
+    assert_eq!(eye_count("chat-bot-avatar/"), 2, "chat header");
+    if elements
+        .iter()
+        .any(|e| e.key.as_deref() == Some("thinking-avatar"))
+    {
+        assert_eq!(eye_count("thinking-avatar/"), 2, "working Bot");
+    }
     for eye in &eyes {
         let avatar = elements
             .iter()
@@ -390,7 +396,7 @@ fn gpu_workbench_draws_both_original_eyes_on_the_mask_after_live_scroll_frames()
         let (pixels, size) = render_art_pixels(&mut rt, &gpu);
         let mut checked = 0;
         // An eye under 4 pixels across is all edge: smoothing leaves it no solid dark pixel
-        // to find, as on a reply's 20pt face at 1x.
+        // to find, as on the thinking row's 20pt face at 1x.
         for eye in eyes.into_iter().filter(|e| {
             e.opacity > 0.9
                 && e.rect[2] * scale >= 4.0
@@ -797,6 +803,7 @@ fn a_meme_moves_like_the_robot_and_holds_still_for_reduced_motion() {
             s,
             &json!({"id":"bot","name":"Frog","avatar_material":"milk-frog"}),
             "task",
+            None,
             56.0,
             false,
         ))
@@ -845,6 +852,7 @@ fn a_working_face_sways_without_running_the_view() {
             s,
             &json!({"id":"bot","name":"Robot","avatar_shape":"shape_05"}),
             "task",
+            None,
             56.0,
             false,
         ))
