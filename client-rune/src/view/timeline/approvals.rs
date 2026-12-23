@@ -94,10 +94,7 @@ pub(crate) fn approve_ready(s: &State, action: &Value) -> bool {
         .get("gmail_preview")
         .is_some_and(|preview| !preview["body"].is_object())
         || action["connector"] == "computer" && computer(action).is_none()
-        || action["connector"] == SSH_DEPLOY
-            && ssh_operation(action).is_none()
-            && deployment(action).is_none()
-            && ssh_import(action).is_none())
+        || action["connector"] == SSH_DEPLOY && ssh_request(action).is_none())
 }
 
 /// What the card says on top (app mark, title, what it does in small type) and in its middle.
@@ -183,38 +180,31 @@ fn facts(rows: Vec<(usize, String, String)>, k: &Kit) -> El {
 /// what it says.
 fn gmail(letter: &Value, k: &Kit) -> El {
     let said = |key: &str| value(letter, key);
-    let subject = Some(said("subject"))
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| tr("（无主题）"));
-    let mut recipients = t("发给 {0}", &[said("to")]);
-    for (key, words) in [("cc", "，抄送 {0}"), ("bcc", "，密送 {0}")] {
-        if !said(key).is_empty() {
-            recipients.push_str(&t(words, &[said(key)]));
-        }
-    }
-    let mut rows = DetailRows::new(k);
-    rows.copy("approval-mail-subject", subject);
-    rows.line("approval-mail-recipients", recipients);
+    let mut rows = CardBuilder::default();
+    rows.copy(
+        "approval-mail-subject",
+        mail_subject(Some(said("subject")), "（无主题）"),
+    );
+    rows.line(
+        "approval-mail-recipients",
+        mail_recipients(said("to"), said("cc"), said("bcc")),
+    );
     // Who it says it is from and where an answer goes are part of what is approved.
     for (field, name, key) in [
         ("from", "发件人", "approval-mail-sender"),
         ("reply_to", "回信地址", "approval-mail-reply-to"),
     ] {
-        rows.opt_dot(key, name, said(field));
+        rows.dot(key, name, said(field));
     }
     // Every part that is read as the letter. A reader shows the laid-out one, so that comes
     // first; a plain one that says something else is shown too, under its name.
     let body = &letter["body"];
     if !body.is_object() {
-        rows.push(
-            super::super::notice::danger(
-                k,
-                tr("无法完整展示这封邮件，请改用纯文字或简化内容后重新申请批准。"),
-            )
-            .key("approval-gmail-unavailable"),
+        rows.danger(
+            "approval-gmail-unavailable",
+            tr("无法完整展示这封邮件，请改用纯文字或简化内容后重新申请批准。"),
         );
-        return rows.card("approval-gmail-message");
+        return rows.section(k, "approval-gmail-message");
     }
     let (laid_out, plain) = (value(body, "laid_out"), value(body, "plain"));
     let both = !laid_out.trim().is_empty();
@@ -223,17 +213,12 @@ fn gmail(letter: &Value, k: &Kit) -> El {
     }
     if !plain.trim().is_empty() && !plain.split_whitespace().eq(laid_out.split_whitespace()) {
         if both {
-            rows.push(label(tr("纯文字版"), k));
+            rows.line("", tr("纯文字版"));
         }
         rows.copy("approval-mail-plain", plain.trim());
     }
-    for (i, name) in letter.list("files").iter().enumerate() {
-        rows.line(
-            format!("approval-mail-file-{i}"),
-            t("附件：{0}", &[name.as_str().unwrap_or_default()]),
-        );
-    }
-    rows.card("approval-gmail-message")
+    push_mail_files(&mut rows, letter.list("files"), false);
+    rows.section(k, "approval-gmail-message")
 }
 
 /// What a request does, as one verb. A widget's own confirm card says it the same way.
@@ -569,105 +554,151 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         .children((!fields.is_empty()).then(|| panels::list(k, fields)))
 }
 
-struct DetailRows<'a> {
-    k: &'a Kit,
-    body: Vec<El>,
+/// Declarative approval detail row shared across all connector renderers.
+#[derive(Default)]
+struct DetailLine {
+    key: Option<String>,
+    label: Option<String>,
+    text: String,
+    danger: bool,
+    mono: bool,
+    copy: bool,
+    accent: bool,
 }
 
-impl<'a> DetailRows<'a> {
-    fn new(k: &'a Kit) -> Self {
-        Self {
-            k,
-            body: Vec::new(),
+fn render_detail_lines(k: &Kit, lines: impl IntoIterator<Item = DetailLine>) -> Vec<El> {
+    let (mut out, mut fields) = (Vec::new(), Vec::new());
+    for line in lines {
+        if !line.danger
+            && let Some(name) = line.label
+        {
+            let row = fact(k, 0, name, line.text);
+            fields.push(line.key.map_or(row.clone(), |key| row.key(key)));
+            continue;
+        }
+        if !fields.is_empty() {
+            out.push(panels::list(k, std::mem::take(&mut fields)));
+        }
+        let el = if line.danger {
+            super::super::notice::danger(k, line.text)
+        } else if line.mono {
+            label(line.text, k).font(font(k, 12.0, 400.0).mono())
+        } else if line.copy {
+            copy(line.text, k)
+        } else if line.accent {
+            label(line.text, k).color(k.c.text_accent)
+        } else {
+            label(line.text, k)
+        };
+        out.push(line.key.map_or(el.clone(), |key| el.key(key)));
+    }
+    if !fields.is_empty() {
+        out.push(panels::list(k, fields));
+    }
+    out
+}
+
+enum CardItem {
+    Line(DetailLine),
+    El(El),
+}
+
+fn render_card_body(k: &Kit, items: Vec<CardItem>) -> Vec<El> {
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
+    for item in items {
+        match item {
+            CardItem::Line(line) => pending.push(line),
+            CardItem::El(el) => {
+                out.extend(render_detail_lines(k, std::mem::take(&mut pending)));
+                out.push(el);
+            }
         }
     }
+    out.extend(render_detail_lines(k, pending));
+    out
+}
 
-    fn line(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
-        self.body.push(label(words, self.k).key(key));
+#[derive(Default)]
+struct CardBuilder(Vec<CardItem>);
+
+impl CardBuilder {
+    fn line_opt(&mut self, key: &str, text: impl Into<String>, f: impl FnOnce(&mut DetailLine)) {
+        let mut line = DetailLine {
+            key: (!key.is_empty()).then(|| key.to_owned()),
+            text: text.into(),
+            ..Default::default()
+        };
+        f(&mut line);
+        self.0.push(CardItem::Line(line));
     }
-
-    fn accent(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
-        self.body
-            .push(label(words, self.k).key(key).color(self.k.c.text_accent));
+    fn line(&mut self, key: impl AsRef<str>, words: impl Into<String>) {
+        self.line_opt(key.as_ref(), words, |_| {});
     }
-
-    fn copy(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
-        self.body.push(copy(words, self.k).key(key));
+    fn accent(&mut self, key: &str, words: impl Into<String>) {
+        self.line_opt(key, words, |l| l.accent = true);
     }
-
-    fn dot(
-        &mut self,
-        key: impl rune::memo::IntoMemoKey,
-        caption: &str,
-        val: impl std::fmt::Display,
-    ) {
-        self.line(key, format!("{}\u{2003}{val}", tr(caption)));
+    fn copy(&mut self, key: impl AsRef<str>, words: impl Into<String>) {
+        self.line_opt(key.as_ref(), words, |l| l.copy = true);
     }
-
-    fn opt_dot(&mut self, key: impl rune::memo::IntoMemoKey, caption: &str, val: &str) {
+    fn dot(&mut self, key: impl AsRef<str>, caption: &str, val: &str) {
         if !val.is_empty() {
-            self.dot(key, caption, val);
+            self.line(key, format!("{}\u{2003}{val}", tr(caption)));
         }
     }
-
-    fn card(self, key: &str) -> El {
-        col().w_full().gap(5.0).key(key).children(self.body)
+    fn danger(&mut self, key: &str, words: impl Into<String>) {
+        self.line_opt(key, words, |l| l.danger = true);
     }
-
-    fn unavailable(&mut self, key: impl rune::memo::IntoMemoKey, what: &str) {
-        self.body.push(
-            super::super::notice::danger(self.k, t("无法读取{0}，请重试。", &[&tr(what)])).key(key),
-        );
-    }
-
     fn push(&mut self, el: El) {
-        self.body.push(el);
+        self.0.push(CardItem::El(el));
     }
-
     fn extend(&mut self, els: impl IntoIterator<Item = El>) {
-        self.body.extend(els);
+        self.0.extend(els.into_iter().map(CardItem::El));
     }
-
-    fn parts(self, mark: El, title: String, detail: Option<El>) -> Parts {
+    fn section(self, k: &Kit, key: &str) -> El {
+        col()
+            .w_full()
+            .gap(5.0)
+            .key(key)
+            .children(render_card_body(k, self.0))
+    }
+    fn finish(self, k: &Kit, mark: El, title: String, detail: Option<El>) -> Parts {
         Parts {
-            app: super::super::action_card::app_mark(mark, self.k),
-            title: heading(title, self.k),
+            app: super::super::action_card::app_mark(mark, k),
+            title: heading(title, k),
             detail,
-            body: self.body,
+            body: render_card_body(k, self.0),
         }
     }
-
-    fn icon_parts(self, glyph: &'static rune::Icon, title: String, detail: Option<El>) -> Parts {
-        let mark = rune::icon(glyph, 20.0).color(self.k.c.icon_base);
-        self.parts(mark, title, detail)
+    fn icon(self, k: &Kit, glyph: &'static rune::Icon, title: String, detail: Option<El>) -> Parts {
+        self.finish(
+            k,
+            rune::icon(glyph, 20.0).color(k.c.icon_base),
+            title,
+            detail,
+        )
     }
+}
 
-    fn company_parts(
-        self,
-        title: String,
-        detail_key: &str,
-        detail: impl rune::el::IntoTextStr,
-    ) -> Parts {
-        let detail = Some(label(detail, self.k).key(detail_key));
-        self.icon_parts(&super::super::panels::icons::BUILDINGS, title, detail)
-    }
-
-    fn brand_parts(self, id: &str, title: String, detail: Option<El>) -> Parts {
-        let mark = super::super::panels::connections::brand_mark(id, self.k);
-        self.parts(mark, title, detail)
-    }
+fn is_mail_letter(action: &Value) -> bool {
+    let request = &action["request"];
+    let path = value(request, "path");
+    action["connector"] == "mail"
+        && request["method"] == "POST"
+        && (path.ends_with("/send") || path.ends_with("/drafts"))
 }
 
 pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     let request = &action["request"];
-    let method = value(request, "method");
-    let path = value(request, "path");
-    let id = value(action, "connector");
+    let (method, path, id) = (
+        value(request, "method"),
+        value(request, "path"),
+        value(action, "connector"),
+    );
     let name = action
         .str_nonempty("connector_name")
         .unwrap_or_else(|| connector(s, id));
-    let mut rows = DetailRows::new(k);
-    rows.opt_dot(
+    let mut rows = CardBuilder::default();
+    rows.dot(
         "approval-account",
         "账号",
         value(action, "connector_account"),
@@ -690,67 +721,42 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 );
             }
         }
-        return rows.company_parts(
+        return rows.icon(
+            k,
+            &super::super::panels::icons::BUILDINGS,
             format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
-            "approval-target",
-            value(change, "path"),
+            Some(label(value(change, "path"), k).key("approval-target")),
         );
     }
     if id == SSH_DEPLOY {
-        let mut detail = None;
-        let (ssh, legacy, import) = (
-            ssh_operation(action),
-            deployment(action),
-            ssh_import(action),
-        );
-        if let Some((target, address, user)) = ssh
-            .as_ref()
-            .map(|(target, address, user, _)| (*target, address, *user))
-            .or_else(|| {
-                legacy
-                    .as_ref()
-                    .map(|(target, address, user, _)| (*target, address, *user))
-            })
-            .or_else(|| {
-                import
-                    .as_ref()
-                    .map(|import| (import.target, &import.address, import.user))
-            })
-        {
-            detail = Some(
-                label(format!("{}\u{2003}{target}", tr("SSH 服务器")), k)
-                    .key("approval-deployment-target"),
-            );
-            rows.dot("approval-deployment-address", "服务器地址", address);
-            rows.opt_dot(
+        let detail = if let Some((target, address, user, kind)) = ssh_request(action) {
+            rows.dot("approval-deployment-address", "服务器地址", &address);
+            rows.dot(
                 "approval-deployment-initiator",
                 "发起人",
                 value(action, "initiator"),
             );
             rows.dot("approval-deployment-user", "部署账号", user);
-            if let Some((_, _, _, commit)) = legacy {
-                rows.dot("approval-deployment-commit", "发布提交", commit);
-            }
-            if let Some((_, _, _, operation)) = &ssh {
-                if operation["operation"] == "command" {
+            match kind {
+                SshRequest::Deploy(commit) => {
+                    rows.dot("approval-deployment-commit", "发布提交", commit);
+                }
+                SshRequest::Operation(op) if op["operation"] == "command" => {
                     rows.copy(
                         "approval-ssh-command",
-                        format!("SSH\u{2003}{}", value(operation, "command")),
+                        format!("SSH\u{2003}{}", value(op, "command")),
                     );
-                } else {
+                }
+                SshRequest::Operation(op) => {
                     rows.line("approval-ssh-operation", tr("上传"));
                     rows.copy(
                         "approval-ssh-file",
-                        format!(
-                            "{} → {}",
-                            value(operation, "workspace"),
-                            value(operation, "remote")
-                        ),
+                        format!("{} → {}", value(op, "workspace"), value(op, "remote")),
                     );
-                    if let Some(destination) = operation["replace"].as_str() {
+                    if let Some(dest) = op["replace"].as_str() {
                         rows.copy(
                             "approval-ssh-replace",
-                            format!("{}\u{2003}{destination}", tr("替换")),
+                            format!("{}\u{2003}{dest}", tr("替换")),
                         );
                     }
                     rows.copy(
@@ -758,32 +764,40 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                         format!("SHA-256\u{2003}{}", value(&request["body"], "file_sha256")),
                     );
                 }
-            }
-            if let Some(import) = import {
-                rows.dot("approval-ssh-import-file", "密钥文件", import.workspace);
-                rows.dot(
-                    "approval-ssh-import-host",
-                    "服务器指纹",
-                    import.host_fingerprint,
-                );
-                if action["status"] == "pending" && action["can_decide"] == true {
-                    let key = ssh_command_key(value(action, "id"));
-                    rows.push(
-                        crate::view::checkbox::Checkbox::new(s.edits.contains_key(&key))
-                            .label(tr("SSH + SFTP"))
-                            .disabled(!s.ready || s.busy)
-                            .on_toggle(move |s| {
-                                s.toggle_edit_flag(&key);
-                            })
-                            .build(k)
-                            .key("approval-ssh-import-command"),
-                    );
+                SshRequest::Import {
+                    workspace,
+                    host_fingerprint,
+                } => {
+                    rows.dot("approval-ssh-import-file", "密钥文件", workspace);
+                    rows.dot("approval-ssh-import-host", "服务器指纹", host_fingerprint);
+                    if action["status"] == "pending" && action["can_decide"] == true {
+                        let key = ssh_command_key(value(action, "id"));
+                        rows.push(
+                            crate::view::checkbox::Checkbox::new(s.edits.contains_key(&key))
+                                .label(tr("SSH + SFTP"))
+                                .disabled(!s.ready || s.busy)
+                                .on_toggle(move |s| {
+                                    s.toggle_edit_flag(&key);
+                                })
+                                .build(k)
+                                .key("approval-ssh-import-command"),
+                        );
+                    }
                 }
             }
+            Some(
+                label(format!("{}\u{2003}{target}", tr("SSH 服务器")), k)
+                    .key("approval-deployment-target"),
+            )
         } else {
-            rows.unavailable("approval-deployment-unavailable", "内容");
-        }
-        return rows.icon_parts(
+            rows.danger(
+                "approval-deployment-unavailable",
+                tr("无法读取内容，请重试。"),
+            );
+            None
+        };
+        return rows.icon(
+            k,
             &super::super::panels::icons::SERVER,
             tr(if is_ssh_import(action) {
                 "导入 SSH 密钥"
@@ -830,7 +844,8 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 tr("授权仅限本次派工及其续跑，有效期一小时。"),
             );
         }
-        return rows.icon_parts(
+        return rows.icon(
+            k,
             &super::super::action_card::MONITOR,
             if shell {
                 tr("运行命令和读写文件")
@@ -869,7 +884,8 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             };
             t("Bot 想{0}", &[&friendly])
         };
-        return rows.icon_parts(
+        return rows.icon(
+            k,
             &super::super::panels::icons::SHIELD_CHECK,
             heading,
             Some(
@@ -879,38 +895,32 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         );
     }
     if let Some(card) = s.hooks.decorators().approval_card(action) {
-        let mut fields = Vec::new();
         for line in card.lines {
-            if !line.danger
-                && let Some(name) = line.label
-            {
-                fields.push(fact(k, 0, name, line.text).key(line.key));
-                continue;
-            }
-            if !fields.is_empty() {
-                rows.push(panels::list(k, std::mem::take(&mut fields)));
-            }
-            if line.danger {
-                rows.push(super::super::notice::danger(k, line.text).key(line.key));
-            } else {
-                rows.line(line.key, line.text);
-            }
+            rows.0.push(CardItem::Line(DetailLine {
+                key: Some(line.key),
+                label: line.label,
+                text: line.text,
+                danger: line.danger,
+                ..Default::default()
+            }));
         }
-        if !fields.is_empty() {
-            rows.push(panels::list(k, fields));
-        }
-        return rows.company_parts(card.title, &card.detail_key, card.detail);
+        return rows.icon(
+            k,
+            &super::super::panels::icons::BUILDINGS,
+            card.title,
+            Some(label(card.detail, k).key(card.detail_key)),
+        );
     }
     if id == REPORT {
         rows.push(report(&request["body"], k));
-        return rows.icon_parts(
+        return rows.icon(
+            k,
             &super::super::icons::PAW,
             tr("问题报告"),
             Some(label("report.genmubot.com", k).key("approval-target")),
         );
     }
-    let is_letter =
-        id == "mail" && method == "POST" && (path.ends_with("/send") || path.ends_with("/drafts"));
+    let is_letter = is_mail_letter(action);
     let change = (id == "mail").then(|| mail_change(s, action)).flatten();
     // Of the Gmail requests that carry a letter only a send is known for what it does. Any
     // other (an import, which can add calendar events too) keeps its place and query in view.
@@ -939,12 +949,13 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     } else {
         Some(label(doing(method, path), k).key("approval-target"))
     };
+    let brand = super::super::panels::connections::brand_mark(id, k);
     if editing(s, value(action, "id")) && can_edit(s, action) {
         if let Some(preview) = action.get("gmail_preview") {
             rows.push(gmail(preview, k));
         }
         rows.push(editor(s, action, k));
-        return rows.brand_parts(id, title, detail);
+        return rows.finish(k, brand, title, detail);
     }
     let omit = if is_letter {
         rows.push(letter(s, request, action["status"] == "pending", k));
@@ -970,7 +981,10 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         if preview.is_object() {
             rows.push(gmail(preview, k));
         } else {
-            rows.unavailable("approval-gmail-unavailable", "邮件正文");
+            rows.danger(
+                "approval-gmail-unavailable",
+                tr("无法读取邮件正文，请重试。"),
+            );
         }
         &["raw"][..]
     } else {
@@ -978,7 +992,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     };
     // A letter's or a change's folder is in the words already.
     rows.extend(asked(request, gmail_send || !summed_up, omit, k));
-    rows.brand_parts(id, title, detail)
+    rows.finish(k, brand, title, detail)
 }
 
 fn heading(value: String, k: &Kit) -> El {
@@ -1007,6 +1021,15 @@ fn caption(action: &Value) -> String {
     })
 }
 
+fn approve_action(bot: &str, id: &str, payload_hash: &str, allow: bool) -> Action {
+    Action::Approve {
+        bot: bot.into(),
+        id: id.into(),
+        payload_hash: payload_hash.into(),
+        allow,
+    }
+}
+
 /// Reject on the left, approve on the right, after the facts that bind them. `standing` offers
 /// Always allow too, where the chat that raised the action is open to check it against.
 pub(super) fn buttons(
@@ -1025,6 +1048,7 @@ pub(super) fn buttons(
     if editing(s, id) && can_edit(s, action) {
         return edit_buttons(s, action, id, hash, disabled, k);
     }
+    let bot = value(action, "bot_id");
     let mut choices = vec![decision(
         format!("reject-{id}"),
         tr(if action["connector"] == REPORT {
@@ -1034,53 +1058,39 @@ pub(super) fn buttons(
         }),
         ButtonVariant::Neutral,
         disabled,
-        Action::Approve {
-            bot: action["bot_id"].as_str().unwrap_or_default().into(),
-            id: id.into(),
-            payload_hash: hash.into(),
-            allow: false,
-        },
+        approve_action(bot, id, hash, false),
         k,
     )];
     if standing && crate::presentation::can_keep_grant(action) {
-        let permission = action["connector"] == PERMISSION;
-        // An engine's step can be let through for the rest of this conversation, as in the
-        // Claude Code and Codex apps.
-        if permission {
-            choices.push(decision(
-                format!("approve-thread-{id}"),
-                tr("这个对话都允许"),
+        let grant = |key: String, label: &str, thread: bool| {
+            decision(
+                key,
+                tr(label),
                 ButtonVariant::Neutral,
                 disabled || expired,
                 Action::ApproveAlways {
                     id: id.into(),
                     payload_hash: hash.into(),
-                    thread: true,
+                    thread,
                 },
                 k,
+            )
+        };
+        // An engine's step can be let through for the rest of this conversation, as in the
+        // Claude Code and Codex apps.
+        if action["connector"] == PERMISSION {
+            choices.push(grant(
+                format!("approve-thread-{id}"),
+                "这个对话都允许",
+                true,
             ));
         }
-        choices.push(decision(
-            format!("approve-always-{id}"),
-            tr("总是允许"),
-            ButtonVariant::Neutral,
-            disabled || expired,
-            Action::ApproveAlways {
-                id: id.into(),
-                payload_hash: hash.into(),
-                thread: false,
-            },
-            k,
-        ));
+        choices.push(grant(format!("approve-always-{id}"), "总是允许", false));
     }
     let request = &action["request"];
-    let letter = action["connector"] == "mail"
-        && request["method"] == "POST"
-        && request["path"]
-            .as_str()
-            .is_some_and(|path| path.ends_with("/send") || path.ends_with("/drafts"))
-        // The panel writes no forwards, and these files are on the primary, not where the owner
-        // may be editing: such a letter is approved or declined as it is.
+    // The panel writes no forwards, and these files are on the primary, not where the owner
+    // may be editing: such a letter is approved or declined as it is.
+    let letter = is_mail_letter(action)
         && request["body"]["forward"].is_null()
         && request["body"]["files"].is_null();
     if letter {
@@ -1089,7 +1099,7 @@ pub(super) fn buttons(
             crate::theme::Button::new(tr("修改"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(disabled)
-                .on_press(move |s: &mut State| {
+                .on_press(move |s| {
                     if s.ready
                         && !s.busy
                         && let Some((island, draft)) =
@@ -1109,25 +1119,30 @@ pub(super) fn buttons(
     } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
-        choices.push(keeps_typing(
-            crate::theme::Button::new(tr("修改"))
-                .variant(ButtonVariant::Neutral)
-                .disabled(disabled)
-                .on_press(move |s: &mut State| {
+        choices.push(
+            card_button(
+                format!("edit-{id}"),
+                tr("修改"),
+                ButtonVariant::Neutral,
+                disabled,
+                move |s| {
                     for (at, _, was) in leaves(&action) {
                         if editable(&action, &at, &was) {
                             *s.edit_mut(&format!("{start}{at}")) = rune::TextEdit::new(typed(&was));
                         }
                     }
                     s.edits.insert(start.clone(), rune::TextEdit::default());
-                })
-                .build_wrapped(k)
-                .key(format!("edit-{id}"))
-                .focus_return(format!("edit-cancel-{id}")),
-            PHONE,
-        ));
+                },
+                k,
+            )
+            .focus_return(format!("edit-cancel-{id}")),
+        );
     }
-    let custom_card = s.hooks.decorators().approval_card(action);
+    let custom_hash = s
+        .hooks
+        .decorators()
+        .approval_card(action)
+        .and_then(|card| card.payload_hash);
     choices.push(decision(
         format!("approve-{id}"),
         caption(action),
@@ -1135,19 +1150,12 @@ pub(super) fn buttons(
         disabled || expired || !approve_ready(s, action),
         if is_ssh_import(action) && s.edits.contains_key(&ssh_command_key(id)) {
             Action::ApproveSshImport {
-                bot: value(action, "bot_id").into(),
+                bot: bot.into(),
                 id: id.into(),
                 payload_hash: hash.into(),
             }
         } else {
-            Action::Approve {
-                bot: value(action, "bot_id").into(),
-                id: id.into(),
-                payload_hash: custom_card
-                    .and_then(|card| card.payload_hash)
-                    .unwrap_or_else(|| hash.into()),
-                allow: true,
-            }
+            approve_action(bot, id, custom_hash.as_deref().unwrap_or(hash), true)
         },
         k,
     ));
@@ -1173,7 +1181,6 @@ fn edit_buttons(
         // Whoever typed in the form goes on in the message box, as after a queued message.
         s.composer.focused |= typed && !PHONE;
     };
-    let cancel = close.clone();
     let (bot, approval, payload_hash) = (
         value(action, "bot_id").to_owned(),
         id.to_owned(),
@@ -1181,51 +1188,63 @@ fn edit_buttons(
     );
     let ready = changes(s, action, id).is_some();
     let action = action.clone();
+    let return_key = format!("edit-{id}");
     vec![
-        keeps_typing(
-            crate::theme::Button::new(tr("取消"))
-                .variant(ButtonVariant::Ghost)
-                .disabled(disabled)
-                .on_press(cancel)
-                .build_wrapped(k)
-                .key(format!("edit-cancel-{id}"))
-                .focus_return(format!("edit-{id}")),
-            PHONE,
-        ),
-        keeps_typing(
-            crate::theme::Button::new(tr("保存并批准"))
-                .variant(ButtonVariant::Submit)
-                .disabled(disabled || is_expired(&action) || !ready)
-                .on_press(move |s: &mut State| {
-                    let Some(changes) =
-                        changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
-                    else {
-                        return;
-                    };
-                    // Nothing changed is a plain yes, so nothing records an edit that was not made.
-                    s.dispatch(if changes.is_empty() {
-                        Action::Approve {
-                            bot: bot.clone(),
-                            id: approval.clone(),
-                            payload_hash: payload_hash.clone(),
-                            allow: true,
-                        }
-                    } else {
-                        Action::ApproveEdited {
-                            bot: bot.clone(),
-                            id: approval.clone(),
-                            payload_hash: payload_hash.clone(),
-                            changes: Value::Array(changes),
-                        }
-                    });
-                    close(s);
-                })
-                .build_wrapped(k)
-                .key(format!("edit-approve-{id}"))
-                .focus_return(format!("edit-{id}")),
-            PHONE,
-        ),
+        card_button(
+            format!("edit-cancel-{id}"),
+            tr("取消"),
+            ButtonVariant::Ghost,
+            disabled,
+            close.clone(),
+            k,
+        )
+        .focus_return(return_key.clone()),
+        card_button(
+            format!("edit-approve-{id}"),
+            tr("保存并批准"),
+            ButtonVariant::Submit,
+            disabled || is_expired(&action) || !ready,
+            move |s| {
+                let Some(changes) = changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
+                else {
+                    return;
+                };
+                // Nothing changed is a plain yes, so nothing records an edit that was not made.
+                s.dispatch(if changes.is_empty() {
+                    approve_action(&bot, &approval, &payload_hash, true)
+                } else {
+                    Action::ApproveEdited {
+                        bot: bot.clone(),
+                        id: approval.clone(),
+                        payload_hash: payload_hash.clone(),
+                        changes: Value::Array(changes),
+                    }
+                });
+                close(s);
+            },
+            k,
+        )
+        .focus_return(return_key),
     ]
+}
+
+fn card_button(
+    key: String,
+    label: String,
+    variant: ButtonVariant,
+    disabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+    k: &Kit,
+) -> El {
+    keeps_typing(
+        crate::theme::Button::new(label)
+            .variant(variant)
+            .disabled(disabled)
+            .on_press(on_press)
+            .build_wrapped(k)
+            .key(key),
+        PHONE,
+    )
 }
 
 fn decision(
@@ -1236,18 +1255,17 @@ fn decision(
     action: Action,
     k: &Kit,
 ) -> El {
-    keeps_typing(
-        crate::theme::Button::new(label)
-            .variant(variant)
-            .disabled(disabled)
-            .on_press(move |s: &mut State| {
-                if s.ready && !s.busy {
-                    s.dispatch(action.clone());
-                }
-            })
-            .build_wrapped(k)
-            .key(key),
-        PHONE,
+    card_button(
+        key,
+        label,
+        variant,
+        disabled,
+        move |s| {
+            if s.ready && !s.busy {
+                s.dispatch(action.clone());
+            }
+        },
+        k,
     )
 }
 
@@ -1259,11 +1277,13 @@ pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {
     if rule.is_empty() {
         return None;
     }
-    let preview = text(t("授权规则：{0}", &[rule]))
-        .key("approval-rule-preview")
-        .font(font(k, 12.0, 400.0).mono())
-        .color(k.c.text_muted)
-        .wrap_anywhere();
+    let line = DetailLine {
+        key: Some("approval-rule-preview".into()),
+        text: t("授权规则：{0}", &[rule]),
+        mono: true,
+        ..Default::default()
+    };
+    let preview = render_detail_lines(k, [line]).pop()?;
     if s.developer {
         return Some(preview);
     }
@@ -1347,13 +1367,13 @@ pub(super) fn expiry(action: &Value, k: &Kit) -> Option<El> {
     let (words, tone) = expiry_display(expires_at, now)?;
     let note = match tone {
         ExpiryTone::Normal => super::super::action_card::shelf_note(words, true, k),
-        ExpiryTone::Warning => text(words)
+        ExpiryTone::Warning | ExpiryTone::Danger => text(words)
             .font(font(k, 12.0, 500.0))
-            .color(k.c.warning.fg)
-            .wrap_anywhere(),
-        ExpiryTone::Danger => text(words)
-            .font(font(k, 12.0, 500.0))
-            .color(crate::theme::danger(k))
+            .color(if tone == ExpiryTone::Warning {
+                k.c.warning.fg
+            } else {
+                crate::theme::danger(k)
+            })
             .wrap_anywhere(),
     };
     Some(note.key("approval-expiry").grow(1.0))
@@ -1423,37 +1443,13 @@ fn is_ssh_import(action: &Value) -> bool {
         && request["path"] == "/ssh/import"
 }
 
-struct SshImport<'a> {
-    target: &'a str,
-    address: String,
-    user: &'a str,
-    workspace: &'a str,
-    host_fingerprint: &'a str,
-}
-
-fn ssh_import(action: &Value) -> Option<SshImport<'_>> {
-    if !is_ssh_import(action) {
-        return None;
-    }
-    let body = &action["request"]["body"];
-    let address = crate::model::deployment_address(body)?;
-    let host_fingerprint = shown(body, "host_fingerprint")?;
-    let digest = host_fingerprint.strip_prefix("SHA256:")?;
-    if address.contains("[redacted]")
-        || digest.len() != 43
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-    {
-        return None;
-    }
-    Some(SshImport {
-        target: shown(body, "target")?,
-        address,
-        user: shown(body, "user")?,
-        workspace: shown(body, "workspace")?,
-        host_fingerprint,
-    })
+enum SshRequest<'a> {
+    Import {
+        workspace: &'a str,
+        host_fingerprint: &'a str,
+    },
+    Operation(&'a Value),
+    Deploy(&'a str),
 }
 
 fn shown<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1462,47 +1458,60 @@ fn shown<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty() && !text.contains("[redacted]"))
 }
 
-fn ssh_operation(action: &Value) -> Option<(&str, String, &str, &Value)> {
+fn ssh_request(action: &Value) -> Option<(&str, String, &str, SshRequest<'_>)> {
     let request = &action["request"];
-    if request["method"] != "SSH" || request["path"] != "/ssh" {
-        return None;
-    }
-    let body = &request["body"];
-    let name = shown(body, "target")?;
-    let user = shown(body, "user")?;
-    let address = crate::model::deployment_address(body)?;
-    let operation = &body["request"];
-    match operation["operation"].as_str()? {
-        "command" => {
-            shown(operation, "command")?;
-        }
-        "upload" => {
-            shown(operation, "workspace")?;
-            shown(operation, "remote")?;
-            if !operation["replace"].is_null() {
-                shown(operation, "replace")?;
+    let (method, path, body) = (
+        value(request, "method"),
+        value(request, "path"),
+        &request["body"],
+    );
+    let address = crate::model::deployment_address(body).filter(|a| !a.contains("[redacted]"))?;
+    let (target, user) = (shown(body, "target")?, shown(body, "user")?);
+    let kind = match (method, path) {
+        ("SSH", "/ssh/import") if is_ssh_import(action) => {
+            let host_fingerprint = shown(body, "host_fingerprint")?;
+            let digest = host_fingerprint.strip_prefix("SHA256:")?;
+            if digest.len() != 43
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            {
+                return None;
             }
-            shown(body, "file_sha256").filter(|digest| {
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            SshRequest::Import {
+                workspace: shown(body, "workspace")?,
+                host_fingerprint,
+            }
+        }
+        ("SSH", "/ssh") => {
+            let operation = &body["request"];
+            match operation["operation"].as_str()? {
+                "command" => {
+                    shown(operation, "command")?;
+                }
+                "upload" => {
+                    shown(operation, "workspace")?;
+                    shown(operation, "remote")?;
+                    if !operation["replace"].is_null() {
+                        shown(operation, "replace")?;
+                    }
+                    shown(body, "file_sha256").filter(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    })?;
+                }
+                _ => return None,
+            }
+            SshRequest::Operation(operation)
+        }
+        ("DEPLOY", "/deploy") => {
+            let commit = body["commit"].as_str().filter(|commit| {
+                matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
             })?;
+            SshRequest::Deploy(commit)
         }
         _ => return None,
-    }
-    (!address.contains("[redacted]")).then_some((name, address, user, operation))
-}
-
-fn deployment(action: &Value) -> Option<(&str, String, &str, &str)> {
-    let request = &action["request"];
-    if request["method"] != "DEPLOY" || request["path"] != "/deploy" {
-        return None;
-    }
-    let target = &request["body"];
-    let address = crate::model::deployment_address(target)?;
-    let (name, user) = (shown(target, "target")?, shown(target, "user")?);
-    let commit = target["commit"].as_str().filter(|commit| {
-        matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })?;
-    (!address.contains("[redacted]")).then_some((name, address, user, commit))
+    };
+    Some((target, address, user, kind))
 }
 
 /// Every field that goes, named or not, so the card is the whole report.
@@ -1513,25 +1522,28 @@ fn report(body: &Value, k: &Kit) -> El {
         .filter(|fact| !fact.is_empty())
         .collect::<Vec<_>>()
         .join("\u{2003}");
-    let mut rows = DetailRows::new(k);
+    let mut rows = CardBuilder::default();
     rows.copy("approval-report-summary", value(body, "summary"));
     rows.line("approval-report-facts", facts);
-    let named = ["steps", "expected", "actual", "error"];
-    let fields = body.as_object();
-    let rest = fields.into_iter().flatten().map(|(key, _)| key.as_str());
-    let rest = rest.filter(|key| {
-        !named.contains(key) && !["summary", "version", "os", "language"].contains(key)
-    });
-    for key in named.into_iter().chain(rest) {
+    let named = [
+        ("steps", "做了什么"),
+        ("expected", "本来该怎样"),
+        ("actual", "实际怎样"),
+        ("error", "报错"),
+    ];
+    let rest = body
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| {
+            !named.iter().any(|(n, _)| n == key)
+                && !["summary", "version", "os", "language"].contains(key)
+        })
+        .map(|key| (key, key.to_owned()));
+    for (key, name) in named.into_iter().map(|(k, l)| (k, tr(l))).chain(rest) {
         let Some(field) = body.get(key) else {
             continue;
-        };
-        let name = match key {
-            "steps" => tr("做了什么"),
-            "expected" => tr("本来该怎样"),
-            "actual" => tr("实际怎样"),
-            "error" => tr("报错"),
-            other => other.to_owned(),
         };
         // Like everything on an approval, in words: nested fields a line each.
         let mut lines = Vec::new();
@@ -1543,10 +1555,53 @@ fn report(body: &Value, k: &Kit) -> El {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        rows.push(label(name, k));
+        rows.line("", name);
         rows.copy(format!("approval-report-{key}"), shown);
     }
-    rows.card("approval-report")
+    rows.section(k, "approval-report")
+}
+
+fn mail_subject(subject: Option<&str>, fallback: &str) -> String {
+    subject
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| tr(fallback), str::to_owned)
+}
+
+fn mail_recipients(to: &str, cc: &str, bcc: &str) -> String {
+    let mut out = t("发给 {0}", &[to]);
+    for (val, words) in [(cc, "，抄送 {0}"), (bcc, "，密送 {0}")] {
+        if !val.is_empty() {
+            out.push_str(&t(words, &[val]));
+        }
+    }
+    out
+}
+
+fn push_mail_files(rows: &mut CardBuilder, files: &[Value], skip_non_str: bool) {
+    let names = files
+        .iter()
+        .filter_map(|item| item.as_str().or((!skip_non_str).then_some("")));
+    for (i, name) in names.enumerate() {
+        rows.line(format!("approval-mail-file-{i}"), t("附件：{0}", &[name]));
+    }
+}
+
+fn mail_scope(s: &State, island: &str, folder: &str, mailbox: Option<&Mailbox>) -> Option<Scope> {
+    s.mail
+        .session
+        .filter(|session| s.backend_session == Some(*session))
+        .map(|session| Scope::new(session, island, folder, mailbox))
+}
+
+fn attach_mail_reads(el: El, key: String, reads: Vec<(Scope, Option<String>)>) -> El {
+    // Drawn-layout callbacks only run for a new node or a changed rect.
+    // A new mailbox scope must read even when this card has not moved.
+    el.key(key).on_drawn_layout_tx(move |s: &mut State, _, tx| {
+        tx.live_only();
+        for (scope, ids) in &reads {
+            s.mail.read_approval(scope.clone(), ids.clone());
+        }
+    })
 }
 
 fn people(value: &Value) -> String {
@@ -1572,13 +1627,12 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
     let mailbox = s.mail.boxes.get(island);
     let live = mailbox.filter(|b| !b.needs_refresh && !b.relogin);
     let status = live.and_then(|b| b.status.as_ref());
-    let read = s
-        .mail
-        .session
-        .filter(|session| s.backend_session == Some(*session))
-        .filter(|_| pending && s.ready && !island.is_empty())
-        .filter(|_| mailbox.is_none_or(|b| !b.relogin && (b.status.is_none() || b.needs_refresh)))
-        .map(|session| Scope::new(session, island, "INBOX", mailbox));
+    let read = (pending
+        && s.ready
+        && !island.is_empty()
+        && mailbox.is_none_or(|b| !b.relogin && (b.status.is_none() || b.needs_refresh)))
+    .then(|| mail_scope(s, island, "INBOX", mailbox))
+    .flatten();
     let sender = status
         .and_then(|status| status.address.as_deref())
         .map(str::to_owned)
@@ -1593,35 +1647,23 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         });
     let sender = label(format!("{}\u{2003}{sender}", tr("发件人")), k).key("approval-mail-sender");
     let sender = if let Some(scope) = read {
-        col()
-            .w_full()
-            .key(format!("approval-mail-sender-read-{scope:?}"))
-            .child(sender)
-            .on_drawn_layout_tx(move |s: &mut State, _, tx| {
-                tx.live_only();
-                s.mail.read_approval(scope.clone(), None);
-            })
+        let key = format!("approval-mail-sender-read-{scope:?}");
+        attach_mail_reads(col().w_full().child(sender), key, vec![(scope, None)])
     } else {
         sender
     };
     let forward = body.get("forward").is_some_and(|id| !id.is_null());
-    let subject = body
-        .str_nonempty("subject")
-        .map(str::to_owned)
-        // The server titles it "Fwd: " and the original's subject.
-        .unwrap_or_else(|| {
-            tr(if forward {
-                "转发的邮件"
-            } else {
-                "（无主题）"
-            })
-        });
-    let mut recipients = t("发给 {0}", &[&people(&body["to"])]);
-    let cc = people(&body["cc"]);
-    if !cc.is_empty() {
-        recipients.push_str(&t("，抄送 {0}", &[&cc]));
-    }
-    let mut rows = DetailRows::new(k);
+    // The server titles a forward "Fwd: " and the original's subject.
+    let subject = mail_subject(
+        body["subject"].as_str(),
+        if forward {
+            "转发的邮件"
+        } else {
+            "（无主题）"
+        },
+    );
+    let recipients = mail_recipients(&people(&body["to"]), &people(&body["cc"]), "");
+    let mut rows = CardBuilder::default();
     rows.copy("approval-mail-subject", subject);
     rows.push(sender);
     rows.line("approval-mail-recipients", recipients);
@@ -1638,12 +1680,12 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         body.str_nonempty("in_reply_to").map(str::to_owned)
     };
     if let Some(reply) = reply {
-        rows.dot("approval-mail-reply-target", "回复", reply);
+        rows.dot("approval-mail-reply-target", "回复", &reply);
     }
     if let Some(id) = body.str_nonempty("draft") {
         let folder = live.and_then(|b| b.named("drafts"));
         let target = mail_target(live, folder, &tr("草稿箱"), id);
-        rows.dot("approval-mail-draft-target", "替换草稿", target);
+        rows.dot("approval-mail-draft-target", "替换草稿", &target);
         rows.line(
             "approval-mail-replaces-draft",
             tr("完成后，草稿箱里原来那份草稿会删掉"),
@@ -1651,10 +1693,10 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
     }
     let (plain, quote) = crate::view::mail::split_quote(value(body, "text"));
     if !plain.is_empty() {
-        rows.push(copy(plain, k));
+        rows.copy("", plain);
     }
     if !quote.is_empty() {
-        rows.push(label(quote, k));
+        rows.line("", quote);
     }
     if forward {
         rows.line(
@@ -1663,15 +1705,8 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         );
     }
     // Every file by its full path: these leave this computer once approved.
-    for (i, path) in body
-        .list("files")
-        .iter()
-        .filter_map(Value::as_str)
-        .enumerate()
-    {
-        rows.line(format!("approval-mail-file-{i}"), t("附件：{0}", &[path]));
-    }
-    rows.card("approval-mail-message")
+    push_mail_files(&mut rows, body.list("files"), true);
+    rows.section(k, "approval-mail-message")
 }
 
 fn mail_target(mailbox: Option<&Mailbox>, folder: Option<&str>, name: &str, id: &str) -> String {
@@ -1701,33 +1736,21 @@ impl MailChange {
     fn view(self, k: &Kit) -> El {
         let mut account = label(format!("{}\u{2003}{}", self.address, self.folder), k);
         if !self.reads.is_empty() {
-            let reads = self.reads;
-            // Drawn-layout callbacks only run for a new node or a changed rect.
-            // A new mailbox scope must read even when this card has not moved.
-            account = account
-                .key(format!("approval-mail-read-{reads:?}"))
-                .on_drawn_layout_tx(move |s: &mut State, _, tx| {
-                    tx.live_only();
-                    for (scope, ids) in &reads {
-                        s.mail.read_approval(scope.clone(), ids.clone());
-                    }
-                });
+            let key = format!("approval-mail-read-{:?}", self.reads);
+            account = attach_mail_reads(account, key, self.reads);
         }
-        let mut body = col()
-            .w_full()
-            .gap(5.0)
-            .key("approval-mail-change")
-            .child(account);
+        let mut rows = CardBuilder::default();
+        rows.push(account);
         if self.letters.is_empty() {
-            body = body.child(label(t("{0} 封邮件", &[&self.count.to_string()]), k));
+            rows.line("", t("{0} 封邮件", &[&self.count.to_string()]));
         }
         for (subject, from) in self.letters {
-            body = body.child(copy(subject, k));
+            rows.copy("", subject);
             if let Some(from) = from {
-                body = body.child(label(from, k));
+                rows.line("", from);
             }
         }
-        body
+        rows.section(k, "approval-mail-change")
     }
 }
 
@@ -1764,11 +1787,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         crate::mail_operations::encode(joined)
     );
     let mailbox = s.mail.boxes.get(island);
-    let scope = s
-        .mail
-        .session
-        .filter(|session| s.backend_session == Some(*session))
-        .map(|session| Scope::new(session, island, folder, mailbox));
+    let scope = mail_scope(s, island, folder, mailbox);
     let fetched = |path: &str| {
         let (asked, value) = mailbox?.approval_reads.get(path)?;
         scope.as_ref().filter(|scope| {
@@ -1814,11 +1833,13 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         )
     } else {
         let mut changes = Vec::new();
-        if let Some(seen) = body["seen"].as_bool() {
-            changes.push(tr(if seen { "标为已读" } else { "标为未读" }));
-        }
-        if let Some(flagged) = body["flagged"].as_bool() {
-            changes.push(tr(if flagged { "加星标" } else { "取消星标" }));
+        for (field, yes, no) in [
+            ("seen", "标为已读", "标为未读"),
+            ("flagged", "加星标", "取消星标"),
+        ] {
+            if let Some(on) = body[field].as_bool() {
+                changes.push(tr(if on { yes } else { no }));
+            }
         }
         if let Some(to) = body.str_nonempty("move_to") {
             changes.push(t("移到「{0}」", &[&folder_name(to, &folders)]));
@@ -1829,29 +1850,23 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
             changes.join("\u{2003}")
         }
     };
-    let subject = |subject: Option<&str>| {
-        subject
-            .filter(|subject| !subject.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr("（无主题）"))
-    };
     let cached = mailbox
-        .filter(|mailbox| mailbox.folder == folder)
-        .and_then(|mailbox| mailbox.pages.get(&mailbox.key()));
-    let mut letters = Vec::new();
-    for id in &ids {
-        if let Some(message) = cached.and_then(|page| page.list.iter().find(|m| m.id == *id)) {
-            letters.push((subject(message.subject.as_deref()), message.from.clone()));
-        } else if let Some(message) = fetched
-            .and_then(|value| value["messages"].as_array())
-            .and_then(|list| list.iter().find(|m| m["id"] == *id))
-        {
-            letters.push((
-                subject(message["subject"].as_str()),
-                message["from"].as_str().map(str::to_owned),
-            ));
-        }
-    }
+        .filter(|m| m.folder == folder)
+        .and_then(|m| m.pages.get(&m.key()));
+    let fetched_list = fetched.and_then(|v| v["messages"].as_array());
+    let letters: Vec<_> = ids
+        .iter()
+        .filter_map(|id| {
+            let (subject, from) = cached
+                .and_then(|p| p.list.iter().find(|m| m.id == *id))
+                .map(|m| (m.subject.as_deref(), m.from.clone()))
+                .or_else(|| {
+                    let m = fetched_list?.iter().find(|m| m["id"] == *id)?;
+                    Some((m["subject"].as_str(), m["from"].as_str().map(str::to_owned)))
+                })?;
+            Some((mail_subject(subject, "（无主题）"), from))
+        })
+        .collect();
     let mut reads = Vec::new();
     if pending
         && s.ready

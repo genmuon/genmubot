@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn composer_send_enabled(s: &State) -> bool {
+fn conversation_send_ready(s: &State) -> bool {
     s.ready
         && !archived(s)
         && s.selected
@@ -10,12 +10,73 @@ pub(super) fn composer_send_enabled(s: &State) -> bool {
         && !s.local_execution_unavailable()
         && s.conversation_model_status().is_none()
         && !s.busy
+}
+
+fn has_draft_content(s: &State) -> bool {
+    !s.composer.text.trim().is_empty()
+        || !s.selected_attachments().is_empty()
+        || !s.selected_repositories().is_empty()
+}
+
+pub(super) fn composer_send_enabled(s: &State) -> bool {
+    conversation_send_ready(s)
         && !s.long_send_active()
         && s.attachments_ready()
         && !s.attachment_busy()
-        && (!s.composer.text.trim().is_empty()
-            || !s.selected_attachments().is_empty()
-            || !s.selected_repositories().is_empty())
+        && has_draft_content(s)
+}
+
+fn reject_protected_text(s: &mut State, text: &str) -> bool {
+    if crate::composition::protected_chat_text(text) {
+        s.error = Some(crate::composition::protected_chat_notice());
+        true
+    } else {
+        false
+    }
+}
+
+fn submits_on_enter(s: &State, event: &rune::KeyEvent) -> bool {
+    !cfg!(any(target_os = "ios", target_os = "android"))
+        && if s.send_key == "mod" {
+            event.mods.cmd || event.mods.ctrl
+        } else {
+            !event.mods.shift
+        }
+}
+
+fn chat_text_input(
+    k: &Kit,
+    edit: &rune::TextEdit,
+    style: rune::TextStyle,
+    key: &str,
+    label: String,
+) -> El {
+    rune::text_input(edit, style)
+        .key(key)
+        .w_full()
+        .label(label)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.selection())
+}
+
+fn small_composer_button(
+    k: &Kit,
+    key: impl rune::memo::IntoMemoKey,
+    label: String,
+    variant: rune_kit::ButtonVariant,
+    disabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    super::icon_key::keeps_typing(
+        crate::theme::Button::new(label)
+            .variant(variant)
+            .control_size(rune_kit::ControlSize::Small)
+            .disabled(disabled)
+            .on_press(on_press)
+            .build(k)
+            .key(key),
+        super::quota::PHONE,
+    )
 }
 
 pub(super) fn stop_reply(s: &mut State) {
@@ -31,9 +92,8 @@ pub(super) fn stop_reply(s: &mut State) {
 pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
     use crate::model::SendOrigin;
     let send = s.running && composer_send_enabled(s) && s.composer.preedit().is_none();
-    let room = s.is_room_selected();
     let mut menu = menu::Menu::new(292.0);
-    if !room && s.follow_up_target().is_some() {
+    if !s.is_room_selected() && s.follow_up_target().is_some() {
         menu = menu
             .item("composer-follow-up", tr("补充当前任务"), |s| {
                 super::panels::close(s);
@@ -108,15 +168,13 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
                 )
-                .child(super::icon_key::keeps_typing(
-                    crate::theme::Button::new(tr("停止"))
-                        .variant(rune_kit::ButtonVariant::Ghost)
-                        .control_size(rune_kit::ControlSize::Small)
-                        .disabled(disabled)
-                        .on_press(move |s| s.dispatch(Action::Stop(task.clone())))
-                        .build(k)
-                        .key(format!("background-stop-{}", run.task_id)),
-                    super::quota::PHONE,
+                .child(small_composer_button(
+                    k,
+                    format!("background-stop-{}", run.task_id),
+                    tr("停止"),
+                    rune_kit::ButtonVariant::Ghost,
+                    disabled,
+                    move |s| s.dispatch(Action::Stop(task.clone())),
                 )),
         );
     }
@@ -162,15 +220,7 @@ fn queued_row_label(text: &str, attachments: &[Value], has_attachments: bool) ->
 }
 
 pub(super) fn can_promote_queued(s: &State, message: &crate::model::QueuedMessage) -> bool {
-    s.ready
-        && !s.busy
-        && !s.chat_loading
-        && !archived(s)
-        && !s.local_execution_unavailable()
-        && s.conversation_model_status().is_none()
-        && s.selected
-            .as_deref()
-            .is_some_and(|bot| !s.send_waits_for_computer(bot) && !s.node_model_unavailable(bot))
+    conversation_send_ready(s)
         && s.running
         && s.follow_up.is_some()
         && s.supplement_task.is_some()
@@ -193,21 +243,15 @@ pub(super) fn promote_queued_message(s: &mut State, task: &str, expected: &str) 
     }) {
         return;
     }
+    let is_send = |a: &Action| matches!(a, Action::PromoteQueued { .. } | Action::Send { .. });
     let already_pending = s.actions.iter().any(|action| match action {
-        Action::PromoteQueued { .. } | Action::Send { .. } => true,
-        Action::Scoped { action, .. } => {
-            matches!(
-                action.as_ref(),
-                Action::PromoteQueued { .. } | Action::Send { .. }
-            )
-        }
-        _ => false,
+        Action::Scoped { action, .. } => is_send(action),
+        action => is_send(action),
     });
     if already_pending {
         return;
     }
-    if crate::composition::protected_chat_text(expected) {
-        s.error = Some(crate::composition::protected_chat_notice());
+    if reject_protected_text(s, expected) {
         return;
     }
     let Some(scope) = s.composition_scope() else {
@@ -273,15 +317,19 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
     if edit.text.text.trim().is_empty() && !message.has_attachments {
         return false;
     }
-    if crate::composition::protected_chat_text(&edit.text.text) {
-        s.error = Some(crate::composition::protected_chat_notice());
+    let (task, expected, content) = (
+        edit.task.clone(),
+        edit.expected.clone(),
+        edit.text.text.clone(),
+    );
+    if reject_protected_text(s, &content) {
         return true;
     }
     s.dispatch(Action::EditQueued {
         scope,
-        task: edit.task.clone(),
-        expected: edit.expected.clone(),
-        content: edit.text.text.clone(),
+        task,
+        expected,
+        content,
         resume: false,
     });
     true
@@ -320,10 +368,7 @@ pub(super) fn by_pointer(tx: &rune::Tx, phone: bool) -> bool {
 }
 
 pub(in crate::view) fn start_new_thread_shortcut(s: &mut State) -> bool {
-    if !s.ready {
-        return false;
-    }
-    let Some(id) = s.selected.as_deref() else {
+    let Some(id) = s.selected.as_deref().filter(|_| s.ready) else {
         return false;
     };
     let bot = s.bots.iter().find(|b| b["id"].as_str() == Some(id));
@@ -335,13 +380,11 @@ pub(in crate::view) fn start_new_thread_shortcut(s: &mut State) -> bool {
 }
 
 pub(crate) fn can_start_thread(s: &State, bot: Option<&Value>) -> bool {
-    let Some(bot) = bot else {
-        return false;
-    };
-    let is_room = bot["members"].is_array();
-    let is_special = bot["special"].as_str().is_some_and(|v| !v.is_empty());
-    let allowed = !s.chat_only() || can_start_private_thread(s);
-    !is_room && !is_special && allowed
+    bot.is_some_and(|bot| {
+        !bot["members"].is_array()
+            && bot["special"].as_str().is_none_or(str::is_empty)
+            && (!s.chat_only() || can_start_private_thread(s))
+    })
 }
 
 pub(in crate::view) fn cycle_thread(s: &mut State, delta: isize) -> bool {
@@ -460,21 +503,24 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             .unwrap_or_default();
         let label = queued_row_label(expected, attachments, message.has_attachments);
         let look = look.disabled(disabled || message.receiving);
-        let label = if message.receiving {
-            format!("{}\u{2003}{label}", tr("正在发送"))
+        let tag = if message.receiving {
+            Some("正在发送")
         } else if message.held {
-            format!("{}\u{2003}{label}", tr("已暂停"))
+            Some("已暂停")
         } else if s.follow_up == Some(true)
             && message.follow_up.is_some()
             && message.follow_up == s.supplement_task
         {
-            format!("{}\u{2003}{label}", tr("待补充"))
+            Some("待补充")
         } else {
-            label
+            None
+        };
+        let label = match tag {
+            Some(tag) => format!("{}\u{2003}{label}", tr(tag)),
+            None => label,
         };
         let promote = if message.held {
-            let task = task.clone();
-            let expected = expected.clone();
+            let (task, expected) = (task.clone(), expected.clone());
             Some(
                 link_capsule(
                     k,
@@ -498,16 +544,11 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             )
         } else {
             can_promote_queued(s, message).then(|| {
-                let task = task.clone();
-                let expected = expected.clone();
+                let (task, expected) = (task.clone(), expected.clone());
                 link_capsule(
                     k,
                     &format!("queue-promote-{task}"),
-                    &if narrow {
-                        tr("打断")
-                    } else {
-                        tr("打断并补充")
-                    },
+                    &tr(if narrow { "打断" } else { "打断并补充" }),
                     k.c.text_accent,
                     None,
                 )
@@ -515,6 +556,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
             })
         };
+        let (edit_task, edit_expected) = (task.clone(), expected.clone());
         let edit = super::icon_key::icon_key(
             format!("queue-edit-{task}"),
             tr("编辑排队消息"),
@@ -522,12 +564,9 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             size,
             k,
             look.disabled(disabled || message.receiving || s.queue_editor.is_some()),
-            {
-                let task = task.clone();
-                let expected = expected.clone();
-                move |s| edit_queued(s, &task, &expected)
-            },
+            move |s| edit_queued(s, &edit_task, &edit_expected),
         );
+        let (cancel_task, cancel_expected) = (task.clone(), expected.clone());
         let cancel = super::icon_key::icon_key(
             format!("queue-cancel-{task}"),
             tr("撤回排队消息"),
@@ -535,17 +574,13 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             size,
             k,
             look,
-            {
-                let task = task.clone();
-                let expected = expected.clone();
-                move |s| {
-                    if let Some(scope) = s.composition_scope() {
-                        s.dispatch(Action::CancelQueued {
-                            scope,
-                            task: task.clone(),
-                            expected: expected.clone(),
-                        });
-                    }
+            move |s| {
+                if let Some(scope) = s.composition_scope() {
+                    s.dispatch(Action::CancelQueued {
+                        scope,
+                        task: cancel_task.clone(),
+                        expected: cancel_expected.clone(),
+                    });
                 }
             },
         );
@@ -625,57 +660,45 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                         && (!edit.text.text.trim().is_empty() || m.has_attachments)
                 })
             };
-        let input = rune::text_input(&edit.text, font(k, 14.0, 400.0))
-            .key("queued-input")
-            .label(tr("编辑排队消息"))
-            .color(k.c.text_base)
-            .caret(k.c.text_base, k.selection())
-            .w_full()
-            .on_edit(|s: &mut State| {
-                &mut s.queue_editor.as_mut().expect("visible queue editor").text
-            })
-            .on_input_paste(|s: &mut State, content, _| {
-                if crate::composition::protected_chat_text(content.text()) {
-                    s.error = Some(crate::composition::protected_chat_notice());
-                    true
-                } else {
-                    false
-                }
-            })
-            .on_input_change(|s: &mut State, _| {
-                if let Some(edit) = &mut s.queue_editor
-                    && edit.text.preedit().is_none()
-                    && crate::composition::protected_chat_text(&edit.text.text)
-                {
-                    edit.text = rune::TextEdit::new("");
-                    s.error = Some(crate::composition::protected_chat_notice());
-                }
-            })
-            .on_input_key(|s: &mut State, event, _| {
-                if s.queue_editor
-                    .as_ref()
-                    .is_some_and(|edit| edit.text.preedit().is_some())
-                {
-                    return false;
-                }
-                if event.key == rune::Key::Escape {
-                    close_queue_editor(s);
-                    return true;
-                }
-                if event.key == rune::Key::Enter {
-                    let submits = !cfg!(any(target_os = "ios", target_os = "android"))
-                        && if s.send_key == "mod" {
-                            event.mods.cmd || event.mods.ctrl
-                        } else {
-                            !event.mods.shift
-                        };
-                    if submits {
-                        save_queue_editor(s);
-                        return true;
-                    }
-                }
-                false
-            });
+        let input = chat_text_input(
+            k,
+            &edit.text,
+            font(k, 14.0, 400.0),
+            "queued-input",
+            tr("编辑排队消息"),
+        )
+        .on_edit(|s: &mut State| &mut s.queue_editor.as_mut().expect("visible queue editor").text)
+        .on_input_paste(|s: &mut State, content, _| reject_protected_text(s, content.text()))
+        .on_input_change(|s: &mut State, _| {
+            let text = s
+                .queue_editor
+                .as_ref()
+                .filter(|edit| edit.text.preedit().is_none())
+                .map(|edit| edit.text.text.clone());
+            if let Some(text) = text
+                && reject_protected_text(s, &text)
+                && let Some(edit) = &mut s.queue_editor
+            {
+                edit.text = rune::TextEdit::new("");
+            }
+        })
+        .on_input_key(|s: &mut State, event, _| {
+            if s.queue_editor
+                .as_ref()
+                .is_some_and(|edit| edit.text.preedit().is_some())
+            {
+                return false;
+            }
+            if event.key == rune::Key::Escape {
+                close_queue_editor(s);
+                return true;
+            }
+            if event.key == rune::Key::Enter && submits_on_enter(s, event) {
+                save_queue_editor(s);
+                return true;
+            }
+            false
+        });
         // The list above it comes and goes.
         let mut editor = col().key("queue-editor");
         if !super::quota::PHONE {
@@ -698,27 +721,23 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     row()
                         .gap(8.0)
                         .child(el().grow(1.0))
-                        .child(super::icon_key::keeps_typing(
-                            crate::theme::Button::new(tr("取消"))
-                                .variant(rune_kit::ButtonVariant::Ghost)
-                                .control_size(rune_kit::ControlSize::Small)
-                                .on_press(|s| {
-                                    close_queue_editor(s);
-                                })
-                                .build(k)
-                                .key("queue-edit-dismiss"),
-                            super::quota::PHONE,
+                        .child(small_composer_button(
+                            k,
+                            "queue-edit-dismiss",
+                            tr("取消"),
+                            rune_kit::ButtonVariant::Ghost,
+                            false,
+                            |s| {
+                                close_queue_editor(s);
+                            },
                         ))
-                        .child(super::icon_key::keeps_typing(
-                            crate::theme::Button::new(if changed {
-                                tr("加入草稿")
-                            } else {
-                                tr("保存")
-                            })
-                            .variant(rune_kit::ButtonVariant::Submit)
-                            .control_size(rune_kit::ControlSize::Small)
-                            .disabled(disabled || !valid)
-                            .on_press(move |s| {
+                        .child(small_composer_button(
+                            k,
+                            "queue-edit-save",
+                            tr(if changed { "加入草稿" } else { "保存" }),
+                            rune_kit::ButtonVariant::Submit,
+                            disabled || !valid,
+                            move |s| {
                                 if changed {
                                     if let Some(edit) = close_queue_editor(s) {
                                         let end = s.composer.text.len();
@@ -731,10 +750,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                                 } else {
                                     save_queue_editor(s);
                                 }
-                            })
-                            .build(k)
-                            .key("queue-edit-save"),
-                            super::quota::PHONE,
+                            },
                         )),
                 ),
         );
@@ -865,554 +881,119 @@ pub(super) fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
         })
 }
 
-pub(super) fn composer(
+fn pill_button(k: &Kit, key: &str, label: String, size: f32, enabled: bool, child: El) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .size(size, size)
+        .center()
+        .radius(crate::theme::radius::PILL)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .child(child)
+}
+
+fn toggle_icon_pill(
+    k: &Kit,
+    key: &str,
+    label: String,
+    size: f32,
+    (enabled, active): (bool, bool),
+    fill: Color,
+    (glyph, glyph_size): (&'static rune::Icon, f32),
+) -> El {
+    let ink = if !enabled {
+        k.c.text_faint
+    } else if active {
+        k.c.text_accent
+    } else {
+        k.c.icon_base
+    };
+    let hover = if enabled && !active {
+        icons::action_hover_ink(k, ink)
+    } else {
+        ink
+    };
+    let pill = pill_button(
+        k,
+        key,
+        label,
+        size,
+        enabled,
+        rune::icon(glyph, glyph_size)
+            .color(ink)
+            .group_color(hover)
+            .a11y_hidden(),
+    )
+    .fill(fill)
+    .checked(active);
+    if enabled {
+        pill.hover_group()
+            .hover(crate::theme::hover_fill(k))
+            .press(k.c.pressed)
+    } else {
+        pill
+    }
+}
+
+fn has_tools_menu(s: &State) -> bool {
+    crate::view::island_dock::narrow(s)
+        || super::repositories::github(s).is_some()
+        || crate::composition::vault_entry_available(s)
+}
+
+fn status_line(k: &Kit, key: &str, words: String, failed: bool) -> El {
+    text(words)
+        .key(key)
+        .role(if failed { "alert" } else { "status" })
+        .px(16.0)
+        .pb(6.0)
+        .font(font(k, 12.0, 400.0))
+        .color(if failed {
+            crate::theme::danger(k)
+        } else {
+            k.c.text_muted
+        })
+        .wrap_anywhere()
+}
+
+fn banner_row(
+    k: &Kit,
+    key: &str,
+    icon: Option<El>,
+    (words, color, truncate): (String, Color, bool),
+    (action_key, action_label): (&str, String),
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut caption = text(words)
+        .font(font(k, 12.0, 500.0))
+        .color(color)
+        .grow(1.0);
+    if truncate {
+        caption = caption.min_w(0.0).truncate();
+    }
+    row()
+        .key(key)
+        .w_full()
+        .pl(16.0)
+        .pr(10.0)
+        .pt(8.0)
+        .gap(8.0)
+        .center_y()
+        .children(icon)
+        .child(caption)
+        .child(link_capsule(k, action_key, &action_label, k.c.text_muted, None).on_press(on_press))
+}
+
+fn composer_send_controls(
     s: &State,
     k: &Kit,
     narrow: bool,
-    width: f32,
-    height: f32,
-    pad_left: f32,
-) -> El {
-    if archived(s) {
-        return row()
-            .key("chat-archived")
-            .w_full()
-            .justify_center()
-            .padding(12.0)
-            .child(text(format!("{}\u{2003}{}", tr("归档"), tr("只读"))).color(k.c.text_muted));
-    }
-    // A message going up as a file is sent as it was when Send was pressed.
-    let enabled = s.ready && s.selected.is_some() && !s.long_send_active();
-    let editing_this = s.editing_current_turn();
-    let clay = crate::theme::is_clay(k);
-    let execution_unavailable = s.local_execution_unavailable();
-    let model_status = s.conversation_model_status();
-    let bot = s
-        .bots
-        .iter()
-        .find(|b| b["id"].as_str() == s.selected.as_deref());
-    let room = bot.is_some_and(|bot| bot["members"].is_array());
-    let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
-    let plan_active = plan_available && s.is_plan_mode();
-    let lead = bot.and_then(|b| super::room::commander(s, b));
-    let name = lead
-        .or(bot)
-        .and_then(|b| b["name"].as_str())
-        .unwrap_or("Bot");
-    let references = s.selected_references();
-    let draft = !s.composer.text.trim().is_empty()
-        || !s.selected_attachments().is_empty()
-        || !s.selected_repositories().is_empty()
-        || s.attachment_busy();
-    let disclose = narrow || width < 620.0;
-    let composer_panel = disclose
-        && (matches!(s.panel.as_deref(), Some("composer-model"))
-            || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
-    // The one-line layout leaves room for plain text and the toolbar.
-    let only_words = !super::composer_attachments::has_content(s)
-        && !s.attachment_busy()
-        && s.background.is_empty()
-        && !editing_this
-        && !plan_active
-        && references.reply.is_none()
-        && references.mentions.is_none()
-        && !composer_panel;
-    let empty = s.composer.text.is_empty() && s.composer.preedit().is_none();
-    let idle = only_words && empty;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    let dictating = s.pending_dictation.is_some();
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let dictating = false;
-    let options_open = disclose && s.composer_options_open;
-    // While editing, the box stays one line until the words no longer fit on it. Its room
-    // depends on the keys beside it: Input options (with `disclose`) and send (with words).
-    // Never one line in a shape yet (a draft at launch, a resize past `disclose`), it tries, and
-    // the room it measures there decides from then on.
-    let shape = usize::from(disclose) * 2 + usize::from(!empty);
-    // Both the text measurement and the saved room are in unscaled layout points.
-    let zoom = crate::theme::zoom(s);
-    let line_room = s.composer_room[shape]
-        .or(s.composer_room[shape ^ 1])
-        .map(|[room, then]| room + s.composer_width - then);
-    let fits_width = |text: &str, width: f32| {
-        // A huge single-line paste never fits. Skip shaping it on every frame.
-        text.len() <= 512 && rune::text::measure(text, &[], font(k, 15.0, 400.0), None).0 <= width
-    };
-    let fits = empty
-        || !s.composer.text.contains('\n')
-            && line_room.is_none_or(|width| match s.composer.preedit() {
-                None => fits_width(&s.composer.text, width),
-                Some((ime, ..)) => {
-                    s.composer.text.len().saturating_add(ime.len()) <= 512
-                        && fits_width(&format!("{}{ime}", s.composer.text), width)
-                }
-            });
-    let fixed_height = s.composer_hold_height && s.composer_height.is_some();
-    let compact = only_words
-        && fits
-        && !fixed_height
-        && s.composer_drag_height.is_none()
-        && !options_open
-        && !dictating;
-    // At high zoom a docked widget can leave less room than a phone. Keep
-    // the same Input options key when the draft wraps, so Send stays in its row.
-    let tight = !room && (1.0..320.0).contains(&s.composer_width);
-    let show_controls = !disclose || options_open || composer_panel || (!compact && !tight);
-
-    let line_height = line(k, 22.5);
-    let label = genmubot_client_core::i18n::t("给 {0} 发消息", &[name]);
-    let placeholder =
-        if empty && compact && line_room.is_some_and(|width| !fits_width(&label, width)) {
-            tr("发送消息")
-        } else {
-            label.clone()
-        };
-    let editor = rune::text_input(&s.composer, font(k, 15.0, 400.0).lh(line_height))
-        .key("input")
-        .w_full()
-        .label(label)
-        .color(k.c.text_base)
-        .placeholder(placeholder, k.c.text_faint)
-        .caret(k.c.text_base, k.selection())
-        // Without a connection the words stay here: only sending waits for it.
-        .disabled(s.selected.is_none() || s.snapshot_preview || s.long_send_active())
-        .on_edit(|s: &mut State| &mut s.composer)
-        .on_input_change(|s: &mut State, _| {
-            s.composer_drag_scroll.note_key_or_edit();
-            s.composer_edited();
-            crate::composition::capture_vault_draft(s);
-            mentions::sync(s);
-        })
-        .on_input_paste(|s: &mut State, content, _| {
-            s.composer_drag_scroll.note_key_or_edit();
-            crate::composition::capture_vault_entry(s, content.text())
-                || super::composer_attachments::paste(s, content)
-        })
-        .on_input_key(move |s: &mut State, event, tx| {
-            s.composer_drag_scroll.note_key_or_edit();
-            if s.composer.preedit().is_some() {
-                return false;
-            }
-            if mentions::key(s, event, tx) {
-                return true;
-            }
-            if mentions::slash_key(s, event, tx) {
-                return true;
-            }
-            // Prefer editing a pending message without taking it off the server queue.
-            if event.key == rune::Key::Up
-                && event.mods == rune::Mods::default()
-                && s.composer.text.is_empty()
-                && s.composer.preedit().is_none()
-                && s.selected_attachments().is_empty()
-                && s.selected_repositories().is_empty()
-                && !s.chat_loading
-                && !s.is_room_selected()
-                && !s.editing_current_turn()
-                && s.queue_editor.is_none()
-            {
-                if let Some(last) = s.queued_messages.as_deref().and_then(<[_]>::last) {
-                    if s.ready && !s.busy && !last.receiving {
-                        let (task, text) = (last.task.clone(), last.text.clone());
-                        edit_queued(s, &task, &text);
-                        return true;
-                    }
-                } else if !s.running
-                    && let Some(task) = latest_editable_turn(s)
-                {
-                    s.begin_edit_turn(&task);
-                    s.composer.focused = true;
-                    return true;
-                }
-            }
-            if event.key == rune::Key::Escape && close_over_chat(s) {
-                return true;
-            }
-            // Escape lets go of the message being answered, or cancels editing the latest turn.
-            if event.key == rune::Key::Escape {
-                if s.selected_references().reply.is_some() {
-                    s.clear_reply();
-                    return true;
-                }
-                if s.editing_current_turn() {
-                    s.cancel_edit_turn();
-                    s.composer.focused = true;
-                    return true;
-                }
-            }
-            // Keep the controls mounted as Tab moves from the editor to its toolbar.
-            if event.key == rune::Key::Tab && !show_controls {
-                s.composer_options_open = true;
-            }
-            if event.key != rune::Key::Enter {
-                return false;
-            }
-            // Alt+Enter queues the message immediately while the active Bot is running.
-            if !cfg!(any(target_os = "ios", target_os = "android"))
-                && event.mods.alt
-                && !event.mods.shift
-                && !event.mods.cmd
-                && !event.mods.ctrl
-                && s.running
-                && !s.is_room_selected()
-                && !s.editing_current_turn()
-            {
-                if composer_send_enabled(s) && s.queued_messages.is_some() {
-                    s.send_with(crate::model::SendOrigin::QueuedComposer);
-                }
-                return true;
-            }
-            // On phones Return always inserts a line. Desktop follows
-            // the selected send key; Rune's paragraph Return otherwise submits.
-            let sends = !cfg!(any(target_os = "ios", target_os = "android"))
-                && if s.send_key == "mod" {
-                    event.mods.cmd || event.mods.ctrl
-                } else {
-                    !event.mods.shift
-                };
-            if sends {
-                s.queue_send();
-            } else {
-                s.composer.insert("\n");
-                s.composer_edited();
-                mentions::sync(s);
-            }
-            true
-        });
-    #[cfg(target_os = "android")]
-    let editor = editor.on_secondary_press(|s: &mut State, at, _| {
-        super::context_menu::open(s, super::context_menu::Target::Composer, at)
-    });
-    let (lowest, highest, tallest) = composer_height_bounds(line_height, height);
-    // A finger gets 40pt keys.
-    let key = if cfg!(any(target_os = "ios", target_os = "android")) {
-        40.0
-    } else {
-        34.0
-    };
-    let held = s
-        .composer_drag_height
-        .or(s.composer_height.filter(|_| fixed_height));
-    let one_line = (line_height + 1.0).ceil();
-    let viewport = if compact {
-        rune::auto_grow(editor, 1, 1)
-            .min_h(one_line)
-            .max_h(one_line)
-    } else if let Some(height) = held {
-        let content = height.clamp(lowest, highest) - COMPOSER_PADDING;
-        rune::auto_grow(editor, 1, 7)
-            .h(content)
-            .min_h(0.0)
-            .max_h(content)
-    } else {
-        let minimum = s.composer_height.map_or(one_line, |height| {
-            height.clamp(lowest, highest) - COMPOSER_PADDING
-        });
-        rune::auto_grow(editor, 1, 200)
-            .min_h(minimum)
-            .max_h(tallest.max(minimum))
-    };
-    s.composer_drag_scroll.composer_metrics.set([
-        line_height,
-        line(k, 15.0),
-        crate::theme::zoom(s),
-        0.0,
-    ]);
-    let composer_scroll = s.composer_drag_scroll.composer_scroll.clone();
-    let viewport = viewport
-        .drawn_rect_into(&s.composer_drag_scroll.composer_rect)
-        .on_scroll_offset(move |pos| {
-            composer_scroll.set([pos.offset[1], pos.max[1], pos.viewport[1], pos.drawn[1]]);
-        });
-    let editor = col()
-        .key("composer-input")
-        .min_w(0.0)
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            // The caret takes a couple of points at the end of the line.
-            // In either order with the form's own report, the width beside it ends up this frame's.
-            let next = Some([rect[2] / zoom - 6.0, s.composer_width]);
-            if !compact || s.composer_room[shape] == next {
-                tx.live_only();
-                return;
-            }
-            s.composer_room[shape] = next;
-        })
-        .px(if compact { 2.0 } else { 8.0 })
-        .pt(if compact { 0.0 } else { 10.0 })
-        .pb(if compact { 0.0 } else { 4.0 })
-        .child(viewport);
-    let (above, inline) = if compact {
-        (None, Some(editor.grow(1.0)))
-    } else {
-        (Some(editor.w_full()), None)
-    };
-    let active = composer_send_enabled(s);
-    let options = s.running && !room && active && !editing_this && s.queued_messages.is_some();
-    // With a send mode and a draft, the model and the three other settings
-    // cannot share the shortest row. Reuse the existing input options key.
-    let fold_settings = disclose && options;
-    let show_settings = show_controls && (!fold_settings || options_open);
-    let tools_open = s.panel.as_deref() == Some("composer-tools");
-    let tools_ink = if tools_open {
-        k.c.text_accent
-    } else {
-        k.c.icon_base
-    };
-    s.motion.mark_mounted_anchor("composer-plus");
-    let controls = row()
-        .key("composer-controls")
-        .px(8.0)
-        .pt(if compact { INLINE_PAD } else { 2.0 })
-        .pb(if compact { INLINE_PAD } else { 8.0 })
-        .gap(4.0)
-        .center_y()
-        .flex_wrap()
-        .children(above)
-        .child(
-            row()
-                .key("composer-plus")
-                // Complete the press without blurring and reflowing the toolbar underneath it.
-                .keeps_text_selection()
-                .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                    s.motion.record_anchor("composer-plus", rect);
-                    tx.live_only();
-                })
-                .role("button")
-                .label(tr(
-                    if crate::view::island_dock::narrow(s)
-                        || super::repositories::github(s).is_some()
-                        || crate::composition::vault_entry_available(s)
-                    {
-                        "消息选项"
-                    } else {
-                        "添加附件"
-                    },
-                ))
-                .expanded(tools_open)
-                .focusable(true)
-                .center()
-                // Open, it keeps the hover's 7% ink.
-                .fill(if clay {
-                    crate::theme::clay_tint(k)
-                } else if tools_open {
-                    k.c.text_base.alpha(0.07)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_group()
-                .hover(crate::theme::hover_fill(k))
-                .press(k.c.pressed)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .radius(crate::theme::radius::PILL)
-                .size(key, key)
-                .child(
-                    rune::icon(&icons::PLUS, 20.0)
-                        .key("composer-plus-icon")
-                        .color(tools_ink)
-                        .group_color(icons::action_hover_ink(k, tools_ink))
-                        .rotate(if tools_open {
-                            std::f32::consts::FRAC_PI_4
-                        } else {
-                            0.0
-                        })
-                        .rotate_motion(super::motion::CONTROL_SPRING)
-                        .a11y_hidden(),
-                )
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    if !cfg!(any(target_os = "ios", target_os = "android"))
-                        && !crate::view::island_dock::narrow(s)
-                        && super::repositories::github(s).is_none()
-                        && !crate::composition::vault_entry_available(s)
-                    {
-                        super::composer_attachments::pick(s, tx);
-                    } else if s.panel.as_deref() == Some("composer-tools") {
-                        super::panels::close(s);
-                    } else {
-                        open_panel(s, "composer-tools", None);
-                    }
-                }),
-        )
-        .children(lead.map(|who| {
-            row()
-                .key("commander-recipient")
-                .center_y()
-                .gap(4.)
-                .child(crate::art::avatar(s, who, 24., k.dark))
-                .children((width > 460.).then(|| {
-                    text(tr("指挥官"))
-                        .font(font(k, 13., 500.))
-                        .color(k.c.text_muted)
-                }))
-        }))
-        .children(show_controls.then(|| {
-            // The editor gets the middle of the idle line. A room's chips can wrap when open.
-            let chips = super::panels::model_chips(s, k, narrow)
-                .min_w(0.0)
-                .keeps_text_selection();
-            if compact {
-                chips.max_w(164.0).shrink()
-            } else {
-                chips.grow(1.0)
-            }
-        }))
-        .children((!show_controls && !compact).then(|| el().grow(1.0)))
-        .children(inline);
-    let actions = row()
-        .key("composer-actions")
-        .keeps_text_selection()
-        .gap(4.0)
-        .center_y()
-        .children(
-            show_settings
-                .then(|| super::panels::composer_speed(s, k, key))
-                .flatten(),
-        )
-        .children(
-            show_settings
-                .then(|| super::bot_details::composer_approval(s, k, key))
-                .flatten(),
-        )
-        .children((show_settings && plan_available).then(|| {
-            let ink = if !enabled {
-                k.c.text_faint
-            } else if plan_active {
-                k.c.text_accent
-            } else {
-                k.c.icon_base
-            };
-            let hover_ink = if enabled && !plan_active {
-                icons::action_hover_ink(k, ink)
-            } else {
-                ink
-            };
-            let mut pill = row()
-                .key("composer-plan-mode")
-                .role("button")
-                .label(tr("方案模式"))
-                .help(tr(if s.developer {
-                    "方案模式：只读分析，不修改文件"
-                } else {
-                    "先出方案：只讨论和规划，暂不执行修改"
-                }))
-                .checked(plan_active)
-                .focusable(enabled)
-                .disabled(!enabled)
-                .size((key - 6.0).max(26.0), (key - 6.0).max(26.0))
-                .center()
-                .radius(crate::theme::radius::PILL)
-                .fill(if plan_active {
-                    crate::theme::accent_wash(k, crate::theme::face_fill(k))
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(if enabled {
-                    crate::theme::hover_fill(k)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .press(if enabled {
-                    k.c.pressed
-                } else {
-                    Color::TRANSPARENT
-                })
-                .focus_halo(k, crate::theme::radius::PILL)
-                .child(
-                    rune::icon(&icons::MAP, 15.0)
-                        .color(ink)
-                        .group_color(hover_ink)
-                        .a11y_hidden(),
-                )
-                .on_press(|s: &mut State| s.toggle_plan_mode());
-            if enabled {
-                pill = pill.hover_group();
-            }
-            if plan_active {
-                let line = crate::theme::control_line(k, k.c.bg_accent.alpha(0.38));
-                pill = pill.border(0.5, line);
-            }
-            pill
-        }));
-    let (actions, settings) = if fold_settings && options_open {
-        (
-            row().gap(4.0).center_y(),
-            Some(actions.w_full().justify_end()),
-        )
-    } else {
-        (actions, None)
-    };
-    let actions = actions.children((!show_controls || options_open || fold_settings).then(|| {
-        super::icon_key::icon_key(
-            "composer-options",
-            tr("输入选项"),
-            &icons::SLIDERS_HORIZONTAL,
-            key,
-            k,
-            if options_open {
-                super::icon_key::Look::secondary()
-            } else {
-                super::icon_key::Look::default()
-            },
-            |s: &mut State| s.composer_options_open = !s.composer_options_open,
-        )
-        .expanded(options_open)
-    }));
-    let voice_enabled = enabled
-        && cfg!(any(
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "ios",
-            target_os = "android",
-        ));
-    let voice_ink = if !voice_enabled {
-        k.c.text_faint
-    } else if dictating {
-        k.c.text_accent
-    } else {
-        k.c.icon_base
-    };
-    let voice_hover = if voice_enabled && !dictating {
-        icons::action_hover_ink(k, voice_ink)
-    } else {
-        voice_ink
-    };
-    let mut voice_btn = row()
-        .key("composer-voice")
-        .role("button")
-        .label(tr("语音输入"))
-        .checked(dictating)
-        .focusable(voice_enabled)
-        .center()
-        .fill(if dictating {
-            k.c.text_accent.alpha(0.12)
-        } else {
-            Color::TRANSPARENT
-        })
-        .focus_halo(k, crate::theme::radius::PILL)
-        .radius(crate::theme::radius::PILL)
-        .size(key, key)
-        .child(
-            rune::icon(&icons::MIC, 20.0)
-                .color(voice_ink)
-                .group_color(voice_hover)
-                .a11y_hidden(),
-        )
-        .disabled(!voice_enabled)
-        .on_press(|_s: &mut State, _tx: &mut rune::Tx| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            {
-                _s.composer.focused = true;
-                crate::desktop::speech::listen();
-            }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            crate::hooks::default_hooks().mobile().dictate(_s, _tx);
-        });
-    if voice_enabled {
-        voice_btn = voice_btn
-            .hover_group()
-            .hover(crate::theme::hover_fill(k))
-            .press(k.c.pressed);
-    }
-    let actions = actions.child(voice_btn);
+    key: f32,
+    (active, draft, options): (bool, bool, bool),
+) -> (Option<El>, El, bool) {
     // While the Bot works and nothing is typed or attached, the send key is the stop key (as in
     // Codex and Claude); a word or a file turns it back, so the next message can still go.
     let stopping = s.running && s.may_stop() && !draft;
@@ -1420,23 +1001,21 @@ pub(super) fn composer(
     let allowed = if stopping { s.ready } else { active && !asking };
     let defer = options && s.queue_during_run();
     let follow = defer && s.follow_up_target().is_some();
-    let (id, label, glyph, glyph_size) = if stopping {
-        ("stop", "停止", &icons::SQUARE_BOLD, STOP_MARK)
-    } else if follow {
-        ("send", "补充当前任务", &icons::ARROW_UP_SEND, SEND_GLYPH)
-    } else if defer {
-        ("send", "排队发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
+    let (id, glyph, glyph_size) = if stopping {
+        ("stop", &icons::SQUARE_BOLD, STOP_MARK)
     } else {
-        ("send", "发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
+        ("send", &icons::ARROW_UP_SEND, SEND_GLYPH)
+    };
+    let (label, mode) = if stopping {
+        ("停止", "发送")
+    } else if follow {
+        ("补充当前任务", "补充")
+    } else if defer {
+        ("排队发送", "排队")
+    } else {
+        ("发送", "发送")
     };
     let queue_send = options.then(|| {
-        let mode = if follow {
-            tr("补充")
-        } else if defer {
-            tr("排队")
-        } else {
-            tr("发送")
-        };
         let button = row()
             .key(SEND_MODE)
             .role("button")
@@ -1454,7 +1033,7 @@ pub(super) fn composer(
             .press(k.c.pressed)
             .press_scale(0.96)
             .child(
-                text(mode)
+                text(tr(mode))
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_base)
                     .max_lines(1),
@@ -1504,27 +1083,24 @@ pub(super) fn composer(
         rune::icon(glyph, glyph_size).color(if lit { k.c.submit_icon } else { k.c.icon_base })
     })
     .a11y_hidden();
-    let primary = row()
-        .key(id)
-        .role("button")
-        .label(tr(if asking { "正在发送" } else { label }))
-        .size(key, key)
-        .center()
-        .radius(crate::theme::radius::PILL)
-        .focusable(allowed)
-        .focus_halo(k, crate::theme::radius::PILL)
-        .hover_group()
-        .press_group()
-        .press_scale(0.96)
-        .child(face)
-        .disabled(!allowed)
-        .on_press(move |s: &mut State| {
-            if stopping {
-                stop_reply(s);
-            } else {
-                s.queue_send();
-            }
-        });
+    let primary = pill_button(
+        k,
+        id,
+        tr(if asking { "正在发送" } else { label }),
+        key,
+        allowed,
+        face,
+    )
+    .hover_group()
+    .press_group()
+    .press_scale(0.96)
+    .on_press(move |s: &mut State| {
+        if stopping {
+            stop_reply(s);
+        } else {
+            s.queue_send();
+        }
+    });
     let primary = if s.running && s.ready {
         row()
             .key(SEND_MENU)
@@ -1534,6 +1110,493 @@ pub(super) fn composer(
     } else {
         primary
     };
+    (queue_send, primary, stopping)
+}
+
+fn composer_editor_box(
+    s: &State,
+    k: &Kit,
+    (label, placeholder): (String, String),
+    (line_height, (lowest, highest, tallest)): (f32, (f32, f32, f32)),
+    shape: usize,
+    (compact, fixed_height, show_controls): (bool, bool, bool),
+) -> El {
+    let one_line = (line_height + 1.0).ceil();
+    let zoom = crate::theme::zoom(s);
+    let editor = chat_text_input(
+        k,
+        &s.composer,
+        font(k, 15.0, 400.0).lh(line_height),
+        "input",
+        label,
+    )
+    .placeholder(placeholder, k.c.text_faint)
+    // Without a connection the words stay here: only sending waits for it.
+    .disabled(s.selected.is_none() || s.snapshot_preview || s.long_send_active())
+    .on_edit(|s: &mut State| &mut s.composer)
+    .on_input_change(|s: &mut State, _| {
+        s.composer_drag_scroll.note_key_or_edit();
+        s.composer_edited();
+        crate::composition::capture_vault_draft(s);
+        mentions::sync(s);
+    })
+    .on_input_paste(|s: &mut State, content, _| {
+        s.composer_drag_scroll.note_key_or_edit();
+        crate::composition::capture_vault_entry(s, content.text())
+            || super::composer_attachments::paste(s, content)
+    })
+    .on_input_key(move |s: &mut State, event, tx| {
+        s.composer_drag_scroll.note_key_or_edit();
+        if s.composer.preedit().is_some() {
+            return false;
+        }
+        if mentions::key(s, event, tx) || mentions::slash_key(s, event, tx) {
+            return true;
+        }
+        // Prefer editing a pending message without taking it off the server queue.
+        if event.key == rune::Key::Up
+            && event.mods == rune::Mods::default()
+            && s.composer.text.is_empty()
+            && s.selected_attachments().is_empty()
+            && s.selected_repositories().is_empty()
+            && !s.chat_loading
+            && !s.is_room_selected()
+            && !s.editing_current_turn()
+            && s.queue_editor.is_none()
+        {
+            if let Some(last) = s.queued_messages.as_deref().and_then(<[_]>::last) {
+                if s.ready && !s.busy && !last.receiving {
+                    let (task, text) = (last.task.clone(), last.text.clone());
+                    edit_queued(s, &task, &text);
+                    return true;
+                }
+            } else if !s.running
+                && let Some(task) = latest_editable_turn(s)
+            {
+                s.begin_edit_turn(&task);
+                s.composer.focused = true;
+                return true;
+            }
+        }
+        if event.key == rune::Key::Escape {
+            if close_over_chat(s) {
+                return true;
+            }
+            // Escape lets go of the message being answered, or cancels editing the latest turn.
+            if s.selected_references().reply.is_some() {
+                s.clear_reply();
+                return true;
+            }
+            if s.editing_current_turn() {
+                s.cancel_edit_turn();
+                s.composer.focused = true;
+                return true;
+            }
+        }
+        // Keep the controls mounted as Tab moves from the editor to its toolbar.
+        if event.key == rune::Key::Tab && !show_controls {
+            s.composer_options_open = true;
+        }
+        if event.key != rune::Key::Enter {
+            return false;
+        }
+        // Alt+Enter queues the message immediately while the active Bot is running.
+        if !cfg!(any(target_os = "ios", target_os = "android"))
+            && event.mods.alt
+            && !event.mods.shift
+            && !event.mods.cmd
+            && !event.mods.ctrl
+            && s.running
+            && !s.is_room_selected()
+            && !s.editing_current_turn()
+        {
+            if composer_send_enabled(s) && s.queued_messages.is_some() {
+                s.send_with(crate::model::SendOrigin::QueuedComposer);
+            }
+            return true;
+        }
+        if submits_on_enter(s, event) {
+            s.queue_send();
+        } else {
+            s.composer.insert("\n");
+            s.composer_edited();
+            mentions::sync(s);
+        }
+        true
+    });
+    #[cfg(target_os = "android")]
+    let editor = editor.on_secondary_press(|s: &mut State, at, _| {
+        super::context_menu::open(s, super::context_menu::Target::Composer, at)
+    });
+    let held = s
+        .composer_drag_height
+        .or(s.composer_height.filter(|_| fixed_height));
+    let viewport = if compact {
+        rune::auto_grow(editor, 1, 1)
+            .min_h(one_line)
+            .max_h(one_line)
+    } else if let Some(height) = held {
+        let content = height.clamp(lowest, highest) - COMPOSER_PADDING;
+        rune::auto_grow(editor, 1, 7)
+            .h(content)
+            .min_h(0.0)
+            .max_h(content)
+    } else {
+        let minimum = s.composer_height.map_or(one_line, |height| {
+            height.clamp(lowest, highest) - COMPOSER_PADDING
+        });
+        rune::auto_grow(editor, 1, 200)
+            .min_h(minimum)
+            .max_h(tallest.max(minimum))
+    };
+    s.composer_drag_scroll.composer_metrics.set([
+        line_height,
+        line(k, 15.0),
+        crate::theme::zoom(s),
+        0.0,
+    ]);
+    let composer_scroll = s.composer_drag_scroll.composer_scroll.clone();
+    let viewport = viewport
+        .drawn_rect_into(&s.composer_drag_scroll.composer_rect)
+        .on_scroll_offset(move |pos| {
+            composer_scroll.set([pos.offset[1], pos.max[1], pos.viewport[1], pos.drawn[1]]);
+        });
+    col()
+        .key("composer-input")
+        .min_w(0.0)
+        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            // The caret takes a couple of points at the end of the line.
+            // In either order with the form's own report, the width beside it ends up this frame's.
+            let next = Some([rect[2] / zoom - 6.0, s.composer_width]);
+            if !compact || s.composer_room[shape] == next {
+                tx.live_only();
+                return;
+            }
+            s.composer_room[shape] = next;
+        })
+        .px(if compact { 2.0 } else { 8.0 })
+        .pt(if compact { 0.0 } else { 10.0 })
+        .pb(if compact { 0.0 } else { 4.0 })
+        .child(viewport)
+}
+
+pub(super) fn composer(
+    s: &State,
+    k: &Kit,
+    narrow: bool,
+    width: f32,
+    height: f32,
+    pad_left: f32,
+) -> El {
+    if archived(s) {
+        return row()
+            .key("chat-archived")
+            .w_full()
+            .justify_center()
+            .padding(12.0)
+            .child(text(format!("{}\u{2003}{}", tr("归档"), tr("只读"))).color(k.c.text_muted));
+    }
+    // A message going up as a file is sent as it was when Send was pressed.
+    let enabled = s.ready && s.selected.is_some() && !s.long_send_active();
+    let editing_this = s.editing_current_turn();
+    let clay = crate::theme::is_clay(k);
+    let execution_unavailable = s.local_execution_unavailable();
+    let model_status = s.conversation_model_status();
+    let bot = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == s.selected.as_deref());
+    let room = bot.is_some_and(|bot| bot["members"].is_array());
+    let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
+    let plan_active = plan_available && s.is_plan_mode();
+    let lead = bot.and_then(|b| super::room::commander(s, b));
+    let name = lead
+        .or(bot)
+        .and_then(|b| b["name"].as_str())
+        .unwrap_or("Bot");
+    let references = s.selected_references();
+    let draft = has_draft_content(s) || s.attachment_busy();
+    let disclose = narrow || width < 620.0;
+    let composer_panel = disclose
+        && (matches!(s.panel.as_deref(), Some("composer-model"))
+            || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
+    // The one-line layout leaves room for plain text and the toolbar.
+    let only_words = !super::composer_attachments::has_content(s)
+        && !s.attachment_busy()
+        && s.background.is_empty()
+        && !editing_this
+        && !plan_active
+        && references.reply.is_none()
+        && references.mentions.is_none()
+        && !composer_panel;
+    let empty = s.composer.text.is_empty() && s.composer.preedit().is_none();
+    let idle = only_words && empty;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let dictating = s.pending_dictation.is_some();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let dictating = false;
+    let options_open = disclose && s.composer_options_open;
+    let shape = usize::from(disclose) * 2 + usize::from(!empty);
+    // Both the text measurement and the saved room are in unscaled layout points.
+    let zoom = crate::theme::zoom(s);
+    let line_room = s.composer_room[shape]
+        .or(s.composer_room[shape ^ 1])
+        .map(|[room, then]| room + s.composer_width - then);
+    let fits_width = |text: &str, width: f32| {
+        // A huge single-line paste never fits. Skip shaping it on every frame.
+        text.len() <= 512 && rune::text::measure(text, &[], font(k, 15.0, 400.0), None).0 <= width
+    };
+    let fits = empty
+        || !s.composer.text.contains('\n')
+            && line_room.is_none_or(|width| match s.composer.preedit() {
+                None => fits_width(&s.composer.text, width),
+                Some((ime, ..)) => {
+                    s.composer.text.len().saturating_add(ime.len()) <= 512
+                        && fits_width(&format!("{}{ime}", s.composer.text), width)
+                }
+            });
+    let fixed_height = s.composer_hold_height && s.composer_height.is_some();
+    let compact = only_words
+        && fits
+        && !fixed_height
+        && s.composer_drag_height.is_none()
+        && !options_open
+        && !dictating;
+    // At high zoom a docked widget can leave less room than a phone. Keep
+    // the same Input options key when the draft wraps, so Send stays in its row.
+    let tight = !room && (1.0..320.0).contains(&s.composer_width);
+    let show_controls = !disclose || options_open || composer_panel || (!compact && !tight);
+
+    let line_height = line(k, 22.5);
+    let label = genmubot_client_core::i18n::t("给 {0} 发消息", &[name]);
+    let placeholder =
+        if empty && compact && line_room.is_some_and(|width| !fits_width(&label, width)) {
+            tr("发送消息")
+        } else {
+            label.clone()
+        };
+    let (lowest, highest, tallest) = composer_height_bounds(line_height, height);
+    // A finger gets 40pt keys.
+    let key = if cfg!(any(target_os = "ios", target_os = "android")) {
+        40.0
+    } else {
+        34.0
+    };
+    let one_line = (line_height + 1.0).ceil();
+    let editor = composer_editor_box(
+        s,
+        k,
+        (label, placeholder),
+        (line_height, (lowest, highest, tallest)),
+        shape,
+        (compact, fixed_height, show_controls),
+    );
+    let (above, inline) = if compact {
+        (None, Some(editor.grow(1.0)))
+    } else {
+        (Some(editor.w_full()), None)
+    };
+    let active = composer_send_enabled(s);
+    let options = s.running && !room && active && !editing_this && s.queued_messages.is_some();
+    // With a send mode and a draft, the model and the three other settings
+    // cannot share the shortest row. Reuse the existing input options key.
+    let fold_settings = disclose && options;
+    let show_settings = show_controls && (!fold_settings || options_open);
+    let tools_open = s.panel.as_deref() == Some("composer-tools");
+    let tools_ink = if tools_open {
+        k.c.text_accent
+    } else {
+        k.c.icon_base
+    };
+    let plus_fill = if clay {
+        crate::theme::clay_tint(k)
+    } else if tools_open {
+        k.c.text_base.alpha(0.07)
+    } else {
+        Color::TRANSPARENT
+    };
+    s.motion.mark_mounted_anchor("composer-plus");
+    let plus = pill_button(
+        k,
+        "composer-plus",
+        tr(if has_tools_menu(s) {
+            "消息选项"
+        } else {
+            "添加附件"
+        }),
+        key,
+        true,
+        rune::icon(&icons::PLUS, 20.0)
+            .key("composer-plus-icon")
+            .color(tools_ink)
+            .group_color(icons::action_hover_ink(k, tools_ink))
+            .rotate(if tools_open {
+                std::f32::consts::FRAC_PI_4
+            } else {
+                0.0
+            })
+            .rotate_motion(super::motion::CONTROL_SPRING)
+            .a11y_hidden(),
+    )
+    .fill(plus_fill)
+    .hover_group()
+    .hover(crate::theme::hover_fill(k))
+    .press(k.c.pressed)
+    // Complete the press without blurring and reflowing the toolbar underneath it.
+    .keeps_text_selection()
+    .expanded(tools_open)
+    .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+        s.motion.record_anchor("composer-plus", rect);
+        tx.live_only();
+    })
+    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+        if !cfg!(any(target_os = "ios", target_os = "android")) && !has_tools_menu(s) {
+            super::composer_attachments::pick(s, tx);
+        } else if s.panel.as_deref() == Some("composer-tools") {
+            super::panels::close(s);
+        } else {
+            open_panel(s, "composer-tools", None);
+        }
+    });
+    let controls = row()
+        .key("composer-controls")
+        .px(8.0)
+        .pt(if compact { INLINE_PAD } else { 2.0 })
+        .pb(if compact { INLINE_PAD } else { 8.0 })
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .children(above)
+        .child(plus)
+        .children(lead.map(|who| {
+            row()
+                .key("commander-recipient")
+                .center_y()
+                .gap(4.)
+                .child(crate::art::avatar(s, who, 24., k.dark))
+                .children((width > 460.).then(|| {
+                    text(tr("指挥官"))
+                        .font(font(k, 13., 500.))
+                        .color(k.c.text_muted)
+                }))
+        }))
+        .children(show_controls.then(|| {
+            // The editor gets the middle of the idle line. A room's chips can wrap when open.
+            let chips = super::panels::model_chips(s, k, narrow)
+                .min_w(0.0)
+                .keeps_text_selection();
+            if compact {
+                chips.max_w(164.0).shrink()
+            } else {
+                chips.grow(1.0)
+            }
+        }))
+        .children((!show_controls && !compact).then(|| el().grow(1.0)))
+        .children(inline);
+    let actions = row()
+        .key("composer-actions")
+        .keeps_text_selection()
+        .gap(4.0)
+        .center_y()
+        .children(
+            show_settings
+                .then(|| super::panels::composer_speed(s, k, key))
+                .flatten(),
+        )
+        .children(
+            show_settings
+                .then(|| super::bot_details::composer_approval(s, k, key))
+                .flatten(),
+        )
+        .children((show_settings && plan_available).then(|| {
+            let fill = if plan_active {
+                crate::theme::accent_wash(k, crate::theme::face_fill(k))
+            } else {
+                Color::TRANSPARENT
+            };
+            let pill = toggle_icon_pill(
+                k,
+                "composer-plan-mode",
+                tr("方案模式"),
+                (key - 6.0).max(26.0),
+                (enabled, plan_active),
+                fill,
+                (&icons::MAP, 15.0),
+            )
+            .help(tr(if s.developer {
+                "方案模式：只读分析，不修改文件"
+            } else {
+                "先出方案：只讨论和规划，暂不执行修改"
+            }))
+            .on_press(|s: &mut State| s.toggle_plan_mode());
+            if plan_active {
+                pill.border(
+                    0.5,
+                    crate::theme::control_line(k, k.c.bg_accent.alpha(0.38)),
+                )
+            } else {
+                pill
+            }
+        }));
+    let (actions, settings) = if fold_settings && options_open {
+        (
+            row().gap(4.0).center_y(),
+            Some(actions.w_full().justify_end()),
+        )
+    } else {
+        (actions, None)
+    };
+    let voice_enabled = enabled
+        && cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            target_os = "android",
+        ));
+    let voice_fill = if dictating {
+        k.c.text_accent.alpha(0.12)
+    } else {
+        Color::TRANSPARENT
+    };
+    let actions = actions
+        .children((!show_controls || options_open || fold_settings).then(|| {
+            super::icon_key::icon_key(
+                "composer-options",
+                tr("输入选项"),
+                &icons::SLIDERS_HORIZONTAL,
+                key,
+                k,
+                if options_open {
+                    super::icon_key::Look::secondary()
+                } else {
+                    super::icon_key::Look::default()
+                },
+                |s: &mut State| s.composer_options_open = !s.composer_options_open,
+            )
+            .expanded(options_open)
+        }))
+        .child(
+            toggle_icon_pill(
+                k,
+                "composer-voice",
+                tr("语音输入"),
+                key,
+                (voice_enabled, dictating),
+                voice_fill,
+                (&icons::MIC, 20.0),
+            )
+            .on_press(|_s: &mut State, _tx: &mut rune::Tx| {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    _s.composer.focused = true;
+                    crate::desktop::speech::listen();
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                crate::hooks::default_hooks().mobile().dictate(_s, _tx);
+            }),
+        );
+    let (queue_send, primary, stopping) =
+        composer_send_controls(s, k, narrow, key, (active, draft, options));
     // An empty one-line box has nothing to send, but a run to stop; a word there does.
     let controls = controls
         .child(
@@ -1547,30 +1610,23 @@ pub(super) fn composer(
         .key("composer-zone")
         .pb(4.0);
     if execution_unavailable {
-        zone = zone.child(
-            text(tr("此预览暂不支持在本设备上运行模型。"))
-                .key("local-execution-unavailable")
-                .role("status")
-                .px(16.0)
-                .pb(6.0)
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
+        zone = zone.child(status_line(
+            k,
+            "local-execution-unavailable",
+            tr("此预览暂不支持在本设备上运行模型。"),
+            false,
+        ));
     }
     if s.selected
         .as_deref()
         .is_some_and(|bot| s.send_waits_for_computer(bot))
     {
-        zone = zone.child(
-            text(format!("{}\u{2003}{}", tr("工作电脑"), tr("正在处理")))
-                .key("composer-computer-status")
-                .role("status")
-                .px(16.0)
-                .pb(6.0)
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted),
-        );
+        zone = zone.child(status_line(
+            k,
+            "composer-computer-status",
+            format!("{}\u{2003}{}", tr("工作电脑"), tr("正在处理")),
+            false,
+        ));
     }
     let picker_status = s
         .model_menu
@@ -1580,29 +1636,26 @@ pub(super) fn composer(
         .and_then(|bot| s.model_change_status(bot));
     if let Some(status) = model_status.filter(|status| Some(*status) != picker_status) {
         let failed = matches!(status, crate::model::ModelChangeStatus::Failed);
-        zone = zone.child(
-            text(tr(status.message()))
-                .key("composer-model-status")
-                .role(if failed { "alert" } else { "status" })
-                .px(16.0)
-                .pb(6.0)
-                .font(font(k, 12.0, 400.0))
-                .color(if failed {
-                    crate::theme::danger(k)
-                } else {
-                    k.c.text_muted
-                })
-                .wrap_anywhere(),
-        );
+        zone = zone.child(status_line(
+            k,
+            "composer-model-status",
+            tr(status.message()),
+            failed,
+        ));
     }
+    let toast_bar = |toast: El| {
+        over_composer(narrow)
+            .justify_center()
+            .mb(6.0)
+            .child(toast.shrink().min_w(0.0))
+    };
     if let Some(notice) = &s.notice {
-        zone = zone.child(
-            over_composer(narrow).justify_center().mb(6.0).child(
-                super::parts::toast_plain(k, "notice-toast", notice, |s| s.notice = None)
-                    .shrink()
-                    .min_w(0.0),
-            ),
-        );
+        zone = zone.child(toast_bar(super::parts::toast_plain(
+            k,
+            "notice-toast",
+            notice,
+            |s| s.notice = None,
+        )));
     }
     // Keep the chat toast until a settings page renders the same error, or the offline bar /
     // attachment banner already says it once.
@@ -1616,13 +1669,13 @@ pub(super) fn composer(
         && offline_trouble(s).is_none()
         && !shown_in_attachment_banner(error)
     {
-        zone = zone.child(
-            over_composer(narrow).justify_center().mb(6.0).child(
-                super::parts::problem_toast(s, k, "error-toast", error, |s| s.error = None)
-                    .shrink()
-                    .min_w(0.0),
-            ),
-        );
+        zone = zone.child(toast_bar(super::parts::problem_toast(
+            s,
+            k,
+            "error-toast",
+            error,
+            |s| s.error = None,
+        )));
     }
     if let Some(menu) = mentions::menu(s, k).or_else(|| mentions::slash_menu(s, k)) {
         zone = zone.child(menu);
@@ -1641,66 +1694,44 @@ pub(super) fn composer(
             .children(background_runs(s, k))
             .children(queue)
             .children(plan_active.then(|| {
-                row()
-                    .key("composer-plan-banner")
-                    .role("status")
-                    .w_full()
-                    .pl(16.0)
-                    .pr(10.0)
-                    .pt(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(
+                banner_row(
+                    k,
+                    "composer-plan-banner",
+                    Some(
                         rune::icon(&icons::MAP, 14.0)
                             .color(k.c.text_accent)
                             .a11y_hidden(),
-                    )
-                    .child(
-                        text(tr(if s.developer {
+                    ),
+                    (
+                        tr(if s.developer {
                             "方案模式：只读分析，不修改文件"
                         } else {
                             "先出方案：只讨论和规划，暂不执行修改"
-                        }))
-                        .font(font(k, 12.0, 500.0))
-                        .color(k.c.text_accent)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                    )
-                    .child(
-                        link_capsule(
-                            k,
-                            "composer-plan-exit",
-                            &tr(if s.developer {
-                                "切回执行"
-                            } else {
-                                "开始执行"
-                            }),
-                            k.c.text_muted,
-                            None,
-                        )
-                        .on_press(|s: &mut State| s.set_plan_mode(false)),
-                    )
+                        }),
+                        k.c.text_accent,
+                        true,
+                    ),
+                    (
+                        "composer-plan-exit",
+                        tr(if s.developer {
+                            "切回执行"
+                        } else {
+                            "开始执行"
+                        }),
+                    ),
+                    |s| s.set_plan_mode(false),
+                )
+                .role("status")
             }))
             .children(editing_this.then(|| {
-                row()
-                    .key("composer-editing-turn")
-                    .w_full()
-                    .pl(16.0)
-                    .pr(10.0)
-                    .pt(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(tr("编辑"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_muted)
-                            .grow(1.0),
-                    )
-                    .child(
-                        link_capsule(k, "cancel-edit-turn", &tr("取消"), k.c.text_muted, None)
-                            .on_press(|s: &mut State| s.cancel_edit_turn()),
-                    )
+                banner_row(
+                    k,
+                    "composer-editing-turn",
+                    None,
+                    (tr("编辑"), k.c.text_muted, false),
+                    ("cancel-edit-turn", tr("取消")),
+                    |s| s.cancel_edit_turn(),
+                )
             }))
             // What is being answered rides in the box with the answer.
             .children(
