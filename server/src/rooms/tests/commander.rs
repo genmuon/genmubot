@@ -845,3 +845,63 @@ async fn wake_queues_commander_chat_even_when_isolated_report_is_queued() {
         .unwrap();
     assert_eq!(room_chat_queued, 1);
 }
+
+#[tokio::test]
+async fn an_approval_outcome_and_its_continuation_commit_together() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, _docs) = started(&a, &room).await;
+    let card = worker_card(&a, &api, "FixtureEditor");
+    // A deferred foreign key is checked at commit, so an outcome committed before its message is
+    // refused. In such a gap the worker's own turn could end and settle the step without the result.
+    a.db()
+        .execute_batch(
+            "CREATE TABLE told(id INTEGER PRIMARY KEY);
+             CREATE TABLE owed(id INTEGER REFERENCES told(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER owe AFTER UPDATE OF status ON connector_actions
+               WHEN NEW.status='executed' BEGIN INSERT INTO owed VALUES(1); END;
+             CREATE TRIGGER tell AFTER INSERT ON bot_messages
+               BEGIN INSERT OR IGNORE INTO told VALUES(1); END;",
+        )
+        .unwrap();
+    assert_eq!(approve_card(&a, &card).await["status"], "executed");
+    let resumed = queued(&a, &room, "a");
+    finish(&a, &api, "waiting-for-card");
+    let step = board(&a, &room)["tasks"][0].take();
+    assert_eq!(step["status"], "running");
+    assert_eq!(step["task_id"], resumed);
+    assert!(input(&a, &resumed).contains("FixtureEditor"));
+}
+
+#[tokio::test]
+async fn a_dropped_permission_card_leaves_a_finished_step_completed() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, _docs) = started(&a, &room).await;
+    let wait = std::time::Duration::from_secs(60);
+    let ask = approvals::permission::ask(
+        &a,
+        "a",
+        &api,
+        crate::runner::Access::Workspace,
+        json!({"tool_name":"Bash","input":{"command":"npm test"}}),
+        wait,
+    );
+    // The engine gives up on the question and the run goes on without that step.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), ask)
+            .await
+            .is_err()
+    );
+    let card: (String, String) = a
+        .db()
+        .query_row(
+            "SELECT connector,status FROM connector_actions WHERE task_id=?1",
+            [&api],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(card, ("permission".into(), "cancelled".into()));
+    finish(&a, &api, "api-ready");
+    let step = board(&a, &room)["tasks"][0].take();
+    assert_eq!(step["status"], "completed");
+    assert_eq!(step["summary"], "api-ready");
+}

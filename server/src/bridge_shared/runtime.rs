@@ -1500,10 +1500,11 @@ pub(crate) struct StepOutcome<U> {
 
 impl<U> StepOutcome<U> {
     pub(crate) fn tool(&mut self, id: String, name: String, raw: &str, initial: Option<Value>) {
-        let parsed = if raw.trim().is_empty() {
-            Ok(initial.unwrap_or_else(|| json!({})))
-        } else {
-            serde_json::from_str::<Value>(raw)
+        // An empty input means no arguments, unless the reply was cut: then none had arrived yet.
+        let parsed = match initial {
+            Some(input) if raw.trim().is_empty() => Ok(input),
+            None if raw.trim().is_empty() && !self.truncated => Ok(json!({})),
+            _ => serde_json::from_str::<Value>(raw),
         };
         let input = match parsed {
             Ok(value) if value.is_object() => value,

@@ -1467,12 +1467,12 @@ fn choose_anthropic_400_fallback(
     want_thinking: bool,
 ) -> bool {
     let lower = err_body.to_ascii_lowercase();
-    // A replayed thinking block no longer matches the edited history. Resend once
+    // A replayed thinking or redacted_thinking block was rejected. Resend once
     // without earlier thinking, before the broad `thinking` check below drops effort.
     if meta.had_thinking
         && compat.replay_thinking
-        && lower.contains("signature")
-        && lower.contains("thinking")
+        && (lower.contains("redacted_thinking")
+            || (lower.contains("signature") && lower.contains("thinking")))
     {
         compat.replay_thinking = false;
         return true;
@@ -2451,13 +2451,18 @@ impl ProviderAdapter for ApiAdapter<'_> {
         step: &AdapterStep<Self::HistoryStep>,
         final_text: &str,
     ) -> Result<(), (String, bool)> {
+        // A submitted approval tells the Bot to end without a word, so silence after a tool is fine.
+        let tool_ran = self
+            .turns
+            .last()
+            .is_some_and(|turn| turn.steps.iter().any(|s| !s.tool_results.is_empty()));
         if step.history_step.is_empty() {
             Err((
                 "API Error: upstream returned an empty response".into(),
                 true,
             ))
         } else if step.step_text.trim().is_empty()
-            && (final_text.trim().is_empty() || step.truncated)
+            && (step.truncated || (final_text.trim().is_empty() && !tool_ran))
         {
             let msg = if step.truncated {
                 "API Error: output limit reached before producing a response"

@@ -2806,7 +2806,7 @@ async fn execute_action_commits_final_status_before_tell_bot_failure() {
             [&id],
         )
         .unwrap();
-        // Force tell_bot's enqueue_approval_result to fail inside its separate transaction.
+        // Force tell_bot's enqueue_approval_result to fail inside its savepoint.
         c.execute_batch(
             "CREATE TRIGGER fail_bot_msg_insert BEFORE INSERT ON bot_messages
              BEGIN SELECT RAISE(ABORT, 'simulated notify failure'); END;",
@@ -2818,7 +2818,7 @@ async fn execute_action_commits_final_status_before_tell_bot_failure() {
     let res = decisions::execute_action(a.clone(), id.clone(), raw, false, true, None).await;
     assert!(res.is_err(), "expected tell_bot failure to surface");
 
-    // The final status committed before tell_bot must remain persisted (not rolled back to approved).
+    // The final status must remain persisted (not rolled back to approved with the message).
     let c = a.db.lock().unwrap();
     let status: String = c
         .query_row(
@@ -2828,4 +2828,73 @@ async fn execute_action_commits_final_status_before_tell_bot_failure() {
         )
         .unwrap();
     assert_eq!(status, "failed");
+}
+
+#[tokio::test]
+async fn mail_that_went_out_is_unknown_when_its_result_cannot_be_saved() {
+    let a = fixture();
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let smtp_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let smtp_port = mail::tests::smtp_server(smtp_log.clone()).await;
+    let island = islands::add(&a, &a.db.lock().unwrap(), "b", "Mail", Some("mail")).unwrap();
+    a.connectors
+        .store
+        .update(&mail::key(&island), |entry| {
+            entry.fields = mail::tests::fields("pop", 1, smtp_port);
+            entry.fields.insert("bot".into(), "b".into());
+        })
+        .unwrap();
+    let request = ConnectorRequest {
+        connector: mail::CONNECTOR.into(),
+        method: "POST".into(),
+        path: format!("/{island}/send"),
+        query: Default::default(),
+        body: Some(json!({
+            "to": "recipient@example.test",
+            "subject": "Meeting notes",
+            "text": "Notes for the meeting."
+        })),
+    };
+    let action = {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_executed BEFORE UPDATE OF status ON connector_actions
+             WHEN NEW.status='executed'
+             BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+        )
+        .unwrap();
+        create(&a, &c, "b", "t", &request).unwrap()
+    };
+    let id = action["id"].as_str().unwrap().to_owned();
+    let answer = approve(
+        State(a.clone()),
+        Path(id.clone()),
+        Json(Decision {
+            payload_hash: action["payload_hash"].as_str().unwrap().into(),
+            always: false,
+            thread: false,
+            allow_ssh_command: false,
+        }),
+    )
+    .await;
+    assert!(answer.is_err(), "the storage failure must surface");
+    assert!(smtp_log.lock().unwrap().contains("Subject: Meeting notes"));
+
+    let c = a.db.lock().unwrap();
+    let saved = get(&a, &c, &id).unwrap();
+    assert_eq!(saved["status"], "unknown");
+    let error = saved["result"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("check the service before retrying"),
+        "{error}"
+    );
+    let finished: String = c
+        .query_row(
+            "SELECT json_extract(data,'$.status') FROM events
+             WHERE task_id='t' AND kind='connector_action_finished'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(finished, "unknown");
 }

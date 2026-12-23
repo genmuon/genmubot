@@ -6758,3 +6758,187 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
     h2.abort();
     assert!(err2.contains("output limit reached"), "got: {err2}");
 }
+
+fn fixture_config(protocol: Protocol, base_url: String) -> Config {
+    Config {
+        protocol,
+        fallback_protocols: Vec::new(),
+        base_url,
+        model: "claude-opus-5-5".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    }
+}
+
+async fn fixture_run(config: &Config, workspace: &Path) -> (Result<(), String>, Vec<Value>) {
+    let mut out = Vec::new();
+    let result = execute_run(
+        config,
+        workspace,
+        "go",
+        "fixture",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut out,
+    )
+    .await;
+    let events = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, events)
+}
+
+#[tokio::test]
+async fn a_silent_end_after_a_tool_succeeds_unless_it_was_cut() {
+    for (stop, silent_end) in [("end_turn", true), ("max_tokens", false)] {
+        let calls = Arc::new(Mutex::new(0usize));
+        let app = Router::new().fallback(post(move || {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            let events = if *calls == 1 {
+                vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"t1","name":"list_files","input":{"path":"."}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"thinking","thinking":"Nothing to add."}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{
+                        "type":"signature_delta","signature":"sig"}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+                    json!({"type":"message_stop"}),
+                ]
+            };
+            async move { ([("content-type", "text/event-stream")], sse_data(&events)) }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = fixture_config(Protocol::Anthropic, base_url);
+        let (result, events) = fixture_run(&config, dir.path()).await;
+        server.abort();
+        let done = events.last().unwrap();
+        assert_eq!(done["is_error"], !silent_end, "{stop}: {done}");
+        if silent_end {
+            assert_eq!(result, Ok(()));
+            assert_eq!(done["result"], "");
+        } else {
+            assert!(result.unwrap_err().contains("output limit reached"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_redacted_thinking_block_does_not_lock_a_saved_session() {
+    const REJECTED: &str = "messages.1.content.0: Invalid `data` in `redacted_thinking` block";
+    for effort in [Some("high"), None] {
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let body = body.to_string();
+            let mut seen = received.lock().unwrap();
+            let first = seen.is_empty();
+            let rejected = body.contains("opaque-old");
+            seen.push(body);
+            async move {
+                if rejected {
+                    let error = json!({"type":"error","error":{
+                        "type":"invalid_request_error","message":REJECTED}});
+                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+                }
+                let mut events = vec![
+                    json!({"type":"content_block_start","index":1,"content_block":{
+                        "type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":1,"delta":{
+                        "type":"text_delta","text":"answer"}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ];
+                if first {
+                    events.insert(
+                        0,
+                        json!({"type":"content_block_start","index":0,"content_block":{
+                            "type":"redacted_thinking","data":"opaque-old"}}),
+                    );
+                }
+                ([("content-type", "text/event-stream")], sse_data(&events)).into_response()
+            }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut config = fixture_config(Protocol::Anthropic, base_url);
+        config.effort = effort.map(str::to_owned);
+        config.sessions_dir = Some(sessions.path().to_owned());
+        // The first resume is rejected once and resent. The next one has nothing left to reject.
+        for sent in [1, 3, 4] {
+            let (result, events) = fixture_run(&config, dir.path()).await;
+            assert_eq!(result, Ok(()), "{effort:?}");
+            assert_eq!(requests.lock().unwrap().len(), sent, "{effort:?}");
+            config.resume = Some(events[0]["session_id"].as_str().unwrap().to_owned());
+        }
+        server.abort();
+        assert!(requests.lock().unwrap()[1].contains("opaque-old"));
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_cut_before_its_arguments_never_runs() {
+    for protocol in [Protocol::Responses, Protocol::OpenAi, Protocol::Anthropic] {
+        let calls = Arc::new(Mutex::new(0usize));
+        let app = Router::new().fallback(post(move || {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            let events = match (protocol, *calls == 1) {
+                (Protocol::Responses, true) => vec![json!({"type":"response.incomplete","response":{
+                    "status":"incomplete",
+                    "incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[{"type":"function_call","call_id":"cut","name":"list_files","arguments":""}]}})],
+                (Protocol::Responses, false) => vec![json!({"type":"response.completed","response":{
+                    "status":"completed",
+                    "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}})],
+                (Protocol::OpenAi, true) => vec![json!({"choices":[{"finish_reason":"length","delta":{
+                    "tool_calls":[{"index":0,"id":"cut","function":{"name":"list_files","arguments":""}}]}}]})],
+                (Protocol::OpenAi, false) => vec![
+                    json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]}),
+                ],
+                (Protocol::Anthropic, true) => vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"cut","name":"list_files","input":{}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                (Protocol::Anthropic, false) => vec![
+                    json!({"type":"content_block_delta","index":0,"delta":{
+                        "type":"text_delta","text":"ok"}}),
+                    json!({"type":"message_stop"}),
+                ],
+            };
+            async move { ([("content-type", "text/event-stream")], sse_data(&events)) }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = fixture_config(protocol, base_url);
+        let (result, events) = fixture_run(&config, dir.path()).await;
+        server.abort();
+        assert_eq!(result, Ok(()));
+        let user = events.iter().find(|e| e["type"] == "user").unwrap();
+        let reply = &user["message"]["content"][0];
+        assert_eq!(reply["is_error"], true, "{reply}");
+        assert_eq!(
+            reply["content"],
+            "Output limit reached before the tool input finished; write it in smaller parts."
+        );
+    }
+}
