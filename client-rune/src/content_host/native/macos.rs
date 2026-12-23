@@ -113,15 +113,56 @@ pub(super) fn watch_mail(
     .map(MailMonitor)
 }
 
-pub(super) fn round_corners(view: &wry::WebView, radius: f64) {
+/// Rune composites its macOS GPU/CPU content layer at `zPosition = 1.0` (and overlay
+/// carets/dots at `1.5`), reserving `2.0` for above-content native views. Without an
+/// explicit `zPosition`, Wry's child `WKWebView` defaults to `0.0` behind the canvas.
+const ABOVE_CONTENT_Z_POSITION: f64 = 2.0;
+
+/// SAFETY: `layer` must be null or a valid `CALayer` pointer.
+unsafe fn configure_raw_layer(layer: *mut AnyObject, corner_radius: Option<f64>) {
+    if !layer.is_null() {
+        let _: () = unsafe { msg_send![layer, setZPosition: ABOVE_CONTENT_Z_POSITION] };
+        if let Some(radius) = corner_radius {
+            let _: () = unsafe { msg_send![layer, setCornerRadius: radius] };
+            let _: () = unsafe { msg_send![layer, setMasksToBounds: true] };
+        }
+    }
+}
+
+pub(super) fn configure_layer(view: &wry::WebView, corner_radius: Option<f64>) {
     let web = view.webview();
-    // SAFETY: plain AppKit setters on the view Wry just built, on the main thread.
+    // SAFETY: plain AppKit/Core Animation setters on the view Wry owns, on the main thread.
     unsafe {
         let _: () = msg_send![&*web, setWantsLayer: true];
         let layer: *mut AnyObject = msg_send![&*web, layer];
-        if !layer.is_null() {
-            let _: () = msg_send![layer, setCornerRadius: radius];
-            let _: () = msg_send![layer, setMasksToBounds: true];
+        configure_raw_layer(layer, corner_radius);
+    }
+}
+
+pub(super) fn raise_above_content(view: &wry::WebView) {
+    configure_layer(view, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::class;
+
+    #[test]
+    fn configure_raw_layer_lifts_child_webview_above_rune_content_layer() {
+        // SAFETY: `CALayer +layer` returns an autoreleased Core Animation layer; getters read
+        // plain scalar properties we just configured.
+        unsafe {
+            let layer: *mut AnyObject = msg_send![class!(CALayer), layer];
+            assert!(!layer.is_null());
+            configure_raw_layer(layer, Some(12.0));
+            let z: f64 = msg_send![layer, zPosition];
+            let radius: f64 = msg_send![layer, cornerRadius];
+            let masks: bool = msg_send![layer, masksToBounds];
+            assert_eq!(z, ABOVE_CONTENT_Z_POSITION);
+            assert!(z > 1.0, "must composite above Rune's CAMetalLayer at z=1.0");
+            assert_eq!(radius, 12.0);
+            assert!(masks);
         }
     }
 }
