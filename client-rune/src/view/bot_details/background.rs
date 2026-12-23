@@ -201,24 +201,27 @@ fn with_notes(
     line: El,
     pad: bool,
 ) -> El {
-    let solid_note = (s.glass_mode == "solid" && shown.is_some_and(Result::is_ok)).then(|| {
-        let note = super::muted(
-            tr("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题"),
-            k,
-        )
-        .wrap_anywhere();
+    let why = if crate::theme::system_opaque(s) {
+        Some("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景")
+    } else if s.glass_mode == "solid" {
+        Some("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题")
+    } else {
+        None
+    };
+    let hidden_note = why.filter(|_| shown.is_some_and(Result::is_ok)).map(|why| {
+        let note = super::muted(tr(why), k).wrap_anywhere();
         if pad { note.px(10.0).pb(6.0) } else { note }
     });
     let error_note = shown.and_then(|res| res.as_ref().err()).map(|error| {
         let err = copy(error, k);
         if pad { err.px(10.0) } else { err }
     });
-    if solid_note.is_some() || error_note.is_some() {
+    if hidden_note.is_some() || error_note.is_some() {
         rune::col()
             .w_full()
             .gap(4.0)
             .child(line)
-            .children(solid_note)
+            .children(hidden_note)
             .children(error_note)
     } else {
         line
@@ -367,6 +370,44 @@ mod tests {
         assert!(
             matches!(rt.state.actions.as_slice(), [crate::model::Action::BotOperation(BotAction::SetBackground { bot, file: None })] if bot == "a")
         );
+    }
+
+    #[test]
+    fn a_picture_a_system_setting_hides_says_so_in_every_theme() {
+        for mode in ["flow", "clay", "solid"] {
+            let mut s = State {
+                ready: true,
+                backend_session: Some(7),
+                selected: Some("a".into()),
+                bots: vec![json!({"id":"a","background":"0123456789abcdef"})],
+                ..State::default()
+            };
+            let read = next_read(&mut s).unwrap();
+            let picture = Pixels::new();
+            picture.set(1, 1, vec![0, 0, 0, 255]);
+            assert!(receive(&mut s, read, Ok(picture)));
+            s.glass_mode = mode.into();
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, cx| {
+                    crate::theme::observe(s, cx);
+                    profile(s, &crate::theme::for_state(s), &s.bots[0])
+                },
+                (320.0, 200.0),
+                rune::Env::new(false, 1.0),
+            );
+            for on in [false, true, false] {
+                rt.set_system_increased_contrast(on);
+                rt.frame(0.0);
+                let notes =
+                    ["受系统的对比度或透明度设置影响", "纯色主题下不显示聊天背景"].map(|note| {
+                        rt.elements()
+                            .iter()
+                            .any(|e| e.text.as_deref().is_some_and(|text| text.starts_with(note)))
+                    });
+                assert_eq!(notes, [on, mode == "solid" && !on], "{mode} {on}");
+            }
+        }
     }
 
     #[test]

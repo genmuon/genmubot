@@ -707,13 +707,10 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
             } else {
                 Transition::opacity()
             };
-            let glass = el()
-                .key("glance-extension")
+            let glass = theme::tab_sheet(el().key("glance-extension"), s, k)
                 .absolute(left - overlap, origin)
                 .size(w + overlap, height)
                 .radius(theme::glass_radius(s))
-                .fill(theme::sheet(s, k))
-                .mark(crate::liquid::BOOKMARK_TAB)
                 .matched("island-shelf-tab")
                 .matched_in_place()
                 .matched_motion(FLOW)

@@ -301,7 +301,10 @@ pub(super) fn phone_target(s: &State, k: &Kit) -> Option<El> {
                 .fill(crate::theme::raised_fill(k))
                 .border(
                     if active { 2.0 } else { 1.0 },
-                    k.c.text_accent.alpha(if active { 1.0 } else { 0.4 }),
+                    crate::theme::accent_line(
+                        k,
+                        k.c.text_accent.alpha(if active { 1.0 } else { 0.4 }),
+                    ),
                 )
                 .child(crate::art::avatar_in::<State>(s, bot, 30.0, k.dark))
                 .child(

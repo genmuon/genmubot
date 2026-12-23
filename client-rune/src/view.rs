@@ -680,6 +680,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     panels::begin_reply_models();
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
+    crate::theme::observe(s, cx);
     let k = crate::theme::with_system(s, cx.system_dark());
     let _ask_cat = notice::scope_ask_cat(sidebar::can_ask_cat(s));
     #[cfg(windows)]

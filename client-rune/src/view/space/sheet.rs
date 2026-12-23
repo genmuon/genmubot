@@ -1156,7 +1156,7 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
         cell = cell.outline(
             if d.typing.is_some() { 2.0 } else { 1.5 },
             -1.5,
-            k.c.bg_accent,
+            crate::theme::accent_line(k, k.c.bg_accent),
         );
     }
     let (key, pick, open) = (d.key.clone(), d.key.clone(), d.writable);

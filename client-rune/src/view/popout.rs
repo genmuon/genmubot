@@ -943,6 +943,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
     let [w, h] = size;
+    crate::theme::observe(s, cx);
     let k = crate::theme::with_system(s, cx.system_dark());
     let _ask_cat = super::notice::scope_ask_cat(sidebar::can_ask_cat(s));
     super::lens::begin(s, key);

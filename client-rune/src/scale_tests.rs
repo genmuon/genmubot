@@ -570,6 +570,33 @@ fn the_accent_fill_is_never_ink() {
     );
 }
 
+/// See-through, the accent is 1.6:1 on the paper, so with increased contrast such a line gives
+/// way to one that reaches 3:1 (`theme::accent_line`, `theme::control_line`). Known limit: as
+/// above, only an accent written inside the call is seen.
+#[test]
+fn a_see_through_line_in_the_accent_gives_way_to_increased_contrast() {
+    let call = regex::Regex::new(r"\.(border|outline)\(").unwrap();
+    let mut off = Vec::new();
+    for (name, text) in views() {
+        let code = mask_rust_literals(&text);
+        for m in call.find_iter(&code) {
+            let open = m.end() - 1;
+            let Some(close) = matching_close(&code, open) else {
+                continue;
+            };
+            let arg = &code[open + 1..close];
+            if arg.contains("_accent.alpha(") && !arg.contains("_line(") {
+                off.push(format!("{name}:{}", code[..m.start()].lines().count()));
+            }
+        }
+    }
+    assert!(
+        off.is_empty(),
+        "see-through lines in the accent:\n{}",
+        off.join("\n")
+    );
+}
+
 /// Every row a page or entry is reached by turns its glyph to the Bold Duotone drawing under
 /// the pointer and when chosen (`icons::hover_glyph`), so each glyph the settings rail and the
 /// entries use has one in `icons::bold`; and no view picks the bold drawing by hand.

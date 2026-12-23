@@ -3735,6 +3735,7 @@ pub fn space_page_notes(s: &mut State) {
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub fn window(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
     use view::selection_bar;
+    crate::theme::observe(s, cx);
     if let Some(aside) = &s.aside {
         let k = crate::theme::with_system(s, cx.system_dark());
         // Not asked yet: the bar itself, in a window the size of its own.

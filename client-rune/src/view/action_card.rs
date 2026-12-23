@@ -110,7 +110,7 @@ impl ActionCard {
             } else {
                 k.c.bg_accent.alpha(0.46)
             };
-            card = card.outline(1.5, 0.0, ring);
+            card = card.outline(1.5, 0.0, crate::theme::accent_line(k, ring));
         }
         if !self.body.is_empty() {
             card = card.child(

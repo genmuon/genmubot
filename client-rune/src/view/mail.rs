@@ -1590,7 +1590,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     editor = editor.child(super::parts::scrollbar(k, document));
     if d.text.focused && !blocked && !keep_formatting {
-        editor = editor.outline(1.0, 0.0, k.c.bg_accent.alpha(0.55));
+        let line = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.55));
+        editor = editor.outline(1.0, 0.0, line);
     }
     if !d.files.is_empty() {
         let rows = d
@@ -2994,7 +2995,8 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
     let glyph = if flagged {
         rune::icon(&super::icons::STAR, 14.0).color(star_color(k))
     } else {
-        rune::icon(&super::icons::STAR_EDGE, 14.0).color(k.c.text_muted.alpha(0.55))
+        let ink = crate::theme::control_line(k, k.c.text_muted.alpha(0.55));
+        rune::icon(&super::icons::STAR_EDGE, 14.0).color(ink)
     };
     let button = el()
         .key(key)
@@ -3271,7 +3273,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
             .max_w(width)
             .center_y()
             .radius(crate::theme::radius::PILL)
-            .fill(crate::theme::face_fill(k))
+            .fill(crate::theme::cover_fill(s, k))
             .child(lead)
             .child(
                 text(subject)

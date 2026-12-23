@@ -1857,6 +1857,40 @@ fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
 }
 
 #[test]
+fn a_preview_is_outlined_while_a_system_setting_takes_its_glass_away() {
+    let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
+    let outlined = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("glance-extension"))
+            .unwrap()
+            .border_color
+            .is_some()
+    };
+    assert!(!outlined(&rt));
+    rt.set_system_reduced_transparency(true);
+    settle(&mut rt);
+    assert!(outlined(&rt));
+    rt.set_system_reduced_transparency(false);
+    settle(&mut rt);
+    assert!(!outlined(&rt));
+}
+
+/// The lens melts a tab into the rail; an outline would run across it.
+#[test]
+fn a_name_tab_starts_at_the_rails_edge_while_a_system_setting_takes_its_glass_away() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let (x, y) = rt.find("island-add").unwrap();
+    travel(&mut rt, x, y);
+    for (on, inside) in [(false, TAB_OVERLAP), (true, 0.), (false, TAB_OVERLAP)] {
+        rt.set_system_reduced_transparency(on);
+        settle(&mut rt);
+        let edge = rect(&rt, "island-add")[0] + RAIL;
+        assert_eq!(edge - rect(&rt, "extension")[0], inside);
+    }
+}
+
+#[test]
 fn narrow_drafts_and_bookmark_row_leave_all_actions_reachable() {
     for (w, h) in [(320., 568.), (390., 844.), (430., 932.)] {
         let rt = screen(fixtures::shelf_references, w, h);

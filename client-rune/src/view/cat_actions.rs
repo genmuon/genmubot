@@ -338,7 +338,7 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
             .border(
                 0.5,
                 if accent {
-                    k.c.bg_accent.alpha(0.35)
+                    crate::theme::control_line(k, k.c.bg_accent.alpha(0.35))
                 } else {
                     k.c.border_base
                 },

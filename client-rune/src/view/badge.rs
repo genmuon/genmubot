@@ -116,14 +116,8 @@ pub fn state(words: impl Into<String>, tone: Tone, k: &Kit) -> El {
         Tone::Plain => (k.c.text_muted.alpha(0.6), k.c.text_muted),
         Tone::Iris => (k.c.bg_accent, k.c.text_base),
         Tone::Success => (status(k.dark, Kind::Success).fill, k.c.text_base),
-        Tone::Warning => {
-            let s = status(k.dark, Kind::Warning);
-            (s.fill, s.text)
-        }
-        Tone::Danger => {
-            let s = status(k.dark, Kind::Danger);
-            (s.fill, s.text)
-        }
+        Tone::Warning => (status(k.dark, Kind::Warning).fill, k.c.warning.fg),
+        Tone::Danger => (status(k.dark, Kind::Danger).fill, k.c.danger.fg),
     };
     let words = words.into();
     row()
