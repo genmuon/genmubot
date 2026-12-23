@@ -17,7 +17,7 @@ const MAX_HANDOFF_QUOTE_BYTES: usize = 4000;
 #[derive(Default)]
 pub(crate) struct Card {
     /// The widget it came from, `notion` or `team-notion`, whose connector reads and writes it.
-    kind: &'static str,
+    pub(super) kind: &'static str,
     /// The page open, by its address; none for a new one.
     url: Option<String>,
     /// The page's title while creating a new page or editing an existing one.
@@ -363,6 +363,9 @@ fn cancel(s: &mut State) {
 }
 
 fn send(s: &mut State, path: &str, body: Value) {
+    if !s.ready || writing(s) {
+        return;
+    }
     // Only one is out at a time: an answer that never came is not this one's.
     for card in &mut s.connector_widgets.notion_drafts {
         card.sent = false;
@@ -473,15 +476,18 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let card = &mut s.connector_widgets.notion;
     // Another page was opened since: the widget hears of it, and a card kept for its words lets
     // them go when they are saved.
-    if !card.sent {
+    if !card.sent || card.kind != widget {
         let drafts = &mut s.connector_widgets.notion_drafts;
         match reply {
             Ok(_) => {
-                drafts.retain(|card| !card.sent);
+                drafts.retain(|card| !card.sent || card.kind != widget);
                 super::refresh(s, widget);
             }
             Err(error) => {
-                if let Some(card) = drafts.iter_mut().find(|card| card.sent) {
+                if let Some(card) = drafts
+                    .iter_mut()
+                    .find(|card| card.sent && card.kind == widget)
+                {
                     card.sent = false;
                     card.error = Some(error);
                 }
@@ -971,6 +977,100 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_notion_save_only_updates_its_original_draft() {
+        for (reply, changed, expected) in [
+            (Err("offline".to_owned()), false, "pending"),
+            (Ok(json!({"error":"offline"})), false, "pending"),
+            (Err("offline".to_owned()), true, ""),
+            (Ok(json!({"url":"https://notion.so/saved"})), false, ""),
+        ] {
+            let mut s = State {
+                ready: true,
+                islands: vec![json!({"id":"mine","kind":"notion"})],
+                ..State::default()
+            };
+            create(&mut s, "notion");
+            s.connector_widgets.notion.title = Some(TextEdit::new("pending"));
+            save(&mut s);
+            if changed {
+                super::super::forget_drafts(&mut s, "notion");
+            }
+            let other = "https://notion.so/another";
+            assert!(open(&mut s, "mine", other));
+            super::super::answer(&mut s, PAGE.into(), reply);
+            assert_eq!(link(&s).as_deref(), Some(other));
+            assert!(s.connector_widgets.notion.error.is_none());
+            create(&mut s, "notion");
+            let draft = &s.connector_widgets.notion;
+            assert_eq!(draft.title.as_ref().unwrap().text, expected);
+            assert_eq!(draft.error.is_some(), !expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_offline_notion_title_still_accepts_spaces() {
+        let mut s = State {
+            ready: true,
+            ..State::default()
+        };
+        create(&mut s, "notion");
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| card(s, &crate::theme::kit(false)),
+            (680., 520.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        let (x, y) = rt.find("notion-title").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        rt.ime(rune::Ime::Commit("draft".into()));
+        rt.frame(0.);
+        rt.update(|s, _| s.ready = false);
+        rt.frame(0.);
+        rt.ime(rune::Ime::Commit(" title".into()));
+        rt.frame(0.);
+        assert_eq!(
+            rt.state
+                .connector_widgets
+                .notion
+                .title
+                .as_ref()
+                .unwrap()
+                .text,
+            "draft title"
+        );
+    }
+
+    #[test]
+    fn notion_drafts_return_only_to_the_same_page_and_scope() {
+        let mut s = State::default();
+        let title = |s: &State| {
+            s.connector_widgets
+                .notion
+                .title
+                .as_ref()
+                .unwrap()
+                .text
+                .clone()
+        };
+        s.islands = vec![json!({"id":"private","kind":"notion"})];
+        create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("pending"));
+        close(&mut s);
+        create(&mut s, "team-notion");
+        assert!(title(&s).is_empty());
+        assert!(open(&mut s, "private", "https://notion.so/second"));
+        assert!(s.connector_widgets.notion.title.is_none());
+        create(&mut s, "notion");
+        assert_eq!(title(&s), "pending");
+        cancel(&mut s);
+        create(&mut s, "notion");
+        assert!(title(&s).is_empty());
+    }
 
     #[test]
     fn notions_own_markup_gives_way_to_its_words() {

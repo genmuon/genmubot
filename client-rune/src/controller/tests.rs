@@ -2145,8 +2145,18 @@ fn an_app_connected_from_new_widget_brings_its_widget_once() {
             }
 
             had = connected;
+            let list = || events.send(snapshot("Main", &had, &had)).unwrap();
+            if size.0 > 760.0 {
+                list();
+                rt_poll(&mut rt);
+            }
+            events
+                .send(Event::Ui(UiApply::connector_added(0, new.clone())))
+                .unwrap();
             saved(*added);
-            events.send(snapshot("Main", &had, &had)).unwrap();
+            if size.0 < 760.0 {
+                list();
+            }
             rt_poll(&mut rt);
             rt_poll(&mut rt);
             settle(&mut rt);

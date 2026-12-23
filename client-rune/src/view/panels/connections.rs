@@ -1144,6 +1144,16 @@ pub(crate) fn finish(
         }
         return true;
     }
+    // Account ownership changes even if the detail view has closed in the meantime.
+    match &reply {
+        Ok(Answer::Connector(next)) => {
+            super::super::connector_widget::account_changed(s, scope.team, &scope.id, Some(next));
+        }
+        Ok(Answer::Removed) => {
+            super::super::connector_widget::account_changed(s, scope.team, &scope.id, None);
+        }
+        _ => {}
+    }
     if !active(s)
         || s.connections.team != scope.team
         || s.connections.selected.as_deref() != Some(scope.id.as_str())

@@ -332,7 +332,7 @@ impl CodeBlock {
             .child(
                 text(self.language)
                     .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
+                    .color(k.c.text_weak)
                     .min_w(0.0)
                     .max_lines(1)
                     .truncate()

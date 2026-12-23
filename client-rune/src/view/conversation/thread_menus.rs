@@ -272,7 +272,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
         let menu = menu::Menu::new(340.);
         return match recent {
             Some((cards, height)) => Some(menu.raw(cards, super::chat_side::WIDTH, height)),
-            None => super::chat_side::has_activity(s).then_some(menu),
+            None => super::chat_side::has_activity_or_bookmarks(s, bot_id).then_some(menu),
         };
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
@@ -966,14 +966,15 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
             super::sidebar::approval_badge(pending, k)
                 .map(|badge| badge.key("thread-pending-badge")),
         );
+    let label = tr("切换对话");
     let field = row()
         .key(THREAD_MENU)
         .w_full()
         .min_w(0.0)
-        .help(context.clone());
+        .help(format!("{label}\n{context}"));
     let picker = super::select_trigger(
         k,
-        field.label(tr("切换对话")).a11y_value(context),
+        field.label(label).a11y_value(context),
         value,
         s.panel.as_deref() == Some(THREAD_MENU),
         false,

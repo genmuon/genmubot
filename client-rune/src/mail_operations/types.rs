@@ -1059,6 +1059,7 @@ pub struct MailUi {
     pub settings: bool,
     pub settings_page: bool,
     pub confirmation: Option<Confirmation>,
+    pub question_from_header: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
     /// The notice on screen and when it goes: a confirmation shows for three seconds.

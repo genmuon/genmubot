@@ -1925,3 +1925,63 @@ fn a_letter_date_is_written_in_the_owner_language() {
     assert!(full("zh").starts_with("2026年11月"), "{}", full("zh"));
     assert!(full("en").starts_with("November "), "{}", full("en"));
 }
+
+#[test]
+fn refreshing_the_inbox_keeps_the_draft_keyboard() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-show-cc");
+    rt.ime(rune::Ime::Commit("start".into()));
+    rt.frame(0.);
+    rt.update(|s, _| {
+        s.mail.refocused();
+        s.mail.refresh_changed("mail-1");
+    });
+    rt.frame(0.);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Refresh { .. })
+    ));
+    rt.ime(rune::Ime::Commit(" end".into()));
+    rt.frame(0.);
+    assert_eq!(rt.state.mail.compose().unwrap().cc.text, "start end");
+}
+
+#[test]
+fn a_removed_mailbox_dismisses_its_open_letter() {
+    let mut s = fixture();
+    assert!(!card_done(&s));
+    crate::view::connector_widget::replace_islands(&mut s, vec![]);
+    assert!(card_done(&s));
+}
+
+#[test]
+fn a_keyboard_star_keeps_its_place_while_marking() {
+    let mut rt = runtime(docked_inbox());
+    rt.set_full_keyboard_access(true);
+    rt.update(|_, tx| tx.focus("mail-star-1", true));
+    rt.frame(0.);
+    let focused = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("mail-star-1") && el.focused)
+    };
+    let space = |rt: &mut Runtime<State>| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.);
+    };
+    assert!(focused(&rt), "before marking");
+    space(&mut rt);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Mark { .. })
+    ));
+    assert!(focused(&rt), "during marking");
+    space(&mut rt);
+    assert!(rt.state.mail.card.is_none());
+    assert_eq!(rt.state.mail.actions.len(), 1);
+}

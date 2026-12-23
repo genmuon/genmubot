@@ -1556,7 +1556,8 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
         queue(s, action);
     };
     let words = error.as_deref().unwrap_or(&body);
-    let mut height = super::confirm_dialog::height(s, k, &title, words, width);
+    let mut height = super::confirm_dialog::height(s, k, &title, words, width)
+        + super::confirm_dialog::wrapped_footer_height(k, &caption, width);
     let mut body = super::confirm_dialog::consequence(k, words);
     if error.is_some() {
         body = body.color(crate::theme::danger(k)).role("alert");

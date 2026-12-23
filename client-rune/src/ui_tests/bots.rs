@@ -1310,6 +1310,7 @@ fn a_deleted_app_widget_can_be_added_back_from_the_plus_menu() {
     let mut s = state();
     s.developer = true;
     s.boot = rt.state.boot.clone();
+    s.backend_session = Some(7);
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.tap_key("island-add");
     for kind in ["github", "calendar", "notion"] {
@@ -1322,6 +1323,12 @@ fn a_deleted_app_widget_can_be_added_back_from_the_plus_menu() {
         s.islands = vec![json!({"id":"gh2","kind":"github","name":"GitHub"})];
         s.boot["connectors"][2]["status"] = json!("disconnected");
         super::island_dock::sync(s);
+    });
+    assert!(rt.no("island-pane-gh2"), "the list alone cannot open it");
+    rt.upd(|s| {
+        let added = |session| crate::controller::UiApply::connector_added(session, "github".into());
+        assert!(!added(6).run(s, &mut rune::Tx::default()));
+        assert!(added(7).run(s, &mut rune::Tx::default()));
     });
     assert!(rt.has("island-pane-gh2"), "the widget is back");
     let mut rt = open_rt((1180.0, 800.0), |s| s.boot = rt.state.boot.clone());
@@ -1892,19 +1899,25 @@ fn only_a_conversation_the_team_reads_says_so_beside_its_name() {
 /// A screen reader says the label, then the tooltip unless that begins with the whole label.
 #[test]
 fn a_conversation_the_team_reads_is_named_once_to_a_screen_reader() {
-    let rt = open_rt((1180.0, 800.0), |s| {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
         s.bots[0]["team"] = json!({"role":"admin","department":""});
         s.threads = vec![json!({"id":"extra","title":"本周计划"})];
     });
-    let nodes = rt.accessibility_tree().nodes;
-    let (_, key) = nodes
-        .iter()
-        .find(|(_, node)| node.author_id() == Some("chat-conversation"))
-        .unwrap();
-    let heard = [key.label(), key.value(), key.description()];
-    let heard = heard.into_iter().flatten().collect::<Vec<_>>().join("\n");
-    assert!(heard.contains("团队可见"), "{heard}");
-    assert_eq!(heard.matches("主对话").count(), 1, "{heard}");
+    for control in ["chat-conversation", conversation::THREAD_MENU] {
+        if control == conversation::THREAD_MENU {
+            rt.tap_key("chat-conversation");
+        }
+        let nodes = rt.accessibility_tree().nodes;
+        let (_, key) = nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(control))
+            .unwrap();
+        let heard = [key.label(), key.value(), key.description()];
+        let heard = heard.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        for word in ["主对话", "团队可见"] {
+            assert_eq!(heard.matches(word).count(), 1, "{control}: {heard}");
+        }
+    }
 }
 
 /// The name takes the room the rest of the toolbar leaves it, then goes; the ring, the keys and
@@ -2002,6 +2015,52 @@ fn recent_cards_share_the_phone_and_member_drawer_and_dismiss_it_on_jump() {
     member.hidden(&["thread-main", "bot-side-home", "thread-menu-new"]);
     member.tap_key("chat-side-card-9-0");
     assert_eq!(member.panel(), None);
+}
+
+#[test]
+fn the_phone_room_drawer_opens_saved_messages_without_a_task() {
+    let mut rt = open_rt((390., 844.), |s| {
+        s.bots
+            .push(json!({"id":"room","name":"Room","members":["alpha", "beta"]}));
+        s.selected = Some("room".into());
+        s.threads.clear();
+        s.messages = vec![json!({"role":"user","entry":40,"text":"Saved"})];
+        s.panel_cache.insert(
+            crate::model::bookmarks_path("room"),
+            json!({"bookmarks":[{"entry_id":40,"preview":"Saved"}]}),
+        );
+        crate::view::coordination::open_records(s);
+    });
+    rt.clicks(&["chat-side-toggle", "chat-side-bookmark-40"]);
+    assert!(rt.panel().is_none() && !rt.state.chat_loading);
+    assert!(rt.state.search.location.is_none());
+}
+
+#[test]
+fn the_phone_drawer_keeps_inside_taps_and_closes_only_outside() {
+    let mut rt = open_rt((390., 844.), fixtures::recent_cards);
+    rt.tap_key("chat-side-toggle");
+    let [x, y, w, h] = rect(&rt, "chat-side-title");
+    tap(&mut rt, x + w / 2., y + h / 2.);
+    settle_rt(&mut rt);
+    assert!(rt.has("chat-side"));
+    let [x, y, ..] = rect(&rt, "chat-side");
+    tap(&mut rt, x + 2., y + 12.);
+    assert!(rt.has("chat-side"));
+    tap(&mut rt, x - 8., y + 12.);
+    assert!(rt.no("chat-side"));
+}
+
+#[test]
+fn keyboard_back_from_chat_returns_focus_to_the_bot() {
+    let mut rt = open_rt((390., 844.), |_| {});
+    rt.update(|_, tx| tx.focus("back-bots", true));
+    rt.frame(0.);
+    key_press(&mut rt, rune::Key::Text(" ".into()));
+    settle_rt(&mut rt);
+    assert!(rt.has("bot-alpha"));
+    let focused = rt.elements().into_iter().find(|e| e.focused);
+    assert_eq!(focused.and_then(|e| e.key).as_deref(), Some("bot-alpha"));
 }
 
 #[test]
