@@ -417,24 +417,8 @@ pub(super) fn collaboration_marks(s: &State, k: &Kit, island: bool) -> Option<El
     if !island {
         return collaboration_dot(s, k).map(|dot| dot.key("island-badge-collaboration"));
     }
-    let rooms = collaboration_news(s);
-    (rooms.working || rooms.unread || rooms.pending > 0).then(|| {
-        row()
-            .key("island-badge-collaboration")
-            .center_y()
-            .min_w(0.0)
-            .gap(6.0)
-            .children(rooms.working.then(|| {
-                text(tr("工作中"))
-                    .key("rooms-working")
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_muted)
-                    .min_w(0.0)
-                    .truncate()
-            }))
-            .children(unread_dot(rooms.unread, k))
-            .children(approval_badge(rooms.pending, k))
-    })
+    island_marks(collaboration_news(s), "rooms-working", k)
+        .map(|marks| marks.key("island-badge-collaboration"))
 }
 
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
@@ -2440,22 +2424,26 @@ pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     if !island {
         return bookmark_marks(&news, k);
     }
-    let working = news.working;
-    (working || news.unread || news.pending > 0).then(|| {
+    island_marks(news, "bots-working", k)
+}
+
+/// The dot and the count come first: the buttons under the pointer cover the end of the line.
+fn island_marks(news: News, words: &'static str, k: &Kit) -> Option<El> {
+    (news.working || news.unread || news.pending > 0).then(|| {
         row()
             .center_y()
             .min_w(0.0)
             .gap(6.0)
-            .children(working.then(|| {
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
+            .children(news.working.then(|| {
                 text(tr("工作中"))
-                    .key("bots-working")
+                    .key(words)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted)
                     .min_w(0.0)
                     .truncate()
             }))
-            .children(unread_dot(news.unread, k))
-            .children(approval_badge(news.pending, k))
     })
 }
 

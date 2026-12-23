@@ -63,7 +63,7 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
       <img src="docs/assets/readme/card-widgets-en.webp" alt="サンドボックス化された QuickJS ネイティブウィジェットと、内蔵の IMAP/POP3 メールクライアント" width="100%" />
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-en.webp" alt="ダイナミックアイランド：画面上部で選択肢を選び、承認できる" width="100%" />
+      <img src="docs/assets/readme/card-island-en.webp" alt="ダイナミックアイランド：Bot の作業中や対応待ちがひと目で分かり、クリックで一覧が開く" width="100%" />
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 - **Rust & [Rune](https://github.com/anomalyco/rune) ネイティブデスクトップ UI（`client-rune/`）** — [Rune](https://github.com/anomalyco/rune) で構築した GPU アクセラレーション対応の macOS / Windows / Linux ネイティブクライアント。Electron の肥大化がなく、リキッドガラス描画とスプリングアニメーションを低メモリで動かします。（macOS / Windows では HTML メールやドキュメントのプレビュー時のみ OS 標準の WebView をオンデマンドで使用します。Linux では外部アプリで開きます。）
 - **マルチエンジンの Bot ワークベンチ** — Codex、Claude Code、OpenCode、Antigravity、Grok Build、または内蔵の HTTP API 直結ブリッジ（OpenAI、Anthropic、Google Gemini）で、長く動く Bot を実行します。セッションの再開、実行中の軌道修正、Bot ごとの専用ワークスペース、永続する `MEMORY.md`、`skills/`、定期タスク、全体検索に対応しています。
 - **Bot の権限と承認** — ローカルファーストの個人用ワークベンチとして、Bot ごとにアクセス段階（`読み取り専用` / `ワークスペース` / `フルアクセス`）を設定できます（macOS / Linux で新規作成した Bot は既定でフルアクセスで開始し、いつでも権限を下げられます）。Bot サイドバーの「あなた待ち」に質問と承認依頼がまとまります。質問を選ぶと、元の会話で回答できます。SSH によるデプロイ、メール送信、パソコンの操作、取り消しが難しい GitHub への書き込みはメインウィンドウで内容を確認します。詳しくは [docs/security.md](docs/security.md) を参照してください。
-- **ダイナミックアイランドとデスクトップウィジェット** — Bot 一覧や各ウィジェットをメインウィンドウからデスクトップへドラッグし、丸いアイコンやダイナミックアイランドに縮められます。Bot の作業が終わったとき、失敗したとき、あなたの対応が必要なときはアイランドが開き、使っているアプリから離れずに選択肢を選んだり承認したりできます。
+- **ダイナミックアイランドとデスクトップウィジェット** — Bot 一覧や各ウィジェットをメインウィンドウからデスクトップへドラッグし、丸いアイコンに縮められます。Bot 一覧、使用量、メール、GitHub、カレンダーはダイナミックアイランドにもできます。Bot の作業中や対応待ちがあるときは、Bot 一覧のアイランドが広がって状況と件数を表示し、クリックすると一覧が開き、そこから会話に移って対応できます。
 - **他の AI からの移行** — ChatGPT、Claude、Gemini、DeepSeek、ローカルの CLI ツールから、「新しい Bot を作成 → 他の AI から移行」で移行できます。
   1. **記憶を貼る**（どの AI からでも文脈を要約させるエクスポート用プロンプトを、ワンクリックでコピー）
   2. **ファイルを読み込む**（ChatGPT と Claude の公式 `.zip` / `conversations.json` / `memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules`、オープンな移行用 JSON）

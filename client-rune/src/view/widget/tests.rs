@@ -99,22 +99,10 @@ fn only_detached_widgets_tick_and_read_when_the_workbench_is_hidden() {
     let desk_run = run_scope(s, "desk").unwrap();
     s.islands[1]["data_version"] = "next".into();
     let mut now = now;
-    for (button, expanded) in [
-        ("widget-island", false),
-        ("widget-shrink", false),
-        ("widget-face", true),
-    ] {
+    for (button, expanded) in [("island-minimize-desk", false), ("widget-face", true)] {
         let key = rt.shared_window_keys()[0].to_owned();
         rt.with_window(&key, |w| {
             w.frame(0.0);
-            if button == "widget-island" {
-                assert!(w.accessibility_action(
-                    "island-more-desk",
-                    rune::rune_a11y::Action::Click,
-                    None
-                ));
-                w.frame(0.0);
-            }
             assert!(w.accessibility_action(button, rune::rune_a11y::Action::Click, None));
             w.frame(0.0);
         })

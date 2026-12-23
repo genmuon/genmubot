@@ -1466,9 +1466,10 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let stack = glance::stack_menu(s, id);
     let mut window = super::menu::Menu::new(256.);
     if desktop {
-        window = window
-            .item_tx("widget-island", tr("灵动岛"), windows::show_island)
-            .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
+        if has_status(s, id) {
+            window = window.item_tx("widget-island", tr("灵动岛"), windows::show_island);
+        }
+        window = window.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
     } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;
@@ -1483,6 +1484,12 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 windows::open(s, &target, tx);
             },
         );
+    } else if detached(s, id) {
+        let target = id.clone();
+        window = window.item("widget-dock", tr("放回侧边栏"), move |s| {
+            super::panels::close(s);
+            windows::dock(s, &target);
+        });
     }
     let layouts = |list: super::menu::Menu| {
         if narrow(s) || from_header {
@@ -1830,17 +1837,19 @@ fn desktop_mark(
     s: &State,
     k: &Kit,
     item: &Bookmark<'_>,
+    size: f32,
     initial: Option<String>,
 ) -> (El, Option<El>) {
-    let icon = || bookmark_mark(s, k, item, 15.0).font(crate::theme::ui(15.0, 400.0));
+    let icon = || bookmark_mark(s, k, item, size).font(crate::theme::ui(size, 400.0));
     let Some(letter) = initial else {
         return (icon(), None);
     };
     let placeholder = item.emoji.is_empty() && !item.mail && item.connector.is_none();
+    let unit = size / 15.0;
     let (side, size, weight) = if placeholder {
-        (16.0, 11.0, 600.0)
+        (16.0 * unit, 11.0 * unit, 600.0)
     } else {
-        (12.0, 9.5, 650.0)
+        (12.0 * unit, 9.5 * unit, 650.0)
     };
     let size = match letter.chars().count() {
         1 => size,
@@ -2577,7 +2586,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     b
                 }
             });
-            let (mark, corner) = desktop_mark(s, k, item, initials.remove(item.id));
+            let (mark, corner) = desktop_mark(s, k, item, 15.0, initials.remove(item.id));
             rail_key(
                 s,
                 k,
@@ -2863,10 +2872,16 @@ fn github_attention(s: &State, kind: &str) -> GithubAttention {
 }
 
 fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    meeting_minutes(s, kind, now).is_some()
+    announced_meeting(s, kind, now).is_some()
 }
 
-fn meeting_minutes(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+/// The event to announce, and the minutes until it starts, negative once it is under way. One
+/// about to start comes before those under way, and the earliest first.
+fn announced_meeting<'a>(
+    s: &'a State,
+    kind: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(i64, &'a Value)> {
     // Only the selected calendar's current week can signal an event. The cache
     // also holds other calendars and the weeks the reader has browsed.
     let path = super::connector_widget::calendar_week_path(s, kind, 0);
@@ -2890,22 +2905,29 @@ fn meeting_minutes(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) ->
             .map(|dt| dt.with_timezone(&chrono::Utc));
         let ongoing = start <= now && end.is_some_and(|end| now < end);
         let soon = start >= now && (start - now) <= window;
-        if ongoing {
-            return Some(0);
-        }
-        if soon {
-            let minutes = ((start - now).num_milliseconds() + 59999) / 60000;
-            next = Some(minutes.min(next.unwrap_or(minutes)));
+        if (soon || ongoing)
+            && next.is_none_or(|(behind, first, _)| (ongoing, start) < (behind, first))
+        {
+            next = Some((ongoing, start, event));
         }
     }
-    next
+    let (_, start, event) = next?;
+    let minutes = ((start - now).num_milliseconds() + 59999) / 60000;
+    Some((minutes, event))
 }
 
-fn meeting_time(minutes: i64) -> String {
-    if minutes == 0 {
+fn meeting_line((minutes, event): (i64, &Value)) -> String {
+    let time = if minutes <= 0 {
         tr("进行中")
     } else {
         genmubot_client_core::i18n::t("{0} 分钟后", &[&minutes.to_string()])
+    };
+    let title = event["title"].as_str().unwrap_or_default();
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        time
+    } else {
+        format!("{time} · {title}")
     }
 }
 
@@ -2952,6 +2974,16 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
             .then(|| super::badge::dot(tr("即将有日程"), k).key(format!("island-badge-{id}"))),
         _ => None,
     }
+}
+
+/// Whether a Dynamic Island can say more than the widget's name: a badge above, or the quota left.
+fn has_status(s: &State, id: &str) -> bool {
+    let kind = island(s, id).and_then(|item| item["kind"].as_str());
+    matches!(id, BOT | COLLAB | USAGE)
+        || matches!(
+            kind.map(super::connector_widget::app),
+            Some("mail" | "github" | "calendar")
+        )
 }
 
 fn edit(s: &mut State, id: &str, menu: Menu) {
