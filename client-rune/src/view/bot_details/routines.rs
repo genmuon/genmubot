@@ -278,7 +278,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let toggle_rid = rid.clone();
     let toggle_bot = bot_id.clone();
-    // One paused for failing reads as off: its switch, or 恢复并重试 below, starts it again.
+    // One paused for failing reads as off: its switch, or the retry key below, starts it again.
     let on = enabled && !paused;
     let control = crate::theme::Toggle::new(on)
         .label(genmubot_client_core::i18n::t("启用 {0}", &[&name]))
