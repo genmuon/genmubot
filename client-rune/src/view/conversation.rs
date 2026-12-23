@@ -79,15 +79,10 @@ fn span(tools: &[El]) -> f32 {
     tools.iter().map(|tool| natural(tool) + 2.0).sum()
 }
 
-/// Keep the repository shortcut as an icon before dropping whole chips.
+/// Takes chips away, the repository first, until the rest fit into `left`.
 fn fit(chips: &mut Vec<El>, left: f32) {
     while !chips.is_empty() && left < span(chips) {
-        let first = &mut chips[0];
-        if first.children.last().and_then(El::key_ref) == Some("dev-repo-name") {
-            first.children.pop();
-        } else {
-            chips.remove(0);
-        }
+        chips.remove(0);
     }
 }
 
@@ -424,6 +419,14 @@ fn chat_tools(
         };
         // 16: the strip's padding, its gap and the hairline.
         let left = limit - 16.0 - span(&thread) - span(&keys);
+        // Make room for the avatar before dropping the repository shortcut.
+        // The team visibility label still takes precedence over the whole chip.
+        if left < span(&pills)
+            && let Some(repo) = pills.first_mut()
+            && repo.children.last().and_then(El::key_ref) == Some("dev-repo-name")
+        {
+            repo.children.pop();
+        }
         fit(&mut pills, left);
         if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
             thread.insert(0, name);
