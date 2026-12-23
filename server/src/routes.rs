@@ -234,6 +234,8 @@ pub(crate) fn halt_tasks(
     reason: &str,
     mut on_stop: impl FnMut(&str),
 ) -> rusqlite::Result<Vec<String>> {
+    // A background run stops whole: its other helpers hang from its earlier turns.
+    let id = &fleet::background::first(c, id)?;
     let mut family: std::collections::BTreeSet<String> =
         fleet::descendants(c, id)?.into_iter().collect();
     mark_delegation_stopped(c, id)?;
@@ -255,7 +257,7 @@ pub(crate) fn halt_tasks(
         bots.push(bot);
     }
     for (parent, _) in fleet::lineage(c, id)? {
-        if parent != id {
+        if parent != *id {
             event(
                 c,
                 &parent,

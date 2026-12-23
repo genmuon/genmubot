@@ -305,6 +305,7 @@ pub(crate) fn clear_render_caches() {
     markdown::clear_cache();
     widget::clear_cache();
     diff::clear_cache();
+    code_block::clear_cache();
     lens::clear_cache();
     connector_widget::notion::clear_cache();
     mail::clear_cache();
@@ -2170,7 +2171,7 @@ fn list_row(
     subtitle: Option<String>,
     trailing: Option<El>,
 ) -> El {
-    row_lines(k, key, lead, title, ink, subtitle, trailing, 1.4)
+    row_lines(k, key, lead, title, ink, subtitle, trailing, false)
 }
 
 /// ListRow where the page sets line-height 1.6 (Bot settings).
@@ -2183,7 +2184,7 @@ fn list_row_loose(
     subtitle: Option<String>,
     trailing: Option<El>,
 ) -> El {
-    row_lines(k, key, lead, title, ink, subtitle, trailing, 1.6)
+    row_lines(k, key, lead, title, ink, subtitle, trailing, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2195,12 +2196,18 @@ fn row_lines(
     ink: Color,
     subtitle: Option<String>,
     trailing: Option<El>,
-    leading: f32,
+    file: bool,
 ) -> El {
+    let leading = if file { 1.6 } else { 1.4 };
     let title = text(title.to_owned())
         .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
-        .color(ink)
-        .max_lines(1);
+        .color(ink);
+    // A file's name is cut in the middle: its end says what it is.
+    let title = if file {
+        title.truncate_middle()
+    } else {
+        title.max_lines(1)
+    };
     let words = match subtitle {
         Some(subtitle) => titled(k, title, &subtitle, k.c.text_muted),
         None => title.grow(1.0).min_w(0.0),

@@ -138,6 +138,8 @@ fn a_report_after_an_answer_still_quotes_the_job_in_its_original_tab() {
     let job: String = c
         .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
         .unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&job])
+        .unwrap();
     // The user answers Bob's question; Bob goes on in a new run.
     let next =
         bot_workbench::insert_from(&a, &c, "b", "answer:1", "Yes", "Yes", "{}", "answer").unwrap();
@@ -578,4 +580,724 @@ fn a_job_from_the_other_workbench_reports_there_after_a_local_job_of_its_own() {
         )
         .unwrap();
     assert_eq!(carried, ("private".into(), "dept-bots".into()));
+}
+
+#[test]
+fn chained_bot_ask_waits_for_grandchild_and_reports_synthesized_answer_to_origin() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('c','Carol','claude','/tmp');
+         INSERT INTO bot_metadata(bot_id) VALUES('c');
+         INSERT INTO thread_tasks(task_id,thread_id) VALUES('t','tab-1');",
+    )
+    .unwrap();
+
+    // A ('t') asks B ('b1'), and B ('b1') asks C ('c1').
+    ask(&a, &mut c, "a", "t", "Bob", "Coordinate with Carol").unwrap();
+    let b1: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&b1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace','[\"github\"]',0)",
+        [&b1],
+    )
+    .unwrap();
+    // Also attach a team_relays row on b1 to verify relay::finished waits for C too.
+    c.execute(
+        "INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES(?1,'dept-bots','tb1','rel-src','relay job',1)",
+        [&b1],
+    )
+    .unwrap();
+
+    ask(&a, &mut c, "b", &b1, "Carol", "Compute 6 * 7").unwrap();
+    let c1: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='c'", [], |r| r.get(0))
+        .unwrap();
+
+    // B finishes its transitional turn while C is still queued/running: must NOT report to A yet.
+    output(
+        &c,
+        &b1,
+        json!({"type":"result","result":"Waiting on Carol..."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&b1])
+        .unwrap();
+    assert_eq!(back(&a, &c, &b1, "completed", "claude").unwrap(), None);
+    assert!(relay::finished(&c, &b1, "completed").unwrap().is_none());
+    let a_reports: i64 = c
+        .query_row(
+            "SELECT count(*) FROM bot_messages WHERE bot_id='a' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_reports, 0);
+
+    // Now C completes -> queues continuation report b2 on B (inheriting from_bot='a' and team_relays).
+    output(&c, &c1, json!({"type":"result","result":"42"}));
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&c1])
+        .unwrap();
+    assert_eq!(
+        back(&a, &c, &c1, "completed", "claude").unwrap().as_deref(),
+        Some("b")
+    );
+    let b2: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='b' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(delegated(&c, &b2));
+    assert_eq!(active_descendants(&c, "t").unwrap(), 1);
+
+    // B's continuation turn b2 synthesizes the final answer and completes -> reports back to A ('t').
+    output(
+        &c,
+        &b2,
+        json!({"type":"result","result":"Carol confirmed the answer is 42."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&b2])
+        .unwrap();
+    assert!(relay::finished(&c, &b2, "completed").unwrap().is_some());
+    assert_eq!(
+        back(&a, &c, &b2, "completed", "claude").unwrap().as_deref(),
+        Some("a")
+    );
+
+    let (a_report, shown): (String, String) = c
+        .query_row(
+            "SELECT t.id, t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id='a' AND m.origin='report'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        shown,
+        "> Coordinate with Carol\n\nCarol confirmed the answer is 42."
+    );
+    assert_eq!(bot_workbench::thread_of(&c, &a_report).unwrap(), "tab-1");
+}
+
+#[test]
+fn background_run_sub_delegation_and_lifecycle_keep_reports_files_and_preambles_clean() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    c.execute(
+        "INSERT INTO thread_tasks(task_id,thread_id) VALUES('t','tab-1')",
+        [],
+    )
+    .unwrap();
+
+    // 1. foreground ('t') -> background_start(bg1 on 'a') -> bot_ask(c1 on 'b').
+    let bg1 = background::start(&a, &mut c, "a", "t", "Audit logs with Bob", "Log Audit").unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&bg1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace','[\"github\"]',0)",
+        [&bg1],
+    )
+    .unwrap();
+    // Emit a bot_file on bg1 to verify forwarding when the background run finishes.
+    event(
+        &c,
+        &bg1,
+        "bot_file",
+        json!({"file":{"id":"bg-file-1","bot_id":"a","filename":"audit.csv"}}),
+    )
+    .unwrap();
+
+    ask(&a, &mut c, "a", &bg1, "Bob", "Inspect shard 2").unwrap();
+    let worker_task: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+
+    // bg1 finishes its initial turn while Bob is still queued: must NOT report to 't' yet,
+    // and must STILL appear in background::going() and count toward LIMIT.
+    output(&c, &bg1, json!({"type":"result","result":"Waiting on Bob"}));
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&bg1])
+        .unwrap();
+    assert_eq!(back(&a, &c, &bg1, "completed", "claude").unwrap(), None);
+    assert_eq!(
+        background::going(&c, "a", "tab-1", None).unwrap().len(),
+        1,
+        "sub-delegating background run stays active"
+    );
+
+    // Bob finishes -> reports back to bg2 in the background tab (NOT foreground 't'!).
+    output(
+        &c,
+        &worker_task,
+        json!({"type":"result","result":"Shard 2 clean"}),
+    );
+    c.execute(
+        "UPDATE tasks SET status='completed' WHERE id=?1",
+        [&worker_task],
+    )
+    .unwrap();
+    assert_eq!(
+        back(&a, &c, &worker_task, "completed", "claude")
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    let bg2: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='a' AND origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(bot_workbench::thread_of(&c, &bg2)
+        .unwrap()
+        .starts_with(background::THREAD_PREFIX));
+    assert_eq!(
+        background::title(&c, &bg2).unwrap().as_deref(),
+        Some("Log Audit")
+    );
+
+    // bg2 finishes -> now reports synthesized result + forwarded bot_file to foreground 'tab-1'!
+    output(
+        &c,
+        &bg2,
+        json!({"type":"result","result":"Full audit complete: all shards clean."}),
+    );
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&bg2])
+        .unwrap();
+    assert_eq!(
+        back(&a, &c, &bg2, "completed", "claude")
+            .unwrap()
+            .as_deref(),
+        Some("a")
+    );
+    let fg_report: String = c
+        .query_row(
+            "SELECT m.task_id FROM bot_messages m JOIN thread_tasks tt ON tt.task_id=m.task_id
+             WHERE m.bot_id='a' AND m.origin='report' AND tt.thread_id='tab-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let forwarded_files: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='bot_file'
+             AND json_extract(data,'$.file.id')='bg-file-1'",
+            [&fg_report],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(forwarded_files, 1);
+    assert!(background::going(&c, "a", "tab-1", None)
+        .unwrap()
+        .is_empty());
+
+    // 2. Paused-approval background runs count toward going() & LIMIT, and add() keeps user
+    //    content free of nested system preambles.
+    let p1 = background::start(&a, &mut c, "a", "t", "Job one", "One").unwrap();
+    let p2 = background::start(&a, &mut c, "a", "t", "Job two", "Two").unwrap();
+    let p3 = background::start(&a, &mut c, "a", "t", "Job three", "Three").unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&p1])
+        .unwrap();
+    c.execute(
+        "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+         VALUES('act-bg','a',?1,'github','{}','h','pending',4102444800)",
+        [&p1],
+    )
+    .unwrap();
+    assert_eq!(background::going(&c, "a", "tab-1", None).unwrap().len(), 3);
+    assert!(
+        background::start(&a, &mut c, "a", "t", "Job four", "Four").is_err(),
+        "paused-approval background run must count against LIMIT"
+    );
+
+    // Stop p2 and p3, then supplement p1 twice and verify tasks.prompt has no system preamble.
+    background::stop(&a, &mut c, "a", "t", "Two").unwrap();
+    background::stop(&a, &mut c, "a", "t", "Three").unwrap();
+    assert_eq!(task(&c, &p2).unwrap()["status"], "stopped");
+    assert_eq!(task(&c, &p3).unwrap()["status"], "stopped");
+    background::add(&a, &mut c, "a", "t", "One", "Include metrics").unwrap();
+    background::add(&a, &mut c, "a", "t", "One", "Export summary").unwrap();
+    let active_one = background::going(&c, "a", "tab-1", None).unwrap()[0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (user_content, exec_prompt): (String, String) = c
+        .query_row(
+            "SELECT t.prompt, ep.prompt FROM tasks t
+             JOIN task_execution_prompts ep ON ep.task_id=t.id WHERE t.id=?1",
+            [&active_one],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(user_content, "Job one\n\nInclude metrics\n\nExport summary");
+    assert!(!user_content.contains("上一轮做这件事时"));
+    assert!(!user_content.contains("这是你在一段对话里交给后台的活"));
+    assert!(exec_prompt.contains("Export summary") && exec_prompt.contains("上一轮做这件事时"));
+
+    // Verify background::stop defers signal_stop until commit succeeds.
+    c.execute(
+        "UPDATE tasks SET status='running' WHERE id=?1",
+        [&active_one],
+    )
+    .unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    a.stops
+        .lock()
+        .unwrap()
+        .insert(active_one.clone(), cancel_tx);
+    background::stop(&a, &mut c, "a", "t", "One").unwrap();
+    assert!(*cancel_rx.borrow());
+}
+
+/// Alice's running turn `t` in `tab-1`, and Bob, Carol and Dave to hand work to.
+fn crew() -> App {
+    let c = fixture();
+    for (id, name) in [("c", "Carol"), ("d", "Dave")] {
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'claude','/tmp')",
+            [id, name],
+        )
+        .unwrap();
+        c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [id])
+            .unwrap();
+    }
+    c.execute(
+        "INSERT INTO thread_tasks(task_id,thread_id) VALUES('t','tab-1')",
+        [],
+    )
+    .unwrap();
+    app(c)
+}
+fn begin(a: &App, task: &str) {
+    let c = a.db();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [task])
+        .unwrap();
+    c.execute("INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace','[\"github\"]',0)", [task]).unwrap();
+}
+/// `bot`'s running turn `task` asks `to`, whose turn begins.
+fn hand(a: &App, bot: &str, task: &str, to: &str) -> String {
+    let (to, _) = ask(a, &mut a.db(), bot, task, to, "Do your part").unwrap();
+    let job: String = a
+        .db()
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [to],
+            |r| r.get(0),
+        )
+        .unwrap();
+    begin(a, &job);
+    job
+}
+fn end(a: &App, task: &str, text: &str) -> Option<String> {
+    let c = a.db();
+    output(&c, task, json!({"type":"result","result":text}));
+    finish_task(a, &c, task, Ok(())).unwrap().unwrap().1
+}
+/// The reports `bot` got outside a background run, oldest first: the turn and what it shows.
+fn reports(a: &App, bot: &str) -> Vec<(String, String)> {
+    let c = a.db();
+    let mut q = c
+        .prepare(
+            "SELECT t.id,t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+             WHERE t.bot_id=?1 AND m.origin='report'
+               AND t.id NOT IN (SELECT task_id FROM background_runs) ORDER BY t.rowid",
+        )
+        .unwrap();
+    let rows = q
+        .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows
+}
+/// The next turn of the background run `run`, once a helper's answer has queued it.
+fn resumed(a: &App, run: &str) -> String {
+    a.db()
+        .query_row(
+            "SELECT task_id FROM background_runs WHERE task_id<>?1 ORDER BY rowid DESC LIMIT 1",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn status(a: &App, id: &str) -> Value {
+    task(&a.db(), id).unwrap()["status"].clone()
+}
+
+#[test]
+fn a_fanned_out_job_reports_once_when_every_part_is_done() {
+    // A turn that fails halfway doesn't end the job either.
+    for halfway in [Ok(()), Err("rate limited".to_owned())] {
+        let a = crew();
+        let bob = hand(&a, "a", "t", "Bob");
+        a.db().execute("INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES(?1,'dept-bots','tb1','src','x',1)", [&bob]).unwrap();
+        let carol = hand(&a, "b", &bob, "Carol");
+        let dave = hand(&a, "b", &bob, "Dave");
+        assert_eq!(end(&a, &bob, "Asked both"), None);
+
+        assert_eq!(end(&a, &carol, "Carol's part").as_deref(), Some("b"));
+        let first = reports(&a, "b")[0].0.clone();
+        begin(&a, &first);
+        output(
+            &a.db(),
+            &first,
+            json!({"type":"result","result":"Carol answered, still waiting on Dave"}),
+        );
+        let finished = finish_task(&a, &a.db(), &first, halfway).unwrap();
+        assert_eq!(finished.unwrap().1, None, "Dave is still at it");
+        assert!(relay::finished(&a.db(), &first, "completed")
+            .unwrap()
+            .is_none());
+        assert!(reports(&a, "a").is_empty());
+
+        assert_eq!(end(&a, &dave, "Dave's part").as_deref(), Some("b"));
+        let last = reports(&a, "b")[1].0.clone();
+        begin(&a, &last);
+        assert_eq!(end(&a, &last, "Both parts done").as_deref(), Some("a"));
+        release(&a);
+        let got = reports(&a, "a");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1, "> Do your part\n\nBoth parts done");
+    }
+}
+
+#[test]
+fn a_background_run_with_helpers_reports_once_and_sends_each_file_once() {
+    let a = crew();
+    let run = background::start(&a, &mut a.db(), "a", "t", "Audit the logs", "Audit").unwrap();
+    begin(&a, &run);
+    let file = |task: &str, id: &str| {
+        event(
+            &a.db(),
+            task,
+            "bot_file",
+            json!({"file":{"id":id,"bot_id":"a","filename":"audit.csv"}}),
+        )
+        .unwrap()
+    };
+    file(&run, "one");
+    let bob = hand(&a, "a", &run, "Bob");
+    let carol = hand(&a, "a", &run, "Carol");
+
+    // Bob answers while the turn that asked is still going: his answer waits for it to end.
+    end(&a, &bob, "Bob's part");
+    let second = resumed(&a, &run);
+    assert_eq!(background::next(&a.db(), "a", &[]).unwrap(), None);
+    assert_eq!(end(&a, &run, "Asked Bob and Carol"), None);
+    assert_eq!(
+        background::next(&a.db(), "a", &[]).unwrap().as_ref(),
+        Some(&second)
+    );
+    begin(&a, &second);
+    file(&second, "two");
+    assert_eq!(end(&a, &second, "Bob answered, waiting on Carol"), None);
+    assert!(reports(&a, "a").is_empty());
+    assert_eq!(
+        background::going(&a.db(), "a", "tab-1", None)
+            .unwrap()
+            .len(),
+        1,
+        "the run is still going"
+    );
+
+    end(&a, &carol, "Carol's part");
+    let third = resumed(&a, &run);
+    begin(&a, &third);
+    assert_eq!(end(&a, &third, "All clean").as_deref(), Some("a"));
+    release(&a);
+    let got = reports(&a, "a");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "All clean");
+    let files = |task: &str| -> Vec<String> {
+        let c = a.db();
+        let mut q = c
+            .prepare("SELECT json_extract(data,'$.file.id') FROM events WHERE task_id=?1 AND kind='bot_file' ORDER BY id")
+            .unwrap();
+        let rows = q.query_map([task], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(files(&got[0].0), ["one", "two"]);
+
+    // A later turn of the same run reports again, without the files already sent.
+    let later = {
+        let c = a.db();
+        let later = bot_workbench::insert_from(&a, &c, "a", "later", "News", "News", "{}", "pulls")
+            .unwrap();
+        let message: String = c
+            .query_row(
+                "SELECT id FROM bot_messages WHERE task_id=?1",
+                [&later],
+                |r| r.get(0),
+            )
+            .unwrap();
+        continue_in(&c, &third, &message).unwrap();
+        later
+    };
+    begin(&a, &later);
+    assert_eq!(end(&a, &later, "Checks passed").as_deref(), Some("a"));
+    let got = reports(&a, "a");
+    assert_eq!(got.len(), 2);
+    assert!(files(&got[1].0).is_empty());
+}
+
+#[tokio::test]
+async fn a_held_job_reports_when_its_last_helper_ends_without_a_report() {
+    for how in ["stopped", "interrupted", "refused", "withdrawn"] {
+        let a = crew();
+        let bob = hand(&a, "a", "t", "Bob");
+        a.db().execute("INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES(?1,'dept-bots','tb1','src','x',1)", [&bob]).unwrap();
+        let carol = hand(&a, "b", &bob, "Carol");
+        assert_eq!(end(&a, &bob, "Carol is on it"), None);
+        // Nothing is due while Carol works.
+        release(&a);
+        assert!(reports(&a, "a").is_empty(), "{how}");
+
+        match how {
+            "stopped" => {
+                let _ = stop(State(a.clone()), Path(carol.clone()), HeaderMap::new())
+                    .await
+                    .unwrap();
+            }
+            "interrupted" => {
+                interrupt_unfinished(&a.db(), "Server restarted", true).unwrap();
+                assert_eq!(status(&a, &carol), "interrupted");
+                // Alice stays busy, so her report waits in the queue.
+                a.db()
+                    .execute("UPDATE tasks SET status='running' WHERE id='t'", [])
+                    .unwrap();
+                bot_workbench::resume_waiting(&a).unwrap();
+            }
+            "withdrawn" => {
+                {
+                    let c = a.db();
+                    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&carol])
+                        .unwrap();
+                    let question = json!([{"question":"Continue?","options":[]}]);
+                    approvals::ask(&a, &c, "c", &carol, question).unwrap();
+                }
+                release(&a);
+                assert!(reports(&a, "a").is_empty(), "Carol waits for an answer");
+                // No turn stops here, so no queue is drained: the scheduler's sweep finds it.
+                assert!(halt(&a, &a.db(), &carol).unwrap().is_empty());
+                approvals::sweep_app(&a).unwrap();
+            }
+            _ => {
+                // Bob can take no turn, as when his allowance refuses it.
+                a.db()
+                    .execute(
+                        "UPDATE bot_metadata SET deleted_at='2030-01-01' WHERE bot_id='b'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(end(&a, &carol, "Carol's part"), None);
+                bot_workbench::drain(&a, "c");
+            }
+        }
+        let got = reports(&a, "a");
+        assert_eq!(got.len(), 1, "{how}: {got:?}");
+        assert_eq!(got[0].1, "> Do your part\n\nCarol is on it");
+        release(&a);
+        assert_eq!(reports(&a, "a").len(), 1, "{how}: once");
+        // The job came from the other workbench too: it gets the one report as well. There is
+        // none here to take it, which leaves a note.
+        let sent = || -> i64 {
+            a.db()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE kind='relay_report_failed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while sent() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent(), 1, "{how}");
+    }
+}
+
+#[tokio::test]
+async fn a_chain_of_held_jobs_reports_from_the_inside_out() {
+    let a = crew();
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "b", &bob, "Carol");
+    let dave = hand(&a, "c", &carol, "Dave");
+    assert_eq!(end(&a, &carol, "Dave is on it"), None);
+    assert_eq!(end(&a, &bob, "Carol is on it"), None);
+    halt(&a, &a.db(), &dave).unwrap();
+    // Bob's next turn stays queued behind one of his own.
+    a.db().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('own','b','p','running','own')", []).unwrap();
+    release(&a);
+    assert!(reports(&a, "a").is_empty(), "Bob has yet to read Carol's");
+    let answer = reports(&a, "b");
+    assert_eq!(answer.len(), 1);
+    begin(&a, &answer[0].0);
+    assert_eq!(
+        end(&a, &answer[0].0, "Dave was stopped").as_deref(),
+        Some("a")
+    );
+    release(&a);
+    assert_eq!(reports(&a, "a").len(), 1);
+}
+
+#[test]
+fn stopping_or_adding_to_a_background_run_stops_the_helpers_of_its_earlier_turns() {
+    for how in ["stop", "add", "card"] {
+        let a = crew();
+        let run = background::start(&a, &mut a.db(), "a", "t", "Audit the logs", "Audit").unwrap();
+        begin(&a, &run);
+        let bob = hand(&a, "a", &run, "Bob");
+        let carol = hand(&a, "a", &run, "Carol");
+        end(&a, &run, "Asked Bob and Carol");
+        end(&a, &bob, "Bob's part");
+        let second = resumed(&a, &run);
+        begin(&a, &second);
+        let cards = background::going(&a.db(), "a", "tab-1", None).unwrap();
+        assert_eq!(cards, [json!({"task_id":second,"title":"Audit"})]);
+        match how {
+            "stop" => {
+                background::stop(&a, &mut a.db(), "a", "t", "Audit").unwrap();
+            }
+            "add" => {
+                background::add(&a, &mut a.db(), "a", "t", "Audit", "Only today").unwrap();
+            }
+            _ => {
+                halt(&a, &a.db(), cards[0]["task_id"].as_str().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(status(&a, &second), "stopped", "{how}");
+        assert_eq!(status(&a, &carol), "stopped", "{how}");
+        let going = background::going(&a.db(), "a", "tab-1", None).unwrap();
+        assert_eq!(going.len(), usize::from(how == "add"), "{how}");
+        release(&a);
+        assert!(reports(&a, "a").is_empty(), "{how}");
+    }
+}
+
+#[test]
+fn a_job_stopped_in_a_later_turn_does_not_report_an_earlier_one() {
+    let a = crew();
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "b", &bob, "Carol");
+    assert_eq!(end(&a, &bob, "Asked Carol"), None);
+    end(&a, &carol, "Carol's part");
+    let second = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &second);
+    halt(&a, &a.db(), &second).unwrap();
+    release(&a);
+    assert!(reports(&a, "a").is_empty());
+    let held: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind='delegation_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(held, 0);
+}
+
+#[test]
+fn a_part_stopped_before_the_last_turn_ended_does_not_drop_its_report() {
+    let a = crew();
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "b", &bob, "Carol");
+    let dave = hand(&a, "b", &bob, "Dave");
+    end(&a, &bob, "Asked both");
+    end(&a, &carol, "Carol's part");
+    let second = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &second);
+    end(&a, &dave, "Dave's part");
+    let third = reports(&a, "b").pop().unwrap().0;
+    assert_ne!(second, third);
+    halt(&a, &a.db(), &third).unwrap();
+    let more = hand(&a, "b", &second, "Carol");
+    assert_eq!(end(&a, &second, "The result"), None);
+    halt(&a, &a.db(), &more).unwrap();
+    release(&a);
+    let got = reports(&a, "a");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "> Do your part\n\nThe result");
+}
+
+#[test]
+fn a_held_job_that_cannot_be_reported_does_not_keep_the_others() {
+    for broken in [0, 1] {
+        let a = crew();
+        let jobs = ["Bob", "Dave"].map(|name| {
+            let job = hand(&a, "a", "t", name);
+            let bot = if name == "Bob" { "b" } else { "d" };
+            let carol = hand(&a, bot, &job, "Carol");
+            assert_eq!(end(&a, &job, name), None);
+            (job, carol)
+        });
+        for (_, carol) in &jobs {
+            halt(&a, &a.db(), carol).unwrap();
+        }
+        a.db()
+            .execute(
+                "DELETE FROM task_context WHERE task_id=?1",
+                [&jobs[broken].0],
+            )
+            .unwrap();
+        release(&a);
+        assert_eq!(reports(&a, "a").len(), 1, "{broken}");
+    }
+}
+
+#[tokio::test]
+async fn a_tab_stays_open_while_only_a_helper_of_its_background_run_works() {
+    let a = crew();
+    let run = background::start(&a, &mut a.db(), "a", "t", "Audit the logs", "Audit").unwrap();
+    begin(&a, &run);
+    let bob = hand(&a, "a", &run, "Bob");
+    a.db()
+        .execute_batch(
+            "UPDATE tasks SET status='completed' WHERE id='t';
+             INSERT INTO bot_threads(id,bot_id) VALUES('tab-1','a');",
+        )
+        .unwrap();
+    assert_eq!(end(&a, &run, "Asked Bob"), None);
+    let close = || {
+        bot_workbench::threads::close(
+            State(a.clone()),
+            Path(("a".into(), "tab-1".into())),
+            HeaderMap::new(),
+        )
+    };
+    assert_eq!(close().await.unwrap_err().0, StatusCode::CONFLICT);
+    // Bob leaves his own part to a background run of his.
+    let inner = background::start(&a, &mut a.db(), "b", &bob, "Count", "Count").unwrap();
+    begin(&a, &inner);
+    assert_eq!(end(&a, &bob, "Counting"), None);
+    assert_eq!(close().await.unwrap_err().0, StatusCode::CONFLICT);
+    halt(&a, &a.db(), &inner).unwrap();
+    a.db()
+        .execute("DELETE FROM events WHERE kind='delegation_held'", [])
+        .unwrap();
+    let _ = close().await.unwrap();
+}
+
+#[test]
+fn listing_background_runs_starts_from_the_live_turns() {
+    let a = crew();
+    let c = a.db();
+    let mut q = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", background::live_sql()))
+        .unwrap();
+    let plan: Vec<String> = q
+        .query_map(params!["a", "tab-1", None::<String>], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let at = |step: &str| plan.iter().position(|line| line.starts_with(step));
+    let (live, turn) = (at("SCAN live"), at("SEARCH t USING"));
+    assert!(live.is_some() && live < turn, "{plan:#?}");
 }

@@ -1795,7 +1795,7 @@ async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
             .await
             .unwrap();
         let mut input = TurnInput::capture(&a, &a.db(), "b", "t", ready.disk, true);
-        let prompt = input.render(&a, &meta.provider, &ready.claimed.asked, None, false, false);
+        let prompt = input.render(&ready.claimed.asked, None);
         assert!(
             prompt.contains("helpful detail"),
             "missing reaction with {backups} backups"
@@ -1806,7 +1806,7 @@ async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
         );
         if backups > 0 {
             input.read_notes(&a, &a.db(), "b", "t", false);
-            let takeover = input.render(&a, "claude", "continue", Some("history"), false, false);
+            let takeover = input.render("continue", Some("history"));
             assert_eq!(takeover.matches("helpful detail").count(), 1);
             assert!(takeover.contains("new team note"));
             assert!(takeover.ends_with("historycontinue"));
@@ -1862,7 +1862,7 @@ fn told_on_turn(
     let c = a.db();
     let disk = memory::NoteDiskPaths::from_conn(a, &c, "b").unwrap().load();
     let input = TurnInput::capture(a, &c, "b", id, Some(disk), resumed);
-    let notes = input.render(a, engine, "hi", None, false, false);
+    let notes = input.render("hi", None);
     let connectors = input
         .connector_directory(&c, "b", id, engine, api, Some(&directory))
         .is_some();

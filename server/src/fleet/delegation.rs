@@ -74,16 +74,111 @@ pub fn lineage(c: &Connection, task: &str) -> rusqlite::Result<Vec<(String, Stri
 /// A background run is not part of the turn that asked for it: stopping or interrupting that turn
 /// leaves it going, so the climb ends there.
 pub fn stopped(c: &Connection, task: &str) -> rusqlite::Result<bool> {
-    c.query_row(&format!("WITH RECURSIVE ancestors(task_id) AS (SELECT ?1 UNION SELECT d.parent_task FROM delegations d JOIN ancestors a ON d.task_id=a.task_id WHERE NOT {}) SELECT EXISTS(SELECT 1 FROM ancestors a JOIN tasks t ON t.id=a.task_id WHERE t.status='stopped' OR EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='delegation_stopped'))", background::sql("a.task_id")), [task], |r| r.get(0))
+    c.query_row(&format!("WITH RECURSIVE ancestors(task_id) AS (SELECT ?1 UNION SELECT d.parent_task FROM delegations d JOIN ancestors a ON d.task_id=a.task_id WHERE NOT {STARTS_RUN}) SELECT EXISTS(SELECT 1 FROM ancestors a JOIN tasks t ON t.id=a.task_id WHERE t.status='stopped' OR EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='delegation_stopped'))"), [task], |r| r.get(0))
 }
 
 pub fn source(c: &Connection, task: &str) -> rusqlite::Result<Option<Value>> {
     c.query_row(&format!("{ANCESTORS} SELECT t.id,b.id,b.name FROM ancestors a JOIN tasks t ON t.id=a.task_id JOIN bots b ON b.id=t.bot_id WHERE t.id<>?1 AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=t.id)"), [task], |r| Ok(json!({"task_id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?}))).optional()
 }
 
+/// SQL: whether the delegation `d` starts a background run. The later turns of that run are in
+/// `background_runs` too, but their parent is an earlier turn of it.
+const STARTS_RUN: &str = "EXISTS(SELECT 1 FROM background_runs b WHERE b.task_id=d.task_id AND b.parent_task=d.parent_task)";
+
 /// The work a turn handed out, which stops with it. Its background runs go on by themselves.
 fn children() -> String {
-    format!("WITH RECURSIVE children(task_id) AS (SELECT task_id FROM delegations WHERE parent_task=?1 AND NOT {0} UNION SELECT d.task_id FROM delegations d JOIN children c ON d.parent_task=c.task_id WHERE NOT {1})", background::sql("task_id"), background::sql("d.task_id"))
+    format!("WITH RECURSIVE children(task_id) AS (SELECT d.task_id FROM delegations d WHERE d.parent_task=?1 AND NOT {STARTS_RUN} UNION SELECT d.task_id FROM delegations d JOIN children c ON d.parent_task=c.task_id WHERE NOT {STARTS_RUN})")
+}
+
+/// The job the turn `?1` works on, from the turn that was handed it (`root`): that turn, the ones
+/// that go on from it (`own`: reports, answers, approvals) and everything handed out on the way.
+pub(super) const JOB: &str = "WITH RECURSIVE
+    up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
+        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+            WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
+    root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1),
+    job(id,own) AS (SELECT id,1 FROM root UNION SELECT d.task_id,job.own AND NOT EXISTS(SELECT 1 FROM bot_messages m
+            WHERE m.task_id=d.task_id AND m.origin IN ('delegate','background'))
+        FROM job JOIN delegations d ON d.parent_task=job.id)";
+
+pub(super) fn root(c: &Connection, task: &str) -> rusqlite::Result<String> {
+    c.query_row(&format!("{JOB} SELECT id FROM root"), [task], |r| r.get(0))
+}
+
+/// Whether anything in the job of the finished turn `task` is still to come: another turn, an
+/// approval, or a job handed out whose own report is held.
+fn busy(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        &format!(
+            "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id WHERE t.id<>?1
+               AND (t.status IN ('queued','running')
+                    OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status IN ('pending','approved'))
+                    OR (NOT job.own AND t.id IN (SELECT task_id FROM events WHERE kind='{HELD}'))))"
+        ),
+        [task],
+        |r| r.get(0),
+    )
+}
+
+/// Marks a finished turn whose report waits for the rest of its job.
+const HELD: &str = "delegation_held";
+
+/// A job reports once, when all of it is done. Until then the turn `task` is held, and
+/// [`super::release`] reports it if the rest ends without a turn to report instead.
+pub(super) fn hold(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    let busy = busy(c, task)?;
+    c.execute(
+        &format!("{JOB} DELETE FROM events WHERE kind='{HELD}' AND +task_id IN (SELECT id FROM job WHERE own AND (id=?1 OR NOT ?2))"),
+        params![task, busy],
+    )?;
+    if busy {
+        store_event(c, task, HELD, json!({}))?;
+    }
+    Ok(busy)
+}
+
+/// Takes the latest held turn whose job has nothing left to wait for, with its status, leaving
+/// out those in `failed`. One whose job went on in a turn that was then stopped reports nothing.
+pub(super) fn take_held(
+    c: &Connection,
+    failed: &[String],
+) -> rusqlite::Result<Option<(String, String)>> {
+    let held = c
+        .prepare_cached(&format!(
+            "SELECT t.id,t.status,e.id FROM events e JOIN tasks t ON t.id=e.task_id
+             WHERE e.kind='{HELD}' ORDER BY e.id DESC"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
+    for (task, status, since) in held {
+        if !failed.contains(&task) && !busy(c, &task)? {
+            c.execute(
+                &format!("DELETE FROM events WHERE kind='{HELD}' AND +task_id=?1"),
+                [&task],
+            )?;
+            if stopped_since(c, &task, since)? {
+                // It may have been what another held turn waited for.
+                return take_held(c, failed);
+            }
+            return Ok(Some((task, status)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the job of the turn `task`, held by the event `since`, went on in a turn that was
+/// stopped after that. A part stopped before the turn ended leaves its result standing.
+fn stopped_since(c: &Connection, task: &str, since: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        &format!(
+            "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id
+               WHERE job.own AND t.rowid>(SELECT rowid FROM tasks WHERE id=?1)
+               AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.id>?2
+                          AND e.kind IN ('stopped','delegation_stopped')))"
+        ),
+        params![task, since],
+        |r| r.get(0),
+    )
 }
 
 pub fn descendants(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
@@ -103,15 +198,14 @@ pub fn active_descendants_batch(
     if tasks.is_empty() {
         return Ok(HashMap::new());
     }
-    let bg = background::sql("d.task_id");
     let sql = format!(
         "WITH RECURSIVE children(root_id,task_id) AS (
            SELECT d.parent_task,d.task_id FROM delegations d
-           WHERE d.parent_task IN (SELECT value FROM json_each(?1)) AND NOT {bg}
+           WHERE d.parent_task IN (SELECT value FROM json_each(?1)) AND NOT {STARTS_RUN}
            UNION
            SELECT c.root_id,d.task_id FROM delegations d
            JOIN children c ON d.parent_task=c.task_id
-           WHERE NOT {bg}
+           WHERE NOT {STARTS_RUN}
          )
          SELECT c.root_id, count(*) FROM children c
          JOIN tasks t ON t.id=c.task_id
@@ -294,6 +388,9 @@ pub fn back(
     if stopped(c, task)? {
         return Ok(None);
     }
+    if hold(c, task)? {
+        return Ok(None);
+    }
     let alive: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_metadata WHERE bot_id=?1 AND deleted_at IS NULL)",
         [&from],
@@ -319,14 +416,17 @@ pub fn back(
             .map(|(source, text)| (source, quote(&text)))
             .unwrap_or((parent, String::new())),
     };
-    let parent = c
-        .query_row(
+    let parent = if background.is_some() {
+        c.query_row(
             "SELECT parent_task FROM background_runs WHERE task_id=?1",
-            [&parent],
+            [task],
             |r| r.get(0),
         )
         .optional()?
-        .unwrap_or(parent);
+        .unwrap_or(parent)
+    } else {
+        parent
+    };
     let worker: String = match &background {
         Some(title) => format!("后台任务「{title}」"),
         None => c.query_row(
@@ -339,7 +439,7 @@ pub fn back(
     let content = format!("{asked}{content}");
     let payload =
         json!({"from":background.as_deref().unwrap_or(&worker),"task_id":task,"status":outcome});
-    if report(
+    let Some(queued) = report(
         a,
         c,
         &parent,
@@ -350,11 +450,51 @@ pub fn back(
         payload,
         hops,
     )?
-    .is_none()
-    {
+    else {
+        if background.is_some() && outcome != "waiting" {
+            forward_background_files(c, task, &parent)?;
+        }
         return Ok(None);
+    };
+    if background.is_some() && outcome != "waiting" {
+        forward_background_files(c, task, &queued)?;
     }
     Ok(Some(from))
+}
+
+/// Every turn of the run sends its files on, once: a run may report again after a "waiting" or a
+/// pull request follow-up.
+fn forward_background_files(
+    c: &Connection,
+    background_task: &str,
+    target_task: &str,
+) -> rusqlite::Result<()> {
+    let mut q = c.prepare(&format!(
+        "{JOB}
+         SELECT e.data, COALESCE(json_extract(e.data,'$.file.id'),'')
+         FROM events e
+         JOIN job ON job.id=e.task_id AND job.own
+         WHERE e.kind='bot_file' AND NOT EXISTS(
+             SELECT 1 FROM events sent WHERE sent.kind='bot_file'
+             AND json_extract(sent.data,'$.file.id')=json_extract(e.data,'$.file.id')
+             AND sent.task_id NOT IN (SELECT id FROM job))
+         ORDER BY e.id"
+    ))?;
+    let rows = q
+        .query_map([background_task], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    for (raw, file_id) in rows {
+        if !file_id.is_empty() && !seen.insert(file_id) {
+            continue;
+        }
+        if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+            event(c, target_task, "bot_file", data)?;
+        }
+    }
+    Ok(())
 }
 
 /// What a finished job says back: its status as a report shows it, the report's text and the
@@ -374,7 +514,7 @@ pub(super) fn outcome<'s>(
     } else if status == "completed" {
         match reply {
             // The note the owner reads draws no cards; the asking Bot gets the reply as written.
-            Some(reply) => ("completed", genmubot_widget::reply::sendable(&reply).into_owned(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
+            Some(reply) => ("completed", genmubot_widget::reply::noted(&reply).into_owned(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
             None => ("failed", "没有交回结果".into(), format!("（{worker} 这一轮结束了，但没有交回结果。不要当作完成；自己接着做，或者告诉用户。）")),
         }
     } else {
@@ -436,8 +576,14 @@ pub(super) fn report(
         Err(_) => return Err(rusqlite::Error::InvalidQuery),
     };
     c.execute(
-        "INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES(?1,?2,NULL,?3)",
+        "INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+         VALUES(?1,?2,(SELECT from_bot FROM delegations WHERE task_id=?2),?3)",
         params![queued, parent, hops],
+    )?;
+    c.execute(
+        "INSERT OR IGNORE INTO background_runs(task_id,parent_task,title)
+         SELECT ?1,parent_task,title FROM background_runs WHERE task_id=?2",
+        params![queued, parent],
     )?;
     // The answer comes back in the tab that asked for the work.
     c.execute(

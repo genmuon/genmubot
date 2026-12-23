@@ -132,6 +132,72 @@ test('PDF text draws whether the file carries its font or only names it',async()
   }
   assert.deepEqual(attempts,[]);
 });
+const copied=page=>page.evaluate(()=>{
+  const event=new ClipboardEvent('copy',{clipboardData:new DataTransfer(),bubbles:true,cancelable:true});
+  document.activeElement.dispatchEvent(event);
+  return event.defaultPrevented?event.clipboardData.getData('text/plain'):null;
+});
+async function drag(page,from,to){
+  await page.mouse.move(...from);await page.mouse.down();await page.mouse.move(...to,{steps:8});
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await page.mouse.up();
+}
+async function letters(name){
+  const page=await open(name);
+  await page.locator('.ui-pdf-textlayer span').first().waitFor({timeout:20000});
+  return [page,await page.locator('.ui-pdf-textlayer').first().locator('span').evaluateAll(spans=>spans.map(span=>{const {left,right,top,bottom}=span.getBoundingClientRect();return {left,right,top,bottom};}))];
+}
+test('selected PDF text is one outline that keeps to its column and copies as a paragraph',async()=>{
+  const [page,lines]=await letters('columns.pdf');
+  const outlines=()=>page.locator('.textglide-overlay path[d]').count();
+  const sentence='The left column starts with a sentence that wraps and hyphenates one word before it ends. Short.';
+  // Ends in the blank beside the short last line.
+  await drag(page,[lines[0].left+1,(lines[0].top+lines[0].bottom)/2],[lines[2].right-10,(lines[3].top+lines[3].bottom)/2]);
+  assert.equal(await copied(page),sentence);
+  assert.equal(await outlines(),1);
+  assert.equal(await page.locator('.ui-pdf-textlayer span').first().evaluate(span=>getComputedStyle(span,'::selection').backgroundColor),'rgba(0, 0, 0, 0)');
+  // Zooming redraws the page's text and searching splits it; neither may lose the selection.
+  await page.keyboard.press('Control+=');
+  await page.waitForFunction(width=>document.querySelector('.ui-pdf-textlayer span').getBoundingClientRect().width>width*1.1,lines[0].right-lines[0].left);
+  assert.equal(await copied(page),sentence);
+  const find=page.locator('.ui-pdf-toolbar input').last();
+  await find.fill('column');
+  await page.locator('mark.ui-pdf-hit').first().waitFor();
+  assert.equal(await outlines(),1);
+  // The search box copies its own words.
+  await find.selectText();
+  assert.equal(await copied(page),null);
+  // Everything, including a page further down.
+  await page.locator('.ui-pdf-textlayer span').first().click();
+  await page.keyboard.press('Control+a');
+  await page.waitForFunction(()=>document.querySelectorAll('.ui-pdf-textlayer')[1].childElementCount>0);
+  const all=await copied(page);
+  assert(all.startsWith(sentence)&&all.endsWith('Second page.'),all);
+  await page.keyboard.press('Escape');
+  assert.equal(await outlines(),0);
+  await page.close();
+});
+test('PDF selection covers turned pages and joins wrapped Japanese without a space',async()=>{
+  const [turned,[first,second]]=await letters('turned.pdf');
+  // The page is turned a quarter, so lines run downwards and follow each other leftwards.
+  assert(first.bottom-first.top>first.right-first.left&&second.left<first.left);
+  await drag(turned,[(first.left+first.right)/2,first.top+1],[(second.left+second.right)/2,second.bottom-1]);
+  assert.equal(await copied(turned),'Turned text wraps onto a second line.');
+  const ink=await turned.locator('canvas').first().evaluate(canvas=>{
+    const {width,height}=canvas,{data}=canvas.getContext('2d').getImageData(0,0,width,height);
+    const box=canvas.getBoundingClientRect(),at={left:width,right:0,top:height,bottom:0};
+    for(let y=0;y<height;y++)for(let x=0;x<width;x++)if(data[(y*width+x)*4]<128&&data[(y*width+x)*4+3]>128){at.left=Math.min(at.left,x);at.right=Math.max(at.right,x);at.top=Math.min(at.top,y);at.bottom=Math.max(at.bottom,y);}
+    return {left:box.left+at.left*box.width/width,right:box.left+at.right*box.width/width,top:box.top+at.top*box.height/height,bottom:box.top+at.bottom*box.height/height};
+  });
+  const outline=await turned.locator('.textglide-overlay path[d]').boundingBox();
+  assert(outline.x<=ink.left+1&&outline.y<=ink.top+1&&outline.x+outline.width>=ink.right-1&&outline.y+outline.height>=ink.bottom-1,JSON.stringify({outline,ink}));
+  await turned.close();
+  const [wrapped,rows]=await letters('wrapped.pdf');
+  const last=rows.at(-1);
+  await drag(wrapped,[rows[0].left+1,(rows[0].top+rows[0].bottom)/2],[last.right-1,(last.top+last.bottom)/2]);
+  assert.equal(await copied(wrapped),'請求書の日付は十二月です。');
+  await wrapped.close();
+});
 test('text files in Shift_JIS, Big5 and UTF-16 read as written',async()=>{
   const japanese=await open('sjis.csv');
   assert.equal(await japanese.locator('td').first().textContent(),'ご請求書');

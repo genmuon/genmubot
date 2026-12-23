@@ -1,13 +1,211 @@
 //! CodeBlock.css: a block with a narrow shelf on top for the language and a copy key, code at
 //! 12 on 1.6, 8 by 10 inside. Standing alone it is raised; on a card or bubble it sinks.
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use rune::ColorSpan;
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
+
 use super::*;
 
-mod highlight;
-
 type StateAction<S> = Rc<dyn Fn(&mut S)>;
+
+/// Larger sources stay plain: they are coloured on the UI thread.
+const MAX_HIGHLIGHT_BYTES: usize = 64 * 1024;
+const SYNTAX_THEME_CACHE_CAP: usize = 8;
+const DIFF_SPAN_CACHE_CAP: usize = 64;
+const DIFF_SPAN_CACHE_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SyntaxThemeKey {
+    dark: bool,
+    bg_base: [u32; 4],
+    bg_deep: [u32; 4],
+    layer_01: [u32; 4],
+    text_base: [u32; 4],
+    text_muted: [u32; 4],
+    text_faint: [u32; 4],
+    text_contrast: [u32; 4],
+    added: [u32; 4],
+    removed: [u32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DiffSpanKey {
+    source_hash: u64,
+    source_len: usize,
+    muted: [u32; 4],
+    added: [u32; 4],
+    removed: [u32; 4],
+}
+
+#[inline]
+fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+type DiffSpanEntry = (Arc<str>, Rc<[ColorSpan]>);
+
+thread_local! {
+    static SYNTAX_THEME_CACHE: RefCell<Vec<(SyntaxThemeKey, SyntaxTheme)>> =
+        const { RefCell::new(Vec::new()) };
+    static DIFF_SPAN_CACHE: RefCell<BoundedCache<DiffSpanKey, DiffSpanEntry>> =
+        RefCell::new(BoundedCache::new(DIFF_SPAN_CACHE_CAP, DIFF_SPAN_CACHE_MAX_BYTES));
+}
+
+/// Drops the code kept for drawing. rune-kit's own span caches can only be trimmed.
+pub(super) fn clear_cache() {
+    DIFF_SPAN_CACHE.with(|cache| cache.borrow_mut().clear());
+    rune_kit::syntax::trim_unused();
+}
+
+fn cached_syntax_theme(k: &Kit) -> SyntaxTheme {
+    let key = SyntaxThemeKey {
+        dark: k.dark,
+        bg_base: color_bits(k.c.bg_base),
+        bg_deep: color_bits(k.c.bg_deep),
+        layer_01: color_bits(k.c.layer_01),
+        text_base: color_bits(k.c.text_base),
+        text_muted: color_bits(k.c.text_muted),
+        text_faint: color_bits(k.c.text_faint),
+        text_contrast: color_bits(k.c.text_contrast),
+        added: color_bits(k.role_color(rune_kit::TextRole::Added)),
+        removed: color_bits(k.role_color(rune_kit::TextRole::Removed)),
+    };
+    SYNTAX_THEME_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, theme)) = cache.iter().find(|(cached, _)| *cached == key) {
+            return *theme;
+        }
+        let theme = SyntaxTheme::from_kit(k);
+        if cache.len() >= SYNTAX_THEME_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, theme));
+        theme
+    })
+}
+
+fn lang_token(raw: &str) -> &str {
+    let token = raw
+        .trim()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | ':'))
+        .next()
+        .unwrap_or("");
+    if token.eq_ignore_ascii_case("python3") {
+        "python"
+    } else if token.eq_ignore_ascii_case("sqlite")
+        || token.eq_ignore_ascii_case("postgres")
+        || token.eq_ignore_ascii_case("postgresql")
+        || token.eq_ignore_ascii_case("mysql")
+    {
+        "sql"
+    } else {
+        token
+    }
+}
+
+/// Highlights unified diff lines while keeping file headers muted and hunk edits colored.
+fn highlight_diff(source: &str, muted: Color, added: Color, removed: Color) -> Vec<ColorSpan> {
+    let (mut out, mut at, mut in_hunk) = (Vec::new(), 0usize, false);
+    for line in source.split_inclusive('\n') {
+        let end = at + line.trim_end().len();
+        let ink = if line.starts_with("diff --git ")
+            || line.starts_with("diff ")
+            || line.starts_with("Index: ")
+        {
+            in_hunk = false;
+            Some(muted)
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+            Some(muted)
+        } else if !in_hunk
+            && (line.starts_with("--- ")
+                || line.starts_with("+++ ")
+                || line.starts_with("---\t")
+                || line.starts_with("+++\t")
+                || line.starts_with("index "))
+        {
+            Some(muted)
+        } else if line.starts_with('+') {
+            Some(added)
+        } else if line.starts_with('-') {
+            Some(removed)
+        } else {
+            None
+        };
+        if let Some(ink) = ink
+            && at < end
+            && let (Ok(start), Ok(stop)) = (u32::try_from(at), u32::try_from(end))
+        {
+            out.push(ColorSpan::new(start, stop, ink));
+        }
+        at += line.len();
+    }
+    out
+}
+
+fn highlight_diff_cached(source: &str, k: &Kit, streaming: bool) -> Rc<[ColorSpan]> {
+    let muted = k.c.text_muted;
+    let added = k.c.success.fg;
+    let removed = crate::theme::danger(k);
+    if streaming {
+        return highlight_diff(source, muted, added, removed).into();
+    }
+    let (source_hash, source_len) = str_cache_key(source);
+    let key = DiffSpanKey {
+        source_hash,
+        source_len,
+        muted: color_bits(muted),
+        added: color_bits(added),
+        removed: color_bits(removed),
+    };
+    DIFF_SPAN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, spans)) = cache.get(&key)
+            && cached.as_ref() == source
+        {
+            return Rc::clone(spans);
+        }
+        let spans: Rc<[ColorSpan]> = highlight_diff(source, muted, added, removed).into();
+        let bytes = source.len() + spans.len() * std::mem::size_of::<ColorSpan>();
+        cache.insert(key, (Arc::from(source), Rc::clone(&spans)), bytes);
+        spans
+    })
+}
+
+fn highlight_color_spans(
+    language: &str,
+    source: &str,
+    k: &Kit,
+    streaming: bool,
+) -> Rc<[ColorSpan]> {
+    if source.is_empty() || source.len() > MAX_HIGHLIGHT_BYTES {
+        return Rc::from([]);
+    }
+    let lang = lang_token(language);
+    if lang.is_empty() {
+        return Rc::from([]);
+    }
+    if lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch") {
+        return highlight_diff_cached(source, k, streaming);
+    }
+    // Labels like `prompt` or `email` hold prose, whose words must not be coloured as code.
+    if rune_highlights::Lang::from_name(lang).is_none_or(|l| l == rune_highlights::Lang::PLAIN) {
+        return Rc::from([]);
+    }
+    let theme = cached_syntax_theme(k);
+    let hi = Highlighter::builtin();
+    if streaming {
+        hi.color_spans_streaming(Some(lang), source, &theme, 0)
+            .unwrap_or_else(|| Rc::from([]))
+    } else {
+        hi.shared_color_spans(Some(lang), source, &theme, 0)
+            .unwrap_or_else(|| Rc::from([]))
+    }
+}
 
 pub(crate) use crate::content_host::CodePreviewKind;
 
@@ -78,6 +276,7 @@ pub(crate) struct CodeBlock {
     wrap: bool,
     collapsible: bool,
     collapsed: bool,
+    streaming: bool,
 }
 
 impl CodeBlock {
@@ -111,6 +310,7 @@ impl CodeBlock {
             wrap: false,
             collapsible: false,
             collapsed: false,
+            streaming: false,
         }
     }
     pub(super) fn inset(mut self, inset: bool) -> Self {
@@ -156,6 +356,7 @@ impl CodeBlock {
         let block = Self {
             scope: message_key.map(str::to_owned),
             fits,
+            streaming,
             ..self.clone()
         };
         let held = self.source.clone();
@@ -350,12 +551,12 @@ impl CodeBlock {
             .on_press(move |s: &mut S| open(s))
         });
 
-        let displayed = if is_collapsed {
-            collapsed_preview(&self.source)
+        let displayed: Cow<'_, str> = if is_collapsed {
+            Cow::Owned(collapsed_preview(&self.source))
         } else {
-            self.source.to_string()
+            Cow::Borrowed(&self.source)
         };
-        let spans = highlight::highlight_spans(&self.language, &displayed, k);
+        let spans = highlight_color_spans(&self.language, &displayed, k, self.streaming);
 
         let bar = row()
             .min_h(24.0)
@@ -420,26 +621,21 @@ impl CodeBlock {
                     .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx)),
             );
 
+        let mut code = text(displayed)
+            .font(mono)
+            .color(k.c.text_base)
+            .selectable(true);
+        if !spans.is_empty() {
+            code = code.color_spans_shared(spans);
+        }
         let body = if self.wrap {
-            let mut code = text(displayed)
-                .font(mono)
-                .color(k.c.text_base)
+            row()
+                .w_full()
                 .min_w(0.0)
-                .grow(1.0)
-                .wrap_anywhere()
-                .selectable(true);
-            if !spans.is_empty() {
-                code = code.spans(spans);
-            }
-            row().w_full().min_w(0.0).px(10.0).py(8.0).child(code)
+                .px(10.0)
+                .py(8.0)
+                .child(code.min_w(0.0).grow(1.0).wrap_anywhere())
         } else {
-            let mut code = text(displayed)
-                .font(mono)
-                .color(k.c.text_base)
-                .selectable(true);
-            if !spans.is_empty() {
-                code = code.spans(spans);
-            }
             row().min_w(0.0).scroll_x().px(10.0).py(8.0).child(code)
         };
 
@@ -950,11 +1146,17 @@ mod tests {
             ("go", "package main\nfunc main() { var count int = 7 }"),
             ("swift", "struct Item { let id: Int = 1 }"),
             ("cpp", "/* block */ int main() { return 0; }"),
+            ("ruby", "def greet(name)\n  \"hi #{name}\"\nend"),
+            ("kotlin", "data class User(val id: Int, val name: String)"),
+            ("dockerfile", "FROM rust:1.85\nRUN cargo build --release"),
+            ("zig", "pub fn add(a: i32, b: i32) i32 { return a + b; }"),
+            ("lua", "local function double(x) return x * 2 end"),
+            ("haskell", "fib :: Int -> Int\nfib 0 = 0\nfib n = n"),
         ];
 
         for (lang, src) in samples {
-            let dark_spans = highlight::highlight_spans(lang, src, &dark);
-            let light_spans = highlight::highlight_spans(lang, src, &light);
+            let dark_spans = highlight_color_spans(lang, src, &dark, false);
+            let light_spans = highlight_color_spans(lang, src, &light, false);
             assert!(!dark_spans.is_empty(), "expected spans for {lang}");
             assert_eq!(dark_spans.len(), light_spans.len(), "parity for {lang}");
             for span in dark_spans.iter().chain(light_spans.iter()) {
@@ -967,15 +1169,49 @@ mod tests {
             }
         }
 
+        // Settled highlights reuse cached Rc<[ColorSpan]> on repeat lookups.
+        let cached_src = "pub fn cached_demo(x: usize) -> usize { x + 1 }";
+        let first = highlight_color_spans("rust", cached_src, &dark, false);
+        let second = highlight_color_spans("rust", cached_src, &dark, false);
+        assert!(!first.is_empty());
+        assert!(Rc::ptr_eq(&first, &second));
+
         // JSON keys and JSON string values use distinct theme colors.
         let json_src = "{\"key\": \"value\"}";
-        let json_spans = highlight::highlight_spans("json", json_src, &dark);
-        assert_eq!(json_spans.len(), 2);
-        assert_ne!(json_spans[0].color, json_spans[1].color);
+        let json_spans = highlight_color_spans("json", json_src, &dark, false);
+        let key_start = json_src.find("\"key\"").unwrap() as u32;
+        let val_start = json_src.find("\"value\"").unwrap() as u32;
+        let key_color = json_spans
+            .iter()
+            .find(|sp| sp.start <= key_start && sp.end > key_start)
+            .map(|sp| sp.color);
+        let val_color = json_spans
+            .iter()
+            .find(|sp| sp.start <= val_start && sp.end > val_start)
+            .map(|sp| sp.color);
+        assert!(key_color.is_some() && val_color.is_some());
+        assert_ne!(key_color, val_color);
 
         // Unknown or empty languages fall back cleanly with zero spans.
-        assert!(highlight::highlight_spans("plaintext", "hello world 123", &dark).is_empty());
-        assert!(highlight::highlight_spans("", "fn main() {}", &dark).is_empty());
+        assert!(highlight_color_spans("plaintext", "hello world 123", &dark, false).is_empty());
+        assert!(highlight_color_spans("", "fn main() {}", &dark, false).is_empty());
+        // A label that names no language holds prose, even where it reads like code.
+        for label in ["prompt", "email", "tree", "文本", "text"] {
+            for streaming in [false, true] {
+                let prose = "Hi, don't stop: if you return it for a week, 3 of them match.";
+                assert!(highlight_color_spans(label, prose, &dark, streaming).is_empty());
+            }
+        }
+        // Past the limit code stays plain, whatever its language.
+        for (lang, line) in [("rust", "let a = 1;\n"), ("diff", "+added\n")] {
+            let long = line.repeat(MAX_HIGHLIGHT_BYTES / line.len() + 1);
+            assert!(!highlight_color_spans(lang, line, &dark, false).is_empty());
+            assert!(highlight_color_spans(lang, &long, &dark, false).is_empty());
+        }
+        let patch = highlight_color_spans("diff", "+added\n", &dark, false);
+        clear_cache();
+        let again = highlight_color_spans("diff", "+added\n", &dark, false);
+        assert!(!Rc::ptr_eq(&patch, &again));
     }
 
     #[test]
@@ -1025,13 +1261,12 @@ mod tests {
             "-old\n",
             "+new\n",
         );
-        let spans = highlight::highlight_spans("diff", patch, &k);
+        let spans = highlight_color_spans("diff", patch, &k, false);
+        let spans_again = highlight_color_spans("diff", patch, &k, false);
+        assert!(Rc::ptr_eq(&spans, &spans_again));
         let color_of = |needle: &str| {
             let start = patch.find(needle).unwrap() as u32;
-            spans
-                .iter()
-                .find(|sp| sp.start == start)
-                .and_then(|sp| sp.color)
+            spans.iter().find(|sp| sp.start == start).map(|sp| sp.color)
         };
         assert_eq!(color_of("--- a/a.sql"), Some(k.c.text_muted));
         assert_eq!(color_of("+++ b/a.sql"), Some(k.c.text_muted));

@@ -109,20 +109,23 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
 
         let cat_id = crate::cat::id(&c)?;
 
-        let mut bot_stmt = c.prepare_cached(
-            "SELECT b.id, b.name, b.project, b.created_at
-             FROM bots b
-             LEFT JOIN bot_metadata m ON m.bot_id = b.id
-             WHERE m.deleted_at IS NULL AND b.provider <> ?1
-             ORDER BY b.created_at, b.rowid",
-        )?;
-        let raw_bots: Vec<(String, String, String, String)> = bot_stmt
+        let visible_bots: Vec<(String, String, String, String)> = c
+            .prepare_cached(
+                "SELECT b.id, b.name, b.project, b.created_at
+                 FROM bots b
+                 LEFT JOIN bot_metadata m ON m.bot_id = b.id
+                 WHERE m.deleted_at IS NULL AND b.provider <> ?1
+                 ORDER BY b.created_at, b.rowid",
+            )?
             .query_map([crate::rooms::PROVIDER], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })?
-            .collect::<rusqlite::Result<_>>()?;
-
-        let visible_bots: Vec<(String, String, String, String)> = raw_bots
+            .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter(|(bot_id, _, _, _)| {
                 cat_id.as_deref() != Some(bot_id.as_str())
@@ -131,16 +134,7 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
             .collect();
 
         if visible_bots.is_empty() {
-            return Ok(Json(json!({
-                "bots": [],
-                "summary": {
-                    "running": 0,
-                    "waiting_approval": 0,
-                    "failed": 0,
-                    "idle": 0,
-                    "tracked_prs": 0,
-                },
-            })));
+            return Ok(overview_json(Vec::new(), [0; 4], 0));
         }
 
         let bot_ids: Vec<&str> = visible_bots.iter().map(|(id, ..)| id.as_str()).collect();
@@ -148,9 +142,9 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
         let chosen_map = a.hooks.execution().chosen_all(&a, &c)?;
 
         let mut tasks_by_bot: std::collections::HashMap<String, Vec<(String, String, String)>> =
-            std::collections::HashMap::new();
-        {
-            let mut task_stmt = c.prepare_cached(
+            Default::default();
+        for row in c
+            .prepare_cached(
                 "SELECT bot_id, status, updated_at, thread_id
                  FROM (
                      SELECT t.bot_id,
@@ -169,118 +163,105 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                  )
                  WHERE rn <= 100
                  ORDER BY bot_id, rn",
-            )?;
-            for row in task_stmt.query_map([&bot_ids_json], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })? {
-                let (bot_id, status, updated_at, thread_id) = row?;
-                tasks_by_bot
-                    .entry(bot_id)
-                    .or_default()
-                    .push((status, updated_at, thread_id));
-            }
+            )?
+            .query_map([&bot_ids_json], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            })?
+        {
+            let (bot_id, item) = row?;
+            tasks_by_bot.entry(bot_id).or_default().push(item);
         }
 
-        let mut actions_by_bot: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
+        let mut actions_by_bot: std::collections::HashMap<String, Vec<String>> = Default::default();
         if has_actions {
-            let mut act_stmt = c.prepare_cached(
-                "SELECT ca.bot_id, COALESCE(tt.thread_id, '')
-                 FROM connector_actions ca
-                 LEFT JOIN thread_tasks tt ON tt.task_id = ca.task_id
-                 WHERE ca.bot_id IN (SELECT value FROM json_each(?1))
-                   AND ca.status = 'pending'
-                   AND ca.expires_at > ?2
-                   AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))",
-            )?;
-            for row in act_stmt.query_map(params![&bot_ids_json, now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })? {
+            for row in c
+                .prepare_cached(
+                    "SELECT ca.bot_id, COALESCE(tt.thread_id, '')
+                     FROM connector_actions ca
+                     LEFT JOIN thread_tasks tt ON tt.task_id = ca.task_id
+                     WHERE ca.bot_id IN (SELECT value FROM json_each(?1))
+                       AND ca.status = 'pending'
+                       AND ca.expires_at > ?2
+                       AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))",
+                )?
+                .query_map(params![&bot_ids_json, now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            {
                 let (bot_id, thread) = row?;
                 actions_by_bot.entry(bot_id).or_default().push(thread);
             }
         }
 
-        let mut pulls_by_bot: std::collections::HashMap<String, Vec<PullRow>> =
-            std::collections::HashMap::new();
+        let mut pulls_by_bot: std::collections::HashMap<String, Vec<PullRow>> = Default::default();
         if has_pulls {
-            let mut pr_stmt = c.prepare_cached(
-                "SELECT p.bot_id, p.repo, p.number, p.thread_id, p.head_branch,
-                        f.bot_id IS NOT NULL,
-                        EXISTS(
-                            SELECT 1 FROM tasks t
-                            LEFT JOIN thread_tasks tt ON tt.task_id = t.id
-                            WHERE t.bot_id = p.bot_id
-                              AND t.status IN ('queued', 'running')
-                              AND COALESCE(tt.thread_id, '') = p.thread_id
-                        ),
-                        p.updated_at
-                 FROM bot_tracked_pulls p
-                 LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id
-                 WHERE p.bot_id IN (SELECT value FROM json_each(?1))
-                   AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
-                 ORDER BY p.bot_id, p.updated_at DESC, p.rowid DESC",
-            )?;
-            for row in pr_stmt.query_map([&bot_ids_json], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    PullRow {
-                        repo: r.get(1)?,
-                        number: r.get::<_, i64>(2)? as u64,
-                        thread_id: r.get(3)?,
-                        head_branch: r.get(4)?,
-                        following: r.get(5)?,
-                        working: r.get(6)?,
-                        updated_at: r.get(7)?,
-                    },
-                ))
-            })? {
+            for row in c
+                .prepare_cached(
+                    "SELECT p.bot_id, p.repo, p.number, p.thread_id, p.head_branch,
+                            f.bot_id IS NOT NULL,
+                            EXISTS(
+                                SELECT 1 FROM tasks t
+                                LEFT JOIN thread_tasks tt ON tt.task_id = t.id
+                                WHERE t.bot_id = p.bot_id
+                                  AND t.status IN ('queued', 'running')
+                                  AND COALESCE(tt.thread_id, '') = p.thread_id
+                            ),
+                            p.updated_at
+                     FROM bot_tracked_pulls p
+                     LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id
+                     WHERE p.bot_id IN (SELECT value FROM json_each(?1))
+                       AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
+                     ORDER BY p.bot_id, p.updated_at DESC, p.rowid DESC",
+                )?
+                .query_map([&bot_ids_json], |r| {
+                    Ok((
+                        r.get(0)?,
+                        PullRow {
+                            repo: r.get(1)?,
+                            number: r.get::<_, i64>(2)? as u64,
+                            thread_id: r.get(3)?,
+                            head_branch: r.get(4)?,
+                            following: r.get(5)?,
+                            working: r.get(6)?,
+                            updated_at: r.get(7)?,
+                        },
+                    ))
+                })?
+            {
                 let (bot_id, pr) = row?;
                 pulls_by_bot.entry(bot_id).or_default().push(pr);
             }
         }
 
         let mut clones_by_bot: std::collections::HashMap<String, Vec<(String, String, String)>> =
-            std::collections::HashMap::new();
+            Default::default();
         if has_clones {
-            let mut clone_stmt = c.prepare_cached(
-                "SELECT bot_id, path, repo, base
-                 FROM github_clones
-                 WHERE bot_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY bot_id, rowid DESC",
-            )?;
-            for row in clone_stmt.query_map([&bot_ids_json], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })? {
-                let (bot_id, path, repo, base) = row?;
-                clones_by_bot
-                    .entry(bot_id)
-                    .or_default()
-                    .push((path, repo, base));
+            for row in c
+                .prepare_cached(
+                    "SELECT bot_id, path, repo, base
+                     FROM github_clones
+                     WHERE bot_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY bot_id, rowid DESC",
+                )?
+                .query_map([&bot_ids_json], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+                })?
+            {
+                let (bot_id, item) = row?;
+                clones_by_bot.entry(bot_id).or_default().push(item);
             }
         }
 
         let mut repos_by_bot: std::collections::HashMap<String, Option<String>> =
-            std::collections::HashMap::new();
+            Default::default();
         if has_github_repos {
-            let mut repo_stmt = c.prepare_cached(
-                "SELECT bot_id, repos
-                 FROM bot_github_repos
-                 WHERE bot_id IN (SELECT value FROM json_each(?1))",
-            )?;
-            for row in repo_stmt.query_map([&bot_ids_json], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })? {
+            for row in c
+                .prepare_cached(
+                    "SELECT bot_id, repos FROM bot_github_repos
+                     WHERE bot_id IN (SELECT value FROM json_each(?1))",
+                )?
+                .query_map([&bot_ids_json], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+            {
                 let (bot_id, raw_repos) = row?;
                 let first = serde_json::from_str::<Vec<String>>(&raw_repos)
                     .ok()
@@ -301,24 +282,14 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
     };
 
     tokio::task::spawn_blocking(move || -> ApiResult {
-        struct OverviewEntry {
-            status_rank: u8,
-            updated_at: String,
-            bot_id: String,
-            json: Value,
-        }
-
         let canon_home = if clones_by_bot.is_empty() {
             None
         } else {
             a.profile.home.canonicalize().ok()
         };
 
-        let mut entries: Vec<OverviewEntry> = Vec::with_capacity(visible_bots.len());
-        let mut running_count: u64 = 0;
-        let mut waiting_count: u64 = 0;
-        let mut failed_count: u64 = 0;
-        let mut idle_count: u64 = 0;
+        let mut entries: Vec<(u8, String, String, Value)> = Vec::with_capacity(visible_bots.len());
+        let mut status_counts = [0u64; 4];
         let mut tracked_prs_count: u64 = 0;
 
         for (bot_id, name, project, created_at) in visible_bots {
@@ -336,9 +307,7 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                 if !overview_thread_visible(&a, &headers, &bot_id, &main_thread, thread) {
                     continue;
                 }
-                if st == "running" || st == "queued" {
-                    has_running = true;
-                }
+                has_running |= st == "running" || st == "queued";
                 if latest_status.is_none() {
                     latest_status = Some(st.clone());
                     latest_updated_at = Some(updated.clone());
@@ -346,19 +315,23 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                 }
             }
 
-            let mut pending_approvals: u64 = 0;
-            for thread in actions_by_bot.get(&bot_id).into_iter().flatten() {
-                if overview_thread_visible(&a, &headers, &bot_id, &main_thread, thread) {
-                    pending_approvals += 1;
-                }
-            }
+            let pending_approvals = actions_by_bot
+                .get(&bot_id)
+                .into_iter()
+                .flatten()
+                .filter(|thread| {
+                    overview_thread_visible(&a, &headers, &bot_id, &main_thread, thread)
+                })
+                .count() as u64;
 
-            let mut visible_pulls: Vec<&PullRow> = Vec::new();
-            for pr in pulls_by_bot.get(&bot_id).into_iter().flatten() {
-                if overview_thread_visible(&a, &headers, &bot_id, &main_thread, &pr.thread_id) {
-                    visible_pulls.push(pr);
-                }
-            }
+            let visible_pulls: Vec<&PullRow> = pulls_by_bot
+                .get(&bot_id)
+                .into_iter()
+                .flatten()
+                .filter(|pr| {
+                    overview_thread_visible(&a, &headers, &bot_id, &main_thread, &pr.thread_id)
+                })
+                .collect();
             tracked_prs_count += visible_pulls.len() as u64;
 
             let chosen_pr = latest_thread
@@ -395,22 +368,18 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
             );
             let repo = chosen_pr.map(|p| p.repo.clone()).or(clone_repo);
             let branch = chosen_pr.and_then(|p| p.head_branch.clone()).or(clone_base);
-
             let computer = chosen_map.get(&bot_id).cloned();
 
             let (status, status_rank) = if has_running {
-                running_count += 1;
                 ("running", 0u8)
             } else if pending_approvals > 0 {
-                waiting_count += 1;
                 ("waiting_approval", 1u8)
             } else if latest_status.as_deref() == Some("failed") {
-                failed_count += 1;
                 ("failed", 2u8)
             } else {
-                idle_count += 1;
                 ("idle", 3u8)
             };
+            status_counts[status_rank as usize] += 1;
 
             let updated_at = [
                 latest_updated_at.as_deref(),
@@ -439,13 +408,12 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                 .filter(|p| p.working)
                 .map(pr_json)
                 .collect();
-            let pr_json = chosen_pr.map_or(Value::Null, pr_json);
 
-            entries.push(OverviewEntry {
+            entries.push((
                 status_rank,
-                updated_at: updated_at.clone(),
-                bot_id: bot_id.clone(),
-                json: json!({
+                updated_at.clone(),
+                bot_id.clone(),
+                json!({
                     "bot_id": bot_id,
                     "name": name,
                     "status": status,
@@ -454,32 +422,35 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                     "repo": repo,
                     "branch": branch,
                     "computer": computer,
-                    "pr": pr_json,
+                    "pr": chosen_pr.map_or(Value::Null, pr_json),
                     "prs": working_prs,
                     "updated_at": updated_at,
                 }),
-            });
+            ));
         }
 
         entries.sort_by(|a, b| {
-            a.status_rank
-                .cmp(&b.status_rank)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.bot_id.cmp(&b.bot_id))
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
         });
 
-        let bots: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
-        Ok(Json(json!({
-            "bots": bots,
-            "summary": {
-                "running": running_count,
-                "waiting_approval": waiting_count,
-                "failed": failed_count,
-                "idle": idle_count,
-                "tracked_prs": tracked_prs_count,
-            },
-        })))
+        let bots: Vec<Value> = entries.into_iter().map(|e| e.3).collect();
+        Ok(overview_json(bots, status_counts, tracked_prs_count))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "出错了".into()))?
+}
+
+fn overview_json(bots: Vec<Value>, counts: [u64; 4], tracked_prs: u64) -> Json<Value> {
+    Json(json!({
+        "bots": bots,
+        "summary": {
+            "running": counts[0],
+            "waiting_approval": counts[1],
+            "failed": counts[2],
+            "idle": counts[3],
+            "tracked_prs": tracked_prs,
+        },
+    }))
 }

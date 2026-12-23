@@ -111,9 +111,9 @@ pub async fn file_download(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceAttachment {
-    path: String,
+    pub(super) path: String,
     #[serde(default)]
-    thread: String,
+    pub(super) thread: String,
 }
 
 /// Attaches a bounded snapshot from the same directory picker the library uses.
@@ -124,6 +124,7 @@ pub async fn draft_from_workspace(
     Query(query): Query<WorkspaceAttachment>,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
+    check_central_draft_write(&a, &headers, &query.thread)?;
     tokio::task::spawn_blocking(move || {
         let project = workspace(&a, &a.read_db(), &bot)?;
         if project.is_empty() {
@@ -1541,6 +1542,21 @@ pub async fn share(a: &App, bot: &str, task: &str, path: &str) -> Result<Value, 
         if let Some(file) = sent(&c, &bot, &task, &hash) {
             return Ok(file);
         }
+        let thread = if thread.starts_with(crate::fleet::background::THREAD_PREFIX) {
+            c.query_row(
+                "SELECT parent_task FROM background_runs WHERE task_id=?1",
+                [&task],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|parent| bot_workbench::thread_of(&c, &parent))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(thread)
+        } else {
+            thread
+        };
         let id = Uuid::new_v4().to_string();
         let stored = store(&a, &project, &thread, &id, &filename, &bytes).map_err(|e| e.1)?;
         let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;

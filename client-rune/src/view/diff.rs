@@ -11,20 +11,15 @@ const DIFF_CACHE_CAP: usize = 64;
 const DIFF_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const DIFF_KEY_PREFIX_MAX_BYTES: usize = 128 * 1024;
 
-pub(super) struct DiffLine<'a> {
-    pub raw: &'a str,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DiffLine<S = String> {
+    pub raw: S,
     pub old_num: Option<u32>,
     pub new_num: Option<u32>,
     pub comment_target: Option<(u32, &'static str)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct OwnedDiffLine {
-    pub raw: String,
-    pub old_num: Option<u32>,
-    pub new_num: Option<u32>,
-    pub comment_target: Option<(u32, &'static str)>,
-}
+pub(super) type OwnedDiffLine = DiffLine<String>;
 
 pub(super) struct ParsedDiff {
     pub lines: Arc<[OwnedDiffLine]>,
@@ -139,7 +134,7 @@ fn parse_hunk(line: &str) -> Option<(Range<u32>, Range<u32>)> {
     ))
 }
 
-pub(super) fn parse(patch: &str) -> (Vec<DiffLine<'_>>, bool) {
+pub(super) fn parse(patch: &str) -> (Vec<DiffLine<&str>>, bool) {
     // Small reply snippets can contain just the edited lines, without headers.
     let unified = patch
         .lines()
@@ -234,11 +229,8 @@ pub(super) fn render_body(
                 .color(k.c.text_muted),
         )
     };
-    let mut rows = if wrap {
-        col().w_full().py(4.0)
-    } else {
-        col().grow(1.0).py(4.0)
-    };
+    let mut rows = col().py(4.0);
+    rows = if wrap { rows.w_full() } else { rows.grow(1.0) };
     for (idx, line) in parsed.lines.iter().enumerate() {
         let (fill, ink) = match line.raw.as_bytes().first() {
             Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
@@ -247,30 +239,22 @@ pub(super) fn render_body(
             Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
             _ => (None, k.c.text_base),
         };
-        let code = if wrap {
-            text(line.raw.as_str())
-                .font(mono)
-                .color(ink)
-                .selectable(true)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0)
-                .pr(10.0)
+        let mut code = text(line.raw.as_str())
+            .font(mono)
+            .color(ink)
+            .selectable(true);
+        code = if wrap {
+            code.wrap_anywhere().grow(1.0).min_w(0.0).pr(10.0)
         } else {
-            text(line.raw.as_str())
-                .font(mono)
-                .color(ink)
-                .selectable(true)
-                .pr(12.0)
+            code.pr(12.0)
         };
-        let mut shown = row();
-        if wrap {
-            shown = shown.w_full().min_w(0.0);
-        }
-        shown = shown
+        let mut shown = row()
             .child(gutter(line.old_num))
             .child(gutter(line.new_num))
             .child(code);
+        if wrap {
+            shown = shown.w_full().min_w(0.0);
+        }
         if let Some(fill) = fill {
             shown = shown.fill(fill);
         }

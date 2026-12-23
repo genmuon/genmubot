@@ -939,18 +939,9 @@ pub async fn close(
     for task in &tasks {
         busy |= crate::fleet::active_descendants(&c, task)? > 0;
     }
-    // Nor may it close on a background run whose result or approval is still on its way back.
-    busy |= c.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM background_runs b JOIN tasks t ON t.id=b.task_id
-             WHERE (t.status IN ('queued','running')
-                    OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status IN ('pending','approved')))
-               AND {}=?1 AND t.bot_id=?2)",
-            of("b.parent_task")
-        ),
-        params![thread, bot],
-        |r| r.get::<_, bool>(0),
-    )?;
+    // Nor may it close on a background run whose result is still on its way back, also while only
+    // work the run handed out is left.
+    busy |= crate::fleet::background::unfinished(&c, &bot, &thread)?;
     if busy {
         return Err(conflict("请等这段对话的回复结束"));
     }
