@@ -595,6 +595,25 @@ pub fn reply_form(s: &mut State) {
     s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
 }
 
+/// A reply that names files, app pages and an ordinary web page in its sentences.
+pub fn reply_links(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "登录的问题修好了吗？",
+        "Is the sign-in bug fixed?",
+        "ログインの不具合は直った？",
+    );
+    let answer = loc(
+        s,
+        "修好了，改动在 [登录重试 #128](https://github.com/example/app/pull/128)，等你看。\n\n原因写在 [排查记录.md](outputs/排查记录.md)，受影响的账号在 [影响范围.xlsx](outputs/影响范围.xlsx)，设计稿是 [登录页](https://www.figma.com/file/example)。\n\n- 重试逻辑：[`retry.rs`](src/auth/retry.rs:42)\n- 完整复盘：[十一月第三周登录故障的时间线、影响范围和后续改进清单.md](outputs/retro.md)\n\n| 文件 | 用途 |\n|---|---|\n| [演示.mp4](outputs/demo.mp4) | 修复前后对比 |\n| [日志.zip](outputs/logs.zip) | 原始日志 |\n\n背景可以看 [这篇文章](https://example.com/retries)，或 https://github.com/example/app/issues/90 。",
+        "Fixed. The change is in [Retry sign-in #128](https://github.com/example/app/pull/128), ready for you.\n\nThe cause is in [findings.md](outputs/findings.md), the accounts affected are in [impact.xlsx](outputs/impact.xlsx), and the design is [Sign-in page](https://www.figma.com/file/example).\n\n- Retry logic: [`retry.rs`](src/auth/retry.rs:42)\n- Full review: [Timeline, impact and follow-up list for the sign-in outage in the third week of November.md](outputs/retro.md)\n\n| File | For |\n|---|---|\n| [demo.mp4](outputs/demo.mp4) | Before and after |\n| [logs.zip](outputs/logs.zip) | Raw logs |\n\nFor background see [this article](https://example.com/retries) or https://github.com/example/app/issues/90.",
+        "直りました。変更は [ログインの再試行 #128](https://github.com/example/app/pull/128) です。\n\n原因は [調査メモ.md](outputs/調査メモ.md)、影響したアカウントは [影響範囲.xlsx](outputs/影響範囲.xlsx)、デザインは [ログイン画面](https://www.figma.com/file/example) にあります。",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
+}
+
 pub fn reply_cards(s: &mut State) {
     chat(s);
     let t = |zh, en, ja| loc(s, zh, en, ja);

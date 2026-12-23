@@ -541,6 +541,77 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         .code_block_font(mono)
 }
 
+/// Hosts whose links carry the app's own mark. Whole names only: a page someone else can put
+/// up under a similar address must not wear the mark.
+const APP_HOSTS: &[(&str, &str)] = &[
+    ("github.com", "github"),
+    ("gitlab.com", "gitlab"),
+    ("notion.so", "notion"),
+    ("notion.com", "notion"),
+    ("figma.com", "figma"),
+    ("linear.app", "linear"),
+    ("slack.com", "slack"),
+    ("drive.google.com", "drive"),
+    ("docs.google.com", "drive"),
+    ("calendar.google.com", "calendar"),
+    ("mail.google.com", "gmail"),
+];
+
+/// The mark a reply's link wears as a chip: what kind of file it opens, or whose page it is.
+/// `None` stays an ordinary link: any other page, and an address written out in full.
+fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
+    use super::{icons, panels::icons as panel};
+    let written = [format!("]({url}"), format!("](<{url}")];
+    let mut named = source
+        .lines()
+        .filter(|line| written.iter().any(|link| line.contains(link)))
+        .peekable();
+    // Known limit: Rune sizes a table's columns without a chip's padding, so a chip there
+    // would break inside its name. Links in a table stay as they were.
+    if named.peek().is_none() || named.any(|line| line.contains('|')) {
+        return None;
+    }
+    if ["genmubot-space:", super::COMPANY_LINK]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        return Some(&panel::FILE_TEXT);
+    }
+    let parsed = url::Url::parse(url).ok();
+    if let Some(web) = parsed
+        .as_ref()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+    {
+        let host = web.host_str()?;
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        let (_, mark) = APP_HOSTS.iter().find(|(own, _)| *own == host)?;
+        return super::panels::connections::brands::glyph(mark);
+    }
+    // A Windows drive reads as a one-letter scheme.
+    if parsed.is_some_and(|url| url.scheme() != "file" && url.scheme().len() > 1) {
+        return None;
+    }
+    // `src/main.rs:12:3` and `notes.md#L12` name the file and a line in it.
+    let mut path = url.split('#').next().unwrap_or_default();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    while let Some((file, _)) = path.rsplit_once(':').filter(|(_, line)| digits(line)) {
+        path = file;
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() || !(1..=8).contains(&extension.len()) {
+        return None;
+    }
+    Some(match crate::attachments::attachment_kind(name) {
+        Some("mail") => &panel::MAIL,
+        Some("sheet") => &icons::TABLE,
+        Some("audio") => &icons::VOLUME,
+        Some("video") => &icons::PLAY,
+        Some(_) => &panel::FILE_TEXT,
+        None => &icons::FILE,
+    })
+}
+
 enum Prose<'a> {
     Plain,
     Typed,
@@ -722,6 +793,22 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     } else {
                         md.streaming_motion(false)
                     };
+                    let md = if reply {
+                        let source = source.clone();
+                        // The words of a text link over its own wash, as `link_capsule` has them.
+                        let chip = rune::PillStyle::new()
+                            .bg(k.c.text_accent.alpha(0.1))
+                            .fg(k.c.text_accent)
+                            // Not a full round: a long name wraps, and starts at the edge there.
+                            .radius(crate::theme::radius::MD)
+                            .pad_x(6.0);
+                        md.link_pill(move |url| {
+                            link_mark(url, &source).map(|mark| (chip.icon(mark), None))
+                        })
+                        .link_pill_key(style_hash)
+                    } else {
+                        md
+                    };
                     let built = md
                         // Code in a list or a quote keeps wrapping.
                         .scroll_wide(room > 0.0)
@@ -823,6 +910,79 @@ mod tests {
         assert_eq!(
             breakable("看[`foo`](https://a.example)".into()),
             "看[`foo`\u{200b}](https://a.example)"
+        );
+    }
+    #[test]
+    fn only_files_and_known_apps_become_chips() {
+        let mark = |url: &str| link_mark(url, &format!("see [this]({url})")).map(|icon| icon.name);
+        let file = super::super::panels::icons::FILE_TEXT.name;
+        for (url, name) in [
+            ("outputs/plan.md", file),
+            ("outputs/plan.md#L12-L30", file),
+            ("src/main.rs:12:3", file),
+            ("C:/bots/plan.md", file),
+            ("file:///bots/a/plan.md", file),
+            ("genmubot-space:mine/plan.md", file),
+            ("costs.xlsx", super::super::icons::TABLE.name),
+            ("song.mp3", super::super::icons::VOLUME.name),
+            ("demo.mp4", super::super::icons::PLAY.name),
+            ("build.zip", super::super::icons::FILE.name),
+            ("https://github.com/o/r/pull/12", "github"),
+            ("https://www.figma.com/file/x", "figma"),
+        ] {
+            assert_eq!(mark(url), Some(name), "{url}");
+        }
+        // Another site stays a link, however close its name comes to an app's.
+        for url in [
+            "https://example.com/plan.md",
+            "https://github.com.example.org/o/r",
+            "https://someone.github.io/",
+            "https://figma.com@example.org/",
+            "mailto:a@example.com",
+            "javascript:alert(1).md",
+            "#heading",
+            "outputs/",
+            ".env",
+        ] {
+            assert_eq!(mark(url), None, "{url}");
+        }
+        // An address written out in full is read, not pressed: it keeps its own words.
+        let bare = "https://github.com/o/r/pull/12";
+        assert!(link_mark(bare, &format!("see {bare}")).is_none());
+        assert!(link_mark(bare, &format!("[a](<{bare}>)")).is_some());
+        assert!(link_mark("a.md", "| [a](a.md) | b |").is_none());
+    }
+    #[test]
+    fn a_chip_in_a_reply_still_opens_what_it_names() {
+        let mut s = State::default();
+        crate::fixtures::reply_links(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::view::view,
+            (1180., 900.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let page = "https://www.figma.com/file/example";
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "link" && e.key.as_deref() == Some(page))
+            .expect("the design page's chip")
+            .rect;
+        // On its icon, at the chip's left end.
+        let (x, y) = (x + w.min(24.) * 0.5, y + h * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, crate::model::Action::OpenUrl(url) if url == page))
         );
     }
     #[test]
