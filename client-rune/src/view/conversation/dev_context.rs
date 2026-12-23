@@ -448,6 +448,7 @@ pub(super) fn dev_context_pills(
             .child(rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden())
             .child(
                 text(shown)
+                    .key("dev-repo-name")
                     .font(name_font)
                     .color(k.c.text_base)
                     .max_lines(1)

@@ -79,10 +79,15 @@ fn span(tools: &[El]) -> f32 {
     tools.iter().map(|tool| natural(tool) + 2.0).sum()
 }
 
-/// Takes chips away, the repository first, until the rest fit into `left`.
+/// Keep the repository shortcut as an icon before dropping whole chips.
 fn fit(chips: &mut Vec<El>, left: f32) {
     while !chips.is_empty() && left < span(chips) {
-        chips.remove(0);
+        let first = &mut chips[0];
+        if first.children.last().and_then(El::key_ref) == Some("dev-repo-name") {
+            first.children.pop();
+        } else {
+            chips.remove(0);
+        }
     }
 }
 
@@ -263,7 +268,7 @@ fn chat_tools(
             || super::chat_side::recent::has_cards(s, bot_id)
             || super::chat_side::has_activity(s)
     };
-    if show_side {
+    let side_toggle = if show_side {
         let open = if narrow {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {
@@ -302,7 +307,7 @@ fn chat_tools(
         } else {
             format!("{label} · {context} · {title}")
         };
-        keys.push(
+        Some(
             super::icon_key::round_icon_key(
                 "chat-side-toggle",
                 label,
@@ -327,8 +332,34 @@ fn chat_tools(
             .expanded(open)
             .a11y_value(format!("{context} · {title}"))
             .help(tooltip),
-        );
+        )
+    } else {
+        None
+    };
+    if !room && let Some(bot) = bot {
+        let editable = super::bot_details::has_side_settings(bot);
+        let label = editable.then(|| format!("{name}, {}", tr("Bot 设置")));
+        let face = capsule_chip(k, "chat-bot-avatar", label)
+            .px(0.0)
+            .size(key_size, key_size)
+            .center()
+            .help(name)
+            .child(crate::art::avatar(s, bot, 24.0, k.dark).a11y_hidden());
+        let face = if editable {
+            let id = bot_id.to_owned();
+            face.press_scale((key_size - 1.0) / key_size)
+                .press_motion(super::motion::PRESS, super::motion::CONTROL_SPRING)
+                .on_press(move |s: &mut State| {
+                    if s.selected.as_deref() == Some(id.as_str()) {
+                        super::bot_details::open(s, &id, settings_width);
+                    }
+                })
+        } else {
+            face.role("img").label(name)
+        };
+        keys.push(super::icon_key::say_name(face, name.to_owned()));
     }
+    keys.extend(side_toggle);
     if room
         && !narrow
         && let Some(room_bot) = bot
@@ -505,9 +536,9 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
 }
 
 /// About the widest the developer's chips get with their names at their 120-point caps, an
-/// offline run location and a high context share, plus the hairline and two keys: about 530.
+/// offline run location and a high context share, plus the hairline and three keys: about 560.
 // Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
-const PILLS_ROOM: f32 = 560.0;
+const PILLS_ROOM: f32 = 590.0;
 
 pub(super) const CHAT_COLUMN: f32 = 850.0;
 

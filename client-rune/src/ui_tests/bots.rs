@@ -1505,6 +1505,49 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
 }
 
 #[test]
+fn chat_header_avatar_opens_the_current_bot_directly_on_desktop_and_phone() {
+    for size in [(320., 700.), (390., 844.), (1180., 800.)] {
+        let mut rt = open_rt(size, |s| s.avatars_bot = false);
+        let [x, y, w, h] = rect(&rt, "chat-bot-avatar");
+        let [sx, sy, sw, sh] = rect(&rt, "chat-side-toggle");
+        assert!((sx - x - w).abs() <= 4. && y == sy && w == sw && h == sh);
+        rt.tap_key("chat-bot-avatar");
+        assert_eq!(rt.panel(), Some("bot-settings"));
+        assert_eq!(rt.state.bot_details.bot.as_deref(), Some("alpha"));
+        assert!(!rt.state.chat_side);
+    }
+}
+
+#[test]
+fn chat_header_avatar_tracks_the_model_and_respects_team_access() {
+    let mut rt = open_rt((1180., 800.), |s| {
+        s.bots[0]["avatar_material"] = json!("portrait-auto-deepseek");
+        s.bots[0]["provider"] = json!("claude");
+        s.bots[0]["vendor"] = json!("deepseek");
+        s.bots[0]["model"] = json!("deepseek-v4-pro");
+        s.bots[1]["team"] = json!({"role":"member"});
+    });
+    let portrait = |rt: &Runtime<State>, key: &str| {
+        rt.elements().iter().any(|e| {
+            !e.exiting && e.path.contains("chat-bot-avatar/") && e.key.as_deref() == Some(key)
+        })
+    };
+    assert!(portrait(&rt, "ai-portrait-deepseek"));
+    rt.upd(|s| {
+        s.bots[0]["vendor"] = json!("anthropic");
+        s.bots[0]["model"] = json!("claude-opus-4");
+    });
+    assert!(portrait(&rt, "ai-portrait-claude"));
+    rt.clicks(&["chat-side-toggle", "bot-beta", "chat-bot-avatar"]);
+    assert!(rt.panel().is_none() && rt.state.bot_details.bot.is_none());
+    assert!(!portrait(&rt, "ai-portrait-claude"));
+    rt.upd(|s| s.bots[1]["team"]["role"] = json!("admin"));
+    rt.tap_key("chat-bot-avatar");
+    assert_eq!(rt.panel(), Some("bot-settings"));
+    assert_eq!(rt.state.bot_details.bot.as_deref(), Some("beta"));
+}
+
+#[test]
 fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     let inside = |outer: [f32; 4], inner: [f32; 4]| {
@@ -1515,7 +1558,11 @@ fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     };
     let tools = rect(&rt, "chat-tools");
     assert!(rt.no(conversation::THREAD_MENU));
-    for key in ["chat-side-toggle", conversation::MORE_MENU] {
+    for key in [
+        "chat-bot-avatar",
+        "chat-side-toggle",
+        conversation::MORE_MENU,
+    ] {
         assert!(inside(tools, rect(&rt, key)), "{key} in the toolbar");
     }
     assert!(
@@ -1535,6 +1582,20 @@ fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     assert!(inside(side, picker) && picker[1] >= name[1] + name[3]);
     rt.tap_key(conversation::MORE_MENU);
     assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
+}
+
+#[test]
+fn the_chat_header_keeps_the_repository_shortcut_when_the_name_will_not_fit() {
+    let mut rt = open_rt((1280., 860.), fixtures::chat_dev_corner);
+    rt.shown(&["dev-repo-name", "dev-capsule-repo", "chat-bot-avatar"]);
+    rt.tap_key("dev-capsule-repo");
+    rt.shown(&["dev-capsule-repo", "dev-capsule-pull", "chat-bot-avatar"]);
+    assert!(rt.no("dev-repo-name"));
+    let [left, _, width, _] = rect(&rt, "chat-tools");
+    let side = rect(&rt, "chat-side");
+    assert!((left - side[0]).abs() < 1. && (width - side[2]).abs() < 1.);
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("dev-repo-name"));
 }
 
 /// A wide window shows the developer's pills in the corner; one with too little room beside the
