@@ -143,7 +143,13 @@ something focusable without it.
 
 One piece each: tabs are `view/tabs.rs` (24pt capsules in a 28pt sunken track, as wide as their
 words, `compact` for a narrow pane), a text link is `link_capsule` in `view.rs`, a pressable
-row is `view/list_row.rs`. A dismiss key
+row is `view/list_row.rs`. In a Bot's reply a link to a file, or a named link to an app in
+`APP_HOSTS` (`view/markdown.rs`, whole host names only), is a chip with that file's or app's
+icon; any other page, an address written out in full and a link in a table stay underlined
+words. A Bot colours words by what they mean, `[down 40%](tone:danger)`: `tone_ink` there names
+the tones, each a theme ink, and there is no way to ask for a colour of its own. A table is as
+wide as the reply's words, keeps short cells on one line and scrolls by itself when it cannot
+fit. A formula is a `latex` block with its preview. A dismiss key
 (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.

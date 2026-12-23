@@ -541,16 +541,116 @@ pub fn fallback(source: &str) -> Option<String> {
 /// Project only Bot-written card fences. Keep ordinary Markdown, literal examples in other
 /// code fences, and especially user messages unchanged. No allocation on plain replies.
 pub fn readable(text: &str) -> Cow<'_, str> {
-    walk(text).0
+    toneless(walk(text).0)
+}
+
+/// Words a Bot coloured, written `[down 40%](tone:danger)`: a link's shape, so a reader that
+/// knows no tones still shows the words.
+#[derive(Debug, PartialEq)]
+pub struct Tone<'a> {
+    pub whole: std::ops::Range<usize>,
+    pub words: std::ops::Range<usize>,
+    pub name: &'a str,
+}
+
+const TONE: &str = "](tone:";
+
+/// The coloured words of a reply, in order. What is written in code is not one.
+pub fn tones(text: &str) -> Vec<Tone<'_>> {
+    let mut found = Vec::new();
+    if !text.contains(TONE) {
+        return found;
+    }
+    let bytes = text.as_bytes();
+    let mut fence = None;
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0; // Up to here is read: a code span may run past its line.
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        if at <= line_start {
+            at = line_start;
+            if let Some(opened) = fence {
+                if fence_closes(line, opened) {
+                    fence = None;
+                }
+                at = line_end;
+            } else if let Some(opened) = fence_opens(line) {
+                fence = Some(opened);
+                at = line_end;
+            }
+            if fence.is_some() || line.trim().is_empty() {
+                open.clear();
+            }
+        }
+        while at < line_end {
+            match bytes[at] {
+                b'\\' => at += 1,
+                b'`' => {
+                    let run =
+                        |from: usize| bytes[from..].iter().take_while(|b| **b == b'`').count();
+                    let count = run(at);
+                    at += count;
+                    let end = text[at..].find("\n\n").map_or(text.len(), |end| at + end);
+                    let mut close = at;
+                    while close < end {
+                        let ticks = run(close);
+                        if ticks == count {
+                            at = close + ticks;
+                            break;
+                        }
+                        close += ticks.max(1);
+                    }
+                    continue;
+                }
+                b'[' => open.push(at),
+                b']' => {
+                    let name = text[at..].strip_prefix(TONE).and_then(|rest| {
+                        let name = rest.split_once(')')?.0;
+                        name.bytes().all(|b| b.is_ascii_lowercase()).then_some(name)
+                    });
+                    let start = open.pop().filter(|start| start + 1 < at);
+                    if let (Some(start), Some(name)) = (start, name) {
+                        let whole = start..at + TONE.len() + name.len() + 1;
+                        let words = start + 1..at;
+                        at = whole.end;
+                        found.push(Tone { whole, words, name });
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        line_start = line_end;
+    }
+    found
+}
+
+/// A reply without its colours, for a place that keeps or shows it as text.
+pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
+    let marks = tones(&text);
+    if marks.is_empty() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for Tone { whole, words, .. } in marks {
+        out.push_str(&text[from..whole.start]);
+        out.push_str(&text[words]);
+        from = whole.end;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
 /// For a place with no card and no notice to stand in for one, such as a connected channel:
 /// the words, or the reply as written when it has none or a card in it could not be read.
 pub fn sendable(text: &str) -> Cow<'_, str> {
-    match walk(text) {
+    toneless(match walk(text) {
         (words, false) if !words.trim().is_empty() => words,
         _ => Cow::Borrowed(text),
-    }
+    })
 }
 
 /// The readable text, and whether a card in it could be neither read nor summarized.

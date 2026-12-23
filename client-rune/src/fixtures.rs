@@ -657,6 +657,43 @@ pub fn reply_form(s: &mut State) {
     s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
 }
 
+/// A reply that names files, app pages and an ordinary web page in its sentences.
+pub fn reply_links(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "登录的问题修好了吗？",
+        "Is the sign-in bug fixed?",
+        "ログインの不具合は直った？",
+    );
+    let answer = loc(
+        s,
+        "修好了，改动在 [登录重试 #128](https://github.com/example/app/pull/128)，等你看。\n\n原因写在 [排查记录.md](outputs/排查记录.md)，受影响的账号在 [影响范围.xlsx](outputs/影响范围.xlsx)，设计稿是 [登录页](https://www.figma.com/file/example)。\n\n- 重试逻辑：[`retry.rs`](src/auth/retry.rs:42)\n- 完整复盘：[十一月第三周登录故障的时间线、影响范围和后续改进清单.md](outputs/retro.md)\n\n| 文件 | 用途 |\n|---|---|\n| [演示.mp4](outputs/demo.mp4) | 修复前后对比 |\n| [日志.zip](outputs/logs.zip) | 原始日志 |\n\n背景可以看 [这篇文章](https://example.com/retries)，或 https://github.com/example/app/issues/90 。",
+        "Fixed. The change is in [Retry sign-in #128](https://github.com/example/app/pull/128), ready for you.\n\nThe cause is in [findings.md](outputs/findings.md), the accounts affected are in [impact.xlsx](outputs/impact.xlsx), and the design is [Sign-in page](https://www.figma.com/file/example).\n\n- Retry logic: [`retry.rs`](src/auth/retry.rs:42)\n- Full review: [Timeline, impact and follow-up list for the sign-in outage in the third week of November.md](outputs/retro.md)\n\n| File | For |\n|---|---|\n| [demo.mp4](outputs/demo.mp4) | Before and after |\n| [logs.zip](outputs/logs.zip) | Raw logs |\n\nFor background see [this article](https://example.com/retries) or https://github.com/example/app/issues/90.",
+        "直りました。変更は [ログインの再試行 #128](https://github.com/example/app/pull/128) です。\n\n原因は [調査メモ.md](outputs/調査メモ.md)、影響したアカウントは [影響範囲.xlsx](outputs/影響範囲.xlsx)、デザインは [ログイン画面](https://www.figma.com/file/example) にあります。",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
+}
+
+pub fn reply_tones(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "今天的广告怎么样？",
+        "How are the ads today?",
+        "今日の広告はどう？",
+    );
+    let answer = loc(
+        s,
+        "安卓 [涨了 12%](tone:success)，苹果 [掉了 40%](tone:danger)，先处理苹果。\n\n- 苹果花费 **[$51.48](tone:warning)**，只带来 **[1 次](tone:danger)** 转化\n- 建议今天把苹果预算降到 [**$80**](tone:accent)\n- [数据截至 16:00，回传常有延迟](tone:muted)\n\n| 渠道 | 转化 | 变化 |\n|---|---:|---:|\n| [安卓](tone:info) | 52 | [+12%](tone:success) |\n| 苹果 | 1 | [-40%](tone:danger) |\n\n写法是 `[词](tone:danger)`。",
+        "Android is [up 12%](tone:success) and iPhone is [down 40%](tone:danger). Start with iPhone.\n\n- iPhone spent **[$51.48](tone:warning)** for **[1](tone:danger)** install\n- Cut its budget to [**$80**](tone:accent) today\n- [As of 16:00; reports often arrive late](tone:muted)\n\n| Channel | Installs | Change |\n|---|---:|---:|\n| [Android](tone:info) | 52 | [+12%](tone:success) |\n| iPhone | 1 | [-40%](tone:danger) |\n\nWritten as `[words](tone:danger)`.",
+        "Android は [12%増](tone:success)、iPhone は [40%減](tone:danger) です。iPhone から対応しましょう。\n\n- iPhone の費用は **[$51.48](tone:warning)**、獲得は **[1件](tone:danger)** だけです\n- 今日の予算を [**$80**](tone:accent) に下げる案です\n- [16:00時点。反映に遅れがあります](tone:muted)",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
+}
+
 pub fn reply_cards(s: &mut State) {
     chat(s);
     let t = |zh, en, ja| loc(s, zh, en, ja);
