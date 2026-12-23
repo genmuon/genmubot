@@ -4,6 +4,30 @@ use super::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+/// Pressing a key of a run's results leaves the keyboard in a message being typed.
+fn keeps_typing(key: El) -> El {
+    super::icon_key::keeps_typing(key, super::quota::PHONE)
+}
+
+fn button_off(
+    key: impl rune::memo::IntoMemoKey,
+    caption: impl Into<String>,
+    k: &Kit,
+    off: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    keeps_typing(super::button_off(key, caption, k, off, action))
+}
+
+fn ghost(
+    key: impl rune::memo::IntoMemoKey,
+    caption: impl Into<String>,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    keeps_typing(super::ghost(key, caption, k, action))
+}
+
 /// Cap on how many recent verified PRs in a conversation auto-fetch preview status initially.
 const MAX_AUTO_INITIAL_TURNS: usize = 3;
 /// Cap on automatic background refreshes while a preview is still building (`pending`).
@@ -399,7 +423,7 @@ fn file(
         head = head.child(super::diff::counts(k, added, removed));
     }
     if shown.is_some() {
-        head = head
+        head = keeps_typing(head)
             .role("button")
             .label(path.to_owned())
             .expanded(opened)
@@ -425,6 +449,7 @@ fn file(
                         toggle_file_selection(s, &task_id, &file_path);
                     })
                     .build(k)
+                    .preserve_focus_on_press(!super::quota::PHONE)
                     .key(format!("{key}-select")),
             )
             .child(head)
@@ -475,7 +500,7 @@ fn pull(k: &Kit, key: &str, url: &str) -> Option<El> {
         .split_once("/pull/")?;
     let url = url.to_owned();
     let caption = format!("{repo} #{number}");
-    let item = row()
+    let item = keeps_typing(row())
         .key(format!("{key}-pull-{repo}-{number}"))
         .role("button")
         .label(caption.clone())
@@ -1397,7 +1422,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
         }
         let open_url = url.to_owned();
         items.push(
-            row()
+            keeps_typing(row())
                 .key(format!("{key}-view-pr-{idx}"))
                 .role("button")
                 .label(tr("查看 PR"))
@@ -1441,7 +1466,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
                         view: s.chat_view,
                         head_sha: head_sha.to_owned(),
                     };
-                    let mut btn = row()
+                    let mut btn = keeps_typing(row())
                         .key(format!("{key}-inline-preview-{idx}"))
                         .role("button")
                         .label(tr("打开预览"))
@@ -1519,7 +1544,7 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
         &icons::LIST_CHECKS
     };
     let open_task = task.clone();
-    let open_pill = row()
+    let open_pill = keeps_typing(row())
         .key(format!("{key}-open"))
         .role("button")
         .label(summary_label.clone())
@@ -1553,7 +1578,7 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
     if let Some(failed) = failed_checks(&m["result"]) {
         let fail_task = task.clone();
         strip = strip.child(
-            row()
+            keeps_typing(row())
                 .key(format!("{key}-failure"))
                 .role("button")
                 .label(failed.clone())
@@ -1665,7 +1690,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         )
         .child(total(k, m))
         .child(disclosure_chevron(k, opened));
-    let mut head = col()
+    let mut head = keeps_typing(col())
         .key(key.clone())
         .role("button")
         .label(label)
@@ -1727,7 +1752,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         (super::chat_side::can_show_changes(s) && !super::island_dock::narrow(s) && has_results(m))
             .then(|| {
                 let side_task = m["task_id"].as_str().unwrap_or_default().to_owned();
-                row()
+                keeps_typing(row())
                     .key(format!("{key}-side"))
                     .role("button")
                     .label(tr("查看代码变更"))

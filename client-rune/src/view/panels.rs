@@ -218,7 +218,7 @@ macro_rules! panel_buttons {
     ($($(#[$m:meta])* $name:ident($variant:ident, $size:ident, $def:literal);)*) => {$(
         $(#[$m])*
         pub fn $name(k: &Kit, key: &str, label: &str, disabled: bool, f: impl Fn(&mut State) + 'static) -> El {
-            plain(k, key, label, ButtonVariant::$variant, ControlSize::$size, disabled, f, $def)
+            plain(None, k, key, label, ButtonVariant::$variant, ControlSize::$size, disabled, f, $def)
         }
     )*};
 }
@@ -234,6 +234,30 @@ panel_buttons! {
     primary(Submit, Regular, false);
     /// `primary` that Return presses too, from any box of its form.
     submit(Submit, Regular, true);
+}
+
+/// A small key of the same looks on a page beside the chat: a message being typed keeps the
+/// keyboard.
+pub(in crate::view) fn beside_chat(
+    s: &State,
+    k: &Kit,
+    variant: ButtonVariant,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    plain(
+        Some(s),
+        k,
+        key,
+        label,
+        variant,
+        ControlSize::Small,
+        disabled,
+        f,
+        false,
+    )
 }
 
 /// A page's action key, drawn as the stage's close key is: a glyph on a rounded square, its
@@ -402,6 +426,7 @@ pub fn search_well_with(
 
 #[allow(clippy::too_many_arguments)]
 fn plain(
+    beside: Option<&State>,
     k: &Kit,
     key: &str,
     label: &str,
@@ -415,9 +440,12 @@ fn plain(
         .variant(variant)
         .control_size(size)
         .disabled(disabled)
-        .on_press(f)
-        .build(k)
-        .key(key);
+        .on_press(f);
+    let key_el = match beside {
+        Some(s) => key_el.build_beside_chat(s, k),
+        None => key_el.build(k),
+    }
+    .key(key);
     // A row of its own, so a column does not stretch it.
     row().child(if default {
         key_el.default_button()
@@ -605,7 +633,13 @@ pub fn close(s: &mut State) {
             }
             s.local_chats.close();
             s.new_bot_look = Default::default();
-            s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+            // A name and a purpose typed by hand are there the next time; Cancel drops them.
+            let templates = new_bot_templates(s);
+            s.edits.retain(|key, words| match key.as_str() {
+                "new-bot-name" => templates.iter().all(|(name, ..)| *name != words.text),
+                PURPOSE => templates.iter().all(|(.., purpose)| *purpose != words.text),
+                key => !key.starts_with("new-bot-"),
+            });
             s.edits.remove(super::SELECT_OPEN);
         }
         _ => {}
@@ -1539,7 +1573,9 @@ pub const MOBILE_ROW: f32 = 40.0;
 /// start from local chats, and Cancel / Create on the footer shelf.
 fn new_bot(s: &State, k: &Kit) -> El {
     let name = value(s, "new-bot-name", "");
-    let locked = s.busy || s.local_chats.locked();
+    // Only an active import owns the draft. A different save still blocks submission.
+    let draft_locked = s.local_chats.locked();
+    let locked = s.busy || draft_locked;
     let mut face = crate::theme::raise_on(
         k,
         el().key("new-bot-avatar")
@@ -1568,7 +1604,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         input.placeholder(tr("名称"))
     })
     .grow(1.0)
-    .disabled(locked);
+    .disabled(draft_locked);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
     let purpose_field = col()
         .w_full()
@@ -1603,7 +1639,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 .placeholder(tr("例如：每天整理收件箱，提醒我回复重要的邮件"))
                 .width(None)
                 .auto_grow(3, 6)
-                .disabled(locked)
+                .disabled(draft_locked)
                 .on_edit(|s: &mut State| s.edits.entry(PURPOSE.to_owned()).or_default())
                 // Return is a new line in what it is for.
                 .on_key(|s: &mut State, event, _| {
@@ -1719,7 +1755,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         if value(s, "new-bot-group-id", "") == NEW_GROUP {
             rows.push(
                 input_well(s, k, "new-bot-group-name", "新分组名称", "", |input| {
-                    input.placeholder(tr("新分组")).disabled(locked)
+                    input.placeholder(tr("新分组")).disabled(draft_locked)
                 })
                 .key("new-bot-group-name"),
             );
@@ -1815,7 +1851,10 @@ fn new_bot(s: &State, k: &Kit) -> El {
         }),
         body,
         vec![
-            ghost_action(k, "new-bot-cancel", "取消", locked, close),
+            ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
+                s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+                close(s);
+            }),
             create,
         ],
         close,
@@ -1868,6 +1907,7 @@ pub(in crate::view) fn dialog_sheet(
         ));
     col()
         .key(key)
+        .label(title)
         .w_full()
         .h_full()
         .child(header)
@@ -1926,21 +1966,26 @@ pub(in crate::view) fn stacked_w(
     }
     let w = width.min(view[0] - 40.0);
     let h = height.min(760.0).min(view[1] - 32.0);
+    let label = sheet.label_ref().map(str::to_owned);
+    let mut dialog = crate::theme::surface(
+        super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
+        s,
+        k,
+        13,
+    )
+    .role("dialog");
+    if let Some(title) = label {
+        dialog.set_label(title);
+    }
     el().key("stacked-dialog-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(modal_shade(s, k, Some("stacked-dialog-shade"), view))
         .child(
-            crate::theme::surface(
-                super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
-                s,
-                k,
-                13,
-            )
-            .role("dialog")
-            .size(w, h)
-            .transition(super::motion::dialog_fade(s))
-            .modal(true, close),
+            dialog
+                .size(w, h)
+                .transition(super::motion::dialog_fade(s))
+                .modal(true, close),
         )
 }
 
@@ -2427,6 +2472,46 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn a_background_save_keeps_the_new_bot_draft_editable_without_allowing_submit() {
+        let mut state = State {
+            ready: true,
+            panel: Some("new-bot".into()),
+            ..State::default()
+        };
+        state
+            .edits
+            .insert("new-bot-group-id".into(), TextEdit::new(NEW_GROUP));
+        let mut rt = Runtime::new(state, mobile, (390.0, 820.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        for (key, edit) in [
+            ("field-new-bot-name", "new-bot-name"),
+            ("field-new-bot-purpose", PURPOSE),
+            ("new-bot-group-name", "new-bot-group-name"),
+        ] {
+            tap(&mut rt, key);
+            rt.key(rune::Key::Text("A".into()).into());
+            rt.frame(0.);
+            rt.update(|s, _| s.busy = true);
+            rt.frame(0.);
+            rt.ime(rune::Ime::Commit("字".into()));
+            rt.frame(0.);
+            assert_eq!(value(&rt.state, edit, ""), "A字", "{edit}");
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("create-bot") && e.disabled)
+            );
+            rt.update(|s, _| s.busy = false);
+            rt.frame(0.);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("create-bot") && !e.disabled)
+        );
     }
 
     #[test]

@@ -3157,6 +3157,7 @@
     "这个资料目录由 Genmubot 的账号切换管理，请正常打开应用后切换账号。": "This profile folder is managed by Genmubot's account switcher. Open the app normally, then switch accounts.",
     "这个邮箱已退出登录或换了账号，请重新打开邮件。": "This mailbox signed out or switched accounts. Open the email again.",
     "这个链接无法安全打开。": "This link can't be opened safely.",
+    "这个页面在 Notion 里又改过，保存会覆盖那些改动。": "This page has changed in Notion in the meantime. Saving overwrites those changes.",
     "这个页面尚未接通。": "This page isn't connected yet.",
     "这份文件不能在这里编辑": "This file can't be edited here",
     "这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。": "This draft belongs to another mail account. It will be sent from the current account only after you confirm.",

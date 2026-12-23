@@ -1087,6 +1087,45 @@ fn multiple_questions_keep_order_and_combine_selections_with_typed_answers() {
 }
 
 #[test]
+fn the_keyboard_moves_on_with_the_question_and_does_not_skip_them_all() {
+    let questions = json!([{"question":"Who is it for?"},
+        {"question":"Which format?","options":["Slides","Page"]},{"question":"Anything else?"}]);
+    for size in [(1120.0, 780.0), (390.0, 800.0)] {
+        for mouse in [false, true] {
+            let mut s = state();
+            s.messages = vec![
+                json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
+            ];
+            let mut rt = runtime(s, size);
+            let write = |rt: &mut Runtime<State>, words: &str| {
+                for c in words.chars() {
+                    key_press(rt, Key::Text(c.to_string()));
+                }
+            };
+            rt.tap_key("question-answer-q-0");
+            write(&mut rt, "the team");
+            if mouse {
+                rt.clicks(&["question-next-q", "question-option-q-1-0"]);
+            } else {
+                key_press(&mut rt, Key::Enter);
+                write(&mut rt, " ");
+            }
+            write(&mut rt, "no rush");
+            key_press(&mut rt, Key::Enter);
+            let sent = rt.state.actions.iter().filter_map(|action| match action {
+                Action::Answer { answer, .. } => Some(answer.as_str()),
+                _ => None,
+            });
+            assert_eq!(
+                sent.collect::<Vec<_>>(),
+                ["Who is it for?：the team\nWhich format?：Slides\nAnything else?：no rush"],
+                "{size:?} mouse: {mouse}"
+            );
+        }
+    }
+}
+
+#[test]
 fn question_answer_budget_keeps_multibyte_answers_at_the_limit() {
     let first = "汉".repeat(10_663);
     let mut rt = question_answer_budget_runtime(&first, "😊");

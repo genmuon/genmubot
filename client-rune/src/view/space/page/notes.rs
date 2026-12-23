@@ -517,7 +517,7 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
         .variant(rune_kit::ButtonVariant::Submit)
         .disabled(!s.ready || busy || notes.edit.text.trim().is_empty())
         .on_press(move |s: &mut State| send(s, &go_path))
-        .build(k)
+        .build_beside_chat(s, k)
         .key("page-notes-send");
     card = card.child(row().w_full().gap(8.0).center_y().child(input).child(go));
     // Who the `@` being typed may name.

@@ -325,7 +325,17 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
                 && visible_pane(s, id)
                 && s.replies.preview.as_ref().is_none_or(|pin| pin["id"] != id)
         },
-        |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
+        |id| {
+            if !space.narrow
+                && space.beside == 0
+                && s.island_dock.visits.is_empty()
+                && s.island_dock.glance.saved.front.as_deref() == Some(id)
+            {
+                u32::MAX
+            } else {
+                s.island_dock.visits.get(id).copied().unwrap_or_default()
+            }
+        },
     );
     if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
         columns.push(vec![BOT]);
@@ -392,13 +402,18 @@ fn geometry_for(space: Space, columns: &[Vec<&str>]) -> PanelBox {
 
 pub(super) fn grips(s: &State, k: &Kit) -> Vec<El> {
     let columns = columns(s);
-    resize::grips(
+    let typing = super::conversation::typing(s, super::quota::PHONE);
+    let grips = resize::grips(
         s,
         k,
         s.island_dock.space.get(),
         geometry_for(s.island_dock.space.get(), &columns),
         &positioned(s, &columns),
-    )
+    );
+    grips
+        .into_iter()
+        .map(|grip| grip.preserve_focus_on_press(typing))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -933,15 +948,15 @@ pub(crate) fn clip_content(s: &State, id: &str, rect: [f32; 4]) -> [f32; 4] {
     [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
 }
 
-/// An explicit selection takes precedence over automatic folding. Keep the desktop
-/// column so the original arrangement comes back on expansion.
-/// Another device's pinned reply keeps its place while this device only looks. Once this
-/// device arranges panes itself, a place that draws nothing here must not count as taken.
-pub(super) fn drop_unknown_replies(s: &mut State) {
+/// Preserve hidden slots until this device actually rearranges panes. A desktop
+/// window or a reply only known to another device must not evict a visible pane.
+fn free_hidden_slots(s: &mut State) {
     let pins = &s.replies.pins;
-    s.island_dock
-        .layout
-        .retain(|id| !id.starts_with("reply-") || pins.iter().any(|pin| pin["id"] == id));
+    let dock = &mut s.island_dock;
+    dock.layout.retain(|id| {
+        !dock.windows.contains_key(id)
+            && (!id.starts_with("reply-") || pins.iter().any(|pin| pin["id"] == id))
+    });
 }
 
 fn reveal(s: &mut State, id: &str) {
@@ -956,15 +971,23 @@ fn reveal(s: &mut State, id: &str) {
     let hidden = !is_shown(s, id);
     let dock = &mut s.island_dock;
     let present = dock.layout.columns.iter().flatten().any(|open| open == id);
+    if space.beside == 0 && dock.glance.saved.front.as_deref() != Some(id) {
+        dock.glance.saved.front = Some(id.into());
+        dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+    }
     let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
     // Where panes hide one another, the one drawn is the one with the most visits.
     let covered = hidden && (present || space.beside == 0);
     *visits = if covered { highest } else { *visits }.saturating_add(1);
     if !present {
-        drop_unknown_replies(s);
+        free_hidden_slots(s);
     }
     s.island_dock.layout.show(id, space);
+    // Opening a second pane can consume the room an inline card had beside the first.
+    if s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
+        super::stage::close(s);
+    }
     let shown = shown_ids(s);
     gone.retain(|open| !shown.contains(open));
     if !gone.is_empty() {
@@ -992,6 +1015,9 @@ fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_oper
     } else if !s.mail.busy_for(id) {
         s.mail.open(id.to_owned());
     }
+    if focus_detached(s, id) {
+        return;
+    }
     reveal(s, id);
     if s.island_dock.space.get().narrow {
         s.deselect_bot();
@@ -1009,7 +1035,7 @@ pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
     }
-    if super::sidebar::collaboration_has_news(s) {
+    if !detached(s, COLLAB) && super::sidebar::collaboration_has_news(s) {
         show(s, COLLAB);
         if !on_bots_tab(s) {
             return;
@@ -1018,7 +1044,7 @@ pub(super) fn show_widgets(s: &mut State) {
     let widgets = items(s)
         .into_iter()
         .map(|item| item.id.to_owned())
-        .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE))
+        .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) && !detached(s, id))
         .collect::<Vec<_>>();
     for id in widgets {
         show(s, &id);
@@ -1030,6 +1056,22 @@ pub(super) fn show_widgets(s: &mut State) {
     if !s.bots.iter().any(super::sidebar::listed_room) {
         open_new_widget(s);
     }
+}
+
+fn focus_detached(s: &mut State, id: &str) -> bool {
+    if let Some(window) = s
+        .island_dock
+        .window(id)
+        .filter(|w| !w.is_closed() && windows::allowed(s, id))
+    {
+        if s.island_dock.windows[id].compact() {
+            s.island_dock.expand_pending = Some(window.key().to_owned());
+        } else {
+            window.focus();
+        }
+        return true;
+    }
+    false
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
@@ -1048,16 +1090,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
     if s.stage.open.is_some() && !s.popouts.has_stage() && (narrow(s) || columns(s).is_empty()) {
         super::stage::close(s);
     }
-    if let Some(window) = s
-        .island_dock
-        .window(id)
-        .filter(|w| !w.is_closed() && windows::allowed(s, id))
-    {
-        if s.island_dock.windows[id].compact() {
-            s.island_dock.expand_pending = Some(window.key().to_owned());
-        } else {
-            window.focus();
-        }
+    if focus_detached(s, id) {
         return;
     }
     if matches!(id, BOT | COLLAB | SPACE | USAGE) {
@@ -1210,8 +1243,20 @@ pub(crate) fn open_saved(s: &mut State, id: &str) {
     if bot.is_none() || bot != s.selected.as_deref() {
         return;
     }
-    let room = s.island_dock.space.get().beside > 0;
-    if room && !s.island_dock.collapsed && !covers_content(s) && !is_shown(s, id) {
+    let space = s.island_dock.space.get();
+    let room = space.beside > 0
+        && (!s.chat_side
+            || super::chat_side::fits_beside_chat(
+                space.width,
+                space.panel.right + PANEL_GAP + space.secondary,
+                super::chat_side::width(s),
+            ));
+    if room
+        && !s.island_dock.collapsed
+        && !super::popout::covers_main(s)
+        && !covers_content(s)
+        && !is_shown(s, id)
+    {
         show(s, id);
     }
 }
@@ -1274,7 +1319,7 @@ fn manage(s: &mut State, id: &str) {
 pub(crate) const MENU: &str = "island-menu";
 
 /// A right-click (or the phone's "…") on a bookmark: its Menu, at the pointer.
-fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
+pub(super) fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     manage(s, id);
     if s.island_dock.popup.is_some() {
         s.panel = Some(MENU.into());
@@ -1483,8 +1528,12 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 if s.backend_session != session {
                     return;
                 }
+                let keyboard = tx.focus_visible();
                 super::panels::close(s);
                 windows::open(s, &target, tx);
+                if keyboard {
+                    tx.focus(glance::bookmark_key(s, &target), true);
+                }
             },
         );
     } else if detached(s, id) {
@@ -1498,18 +1547,19 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         if narrow(s) || from_header {
             return list;
         }
-        list.group(
-            super::menu::Menu::new(256.)
-                .item("island-layouts", tr("挂件布局"), |s| {
-                    super::panels::close(s);
-                    open_layouts(s);
-                })
-                .item("island-collapse-all", tr("收起全部挂件"), |s| {
-                    super::panels::close(s);
-                    collapse(s);
-                    sync(s);
-                }),
-        )
+        let mut group =
+            super::menu::Menu::new(256.).item("island-layouts", tr("挂件布局"), |s| {
+                super::panels::close(s);
+                open_layouts(s);
+            });
+        if !s.island_dock.collapsed {
+            group = group.item("island-collapse-all", tr("收起全部挂件"), |s| {
+                super::panels::close(s);
+                collapse(s);
+                sync(s);
+            });
+        }
+        list.group(group)
     };
     if from_header && matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) {
         return Some(window);
@@ -1660,8 +1710,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
             if mail {
                 // It signs out as well, so the mailbox asks its own question.
-                close_popup(s);
                 super::mail::delete_mailbox(s, id);
+                close_popup(s);
             } else {
                 edit(s, id, Menu::Delete);
             }
@@ -2219,6 +2269,7 @@ pub(super) fn rail_key(
     } else {
         button
     };
+    let button = super::icon_key::keeps_typing(button, super::quota::PHONE);
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
@@ -3515,6 +3566,7 @@ pub(super) fn parked(s: &State, id: &str) -> bool {
 
 pub(super) fn collapse(s: &mut State) {
     close_popup(s);
+    glance::escape(s);
     // The rail is built anew when it returns, which would play the light again.
     s.island_dock.gave_way = None;
     s.island_dock.collapsed = true;
@@ -3887,6 +3939,9 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                     let save = {
                         let id = id.clone();
                         std::rc::Rc::new(move |s: &mut State| {
+                            if s.busy || !s.ready || s.island_dock.input.preedit().is_some() {
+                                return;
+                            }
                             let value = s.island_dock.input.text.trim().to_owned();
                             // An unchanged localized title must not become a permanent rename.
                             if value == title {
@@ -3913,7 +3968,6 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                             TextInput::new(&s.island_dock.input)
                                 .label(label)
                                 .width(None)
-                                .disabled(blocked)
                                 .on_edit(|s: &mut State| &mut s.island_dock.input)
                                 .on_submit(move |s: &mut State, _| enter(s))
                                 .plain()
@@ -3968,12 +4022,32 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
         ))
     });
     if super::popout::in_prompt(s) {
+        let mut contents = page.child(footer).w_full();
+        if matches!(
+            popup,
+            Popup::Bookmark {
+                menu: Menu::Rename,
+                ..
+            }
+        ) {
+            let zoom = crate::theme::zoom(s);
+            contents = contents.on_layout_tx(move |_: &mut State, [_, _, _, need], tx| {
+                if need > height + 1. {
+                    tx.resize_window_instant((width * zoom, need.ceil() * zoom));
+                }
+                tx.live_only();
+            });
+        }
         return Some(
             super::parts::bare_dialog_scroll(
                 k,
-                page.child(footer).w_full().h_full().scroll(ScrollSpec {
-                    stick_bottom: false,
-                }),
+                col()
+                    .w_full()
+                    .h_full()
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(contents.shrink_by(0.)),
             )
             .key("island-popup")
             .role("dialog")
@@ -4234,6 +4308,47 @@ mod tests {
         }
         minimize(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn compact_desktop_restores_the_last_front_pane_without_changing_phone_pages() {
+        let mut s = workbench();
+        measure(&s, 880., 700., 10., false);
+        show(&mut s, "two");
+        show(&mut s, BOT);
+        measure(&s, 600., 700., 10., true);
+        show(&mut s, "two");
+        let mut next = workbench();
+        next.island_dock.layout.columns = s.island_dock.layout.columns.clone();
+        let saved = json!(&s.island_dock.glance.saved);
+        next.island_dock.glance.restore(&saved);
+        measure(&next, 880., 700., 10., false);
+        assert_eq!(columns(&next), vec![vec![BOT]]);
+        measure(&next, 1280., 700., 10., false);
+        assert_eq!(columns(&next), vec![vec![BOT], vec!["two"]]);
+        measure(&next, 880., 700., 10., false);
+        show(&mut next, "two");
+        assert_eq!(columns(&next), vec![vec!["two"]]);
+    }
+
+    #[test]
+    fn a_bot_saved_widget_never_forces_the_side_panel_over_chat() {
+        let mut s = workbench();
+        s.islands[0]["bot_id"] = json!("a");
+        s.selected = Some("a".into());
+        s.chat_side = true;
+        measure(&s, 1024., 800., 10., false);
+        assert!(s.island_dock.space.get().beside > 0);
+        open_saved(&mut s, "one");
+        assert!(!is_shown(&s, "one"));
+        measure(&s, 1500., 800., 10., false);
+        super::super::market::sheet::press(&mut s);
+        open_saved(&mut s, "one");
+        assert!(s.stage.open.is_some());
+        assert!(!is_shown(&s, "one"));
+        super::super::stage::close(&mut s);
+        open_saved(&mut s, "one");
+        assert!(is_shown(&s, "one"));
     }
 
     #[test]
@@ -6203,6 +6318,64 @@ mod tests {
             origin: SendOrigin::Widget, bot, thread: None, snapshot, ..
         }) if bot == "author" && snapshot.payload()["content"] == genmubot_client_core::i18n::bundled_t("修改挂件「{0}」：{1}", &["日历", "put dates first"])));
         assert_eq!(rt.state.composer.text, "keep the chat draft");
+    }
+
+    #[test]
+    fn a_widget_dialog_takes_every_word_while_something_else_is_saved() {
+        for (keys, sends) in [
+            (&["island-add"][..], true),
+            (&["island-more-one", "island-ask"], true),
+            (&["island-more-one", "island-rename"], false),
+        ] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.bots = vec![json!({"id": "main", "name": "Main", "main": true})];
+            super::super::widget::fixture_load(&mut s, "one", "widget({})", json!({}));
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            for key in keys {
+                rt.settle_all();
+                rt.frame(0.0);
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+            }
+            let key = |rt: &mut Runtime<State>, key| {
+                rt.key(rune::KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(0.0);
+            };
+            let out = |rt: &Runtime<State>| {
+                rt.state.actions.iter().any(|action| match action {
+                    Action::Send { .. } => sends,
+                    Action::Scoped { action, .. } => {
+                        !sends && matches!(**action, Action::EditIsland { .. })
+                    }
+                    Action::EditIsland { .. } => !sends,
+                    _ => false,
+                })
+            };
+            assert!(rt.state.island_dock.input.focused, "{keys:?}");
+            rt.ime(rune::Ime::Commit("一".into()));
+            rt.frame(0.0);
+            rt.state.busy = true;
+            rt.frame(0.0);
+            key(&mut rt, rune::Key::Text(" ".into()));
+            rt.ime(rune::Ime::Commit("二".into()));
+            rt.frame(0.0);
+            // Return waits with the words in place.
+            key(&mut rt, rune::Key::Enter);
+            let words = rt.state.island_dock.input.text.clone();
+            assert!(words.ends_with("一 二"), "{keys:?}: {words}");
+            assert!(rt.state.island_dock.popup.is_some(), "{keys:?}");
+            assert!(!out(&rt), "{keys:?}");
+            rt.state.busy = false;
+            rt.frame(0.0);
+            key(&mut rt, rune::Key::Enter);
+            assert!(out(&rt), "{keys:?}");
+        }
     }
 
     #[test]

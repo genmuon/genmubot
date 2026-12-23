@@ -81,7 +81,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                         s.panel_cache.remove(PATH);
                     }
                 })
-                .build(k)
+                .build_beside_chat(s, k)
                 .key(format!("old-data-{i}"))
         },
     ));

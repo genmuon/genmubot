@@ -173,7 +173,7 @@ pub fn status(dark: bool, kind: Kind) -> Status {
         Kind::Danger => (
             CRIMSON_600,
             [CRIMSON_600, "#FFE4E1", "#6D1217"],
-            ["#F17870", "#4A0108", "#FFE4E1"],
+            ["#F6877F", "#4A0108", "#FFE4E1"],
         ),
         // sky 500; 700 100 800 | 300 900 100
         Kind::Info => (
@@ -868,6 +868,15 @@ impl Button {
 
     pub fn build(self, k: &Kit) -> El {
         self.build_with_corner(k, radius::PILL)
+    }
+
+    /// [`Self::build`] for a page beside the chat: a message being typed keeps the keyboard.
+    pub(crate) fn build_beside_chat(self, s: &crate::model::State, k: &Kit) -> El {
+        crate::view::conversation::goes_on_typing(s, self.build(k))
+    }
+
+    pub(crate) fn build_keeps_typing(self, k: &Kit) -> El {
+        crate::view::icon_key::keeps_typing(self.build(k), crate::view::quota::PHONE)
     }
 
     // Full-width option rows share the button behaviour, including keyboard focus.
@@ -2771,6 +2780,19 @@ mod tests {
                 .unwrap();
             assert!(contrast(thumb.border_color.unwrap_or(thumb.fill), track.fill) >= 3.);
             assert_eq!(thumb.border_color.is_some(), i < 2);
+        }
+    }
+
+    #[test]
+    fn sidebar_check_results_and_code_labels_meet_text_contrast() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            let panel = sheet_base(dark);
+            for color in [k.c.danger.fg, k.c.success.fg] {
+                assert!(contrast(color, panel) >= 4.5, "dark={dark}, {color:?}");
+            }
+            let well = mix_srgb(panel, k.c.text_base, 0.05);
+            assert!(contrast(k.c.text_weak, well) >= 4.5);
         }
     }
 

@@ -51,6 +51,64 @@ impl crate::hooks::ClientHooks for Admin {
 }
 
 #[test]
+fn team_catalog_refresh_and_late_replies_drop_only_the_replaced_accounts_draft() {
+    use crate::view::connector_widget::notion;
+    fn title(s: &State) -> &str {
+        &s.connector_widgets.notion.title.as_ref().unwrap().text
+    }
+    for (callback, same_label) in [(false, false), (true, false), (false, true)] {
+        let catalog = |account, status| {
+            let mut item = json!({"id":"notion","account":account,"status":status});
+            if same_label {
+                item["grant_id"] = json!(account);
+                item["account"] = json!("2 tools");
+            }
+            json!({"connectors":[item]})
+        };
+        let mut s = state("notion");
+        s.hooks = std::sync::Arc::new(Admin);
+        s.connections.team = true;
+        s.panel_cache
+            .insert(TEAM.into(), catalog("first", "connected"));
+        notion::create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("private draft"));
+        notion::create(&mut s, "team-notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("shared draft"));
+        notion::close(&mut s);
+
+        crate::controller::apply_panel(&mut s, TEAM.into(), Ok(catalog("first", "connected")));
+        notion::create(&mut s, "team-notion");
+        assert_eq!(title(&s), "shared draft");
+        notion::close(&mut s);
+
+        if callback {
+            let scope = Scope {
+                session: 7,
+                id: "notion".into(),
+                serial: 1,
+                kind: Kind::Disconnect,
+                team: true,
+            };
+            s.connections.pending = Some(scope.clone());
+            select(&mut s, None);
+            let reply = catalog("first", "disconnected")["connectors"][0].clone();
+            assert!(finish(
+                &mut s,
+                &scope,
+                Ok(Answer::Connector(reply)),
+                Instant::now()
+            ));
+        } else {
+            crate::controller::apply_panel(&mut s, TEAM.into(), Ok(catalog("second", "connected")));
+        }
+        notion::create(&mut s, "team-notion");
+        assert_eq!(title(&s), "", "callback={callback}");
+        notion::create(&mut s, "notion");
+        assert_eq!(title(&s), "private draft");
+    }
+}
+
+#[test]
 fn reconnect_stays_in_the_original_scope_and_preserves_an_open_editor() {
     let mut s = State {
         ready: true,

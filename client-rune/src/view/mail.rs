@@ -37,7 +37,7 @@ fn btn(
         .variant(ButtonVariant::Neutral)
         .disabled(disabled)
         .on_press(view.action(action))
-        .build(k)
+        .build_beside_chat(view, k)
         .key(key)
 }
 fn action_result(s: &mut State, result: Result<(), String>) {
@@ -310,6 +310,13 @@ pub(crate) fn card_done(s: &State) -> bool {
     let Some(id) = s.mail.card.as_deref() else {
         return true;
     };
+    if !s
+        .islands
+        .iter()
+        .any(|item| item["id"] == id && item["kind"] == "mail")
+    {
+        return true;
+    }
     let Some(ui) = s.mail.ui_for(id) else {
         return true;
     };
@@ -645,7 +652,7 @@ fn primary(
                 .child(text(words).font(style).color(color).max_lines(1))
         });
     }
-    button.build(k).key(key).grow(1.0)
+    button.build_beside_chat(view, k).key(key).grow(1.0)
 }
 
 /// TextLink, which a busy mailbox switches off.
@@ -659,6 +666,7 @@ fn text_link(
 ) -> El {
     let ink = k.c.text_accent;
     let link = super::link_capsule(k, key, &label, ink, None);
+    let link = super::conversation::goes_on_typing(view, link);
     if disabled {
         link.focusable(false)
             .disabled(true)
@@ -845,6 +853,7 @@ fn assistant(s: &mut State) {
             }
             s.mail.enqueue(MailAction::ReadAssistant(scope));
         } else {
+            s.mail.question_from_header = true;
             s.mail.confirmation = Some(Confirmation::MakeBot(scope));
         }
     }
@@ -867,6 +876,7 @@ pub(super) fn delete_mailbox(state: &mut State, id: &str) {
         if unknown {
             state.mail.enqueue(MailAction::ReadStatus(scope.clone()));
         }
+        state.mail.question_from_header = super::island_dock::menu_widget(state) == Some(id);
         state.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
     }
 }
@@ -1141,8 +1151,10 @@ fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El {
                     },
                 ))
                 // The server is not told: a sign-in nobody finishes expires there by itself.
-                .child(super::panels::quiet_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    ButtonVariant::Ghost,
                     "mail-microsoft-cancel",
                     "取消",
                     false,
@@ -1411,6 +1423,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let d = s.mail.compose().unwrap();
     let id = s.mail.current.clone().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    // The mailbox reads itself again now and then: the letter takes every word meanwhile.
+    let leaving = s.mail.draft_leaving;
     let mut body = body.gap(10.0).key(format!("mail-compose-{id}"));
     let account = s
         .mail
@@ -1442,14 +1456,14 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         );
     }
     let mut recipients = row().w_full().center_y().gap(8.0).child(
-        draft_input(s, k, &id, "to", "收件人", blocked)
+        draft_input(s, k, &id, "to", "收件人", leaving)
             .grow(1.0)
             .min_w(0.0),
     );
     if !d.show_cc {
         let cc = format!("mail-draft-cc-{id}");
         recipients = recipients.child(
-            text_link(s, "mail-show-cc", tr("抄送"), blocked, k, move |s, tx| {
+            text_link(s, "mail-show-cc", tr("抄送"), leaving, k, move |s, tx| {
                 if let Some(d) = s.mail.compose_mut() {
                     d.show_cc = true;
                     tx.focus_when_shown_in(cc.clone(), "input", false);
@@ -1466,7 +1480,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut rows = vec![field("收件人", recipients)];
     if d.show_cc {
         let mut cc = row().w_full().center_y().gap(8.0).child(
-            draft_input(s, k, &id, "cc", "抄送", blocked)
+            draft_input(s, k, &id, "cc", "抄送", leaving)
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -1476,7 +1490,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                 "mail-hide-cc",
                 "收起",
                 &super::icons::X,
-                blocked,
+                leaving,
                 k,
                 |s| {
                     if let Some(d) = s.mail.compose_mut()
@@ -1491,7 +1505,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     rows.push(field(
         "邮件主题",
-        draft_input(s, k, &id, "subject", "邮件主题", blocked),
+        draft_input(s, k, &id, "subject", "邮件主题", leaving),
     ));
     body = body.child(super::grouped(k, rows).key("mail-draft-envelope"));
     let edit_id = id.clone();
@@ -1518,7 +1532,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         clip.on_press(s.tx(pick_files))
     };
     let tools = if rich_text {
-        format_bar(s, k, &d.text, blocked)
+        format_bar(s, k, &d.text, leaving)
     } else {
         row().center_y()
     };
@@ -1560,7 +1574,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let mut document = crate::view::parts::Textarea::new(&d.text)
         .label(tr("正文"))
         .placeholder(tr("正文"))
-        .disabled(blocked || keep_formatting)
+        .disabled(leaving || keep_formatting)
         .on_edit(s.edit(move |s: &mut State| {
             if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
                 &mut d.text
@@ -1587,7 +1601,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             .child(note(format!("-- \n{signature}"), k).font(crate::theme::font(k, 12.0, 400.0)));
     }
     editor = editor.child(super::parts::scrollbar(k, document));
-    if d.text.focused && !blocked && !keep_formatting {
+    if d.text.focused && !leaving && !keep_formatting {
         let line = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.55));
         editor = editor.outline(1.0, 0.0, line);
     }
@@ -1911,7 +1925,7 @@ fn foot_row(
                     )
                     .child(words.a11y_hidden())
             })
-            .build(k)
+            .build_beside_chat(s, k)
             .key(key)
             .motion(motion)
             .clip_rounded(crate::theme::radius::PILL);
@@ -2253,7 +2267,7 @@ fn folder_tab(
     pick: impl Fn(&mut State) + 'static,
 ) -> El {
     let disabled = view.mail.busy || !view.ready || view.mail.session.is_none();
-    super::tabs::compact(
+    let tab = super::tabs::compact(
         k,
         &format!(
             "mail-folders-{}",
@@ -2264,7 +2278,8 @@ fn folder_tab(
         selected,
         disabled,
         view.action(pick),
-    )
+    );
+    super::conversation::goes_on_typing(view, tab)
 }
 
 fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
@@ -2360,7 +2375,6 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
     let input = TextInput::new(&b.search)
         .label(tr("搜索邮件"))
         .placeholder(tr("搜索邮件"))
-        .disabled(blocked)
         .on_edit(s.edit(move |s: &mut State| {
             &mut s
                 .mail
@@ -2488,8 +2502,10 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(super::panels::quiet_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    ButtonVariant::Ghost,
                     "mail-select-cancel",
                     "取消",
                     false,
@@ -2518,7 +2534,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                                 flagged: None,
                             });
                         }))
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("mail-mark-true"),
                 )
                 .child(btn(s, "mail-mark-false", "标为未读", none, k, |s| {
@@ -2793,6 +2809,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 s.docked,
                 s.ready,
                 s.mail.busy,
+                super::conversation::typing(s, super::quota::PHONE),
             ),
             (
                 b.revision,
@@ -2996,7 +3013,7 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
         let ink = crate::theme::control_line(k, k.c.text_muted.alpha(0.55));
         rune::icon(&super::icons::STAR_EDGE, 14.0).color(ink)
     };
-    let button = el()
+    let button = super::icon_key::keeps_typing(el(), super::quota::PHONE)
         .key(key)
         .size(24.0, 24.0)
         .center()
@@ -3005,11 +3022,11 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
         .role("button")
         .label(tip.clone())
         .help(tip)
-        .focusable(!blocked)
+        .focusable(true)
         .focus_halo(k, crate::theme::radius::SM)
         .child(glyph.a11y_hidden());
     if blocked {
-        button.disabled(true).opacity(0.45)
+        button.aria_disabled(true).opacity(0.45)
     } else {
         button.on_press(s.action(move |s: &mut State| {
             let ids = vec![id.clone()];
@@ -3154,6 +3171,7 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     .role("button")
     .label(label)
     .focusable(true)
+    .preserve_focus_on_press(super::conversation::typing(s, super::quota::PHONE))
     .focus_halo(k, crate::theme::radius::MD)
     .press_scale(0.985);
     let line = line
@@ -4096,17 +4114,21 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )))
 }
 
-fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {
-    let id = if state.mail.ui.confirmation.is_some() {
-        state.mail.current.clone()
+fn confirming_mailbox(state: &State) -> Option<&str> {
+    if state.mail.ui.confirmation.is_some() {
+        state.mail.current.as_deref()
     } else {
         state
             .mail
             .inactive_ui
             .iter()
             .find(|(_, ui)| ui.confirmation.is_some())
-            .map(|(id, _)| id.clone())
-    }?;
+            .map(|(id, _)| id.as_str())
+    }
+}
+
+fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {
+    let id = confirming_mailbox(state)?.to_owned();
     let settings = state.mail.ui_for(&id)?.settings_page;
     Some(View::new(state, Some(id), settings, fallback))
 }
@@ -4127,9 +4149,15 @@ pub(super) fn dismiss_confirm(state: &mut State) {
 
 /// Whether the open question is to delete a mailbox. It is asked in the workbench, as the dialogs
 /// of the rail are.
-pub(super) fn deleting(s: &State) -> bool {
-    confirmation(s, &MailUi::default())
-        .is_some_and(|view| matches!(view.mail.confirmation, Some(Confirmation::DeleteMailbox(_))))
+/// These two questions come from the widget, even when a letter is open elsewhere.
+pub(super) fn widget_question(s: &State) -> Option<(&str, bool)> {
+    let id = confirming_mailbox(s)?;
+    let ui = s.mail.ui_for(id)?;
+    match ui.confirmation {
+        Some(Confirmation::DeleteMailbox(_)) => Some((id, ui.question_from_header)),
+        Some(Confirmation::MakeBot(_)) if ui.question_from_header => Some((id, true)),
+        _ => None,
+    }
 }
 
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
@@ -4224,7 +4252,7 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
         );
     }
     let first_read = first_read(&s);
-    super::confirm_dialog::Confirm::body(
+    let mut layers = super::confirm_dialog::Confirm::body(
         (&title, body, &tr(action)),
         ("mail-confirm-cancel", "mail-confirm-accept"),
         (
@@ -4243,7 +4271,21 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             action_result(s, result);
         }),
         move |s: &mut State| close(s),
-    )
+    );
+    // Deleting the mailbox removes the trigger itself. The add key survives it.
+    if let Confirmation::DeleteMailbox(scope) = confirm
+        && super::popout::card_apart(state)
+        && let Some(sheet) = layers.pop()
+    {
+        let target =
+            if s.mail.question_from_header && super::island_dock::detached(state, &scope.island) {
+                super::island_dock::more_anchor(&scope.island)
+            } else {
+                "island-add".into()
+            };
+        layers.push(sheet.focus_return(target));
+    }
+    layers
 }
 
 fn chat_target(s: &State) -> Option<ChatTarget> {

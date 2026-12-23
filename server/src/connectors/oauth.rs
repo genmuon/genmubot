@@ -508,6 +508,11 @@ impl Hub {
                 return Ok(false);
             }
             token_fields(&mut e.fields, granted, token);
+            // A new Notion grant can represent another workspace with the same tools.
+            if vault == "notion" && expected.is_none() {
+                e.fields
+                    .insert("grant_id".into(), uuid::Uuid::new_v4().to_string());
+            }
             Ok(true)
         })?;
         if !kept {

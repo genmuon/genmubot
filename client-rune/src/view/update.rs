@@ -415,7 +415,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                         s.update_command = Some(command);
                     }
                 })
-                .build(k)
+                .build_beside_chat(s, k)
                 .key("desktop-update-action"),
         );
     }

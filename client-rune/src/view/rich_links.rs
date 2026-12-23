@@ -149,7 +149,7 @@ pub(crate) fn prompt(
         let url_to_copy = url.clone();
         let mark_id = copy_id.clone();
         actions = actions.child(
-            row()
+            super::icon_key::keeps_typing(row(), super::quota::PHONE)
                 .key(format!("{copy_key_prefix}-copy-link-{i}"))
                 .role("button")
                 .label(label.clone())

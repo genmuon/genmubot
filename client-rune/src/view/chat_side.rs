@@ -389,7 +389,15 @@ fn process_message(m: &Value) -> bool {
                 || !m.list("run_steps").is_empty())
 }
 
-pub(super) fn has_activity(s: &State) -> bool {
+pub(super) fn has_activity_or_bookmarks(s: &State, bot: &str) -> bool {
+    s.cached_bookmarks(bot).is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["entry_id"].as_i64().is_some_and(|id| id > 0))
+    }) || has_activity(s)
+}
+
+fn has_activity(s: &State) -> bool {
     !s.thinking.is_empty()
         || s.messages
             .iter()
@@ -667,7 +675,7 @@ fn named(
     name: String,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let e = row()
+    let e = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(format!("{} {name}", tr("打开")))
@@ -731,7 +739,7 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
     let fallback_entry = crate::model::message_entry_id(&s.messages[index]).unwrap_or(0);
     super::list_row::boxed(
         k,
-        row()
+        super::icon_key::keeps_typing(row(), super::quota::PHONE)
             .key(format!("chat-side-waiting-{i}"))
             .role("button")
             .label(what.clone())
@@ -803,6 +811,7 @@ fn jump_to_entry(
         tx.scroll_center_in_instant("chat-scroll", key);
     } else {
         s.follow_entry(hit, card);
+        super::conversation::type_next(s, tx);
     }
 }
 
@@ -813,8 +822,7 @@ pub(super) fn sync_bookmarks(s: &mut State) -> bool {
     let Some(bot_id) = s.selected.as_deref() else {
         return false;
     };
-    // One that is not listed yet may be a room, which has none.
-    if selected_bot(s).is_none_or(|b| b["members"].is_array()) {
+    if selected_bot(s).is_none() {
         return false;
     }
     let path = crate::model::bookmarks_path(bot_id);
@@ -870,7 +878,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
         let del_bot = bot_id.to_owned();
         let entry_btn = super::list_row::states(
             k,
-            row()
+            super::icon_key::keeps_typing(row(), super::quota::PHONE)
                 .key(format!("chat-side-bookmark-{entry_id}"))
                 .role("button")
                 .label(preview.clone())
@@ -950,7 +958,7 @@ pub(super) fn drawer_sections(s: &State, k: &Kit) -> [Option<El>; 2] {
             .child(section)
             .child(crate::theme::hairline(k))
     });
-    let held: Vec<_> = [activity(s, k), files_section(s, k)]
+    let held: Vec<_> = [activity(s, k), bookmarks_section(s, k), files_section(s, k)]
         .into_iter()
         .flatten()
         .collect();
@@ -1100,20 +1108,21 @@ fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: b
                 .child(extra)
                 .child(disclosure_chevron(k, open)),
         ),
-    )
-    .key(key.to_owned())
-    .role("button")
-    .label(title)
-    .expanded(open)
-    .focusable(true)
-    .px(6.0)
-    .radius(crate::theme::radius::XS)
-    .hover(crate::theme::hover_fill(k))
-    .focus_halo(k, crate::theme::radius::XS)
-    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-        s.toggle_edit_flag(&folded);
-        tx.instant();
-    });
+    );
+    let head = super::icon_key::keeps_typing(head, super::quota::PHONE)
+        .key(key.to_owned())
+        .role("button")
+        .label(title)
+        .expanded(open)
+        .focusable(true)
+        .px(6.0)
+        .radius(crate::theme::radius::XS)
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::XS)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.toggle_edit_flag(&folded);
+            tx.instant();
+        });
     (head, open)
 }
 
@@ -1196,6 +1205,27 @@ fn context_stacked_bar(
     bar
 }
 
+fn context_totals(k: &Kit, headline: String, amount: Option<String>) -> El {
+    row()
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(headline)
+                .font(font(k, 15.0, 600.0))
+                .color(k.c.text_base)
+                .min_w(0.0),
+        )
+        .children(amount.map(|amount| {
+            text(amount)
+                .font(crate::theme::tnum(font(k, 13.0, 400.0)))
+                .color(k.c.text_weak)
+                .max_lines(1)
+        }))
+}
+
 /// The Context tab, showing multi-segment token usage, per-category breakdown, expandable
 /// tool/skill/memory disclosures, and in-place compaction controls.
 fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter) -> El {
@@ -1271,7 +1301,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .max_lines(1),
             )
             .children(meter.max_tokens.map(|max| {
-                row().w(44.0).justify_end().child(
+                row().min_w(44.0).justify_end().child(
                     text(format_context_pct(tokens, max))
                         .font(crate::theme::tnum(font(k, 12.0, 400.0)))
                         .color(k.c.text_muted)
@@ -1307,7 +1337,8 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
             let toggle_key = format!("chat-side-context-open-{section_id}");
             let open = s.edits.contains_key(&toggle_key);
             list = list.child(
-                head.key(format!("chat-side-context-section-{section_id}"))
+                super::icon_key::keeps_typing(head, super::quota::PHONE)
+                    .key(format!("chat-side-context-section-{section_id}"))
                     .role("button")
                     .label(format!(
                         "{title}, {}, {}",
@@ -1426,6 +1457,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     })
     .build(k)
     .key("chat-side-context-handoff");
+    let summarize = super::icon_key::keeps_typing(summarize, super::quota::PHONE);
 
     let remaining_label = meter.free_tokens.and_then(|free| {
         let (label, color) = match meter.tone() {
@@ -1500,24 +1532,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
         .min_w(0.0)
         .gap(10.0)
         .pt(4.0)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(headline)
-                        .font(font(k, 15.0, 600.0))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .children(amount.map(|amount| {
-                    text(amount)
-                        .font(crate::theme::tnum(font(k, 13.0, 400.0)))
-                        .color(k.c.text_weak)
-                        .max_lines(1)
-                })),
-        )
+        .child(context_totals(k, headline, amount))
         .children(
             meter
                 .max_tokens
@@ -1676,6 +1691,7 @@ fn changes_body(s: &State, k: &Kit) -> El {
 
 fn tab_keys(
     k: &Kit,
+    typing: bool,
     active: crate::model::ChatSideTab,
     can_context: bool,
     show_dev_tabs: bool,
@@ -1696,6 +1712,8 @@ fn tab_keys(
             false,
             move |s| open_tab(s, tab),
         )
+        // Only the message box keeps the keyboard: a tab's own field leaves with its tab.
+        .preserve_focus_on_press(typing)
     };
     super::tabs::choices(k, STRIP, "工作台")
         .mr(BODY_PAD)
@@ -1927,6 +1945,11 @@ pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
     col()
         .key("chat-side")
         .min_h(0.0)
+        // A press in the heading or a gap belongs to the drawer, not its backdrop.
+        .on_press(|_: &mut State| {})
+        .role("group")
+        .focusable(false)
+        .preserve_focus_on_press(true)
         .child(header)
         .child(list.shrink().min_h(0.0))
 }
@@ -1982,6 +2005,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .children(show_tabs.then(|| {
             tab_keys(
                 k,
+                super::conversation::typing(s, super::quota::PHONE),
                 active_tab,
                 meter.is_some(),
                 show_dev_tabs,
@@ -1994,6 +2018,8 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     let zoom = crate::theme::zoom(s);
     let mut inner = col()
         .key("chat-side")
+        // Not to Send, where the focus stops next in a window made too narrow for the panel.
+        .focus_return("chat-side-toggle")
         .instant_changes()
         .role("complementary")
         .label(tr("这段对话"))
@@ -2063,7 +2089,9 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     };
     inner = inner.on_layout(|s: &mut State, [.., h]| s.chat_side_drawn = h);
     if crate::capabilities::chat_side_resizable(s) {
-        inner = inner.children(grips(s, k, room, zoom));
+        let typing = super::conversation::typing(s, super::quota::PHONE);
+        inner = inner
+            .children(grips(s, k, room, zoom).map(|grip| grip.preserve_focus_on_press(typing)));
     }
     crate::theme::surface(inner, s, k, 18)
 }
@@ -2421,6 +2449,45 @@ mod tests {
     }
 
     #[test]
+    fn large_russian_context_totals_fit_without_cutting_the_count() {
+        use rune::{Env, Runtime};
+        for width in [252.0, 460.0] {
+            let mut rt = Runtime::new(
+                State {
+                    font_size: 18.0,
+                    ..State::default()
+                },
+                |s, _| {
+                    context_totals(
+                        &crate::theme::with_system_unscaled(s, false),
+                        "Использовано 100%".into(),
+                        Some("126k / 200k".into()),
+                    )
+                },
+                (width, 100.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let bounds = |text: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(text))
+                    .unwrap()
+                    .rect
+            };
+            let [x, y, w, h] = bounds("Использовано 100%");
+            let [left, top, count, _] = bounds("126k / 200k");
+            assert!(left + count <= width + 0.5);
+            if width < 300.0 {
+                assert!(top >= y + h - 0.5, "narrow: {top} vs {y} + {h}");
+            } else {
+                assert!(left >= x + w && top < y + h);
+            }
+        }
+    }
+
+    #[test]
     fn context_tab_renders_breakdown_disclosures_title_and_footer_hints() {
         use rune::{Env, Runtime};
         let mut s = State {
@@ -2593,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_skip_rooms_and_do_not_loop_on_failed_reads_until_view_changes() {
+    fn bookmarks_include_rooms_and_do_not_loop_on_failed_reads_until_view_changes() {
         let mut room_state = State {
             ready: true,
             backend_session: Some(1),
@@ -2602,9 +2669,17 @@ mod tests {
             chat_side: true,
             ..State::default()
         };
+        assert!(sync_bookmarks(&mut room_state));
         assert!(!sync_bookmarks(&mut room_state));
         assert!(!recent::sync(&mut room_state));
-        assert!(room_state.actions.is_empty());
+        assert_eq!(room_state.actions.len(), 1);
+        let path = crate::model::bookmarks_path("room-1");
+        crate::controller::apply_panel(
+            &mut room_state,
+            path,
+            Ok(json!({"bookmarks":[{"entry_id":42,"preview":"Follow up"}]})),
+        );
+        assert!(bookmarks_section(&room_state, &crate::theme::kit(false)).is_some());
 
         let mut bot_state = State {
             ready: true,

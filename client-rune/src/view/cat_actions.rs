@@ -317,7 +317,7 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
         } else {
             crate::theme::radius::PILL
         };
-        let pill = row()
+        let pill = super::conversation::goes_on_typing(s, row())
             .key(format!("cat-action-{segment_index}-{i}"))
             .role("button")
             .label(label.clone())

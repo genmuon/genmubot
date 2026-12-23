@@ -17,13 +17,16 @@ const MAX_HANDOFF_QUOTE_BYTES: usize = 4000;
 #[derive(Default)]
 pub(crate) struct Card {
     /// The widget it came from, `notion` or `team-notion`, whose connector reads and writes it.
-    kind: &'static str,
+    pub(super) kind: &'static str,
+    grant_id: Option<String>,
     /// The page open, by its address; none for a new one.
     url: Option<String>,
     /// The page's title while creating a new page or editing an existing one.
     pub(crate) title: Option<TextEdit>,
     /// The existing page's title when editing began, to detect title changes.
     original_title: Option<String>,
+    /// Its text as Notion had it then.
+    original: String,
     /// Optional parent page ID/URL when creating a new page.
     parent_id: Option<String>,
     /// The page being edited, block by block.
@@ -38,6 +41,15 @@ pub(crate) struct Card {
 }
 
 impl Card {
+    /// Something was typed here that Notion does not have.
+    fn unsaved(&self) -> bool {
+        let title = self.title.as_ref().map_or("", |title| &title.text);
+        self.editing.as_deref().is_some_and(|blocks| {
+            title != self.original_title.as_deref().unwrap_or_default()
+                || blocks::markdown(blocks).trim_end() != self.original.trim_end()
+        })
+    }
+
     pub(super) fn has_active_preedit(&self) -> bool {
         self.title.as_ref().is_some_and(|t| t.preedit().is_some())
             || self.spare.preedit().is_some()
@@ -83,29 +95,73 @@ fn own(s: &State, id: &str) -> Option<&'static str> {
         .filter(|kind| super::app(kind) == "notion")
 }
 
+/// Takes the card away and keeps it if something typed in it was not saved.
+fn put_away(s: &mut State) {
+    let mut card = std::mem::take(&mut s.connector_widgets.notion);
+    if card.unsaved() {
+        card.deleting = false;
+        s.connector_widgets.notion_drafts.push(card);
+    }
+}
+
+pub(super) fn grant<'a>(s: &'a State, kind: &str) -> Option<&'a str> {
+    match &s.connector_widgets.notion_grants[slot(kind)] {
+        Some(grant) => grant.as_deref(),
+        None => connector(s, kind)?["grant_id"].as_str(),
+    }
+}
+
+/// Another administrator can reconnect the team widget without opening our settings.
+pub(super) fn observe(s: &mut State, index: usize, next: Option<&str>) {
+    let kind = ["notion", "team-notion"][index];
+    if grant(s, kind) != next {
+        forget_drafts(s, kind);
+    }
+    s.connector_widgets.notion_grants[index] = Some(next.map(str::to_owned));
+}
+
+/// The card put away with words for this page, or for a new one.
+fn kept(s: &mut State, kind: &str, url: Option<&str>) -> Option<Card> {
+    let saving = writing(s);
+    let drafts = &s.connector_widgets.notion_drafts;
+    let current = grant(s, kind);
+    // A new page on its way to Notion is not begun a second time.
+    let i = drafts.iter().position(|card| {
+        card.kind == kind
+            && card.grant_id.as_deref() == current
+            && card.url.as_deref() == url
+            && !(saving && card.sent && url.is_none())
+    })?;
+    Some(s.connector_widgets.notion_drafts.remove(i))
+}
+
 /// A row of the Notion widget was pressed: its page opens here. Any other row answers false.
 pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
     let Some(kind) = own(s, id).filter(|_| url.starts_with("https://")) else {
         return false;
     };
     s.panel_cache.remove(&path(kind, url));
-    s.connector_widgets.notion = Card {
+    put_away(s);
+    s.connector_widgets.notion = kept(s, kind, Some(url)).unwrap_or_else(|| Card {
         kind,
+        grant_id: grant(s, kind).map(str::to_owned),
         url: Some(url.to_owned()),
         ..Card::default()
-    };
+    });
     crate::view::popout::show(s, CARD);
     super::read(s);
     true
 }
 
 pub(crate) fn create(s: &mut State, kind: &'static str) {
-    s.connector_widgets.notion = Card {
+    put_away(s);
+    s.connector_widgets.notion = kept(s, kind, None).unwrap_or_else(|| Card {
         kind,
+        grant_id: grant(s, kind).map(str::to_owned),
         title: Some(TextEdit::new("")),
         editing: Some(vec![paragraph("")]),
         ..Card::default()
-    };
+    });
     crate::view::popout::show(s, CARD);
 }
 
@@ -118,7 +174,7 @@ pub(crate) fn close(s: &mut State) {
     if writing(s) {
         return;
     }
-    s.connector_widgets.notion = Card::default();
+    put_away(s);
     if s.panel.as_deref() == Some(CARD) {
         s.panel = None;
     }
@@ -141,6 +197,7 @@ pub(crate) fn edit(s: &mut State) {
     let card = &mut s.connector_widgets.notion;
     card.title = Some(TextEdit::new(&current_title));
     card.original_title = Some(current_title);
+    card.original = content;
     card.editing = Some(blocks);
     card.error = None;
 }
@@ -319,17 +376,27 @@ fn add_paragraph(s: &mut State) {
 
 fn cancel(s: &mut State) {
     let card = &mut s.connector_widgets.notion;
+    card.editing = None;
     if card.url.is_none() {
         return close(s);
     }
-    card.editing = None;
     card.title = None;
     card.original_title = None;
     card.error = None;
 }
 
-fn send(s: &mut State, path: &str, body: Value) {
+fn send(s: &mut State, path: &str, mut body: Value) {
+    if !s.ready || writing(s) {
+        return;
+    }
+    // Only one is out at a time: an answer that never came is not this one's.
+    for card in &mut s.connector_widgets.notion_drafts {
+        card.sent = false;
+    }
     let card = &mut s.connector_widgets.notion;
+    if let Some(grant) = &card.grant_id {
+        body["grant_id"] = json!(grant);
+    }
     card.sent = true;
     card.error = None;
     let path = super::at(card.kind, path);
@@ -433,10 +500,24 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let (slot, path) = super::route(path);
     let widget = ["notion", "team-notion"][slot];
     let card = &mut s.connector_widgets.notion;
-    // Closed, or another page opened, since: only the widget hears of it.
-    if !card.sent {
-        if reply.is_ok() {
-            super::refresh(s, widget);
+    // Another page was opened since: the widget hears of it, and a card kept for its words lets
+    // them go when they are saved.
+    if !card.sent || card.kind != widget {
+        let drafts = &mut s.connector_widgets.notion_drafts;
+        match reply {
+            Ok(_) => {
+                drafts.retain(|card| !card.sent || card.kind != widget);
+                super::refresh(s, widget);
+            }
+            Err(error) => {
+                if let Some(card) = drafts
+                    .iter_mut()
+                    .find(|card| card.sent && card.kind == widget)
+                {
+                    card.sent = false;
+                    card.error = Some(error);
+                }
+            }
         }
         return;
     }
@@ -458,11 +539,15 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
             Some(url) => {
                 *card = Card {
                     kind: card.kind,
+                    grant_id: card.grant_id.take(),
                     url: Some(url.to_owned()),
                     ..Card::default()
                 }
             }
-            None => close(s),
+            None => {
+                card.editing = None;
+                close(s)
+            }
         }
     } else {
         card.editing = None;
@@ -590,7 +675,7 @@ fn writer(s: &State, k: &Kit) -> El {
                     .label(tr("标题"))
                     .placeholder(tr("标题"))
                     .width(None)
-                    .disabled(blocked)
+                    .disabled(writing(s))
                     .on_edit(|s: &mut State| {
                         let card = &mut s.connector_widgets.notion;
                         card.title.get_or_insert_default()
@@ -857,6 +942,13 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     if let Some(error) = &card.error {
         content = content.child(notice::danger(k, error));
     }
+    // Words kept from before: a save replaces the whole page.
+    if !viewing && page.is_some_and(|page| page["content"] != card.original) {
+        content = content.child(
+            notice::caution(k, tr("这个页面在 Notion 里又改过，保存会覆盖那些改动。"))
+                .key("notion-changed-since"),
+        );
+    }
     if viewing
         && let Some(page) = page
         && page["editable"] != true
@@ -912,6 +1004,137 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_widget_refresh_alone_retires_the_previous_workspaces_drafts() {
+        let refresh = |s: &mut State, kind: &str, grant: Option<&str>| {
+            let list = notion_path(s, kind);
+            s.connector_widgets.reading.insert(list.clone());
+            answer(s, list, Ok(json!({"sections":[],"grant_id":grant})));
+        };
+        for kind in ["notion", "team-notion"] {
+            for original in [None, Some("first")] {
+                let mut s = State {
+                    ready: true,
+                    ..State::default()
+                };
+                refresh(&mut s, kind, original);
+                create(&mut s, kind);
+                s.connector_widgets.notion.title = Some(TextEdit::new("old draft"));
+                close(&mut s);
+                refresh(&mut s, kind, original);
+                create(&mut s, kind);
+                assert_eq!(
+                    s.connector_widgets.notion.title.as_ref().unwrap().text,
+                    "old draft"
+                );
+                close(&mut s);
+                refresh(&mut s, kind, Some("second"));
+                create(&mut s, kind);
+                assert_eq!(s.connector_widgets.notion.title.as_ref().unwrap().text, "");
+                s.connector_widgets.notion.title = Some(TextEdit::new("new draft"));
+                save(&mut s);
+                assert!(s.actions.iter().any(|a| matches!(a,
+                    Action::ConnectorWrite(path, body)
+                        if *path == at(kind,PAGE) && body["grant_id"] == "second" && body["title"] == "new draft"
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_notion_save_only_updates_its_original_draft() {
+        for (reply, changed, expected) in [
+            (Err("offline".to_owned()), false, "pending"),
+            (Ok(json!({"error":"offline"})), false, "pending"),
+            (Err("offline".to_owned()), true, ""),
+            (Ok(json!({"url":"https://notion.so/saved"})), false, ""),
+        ] {
+            let mut s = State {
+                ready: true,
+                islands: vec![json!({"id":"mine","kind":"notion"})],
+                ..State::default()
+            };
+            create(&mut s, "notion");
+            s.connector_widgets.notion.title = Some(TextEdit::new("pending"));
+            save(&mut s);
+            if changed {
+                super::super::forget_drafts(&mut s, "notion");
+            }
+            let other = "https://notion.so/another";
+            assert!(open(&mut s, "mine", other));
+            super::super::answer(&mut s, PAGE.into(), reply);
+            assert_eq!(link(&s).as_deref(), Some(other));
+            assert!(s.connector_widgets.notion.error.is_none());
+            create(&mut s, "notion");
+            let draft = &s.connector_widgets.notion;
+            assert_eq!(draft.title.as_ref().unwrap().text, expected);
+            assert_eq!(draft.error.is_some(), !expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_offline_notion_title_still_accepts_spaces() {
+        let mut s = State {
+            ready: true,
+            ..State::default()
+        };
+        create(&mut s, "notion");
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| card(s, &crate::theme::kit(false)),
+            (680., 520.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        let (x, y) = rt.find("notion-title").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        rt.ime(rune::Ime::Commit("draft".into()));
+        rt.frame(0.);
+        rt.update(|s, _| s.ready = false);
+        rt.frame(0.);
+        rt.ime(rune::Ime::Commit(" title".into()));
+        rt.frame(0.);
+        assert_eq!(
+            rt.state
+                .connector_widgets
+                .notion
+                .title
+                .as_ref()
+                .unwrap()
+                .text,
+            "draft title"
+        );
+    }
+
+    #[test]
+    fn notion_drafts_return_only_to_the_same_page_and_scope() {
+        let mut s = State::default();
+        let title = |s: &State| {
+            s.connector_widgets
+                .notion
+                .title
+                .as_ref()
+                .unwrap()
+                .text
+                .clone()
+        };
+        s.islands = vec![json!({"id":"private","kind":"notion"})];
+        create(&mut s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("pending"));
+        close(&mut s);
+        create(&mut s, "team-notion");
+        assert!(title(&s).is_empty());
+        assert!(open(&mut s, "private", "https://notion.so/second"));
+        assert!(s.connector_widgets.notion.title.is_none());
+        create(&mut s, "notion");
+        assert_eq!(title(&s), "pending");
+        cancel(&mut s);
+        create(&mut s, "notion");
+        assert!(title(&s).is_empty());
+    }
 
     #[test]
     fn notions_own_markup_gives_way_to_its_words() {

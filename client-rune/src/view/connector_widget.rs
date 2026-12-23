@@ -138,7 +138,7 @@ pub(crate) struct WidgetState {
     repo_names: [std::cell::RefCell<Option<RepoNames>>; 2],
     /// Live filter inside the GitHub repository picker menu.
     pub(super) repo_query: rune::TextEdit,
-    /// The kind just asked for, shown once its widget is in the list.
+    /// A successful addition, shown once its widget is in the list.
     pub(crate) adding: Option<String>,
     /// The PR whose card is open.
     pub(crate) pull: Option<pull::Pull>,
@@ -157,6 +157,13 @@ pub(crate) struct WidgetState {
     pub(crate) calendar_card: calendar::Card,
     /// The Notion page whose card is open.
     pub(crate) notion: notion::Card,
+    /// Cards put away with words in them that were not sent. Opening the same pull request, page
+    /// or new form again brings them back.
+    pull_drafts: Vec<pull::Draft>,
+    calendar_drafts: Vec<calendar::Card>,
+    notion_drafts: Vec<notion::Card>,
+    /// None until the first reply. Older connections have no grant ID.
+    notion_grants: [Option<Option<String>>; 2],
     /// Cards folded shut, by widget and card (`fold` in [`folding`]).
     folded: HashSet<String>,
     /// Per-app (`[github, calendar, notion]`) and per-scope (`[personal, team]`) poll tracking.
@@ -373,7 +380,6 @@ fn connector<'a>(s: &'a State, kind: &str) -> Option<&'a Value> {
 
 pub(super) fn add(s: &mut State, kind: &str) {
     if s.ready && !s.busy && addable(s, kind) {
-        s.connector_widgets.adding = Some(kind.to_owned());
         s.dispatch(Action::CreateConnectorIsland(kind.to_owned()));
     }
 }
@@ -648,10 +654,18 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         return;
     }
     let (reply, error_status): (Result<Value, String>, Option<u64>) = match reply {
-        Ok(value) if value["_connector_error"] == true => (
-            Err(value["error"].as_str().unwrap_or("").to_owned()),
-            value["status"].as_u64(),
-        ),
+        Ok(value)
+            if value["_connector_error"] == true
+                || (value["error"]
+                    .as_str()
+                    .is_some_and(|msg| !msg.trim().is_empty())
+                    && (notion::writes(&path) || calendar::writes(&path))) =>
+        {
+            (
+                Err(value["error"].as_str().unwrap_or("").to_owned()),
+                value["status"].as_u64(),
+            )
+        }
         other => (other, None),
     };
     if is_dev_overview {
@@ -709,6 +723,9 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         return;
     }
+    if is_ok && base.starts_with(NOTION) {
+        notion::observe(s, slot, value["grant_id"].as_str());
+    }
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
     }
@@ -729,10 +746,19 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
     }
     if cache_path == TEAM_FEED {
-        if s.connector_widgets.pull.as_ref().is_some_and(|card| {
-            card.kind == "team-github" && !team_project_visible(&value, &card.repo)
-        }) {
-            close_team_pull(s);
+        if value["projects"].is_array() || matches!(error_status, Some(401 | 403)) {
+            retain_team_pulls(s, |repo| team_project_visible(&value, repo));
+        } else if s
+            .connector_widgets
+            .pull
+            .as_ref()
+            .is_some_and(|card| card.kind == "team-github")
+        {
+            // A failed refresh hides private data, but cannot establish which grant changed.
+            dismiss_card_menu(s, pull::CARD);
+            if s.panel.as_deref() == Some(pull::CARD) {
+                pull::close(s);
+            }
         }
         // Only a detail opened from the current feed can be shown or fetched again.
         let keep: HashSet<String> = pull::reading(s).into_iter().collect();
@@ -768,34 +794,135 @@ fn discard_paths(s: &mut State, matches: impl Fn(&str) -> bool) {
     );
 }
 
-fn close_team_pull(s: &mut State) {
-    if s.connector_widgets
-        .pull
-        .as_ref()
-        .is_some_and(|card| card.kind == "team-github")
-    {
-        if super::context_menu::shows(s, pull::CARD) {
-            if s.panel.as_deref() == Some(super::context_menu::PANEL) {
-                super::context_menu::close(s);
+fn retain_team_pulls(s: &mut State, allowed: impl Fn(&str) -> bool) {
+    let keep = |card: &pull::Pull| card.kind != "team-github" || allowed(&card.repo);
+    let w = &mut s.connector_widgets;
+    w.pull_drafts.retain(|(card, _)| keep(card));
+    if w.pull.as_ref().is_some_and(|card| !keep(card)) {
+        forget_panel(s, pull::CARD);
+    }
+}
+
+fn forget_drafts(s: &mut State, kind: &str) {
+    let w = &mut s.connector_widgets;
+    let panel = match app(kind) {
+        "github" => {
+            w.pull_drafts.retain(|(card, _)| card.kind != kind);
+            if w.pull.as_ref().is_none_or(|card| card.kind != kind) {
+                return;
             }
-            s.text_menu = None;
-            pull::close(s);
-        } else {
-            s.connector_widgets.pull = None;
+            pull::CARD
+        }
+        "notion" => {
+            let scope = slot(kind);
+            w.notion_drafts.retain(|card| card.kind != kind);
+            w.notion_grants[scope] = None;
+            w.query[scope] = Default::default();
+            w.searched[scope] = None;
+            discard_paths(s, |path| {
+                let (index, base) = route(path);
+                index == scope && base.starts_with(NOTION)
+            });
+            if s.connector_widgets.notion.kind != kind {
+                return;
+            }
+            s.connector_widgets.notion = Default::default();
+            notion::CARD
+        }
+        "calendar" => {
+            w.calendar_drafts.retain(|card| card.kind != kind);
+            if w.calendar_card.kind != kind {
+                return;
+            }
+            w.calendar_card = Default::default();
+            calendar::CARD
+        }
+        _ => return,
+    };
+    forget_panel(s, panel);
+}
+
+fn forget_panel(s: &mut State, panel: &str) {
+    dismiss_card_menu(s, panel);
+    if panel == pull::CARD {
+        pull::forget(s);
+    } else if s.panel.as_deref() == Some(panel) {
+        s.panel = None;
+    }
+}
+
+fn dismiss_card_menu(s: &mut State, panel: &str) {
+    if super::context_menu::shows(s, panel) {
+        if s.panel.as_deref() == Some(super::context_menu::PANEL) {
+            super::context_menu::close(s);
+        }
+        s.text_menu = None;
+    }
+}
+
+pub(super) fn account_changed(s: &mut State, team_scope: bool, id: &str, next: Option<&Value>) {
+    if let Some((kind, _, _)) = KINDS
+        .into_iter()
+        .find(|(k, _, _)| team(k) == team_scope && app(k) == id)
+        && let Some(old) = connector(s, kind)
+        && next.is_none_or(|new| {
+            // Notion displays a tool count, which can change without a new sign-in.
+            let replaced = if id == "notion"
+                && (!new["grant_id"].is_null() || notion::grant(s, kind).is_some())
+            {
+                new["grant_id"].as_str() != notion::grant(s, kind)
+            } else {
+                new["account"] != old["account"]
+            };
+            replaced || new["status"] == "disconnected" && old["status"] != "disconnected"
+        })
+    {
+        forget_drafts(s, kind);
+    }
+}
+
+pub(crate) fn catalog_changed(s: &mut State, shared: bool, catalog: &Value) {
+    let Some(rows) = catalog["connectors"].as_array() else {
+        return;
+    };
+    for (kind, _, _) in KINDS {
+        if team(kind) == shared {
+            let id = app(kind);
+            account_changed(s, shared, id, rows.iter().find(|row| row["id"] == id));
+        }
+    }
+}
+
+pub(crate) fn changed_accounts(s: &mut State, boot: &Value, team_changed: bool) {
+    catalog_changed(s, false, boot);
+    if team_changed {
+        for (kind, _, _) in KINDS {
+            if team(kind) {
+                forget_drafts(s, kind);
+            }
         }
     }
 }
 
 /// The same list arrives from normal polling and after a mailbox operation.
 pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
-    let team_item = |items: &[Value]| {
+    fn access<'a>(items: &'a [Value], kind: &str) -> Option<(&'a Value, bool)> {
         items
             .iter()
-            .find(|item| item["kind"] == "team-github")
-            .map(|item| (item["id"].clone(), read_only(item)))
-    };
-    if team_item(&s.islands) != team_item(&islands) {
-        close_team_pull(s);
+            .find(|item| item["kind"] == kind)
+            .map(|item| (&item["id"], read_only(item)))
+    }
+    for (kind, _, _) in KINDS {
+        let previous = access(&s.islands, kind);
+        if previous == access(&islands, kind) {
+            continue;
+        }
+        if previous.is_some() {
+            forget_drafts(s, kind);
+        }
+        if kind != "team-github" {
+            continue;
+        }
         s.connector_widgets.pr_cards[slot("team-github")].take();
         s.connector_widgets.repo_names[slot("team-github")].take();
         super::popout::end_menu(s, TEAM_MENU);
@@ -813,7 +940,14 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
     }
     match reply {
         Ok(settings) => {
-            close_team_pull(s);
+            if let Some(repos) = settings["repos"].as_array() {
+                retain_team_pulls(s, |repo| {
+                    repos
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|name| name.eq_ignore_ascii_case(repo))
+                });
+            }
             discard_paths(s, |path| {
                 path == TEAM_FEED
                     || path == TEAM_SETTINGS
@@ -1225,11 +1359,25 @@ fn needs_reauth(value: &Value) -> bool {
     }
 }
 
+fn retry_button(s: &State, k: &Kit, key: &str, kind: &'static str) -> El {
+    super::panels::beside_chat(
+        s,
+        k,
+        rune_kit::ButtonVariant::Neutral,
+        &format!("{key}-{kind}"),
+        "重试",
+        !s.ready,
+        move |s| manual_refresh(s, kind),
+    )
+}
+
 fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Option<El> {
     use super::panels::connections;
     (needs_reauth(value) && connections::can_reconnect(s, team(kind))).then(|| {
-        super::panels::small_primary(
+        super::panels::beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Submit,
             &format!("connector-reconnect-{kind}"),
             "重新连接",
             !s.ready || s.busy,
@@ -1244,15 +1392,12 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
         None => Err(Box::new(super::loading(k).key("connector-reading"))),
         Some(value) => match value["error"].as_str() {
             Some(error) => {
-                let mut actions = row().w_full().gap(6.0).center_y().flex_wrap().child(
-                    super::panels::small_action(
-                        k,
-                        &format!("connector-retry-{kind}"),
-                        "重试",
-                        !s.ready,
-                        move |s| manual_refresh(s, kind),
-                    ),
-                );
+                let mut actions = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(retry_button(s, k, "connector-retry", kind));
                 if let Some(action) = reconnect_button(s, k, value, kind) {
                     actions = actions.child(action);
                 }
@@ -1300,13 +1445,7 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(super::panels::small_action(
-                k,
-                &format!("connector-stale-retry-{kind}"),
-                "重试",
-                !s.ready,
-                move |s| manual_refresh(s, kind),
-            ))
+            .child(retry_button(s, k, "connector-stale-retry", kind))
             .children(reconnect_button(s, k, error, kind)),
     )
 }
@@ -1817,7 +1956,7 @@ fn choose_repos(s: &State, k: &Kit, kind: &'static str) -> El {
         .variant(rune_kit::ButtonVariant::Neutral)
         .disabled(!s.ready)
         .on_press(move |s: &mut State| open_menu(s, kind))
-        .build(k)
+        .build_beside_chat(s, k)
         .key("choose-repositories")
         .help(tr("选择要关注的 GitHub 仓库"))
         .w_full()
@@ -1932,7 +2071,7 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
 
     // Inset the 4pt highlights by 4pt inside the 8pt card. The folded card stays 40pt tall.
     let (folded, flip) = folding(s, id, "bot-status");
-    let header = row()
+    let header = conversation::goes_on_typing(s, row())
         .key(format!("dev-overview-fold{tail}"))
         .role("button")
         .label(tr("Bot 状态"))
@@ -2054,8 +2193,9 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                     .max_lines(1)
                     .truncate(),
             );
-        bot_btn = bot_btn.on_press(move |s: &mut State| {
+        bot_btn = bot_btn.on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.select_bot_and_thread(&jump_id, jump_thread.as_deref());
+            conversation::type_next(s, tx);
             if detached {
                 crate::desktop::return_to_window();
             }
@@ -2126,7 +2266,9 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
             "清除搜索",
             false,
             move |s| {
+                let focused = s.connector_widgets.pr_query[idx].focused;
                 s.connector_widgets.pr_query[idx] = rune::TextEdit::new("");
+                s.connector_widgets.pr_query[idx].focused = focused;
             },
         ))
     };
@@ -2275,13 +2417,11 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Opti
         if count == 0 {
             return (
                 None,
-                page.child(row().w_full().child(super::panels::small_action(
-                    k,
-                    &format!("connector-retry-{kind}"),
-                    "重试",
-                    !s.ready,
-                    move |s| manual_refresh(s, kind),
-                ))),
+                page.child(
+                    row()
+                        .w_full()
+                        .child(retry_button(s, k, "connector-retry", kind)),
+                ),
             );
         }
     }
@@ -2750,7 +2890,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
                 s.connector_widgets.calendar_week[idx] = 0;
                 read(s);
             })
-            .build(k)
+            .build_beside_chat(s, k)
             .key(format!("calendar-today{tail}"))
             .help(tr("回到今天"))
             .grow(1.0)
@@ -2950,7 +3090,9 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             "清除搜索",
             false,
             move |s| {
+                let focused = s.connector_widgets.query[slot].focused;
                 s.connector_widgets.query[slot] = rune::TextEdit::new("");
+                s.connector_widgets.query[slot].focused = focused;
                 s.connector_widgets.searched[slot] = None;
                 read(s);
             },
@@ -2974,7 +3116,7 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             &icons::PLUS,
             28.0,
             k,
-            !s.ready,
+            !s.ready || state.notion_grants[slot].is_none(),
             move |s: &mut State| notion::create(s, kind),
         ));
     let page = col().gap(10.0).children(stale_banner(s, k, kind));

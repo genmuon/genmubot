@@ -2533,6 +2533,42 @@ fn escape_closes_an_open_list_before_a_field_drops_its_words() {
 }
 
 #[test]
+fn opening_a_bookmark_alongside_market_needs_only_one_press() {
+    for (width, stays) in [(1440., false), (1900., true)] {
+        let mut rt = screen(fixtures::shelf, width, 820.);
+        click(&mut rt, "market-entry");
+        assert!(rt.state.stage.open.is_some());
+        assert!(is_shown(&rt.state, BOT));
+        click(&mut rt, PULLS);
+        assert!(is_shown(&rt.state, GH));
+        assert_eq!(rt.state.stage.open.is_some(), stays);
+    }
+}
+
+#[test]
+fn collapsed_owner_shortcuts_keep_the_bookmark_menu() {
+    for button in ["space-entry", "usage-entry"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_window_pixels(Some((0, 0)));
+        rt.update(|s, _| {
+            s.owner_bar.push(SPACE.to_owned());
+            super::super::collapse(s);
+        });
+        settle(&mut rt);
+        let (x, y) = rt.find(button).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        assert!(rt.find("island-collapse-all").is_none());
+        click(&mut rt, "glance-preview");
+        settle(&mut rt);
+        assert!(rt.state.island_dock.collapsed);
+        let [_, top, _, height] = rect(&rt, "widget-glance");
+        assert!(top + height <= rect(&rt, "owner-bar")[1], "{button}");
+    }
+}
+
+#[test]
 fn a_stack_that_does_not_fit_scrolls_and_keeps_its_buttons() {
     for (w, h) in [(1180., 520.), (390., 640.)] {
         let mut rt = screen(fixtures::shelf_glance, w, h);
@@ -2540,7 +2576,7 @@ fn a_stack_that_does_not_fit_scrolls_and_keeps_its_buttons() {
             // With Space at the foot of the rail, saved folders make a stack of their own.
             s.owner_bar.push(SPACE.to_owned());
             for i in 0..14 {
-                let path = format!("mine/folder-{i}");
+                let path = format!("mine/{}-{i}", "folder".repeat(12));
                 links::add(s, Destination::Folder { path });
             }
             let first = s.island_dock.glance.saved.links[0].id.clone();
@@ -2556,6 +2592,14 @@ fn a_stack_that_does_not_fit_scrolls_and_keeps_its_buttons() {
         let [_, top, _, height] = rect(&rt, "widget-glance");
         let [_, split, _, tall] = rect(&rt, "glance-unstack");
         let [_, y, _, row] = rect(&rt, &last);
+        let full = format!("{}-13", "folder".repeat(12));
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(&full))
+            .expect("stack member label");
+        assert!(label.text_cut, "{w}: {:?}", label.rect);
+        assert_eq!(label.help, Some(full), "{w}: {:?}", label.rect);
         assert!(top <= y && y + row <= split, "{w}: {y} above {split}");
         assert!(split + tall <= top + height && top + height <= h, "{w}");
     }

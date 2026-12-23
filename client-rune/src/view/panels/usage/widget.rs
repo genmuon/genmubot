@@ -151,7 +151,7 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
                     )
             })
             .on_press(|s| s.turn_edge_computer(1))
-            .build(k)
+            .build_beside_chat(s, k)
             .key("usage-computer-next")
             .max_w(width * 0.60)
             .help(tr("切换")),

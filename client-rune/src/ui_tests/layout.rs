@@ -1734,7 +1734,15 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
 fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
     type Scene = (&'static str, fn(&mut State), fn(&mut Runtime<State>));
     // Where the bar stands, and how it comes on screen.
-    let scenes: [Scene; 3] = [
+    let scenes: [Scene; 4] = [
+        (
+            "/composer-reply/",
+            |s| s.messages = vec![json!({"id":7,"entry":7,"role":"assistant","text":"Plan"})],
+            |rt| {
+                hover(rt, "message-bubble");
+                rt.tap_key("message-reply-7");
+            },
+        ),
         // Beside a block under the pointer.
         ("/page-text/", |s| fixtures::space_page(s, false), |_| {}),
         (
@@ -1763,8 +1771,25 @@ fn increased_contrast_leaves_no_bar_in_the_accent_itself() {
         for on in [false, true] {
             rt.set_system_increased_contrast(on);
             settle_rt(&mut rt);
-            let accent = crate::theme::for_state(&rt.state).c.bg_accent;
-            let faint = rt.elements().iter().any(|e| {
+            let k = crate::theme::for_state(&rt.state);
+            let accent = k.c.bg_accent;
+            let elements = rt.elements();
+            if place == "/composer-reply/" {
+                // A reply is marked by a neutral separator even at normal contrast.
+                let bar = elements
+                    .iter()
+                    .find(|e| e.path.contains(place) && e.rect[2..] == [2.0, 32.0])
+                    .expect("the reply preview has a vertical rule");
+                let line = if on {
+                    k.c.border_base
+                } else {
+                    crate::theme::separator(&k)
+                };
+                assert_eq!(bar.fill, line, "{place}");
+                assert_ne!(bar.fill.alpha(1.0), accent, "{place}");
+                continue;
+            }
+            let faint = elements.iter().any(|e| {
                 e.path.contains(place)
                     && e.rect[2].min(e.rect[3]) <= 3.0
                     && e.fill.a > 0.3

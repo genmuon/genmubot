@@ -164,7 +164,7 @@ fn compact(
     button: El,
     trailing: Option<El>,
 ) -> El {
-    let button = button
+    let button = super::icon_key::keeps_typing(button, super::quota::PHONE)
         .role("button")
         .label(format!("{title}, {detail}"))
         .focusable(true)

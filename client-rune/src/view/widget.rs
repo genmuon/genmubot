@@ -1699,7 +1699,7 @@ fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
                         version: version.clone(),
                     });
                 })
-                .build(k)
+                .build_keeps_typing(k)
                 .key("widget-approve"),
         ),
     )
@@ -1753,7 +1753,7 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
                 .control_size(rune_kit::ControlSize::Small)
                 .disabled(!ready)
                 .on_press(save)
-                .build(k)
+                .build_keeps_typing(k)
                 .key(format!("widget-secret-save-{name}")),
         ),
     )
@@ -1801,7 +1801,7 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
                 .control_size(rune_kit::ControlSize::Small)
                 .disabled(sending)
                 .on_press(move |s: &mut State| decline(s, &cancel_id))
-                .build(k)
+                .build_keeps_typing(k)
                 .key("widget-request-cancel"),
         )
         .child(
@@ -1811,7 +1811,7 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
                 .loading(sending)
                 .disabled(sending)
                 .on_press(move |s: &mut State| accept(s, &accept_id))
-                .build(k)
+                .build_keeps_typing(k)
                 .key("widget-request-confirm"),
         );
     notice(
@@ -1904,7 +1904,7 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
                 .on_press(move |s: &mut State| {
                     super::island_dock::ask_fix(s, &island, &said, "schedule")
                 })
-                .build(k)
+                .build_keeps_typing(k)
                 .key("widget-schedule-fix"),
         )
 }
@@ -1929,7 +1929,7 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
                         s.widgets.live.remove(&again);
                         s.widgets.clear_hover(&again);
                     })
-                    .build(k)
+                    .build_keeps_typing(k)
                     .key("widget-retry"),
             )
             .child(
@@ -1939,7 +1939,7 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
                     .on_press(move |s: &mut State| {
                         super::island_dock::ask_fix(s, &island, &said, "runtime")
                     })
-                    .build(k)
+                    .build_keeps_typing(k)
                     .key("widget-fix"),
             ),
     )

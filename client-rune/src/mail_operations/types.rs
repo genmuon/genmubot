@@ -1074,6 +1074,7 @@ pub struct MailUi {
     pub settings: bool,
     pub settings_page: bool,
     pub confirmation: Option<Confirmation>,
+    pub question_from_header: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
     /// The notice on screen and when it goes: a confirmation shows for three seconds.
@@ -1242,6 +1243,15 @@ impl MailState {
                 .actions
                 .iter()
                 .any(|action| action.scope().is_some_and(|scope| scope.island == id))
+    }
+    /// The letter being written is on its way out or into the drafts folder.
+    pub fn draft_leaving(&self, id: &str) -> bool {
+        self.in_flight_draft
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == id) || self.actions.iter().any(|action| {
+            matches!(action, MailAction::Send { scope, .. } | MailAction::SaveDraft { scope, .. }
+                    if scope.island == id)
+        })
     }
     pub fn owner_busy(&self) -> bool {
         self.current.as_deref().is_some_and(|id| self.busy_for(id))
