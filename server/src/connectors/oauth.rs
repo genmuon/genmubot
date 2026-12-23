@@ -248,7 +248,7 @@ impl Hub {
             .get("scope")
             .is_some_and(|g| g.split(' ').any(|s| s == c.scope))
         {
-            return Err("到设置的连接器里重新连接 Gmail，授权时勾上全部邮件权限".into());
+            return Err("到「市场」→「应用」里重新连接 Gmail，授权时勾上全部邮件权限".into());
         }
         self.token(a, c).await
     }
