@@ -4507,14 +4507,16 @@ mod localization_tests {
                     first.rect
                 };
                 assert!(rt.find("chat-thread-picker").is_none());
+                let avatar = bounds(&rt, "chat-bot-avatar");
                 let toggle = bounds(&rt, "chat-side-toggle");
                 let more = bounds(&rt, "chat-more");
                 let badge = bounds(&rt, "thread-pending-badge");
                 assert!(
-                    badge[0] + badge[2] <= toggle[0] + 0.5
+                    badge[0] + badge[2] <= avatar[0] + 0.5
+                        && avatar[0] + avatar[2] <= toggle[0] + 0.5
                         && toggle[0] + toggle[2] <= more[0] + 0.5
                         && more[0] + more[2] <= width + 0.5,
-                    "{lang} {width}: {badge:?} {toggle:?} {more:?}"
+                    "{lang} {width}: {badge:?} {avatar:?} {toggle:?} {more:?}"
                 );
                 press(&mut rt, "chat-side-toggle");
                 let side = bounds(&rt, "chat-side");

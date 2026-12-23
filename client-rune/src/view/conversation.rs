@@ -261,7 +261,7 @@ fn chat_tools(
             || can_switch
             || drawer_content
             || (!room && super::chat_side::recent::has_cards(s, bot_id)));
-    if show_side {
+    let side_toggle = if show_side {
         let open = if narrow {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {
@@ -298,7 +298,7 @@ fn chat_tools(
         } else {
             format!("{label}, {context}, {title}")
         };
-        keys.push(
+        Some(
             super::icon_key::round_icon_key(
                 "chat-side-toggle",
                 label,
@@ -327,8 +327,34 @@ fn chat_tools(
             .expanded(open)
             .a11y_value(format!("{context}, {title}"))
             .help(tooltip),
-        );
+        )
+    } else {
+        None
+    };
+    if !room && let Some(bot) = bot {
+        let editable = super::bot_details::has_side_settings(bot);
+        let label = editable.then(|| format!("{name}, {}", tr("Bot 设置")));
+        let face = capsule_chip(k, "chat-bot-avatar", label)
+            .px(0.0)
+            .size(key_size, key_size)
+            .center()
+            .help(name)
+            .child(crate::art::avatar(s, bot, 24.0, k.dark).a11y_hidden());
+        let face = if editable {
+            let id = bot_id.to_owned();
+            face.press_scale((key_size - 1.0) / key_size)
+                .press_motion(super::motion::PRESS, super::motion::CONTROL_SPRING)
+                .on_press(move |s: &mut State| {
+                    if s.selected.as_deref() == Some(id.as_str()) {
+                        super::bot_details::open(s, &id, settings_width);
+                    }
+                })
+        } else {
+            face.role("img").label(name)
+        };
+        keys.push(super::icon_key::say_name(face, name.to_owned()));
     }
+    keys.extend(side_toggle);
     if room
         && !narrow
         && let Some(room_bot) = bot
@@ -393,6 +419,14 @@ fn chat_tools(
         };
         // 16: the strip's padding, its gap and the hairline.
         let left = limit - 16.0 - span(&thread) - span(&keys);
+        // Make room for the avatar before dropping the repository shortcut.
+        // The team visibility label still takes precedence over the whole chip.
+        if left < span(&pills)
+            && let Some(repo) = pills.first_mut()
+            && repo.children.last().and_then(El::key_ref) == Some("dev-repo-name")
+        {
+            repo.children.pop();
+        }
         fit(&mut pills, left);
         if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
             thread.insert(0, name);
@@ -510,9 +544,9 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
 }
 
 /// About the widest the developer's chips get with their names at their 120-point caps, an
-/// offline run location and a high context share, plus the hairline and two keys: about 530.
+/// offline run location and a high context share, plus the hairline and three keys: about 560.
 // Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
-const PILLS_ROOM: f32 = 560.0;
+const PILLS_ROOM: f32 = 590.0;
 
 pub(super) const CHAT_COLUMN: f32 = 850.0;
 
@@ -875,7 +909,7 @@ pub(super) fn chat(
                         if proposal_slot == Some(i) {
                             return super::coordination::proposal(s, &row_kit, proposal_width);
                         }
-                        thinking_rows(s, &row_kit, Some(render_index.as_ref())).w_full()
+                        thinking_rows(s, &row_kit).w_full()
                     },
                 )
                 .virtual_rows_version((
@@ -1317,13 +1351,14 @@ pub(crate) fn latest_thinking_preview(raw: &str) -> Option<String> {
 /// A pending question or approval takes the place of its task's animation.
 /// A final activity event can arrive before the live task list catches up.
 #[derive(PartialEq)]
-enum WorkState {
-    Active,
+enum WorkState<'a> {
+    Active(Option<&'a Value>),
     Waiting,
     Done,
 }
 
-fn work_state(s: &State, task: &str) -> WorkState {
+fn work_state<'a>(s: &'a State, task: &str) -> WorkState<'a> {
+    let mut run = None;
     let mut ended = false;
     let mut delegated = false;
     for m in s.messages.iter().rev() {
@@ -1336,6 +1371,10 @@ fn work_state(s: &State, task: &str) -> WorkState {
         }
         if !same_task {
             continue;
+        }
+        // The live stage can already have switched models before it has any visible text.
+        if run.is_none() && m["role"] == "assistant" && m["streaming"] == true {
+            run = m.get("run").filter(|r| r.is_object());
         }
         let activity = &m["activity"];
         // A model fallback also carries an end_note while its replacement is streaming.
@@ -1370,23 +1409,8 @@ fn work_state(s: &State, task: &str) -> WorkState {
     if ended && !delegated {
         WorkState::Done
     } else {
-        WorkState::Active
+        WorkState::Active(run)
     }
-}
-
-fn last_visible_is_streaming_task(
-    s: &State,
-    index: Option<&super::timeline::TimelineIndex>,
-    task: &str,
-) -> bool {
-    let last = match index {
-        Some(idx) => idx.visible_rows.last().and_then(|&i| s.messages.get(i)),
-        None => super::timeline::TimelineIndex::cached(s)
-            .visible_rows
-            .last()
-            .and_then(|&i| s.messages.get(i)),
-    };
-    last.is_some_and(|m| m["role"] == "assistant" && m["task_id"] == task && m["streaming"] == true)
 }
 
 /// Keep the activity on the chat background, independent of reply text and model changes.
@@ -1397,7 +1421,7 @@ fn thinking_row(
     who: &Value,
     raw_step: &str,
     multi: bool,
-    hide_avatar: bool,
+    run: Option<&Value>,
 ) -> El {
     let step = working_line(who, task, raw_step);
     let reduced = s.motion.reduced_motion();
@@ -1422,23 +1446,36 @@ fn thinking_row(
     } else {
         "message-quiet-stop".to_owned()
     };
-    let face = (s.avatars_bot && !hide_avatar).then(|| {
-        crate::art::thinking_avatar(
-            s,
-            who,
-            task,
-            crate::theme::line(k, super::timeline::HEAD_FACE),
-            k.dark,
-        )
-        .key(avatar_key)
+    let face = s.avatars_bot.then(|| {
+        crate::art::thinking_avatar(s, who, task, run, crate::theme::line(k, 20.0), k.dark)
+            .key(avatar_key)
     });
-    let speaker = (s.is_room_selected() || (!s.avatars_bot && !hide_avatar)).then(|| {
-        text(who["name"].as_str().unwrap_or("Bot"))
-            .key(format!("thinking-speaker-{task}"))
-            .font(font(k, 12.0, 600.0))
-            .color(k.c.text_muted)
-            .max_lines(1)
+    let mark = crate::theme::line(k, 16.0);
+    let speaker = text(who["name"].as_str().unwrap_or("Bot"))
+        .key(format!("thinking-speaker-{task}"))
+        .font(font(k, 12.0, 600.0).lh(mark))
+        .color(k.c.text_base)
+        .min_w(0.0)
+        .max_lines(1)
+        .truncate()
+        .shrink();
+    let model = super::panels::reply_model(s, who, run).map(|(source, name)| {
+        row()
+            .gap(4.0)
+            .center_y()
+            .min_w(0.0)
             .shrink()
+            .child(super::panels::providers::provider_mark_at(&source, k, mark).a11y_hidden())
+            .child(
+                text(name)
+                    .key(format!("thinking-model-{task}"))
+                    .font(font(k, 12.0, 400.0).lh(mark))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .truncate()
+                    .shrink(),
+            )
     });
     let open_browser = (raw_step == "web" || raw_step.starts_with("web:"))
         .then(|| {
@@ -1457,10 +1494,25 @@ fn thinking_row(
         .center_y()
         .flex_wrap()
         .min_w(0.0)
-        .children(face)
-        .children(speaker)
-        .child(super::parts::thinking_dots(k, cat, reduced))
-        .child(super::parts::shimmer(k, &step, reduced).shrink())
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .children(face)
+                .child(speaker)
+                .children(model),
+        )
+        .child(
+            row()
+                .gap(9.0)
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .child(super::parts::thinking_dots(k, cat, reduced))
+                .child(super::parts::shimmer(k, &step, reduced).shrink()),
+        )
         .children(open_browser);
     let status = col()
         .key(format!("thinking-{task}"))
@@ -1505,7 +1557,7 @@ fn thinking_row(
 /// How long a run may say nothing before the owner hears it may be stuck.
 const QUIET_MINUTES: i64 = 10;
 
-fn thinking_rows(s: &State, k: &Kit, index: Option<&super::timeline::TimelineIndex>) -> El {
+fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
     if s.thinking.is_empty()
         && !s.is_room_selected()
@@ -1515,22 +1567,20 @@ fn thinking_rows(s: &State, k: &Kit, index: Option<&super::timeline::TimelineInd
             .iter()
             .find(|b| b["id"].as_str() == s.selected.as_deref())
     {
-        return rows.child(thinking_row(s, k, "pending-send", who, "", false, false));
+        return rows.child(thinking_row(s, k, "pending-send", who, "", false, None));
     }
     let mut active = Vec::new();
     for (i, (task, ..)) in s.thinking.iter().enumerate() {
         if !s.thinking[..i].iter().any(|(id, ..)| id == task)
-            && work_state(s, task) == WorkState::Active
+            && let WorkState::Active(run) = work_state(s, task)
             && let Some((who, step)) = worker(s, task)
         {
-            active.push((task.as_str(), who, step));
+            active.push((task.as_str(), who, step, run));
         }
     }
     let multi = active.len() > 1;
-    let room = s.is_room_selected();
-    for (task, who, step) in active {
-        let hide_avatar = !room && last_visible_is_streaming_task(s, index, task);
-        rows = rows.child(thinking_row(s, k, task, who, step, multi, hide_avatar));
+    for (task, who, step, run) in active {
+        rows = rows.child(thinking_row(s, k, task, who, step, multi, run));
     }
     rows
 }

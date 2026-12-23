@@ -2182,7 +2182,7 @@ fn an_owner_message_s_tools_stay_while_the_pointer_moves_up_onto_them() {
 }
 
 #[test]
-fn long_replies_keep_the_speaker_above_and_actions_below_on_both_widths() {
+fn long_replies_keep_actions_below_the_body_without_a_header_on_both_widths() {
     let body = "先确认账单金额，再核对审批记录。\n\n**交付结果**\n\n[查看详情](https://example.invalid/details)";
     for size in [(375.0, 812.0), (1180.0, 800.0)] {
         let mut s = state();
@@ -2192,11 +2192,10 @@ fn long_replies_keep_the_speaker_above_and_actions_below_on_both_widths() {
         })];
         let mut rt = runtime(s, size);
         let [left, top, width, height] = rect(&rt, "message-bubble");
-        let [speaker, speaker_y, _, _] = rect(&rt, "message-head");
+        rt.hidden(&["message-head", "message-model", "message-bot-avatar"]);
         let [actions, actions_y, actions_w, _] = rect(&rt, "reply-actions");
-        // The speaker sits inside the bubble; the actions start at its edge, below it.
-        assert!((speaker - left - 10.0).abs() < 0.5 && (left - actions).abs() < 0.5);
-        assert!(actions_y >= top + height - 0.5 && actions_y > speaker_y);
+        assert!((left - actions).abs() < 0.5);
+        assert!(actions_y >= top + height - 0.5);
         assert!(actions_w <= width && left + width <= size.0);
         assert!(rt.no("message-hover"));
         let clipboard = rune::clipboard::memory();
