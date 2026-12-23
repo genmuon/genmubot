@@ -695,7 +695,10 @@ pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>, window: El) -> El {
         if !super::quota::PHONE {
             // A press that keeps a text field focused must not leave a decision armed for Space.
             return window.on_any_press(|_: &mut State, button, _, tx| {
-                if button == rune::PointerButton::Primary && !tx.text_focused() {
+                if button == rune::PointerButton::Primary
+                    && !tx.text_focused()
+                    && tx.focused().is_some_and(|key| !tx.is_hovered(key))
+                {
                     tx.blur();
                 }
             });
