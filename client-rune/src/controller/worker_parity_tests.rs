@@ -1702,8 +1702,11 @@ fn same_scope_reconnect_refreshes_two_loaded_mailboxes_in_the_new_session() {
     ];
     let old_scope = state.mail.scope().unwrap();
     state.mail.enqueue(MailAction::ReadStatus(old_scope));
-    state.mail.in_flight = Some(19);
-    state.mail.in_flight_owner = Some("mail-1".into());
+    state.mail.in_flight = Some(crate::mail_operations::InFlight::new(
+        19,
+        Some("mail-1".into()),
+        None,
+    ));
 
     assert_eq!(owner.server.advance_session(), Some(8));
     assert!(!old_api.is_current());
@@ -1752,7 +1755,14 @@ fn same_scope_reconnect_refreshes_two_loaded_mailboxes_in_the_new_session() {
     );
     poll_state(&mut state);
     assert_eq!(
-        (state.mail.session, state.mail.in_flight_owner.as_deref()),
+        (
+            state.mail.session,
+            state
+                .mail
+                .in_flight
+                .as_ref()
+                .and_then(|job| job.owner.as_deref()),
+        ),
         (Some(8), Some("mail-1"))
     );
     assert_eq!(state.mail.export_cache(), cached);

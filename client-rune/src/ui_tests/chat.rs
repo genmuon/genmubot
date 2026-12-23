@@ -3891,8 +3891,11 @@ fn a_field_takes_every_word_while_something_else_is_saved_or_the_connection_is_l
             ),
             ("no connection", |s| s.ready = false),
             ("the mailbox reading itself again", |s| {
-                s.mail.in_flight = Some(1);
-                s.mail.in_flight_owner = Some("fixture-mail".into());
+                s.mail.in_flight = Some(crate::mail_operations::InFlight::new(
+                    1,
+                    Some("fixture-mail".into()),
+                    None,
+                ));
                 s.mail.busy = true;
             }),
         ] {
