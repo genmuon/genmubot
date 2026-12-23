@@ -228,11 +228,15 @@ fn ink_2(k: &Kit) -> rune::TextStyle {
     font(k, 13.0, 400.0).lh(crate::theme::line(k, 19.5))
 }
 
-/// The room an error takes under the consequence, with the gap above it.
+/// The room an error takes under the consequence, with the gap above it. Beside its words
+/// stand the insets, a glyph and the key that asks Kitty, 112pt and the key's own words.
 pub fn error_height(k: &Kit, error: &str, width: f32) -> f32 {
     let words = genmubot_client_core::i18n::t_server(error);
-    let room = (width - 152.0).max(80.0);
-    let (_, h) = rune::text::measure(&words, &[], font(k, 12.0, 400.0), Some(room));
+    let ask = rune::text::measure(&tr("问小猫"), &[], font(k, 12.0, 600.0), None).0;
+    let room = (width - 112.0 - ask).max(1.0);
+    let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+    let style = font(k, 12.0, 400.0);
+    let (_, h) = rune::text::measure_with(&words, &[], style, Some(room), wrap);
     (h + 16.0).max(36.0) + 10.0
 }
 

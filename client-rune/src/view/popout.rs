@@ -1635,6 +1635,9 @@ mod tests {
         }
         fn bots(s: &mut State) {
             s.ui_size = 80.;
+            s.font_size = 18.;
+            // With a Bot list there is Kitty, whose key stands in the row of an error.
+            s.bots_loaded = true;
             s.bots = vec![
                 json!({"id":"one","name":"One"}),
                 json!({"id":"two","name":"Two"}),
