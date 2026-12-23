@@ -134,8 +134,13 @@ marks keep their own colours.
 A model provider's mark stands on a tile (`theme::mark_tile`, drawn by `providers::brands::tile`):
 a slightly raised rounded square in a shallow rim, its corners continuous and meeting in the middle
 of each side like a phone's home screen icon, 22 in a menu or a usage row, 28 in a list and 32 on
-a setup card. Only provider marks do; every other icon keeps its own key or none. The small mark
-beside a model's name in running text stays bare.
+a setup card. The number of an answer in a Bot's question stands on the same tile at 20. Nothing
+else does; every other icon keeps its own key or none. The small mark beside a model's name in
+running text stays bare.
+
+A slider, a progress bar and a switch run in a groove (`theme::groove`) whose lower lip catches the
+light. What fills it is a rounded rod lit from above (`theme::groove_fill`), and what slides along
+it is a raised key whose face falls away towards the foot (`theme::knob`). Buttons stay flat.
 
 Flow keeps the reading area clear. The two corners use the theme's lights (`theme::flow_light`);
 every theme has some, silver in Graphite, because glass needs light to show through it. Their

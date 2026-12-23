@@ -204,31 +204,23 @@ pub(super) fn bot_dots(s: &State, k: &Kit, reduced: bool) -> El {
         }))
 }
 
-/// A progress bar: a 6pt well (well fill and shade) with a solid fill topped by a 1px light.
+/// A progress bar: a 6pt groove with a rounded fill lit from above.
 /// `value` is 0–1; the tone is the accent, or the warning or danger ink.
 pub fn progress(k: &Kit, value: f32, tone: Color, label: String) -> El {
     let value = value.clamp(0.0, 1.0);
-    row()
+    crate::theme::groove(k, row())
         .role("progressbar")
         .label(label)
         .range_value(f64::from(value * 100.0).round(), 0.0, 100.0)
         .w_full()
         .h(6.0)
         .radius(crate::theme::radius::PILL)
-        .fill(crate::theme::well_fill(k))
-        .box_shadow(crate::theme::well_shade(k))
         .child(
-            el().w_frac(value)
+            crate::theme::groove_fill(el(), tone)
+                .w_frac(value)
                 .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
                 .h_full()
-                .radius(crate::theme::radius::PILL)
-                .fill(tone)
-                .box_shadow(rune::Shadow {
-                    y: 1.0,
-                    color: Color::WHITE.alpha(0.3),
-                    inset: true,
-                    ..Default::default()
-                }),
+                .radius(crate::theme::radius::PILL),
         )
 }
 
@@ -444,28 +436,20 @@ impl Slider {
             .a11y_value(self.value_text)
             .size(width, 24.0)
             .child(
-                el().size(width - 2.0 * pad, 6.0)
+                crate::theme::groove(k, el())
+                    .size(width - 2.0 * pad, 6.0)
                     .absolute(pad, 9.0)
                     .radius(crate::theme::radius::PILL)
-                    .fill(crate::theme::well_fill(k))
-                    .box_shadow(crate::theme::well_shade(k))
                     .a11y_hidden(),
             )
             .children(defined.then(|| {
-                let fill = el()
+                let fill = crate::theme::groove_fill(el(), k.c.bg_accent)
                     .key("fill")
                     .animated_changes()
                     .transition(rune::Transition::none())
                     .size(THUMB / 2.0 + at * travel, 6.0)
                     .absolute(pad, 9.0)
                     .radius(crate::theme::radius::PILL)
-                    .fill(k.c.bg_accent)
-                    .box_shadow(rune::Shadow {
-                        y: 1.0,
-                        color: Color::WHITE.alpha(0.3),
-                        inset: true,
-                        ..Default::default()
-                    })
                     .motion(slide)
                     .a11y_hidden();
                 crate::theme::accent_edge(k, fill)
@@ -492,42 +476,32 @@ impl Slider {
         if stepped && defined {
             let radius = if dragging { 12.0 } else { 9.0 };
             e = e.child(
-                crate::theme::raise(k, el())
+                crate::theme::knob(k, Color::WHITE)
                     .key("thumb")
                     .animated_changes()
                     .transition(rune::Transition::none())
                     .size(2.0 * radius, 2.0 * radius)
                     .absolute(inset + at * travel - radius, 12.0 - radius)
                     .radius(crate::theme::radius::PILL)
-                    .fill(Color::WHITE)
                     .center()
                     .motion(slide)
                     .focus_halo(k, crate::theme::radius::PILL)
-                    .child(
-                        el().size(7.0, 7.0)
-                            .radius(crate::theme::radius::PILL)
-                            .fill(k.c.bg_accent),
-                    )
+                    .child(crate::theme::knob_mark(k).size(7.0, 7.0))
                     .a11y_hidden(),
             );
         } else if !stepped {
             e = e.child(
-                crate::theme::raise(k, el())
+                crate::theme::knob(k, crate::theme::neutral_25(k))
                     .key("thumb")
                     .animated_changes()
                     .transition(rune::Transition::none())
                     .size(THUMB, 20.0)
                     .absolute(at * travel, 2.0)
                     .radius(crate::theme::radius::SM)
-                    .fill(crate::theme::neutral_25(k))
                     .center()
                     .motion(fast())
                     .focus_halo(k, crate::theme::radius::SM)
-                    .child(
-                        el().size(2.0, 8.0)
-                            .radius(crate::theme::radius::PILL)
-                            .fill(k.c.bg_accent),
-                    )
+                    .child(crate::theme::knob_mark(k).size(2.0, 8.0))
                     .a11y_hidden(),
             );
         }

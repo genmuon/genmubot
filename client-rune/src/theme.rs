@@ -721,7 +721,7 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
 /// side, so at this share the corners meet in the middle of it, as on a phone's home screen icon.
 const MARK_TILE_BEND: f32 = 0.327;
 
-/// The key a model provider's mark stands on: a rounded square, slightly domed, set in a shallow
+/// The key a model provider's mark or an answer's number stands on: a rounded square, slightly domed, set in a shallow
 /// rim. The rim is sunk into the page and catches light along its lower lip; the face rises out of
 /// it, lit from above.
 pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
@@ -839,6 +839,77 @@ pub fn well_shade(k: &Kit) -> rune::Shadow {
     })
 }
 
+/// The floor of a switch's or slider's track in dark: below the card, where `well_fill` is above.
+const SUNKEN_DARK: Color = Color {
+    a: 0.3,
+    ..Color::BLACK
+};
+
+/// A groove something slides or fills along: a well whose lower lip catches the light.
+pub(crate) fn groove(k: &Kit, e: El) -> El {
+    e.fill(if k.dark && !is_clay(k) {
+        SUNKEN_DARK
+    } else {
+        well_fill(k)
+    })
+    .box_shadow(well_shade(k))
+    .box_shadow(lower_lip(if k.dark { 0.1 } else { 0.7 }))
+}
+
+fn lower_lip(light: f32) -> rune::Shadow {
+    rune::Shadow {
+        y: -0.75,
+        color: Color::WHITE.alpha(light),
+        inset: true,
+        ..Default::default()
+    }
+}
+
+/// The filled part of a groove: a rounded rod of the tone, lit from above.
+pub(crate) fn groove_fill(e: El, tone: Color) -> El {
+    let sh = |y: f32, blur: f32, color: Color| rune::Shadow {
+        y,
+        blur,
+        color,
+        inset: true,
+        ..Default::default()
+    };
+    e.fill(tone)
+        .box_shadow(sh(1.0, 0.5, Color::WHITE.alpha(0.36)))
+        .box_shadow(sh(-1.0, 1.0, Color::BLACK.alpha(0.2)))
+}
+
+/// The key that slides, on a switch or a slider: raised, its face falling away towards the foot.
+pub(crate) fn knob(k: &Kit, face: Color) -> El {
+    raise(k, el())
+        .fill(face)
+        .box_shadow(rune::Shadow {
+            y: -3.0,
+            blur: 5.0,
+            color: Color::BLACK.alpha(0.2),
+            inset: true,
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            spread: 0.5,
+            color: cast(k).alpha(0.14),
+            ..Default::default()
+        })
+}
+
+/// The accent mark pressed into a slider's key.
+pub(crate) fn knob_mark(k: &Kit) -> El {
+    el().radius(radius::PILL)
+        .fill(k.c.bg_accent)
+        .box_shadow(rune::Shadow {
+            y: 1.0,
+            blur: 1.0,
+            color: Color::BLACK.alpha(0.3),
+            inset: true,
+            ..Default::default()
+        })
+}
+
 /// Switch.css: a 32 × 18 sunken track; on, it fills with the accent and the knob moves 14pt.
 /// Takes the builder calls the kit's `Switch` took here, so call sites read the same.
 type Handler = std::rc::Rc<dyn Fn(&mut crate::model::State)>;
@@ -891,7 +962,7 @@ impl Toggle {
         } else {
             let ink = cast(k);
             let fill = if k.dark {
-                Color::BLACK.alpha(0.3)
+                SUNKEN_DARK
             } else {
                 base_ink(false).alpha(0.07)
             };
@@ -910,9 +981,15 @@ impl Toggle {
                     ..Default::default()
                 }))
         };
+        let track = track.box_shadow(lower_lip(match (self.on, k.dark) {
+            (true, _) => 0.18,
+            (false, true) => 0.1,
+            (false, false) => 0.7,
+        }));
         // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
         // --ui-motion-fast.
-        let knob = raise(k, el())
+        // Liquid Glass UI: the knob settles white on either side.
+        let knob = knob(k, Color::WHITE)
             .key("thumb")
             .animated_changes()
             .transition(rune::Transition::none())
@@ -921,8 +998,6 @@ impl Toggle {
             .offset(if self.on { 14.0 } else { 0.0 }, 0.0)
             .offset_motion(crate::view::motion::CONTROL_SPRING)
             .radius(crate::theme::radius::PILL)
-            // Liquid Glass UI: the knob settles white on either side.
-            .fill(Color::WHITE)
             .motion(crate::view::parts::fast());
         // A solid theme can use white for the active track. Keep the thumb
         // white and outline it only when its edge would otherwise disappear.

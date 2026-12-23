@@ -3781,17 +3781,19 @@ fn progress(cx: &Cx, node: &Value) -> El {
         e = e.child(readout(cx, label, figure.clone(), 0.));
     }
     e.child(
-        row()
+        crate::theme::groove(k, row())
             .w_full()
             .h(6.0)
             .radius(crate::theme::radius::PILL)
             .clip_rounded(crate::theme::radius::PILL)
-            .fill(k.c.text_muted.alpha(0.18))
             .child(
-                el().w_frac(share)
-                    .h(6.0)
-                    .radius(crate::theme::radius::PILL)
-                    .fill(color(k, p["tone"].as_str()).unwrap_or(k.c.bg_accent)),
+                crate::theme::groove_fill(
+                    el(),
+                    color(k, p["tone"].as_str()).unwrap_or(k.c.bg_accent),
+                )
+                .w_frac(share)
+                .h(6.0)
+                .radius(crate::theme::radius::PILL),
             ),
     )
     .role("progressbar")

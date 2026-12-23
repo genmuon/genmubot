@@ -4,6 +4,9 @@ use super::*;
 
 type Handler = std::rc::Rc<dyn Fn(&mut State)>;
 
+/// The raised key an answer's number stands on, as tall as the answer's first line.
+const NUMBER_KEY: f32 = 20.0;
+
 pub struct Choice {
     key: String,
     label: String,
@@ -175,20 +178,21 @@ impl ChoiceGroup {
             };
             let label_text = if numbered {
                 let number = text((index + 1).to_string())
-                    .font(crate::theme::tnum(font(k, 13.0, 500.0)))
+                    .font(crate::theme::tnum(font(k, 12.0, 600.0)))
                     .color(if selected {
                         k.c.text_accent
                     } else {
-                        k.c.text_muted
-                    })
-                    .a11y_hidden();
+                        k.c.text_base
+                    });
+                let number = crate::theme::mark_tile(k, NUMBER_KEY, number);
                 row()
                     .gap(8.0)
                     .items_start()
                     .min_w(0.0)
                     .shrink()
                     .child(number)
-                    .child(label_text)
+                    // Centres the first line on the key.
+                    .child(label_text.pt(1.0))
             } else {
                 label_text
             };
@@ -212,7 +216,13 @@ impl ChoiceGroup {
                 } else {
                     10.0
                 })
-                .py(if apart { 10.0 } else { 4.0 })
+                .py(if numbered {
+                    8.0
+                } else if apart {
+                    10.0
+                } else {
+                    4.0
+                })
                 .justify_center()
                 .focus_halo(k, option_corner)
                 .child({
