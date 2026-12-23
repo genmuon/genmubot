@@ -679,7 +679,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         Some(day) => super::titled(k, heading, &day, k.c.text_muted),
         None => heading.grow(1.0).min_w(0.0),
     };
-    let close = super::icon_button(
+    let close = super::round_icon_button(
         "release-notes-close",
         tr("关闭更新说明"),
         &super::icons::X,

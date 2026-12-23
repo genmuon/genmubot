@@ -860,6 +860,7 @@ pub(super) fn composer(
     // A message going up as a file is sent as it was when Send was pressed.
     let enabled = s.ready && s.selected.is_some() && !s.long_send_active();
     let editing_this = s.editing_current_turn();
+    let clay = crate::theme::is_clay(k);
     let execution_unavailable = s.local_execution_unavailable();
     let model_status = s.conversation_model_status();
     let bot = s
@@ -1166,15 +1167,22 @@ pub(super) fn composer(
                 .expanded(tools_open)
                 .focusable(true)
                 .center()
+                // Open, it keeps the hover's 7% ink.
+                .fill(if clay {
+                    crate::theme::clay_tint(k)
+                } else if tools_open {
+                    k.c.text_base.alpha(0.07)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover_group()
-                .press_scale(0.94)
+                .hover(crate::theme::hover_fill(k))
+                .press(k.c.pressed)
                 .focus_halo(k, crate::theme::radius::PILL)
                 .radius(crate::theme::radius::PILL)
                 .size(key, key)
-                .child(crate::theme::coin(
-                    k,
-                    key - 4.0,
-                    rune::icon(&icons::PLUS, crate::theme::coin_glyph(key - 4.0))
+                .child(
+                    rune::icon(&icons::PLUS, 20.0)
                         .key("composer-plus-icon")
                         .color(tools_ink)
                         .group_color(icons::action_hover_ink(k, tools_ink))
@@ -1183,8 +1191,9 @@ pub(super) fn composer(
                         } else {
                             0.0
                         })
-                        .rotate_motion(super::motion::CONTROL_SPRING),
-                ))
+                        .rotate_motion(super::motion::CONTROL_SPRING)
+                        .a11y_hidden(),
+                )
                 .on_press(|s: &mut State, tx: &mut rune::Tx| {
                     if !cfg!(any(target_os = "ios", target_os = "android"))
                         && !crate::view::island_dock::narrow(s)
@@ -1240,12 +1249,14 @@ pub(super) fn composer(
                 .flatten(),
         )
         .children((show_settings && plan_available).then(|| {
-            let ink = if enabled {
-                k.c.icon_base
-            } else {
+            let ink = if !enabled {
                 k.c.text_faint
+            } else if plan_active {
+                k.c.text_accent
+            } else {
+                k.c.icon_base
             };
-            let hover_ink = if enabled {
+            let hover_ink = if enabled && !plan_active {
                 icons::action_hover_ink(k, ink)
             } else {
                 ink
@@ -1262,19 +1273,38 @@ pub(super) fn composer(
                 .checked(plan_active)
                 .focusable(enabled)
                 .disabled(!enabled)
-                .size(key - 4.0, key - 4.0)
+                .size((key - 6.0).max(26.0), (key - 6.0).max(26.0))
                 .center()
                 .radius(crate::theme::radius::PILL)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .press_scale(0.94)
-                .child(if plan_active {
-                    icons::coin_lit(k, &icons::MAP, key - 4.0)
+                .fill(if plan_active {
+                    crate::theme::accent_wash(k, crate::theme::face_fill(k))
                 } else {
-                    icons::coin_in(k, &icons::MAP, key - 4.0, [ink, hover_ink], false)
+                    Color::TRANSPARENT
                 })
+                .hover(if enabled {
+                    crate::theme::hover_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .press(if enabled {
+                    k.c.pressed
+                } else {
+                    Color::TRANSPARENT
+                })
+                .focus_halo(k, crate::theme::radius::PILL)
+                .child(
+                    rune::icon(&icons::MAP, 15.0)
+                        .color(ink)
+                        .group_color(hover_ink)
+                        .a11y_hidden(),
+                )
                 .on_press(|s: &mut State| s.toggle_plan_mode());
             if enabled {
                 pill = pill.hover_group();
+            }
+            if plan_active {
+                let line = crate::theme::control_line(k, k.c.bg_accent.alpha(0.38));
+                pill = pill.border(0.5, line);
             }
             pill
         }));
@@ -1291,16 +1321,15 @@ pub(super) fn composer(
             "composer-options",
             tr("输入选项"),
             &icons::SLIDERS_HORIZONTAL,
-            key - 4.0,
+            key,
             k,
             if options_open {
-                super::icon_key::Look::on()
+                super::icon_key::Look::secondary()
             } else {
                 super::icon_key::Look::default()
             },
             |s: &mut State| s.composer_options_open = !s.composer_options_open,
         )
-        .mx(2.0)
         .expanded(options_open)
     }));
     let voice_enabled = enabled
@@ -1310,12 +1339,14 @@ pub(super) fn composer(
             target_os = "ios",
             target_os = "android",
         ));
-    let voice_ink = if voice_enabled {
-        k.c.icon_base
-    } else {
+    let voice_ink = if !voice_enabled {
         k.c.text_faint
+    } else if dictating {
+        k.c.text_accent
+    } else {
+        k.c.icon_base
     };
-    let voice_hover = if voice_enabled {
+    let voice_hover = if voice_enabled && !dictating {
         icons::action_hover_ink(k, voice_ink)
     } else {
         voice_ink
@@ -1327,14 +1358,20 @@ pub(super) fn composer(
         .checked(dictating)
         .focusable(voice_enabled)
         .center()
+        .fill(if dictating {
+            k.c.text_accent.alpha(0.12)
+        } else {
+            Color::TRANSPARENT
+        })
         .focus_halo(k, crate::theme::radius::PILL)
         .radius(crate::theme::radius::PILL)
         .size(key, key)
-        .child(if dictating {
-            icons::coin_lit(k, &icons::MIC, key - 4.0)
-        } else {
-            icons::coin_in(k, &icons::MIC, key - 4.0, [voice_ink, voice_hover], false)
-        })
+        .child(
+            rune::icon(&icons::MIC, 20.0)
+                .color(voice_ink)
+                .group_color(voice_hover)
+                .a11y_hidden(),
+        )
         .disabled(!voice_enabled)
         .on_press(|_s: &mut State, _tx: &mut rune::Tx| {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1346,7 +1383,10 @@ pub(super) fn composer(
             crate::hooks::default_hooks().mobile().dictate(_s, _tx);
         });
     if voice_enabled {
-        voice_btn = voice_btn.hover_group().press_scale(0.94);
+        voice_btn = voice_btn
+            .hover_group()
+            .hover(crate::theme::hover_fill(k))
+            .press(k.c.pressed);
     }
     let actions = actions.child(voice_btn);
     // While the Bot works and nothing is typed or attached, the send key is the stop key (as in
@@ -1411,12 +1451,16 @@ pub(super) fn composer(
     let diameter = key - 4.0;
     let fill = crate::theme::primary_fill(k);
     let radius = crate::theme::radius::PILL;
-    let lit = stopping || active;
-    let disc = crate::theme::coin_disc(diameter);
-    let mark = row()
-        .size(disc, disc)
+    let face = row()
+        .key("composer-primary-face")
+        .size(diameter, diameter)
         .center()
         .radius(radius)
+        .fill(if stopping || active {
+            fill
+        } else {
+            k.c.text_base.alpha(0.09)
+        })
         .children(allowed.then(|| {
             rune::el()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1426,15 +1470,18 @@ pub(super) fn composer(
         }))
         .children(
             (!stopping && active)
-                .then(|| crate::theme::flow_band(disc, crate::theme::action_highlight(k))),
+                .then(|| crate::theme::flow_band(diameter, crate::theme::action_highlight(k))),
         )
         .child(if asking {
             super::parts::spinner(k, 16.0).key("quick-action-sending")
         } else {
-            rune::icon(glyph, glyph_size).color(if lit { k.c.submit_icon } else { k.c.icon_base })
-        });
-    let face =
-        crate::theme::coin_on(k, diameter, lit.then_some(fill), mark).key("composer-primary-face");
+            rune::icon(glyph, glyph_size).color(if stopping || active {
+                k.c.submit_icon
+            } else {
+                k.c.icon_base
+            })
+        })
+        .a11y_hidden();
     let primary = row()
         .key(id)
         .role("button")

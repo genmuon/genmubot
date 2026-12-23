@@ -103,7 +103,7 @@ fn rail_glyph(k: &Kit, icon: &'static rune::Icon, selected: bool) -> El {
     } else {
         k.c.icon_base
     };
-    icons::coin_in(k, icon, 24.0, [ink, k.c.text_accent], selected)
+    icons::hover_glyph(icon, 15., 1.8, [ink, k.c.text_accent], selected)
 }
 
 fn toggle_company(s: &mut State) {
@@ -1195,7 +1195,12 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                     .pl(6.0)
                     .gap(6.0)
                     .center_y()
-                    .child(icons::coin(k, &icons::USERS, 22.0).key("team-group-icon"))
+                    .child(
+                        rune::icon(&icons::USERS, 15.0)
+                            .key("team-group-icon")
+                            .color(k.c.icon_base)
+                            .a11y_hidden(),
+                    )
                     .child(
                         text(name)
                             .font(font(k, 12.0, 600.0))
@@ -2616,15 +2621,18 @@ fn tab(
         .child(
             // The mark hangs off the glyph's shoulder without pushing it off centre.
             row()
-                .size(28.0, 28.0)
-                .child(icons::coin_in(
-                    k,
-                    glyph,
-                    28.0,
-                    [if selected { ink } else { k.c.icon_base }, k.c.text_accent],
-                    selected,
-                ))
-                .children(mark.map(|mark| mark.absolute(20.0, -4.0))),
+                .size(24.0, 24.0)
+                .child(
+                    icons::hover_glyph(
+                        glyph,
+                        24.0,
+                        1.8,
+                        [if selected { ink } else { k.c.icon_base }, k.c.text_accent],
+                        selected,
+                    )
+                    .a11y_hidden(),
+                )
+                .children(mark.map(|mark| mark.absolute(18.0, -4.0))),
         )
         .child(
             text(name.to_owned())
@@ -2654,14 +2662,13 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
     use std::time::Duration;
     let rail = !s.island_dock.collapsed;
     s.motion.mark_mounted_anchor("settings-entry");
-    let (avatar_size, role) = match s.boot["owner_avatar"].as_str().unwrap_or("") {
-        // No picture: a coin like the keys beside it.
-        "" if rail => (24., "owner:24"),
-        // The robot has a padded artboard. Match its visible face to an emoji.
-        picture if rail && picture != "🤖" => (21., "owner:21"),
-        _ => (32., "owner:32"),
+    // The robot has a padded artboard. Match its visible face to an emoji.
+    let (avatar_size, role) = if rail && s.boot["owner_avatar"] != "🤖" {
+        (21., "owner:21")
+    } else {
+        (32., "owner:32")
     };
-    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size);
+    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size).radius(crate::theme::radius::MD);
     let hover = move |s: &mut State, inside, tx: &mut rune::Tx| {
         crate::art::hover_control(s, role, inside);
         tx.wake_after(Duration::ZERO);
@@ -2750,7 +2757,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
         let press = move |s: &mut State| open_entry(s, id);
         let mut button = if rail {
             let mark = if id == super::island_dock::USAGE {
-                panels::usage::widget_mark(s, k, 24.0)
+                panels::usage::widget_mark(s, k, 20.0)
             } else {
                 rail_glyph(k, icon, selected)
             };

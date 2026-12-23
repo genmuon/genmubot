@@ -1,5 +1,5 @@
-//! An icon button: one glyph on a round key.
-use rune::{El, Icon, row};
+//! An icon button: one glyph on a glass key, 13/15/16 for xs/sm/default keys.
+use rune::{El, Icon, el, row};
 use rune_kit::Kit;
 
 use crate::model::State;
@@ -7,10 +7,10 @@ use crate::model::State;
 /// The key's variant and whether it can be used now.
 #[derive(Clone, Copy, Default)]
 pub struct Look {
+    secondary: bool,
     inline: bool,
     disabled: bool,
     accent: bool,
-    on: bool,
 }
 
 impl Look {
@@ -22,17 +22,17 @@ impl Look {
         }
     }
 
+    /// A plain raised key at rest, the theme colour only under the pointer (inside glass).
+    pub fn secondary() -> Self {
+        Self {
+            secondary: true,
+            ..Self::default()
+        }
+    }
     /// A page's own action (add, upload): the theme colour on its glyph at rest too.
     pub fn accent() -> Self {
         Self {
             accent: true,
-            ..Self::default()
-        }
-    }
-    /// A switch that is on, or a key whose panel is open: the disc takes the theme's tint.
-    pub fn on() -> Self {
-        Self {
-            on: true,
             ..Self::default()
         }
     }
@@ -42,8 +42,10 @@ impl Look {
     }
 }
 
-/// A round key in its ring ([`crate::theme::coin`]) whose glyph takes the tint under the pointer.
-/// Pressed, it gives a point on each side. Disabled: faded, with no hover and no press.
+/// Ghost: ink-2 at 6% at rest, a raised key under the pointer. Secondary: a
+/// raised key at rest. Both tint their glyph under the pointer. Pressed, the key sinks a
+/// point (it shrinks about its bottom edge, as a keycap does). Disabled: --ui-opacity-disabled,
+/// no key, no hover and no press. Clay: a tinted square.
 pub fn icon_key(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -66,11 +68,69 @@ pub(super) fn icon_key_tx(
     look: Look,
     action: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    icon_key_radius(
+        key,
+        label,
+        glyph,
+        size,
+        crate::theme::radius::MD,
+        k,
+        look,
+        action,
+    )
+}
+
+/// Circular [`icon_key`]: `radius::PILL` on its base, hover face, and focus ring.
+pub(in crate::view) fn round_icon_key(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    round_icon_key_tx(key, label, glyph, size, k, look, move |s, _| action(s))
+}
+
+/// Circular [`icon_key`] whose press handler also receives [`rune::Tx`].
+pub(in crate::view) fn round_icon_key_tx(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    icon_key_radius(
+        key,
+        label,
+        glyph,
+        size,
+        crate::theme::radius::PILL,
+        k,
+        look,
+        action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_key_radius(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    corner: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     let key = key.into();
     let anchor_key = key.clone();
     let label = label.into();
     let name = label.clone();
-    icon_key_in_tx(key, label, glyph, size, k, look, action, |base| {
+    icon_key_in_radius(key, label, glyph, size, corner, k, look, action, |base| {
         say_name(base, name).on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             s.motion.record_anchor(&anchor_key, rect);
             tx.live_only();
@@ -142,11 +202,12 @@ pub(crate) fn icon_key_in<S: 'static>(
     action: impl Fn(&mut S) + 'static,
     hook: impl FnOnce(El) -> El,
 ) -> El {
-    icon_key_in_tx(
+    icon_key_in_radius(
         key,
         label,
         glyph,
         size,
+        crate::theme::radius::MD,
         k,
         look,
         move |s, _| action(s),
@@ -166,37 +227,43 @@ pub(crate) fn keeps_typing(key: El, phone: bool) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn icon_key_in_tx<S: 'static>(
+fn icon_key_in_radius<S: 'static>(
     key: impl rune::memo::IntoMemoKey,
     label: impl Into<String>,
     glyph: &'static Icon,
     size: f32,
+    corner: f32,
     k: &Kit,
     look: Look,
     action: impl Fn(&mut S, &mut rune::Tx) + 'static,
     hook: impl FnOnce(El) -> El,
 ) -> El {
-    let ink = if look.accent || look.on {
+    let clay = crate::theme::is_clay(k);
+    let ink = if look.accent {
         k.c.text_accent
     } else {
         k.c.icon_base
     };
-    let over = if look.disabled {
-        ink
+    let over = super::icons::action_hover_ink(k, ink);
+    let px = if size <= 24.0 {
+        13.0
+    } else if size < 30.0 {
+        15.0
     } else {
-        super::icons::action_hover_ink(k, ink)
+        16.0
     };
-    // Inside a field or a selection the glyph has the surface it needs.
-    let face = if look.inline {
-        let xs = size <= 24.0;
-        let px = if xs { 13.0 } else { 15.0 };
-        super::icons::hover_glyph(glyph, px, if xs { 2.2 } else { 2.0 }, [ink, over], false)
-    } else if look.on {
-        super::icons::coin_lit(k, glyph, size)
+    // Stroke 2 (2.2 at xs); icons.tsx: the Bold Duotone face under the pointer.
+    let glyph = if look.disabled || look.secondary {
+        rune::icon(super::icons::for_button(glyph, size <= 24.0), px).color(ink)
     } else {
-        super::icons::coin_in(k, glyph, size, [ink, over], false)
+        super::icons::hover_glyph(
+            glyph,
+            px,
+            if size <= 24.0 { 2.2 } else { 2.0 },
+            [ink, over],
+            false,
+        )
     };
-    let corner = crate::theme::radius::PILL;
     let base = row()
         .key(key)
         .role("button")
@@ -208,14 +275,45 @@ fn icon_key_in_tx<S: 'static>(
         .center()
         // A key in a draggable header keeps the arrow, not the header's grab hand.
         .cursor(rune::Cursor::Default);
-    let base = hook(keeps_typing(base, super::quota::PHONE)).child(face);
+    let base = hook(keeps_typing(base, super::quota::PHONE));
+    let rest = if clay {
+        crate::theme::clay_tint(k)
+    } else {
+        k.c.text_weak.alpha(0.06)
+    };
     if look.disabled {
-        return base.opacity(0.45);
+        let base = if look.secondary || look.inline {
+            base
+        } else {
+            base.fill(rest)
+        };
+        return base.child(glyph).opacity(0.45);
     }
+    let e = if look.inline {
+        base.child(glyph)
+    } else if look.secondary {
+        crate::theme::raised_on(k, base, crate::theme::face_fill(k)).child(glyph.group_color(over))
+    } else {
+        base.fill(rest)
+            .child(
+                crate::theme::raised_on(k, el(), crate::theme::lifted_fill(k))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(corner)
+                    .group_opacity(0.0, 1.0)
+                    .a11y_hidden(),
+            )
+            .child(glyph)
+    };
     crate::theme::focus_ring(
         k,
-        base.hover_group()
-            .press_scale((size - 2.0) / size)
+        e.hover_group()
+            .press(if look.inline {
+                rune::Color::TRANSPARENT
+            } else {
+                super::menu::sunken(k)
+            })
+            .origin(0.5, 1.0)
+            .press_scale((size - 1.0) / size)
             .press_motion(
                 crate::view::motion::PRESS,
                 crate::view::motion::CONTROL_SPRING,
@@ -310,41 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_is_on_is_painted_apart_from_one_that_is_off() {
-        fn key(s: &State, _: &mut Cx<State>) -> El {
-            let k = crate::theme::with_system(s, false);
-            let look = match s.status.as_str() {
-                "on" => Look::on(),
-                "accent" => Look::accent(),
-                _ => Look::default(),
-            };
-            icon_key(
-                "key",
-                "key",
-                &super::super::icons::PLUS,
-                28.0,
-                &k,
-                look,
-                |_| {},
-            )
-        }
-        let paint = |look: &str, dark: bool| {
-            let state = State {
-                dark,
-                status: look.into(),
-                ..Default::default()
-            };
-            let mut rt = Runtime::new(state, key, (60.0, 60.0), Env::new(false, 1.0));
-            rt.frame(0.0);
-            format!("{:?}", rt.instances)
-        };
-        for dark in [false, true] {
-            assert_ne!(paint("on", dark), paint("off", dark));
-            assert_ne!(paint("on", dark), paint("accent", dark));
-        }
-    }
-
-    #[test]
     fn enabled_icon_keys_tint_the_drawn_glyph_while_hovered() {
         for mode in ["flow", "clay"] {
             let state = State {
@@ -436,7 +499,7 @@ mod tests {
     fn round_icon_key_uses_pill_radius_on_base_hover_and_focus_ring() {
         fn view(s: &State, _: &mut Cx<State>) -> El {
             let k = crate::theme::with_system(s, false);
-            row().padding(12.0).child(icon_key(
+            row().padding(12.0).child(round_icon_key(
                 "round-btn",
                 "关闭",
                 &super::super::icons::X,

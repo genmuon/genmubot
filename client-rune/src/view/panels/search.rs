@@ -889,11 +889,11 @@ fn bot_row(
 
 fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> El {
     let lead = if !widget.emoji.is_empty() {
-        crate::theme::coin(
-            k,
-            24.0,
-            text(widget.emoji.clone()).font(font(k, 13.0, 400.0)),
-        )
+        row()
+            .size(24.0, 24.0)
+            .center()
+            .child(text(widget.emoji.clone()).font(font(k, 15.0, 400.0)))
+            .a11y_hidden()
     } else {
         let glyph = match widget.kind.as_deref().map(connector_widget::app) {
             Some("mail") => &super::icons::MAIL,
@@ -901,7 +901,11 @@ fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> E
             Some("calendar") => &icons::CALENDAR_DAYS,
             _ => &icons::LAYOUT_DASHBOARD,
         };
-        icons::coin(k, glyph, 24.0)
+        row()
+            .size(24.0, 24.0)
+            .center()
+            .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
+            .a11y_hidden()
     };
 
     let title = text(widget.name.clone())
@@ -936,7 +940,7 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
     } else {
         hit.path.rsplit('/').next().unwrap_or(&hit.path).to_owned()
     };
-    let lead = space::marks::mark(&hit.kind, &display_name).coin(28.0, k);
+    let lead = space::marks::mark(&hit.kind, &display_name).el(24.0, k);
     let snippet = hit
         .snippet
         .as_deref()
@@ -998,7 +1002,11 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         "shared_memory" => &super::icons::USERS_GROUP,
         _ => &super::icons::FILE_TEXT,
     };
-    let lead = icons::coin(k, glyph, 24.0);
+    let lead = row()
+        .size(24.0, 24.0)
+        .center()
+        .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
+        .a11y_hidden();
 
     let badge = row()
         .px(6.0)

@@ -494,11 +494,7 @@ pub(super) fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Color::TRANSPARENT
         })
         .hover(crate::theme::hover_fill(k))
-        .child(crate::view::icons::coin(
-            k,
-            &crate::view::icons::GLOBE,
-            28.0,
-        ))
+        .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.icon_base))
         .child(
             text(shown)
                 .font(crate::theme::font(k, 15.0, 500.0))
@@ -858,9 +854,10 @@ pub(super) fn choice_card(
         .or(below.as_ref())
         .map_or_else(|| name.clone(), |line| format!("{name}, {line}"));
     let (ink, muted, glyph) = (k.c.text_base, k.c.text_muted, k.c.icon_base);
+    let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
-    let coin = crate::view::icons::coin(k, mark, if server { 36.0 } else { MODEL_TILE });
+    let tile = if server { 36.0 } else { MODEL_TILE };
     let choice = crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
@@ -871,7 +868,14 @@ pub(super) fn choice_card(
                 .min_w(0.0)
                 .gap(if compact { 6.0 } else { 12.0 })
                 .center_y()
-                .child(coin)
+                .child(
+                    el().size(tile, tile)
+                        .radius(crate::theme::radius::MD)
+                        .fill(wash)
+                        .center()
+                        .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(glyph))
+                        .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)
@@ -923,7 +927,8 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     let custom_allowed = crate::capabilities::node_custom_vendors(s);
     let mark = |id: &str| {
         if id == "custom" {
-            view::icons::coin(k, &view::icons::GLOBE, 22.0)
+            let glyph = icon(&view::icons::GLOBE, theme::coin_glyph(22.0));
+            theme::coin(k, 22.0, glyph.color(k.c.icon_base))
         } else {
             view::panels::providers::brands::coin(id, 22.0, k)
         }

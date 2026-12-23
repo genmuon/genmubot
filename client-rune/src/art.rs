@@ -337,7 +337,20 @@ fn face(s: &State, k: &rune_kit::Kit, emoji: Option<&str>, size: f32, role: &str
             role,
             PortraitSource::Fixed,
         ),
-        None => crate::view::icons::coin(k, &crate::view::icons::USER, size),
+        // Avatar.css owner: the accent washed into the key face, standing raised.
+        None => crate::theme::raise_on(
+            k,
+            el(),
+            crate::theme::accent_wash(k, crate::theme::face_fill(k)),
+        )
+        .size(size, size)
+        .radius(crate::theme::radius::MD)
+        .center()
+        .child(
+            rune::icon(&crate::view::icons::USER, (size * 0.5).round())
+                .color(k.c.icon_base)
+                .a11y_hidden(),
+        ),
     }
 }
 

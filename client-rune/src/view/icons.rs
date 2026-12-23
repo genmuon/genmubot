@@ -237,34 +237,6 @@ pub fn hover_glyph(
         )
 }
 
-/// A glyph on its round key ([`crate::theme::coin`]), tinted when its row or key is hovered.
-pub fn coin(k: &rune_kit::Kit, glyph: &'static Icon, size: f32) -> rune::El {
-    coin_in(k, glyph, size, [k.c.icon_base, k.c.text_accent], false)
-}
-
-/// [`coin`] in an ink of its own, or chosen.
-pub fn coin_in(
-    k: &rune_kit::Kit,
-    glyph: &'static Icon,
-    size: f32,
-    inks: [rune::Color; 2],
-    chosen: bool,
-) -> rune::El {
-    let stroke = if size <= 24.0 { 2.2 } else { 2.0 };
-    let px = crate::theme::coin_glyph(size);
-    crate::theme::coin(k, size, hover_glyph(glyph, px, stroke, inks, chosen))
-}
-
-/// [`coin`] of a switch that is on: the disc takes the theme's tint.
-pub fn coin_lit(k: &rune_kit::Kit, glyph: &'static Icon, size: f32) -> rune::El {
-    let face = crate::theme::face_fill(k).alpha(1.0);
-    let ground = crate::theme::mix_srgb(face, k.c.bg_accent, if k.dark { 0.45 } else { 0.24 });
-    let stroke = if size <= 24.0 { 2.2 } else { 2.0 };
-    let mark =
-        rune::icon(stroked(glyph, stroke), crate::theme::coin_glyph(size)).color(k.c.text_accent);
-    crate::theme::coin_on(k, size, Some(ground), mark)
-}
-
 /// A key's glyph is drawn at 2, an xs key's at 2.2.
 pub fn for_button(icon: &'static Icon, xs: bool) -> &'static Icon {
     stroked(icon, if xs { 2.2 } else { 2.0 })

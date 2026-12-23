@@ -84,16 +84,28 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
             .size(size, size)
             .center()
             .radius(crate::theme::radius::PILL)
-            .hover_group()
-            .press_scale(if disabled { 1.0 } else { 0.94 })
-            .focus_halo(k, crate::theme::radius::PILL)
-            .child(icons::coin_in(
-                k,
-                &panels::icons::SHIELD_CHECK,
-                size - 4.0,
-                [ink, hover_ink],
-                false,
-            ))
+            .fill(if open {
+                crate::theme::hover_fill(k)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(if disabled {
+                rune::Color::TRANSPARENT
+            } else {
+                crate::theme::hover_fill(k)
+            })
+            .press(if disabled {
+                rune::Color::TRANSPARENT
+            } else {
+                k.c.pressed
+            })
+            .focus_halo(k, crate::theme::radius::MD)
+            .child(
+                rune::icon(&panels::icons::SHIELD_CHECK, 20.0)
+                    .color(ink)
+                    .group_color(hover_ink)
+                    .a11y_hidden(),
+            )
             .on_drawn_layout_tx(|s: &mut State, rect, tx| {
                 s.motion.record_anchor(APPROVAL_MENU, rect);
                 tx.live_only();

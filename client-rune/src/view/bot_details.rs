@@ -1276,7 +1276,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     };
     let gear = (!side_renaming).then(|| {
         let gear_bot = id;
-        super::icon_button(
+        super::round_icon_button(
             "bot-side-settings",
             tr("Bot 设置"),
             &super::icons::GEAR,

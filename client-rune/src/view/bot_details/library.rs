@@ -113,7 +113,7 @@ pub(super) fn take_preview(s: &mut State) -> bool {
 }
 
 fn glyph(k: &Kit, icon: &'static rune::Icon) -> El {
-    crate::view::icons::coin(k, icon, 28.0)
+    rune::icon(icon, 20.0).color(k.c.icon_base).a11y_hidden()
 }
 
 fn download(
@@ -131,7 +131,7 @@ fn download(
         &super::super::icons::DOWNLOAD,
         28.0,
         k,
-        Look::default().disabled(disabled),
+        Look::secondary().disabled(disabled),
         press,
     )
 }

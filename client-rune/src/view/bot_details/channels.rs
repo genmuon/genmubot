@@ -324,13 +324,11 @@ fn close_other_idle_forms(s: &mut State, id: &str, keep: Channel) {
 fn channel_mark(channel: Channel, k: &Kit) -> El {
     let slug = slug(channel);
     if super::super::panels::connections::brands::has_mark(slug) {
-        return super::super::panels::connections::brands::coin(slug, 28.0, k);
+        return super::super::panels::connections::brands::mark_sized(slug, 16.0, k);
     }
     if channel == Channel::Telegram {
-        return crate::theme::coin(
-            k,
-            28.0,
-            rune::icon(&super::super::icons::SEND, 15.0)
+        return row().size(16.0, 16.0).center().a11y_hidden().child(
+            rune::icon(&super::super::icons::SEND, 16.0)
                 .color(crate::theme::parse("#26A5E4").unwrap_or(k.c.text_accent)),
         );
     }
@@ -340,13 +338,17 @@ fn channel_mark(channel: Channel, k: &Kit) -> El {
         .next()
         .map(|c| c.to_ascii_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
-    crate::theme::coin(
-        k,
-        28.0,
-        text(initial)
-            .font(font(k, 12.0, 600.0))
-            .color(k.c.text_weak),
-    )
+    row()
+        .size(16.0, 16.0)
+        .center()
+        .radius(crate::theme::radius::SM)
+        .fill(crate::theme::tint(k))
+        .a11y_hidden()
+        .child(
+            text(initial)
+                .font(font(k, 12.0, 600.0))
+                .color(k.c.text_weak),
+        )
 }
 
 fn status_line(words: String, tone: Option<super::super::badge::Tone>, k: &Kit) -> El {

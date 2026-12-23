@@ -358,6 +358,11 @@ fn text_link(
     }
 }
 
+/// The file type lettered on an attachment's icon: part of the drawing, not a line of text.
+const EXTENSION_MARK: f32 = 7.5;
+/// An attachment's page, drawn large enough to carry that lettering.
+const FILE_MARK: f32 = 30.0;
+
 /// Non-interactive list row layout (no misleading hover fill on static headers or status rows).
 fn list_line_static(min_h: f32, leading: Option<El>, title: El, subtitle: Option<El>) -> El {
     let words = match subtitle {
@@ -429,9 +434,48 @@ pub(super) fn display_name(raw: &str) -> String {
     }
 }
 
-/// The attachment's format at a glance, as the Space draws it.
+/// The attachment's format at a glance, as Mail and Gmail show it: a page with its type on a
+/// coloured tag (PDF red, Word blue, sheets green…), a plain page when the type is unknown.
 fn file_mark(name: &str, k: &Kit) -> El {
-    super::space::marks::mark("file", name).coin(28.0, k)
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .filter(|extension| (1..=4).contains(&extension.len()))
+        .unwrap_or_default();
+    let hue = match extension.as_str() {
+        "pdf" => Some("#e5484d"),
+        "doc" | "docx" | "rtf" | "pages" => Some("#2f6feb"),
+        "xls" | "xlsx" | "csv" | "tsv" | "numbers" => Some("#1f9d55"),
+        "ppt" | "pptx" | "key" => Some("#e8730c"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" => Some("#8e4ec6"),
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" => Some("#d6409f"),
+        "mp4" | "webm" | "mov" => Some("#0e9aa7"),
+        "zip" | "rar" | "7z" | "gz" | "tar" => Some("#a16d2b"),
+        _ => None,
+    }
+    .and_then(crate::theme::parse);
+    let mark = el().size(26.0, 30.0).a11y_hidden().child(
+        rune::icon(&super::icons::FILE, FILE_MARK)
+            .color(hue.map_or(k.c.icon_base, |hue| hue.alpha(0.7)))
+            .pin(Some(-2.0), Some(0.0), None, None),
+    );
+    let Some(hue) = hue else {
+        return mark;
+    };
+    mark.child(
+        row()
+            .pin(Some(-1.0), None, None, Some(4.0))
+            .px(2.0)
+            .h(11.0)
+            .radius(crate::theme::radius::XS)
+            .center_y()
+            .fill(hue)
+            .child(
+                text(extension.to_ascii_uppercase())
+                    .font(crate::theme::font(k, EXTENSION_MARK, 700.0))
+                    .color(rune::Color::WHITE),
+            ),
+    )
 }
 
 fn size_label(bytes: u64) -> String {

@@ -1416,13 +1416,13 @@ pub(super) fn message_row_indexed(
         let copy_key = format!("message-copy-{id}");
         let done = s.copied(&copy_key);
         // A narrow window is a finger's: the keys under a reply are the size of the header's.
-        let (key_box, key_coin) = if prose && super::island_dock::narrow(s) {
-            (super::panels::KEY, 28.0)
+        let (key_box, key_glyph) = if prose && super::island_dock::narrow(s) {
+            (super::panels::KEY, 16.0)
         } else {
-            (24.0, 24.0)
+            (24.0, 14.0)
         };
         let tool_key = |key: String, label: &str, glyph: &'static rune::Icon, k: &Kit| {
-            tool_key(key, label, glyph, key_coin, k).size(key_box, key_box)
+            tool_key(key, label, glyph, key_glyph, k).size(key_box, key_box)
         };
         let time = timestamp
             .as_ref()
@@ -2040,7 +2040,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 .gap(6.0)
                 .shrink()
                 .center_y()
-                .child(icons::coin(k, super::markdown::file_mark(&name), 24.0))
+                .child(rune::icon(super::markdown::file_mark(&name), 16.0).color(k.c.icon_base))
                 .child(caption)
                 .on_press(move |s: &mut State| {
                     if preview {
@@ -2081,7 +2081,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 
 /// A key of the bar over a message: its glyph alone, a round tint under the pointer. It records
 /// where it is, so the menu it opens hangs from it.
-fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, coin: f32, k: &Kit) -> El {
+fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, px: f32, k: &Kit) -> El {
     let anchor = key.clone();
     super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
@@ -2092,8 +2092,13 @@ fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, coin: f32, k: 
         .center()
         .radius(crate::theme::radius::PILL)
         .hover_group()
-        .press_scale(0.92)
-        .child(icons::coin(k, glyph, coin))
+        .hover(crate::theme::hover_fill(k))
+        .press(k.c.pressed)
+        .child(
+            rune::icon(icons::for_button(glyph, true), px)
+                .color(k.c.icon_base)
+                .group_color(k.c.text_accent),
+        )
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             s.motion.record_anchor(&anchor, rect);
             tx.live_only();
@@ -2650,7 +2655,7 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
 }
 
 fn action_card(s: &State, m: &Value, k: &Kit) -> El {
-    use super::action_card::{ActionCard, QUESTION, shelf_note};
+    use super::action_card::{ActionCard, QUESTION, app_mark, shelf_note};
     use super::choice_group::{Choice, ChoiceGroup};
     let question = m["role"] == "question";
     let action = &m["action"];
@@ -2719,7 +2724,10 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .min_w(0.0)
                     .gap(10.0)
                     .center_y()
-                    .child(icons::coin(k, &super::icons::TERMINAL, 32.0))
+                    .child(app_mark(
+                        rune::icon(&super::icons::TERMINAL, 16.0).color(k.c.icon_base),
+                        k,
+                    ))
                     .child(header_copy),
             );
             if pending {
@@ -3106,7 +3114,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     }
     let card = ActionCard {
         key: format!("action-{id}"),
-        app: app.unwrap_or_else(|| icons::coin(k, &QUESTION, 32.0)),
+        app: app.unwrap_or_else(|| app_mark(rune::icon(&QUESTION, 20.0).color(k.c.icon_base), k)),
         title: title.unwrap_or_else(|| {
             text(tr("需要你的批准"))
                 .font(font(k, 13.0, 600.0))

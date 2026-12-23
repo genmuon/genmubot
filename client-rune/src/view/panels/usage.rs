@@ -144,7 +144,7 @@ pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
             let label_w = rune::text::measure(&label, &[], font(k, 12.0, 600.0), None)
                 .0
                 .ceil();
-            let show_active_label = chosen && (label_w + 160.0 <= width);
+            let show_active_label = chosen && (label_w + 152.0 <= width);
             let tab = tabs::held(strip, key, false, choose, |choose| {
                 tabs::tab(
                     k,

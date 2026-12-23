@@ -886,10 +886,11 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
         .size(key, key)
         .center()
         .radius(crate::theme::radius::PILL)
-        .hover_group()
-        .press_scale(0.94)
+        .fill(Color::TRANSPARENT)
+        .hover(crate::theme::hover_fill(k))
+        .press(k.c.pressed)
         .focus_halo(k, crate::theme::radius::PILL)
-        .child(crate::theme::coin(k, key - 4.0, bolts));
+        .child(bolts);
     let id = id.to_owned();
     Some(button.on_press(move |s: &mut State| cycle_speed(s, &id)))
 }

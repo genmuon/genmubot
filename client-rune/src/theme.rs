@@ -717,25 +717,10 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     layers
 }
 
-/// The round key an app's or a model maker's mark stands on: a domed disc set in a shallow ring.
-/// The ring is sunk into the page and catches light along its lower lip; the disc rises out of
-/// it, lit from above.
+/// The round key a model provider's mark stands on: a domed disc set in a shallow ring. The ring is
+/// sunk into the page and catches light along its lower lip; the disc rises out of it, lit from
+/// above.
 pub fn coin(k: &Kit, size: f32, mark: El) -> El {
-    coin_on(k, size, None, mark)
-}
-
-/// How wide the disc of a coin is inside its ring.
-pub fn coin_disc(size: f32) -> f32 {
-    size - 2.0 * (size * 0.075).round().max(2.0)
-}
-
-/// How large a glyph is drawn on a coin: 12 at 22, 13 at 24, 15 at 28, 17 at 32, 20 at 40.
-pub fn coin_glyph(size: f32) -> f32 {
-    (size * 0.46 + 2.0).round()
-}
-
-/// [`coin`] with a disc of the mark's own ground, in dark too.
-pub fn coin_on(k: &Kit, size: f32, ground: Option<Color>, mark: El) -> El {
     let ink = cast(k);
     let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
         y,
@@ -784,10 +769,9 @@ pub fn coin_on(k: &Kit, size: f32, ground: Option<Color>, mark: El) -> El {
             ],
         )
     };
-    let [top, foot] = ground.map_or(faces, |ground| [ground, mix_srgb(ground, ink, 0.07)]);
-    let disc = coin_disc(size);
+    let [top, foot] = faces;
+    let disc = size - 2.0 * (size * 0.075).round().max(2.0);
     let round = |e: El, size: f32| e.size(size, size).radius(radius::PILL);
-    // The light lies over the mark, which may cover the whole disc.
     let dome = light
         .into_iter()
         .fold(round(el().absolute(0.0, 0.0), disc), El::box_shadow);
@@ -803,6 +787,11 @@ pub fn coin_on(k: &Kit, size: f32, ground: Option<Color>, mark: El) -> El {
         .fold(round(el(), size).fill(seat).center(), El::box_shadow)
         .child(raised)
         .a11y_hidden()
+}
+
+/// How large a mark is drawn on a coin: 12 at 22, 15 at 28, 17 at 32.
+pub fn coin_glyph(size: f32) -> f32 {
+    (size * 0.46 + 2.0).round()
 }
 
 const DANGER_GHOST_FILL: f32 = 0.12;

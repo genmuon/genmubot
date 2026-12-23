@@ -264,7 +264,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             .gap(8.)
             .hover(theme::hover_fill(k))
             .press(k.c.pressed)
-            .child(bookmark_mark(s, k, &entry, 24.))
+            .child(bookmark_mark(s, k, &entry, 16.))
             .child(caption(entry.name))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 if s.island_dock

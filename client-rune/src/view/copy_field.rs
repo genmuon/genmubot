@@ -45,9 +45,11 @@ fn build(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El {
                     .sequence(rune::Sequence::new(&POP)),
             )
     } else {
-        el().size(side, side)
-            .center()
-            .child(icons::coin(k, &icons::COPY, 24.0))
+        el().size(side, side).center().child(
+            rune::icon(&icons::COPY, 15.0)
+                .color(k.c.icon_base)
+                .group_color(k.c.text_accent),
+        )
     };
     let value_text = value.to_owned();
     let key_owned = key.to_owned();

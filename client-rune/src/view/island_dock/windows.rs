@@ -1259,7 +1259,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     let bookmarks: Vec<_> = glance::sort_groups(s).into_iter().flatten().collect();
     let mut initials = bookmark_initials(&bookmarks);
     let initial = initials.remove(id).filter(|_| folded);
-    let (mark, cue) = desktop_mark(s, k, &item, 34.0, initial);
+    let (mark, cue) = desktop_mark(s, k, &item, 22.0, initial);
     let face = row()
         .key("widget-face")
         .role("button")
@@ -1370,7 +1370,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .fill(crate::theme::sheet(s, k))
         .group_opacity(0.0, 1.0)
         .group_focus_within("widget-island-pill")
-        .child(super::super::icon_key::icon_key_tx(
+        .child(super::super::icon_key::round_icon_key_tx(
             "widget-compact-dock",
             tr("放回侧边栏"),
             &icons::LOG_OUT,
@@ -1379,7 +1379,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             Default::default(),
             dock_current,
         ))
-        .child(super::super::icon_key::icon_key_tx(
+        .child(super::super::icon_key::round_icon_key_tx(
             "widget-shrink",
             tr("最小化"),
             &icons::MINIMIZE2,
@@ -2493,7 +2493,7 @@ mod tests {
                 w.settle_all();
                 w.frame(0.);
                 let more = format!("island-more-{id}");
-                let expected = (28., 28., [crate::theme::radius::PILL; 4]);
+                let expected = (28., 28., [crate::theme::radius::MD; 4]);
                 assert!(w.find(&format!("island-dock-{id}")).is_none());
                 assert!(w.find(&format!("island-chrome-{id}")).is_some());
                 for &primary in primaries {
@@ -3741,13 +3741,8 @@ mod tests {
             rt.frame(0.);
             for (id, mark) in marks {
                 if !stacked {
-                    let at = format!("island-bookmark-{id}/face/glyph/");
-                    let shown = rt
-                        .elements()
-                        .into_iter()
-                        .find(|e| e.path.contains(&at) && e.path.contains("/initial/"))
-                        .and_then(|e| e.text);
-                    assert_eq!(shown.as_deref(), mark, "{id} on the rail");
+                    let at = format!("island-bookmark-{id}/face/glyph/initial/");
+                    assert_eq!(cue(&rt, &at).as_deref(), mark, "{id} on the rail");
                 }
                 let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
                 rt.with_window(&key, |w| {

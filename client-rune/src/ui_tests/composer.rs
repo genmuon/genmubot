@@ -1982,13 +1982,9 @@ fn a_zoomed_composer_wraps_the_draft_and_keeps_the_recipient_accessible() {
     assert_eq!(input["placeholder"], "发送消息");
     settle_rt(&mut rt);
     let same_row = |rt: &Runtime<State>| {
-        let middle = |key: &str| {
-            let [_, y, _, h] = rect(rt, key);
-            y + h / 2.
-        };
-        let plus = middle("composer-plus");
+        let top = rect(rt, "composer-plus")[1];
         for key in ["send", "composer-voice", "composer-options"] {
-            assert!((middle(key) - plus).abs() < 1., "{key} wrapped");
+            assert!((rect(rt, key)[1] - top).abs() < 1., "{key} wrapped");
         }
     };
     same_row(&rt);

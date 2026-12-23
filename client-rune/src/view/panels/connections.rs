@@ -1357,9 +1357,22 @@ fn status(item: &Value) -> String {
     }
 }
 
+/// A connector's own mark, for an approval card's AppMark.
+pub(crate) fn brand_mark(id: &str, k: &Kit) -> El {
+    brands::mark(id, k)
+}
+
+/// A brand's mark at `size`, such as a mail provider's 16pt logo.
+pub(crate) fn brand_mark_sized(id: &str, size: f32, k: &Kit) -> El {
+    brands::mark_sized(id, size, k)
+}
+
 fn mark(item: &Value, k: &Kit) -> El {
-    let id = item["id"].as_str().unwrap_or_default();
-    brands::coin(id, 40.0, k)
+    el().size(40.0, 40.0)
+        .radius(crate::theme::radius::MD)
+        .fill(k.c.layer_02)
+        .center()
+        .child(brands::mark(item["id"].as_str().unwrap_or_default(), k))
 }
 
 fn app_card(item: &Value, key: String, k: &Kit) -> El {
@@ -2642,7 +2655,7 @@ fn repositories(s: &State, k: &Kit) -> El {
                 .key(format!("connection-repository-{name}"))
                 .gap(8.0)
                 .center_y()
-                .child(crate::view::icons::coin(k, &glyphs::GITHUB, 22.0))
+                .child(rune::icon(&glyphs::GITHUB, 14.0).color(k.c.icon_base))
                 .child(copy(name, k).grow(1.0).min_w(0.0).max_lines(1))
         }),
     )

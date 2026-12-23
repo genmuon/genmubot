@@ -1958,7 +1958,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 32.0,
                 k,
                 if history_open {
-                    Look::on()
+                    Look::accent()
                 } else {
                     Look::default()
                 },

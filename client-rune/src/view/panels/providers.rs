@@ -917,7 +917,7 @@ fn add_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         let name = tr(preset["name"].as_str().unwrap_or(id));
         list = list
             .item_tx(format!("vendor-add-{id}"), name, open(id.to_owned()))
-            .lead(brands::mark(id, k));
+            .lead(brands::coin(id, 22.0, k));
     }
     if custom {
         list = list.item_tx("vendor-add-new", tr("自定义"), open("new".into()));

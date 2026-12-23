@@ -701,7 +701,13 @@ fn named(
         .gap(6.0)
         .center_y()
         .radius(crate::theme::radius::MD)
-        .child(super::icons::coin(k, glyph, 22.0))
+        .child(super::icons::hover_glyph(
+            glyph,
+            16.0,
+            1.8,
+            [k.c.icon_base, k.c.text_accent],
+            false,
+        ))
         .child(
             text(short_name(&name))
                 .font(font(k, 13.0, 400.0))
@@ -900,7 +906,13 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .grow(1.0)
                 .min_w(0.0)
                 .radius(crate::theme::radius::MD)
-                .child(super::icons::coin(k, &icons::BOOKMARK, 22.0))
+                .child(super::icons::hover_glyph(
+                    &icons::BOOKMARK,
+                    16.0,
+                    1.8,
+                    [k.c.icon_base, k.c.text_accent],
+                    false,
+                ))
                 .child(
                     text(preview)
                         .font(font(k, 13.0, 400.0))
@@ -1964,7 +1976,7 @@ pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(icon_button(
+        .child(round_icon_button(
             "chat-side-close",
             tr("关闭"),
             &icons::X,
