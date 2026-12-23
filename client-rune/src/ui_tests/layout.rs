@@ -836,6 +836,53 @@ fn the_error_toast_reads_across() {
     }
 }
 
+/// What pops up above the composer stays over it: never past its sides, at any window width.
+#[test]
+fn toasts_stay_as_wide_as_the_composer_at_most() {
+    let mut wrong = Vec::new();
+    for (width, side) in [
+        (1600.0, false),
+        (1280.0, false),
+        (1280.0, true),
+        (980.0, false),
+        (390.0, false),
+    ] {
+        for message in [
+            "连不上 Genmubot，请检查网络。".repeat(12),
+            "发送失败".to_owned(),
+        ] {
+            let rt = open_rt((width, 860.0), |s| {
+                s.chat_side = side;
+                s.error = Some(message.clone());
+                s.notice = Some(message.clone());
+            });
+            let mut offline = open_rt((width, 860.0), |s| {
+                s.chat_side = side;
+                s.chat_read_error = Some(message.clone());
+                s.update_notice = Some(crate::model::UpdateNotice::Ready("9.9.9".into()));
+            });
+            offline.frame(0.0);
+            for (rt, key) in [
+                (&rt, "error-toast"),
+                (&rt, "notice-toast"),
+                (&offline, "chat-read-error"),
+                (&offline, "desktop-update-notice"),
+            ] {
+                let [x, _, w, _] = rect(rt, "composer");
+                let [left, _, wide, _] = rect(rt, key);
+                let inside = left >= x - 0.5 && left + wide <= x + w + 0.5;
+                let centred = ((left + wide / 2.0) - (x + w / 2.0)).abs() < 1.0;
+                if !inside || !centred {
+                    wrong.push(format!(
+                        "{width} {side} {key}: {left}+{wide}, composer {x}+{w}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A long file name is cut short inside its chip: the size and the cross stay in the chip.
 #[test]
 fn a_long_attachment_name_stays_inside_its_chip() {
