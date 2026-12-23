@@ -524,9 +524,16 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
     pin_handle(s, k, id, source, root, owner, None)
 }
 
+pub(super) fn folds(node: &Value) -> bool {
+    let p = &node["p"];
+    p["fold"].as_nonempty_str().is_some()
+        || p["fold"] == true
+        || (p["fold"] != false && p["folded"].is_boolean())
+}
+
 /// The title a reply's card stands under, which is also the key that keeps it.
 pub(super) fn titled(root: &Value) -> Option<&str> {
-    (root["t"] == "card")
+    (root["t"] == "card" && !folds(root))
         .then(|| root["p"]["title"].as_nonempty_str())
         .flatten()
 }

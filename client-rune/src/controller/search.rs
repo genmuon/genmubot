@@ -6,7 +6,6 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
-const HIGHLIGHT: Duration = Duration::from_millis(1800);
 
 pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -14,6 +13,7 @@ pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             state.search.highlight = None;
+            state.search.highlight_card = None;
             changed = true;
         }
     }
@@ -135,13 +135,13 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
             .min_by_key(|(_, id)| id.abs_diff(entry_id))
     });
     if let Some((index, entry)) = row {
-        let key = crate::view::message_search_target(state, index, entry, location.card);
+        let card = location.card;
+        let key = crate::view::message_search_target(state, index, entry, card);
         state.search.location = None;
         state.search.reading_history = false;
-        state.search.highlight = Some((entry, Instant::now() + HIGHLIGHT));
+        state.flash_search_card(index, entry, card, tx);
         tx.instant();
         tx.scroll_center_in_instant("chat-scroll", key);
-        tx.wake_after(HIGHLIGHT);
         return true;
     }
     if state.older.is_some_and(|first| entry_id < first) {
@@ -413,12 +413,9 @@ mod tests {
             let (x, y) = rt.find(&format!("search-hit-{id}")).expect("search result");
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(0.0);
-            assert_eq!(
-                rt.state.search.location.as_ref().map(|loc| loc.entry_id),
-                Some(id)
-            );
-            load(&mut rt);
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
 
             assert!(rt.state.search.location.is_none());
             assert!(
@@ -659,6 +656,136 @@ mod tests {
         assert!(!changed);
         assert!(state.messages.is_empty());
         assert!(state.search.highlight.is_none());
+    }
+
+    #[test]
+    fn jumping_to_folded_narration_stays_open_after_highlight_expires_and_card_jump_tints_only_card()
+     {
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        let card_a = "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Alpha Card\"},\"c\":[{\"t\":\"text\",\"p\":{\"value\":\"First\"}}]}\n```";
+        let card_b = "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Beta Card\"},\"c\":[{\"t\":\"text\",\"p\":{\"value\":\"Second\"}}]}\n```";
+        let entries = json!({
+            "entries": [
+                {"id": 10, "task_id": "t1", "kind": "user_message", "content": "Run check"},
+                {"id": 11, "task_id": "t1", "kind": "task_event", "created_at": "2026-12-08T00:00:00Z", "event": {"kind": "running", "data": {}}},
+                {"id": 12, "task_id": "t1", "kind": "task_event", "event": {"kind": "output", "data": {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "read_file", "input": {"path": "src/main.rs"}}]}
+                }}},
+                {"id": 13, "task_id": "t1", "kind": "task_event", "event": {"kind": "output", "data": {
+                    "type": "user",
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1", "is_error": false}]}
+                }}},
+                {"id": 14, "task_id": "t1", "kind": "task_event", "event": {"kind": "output", "data": {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "id": "a14", "text": "Checking the build logs first."}
+                }}},
+                {"id": 15, "task_id": "t1", "kind": "task_event", "event": {"kind": "output", "data": {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "id": "a15", "text": "Build succeeded cleanly."}
+                }}},
+                {"id": 16, "task_id": "t1", "kind": "task_event", "created_at": "2026-12-08T00:00:02Z", "event": {"kind": "completed", "data": {}}},
+                {"id": 20, "task_id": "t2", "kind": "user_message", "content": "Show cards"},
+                {"id": 21, "task_id": "t2", "kind": "task_event", "event": {"kind": "output", "data": {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "id": "a21", "text": format!("{card_a}\n\n{card_b}")}
+                }}}
+            ]
+        });
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 820.0),
+            Env::new(false, 1.0),
+        );
+        rt.update_if(|s, tx| {
+            apply(
+                s,
+                Event::ChatPrepared {
+                    view: s.chat_view,
+                    bot: "alpha".into(),
+                    thread: None,
+                    prepared: prepared_fixture(entries),
+                },
+                tx,
+            )
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let has_text = |rt: &Runtime<State>, needle: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+        };
+        assert!(!has_text(&rt, "Checking the build logs first."));
+        assert!(has_text(&rt, "Build succeeded cleanly."));
+
+        // Jump to entry 14 via search::after_chat; narration opens and stays open after highlight expires.
+        rt.update(|s, tx| {
+            s.search.location = Some(crate::model::SearchLocation {
+                scope: s.composition_scope().unwrap(),
+                entry_id: 14,
+                assistant: true,
+                card: None,
+            });
+            assert!(after_chat(s, &[], tx));
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Checking the build logs first."));
+        assert!(
+            rt.state
+                .edits
+                .contains_key("narration-open-message-reply:t1:0")
+        );
+
+        // Expire the 1.8s search highlight via search::poll and verify narration does not re-collapse.
+        rt.update(|s, tx| {
+            s.search.highlight = Some((14, Instant::now() - Duration::from_millis(5)));
+            assert!(poll(s, 3.0, tx));
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.search.highlight.is_none());
+        assert!(
+            has_text(&rt, "Checking the build logs first."),
+            "jumped narration must remain open after 1.8s highlight expires"
+        );
+
+        // Jumping to card ordinal 1 on entry 21 highlights only reply-card-1, not reply-card-0 or bubble.
+        let baseline_bubbles: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("message-bubble"))
+            .map(|e| (e.path, e.fill))
+            .collect();
+        rt.update(|s, tx| {
+            s.search.location = Some(crate::model::SearchLocation {
+                scope: s.composition_scope().unwrap(),
+                entry_id: 21,
+                assistant: true,
+                card: Some(1),
+            });
+            assert!(after_chat(s, &[], tx));
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.search.highlight_card, Some(1));
+        assert_eq!(element(&rt, "reply-card-0").fill, rune::Color::TRANSPARENT);
+        assert_ne!(element(&rt, "reply-card-1").fill, rune::Color::TRANSPARENT);
+        for (path, fill) in &baseline_bubbles {
+            let now = rt
+                .elements()
+                .into_iter()
+                .find(|e| &e.path == path)
+                .expect("message bubble");
+            assert_eq!(
+                now.fill, *fill,
+                "card jump must not wash the enclosing message bubble"
+            );
+        }
     }
 
     #[test]

@@ -977,13 +977,16 @@ pub(super) fn slash_menu(s: &State, k: &Kit) -> Option<El> {
         .map(|(index, item)| {
             let called = called.clone();
             let command_label = format!("/{}", item.name);
-            let mut head = row().gap(6.0).center_y().min_w(0.0).child(
+            let mut head = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
                 text(&command_label)
                     .max_lines(1)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
                     .font(font(k, 13.0, 600.0))
                     .color(k.c.text_base),
             );
-            if item.title != item.name {
+            if !item.title.is_empty() && item.title != item.name {
                 head = head.child(
                     text(&item.title)
                         .max_lines(1)
@@ -994,27 +997,50 @@ pub(super) fn slash_menu(s: &State, k: &Kit) -> Option<El> {
                         .color(k.c.text_weak),
                 );
             }
-            let copy = if item.summary.is_empty() {
-                head.grow(1.0)
-            } else {
-                super::titled(k, head, &item.summary, k.c.text_muted)
-            };
-            let source = item.source.clone();
-            popup_option(
+            let source = text(item.source.clone())
+                .max_lines(1)
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted);
+            let summary = item
+                .summary
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let option = popup_option(
                 k,
                 format!("slash-option-{}", item.id),
                 &command_label,
                 index == active,
-                4.0,
+                if summary.is_empty() { 4.0 } else { 6.0 },
                 move |s| pick_slash(s, &called, &item),
-            )
-            .child(copy)
-            .child(
-                text(source)
-                    .max_lines(1)
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted),
-            )
+            );
+            if summary.is_empty() {
+                option.child(head).child(source)
+            } else {
+                option.child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(head)
+                                .child(source),
+                        )
+                        .child(
+                            text(summary)
+                                .max_lines(1)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(font(k, 12.0, 400.0))
+                                .color(k.c.text_muted),
+                        ),
+                )
+            }
         })
         .collect();
     Some(popup_menu(s, k, "slash-menu", 360.0, status, rows))
@@ -1281,6 +1307,86 @@ mod tests {
             unwrap_action(a),
             Action::HandoffThread { bot, .. } if bot == "bot-dev"
         )));
+    }
+
+    #[test]
+    fn slash_menu_stacks_summary_below_title_and_keeps_long_hyphenated_skill_readable() {
+        use rune::{Env, Runtime};
+
+        let mut s = test_state();
+        s.panel_cache.insert(
+            skills_path("bot-dev"),
+            json!({
+                "skills": [{
+                    "name": "create-formal-verification-skill-for-distributed-consensus",
+                    "file": "skills/create-formal-verification-skill-for-distributed-consensus.md",
+                    "title": "形式化验证",
+                    "summary": "证明并发状态机不变量并生成模型检查脚本"
+                }]
+            }),
+        );
+        s.composer = rune::TextEdit::new("/create-formal");
+        s.composer.focused = true;
+
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                slash_menu(s, &k).unwrap_or_else(col)
+            },
+            (380.0, 260.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        let all = rt.elements();
+        let cmd = all
+            .iter()
+            .find(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("/create-formal"))
+            })
+            .expect("command text")
+            .rect;
+        let title = all
+            .iter()
+            .find(|e| e.text.as_deref() == Some("形式化验证"))
+            .expect("title text")
+            .rect;
+        let summary = all
+            .iter()
+            .find(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("证明并发状态机"))
+            })
+            .expect("summary text")
+            .rect;
+        let source = all
+            .iter()
+            .find(|e| {
+                e.text.as_deref().is_some_and(|t| {
+                    t != "形式化验证"
+                        && !t.starts_with("/create-formal")
+                        && !t.starts_with("证明并发状态机")
+                })
+            })
+            .expect("source label")
+            .rect;
+
+        assert!(
+            title[2] > 20.0,
+            "title must not be crushed to 0pt: {title:?}"
+        );
+        assert!(
+            (source[1] - cmd[1]).abs() < 4.0 && source[0] >= title[0] + title[2] - 0.5,
+            "source must sit right-aligned on row 1: cmd={cmd:?} title={title:?} source={source:?}"
+        );
+        assert!(
+            summary[1] >= cmd[1] + cmd[3] - 1.0,
+            "summary must stack on row 2 below command/title/source: cmd={cmd:?} summary={summary:?}"
+        );
     }
 
     mod team_mention_connector_properties {

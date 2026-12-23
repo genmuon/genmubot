@@ -1308,7 +1308,7 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             ("message-copy-2", "one two "),
             ("message-regenerate-2", "one two "),
             ("message-edit-1", "question two "),
-            ("reaction-remove-2", "one two "),
+            ("reaction-remove-2-0", "one two "),
             ("message-bookmarked-2", "one two "),
             ("retry-failed", "one two "),
             ("retry-stopped", "one two "),

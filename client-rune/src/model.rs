@@ -456,6 +456,7 @@ pub(crate) struct SearchState {
     pub location: Option<SearchLocation>,
     pub reading_history: bool,
     pub highlight: Option<(i64, Instant)>,
+    pub highlight_card: Option<usize>,
 }
 
 impl SearchState {
@@ -475,6 +476,7 @@ impl SearchState {
         self.location = None;
         self.reading_history = false;
         self.highlight = None;
+        self.highlight_card = None;
     }
 }
 
@@ -1212,6 +1214,16 @@ pub(crate) struct TurnEdit {
     pub(crate) task: String,
     pub(crate) saved_text: String,
     pub(crate) saved_references: crate::composition::References,
+    pub(crate) saved_attachments: Vec<Value>,
+    pub(crate) saved_repositories: Vec<String>,
+}
+
+pub(crate) fn conversation_draft_key(conversation: &crate::composition::Conversation) -> String {
+    if conversation.thread.is_empty() {
+        conversation.bot.clone()
+    } else {
+        format!("{}#{}", conversation.bot, conversation.thread)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2603,6 +2615,12 @@ impl State {
             let _ = self
                 .composition
                 .set_reply(edit.conversation, edit.saved_references.reply);
+            self.restore_turn_edit_media(
+                &pending.key,
+                edit.saved_attachments,
+                edit.saved_repositories,
+                true,
+            );
             if !edit.saved_text.is_empty() {
                 remaining = edit.saved_text;
             }
@@ -2622,6 +2640,7 @@ impl State {
         let Some(pending) = self.pending_send.take() else {
             return false;
         };
+        let pending_repos = pending.repositories.clone();
         if !pending.repositories.is_empty() {
             let repos = self
                 .draft_repositories
@@ -2659,6 +2678,30 @@ impl State {
             && let Some(edit) = pending.saved_editing_turn
             && self.editing_turn.is_none()
         {
+            if !edit.saved_repositories.is_empty()
+                && let Some(repos) = self.draft_repositories.get_mut(&pending.key)
+            {
+                repos.retain(|r| pending_repos.contains(r) || !edit.saved_repositories.contains(r));
+                if repos.is_empty() {
+                    self.draft_repositories.remove(&pending.key);
+                }
+            }
+            if !edit.saved_attachments.is_empty()
+                && let Some(files) = self.draft_attachments.get_mut(&pending.key)
+            {
+                files.retain(|f| {
+                    let id = f["id"].as_str();
+                    id.is_some_and(|id| pending.attachment_ids.iter().any(|s| s == id))
+                        || !id.is_some_and(|id| {
+                            edit.saved_attachments
+                                .iter()
+                                .any(|saved| saved["id"].as_str() == Some(id))
+                        })
+                });
+                if files.is_empty() {
+                    self.draft_attachments.remove(&pending.key);
+                }
+            }
             self.editing_turn = Some(edit);
             let at = pending.snapshot.scope.conversation.clone();
             let _ = self
@@ -2809,22 +2852,34 @@ impl State {
             return;
         }
         let conversation = sent.scope.conversation.clone();
-        let (saved_text, saved_references) = if let Some(existing) = self
-            .editing_turn
-            .as_ref()
-            .filter(|edit| edit.conversation == conversation)
-        {
-            (
-                existing.saved_text.clone(),
-                existing.saved_references.clone(),
-            )
-        } else {
-            self.cancel_edit_turn();
-            (
-                self.composer.text.clone(),
-                self.composition.references(&conversation),
-            )
-        };
+        let key = conversation_draft_key(&conversation);
+        let (saved_text, saved_references, saved_attachments, saved_repositories) =
+            if let Some(existing) = self
+                .editing_turn
+                .as_ref()
+                .filter(|edit| edit.conversation == conversation)
+            {
+                (
+                    existing.saved_text.clone(),
+                    existing.saved_references.clone(),
+                    existing.saved_attachments.clone(),
+                    existing.saved_repositories.clone(),
+                )
+            } else {
+                self.cancel_edit_turn();
+                (
+                    self.composer.text.clone(),
+                    self.composition.references(&conversation),
+                    self.draft_attachments
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    self.draft_repositories
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            };
         let refs = sent.references;
         if let Err(error) = self
             .composition
@@ -2840,34 +2895,88 @@ impl State {
             self.error = Some(error);
             return;
         }
+        self.draft_attachments.remove(&key);
+        self.draft_repositories.remove(&key);
+        *self.attachment_revisions.entry(key).or_default() += 1;
         self.editing_turn = Some(TurnEdit {
             conversation,
             task: task.to_owned(),
             saved_text,
             saved_references,
+            saved_attachments,
+            saved_repositories,
         });
+        let was_focused = self.composer.focused;
         self.composer = TextEdit::new(&sent.original_text);
+        self.composer.focused = was_focused;
         self.composer_edited();
+    }
+    pub(crate) fn restore_turn_edit_media(
+        &mut self,
+        key: &str,
+        saved_attachments: Vec<Value>,
+        saved_repositories: Vec<String>,
+        merge_remaining: bool,
+    ) {
+        let files = if merge_remaining {
+            let mut merged = saved_attachments;
+            if let Some(remaining) = self.draft_attachments.remove(key) {
+                for item in remaining {
+                    let dup = item["id"]
+                        .as_str()
+                        .is_some_and(|id| merged.iter().any(|m| m["id"].as_str() == Some(id)));
+                    if !dup {
+                        merged.push(item);
+                    }
+                }
+            }
+            merged
+        } else {
+            saved_attachments
+        };
+        if files.is_empty() {
+            self.draft_attachments.remove(key);
+        } else {
+            self.draft_attachments.insert(key.to_owned(), files);
+        }
+        let repos = if merge_remaining {
+            let mut merged = saved_repositories;
+            if let Some(remaining) = self.draft_repositories.remove(key) {
+                for repo in remaining {
+                    if !merged.contains(&repo) {
+                        merged.push(repo);
+                    }
+                }
+            }
+            merged
+        } else {
+            saved_repositories
+        };
+        if repos.is_empty() {
+            self.draft_repositories.remove(key);
+        } else {
+            self.draft_repositories.insert(key.to_owned(), repos);
+        }
+        *self.attachment_revisions.entry(key.to_owned()).or_default() += 1;
     }
     /// Restores the draft and references saved before editing a turn, leaving the original turn intact.
     pub(crate) fn cancel_edit_turn(&mut self) {
         let Some(edit) = self.editing_turn.take() else {
             return;
         };
-        let key = if edit.conversation.thread.is_empty() {
-            edit.conversation.bot.clone()
-        } else {
-            format!("{}#{}", edit.conversation.bot, edit.conversation.thread)
-        };
+        let key = conversation_draft_key(&edit.conversation);
         let _ = self
             .composition
             .set_mentions(edit.conversation.clone(), edit.saved_references.mentions);
         let _ = self
             .composition
             .set_reply(edit.conversation, edit.saved_references.reply);
+        self.restore_turn_edit_media(&key, edit.saved_attachments, edit.saved_repositories, false);
         self.drafts.insert(key.clone(), edit.saved_text.clone());
         if self.draft_key() == key {
+            let was_focused = self.composer.focused;
             self.composer = TextEdit::new(&edit.saved_text);
+            self.composer.focused = was_focused;
             self.composer_edited();
         }
     }
@@ -2918,10 +3027,18 @@ impl State {
         }
     }
 
-    pub(crate) fn flash_search_entry(&mut self, entry_id: i64, tx: &mut rune::Tx) {
+    pub(crate) fn flash_search_card(
+        &mut self,
+        index: usize,
+        entry_id: i64,
+        card: Option<usize>,
+        tx: &mut rune::Tx,
+    ) {
+        crate::view::timeline::open_narration_for_entry(self, index, entry_id);
         if entry_id > 0 {
             let duration = Duration::from_millis(1800);
             self.search.highlight = Some((entry_id, Instant::now() + duration));
+            self.search.highlight_card = card;
             tx.wake_after(duration);
         }
     }
@@ -2941,7 +3058,7 @@ impl State {
                     .any(|item| item["entry_id"].as_i64() == Some(entry_id))
             })
     }
-    fn remember_thread(&mut self) {
+    pub(crate) fn remember_thread(&mut self) {
         if let Some(bot) = &self.selected {
             if let Some(thread) = &self.thread {
                 self.thread_of.insert(bot.clone(), thread.clone());
@@ -3611,14 +3728,18 @@ impl State {
         let Some(session) = self.backend_session.or(self.fixture.then_some(0)) else {
             return;
         };
-        if self.selected.as_deref() != Some(&hit.bot_id) {
-            self.select_bot(hit.bot_id.clone());
-        }
         let thread = self
             .normalize_bot_thread(&hit.bot_id, hit.thread.as_deref())
             .map(str::to_owned);
-        // Read the latest page even for the currently open tab, then walk toward the hit.
-        self.select_thread(thread);
+        if self.selected.as_deref() != Some(&hit.bot_id) {
+            if thread.is_none() {
+                self.thread_of.remove(&hit.bot_id);
+            }
+            self.select_bot_in(hit.bot_id.clone(), thread);
+        } else {
+            // Read the latest page even for the currently open tab, then walk toward the hit.
+            self.select_thread(thread);
+        }
         if self.is_room_selected() {
             crate::view::coordination::open_records(self);
         }

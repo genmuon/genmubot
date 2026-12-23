@@ -1689,3 +1689,110 @@ fn finished_tool_reply_folds_leading_progress_narration_until_expanded() {
         "clicking disclosure should expand folded progress narration"
     );
 }
+
+#[test]
+fn narration_fold_rejects_reports_lists_math_and_tilde_fences_and_distinct_reactions_work() {
+    use crate::composition::{DraftBook, Scope};
+    use serde_json::json;
+
+    let long_prose = "Checking deployment status across every region. ".repeat(5);
+    for (case, report) in [
+        ("over-160-chars", long_prose.as_str()),
+        ("three-lines", "Line one\nLine two\nLine three"),
+        ("multi-paragraph", "First paragraph.\n\nSecond paragraph."),
+        ("heading", "# Deployment Summary\nAll services healthy."),
+        ("bullet-dash", "- Checked primary database"),
+        ("bullet-star", "* Checked replica lag"),
+        ("bullet-plus", "+ Checked cache hit rate"),
+        ("blockquote", "> Note from release log"),
+        ("pipe-table", "| Service | Status |"),
+        ("numbered-list", "1. Checked database\n2. Checked cache"),
+        ("tilde-fence", "~~~sh\nkubectl get pods\n~~~"),
+        ("display-math-dollar", "$$x^2 + y^2 = z^2$$"),
+        ("display-math-bracket", "\\[E = mc^2\\]"),
+    ] {
+        assert!(
+            !is_short_narration(report),
+            "case {case} must not be treated as short progress narration"
+        );
+        let s = State {
+            ready: true,
+            bots: vec![json!({"id": "ads", "name": "ops"})],
+            selected: Some("ads".into()),
+            messages: vec![json!({
+                "id": "reply:t1:0",
+                "entry": 10,
+                "role": "assistant",
+                "task_id": "t1",
+                "text": format!("{report}\n\nDone."),
+                "parts": [
+                    {"id": 10, "text": report},
+                    {"id": 11, "text": "Done."}
+                ],
+                "run_steps": [
+                    {"kind": "connector", "text": "ops", "status": "done"}
+                ]
+            })],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| message_row(s, 0, &crate::theme::kit(false), 640.0),
+            (640.0, 480.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements().iter().all(|e| {
+                !e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("narration-toggle-"))
+            }),
+            "case {case} should remain unfolded"
+        );
+    }
+
+    // Decimal numbers at the start of a line are plain narration, not numbered lists.
+    assert!(is_short_narration(
+        "3.14 seconds elapsed while reading metrics."
+    ));
+
+    // Multiple user reaction pills on one message get distinct keys, and edit_turn focuses desktop composer.
+    let sent = DraftBook::default()
+        .capture(Scope::new(1, "ads", None), "Check pods", &[])
+        .unwrap();
+    let mut s = State {
+        ready: true,
+        backend_session: Some(1),
+        bots: vec![json!({"id": "ads", "name": "ops"})],
+        selected: Some("ads".into()),
+        messages: vec![json!({
+            "id": 1,
+            "entry": 1,
+            "role": "user",
+            "task_id": "t1",
+            "task_status": "completed",
+            "text": "Check pods"
+        })],
+        reactions: vec![
+            json!({"entry": 1, "who": "user", "emoji": "+"}),
+            json!({"entry": 1, "who": "user", "emoji": "!"}),
+        ],
+        ..State::default()
+    };
+    s.retry_sources.insert("t1".into(), sent);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| message_row(s, 0, &crate::theme::kit(false), 640.0),
+        (640.0, 320.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("reaction-remove-1-0").is_some());
+    assert!(rt.find("reaction-remove-1-1").is_some());
+
+    assert!(!rt.state.composer.focused);
+    edit_turn(&mut rt.state, "t1");
+    assert!(rt.state.editing_current_turn());
+    assert_eq!(rt.state.composer.focused, !super::quota::PHONE);
+}

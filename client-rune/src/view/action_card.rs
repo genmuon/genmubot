@@ -227,6 +227,8 @@ mod tests {
             };
             (rect(ASK), rect(why))
         };
+        let ([_, y, _, h], [_, why_y, ..]) = words(560.0, "Read only");
+        assert!(why_y < y + h, "a short reason stays beside the request");
         let (natural, _) = rune::text::measure(ASK, &[], font(&k, 13.0, 600.0), None);
         for width in [300.0, 390.0, 560.0] {
             let ([_, y, w, h], [_, why_y, why_w, _]) = words(width, WHY);
@@ -240,7 +242,5 @@ mod tests {
             );
             assert!(why_w <= width, "{width}: the reason stays inside the card");
         }
-        let ([_, y, _, h], [_, why_y, ..]) = words(560.0, "Read only");
-        assert!(why_y < y + h, "a short reason stays beside the request");
     }
 }

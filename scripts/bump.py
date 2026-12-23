@@ -88,19 +88,6 @@ def has_release_lead(words):
     return bool(lead) and bool(rest) and len(lead) <= 64 and "。" not in lead and ". " not in lead
 
 
-def valid_summary(summary):
-    if not isinstance(summary, dict) or set(summary) != set(LANGUAGES):
-        return False
-    for lang in LANGUAGES:
-        value = summary.get(lang)
-        if not isinstance(value, str):
-            return False
-        trimmed = value.strip()
-        if not trimmed or len(trimmed) > 140 or trimmed.endswith((".", "。")):
-            return False
-    return True
-
-
 def merged_prs():
     """Number and title of every PR merged since the version last changed.
 
@@ -131,24 +118,16 @@ def account_for(merged, lines, quiet):
 
 
 def date_notes(version):
-    """Move staged release notes under "next" (and summaries["next"]) to `version`, dated today."""
+    """Move staged release notes under "next" to `version`, dated today."""
     notes = json.loads(NOTES.read_text())
     lines = notes.pop("next", [])
     quiet = notes.pop("quiet", [])
     account_for(merged_prs(), lines, quiet)
-    summaries = dict(notes.pop("summaries", {}))
-    next_summary = summaries.pop("next", None)
     if not lines:
-        if next_summary is not None:
-            raise SystemExit('release-notes.json: summaries["next"] is set while "next" is empty')
         if quiet:
-            notes = {"next": [], "summaries": summaries, **notes}
+            notes = {"next": [], **notes}
             NOTES.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n")
         return
-    if not valid_summary(next_summary):
-        raise SystemExit(
-            'release-notes.json: summaries["next"] must summarize the release in all 15 languages without a trailing period'
-        )
     said = {
         line["zh"]
         for key, old in notes.items()
@@ -177,8 +156,7 @@ def date_notes(version):
             + " / ".join(again)
         )
     dates = {version: date.today().isoformat(), **notes.pop("dates", {})}
-    summaries = {version: next_summary, **summaries}
-    notes = {"next": [], "dates": dates, "summaries": summaries, version: lines, **notes}
+    notes = {"next": [], "dates": dates, version: lines, **notes}
     NOTES.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n")
 
 

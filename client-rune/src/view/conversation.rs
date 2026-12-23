@@ -1026,32 +1026,31 @@ pub(super) fn chat(
     );
     if let Some(trouble) = offline_trouble(s) {
         surface = surface.child(
-            row()
-                .key("chat-read-error")
-                .role("status")
-                .w_full()
-                .max_w(chat_column(s))
-                .self_center()
-                .gap(8.0)
-                .center_y()
-                .padding(8.0)
-                .mb(6.0)
-                .radius(crate::theme::radius::MD)
-                .fill(k.c.warning.bg)
-                .child(
-                    text(trouble)
-                        .color(k.c.warning.fg)
-                        .font(font(k, 12.0, 400.0))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                )
-                .child(goes_on_typing(
-                    s,
-                    button("reconnect", tr("重试"), k, |s| {
-                        s.dispatch(Action::Refresh)
-                    }),
-                )),
+            composer_column(s, narrow, pad_left).child(
+                over_composer(narrow)
+                    .key("chat-read-error")
+                    .role("status")
+                    .gap(8.0)
+                    .center_y()
+                    .padding(8.0)
+                    .mb(6.0)
+                    .radius(crate::theme::radius::MD)
+                    .fill(k.c.warning.bg)
+                    .child(
+                        text(trouble)
+                            .color(k.c.warning.fg)
+                            .font(font(k, 12.0, 400.0))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere(),
+                    )
+                    .child(goes_on_typing(
+                        s,
+                        button("reconnect", tr("重试"), k, |s| {
+                            s.dispatch(Action::Refresh)
+                        }),
+                    )),
+            ),
         );
     }
     if super::update::unhidden(s)
@@ -1062,7 +1061,11 @@ pub(super) fn chat(
             s.motion.reduced_motion(),
         )
     {
-        surface = surface.child(col().w_full().items_center().pb(8.0).child(notice));
+        surface = surface.child(
+            composer_column(s, narrow, pad_left)
+                .pb(8.0)
+                .child(over_composer(narrow).justify_center().child(notice)),
+        );
     }
     surface = surface.child(composer);
     if s.files_over || super::chat_drop::over(s) {

@@ -78,7 +78,8 @@ pub(super) fn answer(
     room: f32,
     handle: Option<El>,
 ) -> El {
-    let titled = node["t"] == "card" && str_of(node, "title").is_some();
+    let has_title = node["t"] == "card" && str_of(node, "title").is_some();
+    let titled = answers::titled(node).is_some();
     let mut cx = Cx {
         in_row: false,
         s,
@@ -120,7 +121,7 @@ pub(super) fn answer(
         return card(&cx, node, &root, None);
     }
     if let Some(handle) = handle {
-        if titled {
+        if has_title {
             cx.handle = Some(&handle);
             return part(&cx, node, &root);
         }
@@ -1600,14 +1601,13 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                 let (toggled, flip) = crate::view::connector_widget::folding(cx.s, cx.id, fold);
                 let folded = initial_folded ^ toggled;
                 shut = folded;
-                keeps_typing(cx, row())
+                let reset = title_reset(cx, node).then(|| answers::reset_icon(cx.s, k, cx.id));
+                let button = keeps_typing(cx, row())
                     .key(format!("widget-fold-{path}"))
                     .role("button")
                     .label(title.to_owned())
                     .expanded(!folded)
                     .focusable(true)
-                    .self_stretch()
-                    .mx(-6.0)
                     .px(6.0)
                     .gap(8.0)
                     .center_y()
@@ -1616,7 +1616,18 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                     .focus_halo(k, crate::theme::radius::MD)
                     .child(words.grow(1.0).min_w(0.0))
                     .child(crate::view::disclosure_chevron(k, !folded))
-                    .on_press(flip)
+                    .on_press(flip);
+                if reset.is_some() || cx.handle.is_some() {
+                    row()
+                        .w_full()
+                        .gap(GAP)
+                        .center_y()
+                        .child(button.ml(-6.0).grow(1.0).min_w(0.0))
+                        .children(reset)
+                        .children(cx.handle.cloned())
+                } else {
+                    button.mx(-6.0).self_stretch()
+                }
             }
         };
         let pin = str_of(node, "repository").filter(|repo| {

@@ -445,6 +445,46 @@ pub(crate) fn message_search_target(
     key
 }
 
+pub(crate) fn open_narration_for_entry(s: &mut State, index: usize, entry: i64) {
+    let Some(message) = s.messages.get(index) else {
+        return;
+    };
+    let parts = message.list("parts");
+    if let Some((part_index, _)) = reply_part(message, entry)
+        && part_index + 1 < parts.len()
+    {
+        let row = s.message_key_at(index);
+        s.edits.entry(format!("narration-open-{row}")).or_default();
+    }
+}
+
+fn is_short_narration(src: &str) -> bool {
+    let trimmed = src.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 160
+        || trimmed.lines().count() > 2
+        || super::markdown::has_reply_card(src, false)
+        || src.contains("```")
+        || src.contains("~~~")
+        || src.contains("$$")
+        || src.contains("\\[")
+    {
+        return false;
+    }
+    !trimmed.lines().any(|raw| {
+        let line = raw.trim_start();
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let numbered = digits > 0 && line[digits..].starts_with(". ");
+        line.starts_with('#')
+            || line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("+ ")
+            || line.starts_with("> ")
+            || line.starts_with('|')
+            || numbered
+    })
+}
+
 /// The face a message a jump landed on wears instead of `fill`: the card itself is tinted, so
 /// the mark has the card's own edge.
 fn landed(fill: Color, k: &Kit) -> Color {
@@ -453,9 +493,11 @@ fn landed(fill: Color, k: &Kit) -> Color {
 
 /// Whether a search or a jump landed on this message as a whole, not on one part of a reply.
 fn is_landed(s: &State, m: &Value) -> bool {
-    s.search
-        .highlight
-        .is_some_and(|(id, _)| reply_part(m, id).is_none() && crate::presentation::has_entry(m, id))
+    s.search.highlight.is_some_and(|(id, _)| {
+        s.search.highlight_card.is_none()
+            && reply_part(m, id).is_none()
+            && crate::presentation::has_entry(m, id)
+    })
 }
 
 fn highlight_search_match(node: El, k: &Kit) -> El {
@@ -978,7 +1020,9 @@ pub(super) fn message_row_indexed(
     let promoted_process = process_only(m);
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
-    let highlighted_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
+    let highlight_card = s.search.highlight_card.filter(|_| search_hit.is_some());
+    let matched_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
+    let highlighted_part = matched_part.filter(|_| highlight_card.is_none());
     let hit = is_landed(s, m);
     // Over a bot's first reply of each day: the date and when it answered.
     let prev_assistant_msg = idx
@@ -1141,6 +1185,8 @@ pub(super) fn message_row_indexed(
         let reply_finished =
             m["streaming"] != true && !all_parts.iter().any(|(part, _)| part["streaming"] == true);
         let has_tools = !m.list("run_steps").is_empty();
+        let flag = format!("narration-open-{row}");
+        let open = s.edits.contains_key(&flag);
         // When a finished tool-using reply begins with short progress narration parts
         // (e.g. "Let me check that..."), fold them behind a quiet disclosure so the final answer
         // leads cleanly while keeping cards, tables, code blocks, and search matches visible.
@@ -1151,12 +1197,7 @@ pub(super) fn message_row_indexed(
                 .enumerate()
                 .take_while(|(idx, (part, _))| {
                     let src = part["text"].as_str().unwrap_or("");
-                    let trimmed = src.trim();
-                    highlighted_part != Some(*idx)
-                        && !trimmed.is_empty()
-                        && !super::markdown::has_reply_card(src, false)
-                        && !src.contains("```")
-                        && !src.contains("\n|")
+                    (open || highlighted_part != Some(*idx)) && is_short_narration(src)
                 })
                 .count();
             if count > 0
@@ -1171,9 +1212,15 @@ pub(super) fn message_row_indexed(
         } else {
             0
         };
+        let card_for_part = |index: usize, part: &Value| {
+            highlight_card.filter(|_| match matched_part {
+                Some(part_idx) => part_idx == index,
+                None => search_hit.is_some_and(|id| {
+                    part["id"].as_i64() == Some(id) || crate::presentation::has_entry(m, id)
+                }),
+            })
+        };
         if fold_end > 0 {
-            let flag = format!("narration-open-{row}");
-            let open = s.edits.contains_key(&flag);
             let label = format!("{} ({fold_end})", tr("任务过程"));
             content = content.child(
                 super::quiet_disclosure(k, format!("narration-toggle-{row}"), label, open)
@@ -1186,14 +1233,14 @@ pub(super) fn message_row_indexed(
             if open {
                 for (index, (part, part_key)) in all_parts[..fold_end].iter().enumerate() {
                     let source = part["text"].as_str().unwrap_or("");
-                    let mut words = super::markdown::reply(
+                    let mut words = super::markdown::reply_with_card(
                         s,
                         source,
                         false,
                         k,
                         m["speaker"].as_str(),
                         cat_actions,
-                        Some(part_key),
+                        Some((part_key, card_for_part(index, part))),
                     )
                     .key(part_key.clone());
                     if highlighted_part == Some(index) {
@@ -1207,14 +1254,14 @@ pub(super) fn message_row_indexed(
             let index = fold_end + offset;
             let source = part["text"].as_str().unwrap_or("");
             let streaming = part["streaming"] == true;
-            let mut words = super::markdown::reply(
+            let mut words = super::markdown::reply_with_card(
                 s,
                 source,
                 streaming,
                 k,
                 m["speaker"].as_str(),
                 cat_actions,
-                Some(part_key),
+                Some((part_key, card_for_part(index, part))),
             )
             .key(part_key.clone());
             if highlighted_part == Some(index) {
@@ -1223,14 +1270,17 @@ pub(super) fn message_row_indexed(
             content = content.child(words);
         }
     } else if role != "file" && !body.is_empty() {
-        let words = super::markdown::reply(
+        let single_card = highlight_card
+            .filter(|_| search_hit.is_some_and(|id| crate::presentation::has_entry(m, id)));
+        let row_key = s.message_key_at(i);
+        let words = super::markdown::reply_with_card(
             s,
             body,
             m["streaming"] == true,
             k,
             m["speaker"].as_str(),
             cat_actions,
-            Some(&s.message_key_at(i)),
+            Some((&row_key, single_card)),
         );
         // A run that stopped early says so behind a warning mark.
         content = content.child(reply_warning(
@@ -1556,7 +1606,7 @@ pub(super) fn message_row_indexed(
             if mine {
                 let emoji = emoji.to_owned();
                 pill = super::icon_key::keeps_typing(pill, super::quota::PHONE)
-                    .key(format!("reaction-remove-{id}"))
+                    .key(format!("reaction-remove-{id}-{index}"))
                     .role("button")
                     .label(format!("{} {emoji}", tr("移除")))
                     .focusable(!s.busy)
@@ -2265,7 +2315,9 @@ fn unread_divider(k: &Kit) -> El {
 fn edit_turn(s: &mut State, task: &str) {
     let typing = super::conversation::typing(s, super::quota::PHONE);
     s.begin_edit_turn(task);
-    s.composer.focused |= typing;
+    if s.editing_current_turn() {
+        s.composer.focused |= typing || !super::quota::PHONE;
+    }
 }
 
 fn deletable(message: &Value) -> Option<(&str, Option<&str>)> {
