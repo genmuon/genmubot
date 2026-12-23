@@ -3983,3 +3983,93 @@ fn historical_call_mcp_tool_and_answered_connector_action_render_cleanly() {
     assert_eq!(steps[1]["kind"], "approval");
     assert_eq!(steps[1]["status"], "done");
 }
+
+#[test]
+fn single_pass_collector_matches_individual_extractors_across_engines() {
+    let entries = vec![
+        json!({"id": 1, "task_id": "t1", "kind": "user_message", "content": "check repo"}),
+        event(2, "t1", "running", json!({})),
+        output(
+            3,
+            "t1",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m1",
+                    "content": [
+                        {"type": "thinking", "thinking": "inspecting workspace"},
+                        {"type": "tool_use", "id": "p1", "name": "TodoWrite", "input": {
+                            "todos": [{"content": "run tests", "status": "in_progress"}]
+                        }},
+                        {"type": "tool_use", "id": "c1", "name": "Bash", "brief": "cargo test", "result_check": "cargo test"}
+                    ]
+                }
+            }),
+        ),
+        output(
+            4,
+            "t1",
+            json!({
+                "type": "user",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": false}]
+                }
+            }),
+        ),
+        output(
+            5,
+            "t1",
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "id": "cmd-1",
+                    "type": "command_execution",
+                    "brief": "git push",
+                    "failed": false,
+                    "result_evidence": {
+                        "check": "pytest",
+                        "passed": true,
+                        "exit_code": 0,
+                        "pull": "https://github.com/acme/repo/pull/42"
+                    }
+                }
+            }),
+        ),
+        output(
+            6,
+            "t1",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m2",
+                    "content": [
+                        {"type": "tool_use", "id": "p2", "name": "TodoWrite", "input": {
+                            "todos": [{"content": "run tests", "status": "completed"}]
+                        }},
+                        {"type": "text", "text": "All green."}
+                    ]
+                }
+            }),
+        ),
+        event(7, "t1", "completed", json!({})),
+        json!({"id": 8, "task_id": "t2", "kind": "user_message", "content": "other task"}),
+    ];
+
+    let refs: Vec<&Value> = entries.iter().filter(|e| e["task_id"] == "t1").collect();
+    let all_flags = web_rules::WANT_PLAN
+        | web_rules::WANT_THINKING
+        | web_rules::WANT_RUN_STEPS
+        | web_rules::WANT_RESULTS;
+    let combined = web_rules::collect_task_artifacts(refs.iter().copied(), all_flags);
+
+    assert_eq!(combined.plan, web_rules::plan(&entries, "t1"));
+    assert_eq!(combined.thinking, web_rules::turn_thinking(&entries, "t1"));
+    assert_eq!(combined.run_steps, web_rules::run_steps(&entries, "t1"));
+    assert_eq!(
+        results::build_result(combined.checks, combined.pulls, Vec::new(), &[]),
+        results::collect(&refs, Vec::new(), &[])
+    );
+    assert_eq!(combined.last_terminal, "completed");
+    assert!(combined.has_user_origin);
+    assert!(!combined.has_ending_signal);
+}

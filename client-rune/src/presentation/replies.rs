@@ -37,12 +37,10 @@ pub fn has_entry(message: &Value, entry: i64) -> bool {
 }
 
 pub fn message_key(message: &Value, index: usize) -> String {
-    if let Some(id) = message["id"].as_str() {
-        format!("message-{id}")
-    } else if let Some(id) = message["id"].as_i64() {
-        format!("message-{id}")
-    } else {
-        format!("message-row-{index}")
+    match &message["id"] {
+        Value::String(id) => format!("message-{id}"),
+        Value::Number(id) if id.is_i64() => format!("message-{id}"),
+        _ => format!("message-row-{index}"),
     }
 }
 
@@ -179,21 +177,25 @@ impl Reply<'_> {
                 if message["speaker"].is_null() {
                     message["speaker"] = plan["speaker"].take();
                 }
-                message["steps"] = plan["steps"].take();
-                message["activity"] = plan["activity"].take();
-                message["run_steps"] = plan["run_steps"].take();
+                for key in ["steps", "activity", "run_steps"] {
+                    message[key] = plan[key].take();
+                }
                 if !plan["thinking"].is_null() {
                     message["thinking"] = plan["thinking"].take();
                 }
             }
             if let Some((_, mut ending)) = ending {
-                message["end_note"] = ending["text"].take();
+                for (dst, src) in [
+                    ("end_note", "text"),
+                    ("failed", "failed"),
+                    ("retryable", "retryable"),
+                    ("end_continue", "continue"),
+                ] {
+                    message[dst] = ending[src].take();
+                }
                 if let Some(detail) = ending.get_mut("detail") {
                     message["end_detail"] = detail.take();
                 }
-                message["failed"] = ending["failed"].take();
-                message["retryable"] = ending["retryable"].take();
-                message["end_continue"] = ending["continue"].take();
             }
             rows.push((position, phase + 1, message));
         }

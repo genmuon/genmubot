@@ -29,6 +29,8 @@ use serde_json::{Map, Value, json};
 // The chat presentation rules (which entries are visible, execution details) are owned by
 // this module.
 mod replies;
+mod results;
+mod web_rules;
 
 /// The plan is rendered as a single live diagram. Project both the text used by
 /// copy/search and the Markdown parts, including an unfinished streamed fence.
@@ -76,7 +78,7 @@ pub(crate) fn hide_coordination_plan(message: &mut Value) {
         }
     }
 }
-mod web_rules;
+
 pub use replies::{ReplyModels, entry_ids, has_entry, message_key, reply_bubbles};
 /// What one chat entry says in the reply, if it is the Bot's words.
 pub use web_rules::dialogue as entry_words;
@@ -90,22 +92,27 @@ fn string<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
+fn has_sensitive_suffix(norm: &[u8]) -> bool {
+    norm.ends_with(b"password")
+        || norm.ends_with(b"apikey")
+        || norm.ends_with(b"accesstoken")
+        || norm.ends_with(b"refreshtoken")
+        || norm.ends_with(b"clientsecret")
+}
+
 fn sensitive(key: &str, include_codes: bool) -> bool {
     let mut buf = [0u8; 20];
     let mut len = 0usize;
-    for b in key.bytes() {
-        if b.is_ascii_alphanumeric() {
-            if len < buf.len() {
-                buf[len] = b.to_ascii_lowercase();
-            }
-            len += 1;
+    for b in key.bytes().filter(u8::is_ascii_alphanumeric) {
+        if len < buf.len() {
+            buf[len] = b.to_ascii_lowercase();
         }
+        len += 1;
     }
     if len <= 18 {
         let norm = &buf[..len];
-        // Drop these fields locally. A six-digit code is not a global ban on
-        // the same number in a pull request, link or unrelated amount.
-        if include_codes
+        // Drop code fields locally; a six-digit code is not a global ban on the same number.
+        return (include_codes
             && matches!(
                 norm,
                 b"otp"
@@ -115,57 +122,44 @@ fn sensitive(key: &str, include_codes: bool) -> bool {
                     | b"onetimepassword"
                     | b"logincode"
                     | b"devicecode"
+            ))
+            || matches!(
+                norm,
+                b"secret"
+                    | b"secrets"
+                    | b"password"
+                    | b"passwd"
+                    | b"passphrase"
+                    | b"token"
+                    | b"accesstoken"
+                    | b"refreshtoken"
+                    | b"idtoken"
+                    | b"apikey"
+                    | b"key"
+                    | b"authorization"
+                    | b"proxyauthorization"
+                    | b"cookie"
+                    | b"setcookie"
+                    | b"credentials"
+                    | b"credential"
+                    | b"privatekey"
+                    | b"clientsecret"
+                    | b"env"
+                    | b"environment"
+                    | b"secretvalue"
             )
-        {
-            return true;
-        }
-        return matches!(
-            norm,
-            b"secret"
-                | b"secrets"
-                | b"password"
-                | b"passwd"
-                | b"passphrase"
-                | b"token"
-                | b"accesstoken"
-                | b"refreshtoken"
-                | b"idtoken"
-                | b"apikey"
-                | b"key"
-                | b"authorization"
-                | b"proxyauthorization"
-                | b"cookie"
-                | b"setcookie"
-                | b"credentials"
-                | b"credential"
-                | b"privatekey"
-                | b"clientsecret"
-                | b"env"
-                | b"environment"
-                | b"secretvalue"
-        ) || norm.ends_with(b"password")
-            || norm.ends_with(b"apikey")
-            || norm.ends_with(b"accesstoken")
-            || norm.ends_with(b"refreshtoken")
-            || norm.ends_with(b"clientsecret");
+            || has_sensitive_suffix(norm);
     }
     let mut tail = [0u8; 12];
     let mut tail_len = 0usize;
-    for b in key.bytes().rev() {
-        if b.is_ascii_alphanumeric() {
-            tail[11 - tail_len] = b.to_ascii_lowercase();
-            tail_len += 1;
-            if tail_len == 12 {
-                break;
-            }
+    for b in key.bytes().rev().filter(u8::is_ascii_alphanumeric) {
+        tail[11 - tail_len] = b.to_ascii_lowercase();
+        tail_len += 1;
+        if tail_len == 12 {
+            break;
         }
     }
-    let norm = &tail[12 - tail_len..];
-    norm.ends_with(b"password")
-        || norm.ends_with(b"apikey")
-        || norm.ends_with(b"accesstoken")
-        || norm.ends_with(b"refreshtoken")
-        || norm.ends_with(b"clientsecret")
+    has_sensitive_suffix(&tail[12 - tail_len..])
 }
 
 fn company_form_key(field: &Value) -> Option<&str> {
@@ -249,22 +243,16 @@ fn find_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> Option<usize> 
     if bytes.len() < n {
         return None;
     }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let last = needle_lower[n - 1];
-    let limit = bytes.len() - n;
-    let mut i = 0;
-    while i <= limit {
-        let b = bytes[i];
-        if (b == first || b == first_upper)
+    let (first, first_upper, last) = (
+        needle_lower[0],
+        needle_lower[0].to_ascii_uppercase(),
+        needle_lower[n - 1],
+    );
+    (0..=bytes.len() - n).find(|&i| {
+        (bytes[i] == first || bytes[i] == first_upper)
             && bytes[i + n - 1].eq_ignore_ascii_case(&last)
             && bytes[i..i + n].eq_ignore_ascii_case(needle_lower)
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    })
 }
 
 pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
@@ -274,24 +262,25 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
             text = text.replace(secret, "[redacted]");
         }
     }
-    // Errors sometimes quote a transport header or URL. Preserve the useful explanation,
-    // while refusing these explicit credential-bearing forms even without a separate field.
     if text.len() < 6 {
         return text;
     }
     if text.as_bytes().iter().any(u8::is_ascii_digit) {
         static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
-                r#"(?i)(\b(?:verification[ _-]?code|login[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|[t]?otp)\b|验证码|驗證碼|認証コード|確認コード|인증번호)([ \t]*(?:is\b|为|為|是|は)?[ \t]*[:：=]?[ \t]*["']?)(?:[0-9]{3}[ -][0-9]{3}|[0-9]{4,8})(?-u:\b)"#
-            ).unwrap()
+                r#"(?i)(\b(?:verification[ _-]?code|login[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|[t]?otp)\b|验证码|驗證碼|認証コード|確認コード|인증번호)([ \t]*(?:is\b|为|為|是|は)?[ \t]*[:：=]?[ \t]*["']?)(?:[0-9]{3}[ -][0-9]{3}|[0-9]{4,8})(?-u:\b)"#,
+            )
+            .unwrap()
         });
         if let std::borrow::Cow::Owned(clean) = CODE.replace_all(&text, "$1$2[redacted]") {
             text = clean;
         }
     }
-    let has_space = text.as_bytes().contains(&b' ');
-    let has_eq = text.as_bytes().contains(&b'=');
-    let has_colon = text.as_bytes().contains(&b':');
+    let (has_space, has_eq, has_colon) = (
+        text.as_bytes().contains(&b' '),
+        text.as_bytes().contains(&b'='),
+        text.as_bytes().contains(&b':'),
+    );
     if !has_space && !has_eq && !has_colon {
         return text;
     }
@@ -313,23 +302,20 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
             let value_start = start + text[start..].len() - text[start..].trim_start().len();
             if text[value_start..].starts_with("[redacted]") {
                 from = value_start + "[redacted]".len();
-                if from >= text.len() {
-                    break;
-                }
-                continue;
-            }
-            let end = text[value_start..]
-                .char_indices()
-                .find(|(_, ch)| {
-                    ch.is_whitespace() || matches!(ch, '&' | ',' | '\'' | '"' | '}' | ']')
-                })
-                .map(|(at, _)| value_start + at)
-                .unwrap_or(text.len());
-            if end > value_start && !text[value_start..end].starts_with("[redacted]") {
-                text.replace_range(value_start..end, "[redacted]");
-                from = value_start + "[redacted]".len();
             } else {
-                from = end.max(start);
+                let end = text[value_start..]
+                    .char_indices()
+                    .find(|(_, ch)| {
+                        ch.is_whitespace() || matches!(ch, '&' | ',' | '\'' | '"' | '}' | ']')
+                    })
+                    .map(|(at, _)| value_start + at)
+                    .unwrap_or(text.len());
+                if end > value_start && !text[value_start..end].starts_with("[redacted]") {
+                    text.replace_range(value_start..end, "[redacted]");
+                    from = value_start + "[redacted]".len();
+                } else {
+                    from = end.max(start);
+                }
             }
             if from >= text.len() {
                 break;
@@ -391,6 +377,12 @@ fn copy_fields(from: &Value, keys: &[&str], secrets: &[String]) -> Map<String, V
         .collect()
 }
 
+fn copy_timestamps(target: &mut Value, source: &Value, secrets: &[String]) {
+    for (key, value) in copy_fields(source, &["created_at", "timestamp"], secrets) {
+        target[key] = value;
+    }
+}
+
 fn safe_file(file: &Value, secrets: &[String]) -> Option<Value> {
     if string(file, "id").is_empty() || string(file, "filename").is_empty() {
         return None;
@@ -435,17 +427,20 @@ pub(super) fn safe_memory_receipt(raw: &Value, secrets: &[String]) -> Option<Val
     if !raw.is_object() {
         return None;
     }
-    let memory_updated = raw["memory_updated"] == true;
-    let shared_updated = raw["shared_updated"] == true;
+    let (memory_updated, shared_updated) =
+        (raw["memory_updated"] == true, raw["shared_updated"] == true);
     let mut skills = Vec::new();
-    for skill in raw.list("skills").iter().filter_map(Value::as_str) {
-        let trimmed = skill.trim();
-        if !valid_receipt_skill(trimmed) {
-            continue;
-        }
-        let clean = redact_text(trimmed, secrets);
-        if valid_receipt_skill(&clean) && !skills.contains(&clean) {
-            skills.push(clean);
+    for trimmed in raw
+        .list("skills")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+    {
+        if valid_receipt_skill(trimmed) {
+            let clean = redact_text(trimmed, secrets);
+            if valid_receipt_skill(&clean) && !skills.contains(&clean) {
+                skills.push(clean);
+            }
         }
     }
     if !memory_updated && !shared_updated && skills.is_empty() {
@@ -463,11 +458,10 @@ pub(super) fn merge_memory_receipt(into: &mut Option<Value>, incoming: Value) {
         *into = Some(incoming);
         return;
     };
-    if incoming["memory_updated"] == true {
-        existing["memory_updated"] = json!(true);
-    }
-    if incoming["shared_updated"] == true {
-        existing["shared_updated"] = json!(true);
+    for flag in ["memory_updated", "shared_updated"] {
+        if incoming[flag] == true {
+            existing[flag] = json!(true);
+        }
     }
     let mut skills: Vec<String> = existing
         .list("skills")
@@ -485,20 +479,18 @@ pub(super) fn merge_memory_receipt(into: &mut Option<Value>, incoming: Value) {
 
 fn entry_memory_receipt(entry: &Value, secrets: &[String]) -> Option<Value> {
     let mut out = None;
-    if let Some(raw) = entry.get("memory_receipt")
-        && let Some(clean) = safe_memory_receipt(raw, secrets)
+    let data = &entry["event"]["data"];
+    for raw in [
+        entry.get("memory_receipt"),
+        data.get("memory_receipt"),
+        (entry["event"]["kind"] == "memory_receipt").then_some(data),
+    ]
+    .into_iter()
+    .flatten()
     {
-        merge_memory_receipt(&mut out, clean);
-    }
-    if let Some(raw) = entry["event"]["data"].get("memory_receipt")
-        && let Some(clean) = safe_memory_receipt(raw, secrets)
-    {
-        merge_memory_receipt(&mut out, clean);
-    }
-    if entry["event"]["kind"] == "memory_receipt"
-        && let Some(clean) = safe_memory_receipt(&entry["event"]["data"], secrets)
-    {
-        merge_memory_receipt(&mut out, clean);
+        if let Some(clean) = safe_memory_receipt(raw, secrets) {
+            merge_memory_receipt(&mut out, clean);
+        }
     }
     out
 }
@@ -539,30 +531,23 @@ pub fn can_keep_grant(action: &Value) -> bool {
 fn gmail_html(page: &str) -> Option<String> {
     let mut document = dom_query::Document::from(page);
     if !document.errors.borrow().is_empty() {
-        // Mail bodies commonly omit a document declaration. Other parse errors stay blocked.
         document = dom_query::Document::from(format!("<!doctype html>{page}"));
         if !document.errors.borrow().is_empty() {
             return None;
         }
     }
-    // These can carry content that a text-only card cannot faithfully describe. CSS may
-    // supply images or generated words too; the owner needs a simpler letter before approving.
     if !document.select("img,picture,svg,math,video,audio,object,embed,iframe,frame,canvas,form,input,button,select,textarea,area,meter,progress,style,link,base,script,template,noscript,[style],[background],[http-equiv]").is_empty() {
         return None;
     }
     document.select("head").remove();
     for link in document.select("a[href]").iter() {
         let destination = link.attr("href")?;
-        // Relative links depend on a context absent from this text preview.
         url::Url::parse(&destination).ok()?;
         link.set_text(&format!("{}（{destination}）", link.text()));
     }
     Some(document.formatted_text().trim().to_owned())
 }
 
-/// A Gmail letter read out of its source for the approval card. Every text is redacted after
-/// MIME decoding, so an encoded subject or a base64 body hides nothing from the filter. `body`
-/// is null when the card could not say faithfully what the letter says.
 fn gmail_letter(source: &[u8], secrets: &[String]) -> Value {
     let letter = mail_parser::MessageParser::default().parse(source);
     let letter = letter.as_ref();
@@ -622,61 +607,46 @@ struct GmailPreviewKey {
     digest: [u8; 32],
 }
 
-struct GmailPreviewEntry {
-    key: GmailPreviewKey,
-    preview: Option<Value>,
-}
-
+#[derive(Default)]
 struct GmailPreviewCache {
-    entries: VecDeque<GmailPreviewEntry>,
+    entries: VecDeque<(GmailPreviewKey, Option<Value>)>,
 }
 
 impl GmailPreviewCache {
     const MAX_ENTRIES: usize = 32;
 
-    fn new() -> Self {
-        Self {
-            entries: VecDeque::new(),
-        }
-    }
-
     fn get(&mut self, key: &GmailPreviewKey) -> Option<Option<Value>> {
-        let index = self.entries.iter().position(|entry| entry.key == *key)?;
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index)?;
-        let preview = entry.preview.clone();
+        let preview = entry.1.clone();
         self.entries.push_back(entry);
         Some(preview)
     }
 
     fn insert(&mut self, key: GmailPreviewKey, preview: Option<Value>) {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
             self.entries.remove(index);
         }
         while self.entries.len() >= Self::MAX_ENTRIES {
             self.entries.pop_front();
         }
-        self.entries.push_back(GmailPreviewEntry { key, preview });
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
+        self.entries.push_back((key, preview));
     }
 }
 
 fn gmail_preview_cache() -> &'static Mutex<GmailPreviewCache> {
     static CACHE: OnceLock<Mutex<GmailPreviewCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(GmailPreviewCache::new()))
+    CACHE.get_or_init(|| Mutex::new(GmailPreviewCache::default()))
 }
 
 pub(crate) fn clear_gmail_preview_cache() {
     if let Ok(mut cache) = gmail_preview_cache().lock() {
-        cache.clear();
+        cache.entries.clear();
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    // Only count parses initiated by this test, even during parallel UI runs.
     static GMAIL_PREVIEW_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -689,15 +659,12 @@ fn gmail_preview_digest(raw: &str, secrets: &[String]) -> [u8; 32] {
         ctx.update(&(secret.len() as u64).to_le_bytes());
         ctx.update(secret.as_bytes());
     }
-    let digest = ctx.finish();
     let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
+    out.copy_from_slice(ctx.finish().as_ref());
     out
 }
 
 fn gmail_preview_cached(action: &Value, request: &Value, secrets: &[String]) -> Option<Value> {
-    // The connector input travels through the MCP 2 MiB line limit. Decode only the stored
-    // request; the letter is read and redacted before any of it reaches the UI.
     let raw = request["body"]["raw"]
         .as_str()
         .filter(|raw| !raw.is_empty() && raw.len() <= 2 * 1024 * 1024)?;
@@ -726,12 +693,11 @@ fn gmail_preview_cached(action: &Value, request: &Value, secrets: &[String]) -> 
 
 fn company_form(form: &Value, secrets: &[String]) -> Option<Value> {
     let project = |fields: &Value| {
-        let fields = fields.as_array()?;
         Some(Value::Array(
             fields
+                .as_array()?
                 .iter()
                 .filter_map(|field| {
-                    // Form keys name business fields. Ordinary request keys remain redacted.
                     let key = company_form_key(field)?;
                     let mut row = Map::new();
                     row.insert("key".into(), json!(key));
@@ -788,8 +754,6 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
         ],
         secrets,
     );
-    // These opaque identifiers authorize a decision against the *stored* payload. Never
-    // regenerate the hash from our redacted preview or send the preview as an operation.
     shown.insert("id".into(), action["id"].clone());
     shown.insert("payload_hash".into(), action["payload_hash"].clone());
     let request = &action["request"];
@@ -823,40 +787,35 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
         );
     }
     if action["connector"] == "question" {
-        let questions = request["body"]
+        let questions: Vec<_> = request["body"]
             .list("questions")
             .iter()
             .map(|question| {
-                let mut question_shown = copy_fields(
+                let mut q = copy_fields(
                     question,
                     &["question", "options", "multiple", "command", "cwd"],
                     secrets,
                 );
                 let secret = question.str_nonempty("secret").is_some();
                 let fields = question.get("secret_fields");
-                question_shown.insert("secret".into(), json!(secret || fields.is_some()));
+                q.insert("secret".into(), json!(secret || fields.is_some()));
                 if let Some(fields) = fields {
-                    // Never turn a malformed form into a plain answer or a single key.
                     let mut names: Vec<String> =
                         serde::Deserialize::deserialize(fields).unwrap_or_default();
                     if !secret || !crate::vault_templates::valid_field_names(&names) {
                         names.clear();
                     }
-                    question_shown.insert("secret_fields".into(), json!(names));
+                    q.insert("secret_fields".into(), json!(names));
                 }
-                Value::Object(question_shown)
+                Value::Object(q)
             })
-            .collect::<Vec<_>>();
+            .collect();
         details.insert("body".into(), json!({"questions": questions}));
     }
-    // The server takes keys and home folders out of a report before storing it, and the card
-    // promises all that goes: hiding a word here would send it unseen.
     if action["connector"] == "report" {
         details.insert("body".into(), request["body"].clone());
     }
     shown.insert("request".into(), Value::Object(details));
-    // Results can include complete remote responses/keys. A small owner-facing error is
-    // sufficient here; successful payloads stay in the controlled tool record.
     if matches!(string(action, "status"), "failed" | "unknown")
         && let Some(error) = action["result"]["error"].as_str()
     {
@@ -865,13 +824,10 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
     Value::Object(shown)
 }
 
-/// The Bot list's approval cards: each stored action as a chat would show it, with `home`, the
-/// Bot whose row it sits under.
 pub fn waiting(actions: &Value) -> Vec<Value> {
     waiting_rows(actions, false)
 }
 
-/// Only personal workbenches return questions. Their answer controls stay in the conversation.
 pub fn waiting_questions(actions: &Value) -> Vec<Value> {
     waiting_rows(actions, true)
 }
@@ -885,8 +841,6 @@ fn waiting_rows(actions: &Value, questions: bool) -> Vec<Value> {
             action_snapshot(action).is_some()
                 && action["request"].is_object()
                 && (action["connector"] == "question") == questions
-                // A read-only approval still explains the policy in its conversation.
-                // Only the sidebar filters who has an action to take.
                 && (!questions || action["status"].as_str().is_none_or(|st| st == "pending"))
         })
         .map(|action| {
@@ -953,31 +907,222 @@ fn card(entry: &Value, action: &Value, secrets: &[String]) -> Value {
     row
 }
 
-mod results;
-
-/// A run's changed files as the chat keeps them.
 fn changed_files(files: &Value, secrets: &[String]) -> Value {
-    let fields = [
+    const FIELDS: &[&str] = &[
         "path", "added", "removed", "diff", "binary", "before", "after", "change",
     ];
     files
         .as_list()
         .iter()
-        .map(|file| Value::Object(copy_fields(file, &fields, secrets)))
+        .map(|file| Value::Object(copy_fields(file, FIELDS, secrets)))
         .collect()
+}
+
+fn apply_file_reverts(row: &mut Value, task_records: &[&Value], secrets: &[String]) {
+    let (mut reverted_files, mut last_skipped) = (Vec::<String>::new(), Value::Null);
+    let (mut saw_revert, mut last_was_reapply) = (false, false);
+    let push_unique = |dest: &mut Vec<String>, list: &[Value]| {
+        for path in list.iter().filter_map(Value::as_str) {
+            let clean = redact_text(path, secrets);
+            if !dest.iter().any(|existing| existing == &clean) {
+                dest.push(clean);
+            }
+        }
+    };
+    for record in task_records {
+        match record["event"]["kind"].as_str() {
+            Some("files_reverted") => {
+                let data = &record["event"]["data"];
+                if let Some(authoritative) = data["reverted_files"].as_array() {
+                    reverted_files.clear();
+                    push_unique(&mut reverted_files, authoritative);
+                    last_was_reapply = data.get("reapplied").is_some();
+                    saw_revert = !last_was_reapply || !reverted_files.is_empty();
+                } else {
+                    saw_revert = true;
+                    last_was_reapply = false;
+                    push_unique(&mut reverted_files, data.list("reverted"));
+                }
+                last_skipped = safe_value(&data["skipped"], secrets, 0);
+            }
+            Some("files_reapplied") => {
+                last_was_reapply = true;
+                let data = &record["event"]["data"];
+                let applied: Vec<String> = data["reapplied"]
+                    .as_array()
+                    .or_else(|| data["files"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|path| redact_text(path, secrets))
+                    .collect();
+                if applied.is_empty() {
+                    reverted_files.clear();
+                } else {
+                    reverted_files.retain(|path| !applied.iter().any(|a| a == path));
+                }
+                last_skipped = Value::Null;
+            }
+            _ => {}
+        }
+    }
+    if !reverted_files.is_empty() || (saw_revert && !last_was_reapply) {
+        let mut map = Map::new();
+        map.insert("reverted".into(), json!(reverted_files));
+        if !last_skipped.is_null() {
+            map.insert("skipped".into(), last_skipped);
+        }
+        row["reverted"] = Value::Object(map);
+        if !reverted_files.is_empty() {
+            row["reverted_files"] = json!(reverted_files);
+        }
+    }
+}
+
+fn runner_notice_row(entry: &Value, secrets: &[String]) -> Option<Value> {
+    let notice = &entry["event"]["data"];
+    let reason = notice["reason"].as_str()?;
+    let text = match reason {
+        "cursor_plugin_unavailable" => t(
+            "本轮可继续聊天。当前 Grok Build CLI 未提供安全输入支持，请更新 Grok Build CLI 后重试。",
+            &[],
+        ),
+        "antigravity_config_unavailable" => t(
+            "本轮可继续聊天。Antigravity 工作区配置无法接入 Genmubot 工具，安全输入不可用。",
+            &[],
+        ),
+        "windows_tools_unavailable" => t(
+            "本轮可继续聊天。Windows 版的这个 CLI 暂时接不上 Genmubot 工具，安全输入不可用。",
+            &[],
+        ),
+        "ssh_deployment_setup" => t("请管理员在团队保险箱配置 SSH / SFTP 连接。", &[]),
+        "execution_permission" => {
+            let message = t_server(
+                notice["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())?,
+            );
+            let label = match notice["tool"].as_str() {
+                Some("connector") => t("Genmubot 连接器", &[]),
+                Some("command") => t("终端", &[]),
+                Some(
+                    tool @ ("Bash" | "PowerShell" | "Read" | "Write" | "Edit" | "Grep" | "Glob"
+                    | "WebSearch" | "WebFetch" | "Agent" | "Task"),
+                ) => tool.to_owned(),
+                _ => String::new(),
+            };
+            if label.is_empty() {
+                message
+            } else {
+                format!("{label}\u{2003}{message}")
+            }
+        }
+        _ => return None,
+    };
+    let mut row = base_row(entry, "system", &text, secrets);
+    row["notice"] = json!(true);
+    if matches!(reason, "ssh_deployment_setup" | "execution_permission") {
+        row[reason] = true.into();
+    }
+    Some(row)
+}
+
+fn task_dialogue_summary(rows: &[(Value, replies::RunModel<'_>)], task_id: &Value) -> String {
+    rows.iter()
+        .filter(|(row, _)| row["task_id"] == *task_id)
+        .filter_map(|(row, _)| web_rules::dialogue(row))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn project_user_message(entry: &Value, secrets: &[String]) -> Value {
+    let role = match string(entry, "origin") {
+        "" | "user" | "room" => "user",
+        "routine" | "system" | "delegate" | "review" | "report" | "pulls" => "system",
+        _ => "assistant",
+    };
+    let content = entry["display_content"]
+        .as_str()
+        .unwrap_or_else(|| string(entry, "content"));
+    let mut row = base_row(entry, role, content, secrets);
+    if entry["reply"].is_object() {
+        let reply = &entry["reply"];
+        let mut visible = copy_fields(reply, &["entry", "from", "name", "text"], secrets);
+        if reply["card"].is_object()
+            && let Ok(mut card) = serde_json::from_value::<crate::composition::WidgetCard>(
+                safe_value(&reply["card"], secrets, 0),
+            )
+        {
+            let quote = visible.get("text").and_then(Value::as_str).unwrap_or("");
+            if reply["card"]["target"] != card.target || !card.matches_row(quote) {
+                card.target.clear();
+            }
+            if reply["from"] == "island" && card.valid_for(quote) {
+                visible.insert("card".into(), json!(card));
+            }
+        }
+        row["reply"] = Value::Object(visible);
+    }
+    if entry["mentions"].is_object() {
+        let source = &entry["mentions"];
+        let mut mentions = Map::new();
+        if source["model"].is_object() {
+            mentions.insert(
+                "model".into(),
+                Value::Object(copy_fields(
+                    &source["model"],
+                    &["provider", "vendor", "model"],
+                    secrets,
+                )),
+            );
+        }
+        if let Some(plugins) = source["plugins"].as_array() {
+            mentions.insert(
+                "plugins".into(),
+                json!(
+                    plugins
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|text| redact_text(text, secrets))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        if let Some(widgets) = source["widgets"].as_array() {
+            mentions.insert(
+                "widgets".into(),
+                json!(
+                    widgets
+                        .iter()
+                        .map(|w| Value::Object(copy_fields(w, &["id", "name"], secrets)))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        row["mentions"] = Value::Object(mentions);
+    }
+    if entry["widgets_removed"] == true {
+        row["widgets_removed"] = json!(true);
+    }
+    if entry["author"].is_object() {
+        row["author"] = Value::Object(copy_fields(&entry["author"], &["user", "name"], secrets));
+    }
+    let files: Vec<_> = entry
+        .list("attachments")
+        .iter()
+        .filter_map(|file| safe_file(file, secrets))
+        .collect();
+    if !files.is_empty() {
+        row["attachments"] = json!(files);
+    }
+    row
 }
 
 /// Project the recorded execution, lifecycle and named delegation stages for this turn.
 fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -> Value {
-    let mut started = None;
-    let mut ended = None;
-    let mut pending = HashSet::new();
-    let mut waiting_since = None;
-    let mut waited_ms = 0_i64;
-    let mut terminal = false;
-    let mut execution = None;
-    let mut latest_report = None;
-    let mut bots = Vec::<(&str, &str, &str)>::new();
+    let (mut started, mut ended, mut waiting_since, mut latest_report) = (None, None, None, None);
+    let (mut pending, mut waited_ms, mut terminal) = (HashSet::new(), 0_i64, false);
+    let (mut execution, mut bots) = (None, Vec::<(&str, &str, &str)>::new());
     for entry in records {
         let event = &entry["event"];
         let data = &event["data"];
@@ -1055,8 +1200,6 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
     let active_bots = task
         .and_then(|task| task["active_descendants"].as_u64())
         .unwrap_or_default();
-    // A delta may retain a parent snapshot while a report task finishes. Once every
-    // named child has reported, its stages give us a better bound than that count.
     let finished =
         terminal && (active_bots == 0 || bots.iter().all(|(_, _, status)| *status != "delegated"));
     let elapsed = started.zip(ended).and_then(|(start, end)| {
@@ -1074,11 +1217,11 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
         return Value::Null;
     }
     let mut activity = json!({
-        "started_ms":started.map(|time| time.timestamp_millis()),
-        "elapsed_secs":elapsed,
-        "finished":finished,
-        "bots":bots.into_iter().map(|(_, name, status)|
-            json!({"name":redact_text(name, secrets), "status":status})
+        "started_ms": started.map(|time| time.timestamp_millis()),
+        "elapsed_secs": elapsed,
+        "finished": finished,
+        "bots": bots.into_iter().map(|(_, name, status)|
+            json!({"name": redact_text(name, secrets), "status": status})
         ).collect::<Vec<_>>()
     });
     if waited_ms > 0 {
@@ -1091,6 +1234,119 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
         activity["execution"] = execution;
     }
     activity
+}
+
+fn ending_note_row(
+    task: &str,
+    ending: web_rules::Ending,
+    retryable: bool,
+    anchor: Option<&Value>,
+    secrets: &[String],
+) -> Value {
+    let failed = !ending.reasons.is_empty() || ending.interrupted;
+    let mut lines = Vec::new();
+    if let Some(fb) = ending.fallback {
+        let from_label = if fb.from_vendor.is_empty() {
+            &fb.from
+        } else {
+            &fb.from_vendor
+        };
+        let to_label = if fb.to_vendor.is_empty() {
+            &fb.to
+        } else {
+            &fb.to_vendor
+        };
+        lines.push(if fb.reason == "upstream_error" {
+            t(
+                "{0} 上游临时故障，已自动切换至 {1} 继续完成",
+                &[from_label, to_label],
+            )
+        } else if fb.from_vendor.is_empty() {
+            t("{0} 的额度用完了，换成 {1} 接着做", &[&fb.from, to_label])
+        } else if !fb.to_vendor.is_empty() {
+            t(
+                "{0} 的 Key 被限流或余额不足，换成 {1} 接着做",
+                &[&fb.from_vendor, &fb.to_vendor],
+            )
+        } else {
+            t(
+                "{0} 的 Key 被限流或余额不足，换成 {1}（用它自己的登录）接着做",
+                &[&fb.from_vendor, &fb.to],
+            )
+        });
+    }
+    if ending.interrupted {
+        lines.push(t("这次没做完：Genmubot 中途重启了", &[]));
+    }
+    if ending.stopped {
+        lines.push(t("已停止", &[]));
+    }
+    if ending.cut {
+        lines.push(t("回答写到长度上限被截断了，可以让 Bot 接着写", &[]));
+    }
+    if !ending.reasons.is_empty() {
+        let reasons = ending
+            .reasons
+            .iter()
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| redact_text(reason, secrets))
+            .collect::<Vec<_>>()
+            .join(&t("；", &[]));
+        lines.push(if reasons.is_empty() {
+            t("执行没有完成", &[])
+        } else {
+            t("执行没有完成{0}", &[&format!("{}{reasons}", t("：", &[]))])
+        });
+    }
+    let mut note = json!({
+        "id": format!("ending:{task}"), "task_id": task, "role": "assistant",
+        "text": lines.join("\n"), "failed": failed, "notice": true, "retryable": retryable,
+    });
+    if ending.capped {
+        note["continue"] = json!(true);
+    }
+    if !ending.detail.is_empty() {
+        let detail: Vec<_> = ending
+            .detail
+            .iter()
+            .map(|l| redact_text(l, secrets))
+            .collect();
+        note["detail"] = json!(detail.join("\n"));
+    }
+    if let Some(anchor) = anchor {
+        copy_timestamps(&mut note, anchor, secrets);
+    }
+    note
+}
+
+#[derive(Default)]
+struct RowBuf {
+    rows: Vec<(usize, usize, Value)>,
+    by_task: HashMap<String, Vec<usize>>,
+}
+
+impl RowBuf {
+    fn push(&mut self, pos: usize, after: usize, row: Value) {
+        let idx = self.rows.len();
+        if let Some(task) = row.str_nonempty("task_id") {
+            self.by_task.entry(task.to_owned()).or_default().push(idx);
+        }
+        self.rows.push((pos, after, row));
+    }
+
+    fn for_task(&self, task: &str) -> &[usize] {
+        self.by_task
+            .get(task)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn max_for_task(&self, task: &str) -> Option<(usize, &Value)> {
+        self.for_task(task)
+            .iter()
+            .map(|&i| (self.rows[i].0, &self.rows[i].2))
+            .max_by_key(|(pos, _)| *pos)
+    }
 }
 
 /// Project raw chat entries and optional action snapshots once before virtual-list layout.
@@ -1108,13 +1364,12 @@ pub(crate) fn dialogue_with_models_and_tasks(
 ) -> (Vec<Value>, ReplyModels) {
     let secrets = known_secrets(messages);
 
-    let mut snapshots = HashMap::<String, Value>::new();
-    let mut action_order = Vec::new();
-    let mut entries = Vec::new();
-    let mut positions = HashMap::new();
-    let mut tasks = HashMap::new();
-    let mut task_order = Vec::new();
-    let mut records = HashMap::<String, Vec<&Value>>::new();
+    let (mut snapshots, mut action_order) = (HashMap::<String, Value>::new(), Vec::new());
+    let (mut entries, mut entry_msg_pos) = (
+        Vec::with_capacity(messages.len()),
+        Vec::with_capacity(messages.len()),
+    );
+    let mut tasks = HashMap::<String, Value>::new();
     for (position, input) in messages.iter().enumerate() {
         if let Some(action) = action_snapshot(input) {
             let id = string(action, "id").to_string();
@@ -1126,8 +1381,6 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 continue;
             }
         }
-        // Secret answers are intentionally not ordinary chat, even if an adapter accidentally
-        // hands us its outgoing payload. Never copy arbitrary extra entry fields into rows.
         if input
             .get("secret")
             .is_some_and(|value| !value.is_null() && value != &json!(false))
@@ -1143,87 +1396,68 @@ pub(crate) fn dialogue_with_models_and_tasks(
         if let Some(object) = entry.as_object_mut() {
             object.remove("assistantText");
         }
-        // Proper chat entries have persistent ids. Missing ids must not share a dedup key.
         if entry["id"].is_null() {
             entry["id"] = json!(format!("entry:{position}"));
         }
-        let task = string(&entry, "task_id").to_string();
-        positions
-            .entry((task.clone(), entry["id"].to_string()))
-            .or_insert(position);
+        let task = string(&entry, "task_id");
         if !task.is_empty() {
-            if !records.contains_key(&task) {
-                task_order.push(task.clone());
-            }
-            records.entry(task.clone()).or_default().push(input);
             if input["task"].is_object() {
-                tasks.insert(task.clone(), input["task"].clone());
-            } else if !tasks.contains_key(&task)
-                && let Some(found) = external_tasks.and_then(|map| map.get(&task))
+                tasks.insert(task.to_owned(), input["task"].clone());
+            } else if !tasks.contains_key(task)
+                && let Some(found) = external_tasks.and_then(|map| map.get(task))
                 && found.is_object()
             {
-                tasks.insert(task.clone(), found.clone());
+                tasks.insert(task.to_owned(), found.clone());
             }
         }
         entries.push(entry);
+        entry_msg_pos.push(position);
     }
+
+    let mut positions = HashMap::<(&str, web_rules::EntryKey<'_>), usize>::new();
+    let (mut task_order, mut task_entries) =
+        (Vec::<&str>::new(), HashMap::<&str, Vec<&Value>>::new());
+    for (idx, entry) in entries.iter().enumerate() {
+        let task = string(entry, "task_id");
+        positions
+            .entry((task, web_rules::EntryKey::from_id(&entry["id"])))
+            .or_insert(entry_msg_pos[idx]);
+        if !task.is_empty() {
+            task_entries
+                .entry(task)
+                .or_insert_with(|| {
+                    task_order.push(task);
+                    Vec::new()
+                })
+                .push(entry);
+        }
+    }
+
     let presented = web_rules::present(&entries);
-    let visible: HashSet<usize> = web_rules::visible(&presented.rows, &entries, &tasks)
-        .into_iter()
-        .collect();
-    let quiet: HashSet<&str> = entries
-        .iter()
-        .filter(|entry| matches!(string(entry, "origin"), "quiet" | "room"))
-        .filter_map(|entry| entry["task_id"].as_str())
-        .collect();
-    let compact_tasks: HashSet<&str> = entries
-        .iter()
-        .filter(|entry| entry["origin"] == "compact")
-        .filter_map(|entry| entry["task_id"].as_str())
-        .collect();
-    let last_task = entries
-        .iter()
-        .rev()
-        .find(|entry| {
-            entry["kind"] == "user_message"
-                && !matches!(string(entry, "origin"), "review" | "compact")
-        })
-        .and_then(|entry| entry["task_id"].as_str())
-        .unwrap_or("");
-    // A group member's latest failed reply can be asked for again; once that member replies
-    // later in the room, older failures no longer show a stale retry button.
-    let room_turns: HashSet<&str> = entries
-        .iter()
-        .filter(|entry| entry["origin"] == "room")
-        .filter_map(|entry| entry["task_id"].as_str())
-        .collect();
-    let mut latest_room_by_member: HashMap<&str, String> = HashMap::new();
-    for task in &task_order {
-        if room_turns.contains(task.as_str())
+    let visible_rows = web_rules::visible_rows(&presented, &tasks);
+    let mut latest_room_by_member: HashMap<&str, &str> = HashMap::new();
+    for &task in &task_order {
+        if presented.room_turns.contains(task)
             && let Some(member) = tasks.get(task).and_then(|t| t["bot_id"].as_str())
         {
-            latest_room_by_member.insert(member, task.clone());
+            latest_room_by_member.insert(member, task);
         }
     }
+
     let mut placed = HashSet::new();
-    let mut rows = Vec::<(usize, usize, Value)>::new();
-    for (at, (entry, model)) in presented.rows.iter().enumerate() {
-        if !visible.contains(&at) {
-            continue;
-        }
+    let mut buf = RowBuf::default();
+    for vrow in visible_rows {
+        let (entry, model) = &presented.rows[vrow.index];
         let task = string(entry, "task_id");
         let position = positions
-            .get(&(task.to_owned(), entry["id"].to_string()))
+            .get(&(task, web_rules::EntryKey::from_id(&entry["id"])))
             .copied()
-            .unwrap_or(at);
+            .unwrap_or(vrow.index);
         if let Some(id) = web_rules::action_id(entry) {
-            if let Some(action) = snapshots.get(&id).filter(|_| placed.insert(id.clone())) {
-                // Keep the ask event for turn timing and duplicate text suppression.
-                // Superseded and timed-out prompts no longer need a chat bubble.
-                if action["connector"] == "question" && action["status"] == "expired" {
-                    continue;
-                }
-                rows.push((position, 0, card(entry, action, &secrets)));
+            if let Some(action) = snapshots.get(&id).filter(|_| placed.insert(id.clone()))
+                && !(action["connector"] == "question" && action["status"] == "expired")
+            {
+                buf.push(position, 0, card(entry, action, &secrets));
             }
             continue;
         }
@@ -1235,164 +1469,43 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 row["view_only"] = json!(true);
                 row["file_count"] = change["file_count"].clone();
             }
-            if let Some(task_records) = records.get(task) {
-                let mut reverted_files: Vec<String> = Vec::new();
-                let mut last_skipped: Value = Value::Null;
-                let mut saw_revert = false;
-                let mut last_was_reapply = false;
-                for record in task_records {
-                    match record["event"]["kind"].as_str() {
-                        Some("files_reverted") => {
-                            let data = &record["event"]["data"];
-                            if let Some(authoritative) = data["reverted_files"].as_array() {
-                                reverted_files.clear();
-                                for path in authoritative.iter().filter_map(Value::as_str) {
-                                    let clean = redact_text(path, &secrets);
-                                    if !reverted_files.iter().any(|existing| existing == &clean) {
-                                        reverted_files.push(clean);
-                                    }
-                                }
-                                last_was_reapply = data.get("reapplied").is_some();
-                                saw_revert = !last_was_reapply || !reverted_files.is_empty();
-                            } else {
-                                saw_revert = true;
-                                last_was_reapply = false;
-                                for path in data.list("reverted").iter().filter_map(Value::as_str) {
-                                    let clean = redact_text(path, &secrets);
-                                    if !reverted_files.iter().any(|existing| existing == &clean) {
-                                        reverted_files.push(clean);
-                                    }
-                                }
-                            }
-                            last_skipped = safe_value(&data["skipped"], &secrets, 0);
-                        }
-                        Some("files_reapplied") => {
-                            last_was_reapply = true;
-                            let data = &record["event"]["data"];
-                            let applied: Vec<String> = data["reapplied"]
-                                .as_array()
-                                .or_else(|| data["files"].as_array())
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .map(|path| redact_text(path, &secrets))
-                                .collect();
-                            if applied.is_empty() {
-                                reverted_files.clear();
-                            } else {
-                                reverted_files.retain(|path| !applied.iter().any(|a| a == path));
-                            }
-                            last_skipped = Value::Null;
-                        }
-                        _ => {}
-                    }
-                }
-                if !reverted_files.is_empty() {
-                    let mut map = serde_json::Map::new();
-                    map.insert("reverted".into(), json!(reverted_files));
-                    if !last_skipped.is_null() {
-                        map.insert("skipped".into(), last_skipped);
-                    }
-                    row["reverted"] = Value::Object(map);
-                    row["reverted_files"] = json!(reverted_files);
-                } else if saw_revert && !last_was_reapply {
-                    let mut map = serde_json::Map::new();
-                    map.insert("reverted".into(), json!([]));
-                    if !last_skipped.is_null() {
-                        map.insert("skipped".into(), last_skipped);
-                    }
-                    row["reverted"] = Value::Object(map);
-                }
+            if let Some(task_records) = task_entries.get(task) {
+                apply_file_reverts(&mut row, task_records, &secrets);
             }
-            rows.push((position, 0, row));
+            buf.push(position, 0, row);
             continue;
         }
-        if web_rules::compaction(entry) {
+        if vrow.compaction {
             let mut row = base_row(entry, "system", "", &secrets);
             row["auto_compact"] = json!(true);
-            rows.push((position, 0, row));
+            buf.push(position, 0, row);
             continue;
         }
         if entry["event"]["kind"] == "runner_notice" {
-            let notice = &entry["event"]["data"];
-            let text = match notice["reason"].as_str() {
-                Some("cursor_plugin_unavailable") => t(
-                    "本轮可继续聊天。当前 Grok Build CLI 未提供安全输入支持，请更新 Grok Build CLI 后重试。",
-                    &[],
-                ),
-                Some("antigravity_config_unavailable") => t(
-                    "本轮可继续聊天。Antigravity 工作区配置无法接入 Genmubot 工具，安全输入不可用。",
-                    &[],
-                ),
-                Some("windows_tools_unavailable") => t(
-                    "本轮可继续聊天。Windows 版的这个 CLI 暂时接不上 Genmubot 工具，安全输入不可用。",
-                    &[],
-                ),
-                Some("ssh_deployment_setup") => {
-                    t("请管理员在团队保险箱配置 SSH / SFTP 连接。", &[])
-                }
-                Some("execution_permission") => {
-                    let Some(message) = notice["message"].as_str().filter(|s| !s.trim().is_empty())
-                    else {
-                        continue;
-                    };
-                    let message = t_server(message);
-                    let label = match notice["tool"].as_str() {
-                        Some("connector") => t("Genmubot 连接器", &[]),
-                        Some("command") => t("终端", &[]),
-                        Some(
-                            tool @ ("Bash" | "PowerShell" | "Read" | "Write" | "Edit" | "Grep"
-                            | "Glob" | "WebSearch" | "WebFetch" | "Agent" | "Task"),
-                        ) => tool.to_owned(),
-                        _ => String::new(),
-                    };
-                    if label.is_empty() {
-                        message
-                    } else {
-                        format!("{label}\u{2003}{message}")
-                    }
-                }
-                _ => continue,
-            };
-            let mut row = base_row(entry, "system", &text, &secrets);
-            row["notice"] = json!(true);
-            if notice["reason"] == "ssh_deployment_setup" {
-                row["ssh_deployment_setup"] = true.into();
-            } else if notice["reason"] == "execution_permission" {
-                row["execution_permission"] = true.into();
+            if let Some(row) = runner_notice_row(entry, &secrets) {
+                buf.push(position, 0, row);
             }
-            rows.push((position, 0, row));
             continue;
         }
         if entry["kind"] == "user_message" {
-            // Sign-ins live in settings; older chats may still hold their notices.
             if entry["origin"] == "notice"
-                && records.get(task).is_some_and(|records| {
-                    records
-                        .iter()
-                        .any(|record| record["event"]["kind"] == "cli_login")
+                && task_entries.get(task).is_some_and(|records| {
+                    records.iter().any(|r| r["event"]["kind"] == "cli_login")
                 })
             {
                 continue;
             }
             if entry["origin"] == "setup" {
-                let summary = presented
-                    .rows
-                    .iter()
-                    .filter(|(row, _)| row["task_id"] == entry["task_id"])
-                    .filter_map(|(row, _)| web_rules::dialogue(row))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let row = base_row(entry, "system", &summary, &secrets);
-                rows.push((position, 0, row));
+                let summary = task_dialogue_summary(&presented.rows, &entry["task_id"]);
+                buf.push(position, 0, base_row(entry, "system", &summary, &secrets));
                 continue;
             }
             if entry["origin"] == "compact" {
                 let task_status = tasks.get(task).map(|t| string(t, "status")).unwrap_or("");
                 let terminal_abort = matches!(task_status, "stopped" | "failed" | "interrupted")
                     || (task_status.is_empty()
-                        && records.get(task).is_some_and(|task_records| {
-                            task_records.iter().any(|r| {
+                        && task_entries.get(task).is_some_and(|records| {
+                            records.iter().any(|r| {
                                 matches!(
                                     string(&r["event"], "kind"),
                                     "stopped" | "failed" | "interrupted"
@@ -1402,118 +1515,25 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 if terminal_abort {
                     continue;
                 }
-                let fallback_summary = records.get(task).and_then(|task_records| {
-                    task_records
+                let fallback_summary = task_entries.get(task).and_then(|records| {
+                    records
                         .iter()
                         .rev()
                         .filter(|row| row["event"]["data"]["compact_fallback"] == true)
                         .find_map(|row| web_rules::dialogue(row))
                 });
-                let summary = fallback_summary.unwrap_or_else(|| {
-                    presented
-                        .rows
-                        .iter()
-                        .filter(|(row, _)| row["task_id"] == entry["task_id"])
-                        .filter_map(|(row, _)| web_rules::dialogue(row))
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                });
+                let summary = fallback_summary
+                    .unwrap_or_else(|| task_dialogue_summary(&presented.rows, &entry["task_id"]));
                 let mut row = base_row(entry, "system", &summary, &secrets);
                 if matches!(task_status, "running" | "queued") {
                     row["running"] = json!(true);
                 }
-                rows.push((position, 0, row));
+                buf.push(position, 0, row);
                 continue;
             }
-            let role = match string(entry, "origin") {
-                "" | "user" | "room" => "user",
-                "routine" | "system" | "delegate" | "review" | "report" | "pulls" => "system",
-                _ => "assistant",
-            };
-            let content = entry["display_content"]
-                .as_str()
-                .unwrap_or_else(|| string(entry, "content"));
-            let mut row = base_row(entry, role, content, &secrets);
-            if entry["reply"].is_object() {
-                let reply = &entry["reply"];
-                let mut visible = copy_fields(reply, &["entry", "from", "name", "text"], &secrets);
-                if reply["card"].is_object()
-                    && let Ok(mut card) = serde_json::from_value::<crate::composition::WidgetCard>(
-                        safe_value(&reply["card"], &secrets, 0),
-                    )
-                {
-                    // A redacted URL must never turn into a different click target.
-                    let quote = visible.get("text").and_then(Value::as_str).unwrap_or("");
-                    if reply["card"]["target"] != card.target || !card.matches_row(quote) {
-                        card.target.clear();
-                    }
-                    if reply["from"] == "island" && card.valid_for(quote) {
-                        visible.insert("card".into(), json!(card));
-                    }
-                }
-                row["reply"] = Value::Object(visible);
-            }
-            if entry["mentions"].is_object() {
-                let source = &entry["mentions"];
-                let mut mentions = Map::new();
-                if source["model"].is_object() {
-                    mentions.insert(
-                        "model".into(),
-                        Value::Object(copy_fields(
-                            &source["model"],
-                            &["provider", "vendor", "model"],
-                            &secrets,
-                        )),
-                    );
-                }
-                if let Some(plugins) = source["plugins"].as_array() {
-                    mentions.insert(
-                        "plugins".into(),
-                        json!(
-                            plugins
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(|text| redact_text(text, &secrets))
-                                .collect::<Vec<_>>()
-                        ),
-                    );
-                }
-                if let Some(widgets) = source["widgets"].as_array() {
-                    mentions.insert(
-                        "widgets".into(),
-                        json!(
-                            widgets
-                                .iter()
-                                .map(|widget| Value::Object(copy_fields(
-                                    widget,
-                                    &["id", "name"],
-                                    &secrets
-                                )))
-                                .collect::<Vec<_>>()
-                        ),
-                    );
-                }
-                row["mentions"] = Value::Object(mentions);
-            }
-            if entry["widgets_removed"] == true {
-                row["widgets_removed"] = json!(true);
-            }
-            // Who wrote it in a department's shared workbench.
-            if entry["author"].is_object() {
-                row["author"] =
-                    Value::Object(copy_fields(&entry["author"], &["user", "name"], &secrets));
-            }
-            let files = entry
-                .list("attachments")
-                .iter()
-                .filter_map(|file| safe_file(file, &secrets))
-                .collect::<Vec<_>>();
-            if !files.is_empty() {
-                row["attachments"] = json!(files);
-            }
-            rows.push((position, 0, row));
+            buf.push(position, 0, project_user_message(entry, &secrets));
         } else {
-            if compact_tasks.contains(task) {
+            if presented.compact_tasks.contains(task) {
                 continue;
             }
             let mut row = if entry["event"]["kind"] == "bot_file" {
@@ -1524,12 +1544,14 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 row["file"] = file;
                 row
             } else {
-                let Some(text) = web_rules::dialogue(entry) else {
+                let Some(text) = vrow.dialogue else {
                     continue;
                 };
                 let said = text.trim();
-                // No task snapshot is needed to hide an in-flight quiet marker.
-                if quiet.contains(task) && said.starts_with("[[") && SILENT.starts_with(said) {
+                if presented.quiet.contains(task)
+                    && said.starts_with("[[")
+                    && SILENT.starts_with(said)
+                {
                     continue;
                 }
                 let mut row = base_row(entry, "assistant", &text, &secrets);
@@ -1547,296 +1569,193 @@ pub(crate) fn dialogue_with_models_and_tasks(
             if model.phase > 0 {
                 row["model_phase"] = json!(model.phase);
             }
-            rows.push((position, 0, row));
+            buf.push(position, 0, row);
         }
     }
     // Pending cards may outlive the newest page's anchor event. They still need an entrance.
     for (id, position) in action_order {
-        if placed.contains(&id) {
-            continue;
+        if !placed.contains(&id) && snapshots[&id]["status"] == "pending" {
+            let action = &snapshots[&id];
+            let anchor = json!({"id": format!("action:{id}"), "task_id": action["task_id"], "created_at": action["created_at"]});
+            buf.push(position, 0, card(&anchor, action, &secrets));
         }
-        let action = &snapshots[&id];
-        if action["status"] != "pending" {
-            continue;
-        }
-        let anchor = json!({"id":format!("action:{id}"), "task_id":action["task_id"], "created_at":action["created_at"]});
-        rows.push((position, 0, card(&anchor, action, &secrets)));
     }
-    // The task process joins its reply, including a live run before its first words.
-    // A task the chat shows nothing of, like a quiet routine, leaves no finished summary.
-    for task in &task_order {
-        if compact_tasks.contains(task.as_str()) {
-            continue;
-        }
-        let task_records = &records[task];
+
+    // Unified single-pass per-task fold: plan, thinking, run_steps, results, receipts, and ending.
+    for task in task_order {
+        let task_records = &task_entries[task];
         let first = task_records[0];
         let snapshot = tasks.get(task);
-        let live = snapshot.is_some_and(|task| {
-            matches!(string(task, "status"), "running" | "queued")
-                || task["active_descendants"].as_u64().unwrap_or_default() > 0
+        let live = snapshot.is_some_and(|t| {
+            matches!(string(t, "status"), "running" | "queued")
+                || t["active_descendants"].as_u64().unwrap_or_default() > 0
         });
-        if !live
-            && !rows
+        let want_process =
+            !presented.compact_tasks.contains(task) && (live || !buf.for_task(task).is_empty());
+        let mut flags = web_rules::WANT_RESULTS;
+        if want_process {
+            flags |= web_rules::WANT_THINKING | web_rules::WANT_RUN_STEPS;
+            if !live {
+                flags |= web_rules::WANT_PLAN;
+            }
+        }
+        let artifacts = web_rules::collect_task_artifacts(task_records.iter().copied(), flags);
+
+        // 1. Task process row (plan / activity / thinking / run_steps).
+        if want_process {
+            let activity = work_activity(task_records, snapshot, &secrets);
+            let mut steps = artifacts.plan;
+            let thinking_text = artifacts.thinking.map(|raw| redact_text(&raw, &secrets));
+            if !steps.is_empty() || !activity.is_null() || thinking_text.is_some() {
+                let mut run = artifacts.run_steps;
+                redact_step_titles(&mut steps, &secrets);
+                for step in &mut run {
+                    for key in ["text", "error"] {
+                        if let Some(text) = step[key].as_str() {
+                            step[key] = json!(redact_text(text, &secrets));
+                        }
+                    }
+                }
+                let position = positions
+                    .get(&(task, web_rules::EntryKey::from_id(&first["id"])))
+                    .copied()
+                    .unwrap_or(0);
+                let mut row = json!({
+                    "id": format!("plan:{task}"), "task_id": task, "role": "plan",
+                    "activity": activity,
+                });
+                if !steps.is_empty() {
+                    row["steps"] = json!(steps);
+                }
+                if !run.is_empty() {
+                    row["run_steps"] = json!(run);
+                }
+                if let Some(thinking) = thinking_text {
+                    row["thinking"] = json!(thinking);
+                }
+                copy_timestamps(&mut row, first, &secrets);
+                buf.push(position, 1, row);
+            }
+        }
+
+        // 2. Live changing files row while a run is still in progress.
+        if let Some(files) = snapshot.map(|s| &s["changing"]).filter(|f| f.is_array())
+            && !buf
+                .for_task(task)
                 .iter()
-                .any(|(_, _, row)| row["task_id"] == task.as_str())
+                .any(|&i| buf.rows[i].2["role"] == "changes")
+            && let Some((position, anchor)) = buf.max_for_task(task)
         {
-            continue;
+            let mut row = base_row(anchor, "changes", "", &secrets);
+            row["id"] = json!(format!("changing:{task}"));
+            row["files"] = changed_files(files, &secrets);
+            buf.push(position, 2, row);
         }
-        let activity = work_activity(task_records, snapshot, &secrets);
-        // The worker already has the running checklist and shares it with the side panel.
-        let mut steps = if live {
-            Vec::new()
-        } else {
-            web_rules::plan(&entries, task)
-        };
-        let thinking_text =
-            web_rules::turn_thinking(&entries, task).map(|raw| redact_text(&raw, &secrets));
-        if steps.is_empty() && activity.is_null() && thinking_text.is_none() {
-            continue;
-        }
-        let mut run = web_rules::run_steps(&entries, task);
-        redact_step_titles(&mut steps, &secrets);
-        for step in &mut run {
-            for key in ["text", "error"] {
-                if let Some(text) = step[key].as_str() {
-                    step[key] = json!(redact_text(text, &secrets));
+
+        // 3. Merge task memory receipt onto the latest assistant reply.
+        if artifacts.has_memory_receipt {
+            let mut task_receipt = None;
+            for record in task_records {
+                if let Some(clean) = entry_memory_receipt(record, &secrets) {
+                    merge_memory_receipt(&mut task_receipt, clean);
+                }
+            }
+            if let Some(receipt) = task_receipt
+                && let Some(&target_idx) = buf.for_task(task).iter().rev().find(|&&i| {
+                    buf.rows[i].2["role"] == "assistant" && buf.rows[i].2["notice"] != true
+                })
+            {
+                let target = &mut buf.rows[target_idx].2;
+                let mut merged = safe_memory_receipt(&target["memory_receipt"], &secrets);
+                merge_memory_receipt(&mut merged, receipt);
+                if let Some(merged) = merged {
+                    target["memory_receipt"] = merged;
                 }
             }
         }
-        let position = positions
-            .get(&(task.clone(), first["id"].to_string()))
+
+        // 4. Attach task status and collected checks/pulls/delivered files.
+        let changes = buf
+            .for_task(task)
+            .iter()
             .copied()
-            .unwrap_or(0);
-        let mut row = json!({
-            "id":format!("plan:{task}"),"task_id":task,"role":"plan","activity":activity
-        });
-        if !steps.is_empty() {
-            row["steps"] = json!(steps);
-        }
-        if !run.is_empty() {
-            row["run_steps"] = json!(run);
-        }
-        if let Some(thinking) = thinking_text {
-            row["thinking"] = json!(thinking);
-        }
-        for key in ["created_at", "timestamp"] {
-            if let Some(value) = first.get(key) {
-                row[key] = safe_value(value, &secrets, 0);
-            }
-        }
-        rows.push((position, 1, row));
-    }
-    // A run still going counts its changes so far; the event recorded at its end replaces this.
-    for task in &task_order {
-        let Some(files) = tasks.get(task).map(|snapshot| &snapshot["changing"]) else {
-            continue;
-        };
-        let mine = |row: &Value| row["task_id"] == task.as_str();
-        if !files.is_array()
-            || rows
-                .iter()
-                .any(|(_, _, row)| mine(row) && row["role"] == "changes")
-        {
-            continue;
-        }
-        let Some((position, _, anchor)) = rows
-            .iter()
-            .filter(|(_, _, row)| mine(row))
-            .max_by_key(|(position, _, _)| *position)
-        else {
-            continue;
-        };
-        let mut row = base_row(anchor, "changes", "", &secrets);
-        row["id"] = json!(format!("changing:{task}"));
-        row["files"] = changed_files(files, &secrets);
-        rows.push((*position, 2, row));
-    }
-    for task in task_order {
-        let task_records = &records[&task];
-        let mut task_receipt = None;
-        for record in task_records {
-            if let Some(clean) = entry_memory_receipt(record, &secrets) {
-                merge_memory_receipt(&mut task_receipt, clean);
-            }
-        }
-        if let Some(receipt) = task_receipt
-            && let Some((_, _, target)) = rows.iter_mut().rev().find(|(_, _, row)| {
-                row["task_id"] == task && row["role"] == "assistant" && row["notice"] != true
-            })
-        {
-            let mut merged = safe_memory_receipt(&target["memory_receipt"], &secrets);
-            merge_memory_receipt(&mut merged, receipt);
-            if let Some(merged) = merged {
-                target["memory_receipt"] = merged;
-            }
-        }
-        let changes = rows
-            .iter()
-            .position(|(_, _, row)| row["task_id"] == task && row["role"] == "changes");
-        let status = tasks
-            .get(&task)
-            .map(|task| string(task, "status"))
-            .filter(|status| !status.is_empty())
-            .or_else(|| {
-                task_records.iter().rev().find_map(|record| {
-                    let kind = string(&record["event"], "kind");
-                    matches!(kind, "completed" | "failed" | "stopped").then_some(kind)
-                })
-            })
-            .unwrap_or_default();
+            .find(|&i| buf.rows[i].2["role"] == "changes");
+        let status = snapshot
+            .map(|t| string(t, "status"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(artifacts.last_terminal);
         if let Some(changes) = changes {
-            rows[changes].2["task_status"] = json!(status);
+            buf.rows[changes].2["task_status"] = json!(status);
         }
         if changes.is_some() || matches!(status, "completed" | "failed" | "stopped") {
             let mut seen_files = HashSet::new();
-            let matching = rows.iter().filter(|(_, _, row)| row["task_id"] == task);
-            let delivered = matching
-                .clone()
-                .filter(|(_, _, row)| row["role"] == "file")
-                .map(|(_, _, row)| &row["file"])
+            let indices = buf.for_task(task);
+            let delivered = indices
+                .iter()
+                .map(|&i| &buf.rows[i].2)
+                .filter(|row| row["role"] == "file")
+                .map(|row| &row["file"])
                 .filter(|file| seen_files.insert(string(file, "id")))
                 .cloned()
                 .collect();
-            let result = results::collect(task_records, delivered, &secrets);
+            let result =
+                results::build_result(artifacts.checks, artifacts.pulls, delivered, &secrets);
             if !result.is_null() {
                 if let Some(changes) = changes {
-                    rows[changes].2["result"] = result;
-                } else if let Some((position, _, anchor)) = matching
-                    .filter(|(_, _, row)| {
+                    buf.rows[changes].2["result"] = result;
+                } else if let Some((position, row)) = indices
+                    .iter()
+                    .map(|&i| (buf.rows[i].0, &buf.rows[i].2))
+                    .filter(|(_, row)| {
                         !matches!(string(row, "origin"), "setup" | "compact")
                             || row["role"] == "file"
                     })
-                    .max_by_key(|(position, _, _)| *position)
+                    .max_by_key(|(pos, _)| *pos)
+                    .map(|(pos, anchor)| {
+                        let mut row = base_row(anchor, "changes", "", &secrets);
+                        row["id"] = json!(format!("result:{task}"));
+                        row["task_status"] = json!(status);
+                        row["result"] = result;
+                        (pos, row)
+                    })
                 {
-                    let mut row = base_row(anchor, "changes", "", &secrets);
-                    row["id"] = json!(format!("result:{task}"));
-                    row["task_status"] = json!(status);
-                    row["result"] = result;
-                    rows.push((*position, 2, row));
+                    buf.push(position, 2, row);
                 }
             }
         }
-        let Some(ending) = web_rules::ending(task_records) else {
-            continue;
-        };
-        let position = rows
-            .iter()
-            .filter(|(_, _, row)| row["task_id"] == task)
-            .map(|(at, _, _)| *at)
-            .max()
-            .or_else(|| {
-                task_records.first().and_then(|entry| {
+
+        // 5. Ending note (skipped completely for normal turns with no ending signal).
+        if artifacts.has_ending_signal
+            && let Some(ending) = web_rules::ending(task_records)
+        {
+            let max_row = buf.max_for_task(task);
+            let position = max_row
+                .map(|(pos, _)| pos)
+                .or_else(|| {
                     positions
-                        .get(&(task.clone(), entry["id"].to_string()))
+                        .get(&(task, web_rules::EntryKey::from_id(&first["id"])))
                         .copied()
                 })
-            })
-            .unwrap_or(0);
-        let failed = !ending.reasons.is_empty() || ending.interrupted;
-        let mut lines = Vec::new();
-        if let Some(fb) = ending.fallback {
-            let from_label = if fb.from_vendor.is_empty() {
-                fb.from.as_str()
+                .unwrap_or(0);
+            let anchor = max_row.map(|(_, row)| row).or(Some(first));
+            let failed = !ending.reasons.is_empty() || ending.interrupted;
+            let retryable_room = presented.room_turns.contains(task)
+                && match snapshot.and_then(|t| t["bot_id"].as_str()) {
+                    Some(member) => latest_room_by_member.get(member).copied() == Some(task),
+                    None => true,
+                };
+            let retryable = if failed {
+                task == presented.last_task || retryable_room
             } else {
-                fb.from_vendor.as_str()
+                ending.stopped && task == presented.last_task && artifacts.has_user_origin
             };
-            let to_label = if fb.to_vendor.is_empty() {
-                fb.to.as_str()
-            } else {
-                fb.to_vendor.as_str()
-            };
-            lines.push(if fb.reason == "upstream_error" {
-                t(
-                    "{0} 上游临时故障，已自动切换至 {1} 继续完成",
-                    &[from_label, to_label],
-                )
-            } else if fb.from_vendor.is_empty() {
-                t("{0} 的额度用完了，换成 {1} 接着做", &[&fb.from, to_label])
-            } else if !fb.to_vendor.is_empty() {
-                t(
-                    "{0} 的 Key 被限流或余额不足，换成 {1} 接着做",
-                    &[&fb.from_vendor, &fb.to_vendor],
-                )
-            } else {
-                // The bill moved from the vendor's key to the other CLI's own account.
-                t(
-                    "{0} 的 Key 被限流或余额不足，换成 {1}（用它自己的登录）接着做",
-                    &[&fb.from_vendor, &fb.to],
-                )
-            });
+            let note = ending_note_row(task, ending, retryable, anchor, &secrets);
+            buf.push(position, 1, note);
         }
-        if ending.interrupted {
-            lines.push(t("这次没做完：Genmubot 中途重启了", &[]));
-        }
-        if ending.stopped {
-            lines.push(t("已停止", &[]));
-        }
-        if ending.cut {
-            lines.push(t("回答写到长度上限被截断了，可以让 Bot 接着写", &[]));
-        }
-        if !ending.reasons.is_empty() {
-            let reasons = ending
-                .reasons
-                .iter()
-                .filter(|reason| !reason.is_empty())
-                .map(|reason| redact_text(reason, &secrets))
-                .collect::<Vec<_>>()
-                .join(&t("；", &[]));
-            lines.push(if reasons.is_empty() {
-                t("执行没有完成", &[])
-            } else {
-                t("执行没有完成{0}", &[&format!("{}{reasons}", t("：", &[]))])
-            });
-        }
-        let anchor = rows
-            .iter()
-            .filter(|(_, _, row)| row["task_id"] == task)
-            .max_by_key(|(position, _, _)| *position)
-            .map(|(_, _, row)| row)
-            .or_else(|| task_records.first().copied());
-        let retryable_room = room_turns.contains(task.as_str())
-            && match tasks.get(&task).and_then(|t| t["bot_id"].as_str()) {
-                Some(member) => {
-                    latest_room_by_member.get(member).map(String::as_str) == Some(task.as_str())
-                }
-                None => true,
-            };
-        let retryable = if failed {
-            task == last_task || retryable_room
-        } else {
-            // Only the owner's own message can be sent again, and a room asks again only after
-            // a failure.
-            ending.stopped
-                && task == last_task
-                && task_records.iter().any(|record| {
-                    record["kind"] == "user_message"
-                        && matches!(string(record, "origin"), "" | "user")
-                })
-        };
-        let mut note = json!({"id":format!("ending:{task}"), "task_id":task, "role":"assistant", "text":lines.join("\n"), "failed":failed, "notice":true, "retryable":retryable});
-        if ending.capped {
-            note["continue"] = json!(true);
-        }
-        if !ending.detail.is_empty() {
-            let detail = ending
-                .detail
-                .iter()
-                .map(|line| redact_text(line, &secrets))
-                .collect::<Vec<_>>();
-            note["detail"] = json!(detail.join("\n"));
-        }
-        if let Some(anchor) = anchor {
-            for key in ["created_at", "timestamp"] {
-                if let Some(value) = anchor.get(key) {
-                    note[key] = safe_value(value, &secrets, 0);
-                }
-            }
-        }
-        rows.push((position, 1, note));
     }
+
+    let mut rows = buf.rows;
     rows.sort_by_key(|(position, after, _)| (*position, *after));
-    // Only a running task's newest reply is still being written; its earlier ones are done
-    // and don't carry the live progress and task list.
     let mut newest = HashSet::new();
     for (_, _, row) in rows.iter_mut().rev() {
         if row["streaming"] == true && !newest.insert(string(row, "task_id").to_owned()) {
