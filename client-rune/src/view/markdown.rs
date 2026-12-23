@@ -293,11 +293,172 @@ fn breakable_cached(source: String) -> Arc<str> {
     })
 }
 
+/// A display formula standing on lines of its own at the start of `source`, `$$…$$` or `\[…\]`:
+/// its TeX, and where it ends. An unclosed one, or one with an empty line in it, stays prose.
+fn display_math(source: &str) -> Option<(&str, usize)> {
+    let (indent, rest) = (source.len() - source.trim_start_matches(' ').len(), source);
+    let rest = &rest[indent..];
+    let close = match rest.get(..2)? {
+        "$$" => "$$",
+        "\\[" => "\\]",
+        _ => return None,
+    };
+    let tex = &rest[2..][..rest[2..].find(close)?];
+    let end = indent + tex.len() + 4;
+    let line = source[end..].split_inclusive('\n').next().unwrap_or("");
+    let alone = indent < 4 && line.trim().is_empty();
+    let whole = !tex.trim().is_empty() && !tex.trim().lines().any(|line| line.trim().is_empty());
+    (alone && whole).then(|| (tex.trim(), end + line.len()))
+}
+
+/// Inline TeX that plain characters can say, as those characters: `$E = mc^2$` reads E = mc².
+/// Rune sets a formula apart only as a picture, so anything harder stays as the Bot wrote it,
+/// and so does a sum of money that only looks like one.
+fn plain_math(tex: &str) -> Option<String> {
+    const WORDS: &[(&str, &str)] = &[
+        ("times", "×"),
+        ("cdot", "·"),
+        ("div", "÷"),
+        ("pm", "±"),
+        ("leq", "≤"),
+        ("le", "≤"),
+        ("geq", "≥"),
+        ("ge", "≥"),
+        ("neq", "≠"),
+        ("ne", "≠"),
+        ("approx", "≈"),
+        ("infty", "∞"),
+        ("to", "→"),
+        ("rightarrow", "→"),
+        ("sum", "∑"),
+        ("alpha", "α"),
+        ("beta", "β"),
+        ("gamma", "γ"),
+        ("delta", "δ"),
+        ("Delta", "Δ"),
+        ("theta", "θ"),
+        ("lambda", "λ"),
+        ("mu", "μ"),
+        ("pi", "π"),
+        ("sigma", "σ"),
+        ("omega", "ω"),
+        ("%", "%"),
+        (",", " "),
+        ("quad", " "),
+    ];
+    const PLAIN: &str = "0123456789+-=()ni";
+    const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ";
+    const LOWERED: &str = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₙᵢ";
+    let mut letters = tex.chars();
+    let single = letters.next().is_some_and(char::is_alphabetic) && letters.next().is_none();
+    if !single && !tex.contains(['=', '^', '_', '\\']) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut rest = tex;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\\' => {
+                let word = rest.len()
+                    - rest
+                        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                        .len();
+                let word = if word == 0 {
+                    rest.chars().next()?.len_utf8()
+                } else {
+                    word
+                };
+                out.push_str(WORDS.iter().find(|(name, _)| *name == &rest[..word])?.1);
+                rest = &rest[word..];
+            }
+            '^' | '_' => {
+                let (part, after) = match rest.strip_prefix('{') {
+                    Some(inner) => inner.split_once('}')?,
+                    None => rest.split_at(rest.chars().next()?.len_utf8()),
+                };
+                let set = if c == '^' { RAISED } else { LOWERED };
+                for c in part.chars() {
+                    out.push(set.chars().nth(PLAIN.find(c)?)?);
+                }
+                rest = after;
+            }
+            '{' | '}' | '|' | '\n' => return None,
+            '*' | '<' | '>' | '[' | ']' | '`' | '~' | '#' | '&' => out.extend(['\\', c]),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// `source` with the inline formulas [`plain_math`] can say said that way.
+fn with_plain_math(source: String) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+    if !source.contains('$') {
+        return source;
+    }
+    let options = Options::ENABLE_TABLES | Options::ENABLE_MATH;
+    let said: Vec<_> = Parser::new_ext(&source, options)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::InlineMath(tex) => Some((range, plain_math(&tex)?)),
+            _ => None,
+        })
+        .collect();
+    let mut out = source;
+    for (range, words) in said.into_iter().rev() {
+        out.replace_range(range, &words);
+    }
+    out
+}
+
+/// Prose cut around its tables, so that one too wide for the bubble scrolls alone.
+fn push_prose(out: &mut Vec<Segment>, prose: String) {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let prose = with_plain_math(prose);
+    let mut cuts = vec![0];
+    if prose.contains('|') {
+        let mut depth = 0;
+        for (event, range) in Parser::new_ext(&prose, Options::ENABLE_TABLES).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Table(_)) if depth == 0 => cuts.extend([range.start, range.end]),
+                Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => depth += 1,
+                Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    cuts.push(prose.len());
+    for part in cuts.windows(2).map(|cut| &prose[cut[0]..cut[1]]) {
+        if !part.trim().is_empty() {
+            let text = breakable_cached(part.to_owned());
+            let hash = hash_str(&text);
+            out.push(Segment::Markdown { text, hash });
+        }
+    }
+}
+
 fn segments(source: &str) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut prose = String::new();
     let mut fence: Option<(char, usize, String, String)> = None;
+    let (mut at, mut skip) = (0, 0);
     for line in source.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if start < skip {
+            continue;
+        }
+        if fence.is_none()
+            && let Some((tex, end)) = display_math(&source[start..])
+        {
+            push_prose(&mut out, std::mem::take(&mut prose));
+            out.push(Segment::Code(
+                CodeBlock::new(out.len().to_string(), tex).language("latex"),
+            ));
+            skip = start + end;
+            continue;
+        }
         if let Some((marker, count, _, code)) = &mut fence {
             if fence_closes(line, (*marker, *count)) {
                 let (_, _, language, source) = fence.take().unwrap();
@@ -309,13 +470,7 @@ fn segments(source: &str) -> Vec<Segment> {
                 code.push_str(line);
             }
         } else if let Some((marker, count)) = fence_opens(line) {
-            if !prose.trim().is_empty() {
-                let text = breakable_cached(std::mem::take(&mut prose));
-                let hash = hash_str(&text);
-                out.push(Segment::Markdown { text, hash });
-            } else {
-                prose.clear();
-            }
+            push_prose(&mut out, std::mem::take(&mut prose));
             fence = Some((
                 marker,
                 count,
@@ -335,11 +490,7 @@ fn segments(source: &str) -> Vec<Segment> {
             CodeBlock::new(out.len().to_string(), source).language(language),
         ));
     }
-    if !prose.trim().is_empty() {
-        let text = breakable_cached(prose);
-        let hash = hash_str(&text);
-        out.push(Segment::Markdown { text, hash });
-    }
+    push_prose(&mut out, prose);
     out
 }
 
@@ -517,6 +668,8 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         .table_cell_padding(10.0, 6.0)
         // A bubble's table is as wide as the bubble; a page's keeps to its content.
         .table_full_width(!doc)
+        // Short cells stay on one line and the long ones wrap.
+        .table_shrink(rune_kit::markdown::TableShrink::WidestFirst)
         .inline_code_bg(well)
         .inline_code_font(
             if doc { 0.88 } else { 0.9 },
@@ -537,6 +690,17 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
             } else {
                 0.0
             },
+        )
+        .rule_margin(if doc { 32.0 } else { 12.0 }, if doc { 32.0 } else { 12.0 })
+        .task_checkbox(
+            16.0,
+            crate::theme::radius::XS,
+            0.0,
+            None,
+            k.c.bg_accent,
+            k.c.knob_on,
+            Color::TRANSPARENT,
+            crate::theme::accent_line(k, k.c.bg_accent),
         )
         .syntax_highlight(false)
         .code_block_padding(10.0, 8.0)
@@ -562,7 +726,7 @@ const APP_HOSTS: &[(&str, &str)] = &[
 /// The mark a reply's link wears as a chip: what kind of file it opens, or whose page it is.
 /// `None` stays an ordinary link: any other page, and an address written out in full.
 fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
-    use super::{icons, panels::icons as panel};
+    use super::panels::icons as panel;
     let written = [format!("]({url}"), format!("](<{url}")];
     let mut named = source
         .lines()
@@ -604,14 +768,20 @@ fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
     if stem.is_empty() || !(1..=8).contains(&extension.len()) {
         return None;
     }
-    Some(match crate::attachments::attachment_kind(name) {
+    Some(file_mark(name))
+}
+
+/// A file's glyph by its kind, the same on a link and on an attachment.
+pub(super) fn file_mark(name: &str) -> &'static rune::Icon {
+    use super::{icons, panels::icons as panel};
+    match crate::attachments::attachment_kind(name) {
         Some("mail") => &panel::MAIL,
         Some("sheet") => &icons::TABLE,
         Some("audio") => &icons::VOLUME,
         Some("video") => &icons::PLAY,
         Some(_) => &panel::FILE_TEXT,
         None => &icons::FILE,
-    })
+    }
 }
 
 /// What a reply's coloured words mean, never a colour of the Bot's own: each ink here reads on
@@ -663,13 +833,15 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
     items
 }
 
-/// Whether a table's longest words, side by side, are wider than `room`: such a table is given
-/// that width to scroll in. Any other takes its bubble's own width. An unspaced run counts as one
-/// word, so a doubtful table gets the width, never a cut word.
-fn table_scrolls(source: &str, room: f32, face: rune::TextStyle) -> bool {
+/// The width a table needs before it reads badly: every column its longest word, and its cells
+/// whole up to nine characters, since a line may break inside any CJK word. A table that needs more
+/// than its bubble has is given this width and scrolls; any other takes the bubble's own.
+fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let cjk = |c: char| c >= '\u{2e80}';
+    let wide = |words: &str| rune::text::measure(words, &[], face, None).0;
     let mut columns: Vec<f32> = Vec::new();
-    let (mut column, mut words, mut code) = (0, String::new(), 0.0);
+    let (mut column, mut words, mut code, mut needs) = (0, String::new(), 0.0, 0.0_f32);
     for event in Parser::new_ext(source, Options::ENABLE_TABLES) {
         match event {
             Event::Start(Tag::Table(align)) => columns = vec![0.0; align.len()],
@@ -682,19 +854,19 @@ fn table_scrolls(source: &str, room: f32, face: rune::TextStyle) -> bool {
             }
             Event::End(TagEnd::TableCell) => {
                 let widest = words
-                    .split_whitespace()
-                    .map(|word| rune::text::measure(word, &[], face, None).0)
-                    .fold(0.0, f32::max);
+                    .split(|c: char| c.is_whitespace() || cjk(c))
+                    .map(wide)
+                    .fold(wide(&words).min(face.size * 9.0), f32::max);
                 if let Some(width) = columns.get_mut(column) {
                     *width = width.max(widest + code + 20.0);
                 }
                 column += 1;
             }
-            Event::End(TagEnd::Table) if columns.iter().sum::<f32>() + 2.0 > room => return true,
+            Event::End(TagEnd::Table) => needs = needs.max(columns.iter().sum::<f32>() + 2.0),
             _ => {}
         }
     }
-    false
+    needs.ceil()
 }
 
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
@@ -835,10 +1007,15 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     } else {
                         source.as_ref()
                     };
-                    let wide = room > 0.0 && table_scrolls(source, room, font(k, size, 600.0));
+                    let needs = if room > 0.0 {
+                        table_needs(source, font(k, size, 600.0))
+                    } else {
+                        0.0
+                    };
+                    let wide = needs > room;
                     let mut style = style.clone();
                     if wide {
-                        style = style.text_width(room);
+                        style = style.text_width(needs);
                     } else if room > 0.0 {
                         // A column stops shrinking at its longest word, however long.
                         style = style.table_min_column(room);
@@ -1425,6 +1602,62 @@ mod tests {
         );
         assert_eq!(shown("Hi", "b").0, shown("Hi", "b").1);
         assert_eq!(shown("Hi", &"x".repeat(200)).0, 540.0);
+    }
+
+    #[test]
+    fn short_cells_need_their_whole_line_and_long_ones_only_a_part() {
+        let face = font(&crate::theme::kit(false), 15.0, 600.0);
+        let needs = |cell: &str| table_needs(&format!("| 名 |\n|---|\n| {cell} |"), face);
+        let whole = rune::text::measure("企业版", &[], face, None).0;
+        assert!(needs("企业版") >= whole + 20.0);
+        assert!(needs(&"很长的说明".repeat(20)) <= 15.0 * 9.0 + 24.0);
+        assert!(needs(&"x".repeat(80)) > 400.0);
+    }
+
+    #[test]
+    fn a_simple_inline_formula_reads_as_plain_characters() {
+        let said = |source: &str| with_plain_math(source.into());
+        assert_eq!(
+            said("so $E = mc^2$ and $x_{10} \\leq 3$."),
+            "so E = mc² and x₁₀ ≤ 3."
+        );
+        assert_eq!(said("let $n$ be"), "let n be");
+        assert_eq!(said("$a = 2 * 3$"), "a = 2 \\* 3");
+        for kept in [
+            "from $5 to $10",
+            "about $5-$10 a day",
+            "`$x = 1$`",
+            r"$\frac{a}{b} = 1$",
+            r"$x^{ab}$",
+        ] {
+            assert_eq!(said(kept), kept);
+        }
+    }
+
+    #[test]
+    fn tables_and_display_formulas_stand_apart_from_the_prose() {
+        let kinds = |source: &str| -> Vec<String> {
+            segments(source)
+                .iter()
+                .map(|segment| match segment {
+                    Segment::Markdown { text, .. } => text.trim().to_owned(),
+                    Segment::Code(code) => format!("{}:{}", code.language, code.source()),
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds("a\n\n| x |\n|---|\n| 1 |\n\nb"),
+            ["a", "| x |\n|---|\n| 1 |", "b"]
+        );
+        assert_eq!(kinds("- a\n\n  | x |\n  |---|\n  | 1 |").len(), 1);
+        assert_eq!(
+            kinds("a\n\n$$\nx^2\n$$\nb\n\\[ y \\]"),
+            ["a", "latex:x^2", "b", "latex:y"]
+        );
+        for prose in ["$$ x", "$$a$$ b", "$$\na\n\nb\n$$", "costs $$5$$ now"] {
+            assert_eq!(kinds(prose), [prose]);
+        }
+        assert_eq!(kinds("```\n$$\nx\n$$\n```"), [":$$\nx\n$$"]);
     }
 
     #[test]

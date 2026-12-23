@@ -1928,7 +1928,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 .gap(6.0)
                 .shrink()
                 .center_y()
-                .child(rune::icon(&panels::icons::FILE_TEXT, 16.0).color(k.c.text_muted))
+                .child(rune::icon(super::markdown::file_mark(&name), 16.0).color(k.c.text_muted))
                 .child(caption)
                 .on_press(move |s: &mut State| {
                     if preview {
