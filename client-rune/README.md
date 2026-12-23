@@ -78,8 +78,9 @@ screens that differ are brought over as they are next changed.
 - Do not join words with `·`, `|` or `/`. Set them at the two ends of a row, or 8pt apart with the
   lesser one muted. Screen-reader text uses a comma.
 - A title and its subtitle share one line, the subtitle against the far end (`titled` in
-  `view.rs`). A long subtitle is cut before the title is. Only a mail row, whose sender and subject
-  are both read, and the paragraph on a template card go under the title.
+  `view.rs`). A long subtitle is cut before the title is. The Bot list keeps
+  two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
+  template card.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
