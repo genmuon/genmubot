@@ -2087,8 +2087,9 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     assert!(rt.has("island-pane-gh"));
 }
 
+type Leave = (&'static str, fn(&mut Runtime<State>));
 /// Every way a card with half-typed words can go away.
-const LEAVE: [(&str, fn(&mut Runtime<State>)); 5] = [
+const LEAVE: [Leave; 5] = [
     ("Escape", |rt| key_press(rt, Key::Escape)),
     ("a click beside the card", |rt| tap(rt, 4.0, 430.0)),
     ("another Bot", |rt| rt.upd(|s| sidebar::open_row(s, "beta"))),
