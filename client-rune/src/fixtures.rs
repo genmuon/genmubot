@@ -462,8 +462,13 @@ pub fn recent_cards(s: &mut State) {
 
 /// Developer turns in the conversation overview: steps, changed files, a checklist and files.
 pub fn chat_side_turns(s: &mut State) {
-    chat(s);
-    (s.chat_side, s.developer) = (true, true);
+    chat_dev_corner(s);
+    s.chat_side = true;
+    if s.chat_side_tab == crate::model::ChatSideTab::Terminal {
+        let bot = s.selected.clone().unwrap_or_default();
+        panels::screen::show_bot_docked(s, &bot);
+        shell(s);
+    }
     let t = |zh, en, ja| loc(s, zh, en, ja);
     let steps = |n: usize| -> Vec<Value> {
         (0..n)
@@ -550,12 +555,26 @@ pub fn chat_side_turns(s: &mut State) {
         1,
         json!([file("notes/status.md", 1, 0)]),
     ));
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        messages.push(json!({"id":41,"entry":41,"role":"question","action":{"id":"ask","status":"pending","connector":"question",
+            "request":{"body":{"questions":[{"question":t("先发给谁确认？","Who should confirm first?","先に誰に確認しますか？")}]}}}}));
+        messages[11]["result"] = json!({
+            "delivered":[{"id":"report","filename":"report.pdf"}],
+            "pulls":[{"url":"https://github.com/genmuon/genmubot/pull/12"}],
+            "checks":[{"command":"cargo test","passed":true,"exit_code":0},{"command":"cargo clippy","passed":false,"exit_code":101}]
+        });
+    }
     messages[9]["attachments"] = json!([
         {"id":"shot","filename":"image.png"},
         {"id":"hash","filename":"ebec4a2b670f955f76ec178ba1b6a0c4d2e19f73.png"},
         {"id":"report","filename":t("服务器巡检报告.pdf","Server report.pdf","サーバー点検.pdf")}
     ]);
     s.messages = messages;
+    if std::env::var_os("GENMUBOT_SCENE_FULL").is_some() {
+        let saved = loc(s, "都收好了。", "All wrapped up.", "完了しました。");
+        let path = crate::model::bookmarks_path(s.selected.as_deref().unwrap_or_default());
+        s.put(path, json!({"bookmarks":[{"entry_id":12,"preview":saved}]}));
+    }
 }
 
 /// A page of the Bot's settings dialog open over the chat and its conversation sidebar.
@@ -2132,6 +2151,17 @@ pub fn selection_bar(s: &mut State) {
     }
 }
 
+/// GENMUBOT_SCENE_TAB=context|changes|terminal|browser: the side panel's tab.
+fn side_tab() -> crate::model::ChatSideTab {
+    match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
+        Ok("context") => crate::model::ChatSideTab::Context,
+        Ok("changes") => crate::model::ChatSideTab::Changes,
+        Ok("terminal") => crate::model::ChatSideTab::Terminal,
+        Ok("browser") => crate::model::ChatSideTab::Browser,
+        _ => crate::model::ChatSideTab::Overview,
+    }
+}
+
 /// A developer's toolbar in the window's corner: the repository, PR and context ring, then
 /// the side-panel and ⋯ keys. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
 pub fn chat_dev_corner(s: &mut State) {
@@ -2197,12 +2227,7 @@ pub fn chat_dev_corner(s: &mut State) {
         );
     }
     s.chat_side = std::env::var_os("GENMUBOT_SCENE_SIDE").is_some();
-    // GENMUBOT_SCENE_TAB=context|changes: the side panel's tab.
-    s.chat_side_tab = match std::env::var("GENMUBOT_SCENE_TAB").as_deref() {
-        Ok("context") => crate::model::ChatSideTab::Context,
-        Ok("changes") => crate::model::ChatSideTab::Changes,
-        _ => crate::model::ChatSideTab::Overview,
-    };
+    s.chat_side_tab = side_tab();
 }
 
 /// The composer's @ menu open on a Bot with models, a plugin and widgets.
@@ -2513,10 +2538,8 @@ pub fn screen(s: &mut State) {
     );
 }
 
-pub fn terminal(s: &mut State) {
-    settings(s);
-    s.panel = Some(panels::screen::PAGE.into());
-    ed(s, "settings-mobile-reading", "on");
+/// A shell with some output on another computer.
+fn shell(s: &mut State) {
     let prompt = "\x1b[1;32mboss@nas\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
     let log1 = loc(
         s,
@@ -2549,6 +2572,13 @@ pub fn terminal(s: &mut State) {
         96,
         said.as_bytes(),
     );
+}
+
+pub fn terminal(s: &mut State) {
+    settings(s);
+    s.panel = Some(panels::screen::PAGE.into());
+    ed(s, "settings-mobile-reading", "on");
+    shell(s);
 }
 
 pub fn team_subscribe(s: &mut State) {

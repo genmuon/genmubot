@@ -403,8 +403,9 @@ fn file(
         .key(key.clone())
         .grow(1.0)
         .min_w(0.0)
-        .min_h(24.0)
-        .gap(4.0)
+        .min_h(28.0)
+        .px(6.0)
+        .gap(6.0)
         .center_y()
         .radius(crate::theme::radius::XS)
         .help(path.to_owned())
@@ -419,7 +420,10 @@ fn file(
     if let Some(what) = what {
         head = head.child(text(what).font(font(k, 12.0, 400.0)).color(k.c.text_muted));
     }
-    if let (Some(added), Some(removed)) = (file["added"].as_i64(), file["removed"].as_i64()) {
+    // The only file of a run has the counts of the line above it.
+    if let (false, Some(added), Some(removed)) =
+        (only, file["added"].as_i64(), file["removed"].as_i64())
+    {
         head = head.child(super::diff::counts(k, added, removed));
     }
     if shown.is_some() {
@@ -482,6 +486,7 @@ fn section(k: &Kit, name: &str) -> El {
     text(name)
         .font(font(k, 12.0, 600.0))
         .color(k.c.text_muted)
+        .px(6.0)
         .pt(4.0)
 }
 
@@ -927,14 +932,19 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         .child(detail)
 }
 
+fn listed((list, keys): (El, Option<El>)) -> El {
+    list.children(keys)
+}
+
 /// Diffs and evidence, opened under the line.
 pub(super) fn list(s: &State, m: &Value, k: &Kit) -> El {
-    list_with(s, m, k, "changes")
+    listed(list_with(s, m, k, "changes"))
 }
 
 /// Same as [`list`], keyed separately for the docked `chat_side` Changes tab so keys never collide
-/// when a turn is expanded in both places at once.
-pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> El {
+/// when a turn is expanded in both places at once. The keys that undo it are apart, for the
+/// card's shelf.
+pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     list_with(s, m, k, "side-changes")
 }
 
@@ -949,7 +959,8 @@ pub(super) fn normal_files_list(s: &State, m: &Value, k: &Kit) -> El {
         "reverted_files": m["reverted_files"],
         "files": m["files"],
     });
-    list_with(s, &files_only, k, "normal-changes").key(format!("normal-changes-card-{task}"))
+    listed(list_with(s, &files_only, k, "normal-changes"))
+        .key(format!("normal-changes-card-{task}"))
 }
 
 fn rollback_preview_card(
@@ -966,9 +977,8 @@ fn rollback_preview_card(
         .min_w(0.0)
         .gap(6.0)
         .padding(8.0)
-        .radius(crate::theme::radius::MD)
-        .fill(k.c.text_base.alpha(0.04))
-        .border(1.0, k.c.border_muted);
+        .radius(crate::theme::radius::SM)
+        .fill(crate::theme::well_fill(k));
     if preview.loading {
         return card.child(
             row()
@@ -1074,7 +1084,7 @@ fn rollback_preview_card(
     }
 }
 
-fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
+fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("{prefix}-{task}");
     let (all_reverted, reverted_set) = reverted_info(m);
@@ -1129,9 +1139,11 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             ))
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted)
+            .px(6.0)
             .wrap_anywhere(),
         );
     }
+    let mut keys = None;
     let off = !s.ready || s.busy;
     let active_preview = s.changes.preview.as_ref().filter(|p| p.key == skey);
     if !files.is_empty() && can_mutate {
@@ -1233,7 +1245,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             ));
         }
         if has_actions {
-            list = list.child(actions);
+            keys = Some(actions);
         }
         if let Some(preview) = active_preview {
             list = list.child(rollback_preview_card(s, k, &key, &task, preview, off));
@@ -1280,7 +1292,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
             list = list.child(ci_line(k, &status));
         }
     }
-    list
+    (list, keys)
 }
 
 /// The sum of the run's lines added and removed.
@@ -1651,7 +1663,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         })
         .child(total(k, m))
         .child(disclosure_chevron(k, opened));
-    let mut head = keeps_typing(col())
+    let mut head = keeps_typing(row().flex_wrap().center_y())
         .key(key.clone())
         .role("button")
         .label(label)
@@ -1659,7 +1671,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .focusable(true)
         .min_w(0.0)
         .px(6.0)
-        .gap(2.0)
+        .gap(6.0)
         .radius(crate::theme::radius::XS)
         .hover(crate::theme::hover_fill(k))
         .focus_halo(k, crate::theme::radius::XS)

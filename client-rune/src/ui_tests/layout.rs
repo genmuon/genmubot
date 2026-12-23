@@ -1576,7 +1576,7 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
         };
         if size.0 > 320.0 {
             let trigger = rect(&rt, conversation::THREAD_MENU);
-            assert_eq!(trigger[3], 32.0);
+            assert_eq!(trigger[3], 36.0);
             assert_eq!(menu(&rt).rect[2], trigger[2]);
             assert_eq!(menu(&rt).rect[0], trigger[0]);
         } else {
@@ -2264,7 +2264,9 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         assert_eq!(h, 28.0);
         assert_eq!(left + width - (x + w), 12.0);
         let [gear, _, size, _] = rect(rt, "bot-side-settings");
-        assert_eq!(gear + size, x + w, "gear aligned with the switch track");
+        let [card, _, card_w, _] = rect(rt, "bot-side-home");
+        assert_eq!(card + card_w, x + w, "card aligned with the switch track");
+        assert_eq!(card + card_w - (gear + size), 6.0, "gear inside its card");
         for pair in keys.windows(2) {
             assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 2.0);
         }

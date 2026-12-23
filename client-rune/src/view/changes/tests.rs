@@ -567,7 +567,7 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_the_summary_opens_chan
             col()
                 .w_full()
                 .child(line(s, m, &k).0)
-                .child(side_list(s, m, &k))
+                .child(listed(side_list(s, m, &k)))
         },
         (720.0, 480.0),
         Env::new(false, 1.0),
@@ -1166,5 +1166,5 @@ fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_tu
         .find(|e| e.key.as_deref() == Some(&key))
         .unwrap();
     assert_eq!(row.help.as_deref(), Some(path));
-    assert_eq!(row.rect[3], 24.0);
+    assert_eq!(row.rect[3], 28.0);
 }

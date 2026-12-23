@@ -289,15 +289,18 @@ pub(super) fn render_body(
     rows
 }
 
+/// A wrapped diff is a page's own card; one that scrolls sideways stands inside a card, so it is
+/// sunk into it.
 pub(super) fn wrap_card(k: &Kit, rows: El, wrap: bool) -> El {
-    let card = crate::theme::card(k)
-        .clip_rounded(crate::theme::radius::SM)
-        .min_w(0.0);
-    if wrap {
-        card.w_full().child(rows)
+    let block = if wrap {
+        crate::theme::card(k).child(rows)
     } else {
-        card.child(row().min_w(0.0).scroll_x().child(rows))
-    }
+        col()
+            .w_full()
+            .fill(crate::theme::well_fill(k))
+            .child(row().min_w(0.0).scroll_x().child(rows))
+    };
+    block.clip_rounded(crate::theme::radius::SM).min_w(0.0)
 }
 
 /// A read-only unified diff with dual-gutter line numbers and horizontal scrolling.

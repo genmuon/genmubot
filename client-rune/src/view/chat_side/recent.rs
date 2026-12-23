@@ -49,9 +49,8 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-recent", "近期交互", items.len());
-    let section = col().gap(4.).child(head);
     if !open {
-        return Some((section, 24.));
+        return Some((group(k, "chat-side-recent", head, None), 32.));
     }
     let show_source = items.iter().any(|item| {
         s.normalize_bot_thread(bot, item.str_nonempty("thread")) != s.thread.as_deref()
@@ -59,7 +58,8 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
     let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
     let mut rows = Vec::with_capacity(items.len());
-    let mut total = (24. * scale).ceil() + 4. + ROW_GAP * (items.len() - 1) as f32; // heading and gaps
+    // The heading, the gaps and the card's inset below.
+    let mut total = (32. * scale).ceil() + ROW_INSET + ROW_GAP * (items.len() - 1) as f32;
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
@@ -161,8 +161,6 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             line
         });
     }
-    Some((
-        section.child(col().w_full().gap(ROW_GAP).role("list").children(rows)),
-        total,
-    ))
+    let rows = col().w_full().gap(ROW_GAP).role("list").children(rows);
+    Some((group(k, "chat-side-recent", head, Some(rows)), total))
 }

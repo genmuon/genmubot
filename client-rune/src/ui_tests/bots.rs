@@ -1759,9 +1759,6 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         &[&genmubot_client_core::i18n::t("{0} 轮", &["3"])],
     )));
     assert!(unknown_max.has_text(&tr("还不知道这个模型的上下文上限，先按对话轮数显示。")));
-    assert!(
-        unknown_max.has("chat-side-context-turns") && unknown_max.has("chat-side-context-model")
-    );
     assert!(!unknown_max.elements().iter().any(|e| {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))
@@ -1779,6 +1776,37 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
     chat_only.tap_key(conversation::CONTEXT_MENU);
     assert!(chat_only.state.chat_side && chat_only.panel().is_none());
     assert!(chat_only.has("chat-side-context-handoff"));
+}
+
+/// Every tab's words stand on a card: none lie on the panel's own glass.
+#[test]
+fn the_sidebar_s_words_stand_on_cards() {
+    use crate::model::ChatSideTab;
+    for tab in [
+        ChatSideTab::Overview,
+        ChatSideTab::Context,
+        ChatSideTab::Changes,
+    ] {
+        let rt = open_rt((1280.0, 860.0), |s| {
+            fixtures::chat_side_turns(s);
+            s.chat_side_tab = tab;
+        });
+        let words: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.path.contains(&format!("chat-side-pane-{tab:?}/")))
+            .filter(|e| e.text.as_deref().is_some_and(|text| !text.is_empty()))
+            .collect();
+        assert!(words.len() > 6, "{tab:?}");
+        for e in words {
+            assert!(
+                e.path.contains("-section/") || e.path.contains("bot-side-home/"),
+                "{tab:?}: {:?} at {}",
+                e.text,
+                e.path
+            );
+        }
+    }
 }
 
 /// A second press at the same spot closes what the first one opened, whatever else the toolbar
