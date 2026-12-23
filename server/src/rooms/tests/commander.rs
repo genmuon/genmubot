@@ -742,3 +742,166 @@ async fn compare_worker_briefs() {
         );
     }
 }
+
+#[tokio::test]
+async fn cancelled_and_unknown_actions_settle_commander_room_steps_to_failed() {
+    // 1. cancel_action settles a finished worker step whose pending approval was cancelled.
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('act-cancel','a',?1,'gmail','{}','h','pending',4102444800)",
+            [&worker],
+        )
+        .unwrap();
+    }
+    finish(&a, &worker, "Waiting on approval");
+    assert_eq!(board(&a, &room)["phase"], "running");
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "running");
+
+    approvals::cancel_action(&a.db(), &worker, "act-cancel").unwrap();
+    let settled = board(&a, &room);
+    assert_eq!(settled["phase"], "failed");
+    assert_eq!(settled["tasks"][0]["status"], "failed");
+
+    // 2. An 'unknown' connector action is treated as rejected by recovery / settle.
+    let (a2, _dir2, room2) = fixture().await;
+    let lead2 = request(&a2, &room2, "Run one step").await;
+    input(&a2, &lead2);
+    propose(&a2, &lead2, &one_step);
+    let _ = action(&a2, &room2, &board(&a2, &room2), "start")
+        .await
+        .unwrap();
+    let worker2 = queued(&a2, &room2, "a");
+    input(&a2, &worker2);
+    {
+        let c = a2.db();
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('act-unknown','a',?1,'gmail','{}','h','unknown',4102444800)",
+            [&worker2],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&worker2],
+        )
+        .unwrap();
+    }
+    coordination::recover(&a2).unwrap();
+    let recovered = board(&a2, &room2);
+    assert_eq!(recovered["phase"], "failed");
+    assert_eq!(recovered["tasks"][0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn wake_queues_commander_chat_even_when_isolated_report_is_queued() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    finish(&a, &worker, "Worker done");
+
+    // Commander ("b") now has a queued isolated report turn on a non-room thread.
+    let report = queued(&a, &room, "b");
+    let report_thread: String = a
+        .db()
+        .query_row(
+            "SELECT thread_id FROM thread_tasks WHERE task_id=?1",
+            [&report],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(report_thread, thread(&room));
+
+    // Waking the commander for a room chat message must NOT be swallowed by the queued report.
+    let woke = super::conversation::wake(&a, &a.db(), &room, "b", false).unwrap();
+    assert!(
+        woke,
+        "queued isolated report must not swallow room chat wake"
+    );
+    let room_chat_queued: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM room_runs r
+             JOIN tasks t ON t.id=r.task_id
+             JOIN thread_tasks tt ON tt.task_id=t.id
+             WHERE r.room_id=?1 AND t.bot_id='b' AND t.status='queued' AND tt.thread_id=?2",
+            params![room, thread(&room)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(room_chat_queued, 1);
+}
+
+#[tokio::test]
+async fn an_approval_outcome_and_its_continuation_commit_together() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, _docs) = started(&a, &room).await;
+    let card = worker_card(&a, &api, "FixtureEditor");
+    // A deferred foreign key is checked at commit, so an outcome committed before its message is
+    // refused. In such a gap the worker's own turn could end and settle the step without the result.
+    a.db()
+        .execute_batch(
+            "CREATE TABLE told(id INTEGER PRIMARY KEY);
+             CREATE TABLE owed(id INTEGER REFERENCES told(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER owe AFTER UPDATE OF status ON connector_actions
+               WHEN NEW.status='executed' BEGIN INSERT INTO owed VALUES(1); END;
+             CREATE TRIGGER tell AFTER INSERT ON bot_messages
+               BEGIN INSERT OR IGNORE INTO told VALUES(1); END;",
+        )
+        .unwrap();
+    assert_eq!(approve_card(&a, &card).await["status"], "executed");
+    let resumed = queued(&a, &room, "a");
+    finish(&a, &api, "waiting-for-card");
+    let step = board(&a, &room)["tasks"][0].take();
+    assert_eq!(step["status"], "running");
+    assert_eq!(step["task_id"], resumed);
+    assert!(input(&a, &resumed).contains("FixtureEditor"));
+}
+
+#[tokio::test]
+async fn a_dropped_permission_card_leaves_a_finished_step_completed() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, _docs) = started(&a, &room).await;
+    let wait = std::time::Duration::from_secs(60);
+    let ask = approvals::permission::ask(
+        &a,
+        "a",
+        &api,
+        crate::runner::Access::Workspace,
+        json!({"tool_name":"Bash","input":{"command":"npm test"}}),
+        wait,
+    );
+    // The engine gives up on the question and the run goes on without that step.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), ask)
+            .await
+            .is_err()
+    );
+    let card: (String, String) = a
+        .db()
+        .query_row(
+            "SELECT connector,status FROM connector_actions WHERE task_id=?1",
+            [&api],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(card, ("permission".into(), "cancelled".into()));
+    finish(&a, &api, "api-ready");
+    let step = board(&a, &room)["tasks"][0].take();
+    assert_eq!(step["status"], "completed");
+    assert_eq!(step["summary"], "api-ready");
+}

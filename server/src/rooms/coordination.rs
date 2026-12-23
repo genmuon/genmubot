@@ -517,10 +517,12 @@ fn settle(a: &App, c: &mut Connection, room: &str, task: &str) -> Result<Vec<Str
     a.sync.bump_chat(room);
     Ok(wake)
 }
+/// A permission card the engine dropped or outwaited blocked one step of a run that went on.
 fn rejected(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status='rejected')",
-        [task],
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND (status IN ('rejected','unknown')
+         OR (status IN ('cancelled','expired') AND connector<>?2)))",
+        [task, crate::approvals::permission::CONNECTOR],
         |r| r.get(0),
     )
 }

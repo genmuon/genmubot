@@ -271,11 +271,28 @@ fn held(a: &App, c: &Connection, task: &str, rule: Option<&str>) -> rusqlite::Re
     Ok(false)
 }
 
+fn bump_permission_sync(
+    a: &App,
+    bot: &str,
+    room: Option<&str>,
+    thread: &str,
+    source_bot: Option<&str>,
+) {
+    bump_created(a, bot, room, thread);
+    if let Some(source) = source_bot.filter(|s| *s != bot) {
+        a.sync.bump_chat(source);
+    }
+}
+
 /// Cancels a pending permission card if the waiting future is dropped before a decision lands.
 struct PendingCardGuard {
     app: App,
     id: String,
+    bot: String,
     task: String,
+    room: Option<String>,
+    thread: String,
+    source_bot: Option<String>,
     active: bool,
 }
 
@@ -285,19 +302,31 @@ impl PendingCardGuard {
             return;
         }
         self.active = false;
-        let c = self.app.db.lock().unwrap();
-        let changed = c
-            .execute(
-                "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='pending'",
-                [&self.id],
-            )
-            .unwrap_or(0);
-        if changed == 1 {
-            let _ = action_event(
-                &c,
-                &self.task,
-                "connector_action_finished",
-                json!({"action_id": self.id, "status": "cancelled"}),
+        let cancelled = {
+            let c = self.app.db.lock().unwrap();
+            let changed = c
+                .execute(
+                    "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='pending'",
+                    [&self.id],
+                )
+                .unwrap_or(0);
+            if changed == 1 {
+                let _ = action_event(
+                    &c,
+                    &self.task,
+                    "connector_action_finished",
+                    json!({"action_id": self.id, "status": "cancelled"}),
+                );
+            }
+            changed == 1
+        };
+        if cancelled {
+            bump_permission_sync(
+                &self.app,
+                &self.bot,
+                self.room.as_deref(),
+                &self.thread,
+                self.source_bot.as_deref(),
             );
         }
     }
@@ -337,7 +366,7 @@ pub async fn ask(
     let escapes_sandbox =
         (tool == "Bash" && input["dangerouslyDisableSandbox"] == true) || tool == "Permissions";
     let storage = |_| "Could not save the permission card".to_string();
-    let (id, until) = {
+    let (id, until, room, thread, source_bot) = {
         let c = a.db.lock().unwrap();
         if hits_wall(a, &c, bot, &tool, &input) {
             return Ok(deny("这个位置或网络权限受系统保护，不能放行。"));
@@ -356,6 +385,16 @@ pub async fn ask(
         };
         let action = create(a, &c, bot, task, &request).map_err(storage)?;
         let id = action["id"].as_str().unwrap_or_default().to_owned();
+        let source_bot = action["source"]["bot_id"].as_str().map(str::to_owned);
+        let room = rooms::room_of(&c, task);
+        let thread = if a.hooks.policy().shared(a) {
+            a.hooks
+                .policy()
+                .central_task_thread(&c, task)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         // The card says how long it waits.
         let until = now() + wait.as_secs() as i64;
         c.execute(
@@ -363,13 +402,18 @@ pub async fn ask(
             params![id, until],
         )
         .map_err(storage)?;
-        (id, until)
+        (id, until, room, thread, source_bot)
     };
+    bump_permission_sync(a, bot, room.as_deref(), &thread, source_bot.as_deref());
     let mut stop = a.stops.lock().unwrap().get(task).map(|tx| tx.subscribe());
     let mut guard = PendingCardGuard {
         app: a.clone(),
         id: id.clone(),
+        bot: bot.to_owned(),
         task: task.to_owned(),
+        room: room.clone(),
+        thread: thread.clone(),
+        source_bot: source_bot.clone(),
         active: true,
     };
     // Known limit: polls twice a second; a watch per card if many runs wait at once.
@@ -394,40 +438,53 @@ pub async fn ask(
                 }
             }
         }
-        let c = a.db.lock().unwrap();
-        let status: String = c
-            .query_row(
-                "SELECT status FROM connector_actions WHERE id=?1",
-                [&id],
-                |r| r.get(0),
-            )
-            .map_err(storage)?;
-        let outcome = match status.as_str() {
-            "pending" if now() < until => continue,
-            "pending" | "expired" => {
-                if status == "pending" {
-                    close_question(&c, &id, task, "expired").map_err(storage)?;
+        let (expired_now, outcome) = {
+            let c = a.db.lock().unwrap();
+            let status: String = c
+                .query_row(
+                    "SELECT status FROM connector_actions WHERE id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            match status.as_str() {
+                "pending" if now() < until => continue,
+                "pending" | "expired" => {
+                    let transitioned = status == "pending";
+                    if transitioned {
+                        close_question(&c, &id, task, "expired").map_err(storage)?;
+                    }
+                    let minutes = wait.as_secs() / 60;
+                    let waited = if minutes >= 60 {
+                        format!("{} 小时", minutes / 60)
+                    } else {
+                        format!("{minutes} 分钟")
+                    };
+                    (
+                        transitioned,
+                        deny(&format!(
+                            "权限卡片等了 {waited}没人回答，已经过期，这一步没有做。告诉用户卡在哪一步、需要什么权限，用户回来后可以再让你做。"
+                        )),
+                    )
                 }
-                let minutes = wait.as_secs() / 60;
-                let waited = if minutes >= 60 {
-                    format!("{} 小时", minutes / 60)
-                } else {
-                    format!("{minutes} 分钟")
-                };
-                deny(&format!(
-                    "权限卡片等了 {waited}没人回答，已经过期，这一步没有做。告诉用户卡在哪一步、需要什么权限，用户回来后可以再让你做。"
-                ))
-            }
-            "approved" | "executed" => {
-                drop(c);
-                if live_team_write(a, bot, task) {
-                    allow(input)
-                } else {
-                    deny("任务权限已撤销，这一步没有执行。")
+                "approved" | "executed" => {
+                    drop(c);
+                    let res = if live_team_write(a, bot, task) {
+                        allow(input)
+                    } else {
+                        deny("任务权限已撤销，这一步没有执行。")
+                    };
+                    (false, res)
                 }
+                _ => (
+                    false,
+                    deny("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
+                ),
             }
-            _ => deny("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
         };
+        if expired_now {
+            bump_permission_sync(a, bot, room.as_deref(), &thread, source_bot.as_deref());
+        }
         guard.active = false;
         return Ok(outcome);
     }

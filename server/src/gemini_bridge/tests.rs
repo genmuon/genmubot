@@ -677,7 +677,8 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
                                                 }}
                                             }
                                         ]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 15}
                             });
@@ -689,7 +690,8 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
                                     "content": {
                                         "role": "model",
                                         "parts": [{"text": "Disk says hello and MCP replied pong."}]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 90, "cachedContentTokenCount": 30, "candidatesTokenCount": 12}
                             });
@@ -701,7 +703,8 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
                                     "content": {
                                         "role": "model",
                                         "parts": [{"text": "Resumed turn complete."}]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 110, "candidatesTokenCount": 5}
                             });
@@ -1373,7 +1376,8 @@ async fn multimodal_attachments_send_inline_data_and_strip_on_session_save() {
                             "content": {
                                 "role": "model",
                                 "parts": [{"text": "Analyzed image and PDF."}]
-                            }
+                            },
+                            "finishReason": "STOP"
                         }],
                         "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8}
                     });
@@ -1846,7 +1850,8 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
                                                 "args": {"path": target}
                                             }
                                         }]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 12}
                             });
@@ -1868,7 +1873,8 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
                                     "content": {
                                         "role": "model",
                                         "parts": [{"text": answer}]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8}
                             });
@@ -1900,7 +1906,8 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
                                                 }
                                             }
                                         }]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 150, "candidatesTokenCount": 25}
                             });
@@ -1914,7 +1921,8 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
                                     "content": {
                                         "role": "model",
                                         "parts": [{"text": "Parent merged ONE and TWO"}]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 15}
                             });
@@ -2214,7 +2222,8 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
                                 "content": {
                                     "role": "model",
                                     "parts": [{"text": "Report with ya29.vertex-minted-secret-token and Bearer another-tok"}]
-                                }
+                                },
+                                "finishReason": "STOP"
                             }],
                             "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}
                         });
@@ -2245,7 +2254,8 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
                                                 }
                                             }
                                         }]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10}
                             });
@@ -2259,7 +2269,8 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
                                     "content": {
                                         "role": "model",
                                         "parts": [{"text": "Done"}]
-                                    }
+                                    },
+                                    "finishReason": "STOP"
                                 }],
                                 "usageMetadata": {"promptTokenCount": 60, "candidatesTokenCount": 4}
                             });
@@ -2370,7 +2381,7 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
                     if !names.iter().any(|n| n == "spawn_subagent") {
                         *s_calls.lock().unwrap() += 1;
                         let c = json!({
-                            "candidates": [{"content": {"role": "model", "parts": [{"text": "sub ok"}]}}],
+                            "candidates": [{"content": {"role": "model", "parts": [{"text": "sub ok"}]}, "finishReason": "STOP"}],
                             "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 5}
                         });
                         return axum::response::IntoResponse::into_response((
@@ -2393,7 +2404,7 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
                                 "candidates": [{"content": {"role": "model", "parts": [
                                     {"functionCall": {"name": "spawn_subagent", "args": {"prompt": "task 1"}}},
                                     {"functionCall": {"name": "spawn_subagent", "args": {"prompt": "task 2"}}}
-                                ]}}],
+                                ]}, "finishReason": "STOP"}],
                                 "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}
                             });
                             axum::response::IntoResponse::into_response((
@@ -2407,7 +2418,7 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
                             let c = json!({
                                 "candidates": [{"content": {"role": "model", "parts": [
                                     {"functionCall": {"name": "spawn_subagent", "args": {"prompt": format!("turn {step}")}}}
-                                ]}}],
+                                ]}, "finishReason": "STOP"}],
                                 "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 5}
                             });
                             axum::response::IntoResponse::into_response((
@@ -2493,7 +2504,7 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
                             let c = json!({
                                 "candidates": [{"content": {"role": "model", "parts": [
                                     {"functionCall": {"name": "read_file", "args": {"path": "big.txt"}}}
-                                ]}}],
+                                ]}, "finishReason": "STOP"}],
                                 "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 5}
                             });
                             axum::response::IntoResponse::into_response((
@@ -2508,7 +2519,7 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
                         )),
                         _ => {
                             let c = json!({
-                                "candidates": [{"content": {"role": "model", "parts": [{"text": "Recovered after 400"}]}}],
+                                "candidates": [{"content": {"role": "model", "parts": [{"text": "Recovered after 400"}]}, "finishReason": "STOP"}],
                                 "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}
                             });
                             axum::response::IntoResponse::into_response((
@@ -2822,4 +2833,131 @@ async fn gemini_user_notes_keep_their_role_and_lazy_tool_packs_activate_on_deman
         "gemini-2.5-pro"
     )
     .is_none());
+}
+
+#[test]
+fn gemini_alternating_role_normalization_handles_follow_up_and_checkpoint_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate record_tool_step followed immediately by try_follow_up pushing a user entry.
+    let history_with_follow_up = vec![
+        json!({"role": "user", "parts": [{"text": "check status"}]}),
+        json!({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.txt"}}}]}),
+        json!({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"ok": true}}}]}),
+        json!({"role": "user", "parts": [{"text": "also check b.txt"}]}),
+    ];
+    let body = build_request_body(
+        "sys",
+        &history_with_follow_up,
+        &[],
+        "gemini-2.5-pro",
+        None,
+        None,
+    );
+    let wire = body["contents"].as_array().unwrap();
+    assert_eq!(wire.len(), 5);
+    let roles: Vec<&str> = wire.iter().map(|e| e["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, vec!["user", "model", "user", "model", "user"]);
+    assert_eq!(wire[3]["parts"][0]["text"], SYNTHETIC_MODEL_BRIDGE);
+    assert_eq!(wire[4]["parts"][0]["text"], "also check b.txt");
+
+    // Saving a session with adjacent user turns normalizes on load_session.
+    save_session(dir.path(), "follow", &history_with_follow_up).unwrap();
+    let loaded = load_session(dir.path(), "follow").unwrap();
+    let loaded_roles: Vec<&str> = loaded.iter().map(|e| e["role"].as_str().unwrap()).collect();
+    assert_eq!(loaded_roles, vec!["user", "model", "user", "model", "user"]);
+
+    // Checkpointed tool step on disk followed by --resume pushing a new user prompt.
+    let checkpointed = vec![
+        json!({"role": "user", "parts": [{"text": "start"}]}),
+        json!({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.txt"}}}]}),
+        json!({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"ok": true}}}]}),
+    ];
+    save_session(dir.path(), "resume-tool", &checkpointed).unwrap();
+    let mut resumed = load_session(dir.path(), "resume-tool").unwrap();
+    resumed.push(json!({"role": "user", "parts": [{"text": "continue"}]}));
+    let resumed_body = build_request_body("sys", &resumed, &[], "gemini-2.5-pro", None, None);
+    let resumed_roles: Vec<&str> = resumed_body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        resumed_roles,
+        vec!["user", "model", "user", "model", "user"]
+    );
+}
+
+#[test]
+fn rejected_thinking_unwraps_gemini_array_error_payload() {
+    let wrapped = json!([{
+        "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid JSON payload received. Unknown name \"thinkingConfig\" at generationConfig."
+        }
+    }])
+    .to_string();
+    assert!(rejected_thinking(&wrapped));
+}
+
+#[tokio::test]
+async fn premature_clean_eof_with_intermediate_usage_metadata_returns_interrupted_error() {
+    use axum::{routing::post, Router};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let app = Router::new().fallback(post(|| async {
+        // Mid-stream chunk with partial text and usageMetadata, but no finishReason and no [DONE].
+        let chunk = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": "partial answer"}]
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4}
+        });
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {chunk}\n\n"),
+        )
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cli = CliArgs {
+        model: "gemini-2.5-pro".into(),
+        vendor: VendorKind::Google,
+        base_url: format!("http://{addr}"),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: sessions.path().to_path_buf(),
+        key_file: None,
+    };
+    let mut emitted = Vec::new();
+    let err = run_bridge(
+        cli,
+        "hi".into(),
+        workspace.path().to_path_buf(),
+        "gem-key".into(),
+        None,
+        &mut |v| {
+            emitted.push(v.clone());
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    srv.abort();
+    assert!(
+        err.contains("incomplete model stream"),
+        "expected incomplete stream error, got: {err}"
+    );
 }

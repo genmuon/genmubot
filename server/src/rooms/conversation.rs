@@ -254,8 +254,9 @@ pub(super) fn wake(
     let queued: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM room_runs r
          JOIN tasks t ON t.id=r.task_id JOIN bot_messages m ON m.task_id=t.id
-         WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='queued')",
-        params![room, member],
+         JOIN thread_tasks tt ON tt.task_id=t.id
+         WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='queued' AND tt.thread_id=?3)",
+        params![room, member, thread(room)],
         |r| r.get(0),
     )?;
     if queued {

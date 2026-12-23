@@ -894,20 +894,18 @@ fn build_anthropic_messages_with_boundary(
         if !turn.user.is_empty() {
             user_blocks.push(json!({"type": "text", "text": turn.user}));
         }
-        if is_active {
-            if !active_attachments.is_empty() {
-                if include_pdf
-                    && active_attachments
-                        .iter()
-                        .any(|a| a.kind == crate::bridge_extras::AttachmentKind::Pdf)
-                {
-                    had_pdf = true;
-                }
-                user_blocks.extend(crate::bridge_extras::anthropic_attachment_blocks(
-                    active_attachments,
-                    include_pdf,
-                ));
+        if turn.has_inline_attachments && !active_attachments.is_empty() {
+            if include_pdf
+                && active_attachments
+                    .iter()
+                    .any(|a| a.kind == crate::bridge_extras::AttachmentKind::Pdf)
+            {
+                had_pdf = true;
             }
+            user_blocks.extend(crate::bridge_extras::anthropic_attachment_blocks(
+                active_attachments,
+                include_pdf,
+            ));
         } else {
             for path in &turn.attachments {
                 user_blocks.push(json!({"type": "text", "text": format!("[Attachment: {path}]")}));
@@ -933,6 +931,13 @@ fn build_anthropic_messages_with_boundary(
                         }));
                     }
                     ContentBlock::Thinking { .. } => {}
+                    ContentBlock::RedactedThinking { data } if !data.is_empty() => {
+                        content.push(json!({
+                            "type": "redacted_thinking",
+                            "data": data,
+                        }));
+                    }
+                    ContentBlock::RedactedThinking { .. } => {}
                     ContentBlock::Text { text } if !text.is_empty() => {
                         content.push(json!({"type": "text", "text": text}));
                     }
@@ -996,19 +1001,16 @@ fn build_openai_messages(
     let mut had_pdf = false;
     for (idx, turn) in turns.iter().enumerate() {
         let is_active = idx + 1 == turns.len();
-        if is_active {
-            let mut attachment_parts = Vec::new();
-            if !active_attachments.is_empty() {
-                if include_pdf
-                    && active_attachments
-                        .iter()
-                        .any(|a| a.kind == crate::bridge_extras::AttachmentKind::Pdf)
-                {
-                    had_pdf = true;
-                }
-                attachment_parts =
-                    crate::bridge_extras::openai_attachment_parts(active_attachments, include_pdf);
+        if turn.has_inline_attachments && !active_attachments.is_empty() {
+            if include_pdf
+                && active_attachments
+                    .iter()
+                    .any(|a| a.kind == crate::bridge_extras::AttachmentKind::Pdf)
+            {
+                had_pdf = true;
             }
+            let attachment_parts =
+                crate::bridge_extras::openai_attachment_parts(active_attachments, include_pdf);
             if attachment_parts.is_empty() {
                 messages.push(json!({"role": "user", "content": turn.user}));
             } else {
@@ -1053,6 +1055,7 @@ fn build_openai_messages(
                             reasoning_parts.push_str(thinking);
                         }
                     }
+                    ContentBlock::RedactedThinking { .. } => {}
                     ContentBlock::Text { text } => text_parts.push_str(text),
                     ContentBlock::ToolUse { id, name, input } => {
                         tool_calls.push(json!({
@@ -1099,6 +1102,7 @@ enum AnthropicBlockAcc {
         thinking: String,
         signature: String,
     },
+    RedactedThinking(String),
     ToolUse {
         id: String,
         name: String,
@@ -1163,6 +1167,7 @@ struct OpenAiStream {
     refusal: String,
     calls: BTreeMap<u64, OpenAiToolCallAcc>,
     usage: UsageTotals,
+    truncated: bool,
 }
 
 impl OpenAiStream {
@@ -1259,8 +1264,12 @@ fn is_cacheable_anthropic_block(block: &Value) -> bool {
 /// Removes every thinking block from the history.
 fn drop_thinking(turns: &mut [Turn]) {
     for step in turns.iter_mut().flat_map(|turn| &mut turn.steps) {
-        step.assistant
-            .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+        step.assistant.retain(|b| {
+            !matches!(
+                b,
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+            )
+        });
     }
 }
 
@@ -1347,7 +1356,7 @@ fn build_anthropic_request_body_with_options(
         .iter()
         .filter_map(|m| m["content"].as_array())
         .flatten()
-        .any(|b| b["type"] == "thinking");
+        .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
     let mut had_cache_control = false;
     if compat.cache_control {
         if let Some(rolling_idx) = (0..messages.len())
@@ -1458,12 +1467,12 @@ fn choose_anthropic_400_fallback(
     want_thinking: bool,
 ) -> bool {
     let lower = err_body.to_ascii_lowercase();
-    // A replayed thinking block no longer matches the edited history. Resend once
+    // A replayed thinking or redacted_thinking block was rejected. Resend once
     // without earlier thinking, before the broad `thinking` check below drops effort.
     if meta.had_thinking
         && compat.replay_thinking
-        && lower.contains("signature")
-        && lower.contains("thinking")
+        && (lower.contains("redacted_thinking")
+            || (lower.contains("signature") && lower.contains("thinking")))
     {
         compat.replay_thinking = false;
         return true;
@@ -1717,6 +1726,10 @@ async fn call_anthropic(
                             }))
                             .await?;
                         }
+                        Some("redacted_thinking") => {
+                            let data = cb["data"].as_str().unwrap_or_default().to_owned();
+                            blocks.insert(index, AnthropicBlockAcc::RedactedThinking(data));
+                        }
                         Some("tool_use") => {
                             let id = cb["id"]
                                 .as_str()
@@ -1908,6 +1921,11 @@ async fn call_anthropic(
                         thinking,
                         signature: (!signature.is_empty()).then_some(signature),
                     });
+                }
+            }
+            AnthropicBlockAcc::RedactedThinking(data) => {
+                if !data.is_empty() {
+                    outcome.blocks.push(ContentBlock::RedactedThinking { data });
                 }
             }
             AnthropicBlockAcc::Text(text) => {
@@ -2137,10 +2155,22 @@ async fn call_openai(
                     stream.refusal.push_str(refusal);
                 }
                 if let Some(tcs) = delta["tool_calls"].as_array() {
-                    for tc in tcs {
-                        let idx = tc["index"].as_u64().unwrap_or(0);
+                    for (pos, tc) in tcs.iter().enumerate() {
+                        let tc_id = tc["id"].as_str().filter(|s| !s.is_empty());
+                        let idx = tc["index"].as_u64().unwrap_or_else(|| {
+                            let Some((&last_idx, last_call)) = stream.calls.iter().next_back()
+                            else {
+                                return 0;
+                            };
+                            let is_new_id = tc_id.is_some_and(|id| last_call.id != id);
+                            if pos > 0 || is_new_id {
+                                last_idx + 1
+                            } else {
+                                last_idx
+                            }
+                        });
                         let entry = stream.calls.entry(idx).or_default();
-                        if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(id) = tc_id {
                             entry.id = id.to_owned();
                         }
                         if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
@@ -2170,6 +2200,7 @@ async fn call_openai(
         refusal: refusal_buf,
         calls: tool_calls,
         usage,
+        truncated: stream_truncated,
         ..
     } = stream;
 
@@ -2205,7 +2236,7 @@ async fn call_openai(
 
     let mut outcome = ApiStepOutcome {
         usage,
-        truncated: finish_reason.as_deref() == Some("length"),
+        truncated: stream_truncated || finish_reason.as_deref() == Some("length"),
         ..Default::default()
     };
     if !reasoning_buf.is_empty() {
@@ -2378,7 +2409,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                     _ => None,
                 })
                 .collect();
-            let assistant_message = (!outcome.blocks.is_empty()).then(|| {
+            let assistant_message = (!content.is_empty()).then(|| {
                 json!({
                     "id": msg_id,
                     "content": content,
@@ -2418,13 +2449,27 @@ impl ProviderAdapter for ApiAdapter<'_> {
     fn check_final_turn(
         &self,
         step: &AdapterStep<Self::HistoryStep>,
-        _final_text: &str,
+        final_text: &str,
     ) -> Result<(), (String, bool)> {
+        // A submitted approval tells the Bot to end without a word, so silence after a tool is fine.
+        let tool_ran = self
+            .turns
+            .last()
+            .is_some_and(|turn| turn.steps.iter().any(|s| !s.tool_results.is_empty()));
         if step.history_step.is_empty() {
             Err((
                 "API Error: upstream returned an empty response".into(),
                 true,
             ))
+        } else if step.step_text.trim().is_empty()
+            && (step.truncated || (final_text.trim().is_empty() && !tool_ran))
+        {
+            let msg = if step.truncated {
+                "API Error: output limit reached before producing a response"
+            } else {
+                "API Error: upstream returned an empty response"
+            };
+            Err((msg.into(), step.assistant_message.is_none()))
         } else {
             Ok(())
         }
@@ -2551,6 +2596,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                     user,
                     attachments: Vec::new(),
                     steps: Vec::new(),
+                    has_inline_attachments: false,
                 },
                 |history| save_turn_session(sessions_dir, session_id, history, MAX_SAVED_TURNS),
             )
@@ -2763,6 +2809,7 @@ fn execute_run_inner<'a>(
             user,
             attachments,
             steps: Vec::new(),
+            has_inline_attachments: !active_attachments.is_empty(),
         });
         tool_ctx.auto_activate_from_texts(turns.iter().map(|t| t.user.as_str()));
         let tools_revision = tool_ctx.active_group_revision();

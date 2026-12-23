@@ -2604,3 +2604,297 @@ async fn multi_secret_answer_saves_all_keys_atomically_and_rolls_back_on_conflic
         Some("okey-456")
     );
 }
+
+#[tokio::test]
+async fn permission_ask_bumps_sync_on_create_cancel_and_expiry_including_delegated_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = fixture();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('boss','Boss','codex',?1)",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+               VALUES('parent-task','boss','delegate','running','pk');
+             INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+               VALUES('t','parent-task','boss',1);",
+        )
+        .unwrap();
+    }
+
+    // 1. Creation and stop-driven cancellation bump waiting, worker chat, and delegated source chat.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    a.stops.lock().unwrap().insert("t".into(), stop_tx.clone());
+    let wait0 = a.sync.waiting_revision();
+    let bot_chat0 = a.sync.chat_revision("b");
+    let boss_chat0 = a.sync.chat_revision("boss");
+
+    let app_for_ask = a.clone();
+    let ask_handle = tokio::spawn(async move {
+        permission::ask(
+            &app_for_ask,
+            "b",
+            "t",
+            runner::Access::Workspace,
+            json!({"tool_name":"Bash","input":{"command":"echo hi"}}),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    });
+
+    let mut created_wait = wait0;
+    for _ in 0..50 {
+        created_wait = a.sync.waiting_revision();
+        if created_wait > wait0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        created_wait > wait0,
+        "expected waiting revision bump on create"
+    );
+    let bot_chat1 = a.sync.chat_revision("b");
+    let boss_chat1 = a.sync.chat_revision("boss");
+    assert!(bot_chat1 > bot_chat0, "expected bot chat bump on create");
+    assert!(
+        boss_chat1 > boss_chat0,
+        "expected delegated source bot chat bump on create"
+    );
+
+    // Trigger cancellation via stop channel.
+    let _ = stop_tx.send(true);
+    let reply = ask_handle.await.unwrap().unwrap();
+    assert_eq!(reply["behavior"], "deny");
+    assert!(
+        a.sync.waiting_revision() > created_wait,
+        "expected waiting revision bump on cancel"
+    );
+    assert!(
+        a.sync.chat_revision("b") > bot_chat1,
+        "expected bot chat bump on cancel"
+    );
+    assert!(
+        a.sync.chat_revision("boss") > boss_chat1,
+        "expected delegated source bot chat bump on cancel"
+    );
+
+    // 2. In-loop expiry bumps waiting and chat revisions too.
+    a.stops.lock().unwrap().remove("t");
+    let wait_exp0 = a.sync.waiting_revision();
+    let bot_exp0 = a.sync.chat_revision("b");
+    let expired_reply = permission::ask(
+        &a,
+        "b",
+        "t",
+        runner::Access::Workspace,
+        json!({"tool_name":"Bash","input":{"command":"echo expire"}}),
+        std::time::Duration::from_secs(0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(expired_reply["behavior"], "deny");
+    // Expect at least two bumps: one on create, one on expiry transition.
+    assert!(a.sync.waiting_revision() >= wait_exp0 + 2);
+    assert!(a.sync.chat_revision("b") >= bot_exp0 + 2);
+}
+
+#[tokio::test]
+async fn execute_background_settles_failed_action_room_step_and_bumps_sync() {
+    let a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('lead','Lead','codex',?1)",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let room = rooms::create(
+        State(a.clone()),
+        Json(
+            serde_json::from_value(json!({
+                "name": "ops",
+                "members": ["lead", "b"],
+                "mode": rooms::MODE_COMMANDER,
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .0["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let action_id = "act-bg-err";
+    let bogus_action = {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO room_runs(task_id,room_id,hops,seen) VALUES('t','{room}',0,0);
+             UPDATE room_coordination SET plan='{{\"commander\":\"lead\",\"phase\":\"running\",\"title\":\"T\",\"plan_id\":\"p1\",\"revision\":\"\",\"report\":\"\",\"tasks\":[{{\"bot_id\":\"b\",\"title\":\"Step\",\"instruction\":\"\",\"depends_on\":[],\"status\":\"running\",\"task_id\":\"t\",\"summary\":\"\"}}]}}' WHERE room_id='{room}';
+             INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+               VALUES('{action_id}','b','t','gmail','{{\"not\":\"a valid request\"}}','h','approved',4102444800);"
+        ))
+        .unwrap();
+        json!({
+            "id": action_id,
+            "bot_id": "b",
+            "task_id": "t",
+            "connector": "gmail",
+            "request": {"not": "a valid request"}
+        })
+    };
+
+    let wait0 = a.sync.waiting_revision();
+    let room_chat0 = a.sync.chat_revision(&room);
+    decisions::execute_background(a.clone(), action_id.into(), bogus_action, false, None).await;
+
+    let c = a.db.lock().unwrap();
+    let (status, result): (String, String) = c
+        .query_row(
+            "SELECT status, COALESCE(result,'') FROM connector_actions WHERE id=?1",
+            [action_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert!(result.contains("error"));
+    let finished_events: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id='t' AND kind='connector_action_finished'
+               AND json_extract(data,'$.action_id')=?1 AND json_extract(data,'$.status')='failed'",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(finished_events, 1);
+    let plan: Value = serde_json::from_str(
+        &c.query_row::<String, _, _>(
+            "SELECT plan FROM room_coordination WHERE room_id=?1",
+            [&room],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan["phase"], "failed");
+    assert_eq!(plan["tasks"][0]["status"], "failed");
+    assert!(a.sync.waiting_revision() > wait0);
+    assert!(a.sync.chat_revision(&room) > room_chat0);
+}
+
+#[tokio::test]
+async fn execute_action_commits_final_status_before_tell_bot_failure() {
+    let a = fixture();
+    let action = make(&a);
+    let id = action["id"].as_str().unwrap().to_owned();
+    let raw = {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "UPDATE connector_actions SET status='approved' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+        // Force tell_bot's enqueue_approval_result to fail inside its savepoint.
+        c.execute_batch(
+            "CREATE TRIGGER fail_bot_msg_insert BEFORE INSERT ON bot_messages
+             BEGIN SELECT RAISE(ABORT, 'simulated notify failure'); END;",
+        )
+        .unwrap();
+        get_raw(&a, &c, &id).unwrap()
+    };
+
+    let res = decisions::execute_action(a.clone(), id.clone(), raw, false, true, None).await;
+    assert!(res.is_err(), "expected tell_bot failure to surface");
+
+    // The final status must remain persisted (not rolled back to approved with the message).
+    let c = a.db.lock().unwrap();
+    let status: String = c
+        .query_row(
+            "SELECT status FROM connector_actions WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[tokio::test]
+async fn mail_that_went_out_is_unknown_when_its_result_cannot_be_saved() {
+    let a = fixture();
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let smtp_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let smtp_port = mail::tests::smtp_server(smtp_log.clone()).await;
+    let island = islands::add(&a, &a.db.lock().unwrap(), "b", "Mail", Some("mail")).unwrap();
+    a.connectors
+        .store
+        .update(&mail::key(&island), |entry| {
+            entry.fields = mail::tests::fields("pop", 1, smtp_port);
+            entry.fields.insert("bot".into(), "b".into());
+        })
+        .unwrap();
+    let request = ConnectorRequest {
+        connector: mail::CONNECTOR.into(),
+        method: "POST".into(),
+        path: format!("/{island}/send"),
+        query: Default::default(),
+        body: Some(json!({
+            "to": "recipient@example.test",
+            "subject": "Meeting notes",
+            "text": "Notes for the meeting."
+        })),
+    };
+    let action = {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_executed BEFORE UPDATE OF status ON connector_actions
+             WHEN NEW.status='executed'
+             BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+        )
+        .unwrap();
+        create(&a, &c, "b", "t", &request).unwrap()
+    };
+    let id = action["id"].as_str().unwrap().to_owned();
+    let answer = approve(
+        State(a.clone()),
+        Path(id.clone()),
+        Json(Decision {
+            payload_hash: action["payload_hash"].as_str().unwrap().into(),
+            always: false,
+            thread: false,
+            allow_ssh_command: false,
+        }),
+    )
+    .await;
+    assert!(answer.is_err(), "the storage failure must surface");
+    assert!(smtp_log.lock().unwrap().contains("Subject: Meeting notes"));
+
+    let c = a.db.lock().unwrap();
+    let saved = get(&a, &c, &id).unwrap();
+    assert_eq!(saved["status"], "unknown");
+    let error = saved["result"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("check the service before retrying"),
+        "{error}"
+    );
+    let finished: String = c
+        .query_row(
+            "SELECT json_extract(data,'$.status') FROM events
+             WHERE task_id='t' AND kind='connector_action_finished'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(finished, "unknown");
+}

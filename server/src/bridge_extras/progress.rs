@@ -95,7 +95,8 @@ impl Progress {
 // known category to the client, without the project or account details.
 pub(crate) fn limit_reason(body: &str) -> Option<&'static str> {
     let parsed = serde_json::from_str::<Value>(body).ok()?;
-    let error = &parsed["error"];
+    let root = parsed.get(0).unwrap_or(&parsed);
+    let error = &root["error"];
     ["code", "type"]
         .into_iter()
         .find_map(|field| match error[field].as_str()? {
@@ -116,12 +117,35 @@ pub(crate) fn transient_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+fn parse_retry_after(raw: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        return Duration::try_from_secs_f64(secs).ok();
+    }
+    let target = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
+    let now_secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    let target_secs = target.timestamp() as f64 + f64::from(target.timestamp_subsec_nanos()) * 1e-9;
+    Duration::try_from_secs_f64((target_secs - now_secs).max(0.0)).ok()
+}
+
 // Retry only an HTTP refusal or a connection that never opened, before any streamed output
 // or tool dispatch. Never shorten a provider's minimum wait or replay the entire agent turn.
 fn rate_limit_delay(
     attempt: u8,
     after: Option<&reqwest::header::HeaderValue>,
     body: &str,
+) -> Option<Duration> {
+    rate_limit_delay_at(attempt, after, body, std::time::SystemTime::now())
+}
+
+fn rate_limit_delay_at(
+    attempt: u8,
+    after: Option<&reqwest::header::HeaderValue>,
+    body: &str,
+    now: std::time::SystemTime,
 ) -> Option<Duration> {
     if attempt >= 2 || limit_reason(body) == Some("insufficient_quota") {
         return None;
@@ -142,11 +166,15 @@ fn rate_limit_delay(
     }
     let seconds = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
     let mut delay = Duration::from_secs(1 << attempt);
-    if let Some(value) = after {
-        delay = delay.max(seconds(value.to_str().ok()?)?);
+    if let Some(parsed) = after
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| parse_retry_after(raw, now))
+    {
+        delay = delay.max(parsed);
     }
-    if let Ok(error) = serde_json::from_str::<Value>(body) {
-        for rule in error["error"]["details"].as_array().into_iter().flatten() {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        let root = parsed.get(0).unwrap_or(&parsed);
+        for rule in root["error"]["details"].as_array().into_iter().flatten() {
             if let Some(hint) = rule.get("retryDelay") {
                 delay = delay.max(seconds(hint.as_str()?.strip_suffix('s')?)?);
             }
@@ -296,7 +324,12 @@ mod tests {
         assert_eq!(wait(1, "0", "busy"), Some(Duration::from_secs(2)));
         assert_eq!(wait(2, "0", "busy"), None);
         assert_eq!(wait(0, "61", google), None);
-        assert_eq!(wait(0, "invalid", google), None);
+        // Unparseable Retry-After falls back to exponential backoff / body retryDelay.
+        assert_eq!(
+            wait(0, "invalid", google),
+            Some(Duration::from_millis(3500))
+        );
+        assert_eq!(wait(1, "invalid", "busy"), Some(Duration::from_secs(2)));
         for error in [
             json!({"code":"insufficient_quota"}),
             json!({"type":"project_spend_limit_exceeded"}),
@@ -305,6 +338,37 @@ mod tests {
         ] {
             assert_eq!(wait(0, "1", &json!({"error":error}).to_string()), None);
         }
+        // Gemini array-wrapped error payloads are unwrapped cleanly.
+        let array_retry = r#"[{"error":{"details":[{"retryDelay":"4.5s"}]}}]"#;
+        assert_eq!(
+            rate_limit_delay(0, None, array_retry),
+            Some(Duration::from_millis(4500))
+        );
+        let array_quota = r#"[{"error":{"code":"insufficient_quota"}}]"#;
+        assert_eq!(limit_reason(array_quota), Some("insufficient_quota"));
+        assert_eq!(rate_limit_delay(0, None, array_quota), None);
+        assert_eq!(
+            limit_reason(r#"[{"error":{"type":"rate_limit_error"}}]"#),
+            Some("rate_limit_exceeded")
+        );
+
+        // RFC 9110 HTTP-date Retry-After is parsed against current time and honors the 30s cap.
+        let fixed_now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let ten_secs = HeaderValue::from_static("Tue, 14 Nov 2023 22:13:30 GMT");
+        assert_eq!(
+            rate_limit_delay_at(0, Some(&ten_secs), "busy", fixed_now),
+            Some(Duration::from_secs(10))
+        );
+        let sixty_secs = HeaderValue::from_static("Tue, 14 Nov 2023 22:14:20 GMT");
+        assert_eq!(
+            rate_limit_delay_at(0, Some(&sixty_secs), "busy", fixed_now),
+            None
+        );
+        let in_past = HeaderValue::from_static("Tue, 14 Nov 2023 22:13:00 GMT");
+        assert_eq!(
+            rate_limit_delay_at(0, Some(&in_past), "busy", fixed_now),
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[tokio::test]
