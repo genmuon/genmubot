@@ -65,7 +65,38 @@ real-provider compatibility or production readiness.
 
 ## Genmubot UI 规范
 
-以下为本客户端由测试直接强制执行的底层标尺摘要：
+### Writing and layout
+
+New screens and changes to old ones follow these. Review checks them; no test does. Older
+screens that differ are brought over as they are next changed.
+
+- Cut every word a person can act without. No explanation under a title or a label: a useful
+  but secondary one goes in a tooltip (`.help(..)`), and only a consequence that cannot be undone
+  stays on the page. State a fact once per page.
+- Use the terms in [product terms](../docs/product-terms.md), one per thing, and no code names.
+  A button names its action (Create Bot), never Submit, OK or Confirm.
+- Do not join words with `·`, `|` or `/`. Set them on two lines, at the two ends of a row, or 8pt
+  apart with the lesser one muted. Screen-reader text uses a comma.
+- No label above a title, no zero-padded numbering, no all caps.
+- An input has one label. The line under it is for an error only.
+- One dominant element and one filled primary key per view. Leave out counts, times, totals and
+  share bars nobody can act on. A badge marks an exception, never the normal state.
+- Borders are few and never nested. No coloured left edge, no decorative icon, and no
+  `icons::SPARKLES` for AI, skills or memory.
+- A row that opens something is pressable across its full width and looks so before hover.
+- Nothing shifts on load, hover or selection, except a strip of glyphs that opens out the pointed
+  one's name inside itself (`tabs::named`). The first load shows one still skeleton in the
+  shape of the final layout, then the content. Data already held stays on screen instead.
+- A dialog never opens another. Ask inside the same one, open the choice in place, or go to a
+  next page with a way back.
+- Pages, tabs and filters are kept on the device, so reopening returns to the same place.
+- Long lists show the first few and "Show more", except those made for browsing (messages, mail,
+  files).
+- Charts use straight segments and square marks, and draw isolated points.
+- The main content fits a 1180 × 800 window without scrolling. Check a narrow window too.
+- When a control goes, its state, API, translations and tests go with it.
+
+### Scales the tests enforce
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
 Every surface follows the scale: the composer and onboarding card are 16, the clay surface 16
