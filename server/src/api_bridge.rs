@@ -1025,6 +1025,7 @@ fn build_openai_messages(
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     include_pdf: bool,
     replay: Option<&responses::Reasoning>,
+    every_reasoning: bool,
 ) -> (Vec<Value>, bool) {
     let mut messages = Vec::new();
     if replay.is_none() {
@@ -1083,7 +1084,7 @@ fn build_openai_messages(
             for block in &step.assistant {
                 match block {
                     ContentBlock::Thinking { thinking, .. } => {
-                        if is_active {
+                        if is_active || every_reasoning {
                             reasoning_parts.push_str(thinking);
                         }
                     }
@@ -1111,7 +1112,7 @@ fn build_openai_messages(
                     json!(text_parts)
                 }
             });
-            if !reasoning_parts.is_empty() {
+            if every_reasoning || !reasoning_parts.is_empty() {
                 assistant["reasoning_content"] = json!(reasoning_parts);
             }
             if !tool_calls.is_empty() {
@@ -1171,6 +1172,9 @@ impl Default for AnthropicCompat {
 
 struct OpenAiCompat {
     replay: responses::Reasoning,
+    /// Every assistant message of a Chat request carries `reasoning_content`, empty when none is
+    /// saved. DeepSeek refuses a history without it; others get it only for the running turn.
+    every_reasoning: bool,
     reasoning_effort: bool,
     stream_options: bool,
     pdf_documents: bool,
@@ -1178,10 +1182,25 @@ struct OpenAiCompat {
     max_tokens_cap: bool,
 }
 
+impl OpenAiCompat {
+    fn new(config: &Config) -> Self {
+        let deepseek_host = reqwest::Url::parse(config.base_url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| host == "deepseek.com" || host.ends_with(".deepseek.com"));
+        Self {
+            every_reasoning: deepseek_host
+                || config.model.to_ascii_lowercase().contains("deepseek"),
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for OpenAiCompat {
     fn default() -> Self {
         Self {
             replay: Default::default(),
+            every_reasoning: false,
             reasoning_effort: true,
             stream_options: true,
             pdf_documents: true,
@@ -2037,6 +2056,7 @@ async fn call_openai(
                 active_attachments,
                 compat.pdf_documents,
                 responses.then_some(&compat.replay),
+                compat.every_reasoning,
             );
             let effort = config.effort.as_deref().filter(|_| compat.reasoning_effort);
             let mut body = json!({"model": config.model,"stream":true});
@@ -2097,6 +2117,14 @@ async fn call_openai(
                     || error.contains("pdf"))
             {
                 compat.pdf_documents = false;
+            } else if !responses
+                && !compat.every_reasoning
+                && error.contains("reasoning_content")
+                && ["passed back", "missing", "required"]
+                    .iter()
+                    .any(|kw| error.contains(kw))
+            {
+                compat.every_reasoning = true;
             } else if compat.reasoning_effort
                 && config.effort.is_some()
                 && (error.contains("reasoning") || error.contains("effort"))
@@ -2997,6 +3025,7 @@ fn execute_run_inner<'a>(
             );
         }
 
+        let openai_compat = OpenAiCompat::new(&effective_config);
         let mut adapter = ApiAdapter {
             config: effective_config,
             workspace,
@@ -3011,7 +3040,7 @@ fn execute_run_inner<'a>(
             active_attachments,
             turns,
             anthropic_compat: AnthropicCompat::default(),
-            openai_compat: OpenAiCompat::default(),
+            openai_compat,
             gemini_compat: GeminiCompat::default(),
         };
         run_agent_turn_loop(
