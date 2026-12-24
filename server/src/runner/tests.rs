@@ -729,6 +729,7 @@ fn walls_become_each_clis_own_rules() {
         paths: vec![
             PathBuf::from("/data/credentials.json"),
             PathBuf::from("/data with space/x"),
+            PathBuf::from("/spaces/[dev] bot"),
         ],
         hosts: vec![
             "127.0.0.1".into(),
@@ -770,6 +771,10 @@ fn walls_become_each_clis_own_rules() {
     );
     let write = rules(&write);
     assert!(write.contains(&json!("Read(//data/credentials.json)")));
+    // Brackets in a folder's name are no character class.
+    for tool in ["Read", "Edit", "Write", "NotebookEdit"] {
+        assert!(write.contains(&json!(format!("{tool}(//spaces/?dev? bot)"))));
+    }
     assert!(write.contains(&json!("WebFetch(domain:primary.example.test)")));
     assert!(write.iter().all(|r| r != "WebFetch(domain:::1)"));
 
