@@ -1857,7 +1857,8 @@ async fn antigravity_and_opencode_are_retold_as_claude() {
     );
     assert_eq!(
         out.last().unwrap()["usage"],
-        json!({"input_tokens":18,"output_tokens":7})
+        json!({"input_tokens":15,"cache_read_input_tokens":50,"cache_creation_input_tokens":3,
+            "output_tokens":7,"context_tokens":5})
     );
 
     let (summary, out) = retold("opencode", &[

@@ -315,8 +315,9 @@ struct Retell {
     /// For a resumed Antigravity session the terminal counters may include earlier turns.
     agy_steps: std::collections::BTreeMap<u64, Option<AgyUsage>>,
     agy_steps_incomplete: bool,
-    /// OpenCode's tokens over every step, input then output, told the way Claude tells them.
-    usage: [i64; 2],
+    /// OpenCode's tokens over every step, told the way Claude tells them: input, cache read,
+    /// cache write and output, then the last step's whole prompt.
+    usage: [i64; 5],
 }
 #[derive(Clone, Copy, Default)]
 struct AgyUsage {
@@ -432,13 +433,20 @@ impl Retell {
         } else {
             self.error.clone().unwrap_or_default()
         };
+        let [input, read, write, output, context] = self.usage;
         json!({
             "type":"result",
             "subtype": if success { "success" } else { "error_during_execution" },
             "is_error": !success,
             "result": text,
             "session_id": self.session,
-            "usage": {"input_tokens": self.usage[0], "output_tokens": self.usage[1]},
+            "usage": {
+                "input_tokens": input,
+                "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write,
+                "output_tokens": output,
+                "context_tokens": context,
+            },
         })
     }
     fn begin(&mut self, session: &Value) -> Vec<Value> {
@@ -592,8 +600,20 @@ impl Retell {
             Some("step_finish") => {
                 self.stopped = part["reason"] != "tool-calls";
                 let n = |path: &str| part.pointer(path).and_then(Value::as_i64).unwrap_or(0);
-                self.usage[0] += n("/tokens/input") + n("/tokens/cache/write");
-                self.usage[1] += n("/tokens/output") + n("/tokens/reasoning");
+                let prompt = [
+                    n("/tokens/input"),
+                    n("/tokens/cache/read"),
+                    n("/tokens/cache/write"),
+                ];
+                for (sum, tokens) in self.usage.iter_mut().zip(prompt) {
+                    *sum += tokens;
+                }
+                self.usage[3] += n("/tokens/output") + n("/tokens/reasoning");
+                // A step that reports no tokens leaves the last known prompt size.
+                let context = prompt.iter().sum();
+                if context > 0 {
+                    self.usage[4] = context;
+                }
             }
             Some("error") => {
                 self.error = v
