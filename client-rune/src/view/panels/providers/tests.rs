@@ -513,7 +513,8 @@ fn ollama_and_lmstudio_cards_connect_without_api_key_and_validate_local_url() {
     assert!(!has_text(&rt, "获取 API Key"));
     assert!(rt.find("vendor-sync-lmstudio").is_none());
     assert!(has_text(&rt, "刷新模型"));
-    assert!(has_text(&rt, "已显示 1 / 1"));
+    // Every model shows, so there is nothing to count.
+    assert!(!has_text(&rt, "已显示 1 / 1"));
 
     // Brand marks for ollama and lmstudio render custom icons.
     let k = crate::theme::kit(false);

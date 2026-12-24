@@ -708,15 +708,11 @@ pub(super) fn poll_runs(s: &mut State, bot: &str) {
     }
 }
 
-pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or_default();
-    let disabled = locked(s);
-    let create_target = id.to_owned();
-    let toolbar = row()
-        .w_full()
+pub(super) fn tools(s: &State, k: &Kit, bot: &Value) -> El {
+    let create_target = bot["id"].as_str().unwrap_or_default().to_owned();
+    row()
         .gap(6.0)
         .center_y()
-        .justify_end()
         .child(super::super::panels::quiet_action(
             k,
             "bot-routines-all",
@@ -728,15 +724,15 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             k,
             "bot-routines-new",
             "新建",
-            disabled,
+            locked(s),
             move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
-        ));
+        ))
+}
+
+pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
+    let id = bot["id"].as_str().unwrap_or_default();
     let path = Resource::Routines(id.into()).path();
-    let mut page = col()
-        .w_full()
-        .gap(5.0)
-        .child(toolbar)
-        .children(error(s, &path, k));
+    let mut page = col().w_full().gap(5.0).children(error(s, &path, k));
     let Some(items) = for_bot(s, id) else {
         if !s.ready {
             return page;

@@ -397,6 +397,16 @@ pub fn search_well(s: &State, k: &Kit, key: &str, name: &str, trailing: Vec<El>)
     search_well_with(s, k, key, name, trailing, |input| input)
 }
 
+/// A page's search: 300 wide, the whole line on a phone.
+pub(crate) fn search_width(s: &State, well: El) -> El {
+    let well = well.min_w(0.0).shrink();
+    if super::island_dock::narrow(s) {
+        well.grow(1.0)
+    } else {
+        well.w(300.0)
+    }
+}
+
 fn bound_text_input(
     s: &State,
     k: &Kit,

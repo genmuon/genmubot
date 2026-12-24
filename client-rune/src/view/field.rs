@@ -7,7 +7,12 @@ use rune::TextEdit;
 /// The label column, the same in every form so the controls start on one line. It widens with
 /// the text, so a word that fits it does at every size.
 pub(super) fn label_width(k: &Kit) -> f32 {
-    crate::theme::line(k, 88.0)
+    // Words written with letters run longer than the same words in characters.
+    let wide = !matches!(
+        genmubot_client_core::i18n::current(),
+        "zh" | "zh-Hant" | "ja" | "ko"
+    );
+    crate::theme::line(k, if wide { 116.0 } else { 88.0 })
 }
 /// The least a control is squeezed to before its label moves above it.
 pub(super) const CONTROL: f32 = 180.0;
@@ -40,10 +45,6 @@ pub(crate) fn state(s: &State, key: &str, edit: &TextEdit) -> crate::theme::Fiel
 }
 
 pub(crate) fn field(k: &Kit, label: impl Into<String>, optional: bool, control: El) -> El {
-    let mut label = label.into();
-    if optional {
-        label.push_str(&tr("（可选）"));
-    }
     row()
         .w_full()
         .flex_wrap()
@@ -58,14 +59,21 @@ pub(crate) fn field(k: &Kit, label: impl Into<String>, optional: bool, control: 
                 .min_w(0.0)
                 .min_h(32.0)
                 .center_y()
+                .flex_wrap()
                 .child(
-                    text(label)
+                    text(label.into())
                         .font(font(k, 13.0, 500.0))
                         .color(k.c.text_base)
-                        .grow(1.0)
+                        .shrink()
                         .min_w(0.0)
                         .wrap_anywhere(),
-                ),
+                )
+                // Apart from the label, so a narrow column never breaks inside the brackets.
+                .children(optional.then(|| {
+                    text(tr("（可选）"))
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_muted)
+                })),
         )
         .child(
             row()

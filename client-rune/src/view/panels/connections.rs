@@ -1703,13 +1703,10 @@ pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(
-                super::search_well(s, k, SEARCH, "搜索应用", Vec::new())
-                    .w(300.0)
-                    .min_w(0.0)
-                    .shrink(),
-            )
-            .child(el().grow(1.0))
+            .child(row().grow(1.0).min_w(0.0).child(super::search_width(
+                s,
+                super::search_well(s, k, SEARCH, "搜索应用", Vec::new()),
+            )))
             .children(may_add(s).then(|| {
                 super::primary_key(
                     k,

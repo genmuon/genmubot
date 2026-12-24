@@ -861,19 +861,6 @@ pub(super) fn chat(
                     )
                 }));
             empty = empty.child(chips);
-            if !narrow && !cfg!(any(target_os = "ios", target_os = "android")) {
-                let mut hint =
-                    [tr("Cmd+K 搜索"), tr("@ 引用资料"), tr("/ 技能与模式")].join("\u{2003}");
-                if !cfg!(target_os = "macos") {
-                    hint = hint.replace("Cmd+K", "Ctrl+K");
-                }
-                empty = empty.child(
-                    text(hint)
-                        .key("chat-empty-hint")
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                );
-            }
         }
         scroll = scroll.child(empty);
     } else if history_visible {

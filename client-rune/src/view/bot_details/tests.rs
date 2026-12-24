@@ -2427,16 +2427,10 @@ fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() 
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
 
-    // One unified card with live connected count across its channels.
+    // One card for every channel.
     assert!(rt.find("bot-channels-card").is_some());
     // The open build has no Feishu channel; a build that adds it tests it there.
     assert!(rt.find("bot-feishu").is_none());
-    let count_text = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("bot-channels-count"))
-        .and_then(|e| e.label);
-    assert_eq!(count_text.as_deref(), Some("1/3 已连接"));
 
     // Connected Discord sorts above idle Telegram and Slack (which keep canonical order).
     let y = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];

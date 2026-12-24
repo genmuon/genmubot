@@ -733,7 +733,6 @@ fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
     for i in 0..4 {
         assert!(bot_rt.find(&format!("empty-starter-{i}")).is_some());
     }
-    assert!(bot_rt.find("chat-empty-hint").is_some());
     assert_eq!(starter_help(&bot_rt, "empty-starter-0"), None);
     let (x, y) = bot_rt.find("empty-starter-0").unwrap();
     bot_rt.pointer_down(x, y);
@@ -747,19 +746,6 @@ fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
             .iter()
             .any(|a| matches!(a, Action::Send { sent, .. } if sent == &tr("梳理今天的待办和日程")))
     );
-
-    // Desktop hint uses Cmd+K on macOS and Ctrl+K elsewhere.
-    let hint_text = bot_rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("chat-empty-hint"))
-        .and_then(|e| e.text)
-        .unwrap();
-    if cfg!(target_os = "macos") {
-        assert!(hint_text.contains("Cmd+K"), "{hint_text}");
-    } else {
-        assert!(hint_text.contains("Ctrl+K"), "{hint_text}");
-    }
 }
 
 #[test]
@@ -787,12 +773,11 @@ fn cat_hides_generic_empty_chat_starters() {
         ..State::default()
     });
     assert!(cat_rt.find("chat-empty-starters").is_none());
-    assert!(cat_rt.find("chat-empty-hint").is_none());
 }
 
 #[test]
-fn archived_chat_hides_starters_and_shortcuts() {
-    // Archived read-only tab hides starters and shortcut hint.
+fn archived_chat_hides_starters() {
+    // Archived read-only tab hides starters.
     let archived_rt = render_empty_chat(State {
         ready: true,
         bots: vec![json!({"id": "b1", "name": "小助手"})],
@@ -802,14 +787,12 @@ fn archived_chat_hides_starters_and_shortcuts() {
         ..State::default()
     });
     assert!(archived_rt.find("chat-empty-starters").is_none());
-    assert!(archived_rt.find("chat-empty-hint").is_none());
 }
 
 #[test]
-fn narrow_chat_shows_starters_without_keyboard_shortcuts() {
+fn narrow_chat_shows_starters() {
     use rune::{Env, Runtime};
 
-    // Narrow/mobile layout keeps starter chips but hides keyboard shortcut hint.
     let mut narrow_rt = Runtime::new(
         State {
             ready: true,
@@ -826,7 +809,6 @@ fn narrow_chat_shows_starters_without_keyboard_shortcuts() {
     );
     narrow_rt.frame(0.0);
     assert!(narrow_rt.find("chat-empty-starters").is_some());
-    assert!(narrow_rt.find("chat-empty-hint").is_none());
 }
 
 fn unconfigured_main_bot() -> State {

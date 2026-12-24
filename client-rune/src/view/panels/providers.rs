@@ -541,7 +541,8 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             let count = (!mobile
                 && provider["installed"] == true
                 && choices::listed_models(models).next().is_some())
-            .then(|| choices::summary(s, models));
+            .then(|| choices::summary(s, models))
+            .flatten();
             cli_rows.push(list_row(
                 k,
                 format!("provider-toggle-{id}"),
@@ -595,7 +596,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             } else if stale {
                 tr(vendor::STALE)
             } else if let Some(v) = saved {
-                choices::summary(s, v)
+                choices::summary(s, v).unwrap_or_else(|| tr("可用"))
             } else {
                 tr("未配置")
             };
@@ -1680,12 +1681,6 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             .build(k)
             .key("provider-edge-enable-global")
     });
-    let title = label(tr("在侧边用量栏显示"), k);
-    let master_copy = if s.usage_edge {
-        title.grow(1.0).min_w(0.0)
-    } else {
-        crate::view::titled_or_under(title, caption("全局侧边用量栏当前已关闭", k).wrap())
-    };
     let master_row = row()
         .w_full()
         .min_h(44.0)
@@ -1693,7 +1688,7 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
         .py(8.0)
         .gap(12.0)
         .center_y()
-        .child(master_copy)
+        .child(label(tr("在侧边用量栏显示"), k).grow(1.0).min_w(0.0))
         .child(super::general::switch(
             k,
             &format!("provider-edge-toggle-{id}"),

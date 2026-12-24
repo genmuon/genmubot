@@ -283,11 +283,6 @@ fn linked_data<'a>(s: &'a State, id: &str, channel: Channel) -> Option<&'a Value
         .filter(|linked| linked.is_object())
 }
 
-fn is_connected(s: &State, id: &str, channel: Channel) -> bool {
-    linked_data(s, id, channel)
-        .is_some_and(|linked| linked["error"].is_null() && linked["paired"] == true)
-}
-
 fn is_active_channel(s: &State, id: &str, channel: Channel) -> bool {
     let path = resource(id, channel).path();
     let form = s.bot_details.channels.form(channel);
@@ -296,16 +291,6 @@ fn is_active_channel(s: &State, id: &str, channel: Channel) -> bool {
         || form.creating.is_some()
         || form.failure.is_some()
         || s.bot_details.errors.contains_key(&path)
-}
-
-fn summary_counts(s: &State, bot: &Value) -> (usize, usize) {
-    let id = bot["id"].as_str().unwrap_or("");
-    let channels = available_channels(s);
-    let connected = channels
-        .iter()
-        .filter(|&&channel| is_connected(s, id, channel))
-        .count();
-    (connected, channels.len())
 }
 
 fn close_other_idle_forms(s: &mut State, id: &str, keep: Channel) {
@@ -415,7 +400,6 @@ fn start(s: &State, k: &Kit, id: &str, channel: Channel) -> El {
 
 pub(super) fn section(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("");
-    let (connected, total) = summary_counts(s, bot);
     let mut ordered = available_channels(s).to_vec();
     // Active channels (connected / pairing / open-form / creating / error) appear first,
     // preserving canonical channel order within each group.
@@ -424,25 +408,7 @@ pub(super) fn section(s: &State, k: &Kit, bot: &Value) -> El {
     for (index, channel) in ordered.into_iter().enumerate() {
         list = list.child(channel_item(s, k, id, channel, index > 0));
     }
-    let summary = super::super::badge::badge(
-        t(
-            "{0}/{1} 已连接",
-            &[&connected.to_string(), &total.to_string()],
-        ),
-        if connected > 0 {
-            super::super::badge::Tone::Success
-        } else {
-            super::super::badge::Tone::Plain
-        },
-        k,
-    )
-    .key("bot-channels-count");
-    col()
-        .key("bot-channels-card")
-        .w_full()
-        .gap(5.0)
-        .child(summary.self_start())
-        .child(list)
+    list.key("bot-channels-card").w_full()
 }
 
 fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -> El {
