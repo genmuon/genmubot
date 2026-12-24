@@ -71,6 +71,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("settings.rs", "static EXTRA_WORDS", "The build's own word lookup, registered once at startup by the binary that links it; holds no user state."),
     ("settings.rs", "static LANGUAGE_EPOCH", "Monotonic invalidation counter bumped on language writes; per-App cached values stay inside each App."),
     ("settings.rs", "static OPENED", "The dictionaries shipped in the program, each opened once."),
+    ("space/sheet.rs", "static TRAILS", "Keyed by absolute path, read only after the asker may write that file; what it holds goes back into that same file."),
     ("turn_engine.rs", "static HINT", "Whether this server's PATH has python3 or node: a fact about the machine, the same for everyone."),
     ("usage.rs", "static CONTEXT_WINDOWS", "Public LiteLLM model context-window catalog; contains no user data."),
     ("usage.rs", "static SILENT", "Keyed by computer UUID: which of the owner's desktops did not answer."),
