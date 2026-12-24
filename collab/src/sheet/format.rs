@@ -38,7 +38,8 @@ pub(crate) fn builtin(id: u32) -> Option<&'static str> {
     })
 }
 
-/// The code without quoted text, escapes and [colour] or [$-411] brackets.
+/// The code without quoted text, escapes and [colour] or [$-411] brackets. Of a count such as `[h]`
+/// its `[` stays.
 pub(super) fn bare(code: &str) -> String {
     let mut out = String::new();
     let mut chars = code.chars();
@@ -55,10 +56,9 @@ pub(super) fn bare(code: &str) -> String {
                 chars.next();
             }
             '[' => {
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
+                let inside: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                if elapsed(&inside).is_some() {
+                    out.push('[');
                 }
             }
             c => out.push(c),
@@ -103,10 +103,7 @@ pub fn show(value: f64, code: &str) -> String {
         return general(value);
     }
     // `[h]` alone is no date, and edits as its number, but shows a count of hours.
-    let mut brackets = code
-        .split('[')
-        .filter_map(|part| Some(part.split_once(']')?.0));
-    if is_date(code) || brackets.any(|inside| elapsed(inside).is_some()) {
+    if is_date(code) || bare(code).contains('[') {
         return date(value, code);
     }
     let shown = number(if negative { -value } else { value }, code);
@@ -668,6 +665,9 @@ mod tests {
             (hours(0.5), "[ss]", "1800"),
             (hours(30.0), "[h]", "30"),
             (3.0, "[Red]0", "3"),
+            // A unit in brackets, as words, is no count.
+            (5.0, "0.00\" [m]\"", "5.00 [m]"),
+            (5.0, "0.0\\ \\[m]", "5.0 [m]"),
         ] {
             assert_eq!(show(value, code), shown, "{code}");
         }
