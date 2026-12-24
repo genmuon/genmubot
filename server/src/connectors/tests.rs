@@ -2047,6 +2047,52 @@ async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
         assert!(saved.verified_at.is_some() && saved.error.is_none());
     }
 }
+/// A reference in what a server answered would make it be told the secret behind it.
+#[tokio::test]
+async fn only_a_client_the_owner_typed_in_may_be_a_1password_reference() {
+    let a = crate::solo_app();
+    let hub = hub();
+    let mut seen = mock(
+        &hub,
+        vec![(
+            "200 OK",
+            r#"{"access_token":"a2","expires_in":3600}"#.to_string(),
+        )],
+    )
+    .await;
+    let endpoint = format!("{}/token", hub.test_base.lock().unwrap().clone().unwrap());
+    for id in ["notion", "x_ads"] {
+        hub.store
+            .update(id, |e| {
+                for (key, value) in [
+                    ("access_token", "a1"),
+                    ("expires_at", "1"),
+                    ("client_id", "op://vault/item/id"),
+                    ("client_secret", "op://vault/item/secret"),
+                    ("refresh_token", "op://vault/item/refresh"),
+                    ("resource", "op://vault/item/resource"),
+                    ("token_endpoint", &endpoint),
+                ] {
+                    e.fields.insert(key.into(), value.into());
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        hub.token(&a, builtin("notion").unwrap()).await.unwrap(),
+        "a2"
+    );
+    let sent = seen.recv().await.unwrap();
+    for field in ["client_id", "client_secret", "refresh_token", "resource"] {
+        assert!(
+            sent.contains(&format!("{field}=op%3A%2F%2Fvault%2Fitem%2F")),
+            "{sent}"
+        );
+    }
+    // The owner registers this one, so its id is looked up, here with nothing to ask.
+    let error = hub.token(&a, builtin("x_ads").unwrap()).await.unwrap_err();
+    assert!(error.contains("Connect 1Password"), "{error}");
+}
 #[tokio::test]
 async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
     let a = crate::solo_app();
@@ -2115,6 +2161,14 @@ async fn a_busy_token_endpoint_leaves_the_connector_connected() {
                 "429 Too Many Requests",
                 r#"{"error":"rate_limited"}"#.into(),
             ),
+            // Nor does one that never stops talking.
+            (
+                "200 OK",
+                format!(
+                    r#"{{"access_token":"a2","expires_in":3600,"more":"{}"}}"#,
+                    "x".repeat(super::requests::MCP_LIMIT)
+                ),
+            ),
             (
                 "200 OK",
                 r#"{"access_token":"a2","expires_in":3600}"#.into(),
@@ -2137,12 +2191,13 @@ async fn a_busy_token_endpoint_leaves_the_connector_connected() {
             e.verified_at = Some("2026-11-01T00:00:00Z".into());
         })
         .unwrap();
-    for status in [503, 429] {
+    for reason in [
+        "answered HTTP 503",
+        "answered HTTP 429",
+        "returned an unreadable answer",
+    ] {
         let error = hub.token(&a, c).await.unwrap_err();
-        assert!(
-            error.ends_with(&format!("answered HTTP {status}")),
-            "{error}"
-        );
+        assert!(error.ends_with(reason), "{error}");
         let saved = hub.store.get(c.id).unwrap();
         assert!(saved.verified_at.is_some() && saved.error.is_none());
     }

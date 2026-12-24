@@ -455,29 +455,35 @@ impl Hub {
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("{} is not connected", c.vault))
         };
-        // Resolve every request field from this one stored configuration, including op:// values.
-        let (id, refresh, endpoint, secret, resource) = tokio::join!(
-            async { self.store.resolve(a, field("client_id")?).await },
-            async { self.store.resolve(a, field("refresh_token")?).await },
-            async { self.store.resolve(a, field("token_endpoint")?).await },
-            async { self.store.resolve(a, field("client_secret")?).await },
-            async { self.store.resolve(a, field("resource")?).await },
-        );
-        let (id, refresh, endpoint, secret) = (id?, refresh?, endpoint?, secret.ok());
+        // Every request field comes from this one stored configuration. Only a client the owner
+        // typed in may be an op:// reference: the rest is the service's own words, sent as they
+        // are, or a server could name a secret and have it posted back.
+        let owner_client = c.auth == Auth::Google || c.registered_mcp_client();
+        let client = |key: &str| {
+            let value = field(key).cloned();
+            async move {
+                match value {
+                    Ok(value) if owner_client => self.store.resolve(a, &value).await,
+                    value => value,
+                }
+            }
+        };
+        let (id, secret) = tokio::join!(client("client_id"), client("client_secret"));
+        let (id, secret) = (id?, secret.ok());
         let base = self.base(c);
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("client_id", id.as_str()),
-            ("refresh_token", refresh.as_str()),
+            ("refresh_token", field("refresh_token")?),
         ];
         if let Some(secret) = &secret {
             form.push(("client_secret", secret));
         }
-        let resource = resource.unwrap_or_else(|_| named(&base).to_owned());
         if c.auth == Auth::Mcp && c.id != "x_ads" {
-            form.push(("resource", &resource));
+            let resource = field("resource").map_or(named(&base), String::as_str);
+            form.push(("resource", resource));
         }
-        let request = self.token_request(&endpoint, &form);
+        let request = self.token_request(field("token_endpoint")?, &form);
         let (store, vault, sent) = (self.store.clone(), c.vault, saved.fields.clone());
         let token = refresh_and_keep(request, turn, move |granted| {
             store_tokens(&store, vault, &granted?, Some(&sent))
@@ -1175,10 +1181,12 @@ async fn answer(builder: reqwest::RequestBuilder, from: &str) -> Result<Value, S
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return Err(format!("{from} answered HTTP {}", status.as_u16()));
     }
-    let body: Value = response
-        .json()
+    let body: Value = capped(response, requests::MCP_LIMIT)
         .await
-        .map_err(|_| format!("{from} returned an unreadable answer"))?;
+        .ok()
+        .filter(|(_, truncated)| !truncated)
+        .and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| format!("{from} returned an unreadable answer"))?;
     // GitHub reports refusals as HTTP 200 with an `error` field.
     if !status.is_success() || body["error"].is_string() {
         return Err(format!(
