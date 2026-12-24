@@ -207,7 +207,7 @@ pub(super) fn write_secrets(
     project: &FsPath,
     kept: &[&Secret],
 ) -> std::io::Result<()> {
-    replace_file(a, &project.join(SECRET_FILE), &serialize(kept), None)
+    replace_file(a, &project.join(SECRET_FILE), &serialize(kept))
 }
 /// Reads back what `serialize` wrote. A value can hold anything, `export ` and line breaks
 /// included, so it ends only at a quote that is not the `'\''` escape.
@@ -429,34 +429,28 @@ fn protect_from_git(
 
 /// The new file is private from creation and atomically replaces the destination. In a team the
 /// person's sandbox, which runs as their own user in the service's group, reads it too.
-fn replace_file(
-    a: &crate::App,
-    file: &FsPath,
-    text: &str,
-    mode: Option<fs::Permissions>,
-) -> io::Result<()> {
+fn replace_file(a: &crate::App, file: &FsPath, text: &str) -> io::Result<()> {
     let pinned = workspace_fs::PinnedPath::entry(file)?;
     let target = pinned.as_path();
     let dir = target.parent().unwrap();
     let mut builder = tempfile::Builder::new();
     builder.prefix(SECRET_TEMP_PREFIX);
     #[cfg(windows)]
-    let mut fresh = {
-        let _ = mode;
-        builder.make_in(dir, private::create)?
-    };
+    let mut fresh = builder.make_in(dir, private::create)?;
     #[cfg(not(windows))]
     let mut fresh = builder.tempfile_in(dir)?;
     protect_from_git(a, file, fresh.path(), true)?;
     fresh.write_all(text.as_bytes())?;
     #[cfg(unix)]
-    fresh.as_file().set_permissions(mode.unwrap_or_else(|| {
-        std::os::unix::fs::PermissionsExt::from_mode(if a.hooks.policy().in_team(a) {
-            0o640
-        } else {
-            0o600
-        })
-    }))?;
+    fresh
+        .as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+            if a.hooks.policy().in_team(a) {
+                0o640
+            } else {
+                0o600
+            },
+        ))?;
     fresh
         .into_temp_path()
         .persist(target)
@@ -645,7 +639,7 @@ pub fn keep_value(a: &crate::App, project: &str, name: &str, value: &str) -> io:
     });
     workspace_fs::create_dir_no_follow(dir)?;
     // A new file renamed into place replaces a link planted meanwhile instead of following it.
-    replace_file(a, &file, &serialize(&all.iter().collect::<Vec<_>>()), None)
+    replace_file(a, &file, &serialize(&all.iter().collect::<Vec<_>>()))
 }
 
 const SAVED_FILE: &str = "secrets.env";

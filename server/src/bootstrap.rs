@@ -280,29 +280,23 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             crash::dir(&service::home()),
         );
     }
-    let listener = {
-        Some(match bind_listener(desktop, port()).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                if desktop && error.kind() == std::io::ErrorKind::AddrInUse {
-                    println!("GENMUBOT_DESKTOP_PORT_IN_USE");
-                }
-                return Err(error.into());
+    let listener = match bind_listener(desktop, port()).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            if desktop && error.kind() == std::io::ErrorKind::AddrInUse {
+                println!("GENMUBOT_DESKTOP_PORT_IN_USE");
             }
-        })
+            return Err(error.into());
+        }
     };
     // Keep the desktop port reserved if HTTP stops before the process finishes draining.
     // A native connection checked against a live child must still belong to that child.
-    let (listener, _desktop_port) = match listener {
-        Some(listener) if desktop => {
-            let listener = listener.into_std()?;
-            let held = listener.try_clone()?;
-            (
-                Some(tokio::net::TcpListener::from_std(listener)?),
-                Some(held),
-            )
-        }
-        listener => (listener, None),
+    let (listener, _desktop_port) = if desktop {
+        let listener = listener.into_std()?;
+        let held = listener.try_clone()?;
+        (tokio::net::TcpListener::from_std(listener)?, Some(held))
+    } else {
+        (listener, None)
     };
     let data = service::data_dir()?;
     let database = data.join("genmubot.sqlite3");
@@ -354,15 +348,10 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     // only opens for business use once the broker confirms this installation is the primary.
     let mut a = app(desktop_runtime_db()?);
     a.desktop = desktop;
-    a.desktop_origin = listener
-        .as_ref()
-        .filter(|_| desktop)
-        .map(|listener| {
-            listener
-                .local_addr()
-                .map(|addr| format!("http://127.0.0.1:{}", addr.port()))
-        })
-        .transpose()?;
+    if desktop {
+        let port = listener.local_addr()?.port();
+        a.desktop_origin = Some(format!("http://127.0.0.1:{port}"));
+    }
     a.workspace_root = Arc::new(data.join("bot-workspaces"));
     a.data = Arc::new(data.clone());
     a.space = Arc::new(space::Hub::kept(
@@ -508,7 +497,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         computer::spawn_agent(a.clone());
     }
     start_desktop_execution(&a);
-    let listener = listener.ok_or("Genmubot has no listener")?;
     let shutdown = a.clone();
     // A NAS or Linux server: say plainly when the CLIs' sandboxes cannot work here, and offer the
     // browser setup until it is set up (deploy/nas/README.md).

@@ -1349,8 +1349,7 @@ pub async fn welcome_main(a: &App) -> Result<(), ApiError> {
     if a.hooks.policy().shared(a) {
         return Ok(());
     }
-    let due_read = || -> rusqlite::Result<Option<&'static str>> {
-        let c = a.read_db();
+    let due = |c: &Connection| -> rusqlite::Result<Option<(String, &'static str)>> {
         let greeted: Option<String> = c
             .query_row(
                 "SELECT value FROM app_settings WHERE key=?1",
@@ -1358,27 +1357,17 @@ pub async fn welcome_main(a: &App) -> Result<(), ApiError> {
                 |r| r.get(0),
             )
             .optional()?;
-        if greeted.as_deref() == Some("1") || main_bot(&c)?.is_none() {
+        if greeted.as_deref() == Some("1") {
             return Ok(None);
         }
-        Ok(settings::language(&c).map(|(code, _)| code))
+        Ok(main_bot(c)?.zip(settings::language(c).map(|(code, _)| code)))
     };
-    if due_read()?.is_none() {
+    if due(&a.read_db())?.is_none() {
         return Ok(());
     }
     let _one = a.cat_claim.lock().await;
     let mut c = a.db.lock().unwrap();
-    let greeted: Option<String> = c
-        .query_row(
-            "SELECT value FROM app_settings WHERE key=?1",
-            [MAIN_GREETED_SETTING],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if greeted.as_deref() == Some("1") {
-        return Ok(());
-    }
-    let (Some(id), Some((language, _))) = (main_bot(&c)?, settings::language(&c)) else {
+    let Some((id, language)) = due(&c)? else {
         return Ok(());
     };
     let has_messages: bool = c.query_row(
