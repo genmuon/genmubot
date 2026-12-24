@@ -1294,7 +1294,7 @@ pub fn spawn_scheduler(a: App) {
             let due: Vec<(String, Stored)> = {
                 let c = a.read_db();
                 c.prepare("SELECT i.id,i.bot_id,i.code,i.version,i.data,i.manifest,i.granted,i.data_version FROM islands i LEFT JOIN bot_metadata m ON m.bot_id=i.bot_id WHERE i.kind IS NULL AND i.manifest LIKE '%\"schedule\":{%' AND COALESCE(m.widgets_enabled,1)<>0")
-                    .and_then(|mut q| q.query_map([], |r| Ok((r.get::<_, String>(0)?, Stored::from_row(r, 1)?)))?.filter_map(Result::ok).collect::<Vec<_>>())
+                    .and_then(|mut q| Ok(q.query_map([], |r| Ok((r.get::<_, String>(0)?, Stored::from_row(r, 1)?)))?.filter_map(Result::ok).collect::<Vec<_>>()))
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|(id, s)| s.may_run() && last.get(id).is_none_or(|t| t.elapsed().as_secs() >= s.manifest["schedule"]["every"].as_u64().unwrap_or(0).max(300)))
