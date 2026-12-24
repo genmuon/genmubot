@@ -426,12 +426,16 @@ impl Sessions {
 
     /// Someone made, put, moved or restored a file at `key`.
     pub fn touched(&self, key: &str) {
+        self.touched_by(key, ChangeAuthor::Other);
+    }
+
+    pub fn touched_by(&self, key: &str, who: ChangeAuthor) {
         self.changes
             .lock()
             .unwrap()
             .entry(key.to_owned())
             .or_default()
-            .insert(ChangeAuthor::Other);
+            .insert(who);
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<Session>> {

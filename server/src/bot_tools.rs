@@ -1598,11 +1598,12 @@ impl Scope {
                 let path = arguments["path"].as_str().ok_or("Give the path")?;
                 let to = arguments["to"].as_str();
                 use crate::space::tools::mine;
-                let moved = match crate::space::tools::moved(
+                let moved = match crate::space::tools::moved_by(
                     &self.app,
                     path,
                     to,
                     arguments["name"].as_str(),
+                    self.author(),
                 ) {
                     Ok(moved) => moved,
                     Err(error) => {

@@ -2479,6 +2479,17 @@ async fn a_watch_follows_a_move_and_hears_of_what_is_put_back() {
         "a name that only starts the same"
     );
 
+    // The Bot that moves what its own routine watches does not wake itself; another Bot does.
+    told(&file);
+    let by = |id: &str| live::ChangeAuthor::Bot {
+        id: id.into(),
+        name: "bot".into(),
+    };
+    tools::moved_by(&a, "other/d.md", Some("in_100%"), None, by("b")).unwrap();
+    assert_eq!(state(&file), ("mine/in_100%/d.md".into(), Vec::new()));
+    tools::moved_by(&a, "in_100%/d.md", Some("other"), None, by("c")).unwrap();
+    assert_eq!(state(&file).1, ["mine/other/d.md"]);
+
     // A file out of the trash and an earlier version of a spreadsheet are changes too.
     let folder = watch("mine/other");
     std::fs::write(mine.join("other/list.csv"), "a,b\n").unwrap();
