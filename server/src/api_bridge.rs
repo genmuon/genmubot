@@ -1628,13 +1628,16 @@ pub(crate) async fn send_sse<Compat, Meta>(
             .unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
         if status == reqwest::StatusCode::BAD_REQUEST {
-            if crate::bridge_extras::is_context_length_error(&text) {
-                let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
-                return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
-            }
-            if retries < 5 && fallback(compat, meta, &text) {
+            let too_long = crate::bridge_extras::is_context_length_error(&text);
+            // Prompt and reply together were too long: a smaller reply may fit the whole history.
+            let with_reply = text.contains("exceed context limit");
+            if (!too_long || with_reply) && retries < 5 && fallback(compat, meta, &text) {
                 retries += 1;
                 continue;
+            }
+            if too_long {
+                let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
+                return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
             }
         }
         if progress::transient_status(status.as_u16())

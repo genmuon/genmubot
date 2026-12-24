@@ -4246,6 +4246,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
     for message in [
         "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens",
         "Requested maximum tokens exceed this model's limit of 32000",
+        "input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000",
     ] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
@@ -4306,6 +4307,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             "{message}"
         );
         // Only the limit changed: thinking and effort stay for the rest of the run.
+        assert_eq!(calls[1]["messages"], calls[0]["messages"], "{message}");
         for call in &calls[1..] {
             assert_eq!(call["thinking"]["type"], "adaptive");
             assert_eq!(call["output_config"]["effort"], "max");
