@@ -397,6 +397,24 @@ fn only_private_reads_mixed_with_the_web_need_asking() {
         asks(&manifest(timed)),
         ["每 30 分钟在后台运行一次，可能给你发提醒"]
     );
+    // A computed interval is rarely whole. The owner is told the rate it really runs at.
+    let computed = manifest(&timed.replace("1800", "86400 / 7"));
+    assert_eq!(schedule_seconds(&computed), 12_342);
+    assert_eq!(
+        asks(&computed),
+        ["每 205 分钟在后台运行一次，可能给你发提醒"]
+    );
+}
+
+#[test]
+fn a_widget_schedule_counts_wall_clock_time() {
+    let ago = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+    assert!(schedule_due(None, 300));
+    assert!(!schedule_due(Some(&ago(60)), 300));
+    assert!(schedule_due(Some(&ago(300)), 300));
+    // The clock was set back: due at once, never silent until it catches up.
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    assert!(schedule_due(Some(&later), 300));
 }
 
 #[test]
