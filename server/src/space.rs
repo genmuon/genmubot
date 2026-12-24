@@ -2086,7 +2086,7 @@ pub async fn recent(State(a): State<App>) -> ApiResult {
 }
 
 fn file_kind(file: &FsPath) -> Result<Kind, ApiError> {
-    Kind::of(&file_name(file)).ok_or_else(|| bad("这份文件不能在这里编辑"))
+    Kind::editable(&file_name(file)).ok_or_else(|| bad("这份文件不能在这里编辑"))
 }
 
 /// Read the latest text of an open document, or from disk when nobody has it open.
@@ -2105,6 +2105,17 @@ pub fn file_store(file: &FsPath) -> Result<(Kind, live::Store), ApiError> {
     let kind = file_kind(file)?;
     let limit = if kind == Kind::Table {
         TABLE_LIMIT
+    } else if collab::plain(&file_name(file)) {
+        let size = std::fs::symlink_metadata(file).map_or(0, |m| m.len());
+        if size > collab::PLAIN_LIMIT as u64 {
+            return Err(bad("文件太大，不能在这里编辑"));
+        }
+        if file.is_file()
+            && crate::attachments::read_text_no_follow(file, collab::PLAIN_LIMIT as u64).is_none()
+        {
+            return Err(bad("这份文件不是 UTF-8 文本，不能在这里编辑"));
+        }
+        collab::PLAIN_LIMIT
     } else {
         PAGE_LIMIT
     };
@@ -2158,7 +2169,7 @@ fn document_with_view(
             true,
         ),
         Place::Skill(file) => {
-            file_kind(file)?;
+            Kind::of(&file_name(file)).ok_or_else(|| bad("这份文件不能在这里编辑"))?;
             (
                 Kind::Page,
                 live::Store::file(file.clone(), crate::memory::BOT_LIMIT, None)

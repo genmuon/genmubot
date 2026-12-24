@@ -306,10 +306,11 @@ pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
 pub const DAYS_1904: f64 = 1462.0;
 
 /// A date cell as someone types it back, whatever it shows: `2023/3/15`, `2023/3/15 18:00`, or
-/// `18:00` for a time of day alone. [`typed`] reads it.
+/// `18:00` for a time of day alone. [`typed`] reads it. A time is said even when the format leaves
+/// it out, or typing the cell again would lose it.
 pub fn editable(value: f64, code: &str) -> String {
     let lower = bare(code).to_lowercase();
-    let time = lower.contains('h') || lower.contains('s');
+    let time = lower.contains('h') || lower.contains('s') || value.fract() != 0.0;
     let (year, month, day, hour, minute, second) = civil(value);
     let clock = if second > 0 {
         format!("{hour}:{minute:02}:{second:02}")
@@ -642,6 +643,7 @@ mod tests {
             (45000.0, "yyyy\"年\"m\"月\"d\"日\"", "2023/3/15"),
             (45000.75, "yyyy-mm-dd hh:mm", "2023/3/15 18:00"),
             (0.5, "h:mm AM/PM", "12:00"),
+            (45000.75, "yyyy/m/d", "2023/3/15 18:00"),
             (
                 45000.0 + 30.0 / 86400.0,
                 "yyyy/m/d h:mm:ss",

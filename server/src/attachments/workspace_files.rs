@@ -545,6 +545,10 @@ pub fn write_no_follow(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let mut saved = tempfile::NamedTempFile::new_in(parent)?;
     saved.write_all(bytes)?;
+    // A script stays one that runs, and a file others may read stays so.
+    if let Some(was) = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()) {
+        saved.as_file().set_permissions(was.permissions())?;
+    }
     saved.persist(path)?;
     Ok(())
 }

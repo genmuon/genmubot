@@ -468,6 +468,8 @@ pub(crate) struct Editor {
     /// Snapshot ID currently being restored via `POST /memory/restore`.
     pub(crate) restoring: Option<i64>,
     pub(super) compact_base: Option<std::sync::Arc<str>>,
+    /// Code, settings or data ([`collab::plain`]): one block, and nothing in it is Markdown.
+    plain: bool,
     /// Block index last jumped to from the widescreen document outline (TOC).
     active_toc: Option<usize>,
 }
@@ -850,11 +852,15 @@ fn mirror(ed: &mut Editor) {
 /// The block is whichever one the caret is in now, as the page's words say it.
 fn reblock(ed: &mut Editor) -> bool {
     // Not under a word the IME is still composing.
-    if !ed.block.focused || ed.block.preedit().is_some() {
+    if !(ed.block.focused || ed.plain) || ed.block.preedit().is_some() {
         return false;
     }
     let (anchor, focus) = (ed.edit.anchor, ed.edit.focus);
-    let span = span_at(&ed.edit.text, focus);
+    let span = if ed.plain {
+        (0, ed.edit.text.len())
+    } else {
+        span_at(&ed.edit.text, focus)
+    };
     let words = &ed.edit.text[span.0..span.1];
     let inside = |at: usize| at.clamp(span.0, span.1) - span.0;
     let (anchor, focus) = (inside(anchor), inside(focus));
@@ -903,6 +909,7 @@ fn with(s: &mut State, path: &str, f: impl FnOnce(&mut Editor, &mut Replica) -> 
         return false;
     };
     let ed = s.pages.entry(path.to_owned()).or_default();
+    ed.plain = collab::plain(path);
     // The live page already surfaces the connection error. Don't leave a saved
     // edit spinning indefinitely if its document update cannot be delivered.
     let stopped = interrupted && ed.compact_base.take().is_some();
@@ -910,6 +917,7 @@ fn with(s: &mut State, path: &str, f: impl FnOnce(&mut Editor, &mut Replica) -> 
     let before = ed.span;
     if let Some((up, at)) = ed.nudge.take()
         && ed.block.focused
+        && !ed.plain
         && ed.block.preedit().is_none()
         && (ed.block.anchor, ed.block.focus) == (at, at)
     {
@@ -1001,6 +1009,20 @@ fn newline(s: &mut State, path: &str) {
     if let Some(ed) = s.pages.get_mut(path) {
         let block = &mut ed.block;
         let (from, to) = block.range();
+        if ed.plain {
+            // The next line starts as far in as this one, and ends as the file's lines do.
+            let line = block.text[..from].rsplit('\n').next().unwrap_or_default();
+            let inner = line.len() - line.trim_start_matches([' ', '\t']).len();
+            let end = if block.text.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let words = format!("{end}{}", &line[..inner]);
+            block.insert(&words);
+            with(s, path, sync);
+            return;
+        }
         let code = in_code(&block.text[..from]);
         match continued(&block.text, from).filter(|_| from == to) {
             Some((from, to, words)) => {
@@ -1023,6 +1045,15 @@ fn across(s: &mut State, path: &str, key: &rune::Key, shift: bool) -> bool {
     if ed.block.preedit().is_some() {
         ed.nudge = None;
         return false;
+    }
+    if ed.plain {
+        if *key != rune::Key::Tab || shift {
+            return false;
+        }
+        let words = indent(&ed.block.text);
+        ed.block.insert(&words);
+        with(s, path, sync);
+        return true;
     }
     mirror(ed);
     let block = &ed.block;
@@ -1082,6 +1113,9 @@ fn paste(
     let Some(image) = content.image() else {
         return false;
     };
+    if collab::plain(path) {
+        return false;
+    }
     if !(path.starts_with("mine/") || path.starts_with("company/") || super::outputs(path)) {
         return false;
     }
@@ -1821,6 +1855,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     }
     let editor = s.pages.get(path).filter(|ed| ed.base.is_some());
     let Some(r) = shared.replica.as_ref() else {
+        // Nothing more is coming when it can't be opened.
+        if shared.gone || shared.error.is_some() {
+            return page;
+        }
         return page.child(crate::view::loading(k));
     };
     let writable = r.writable && !shared.gone;
@@ -1829,6 +1867,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         Some(ed) => std::borrow::Cow::Borrowed(&ed.edit.text),
         None => std::borrow::Cow::Owned(r.text()),
     };
+    if collab::plain(path) {
+        let editor = editor.filter(|_| writable);
+        return page.child(code(k, path, editor, r, &words_now));
+    }
     let mem_scope = memory_scope(path);
     let mem_cap = mem_scope
         .as_ref()
@@ -2524,11 +2566,71 @@ fn spacing(words: &str) -> (f32, f32) {
     }
 }
 
+/// What one step in is in this file: a tab, or as many spaces as its first indented line has.
+fn indent(text: &str) -> String {
+    let inner = text.lines().find_map(|line| {
+        let inner = line.len() - line.trim_start_matches([' ', '\t']).len();
+        (inner > 0 && inner < line.len()).then(|| &line[..inner])
+    });
+    match inner {
+        Some(inner) if inner.starts_with('\t') => "\t".into(),
+        Some(inner) => " ".repeat(inner.len().min(8)),
+        None => "  ".into(),
+    }
+}
+
+/// Code, settings or data: the whole file as written, in one field.
+fn code(k: &Kit, path: &str, editor: Option<&Editor>, r: &Replica, words: &str) -> El {
+    let body = match editor {
+        Some(ed) => field(k, path, ed, r, 0),
+        None => text(words.to_owned())
+            .font(code_face(k))
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .w_full(),
+    };
+    let mut card = crate::theme::card(k).w_full().grow(1.0).min_h(0.0);
+    if editor.is_some_and(|ed| !ed.block.focused) {
+        let path = path.to_owned();
+        // A press below the last line writes at the end.
+        card = card.on_press(move |s: &mut State| {
+            if let Some(ed) = s.pages.get_mut(&path) {
+                enter(ed, (0, ed.edit.text.len()));
+            }
+        });
+    }
+    col()
+        .key("page-code")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .py(12.0)
+        .child(
+            card.child(
+                col()
+                    .key("page-code-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(col().w_full().px(14.0).py(12.0).child(body)),
+            ),
+        )
+}
+
+fn code_face(k: &Kit) -> rune::TextStyle {
+    font(k, 13.0, 400.0).mono().lh(line(k, 20.0))
+}
+
 /// The block being typed in: its Markdown as written, set at its heading's size.
 fn field(k: &Kit, path: &str, ed: &Editor, r: &Replica, from: usize) -> El {
     let ink = k.c.text_base;
     let words = &ed.block.text;
-    let face = match level(words) {
+    let face = match level(words).filter(|_| !ed.plain) {
+        _ if ed.plain => code_face(k),
         Some(n) => {
             let (size, height, weight) = crate::view::markdown::PAGE_HEADINGS[(n - 1).min(2)];
             font(k, size, weight).lh(line(k, height))

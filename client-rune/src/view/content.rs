@@ -293,6 +293,47 @@ fn download(s: &State, k: &Kit) -> Option<El> {
     ))
 }
 
+/// Types into the file shown: where it is in Space, or a copy put in My files when it came with
+/// a message or is a Bot's.
+fn edit(s: &State, k: &Kit) -> Option<El> {
+    use super::space;
+    let key = |label: &str, action: Box<dyn Fn(&mut State)>| {
+        icon_button_off(
+            "content-edit",
+            tr(label),
+            &super::panels::icons::PENCIL,
+            28.0,
+            k,
+            !s.ready,
+            action,
+        )
+    };
+    let copy = |url: Result<String, String>, name: &str| {
+        let (url, name) = (url.ok().filter(|_| space::keeps(name))?, name.to_owned());
+        Some(key(
+            "存到我的资料并编辑",
+            Box::new(move |s| space::keep_copy(s, url.clone(), name.clone())),
+        ))
+    };
+    match s.content.as_ref()? {
+        Request::SpaceFile { path, name } if space::editable(s, path) => {
+            let (path, name) = (path.clone(), name.clone());
+            Some(key(
+                "编辑",
+                Box::new(move |s| {
+                    close(s);
+                    space::edit(s, &path, &name);
+                }),
+            ))
+        }
+        Request::File { bot, id, name } => copy(crate::desktop::content::file_path(bot, id), name),
+        Request::WorkspaceFile { bot, path, name } => {
+            copy(crate::desktop::downloads::workspace_route(bot, path), name)
+        }
+        _ => None,
+    }
+}
+
 fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| super::island_dock::island(s, id));
@@ -420,6 +461,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
             k,
             header
                 .children(image_region::select_button(s, k))
+                .children(edit(s, k))
                 .children(download(s, k))
                 .child(super::full_key(s, k))
                 .child(icon_button(
