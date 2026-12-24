@@ -1418,7 +1418,9 @@ pub fn bump_created(a: &crate::App, bot: &str, room: Option<&str>, thread: &str)
 // Walk up from actual cards, not down from every past turn of a busy bot.
 // UNION keeps each card unique even when several ancestors share a bot or a room.
 pub(crate) const PENDING_OWNERS: &str = "WITH RECURSIVE ancestors(action_id, task_id) AS (
-    SELECT id, task_id FROM connector_actions WHERE status='pending'
+    SELECT id, task_id FROM connector_actions a
+    WHERE a.status='pending'
+      AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=a.task_id)
     UNION
     SELECT a.action_id, d.parent_task FROM ancestors a JOIN delegations d ON d.task_id=a.task_id
 ), owners(action_id, bot_id) AS (
@@ -1446,6 +1448,7 @@ pub fn in_thread(
          WHERE ((bot_id=?1 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=connector_actions.task_id AND t.bot_id=?1))
                 OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=connector_actions.task_id)
            AND NOT EXISTS(
                SELECT 1 FROM events e WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
@@ -1516,6 +1519,7 @@ pub(crate) fn team_pending_for(
          LEFT JOIN bot_messages m ON m.task_id=a.task_id
          LEFT JOIN thread_tasks x ON x.task_id=a.task_id
          WHERE a.status='pending' AND a.expires_at>?2
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=a.task_id)
            AND a.bot_id IN (SELECT key FROM json_each(?1))",
     )?;
     let mut rows = query.query(params![
@@ -1590,6 +1594,7 @@ fn waiting_cards(a: &crate::App, c: &Connection, questions: bool) -> rusqlite::R
     let mut q = c.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM connector_actions
          WHERE status='pending' AND (connector=?1)=?2 AND expires_at>?3
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=connector_actions.task_id)
            AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
          ORDER BY created_at,id LIMIT ?4"
     ))?;
@@ -1880,14 +1885,25 @@ fn open_questions(
     let exact_task = replacing.is_some_and(|task| fleet::delegated(c, task));
     let mut q = c.prepare(&format!(
         "SELECT id,task_id FROM connector_actions a
-         WHERE bot_id=?1 AND connector=?2 AND status='pending' AND {}=?3
+         WHERE bot_id=?1 AND connector=?2 AND status='pending'
+           AND (?4 IS NOT NULL OR a.expires_at>?6)
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=a.task_id)
+           AND {}=?3
            AND ((?5 AND a.task_id=?4) OR (NOT ?5
                 AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=a.task_id AND d.from_bot IS NOT NULL)))",
         crate::bot_workbench::thread_sql("a.task_id"),
     ))?;
-    let rows = q.query_map(params![bot, QUESTION, thread, replacing, exact_task], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+    let rows = q.query_map(
+        params![
+            bot,
+            QUESTION,
+            thread,
+            replacing,
+            exact_task,
+            crate::time_util::now()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     rows.collect()
 }
 fn close_question(c: &Connection, id: &str, task: &str, status: &str) -> rusqlite::Result<()> {
@@ -2049,5 +2065,7 @@ pub struct Answer {
     #[serde(default)]
     skip: bool,
 }
+#[cfg(test)]
+mod chat_bug_tests;
 #[cfg(test)]
 mod tests;

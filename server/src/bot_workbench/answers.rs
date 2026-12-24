@@ -107,7 +107,7 @@ pub(super) fn replace(
     thread: &str,
     old: &str,
     new: &str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let answered: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id
              WHERE m.task_id=?1 AND m.bot_id=?2 AND m.origin='user' AND t.status='completed')",
@@ -118,8 +118,9 @@ pub(super) fn replace(
         return Err(conflict("要重试的原消息已变更或不可用。"));
     }
     if newest(c, bot, thread, new, false)?.as_deref() != Some(old) {
-        delete_turn(c, bot, old)?;
-        return Ok(delete(c, old)?);
+        let cancelled = delete_turn(c, bot, old)?;
+        delete(c, old)?;
+        return Ok(cancelled);
     }
     c.execute(
         "INSERT OR IGNORE INTO answer_versions(task_id,question) VALUES(?1,?1)",
@@ -127,7 +128,7 @@ pub(super) fn replace(
     )?;
     join(c, old, new)?;
     step_aside(c, bot, old)?;
-    Ok(())
+    Ok(false)
 }
 
 /// `task` gives way to another version: it leaves the chat like a deleted turn, with the turns it

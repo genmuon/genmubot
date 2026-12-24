@@ -905,3 +905,47 @@ async fn a_dropped_permission_card_leaves_a_finished_step_completed() {
     assert_eq!(step["status"], "completed");
     assert_eq!(step["summary"], "api-ready");
 }
+
+#[tokio::test]
+async fn retrying_failed_acceptance_report_via_room_turn_retry_is_rejected() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    finish(&a, &worker, "Worker done");
+
+    // Commander ("b") now has the isolated acceptance report task.
+    let report = queued(&a, &room, "b");
+    assert_eq!(board(&a, &room)["report"], report);
+    input(&a, &report);
+    a.db()
+        .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&report])
+        .unwrap();
+    pass(&a, &mut a.db(), &report);
+    let failed_board = board(&a, &room);
+    assert_eq!(failed_board["phase"], "failed");
+    assert_eq!(failed_board["report"], report);
+
+    // Calling the chat-turn retry endpoint on the failed acceptance report must fail with 409
+    // instead of waking the commander with an empty planner prompt and corrupting coordination.
+    let err = super::conversation::retry(State(a.clone()), Path((room.clone(), report.clone())))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    let still_board = board(&a, &room);
+    assert_eq!(still_board["phase"], "failed");
+    assert_eq!(still_board["report"], report);
+    assert!(still_board.get("revision").is_none());
+
+    // Retrying via the coordination board still works and queues a fresh acceptance report.
+    let _ = action(&a, &room, &still_board, "retry").await.unwrap();
+    let new_report = queued(&a, &room, "b");
+    assert_ne!(new_report, report);
+    assert_eq!(board(&a, &room)["phase"], "running");
+    assert_eq!(board(&a, &room)["report"], new_report);
+}

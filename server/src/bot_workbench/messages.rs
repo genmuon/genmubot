@@ -1096,7 +1096,12 @@ async fn send_as(
                 return Err(conflict("问题已经变化，请重新读取。"));
             }
         }
-        let answered = if m.queue || m.supplement.is_some() || m.expected_task.is_some() {
+        let answered = if m.queue
+            || m.supplement.is_some()
+            || m.expected_task.is_some()
+            || m.retry_of.is_some()
+            || m.answer_of.is_some()
+        {
             approvals::ChatQuestion::None
         } else {
             approvals::answer_in_chat(&tx, &bot_id, &m.thread, by)?
@@ -1200,12 +1205,13 @@ async fn send_as(
                 super::answers::join(&tx, old, &task)?;
             }
         }
+        let mut replaced_cancelled = false;
         if let Some(old) = m
             .answer_of
             .as_deref()
             .filter(|_| !room && m.attachment_ids.is_empty())
         {
-            super::answers::replace(&tx, &bot_id, &m.thread, old, &task)?;
+            replaced_cancelled = super::answers::replace(&tx, &bot_id, &m.thread, old, &task)?;
         }
         if let Some(halted) = halted {
             noted(&tx, &task, &halted)?;
@@ -1227,7 +1233,10 @@ async fn send_as(
         if let Some(target) = payload["follow_up"].as_str() {
             let _ = a.sync.follow_ups.send(target.to_owned());
         }
-        (id, matches!(answered, approvals::ChatQuestion::Answered(_)))
+        (
+            id,
+            matches!(answered, approvals::ChatQuestion::Answered(_)) || replaced_cancelled,
+        )
     };
     let (message_id, answered_question) = message_id;
     crate::sync_hub::bump_chat_for_thread(&a, &bot_id, &m.thread);

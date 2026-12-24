@@ -58,6 +58,18 @@ fn parent_of_abs(raw: &str) -> Option<String> {
     (!dir.as_os_str().is_empty()).then(|| dir.display().to_string())
 }
 
+fn target_abs(raw: &str) -> Option<String> {
+    let clean = normalize_abs(raw)?;
+    // Refuse filesystem root (no parent) as a standing grant target.
+    clean.parent()?;
+    Some(clean.display().to_string())
+}
+
+fn first_path<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| input[*key].as_str().filter(|s| !s.is_empty()))
+}
+
 fn has_at_windows_abs(cmd: &str) -> bool {
     if cmd.contains(r"@\\") {
         return true;
@@ -96,11 +108,41 @@ pub fn rule(tool: &str, input: &Value) -> Option<String> {
             let tag = if unsandboxed { "unsandboxed:" } else { "" };
             Some(format!("Bash({tag}{cmd}{cwd})"))
         }
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            let path = input["file_path"]
-                .as_str()
-                .or(input["notebook_path"].as_str())?;
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Read" => {
+            let path = first_path(
+                input,
+                &[
+                    "file_path",
+                    "filePath",
+                    "filepath",
+                    "notebook_path",
+                    "target_file",
+                    "TargetFile",
+                    "AbsolutePath",
+                    "path",
+                    "Path",
+                ],
+            )?;
             Some(format!("{tool}({})", parent_of_abs(path)?))
+        }
+        "Grep" | "Glob" | "LS" => {
+            let path = first_path(
+                input,
+                &[
+                    "path",
+                    "Path",
+                    "directory",
+                    "DirectoryPath",
+                    "SearchPath",
+                    "file_path",
+                    "filePath",
+                    "filepath",
+                    "target_file",
+                    "TargetFile",
+                    "AbsolutePath",
+                ],
+            )?;
+            Some(format!("{tool}({})", target_abs(path)?))
         }
         // Codex's file change: every folder it writes in.
         "Files" => {
@@ -179,15 +221,32 @@ fn resolve_candidate(raw: &str, project: &Path, home: &Path) -> Option<PathBuf> 
 }
 
 fn collect_input_paths<'a>(input: &'a Value, out: &mut Vec<&'a str>) {
-    for key in ["file_path", "notebook_path", "grant_root", "cwd"] {
+    for key in [
+        "file_path",
+        "filePath",
+        "filepath",
+        "notebook_path",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "path",
+        "Path",
+        "directory",
+        "DirectoryPath",
+        "SearchPath",
+        "grant_root",
+        "cwd",
+    ] {
         if let Some(p) = input[key].as_str().filter(|s| !s.is_empty()) {
             out.push(p);
         }
     }
-    if let Some(files) = input["files"].as_array() {
-        for item in files {
-            if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
-                out.push(p);
+    for key in ["files", "paths", "directories"] {
+        if let Some(items) = input[key].as_array() {
+            for item in items {
+                if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
+                    out.push(p);
+                }
             }
         }
     }
@@ -681,5 +740,202 @@ mod tests {
             .is_none();
             proptest::prop_assert!(perm_none);
         }
+    }
+
+    #[test]
+    fn read_grep_glob_ls_rules_are_folder_scoped_and_reject_unsafe_targets() {
+        assert_eq!(
+            rule("Read", &json!({"file_path": "/home/a/x.txt"})).as_deref(),
+            Some("Read(/home/a)")
+        );
+        assert_eq!(
+            rule("Read", &json!({"filePath": "/home/b/y.txt"})).as_deref(),
+            Some("Read(/home/b)")
+        );
+        assert_eq!(
+            rule("Read", &json!({"AbsolutePath": "/home/a/z.txt"})).as_deref(),
+            Some("Read(/home/a)")
+        );
+        assert!(rule("Read", &json!({})).is_none());
+        assert!(rule("Read", &json!({"file_path": "relative.txt"})).is_none());
+        assert!(rule("Read", &json!({"file_path": "/home/a/../etc/passwd"})).is_none());
+
+        assert_eq!(
+            rule("Grep", &json!({"path": "/home/a", "pattern": "foo"})).as_deref(),
+            Some("Grep(/home/a)")
+        );
+        assert_eq!(
+            rule("Grep", &json!({"SearchPath": "/home/b/"})).as_deref(),
+            Some("Grep(/home/b)")
+        );
+        assert_eq!(
+            rule("Glob", &json!({"path": "/home/a/", "pattern": "*.rs"})).as_deref(),
+            Some("Glob(/home/a)")
+        );
+        assert_eq!(
+            rule("LS", &json!({"directory": "/home/a"})).as_deref(),
+            Some("LS(/home/a)")
+        );
+        assert_eq!(
+            rule("LS", &json!({"DirectoryPath": "/home/a"})).as_deref(),
+            Some("LS(/home/a)")
+        );
+        // Missing, relative, traversal, or root paths stay allow-once only.
+        for tool in ["Grep", "Glob", "LS"] {
+            assert!(rule(tool, &json!({})).is_none(), "{tool}");
+            assert!(rule(tool, &json!({"path": "src"})).is_none(), "{tool}");
+            assert!(
+                rule(tool, &json!({"path": "/home/a/../secret"})).is_none(),
+                "{tool}"
+            );
+            assert!(rule(tool, &json!({"path": "/"})).is_none(), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_glob_ls_and_read_hit_wall_and_scope_standing_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_root = dir.path().join("workspaces");
+        let bot_ws = ws_root.join("bot-a");
+        let other_ws = ws_root.join("bot-b");
+        let safe_a = dir.path().join("safe-a");
+        let safe_b = dir.path().join("safe-b");
+        for p in [&data_dir, &bot_ws, &other_ws, &safe_a, &safe_b] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let c = Connection::open_in_memory().unwrap();
+        crate::init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude',?1)",
+            [bot_ws.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','running','k')",
+            [],
+        )
+        .unwrap();
+        let mut a = crate::app(c);
+        a.data = std::sync::Arc::new(data_dir.clone());
+        a.workspace_root = std::sync::Arc::new(ws_root.clone());
+        std::sync::Arc::make_mut(&mut a.profile).home = dir.path().to_path_buf();
+
+        // 1. Even in Never-ask mode, Grep/Glob/LS/Read targeting protected paths hit the wall.
+        set_mode(&a.db(), "b", "never").unwrap();
+        let protected_cases = [
+            (
+                "Grep",
+                json!({"path": data_dir.to_str().unwrap(), "pattern": "token"}),
+            ),
+            (
+                "Grep",
+                json!({"SearchPath": other_ws.to_str().unwrap(), "pattern": "secret"}),
+            ),
+            (
+                "Glob",
+                json!({"path": data_dir.to_str().unwrap(), "pattern": "*"}),
+            ),
+            ("LS", json!({"directory": other_ws.to_str().unwrap()})),
+            ("LS", json!({"DirectoryPath": data_dir.to_str().unwrap()})),
+            (
+                "Read",
+                json!({"filePath": data_dir.join("credentials.json").to_str().unwrap()}),
+            ),
+            (
+                "Read",
+                json!({"AbsolutePath": other_ws.join("notes.md").to_str().unwrap()}),
+            ),
+        ];
+        for (tool, input) in protected_cases {
+            let reply = ask(
+                &a,
+                "b",
+                "t",
+                Access::Workspace,
+                json!({"tool_name": tool, "input": input}),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["behavior"], "deny", "{tool} {input}");
+        }
+        assert!(waiting_actions(&a, &a.db()).unwrap().is_empty());
+
+        // 2. Standing grants for Read/Grep/Glob are scoped to one folder and never cover another.
+        set_mode(&a.db(), "b", "ask").unwrap();
+        let read_rule = rule(
+            "Read",
+            &json!({"file_path": safe_a.join("one.txt").to_str().unwrap()}),
+        )
+        .unwrap();
+        let grep_rule = rule("Grep", &json!({"path": safe_a.to_str().unwrap()})).unwrap();
+        {
+            let c = a.db();
+            for granted_rule in [&read_rule, &grep_rule] {
+                c.execute(
+                    "INSERT INTO connector_grants(bot_id,connector,tool,mark) VALUES('b',?1,?2,'')",
+                    params![CONNECTOR, granted_rule],
+                )
+                .unwrap();
+            }
+        }
+        // Same folder is auto-allowed by the standing grant.
+        let ok_read = ask(
+            &a,
+            "b",
+            "t",
+            Access::Workspace,
+            json!({"tool_name": "Read", "input": {"file_path": safe_a.join("two.txt").to_str().unwrap()}}),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_read["behavior"], "allow");
+        let ok_grep = ask(
+            &a,
+            "b",
+            "t",
+            Access::Workspace,
+            json!({"tool_name": "Grep", "input": {"path": safe_a.to_str().unwrap(), "pattern": "x"}}),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_grep["behavior"], "allow");
+        assert!(waiting_actions(&a, &a.db()).unwrap().is_empty());
+
+        // Different folder is NOT covered by safe_a's grant and asks on a card.
+        let other_read = tokio::spawn({
+            let a = a.clone();
+            let path = safe_b.join("other.txt").to_str().unwrap().to_owned();
+            async move {
+                ask(
+                    &a,
+                    "b",
+                    "t",
+                    Access::Workspace,
+                    json!({"tool_name": "Read", "input": {"file_path": path}}),
+                    std::time::Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        let mut saw_card = None;
+        for _ in 0..40 {
+            let pending = waiting_actions(&a, &a.db()).unwrap();
+            if let Some(card) = pending.into_iter().next() {
+                saw_card = Some(card);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let card = saw_card.expect("expected a permission card for different folder");
+        assert_eq!(
+            card["request"]["body"]["rule"],
+            format!("Read({})", safe_b.display())
+        );
+        assert_eq!(other_read.await.unwrap()["behavior"], "deny");
     }
 }
