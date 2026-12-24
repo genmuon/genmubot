@@ -457,6 +457,7 @@ fn estimate_thread_text_tokens(
          WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2
            AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
            AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND (?3 IS NULL OR bm.origin <> 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+           AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT 200"
     ))?;
@@ -521,6 +522,7 @@ fn compute_thread_context(
              WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2
                AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
                AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+               AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)"
         ),
         params![bot, thread, compact_at, compact_rowid],

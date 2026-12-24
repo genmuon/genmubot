@@ -2750,25 +2750,22 @@ pub async fn patch(
     task_context::enrich(&a, &c, &mut bot)?;
     Ok(Json(bot))
 }
-/// A renamed Bot's own folder takes its new name, unless it is working in it now or one of its
-/// files is open, whose session would bring the old folder back. A team's stays
-/// `bots/<id>`: that is what its sandboxes mount.
+/// A renamed Bot's own folder takes its new name, unless a run holds it, even one whose process
+/// is still ending, or one of its files is open, whose session would bring the old folder back.
+/// A team's stays `bots/<id>`: that is what its sandboxes mount.
 fn follow_name(a: &App, c: &Connection, bot: &str, name: &str) {
     if a.hooks.policy().in_team(a)
-        || a.hooks.execution().moving(a, bot)
+        || !matches!(task_context::change_blocker(a, c, bot), Ok(None))
         || !a.space.live.under(&format!("bots/{bot}")).is_empty()
     {
         return;
     }
-    let Ok((project, busy)) = c.query_row(
-        "SELECT project,EXISTS(SELECT 1 FROM tasks WHERE bot_id=?1 AND status IN ('queued','running'))
-         FROM bots WHERE id=?1",
-        [bot],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-    ) else {
+    let Ok(project) = c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| {
+        r.get::<_, String>(0)
+    }) else {
         return;
     };
-    let Some(from) = managed_project(a, c, bot, &project).filter(|_| !busy) else {
+    let Some(from) = managed_project(a, c, bot, &project) else {
         return;
     };
     let Some(dir) = from.parent() else { return };
