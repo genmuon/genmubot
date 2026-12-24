@@ -146,19 +146,8 @@ pub(super) fn image_key(run: &Run, url: &str) -> String {
 
 pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     let root = root_path("r", node);
-    part(&Cx::widget(s, k, id, tree_room(s, id), None), node, &root)
-}
-
-fn tree_room(s: &State, id: &str) -> f32 {
-    s.widgets.live.get(id).map_or(270.0, |live| live.width)
-}
-
-/// What the parts of [`tree`] read beyond their node, for whoever keeps them between draws.
-pub(super) fn tree_env(s: &State, id: &str) -> (u32, bool) {
-    (
-        tree_room(s, id).to_bits(),
-        crate::view::conversation::typing(s, crate::view::quota::PHONE),
-    )
+    let room = s.widgets.live.get(id).map_or(270.0, |live| live.width);
+    part(&Cx::widget(s, k, id, room, None), node, &root)
 }
 
 pub(super) fn answer(
