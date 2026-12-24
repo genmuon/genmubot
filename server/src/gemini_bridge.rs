@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const CREDENTIAL_ENV: &str = "GENMUBOT_GEMINI_CREDENTIAL";
@@ -479,7 +479,9 @@ enum AuthMode {
     ApiKey(String),
     ServiceAccount {
         account: ServiceAccount,
-        cached: Option<(String, Instant)>,
+        /// The token and the wall-clock time it expires: `Instant` stands still while the
+        /// computer sleeps.
+        cached: Option<(String, SystemTime)>,
         last_jwt: Option<String>,
     },
 }
@@ -601,7 +603,7 @@ impl AuthState {
                 last_jwt,
             } => {
                 if let Some((token, expires_at)) = cached.as_ref() {
-                    if Instant::now() + TOKEN_REFRESH_MARGIN < *expires_at {
+                    if SystemTime::now() + TOKEN_REFRESH_MARGIN < *expires_at {
                         return Ok(("authorization", format!("Bearer {token}")));
                     }
                 }
@@ -622,7 +624,7 @@ impl AuthState {
                     zeroize_string(prev);
                 }
                 *last_jwt = Some(jwt);
-                let expires_at = Instant::now() + Duration::from_secs(expires_in.max(60));
+                let expires_at = SystemTime::now() + Duration::from_secs(expires_in.max(60));
                 if let Some((prev, _)) = cached.as_mut() {
                     zeroize_string(prev);
                 }
