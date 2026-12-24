@@ -720,9 +720,10 @@ fn prepare_bridge_launch(
         lease_endpoint,
         lease_token,
         // The owner's own server often runs a listed model with a smaller window.
-        context_window: (!launch
-            .vendor
-            .is_some_and(|v| crate::providers::is_local_vendor(&v.id)))
+        context_window: (!launch.vendor.is_some_and(|v| {
+            crate::providers::is_local_vendor(&v.id)
+                || crate::api_bridge::is_loopback_base_url(&v.base_url)
+        }))
         .then(|| launch.app.usage.context_window_for(model))
         .flatten(),
     };

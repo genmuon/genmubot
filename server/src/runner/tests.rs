@@ -3663,13 +3663,17 @@ fn api_bridge_sessions_are_per_bot_protected_and_scoped_desktop_hides_secrets_an
 fn a_bridge_is_told_the_models_window_except_on_the_owners_own_server() {
     let app = crate::solo_app();
     let choice = ModelChoice::default();
-    for (id, window) in [("openai", Some(200_000)), (crate::providers::OLLAMA, None)] {
+    for (id, base_url, window) in [
+        ("openai", "https://api.openai.com/v1", Some(200_000)),
+        (crate::providers::OLLAMA, "", None),
+        ("custom", "http://127.0.0.1:8000/v1", None),
+    ] {
         let vendor = Vendor {
             protocols: Vec::new(),
             company: false,
             id: id.into(),
             name: id.into(),
-            base_url: String::new(),
+            base_url: base_url.into(),
             key: String::new(),
             version: 0,
         };
