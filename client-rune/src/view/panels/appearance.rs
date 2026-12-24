@@ -150,8 +150,8 @@ fn theme_card(k: &Kit, key: String, name: &str, face: El, chosen: bool) -> El {
             text(tr(name))
                 .font(words)
                 .color(if chosen { k.c.text_base } else { k.c.text_weak })
-                .max_lines(1)
-                .truncate()
+                .wrap_anywhere()
+                .max_lines(2)
                 .a11y_hidden(),
         )
 }

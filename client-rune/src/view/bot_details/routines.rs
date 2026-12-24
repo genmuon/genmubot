@@ -258,8 +258,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let title_size = if mode == CardMode::Center { 14.0 } else { 13.0 };
     let title_lh = if mode == CardMode::Center { 19.6 } else { 18.2 };
-    let title_block = super::super::titled(
-        k,
+    // The times are read whole: they go under a name that leaves them no room.
+    let title_block = super::super::titled_or_under(
         row()
             .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
             .center_y()
@@ -272,8 +272,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .wrap_anywhere(),
             )
             .children(bot_pill),
-        &subtitle,
-        k.c.text_muted,
+        text(subtitle)
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
     );
 
     let toggle_rid = rid.clone();
@@ -394,6 +396,9 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .child(
                     row()
                         .gap(6.0)
+                        .flex_wrap()
+                        .min_w(0.0)
+                        .shrink()
                         .child(fix_button(
                             s,
                             k,

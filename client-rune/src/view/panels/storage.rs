@@ -136,7 +136,13 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
             advanced_rows.push(confirm(s, k, picked));
         }
     }
-    let mut downloads = row().gap(8.0).center_y();
+    let mut downloads = row()
+        .gap(8.0)
+        .center_y()
+        .justify_end()
+        .flex_wrap()
+        .min_w(0.0)
+        .shrink();
     if s.download_folder.is_empty() {
         downloads = downloads.child(shown(crate::theme::tr("每次询问")));
     } else {
@@ -321,6 +327,9 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
             row()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
+                .min_w(0.0)
+                .shrink()
                 .child(import_button)
                 .child(create_button),
         );

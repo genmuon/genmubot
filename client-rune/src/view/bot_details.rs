@@ -491,18 +491,23 @@ fn line(title: &str, k: &Kit) -> El {
         .min_h(32.0)
         .px(10.0)
         .py(2.0)
-        .gap(8.0)
+        .gaps(4.0, 8.0)
         .center_y();
     if title.is_empty() {
         return line;
     }
-    line.child(
-        text(tr(title))
-            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2)))
+    let words = tr(title);
+    let face = font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2));
+    // Without room for the name and the field, the field goes under the name.
+    let least = rune::text::measure(&words, &[], face, None).0.ceil() + 1.0;
+    line.justify_end().flex_wrap().child(
+        text(words)
+            .font(face)
             .color(k.c.text_base)
             .wrap_anywhere()
             .min_w(0.0)
-            .grow(1.0),
+            .grow(1.0)
+            .flex_basis(least.min(super::field::label_width(k))),
     )
 }
 /// A card of rows with hairlines between them.

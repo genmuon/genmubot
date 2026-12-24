@@ -1560,6 +1560,7 @@ pub fn muted_selectable(line: impl Into<String>, k: &Kit) -> El {
         .font(font(k, 13.0, 400.0))
         .color(k.c.text_muted)
         .min_w(0.0)
+        .wrap_anywhere()
         .selectable(true)
 }
 
@@ -2160,6 +2161,20 @@ pub(crate) fn titled_with(k: &Kit, title: El, words: &str, aside: El) -> El {
                 .justify_end()
                 .child(aside.shrink().min_w(0.0)),
         )
+}
+
+/// [`titled`] for an `aside` that is read whole, such as a time or a reason: without room for
+/// both on one line it goes under the title, and neither is squeezed.
+pub(crate) fn titled_or_under(title: El, aside: El) -> El {
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gaps(0.0, 8.0)
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .child(title.shrink().min_w(0.0))
+        .child(aside.shrink().min_w(0.0))
 }
 
 /// ListRow: a leading glyph, a title with a muted subtitle beside it, and something at the end.

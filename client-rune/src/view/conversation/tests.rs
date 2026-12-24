@@ -617,11 +617,12 @@ mod conversation_properties {
 
             // Algebraic bounds guarantee: even a tiny saved height never clips a single line.
             prop_assert!(lowest >= COMPOSER_MIN);
-            prop_assert!(lowest - COMPOSER_PADDING >= line_height);
+            // Adding the padding and taking it off again rounds by a few ulps.
+            prop_assert!(lowest - COMPOSER_PADDING >= line_height - 0.001);
             prop_assert!(highest >= lowest);
             prop_assert!(tallest >= lowest - COMPOSER_PADDING);
             if let Some(h) = saved_h {
-                prop_assert!(h.clamp(lowest, highest) - COMPOSER_PADDING >= line_height);
+                prop_assert!(h.clamp(lowest, highest) - COMPOSER_PADDING >= line_height - 0.001);
             }
 
             // Real Rune layout check at lo_lines and hi_lines.

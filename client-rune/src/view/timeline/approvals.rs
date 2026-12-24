@@ -1032,7 +1032,9 @@ fn approve_action(bot: &str, id: &str, payload_hash: &str, allow: bool) -> Actio
 
 /// Reject on the left, approve on the right, after the facts that bind them. `standing` offers
 /// Always allow too, where the chat that raised the action is open to check it against.
-pub(super) fn buttons(
+/// How long it stands, then its keys. The keys keep together: without room beside the time they
+/// all go under it.
+pub(super) fn foot(
     s: &State,
     action: &Value,
     id: &str,
@@ -1040,6 +1042,21 @@ pub(super) fn buttons(
     standing: bool,
     k: &Kit,
 ) -> Vec<El> {
+    let keys = buttons(s, action, id, hash, standing, k);
+    let keys = (!keys.is_empty()).then(|| {
+        row()
+            .min_w(0.0)
+            .max_w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_end()
+            .flex_wrap()
+            .children(keys)
+    });
+    expiry(action, k).into_iter().chain(keys).collect()
+}
+
+fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &Kit) -> Vec<El> {
     if action["can_decide"] == false {
         return Vec::new();
     }
@@ -1361,10 +1378,11 @@ pub(super) fn expiry_display(expires_at: i64, now: i64) -> Option<(String, Expir
     ))
 }
 
-pub(super) fn expiry(action: &Value, k: &Kit) -> Option<El> {
+fn expiry(action: &Value, k: &Kit) -> Option<El> {
     let expires_at = action["expires_at"].as_i64()?;
     let now = chrono::Utc::now().timestamp();
     let (words, tone) = expiry_display(expires_at, now)?;
+    let (natural, _) = rune::text::measure(&words, &[], font(k, 12.0, 500.0), None);
     let note = match tone {
         ExpiryTone::Normal => super::super::action_card::shelf_note(words, true, k),
         ExpiryTone::Warning | ExpiryTone::Danger => text(words)
@@ -1376,7 +1394,12 @@ pub(super) fn expiry(action: &Value, k: &Kit) -> Option<El> {
             })
             .wrap_anywhere(),
     };
-    Some(note.key("approval-expiry").grow(1.0))
+    // Without room beside the keys it has a line of its own, over them.
+    Some(
+        note.key("approval-expiry")
+            .grow(1.0)
+            .flex_basis(natural.ceil()),
+    )
 }
 
 /// The shelf once decided (its mark, then its words) and, when it failed, the error to read.

@@ -599,7 +599,8 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                     row()
                         .key("mail-from-account")
                         .min_w(62.0)
-                        .shrink_by(4.0)
+                        // The address gives way almost wholly before the title loses a letter.
+                        .shrink_by(1000.0)
                         .center_y()
                         .gap(6.0)
                         .px(9.0)
