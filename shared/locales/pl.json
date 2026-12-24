@@ -4046,6 +4046,7 @@
     "此仓库不在 GitHub 授权范围内。": "Udzielony dostęp do GitHuba nie obejmuje tego repozytorium.",
     "此协作暂时没有可发言的 Bot": "Żaden Bot nie może teraz odpowiedzieć w tej współpracy.",
     "此协作没有指挥官": "Ta współpraca nie ma koordynatora.",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "OpenCode na Linuksie na razie nie obsługuje trybu „Przestrzeń robocza”. Wybierz „Tylko do odczytu” albo „Full access”.",
     "此受限模式需要 Linux 的 Bubblewrap（/usr/bin/bwrap）保护本机保险箱。": "Ten tryb ograniczony wymaga programu Bubblewrap w systemie Linux (/usr/bin/bwrap), aby chronić lokalny sejf.",
     "每 {0} 分钟在后台运行一次，可能给你发提醒": "Działa w tle co {0} min i może wysyłać Ci przypomnienia",
     "每个仓库的 PR 数只能是 1 至 100。": "Liczba PR na repozytorium musi wynosić od 1 do 100.",

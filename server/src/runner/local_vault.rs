@@ -47,6 +47,10 @@ pub(super) fn boundary(
         return Ok(None);
     }
     match provider {
+        // Bubblewrap leaves the network as it is, and OpenCode has no rule for its shell's.
+        "opencode" if cfg!(target_os = "linux") && access == Access::Workspace => {
+            Err("Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。")
+        }
         // Codex's Linux sandbox masks the whole denied subtree, including a read-only
         // exception under it. Open a private read-only view outside that subtree.
         "codex" if !(cfg!(target_os = "linux") && keyed) => Ok(Some(Boundary::Native)),
@@ -696,6 +700,15 @@ mod tests {
             boundary(false, "antigravity", Access::ReadOnly, false),
             Ok(None)
         );
+        if cfg!(target_os = "linux") {
+            assert!(boundary(true, "opencode", Access::Workspace, false).is_err());
+            // A team sandbox and Full keep their own launch paths.
+            assert_eq!(
+                boundary(false, "opencode", Access::Workspace, false),
+                Ok(None)
+            );
+            assert_eq!(boundary(true, "opencode", Access::Full, false), Ok(None));
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -4046,6 +4046,7 @@
     "此仓库不在 GitHub 授权范围内。": "This repository is outside the GitHub grant.",
     "此协作暂时没有可发言的 Bot": "No Bots are available to speak in this collaboration right now.",
     "此协作没有指挥官": "This collaboration has no lead.",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "OpenCode does not support Workspace on Linux for now. Choose Read-only or Full access.",
     "此受限模式需要 Linux 的 Bubblewrap（/usr/bin/bwrap）保护本机保险箱。": "This restricted mode requires Linux Bubblewrap (/usr/bin/bwrap) to protect the local vault.",
     "每 {0} 分钟在后台运行一次，可能给你发提醒": "Run in the background every {0} minutes, and may send you reminders",
     "每个仓库的 PR 数只能是 1 至 100。": "PRs per repository must be 1 to 100.",

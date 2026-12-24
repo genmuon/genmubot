@@ -87,7 +87,7 @@ New bots start on Full. Bots upgraded from local chats take the widest tier thos
 | Claude | `--tools Read,Glob,Grep --permission-mode dontAsk`, read denies | `--permission-mode acceptEdits`, sandbox on, network open except the owner's API, read and edit denies, `--permission-prompt-tool` for eligible in-sandbox approvals | `--dangerously-skip-permissions` |
 | Cursor | `--mode ask --sandbox enabled` | `--force --sandbox enabled` | `--force --sandbox disabled` |
 | Antigravity | `--dangerously-skip-permissions` inside Seatbelt: writes only to its own `~/.gemini/antigravity-cli`, `~/Library/Caches` and the temp folders. Refused in a team sandbox | Same, plus the project. In a team sandbox, the sandbox is the wall | `--dangerously-skip-permissions` |
-| OpenCode | edits and shell denied | edits and shell allowed, folders outside the project denied | everything allowed |
+| OpenCode | edits and shell denied, on Linux `webfetch` too | edits and shell allowed, folders outside the project denied. Refused on Linux outside a team sandbox | everything allowed |
 
 Always on:
 
@@ -125,7 +125,7 @@ When the engine still refuses a tool, the chat's warning names each tool and the
 Bots run as the owner's account, and the server cannot tell them from the owner: a local process can forge every header, and the API treats a request from this machine as the owner. So the walls live in each CLI's sandbox, and each run below Full gets:
 
 - **No reads** of the data directory or the other bots' workspaces. Its own workspace stays open. The list is built at launch, and `credentials.json` is on it before it exists.
-- **No route to the owner's API**, on any address. Codex's managed proxy refuses loopback and private addresses. Claude gets `sandbox.network.deniedDomains` and `WebFetch` denies for every allowed origin and the addresses it resolves to. A failed lookup leaves those addresses off; the names are still denied.
+- **No route to the owner's API**, on any address. Codex's managed proxy refuses loopback and private addresses. Claude gets `sandbox.network.deniedDomains` and `WebFetch` denies for every allowed origin and the addresses it resolves to. A failed lookup leaves those addresses off; the names are still denied. Seatbelt denies the API ports. Bubblewrap leaves the network open, so on Linux OpenCode has no Workspace tier, and the built-in OpenAI, Anthropic and Gemini runners run no commands and fetch no pages below Full.
 
 Costs of the wall on Codex's workspace tier: no reaching localhost or the LAN, and no direct connections, so `git` over SSH fails while HTTPS works. MCP servers run outside the sandbox, so `genmubot mcp-proxy` still reads its lease.
 
