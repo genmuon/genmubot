@@ -4379,7 +4379,7 @@
     "这个地址返回了 {0}": "Diese URL hat {0} zurückgegeben",
     "这个地址返回的不是模型列表": "Diese URL hat keine Modellliste zurückgegeben",
     "这个工作表不能改": "Dieses Tabellenblatt kann nicht bearbeitet werden",
-    "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列": "Dieses Blatt hat Kommentare, eine Pivot-Tabelle oder einen Filter. Füge Zeilen und Spalten in Excel hinzu oder lösche sie dort",
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列": "Kommentare, eine Pivot-Tabelle, Formularsteuerelemente, eine bedingte Formatierung oder ein Filter verwenden diese Zellen. Füge Zeilen und Spalten in Excel hinzu oder lösche sie dort",
     "这个应用没有专属挂件。": "Diese App hat kein eigenes Widget.",
     "这个挂件刚被改过，重新看一下再允许": "Dieses Widget hat sich gerade geändert. Sieh es dir noch einmal an, bevor du es erlaubst",
     "这个操作不能修改": "Diese Aktion kann nicht bearbeitet werden",

@@ -6,10 +6,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod change;
+mod csv;
 mod format;
 mod formula;
 
-use crate::ooxml::{attr, parse_xml, rel_id, resolve_target};
+use crate::ooxml::{attr, parse_rels, parse_xml, rel_id, resolve_target};
 use crate::zip::{Zip, ZipLimits};
 pub use change::{Change, Look, Op, CHANGE_LIMIT, NO_COLOR};
 pub use format::{general, show};
@@ -65,6 +66,19 @@ pub struct Style {
     pub format: String,
 }
 
+/// What a cell holds, whatever it shows: a text `TRUE` or `#6` is still a text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Holds {
+    #[default]
+    Nothing,
+    Number,
+    Words,
+    Truth,
+    Error,
+    /// A formula without a result, or a value this module does not read.
+    Unsaid,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cell {
     /// What the cell shows.
@@ -80,6 +94,7 @@ pub struct Cell {
     pub formula: bool,
     /// Part of an array formula or a data table; changing it here would change the others.
     pub locked: bool,
+    holds: Holds,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,10 +120,12 @@ pub struct Sheet {
     pub cut: bool,
     /// Where it is in the zip (Excel only).
     part: String,
-    /// How many fields each line of a CSV has, so a line's empty last fields stay.
-    fields: Vec<u32>,
     /// Cell ranges claimed by array or data-table formulas (`<f ref="...">`).
     locked_ranges: Vec<(u32, u32, u32, u32)>,
+    /// The styles of whole rows, and of runs of columns by their first: what a cell the file
+    /// does not have looks like.
+    row_styles: BTreeMap<u32, usize>,
+    col_styles: BTreeMap<u32, (u32, usize)>,
 }
 
 impl Sheet {
@@ -133,12 +150,40 @@ impl Sheet {
             .copied()
             .find(|&(r0, c0, r1, c1)| (r0..=r1).contains(&row) && (c0..=c1).contains(&col))
     }
+    /// The style of a cell, which one the file does not have takes from its row or column.
+    pub fn style_at(&self, row: u32, col: u32) -> usize {
+        self.cells.get(&(row, col)).map_or_else(
+            || {
+                let own = self.row_styles.get(&row).copied();
+                own.unwrap_or_else(|| column_style(&self.col_styles, col))
+            },
+            |cell| cell.style,
+        )
+    }
     /// Whether this cell belongs to an array or data-table formula that should be edited in
     /// Excel.
     pub fn is_locked(&self, row: u32, col: u32) -> bool {
         self.cells.get(&(row, col)).is_some_and(|c| c.locked)
             || in_ranges(&self.locked_ranges, row, col)
     }
+}
+
+fn column_style(runs: &BTreeMap<u32, (u32, usize)>, col: u32) -> usize {
+    let run = runs.range(..=col).next_back();
+    run.map_or(0, |(_, &(to, style))| if col <= to { style } else { 0 })
+}
+
+/// The runs of columns a sheet gives a style: the first of each, with its last and the style.
+fn column_styles(root: roxmltree::Node) -> BTreeMap<u32, (u32, usize)> {
+    let runs = kid(root, "cols")
+        .into_iter()
+        .flat_map(|cols| kids(cols, "col"));
+    runs.filter_map(|col| {
+        let at = |name| attr(col, name)?.parse::<u32>().ok()?.checked_sub(1);
+        let style = attr(col, "style")?.parse().ok()?;
+        Some((at("min")?, (at("max")?, style)))
+    })
+    .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,9 +200,34 @@ pub struct Book {
     pub styles: Vec<Style>,
     /// Its dates count from 1904 (`workbookPr date1904`), as some Mac workbooks' do.
     pub date1904: bool,
+    /// The sheets the workbook hides. Not shown, but formulas read them.
+    hidden: Vec<Sheet>,
+    /// What each defined name and table stands for, by its name in lower case.
+    names: HashMap<String, String>,
+    /// It counts with numbers as they are displayed (`calcPr fullPrecision="0"`).
+    as_shown: bool,
 }
 
 impl Book {
+    /// The sheets in view, then the hidden ones; [`Book::sheet`] counts them so.
+    fn every_sheet(&self) -> impl Iterator<Item = &Sheet> {
+        self.sheets.iter().chain(&self.hidden)
+    }
+
+    fn sheet(&self, i: usize) -> &Sheet {
+        self.sheets
+            .get(i)
+            .unwrap_or_else(|| &self.hidden[i - self.sheets.len()])
+    }
+
+    fn sheet_mut(&mut self, i: usize) -> &mut Sheet {
+        let shown = self.sheets.len();
+        match self.sheets.get_mut(i) {
+            Some(sheet) => sheet,
+            None => &mut self.hidden[i - shown],
+        }
+    }
+
     /// What a value typed into a cell of `style` shows once saved, and whether it is a number:
     /// a number in the style's format, a date typed into a date cell as a date.
     pub fn display(&self, value: &str, style: usize) -> (String, bool) {
@@ -237,13 +307,14 @@ impl Book {
                 continue;
             };
             let at = (edit.row, edit.col);
-            let style = self.sheets[i].cells.get(&at).map_or(0, |cell| cell.style);
+            let style = self.sheets[i].style_at(edit.row, edit.col);
             let format = self
                 .styles
                 .get(style)
                 .map_or("General", |s| s.format.as_str());
+            let text_only = format == "@";
             let formula = self.kind == Kind::Excel
-                && format != "@"
+                && !text_only
                 && edit.value.len() > 1
                 && edit.value.starts_with('=');
             let (text, number) = self.display(&edit.value, style);
@@ -263,20 +334,21 @@ impl Book {
             let cell = sheet.cells.entry(at).or_default();
             cell.input = edit.value.clone();
             (cell.number, cell.raw, cell.formula) = (number, raw, formula);
-            // Empty until it is worked out; one that cannot be shows as it was written.
-            cell.text = if formula { String::new() } else { text };
+            cell.style = style;
+            cell.holds = match edit.value.as_str() {
+                "" => Holds::Nothing,
+                _ if formula => Holds::Unsaid,
+                _ if number => Holds::Number,
+                value if !text_only && truth(value).is_some() => Holds::Truth,
+                value if !text_only && is_error(value) => Holds::Error,
+                _ => Holds::Words,
+            };
+            cell.text = text;
             sheet.rows = sheet.rows.max(edit.row + 1);
             sheet.cols = sheet.cols.max(edit.col + 1);
             touched.insert((i, edit.row, edit.col));
         }
-        formula::work_out(self, &formula::Stale::After(&touched));
-        for (i, row, col) in touched {
-            if let Some(cell) = self.sheets[i].cells.get_mut(&(row, col)) {
-                if cell.formula && cell.text.is_empty() && cell.raw.is_none() {
-                    cell.text = cell.input.clone();
-                }
-            }
-        }
+        formula::work_out(self, Some(&touched));
     }
 }
 
@@ -357,6 +429,12 @@ pub fn write(name: &str, bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String
 
 /// The same file with these changes made to it, one after another.
 pub fn change(name: &str, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, String> {
+    let ops = changes
+        .iter()
+        .filter(|change| matches!(change, Change::Op(_)));
+    if ops.count() > change::OP_LIMIT {
+        return Err("一次最多批量操作 50 项".into());
+    }
     match kind_of(name) {
         Some(Kind::Excel) => change::excel(bytes, changes),
         Some(Kind::Delimited(comma)) => {
@@ -364,24 +442,7 @@ pub fn change(name: &str, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, S
             if had_errors {
                 return Err("这份文件不能在这里编辑".into());
             }
-            let mut book = delimited(&text, comma);
-            let sheet = &mut book.sheets[0];
-            // Written back from what was read: a file cut short would lose the rest.
-            if sheet.cut {
-                return Err("表格太大，不能在这里改".into());
-            }
-            for change in changes {
-                match change {
-                    Change::Cell(edit) => {
-                        if edit.row >= MAX_ROW || edit.col >= MAX_COL {
-                            return Err("超出了表格的范围".into());
-                        }
-                        set_plain(sheet, edit.row, edit.col, &edit.value);
-                    }
-                    Change::Op(op) => change::plain(sheet, op)?,
-                }
-            }
-            let text = to_delimited(sheet, comma, text.contains("\r\n")).ok_or("文件最大 25 MB")?;
+            let text = csv::change(&text, comma, changes)?;
             Ok(encode(&text, encoding))
         }
         None => Err("不是表格文件".into()),
@@ -398,6 +459,7 @@ fn set_plain(sheet: &mut Sheet, row: u32, col: u32, value: &str) {
                 text: value.into(),
                 input: value.into(),
                 number: value.trim().parse::<f64>().is_ok(),
+                holds: Holds::Words,
                 ..Cell::default()
             },
         );
@@ -522,53 +584,20 @@ fn delimited(text: &str, comma: char) -> Book {
         ..Sheet::default()
     };
     let (mut row, mut col) = (0u32, 0u32);
-    let mut cell = String::new();
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    let put = |sheet: &mut Sheet, row: u32, col: u32, cell: &mut String| {
-        let value = std::mem::take(cell);
-        if !value.is_empty() && sheet.cells.len() < CELL_LIMIT {
-            set_plain(sheet, row, col, &value);
-        } else if !value.is_empty() {
-            sheet.cut = true;
-        }
-    };
-    let mut any = false;
-    while let Some(c) = chars.next() {
-        any = true;
-        if quoted {
-            if c != '"' {
-                cell.push(c);
-            } else if chars.peek() == Some(&'"') {
-                cell.push('"');
-                chars.next();
+    for field in csv::fields(text, comma) {
+        if !field.value.is_empty() {
+            if sheet.cells.len() < CELL_LIMIT {
+                set_plain(&mut sheet, row, col, &field.value);
             } else {
-                quoted = false;
+                sheet.cut = true;
             }
-        } else if c == '"' && cell.is_empty() {
-            quoted = true;
-        } else if c == comma {
-            put(&mut sheet, row, col, &mut cell);
-            col = col.saturating_add(1);
-        } else if c == '\n' || c == '\r' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            put(&mut sheet, row, col, &mut cell);
-            sheet.cols = sheet.cols.max(col.saturating_add(1));
-            sheet.fields.push(col.saturating_add(1));
+        }
+        col = col.saturating_add(1);
+        sheet.cols = sheet.cols.max(col);
+        if field.last {
             row = row.saturating_add(1);
             col = 0;
-            any = false;
-        } else {
-            cell.push(c);
         }
-    }
-    if any {
-        put(&mut sheet, row, col, &mut cell);
-        sheet.cols = sheet.cols.max(col.saturating_add(1));
-        sheet.fields.push(col.saturating_add(1));
-        row = row.saturating_add(1);
     }
     sheet.rows = row;
     Book {
@@ -576,47 +605,10 @@ fn delimited(text: &str, comma: char) -> Book {
         sheets: vec![sheet],
         styles: vec![Style::default()],
         date1904: false,
+        hidden: Vec::new(),
+        names: HashMap::new(),
+        as_shown: false,
     }
-}
-
-/// The sheet as CSV text; `None` past what a space file may hold (edits far out to the right or
-/// bottom would otherwise make an enormous file).
-fn to_delimited(sheet: &Sheet, comma: char, crlf: bool) -> Option<String> {
-    let rows = sheet
-        .cells
-        .keys()
-        .map(|&(r, _)| r + 1)
-        .max()
-        .unwrap_or(0)
-        .max(sheet.rows);
-    let mut out = String::new();
-    let mut cells = sheet.cells.iter().peekable();
-    for row in 0..rows {
-        let mut col = 0;
-        while let Some(((_, c), cell)) = cells.next_if(|((r, _), _)| *r == row) {
-            while col < *c {
-                out.push(comma);
-                col += 1;
-            }
-            let value = &cell.input;
-            if value.contains([comma, '"', '\n', '\r']) {
-                out.push('"');
-                out.push_str(&value.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(value);
-            }
-        }
-        while col + 1 < sheet.fields.get(row as usize).copied().unwrap_or(0) {
-            out.push(comma);
-            col += 1;
-        }
-        out.push_str(if crlf { "\r\n" } else { "\n" });
-        if out.len() > 25 * 1024 * 1024 {
-            return None;
-        }
-    }
-    Some(out)
 }
 
 // ---- Excel ----
@@ -933,7 +925,7 @@ fn excel_with_options(
 ) -> Result<Book, String> {
     let mut book = parsed(bytes, zip_limits, text_limit, lenient)?;
     // Files a program wrote often leave their formulas for Excel to work out.
-    formula::work_out(&mut book, &formula::Stale::Unsaid);
+    formula::work_out(&mut book, None);
     Ok(book)
 }
 
@@ -972,12 +964,19 @@ fn parsed(
     let mut total = 0usize;
     let mut letters = 0usize;
     let mut sheets = Vec::new();
-    for (name, part, hidden) in sheet_parts(&zip, lenient)? {
-        if hidden {
-            continue;
-        }
+    let mut unseen = Vec::new();
+    // The hidden sheets come last and out of a budget of their own: they never keep the others
+    // from being read. One that cannot be read counts as cut, and nothing is worked out.
+    let behind = Zip::open_with_limits(bytes, zip_limits.unwrap_or(ZipLimits::WORKBOOK))
+        .map_err(|e| e.to_string())?;
+    let mut parts = sheet_parts(&zip, lenient)?;
+    parts.sort_by_key(|(_, _, hidden)| *hidden);
+    for (name, part, hidden) in parts {
         // A chart sheet or a missing part reads as an empty sheet, so the tabs stay the workbook's.
-        let text = if lenient {
+        let text = if hidden {
+            let text = behind.read_string_lossy(&part, true).ok().flatten();
+            text.filter(|text| xml(text).is_ok()).unwrap_or_default()
+        } else if lenient {
             zip.read_string_lossy(&part, true)
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default()
@@ -996,7 +995,12 @@ fn parsed(
             ..Sheet::default()
         };
         if text.is_empty() {
-            sheets.push(sheet);
+            if hidden {
+                sheet.cut = true;
+                unseen.push(sheet);
+            } else {
+                sheets.push(sheet);
+            }
             continue;
         }
         let doc = xml(&text)?;
@@ -1041,6 +1045,7 @@ fn parsed(
                 }
             }
         }
+        sheet.col_styles = column_styles(root);
         if let Some(pane) = doc.descendants().find(|n| {
             n.tag_name().name() == "pane"
                 && matches!(attr(*n, "state"), Some("frozen" | "frozenSplit"))
@@ -1070,6 +1075,9 @@ fn parsed(
                 }
                 if flag(row, "hidden") {
                     sheet.hidden_rows.insert(r);
+                }
+                if let Some(style) = change::row_style(row) {
+                    sheet.row_styles.insert(r, style);
                 }
                 if let Some(height) = attr(row, "ht").and_then(|h| h.parse::<f32>().ok()) {
                     if flag(row, "customHeight") || (height * 4.0 / 3.0).round() != sheet.height {
@@ -1154,8 +1162,18 @@ fn parsed(
                         None
                     };
                     let raw = match attr(c, "t") {
-                        None | Some("n") => value.parse::<f64>().ok(),
+                        None | Some("n") => value.parse().ok().filter(|n: &f64| n.is_finite()),
                         _ => None,
+                    };
+                    let holds = match attr(c, "t") {
+                        Some("str") if kid(c, "v").is_some() => Holds::Words,
+                        Some("inlineStr") if kid(c, "is").is_some() => Holds::Words,
+                        _ if value.is_empty() && !locked && formula.is_none() => Holds::Nothing,
+                        Some("s") if !value.is_empty() => Holds::Words,
+                        Some("b") if matches!(value, "0" | "1") => Holds::Truth,
+                        Some("e") if !value.is_empty() => Holds::Error,
+                        _ if raw.is_some() => Holds::Number,
+                        _ => Holds::Unsaid,
                     };
                     let input_len = match &formula_text {
                         Some(f) => f.len().saturating_add(1),
@@ -1165,7 +1183,8 @@ fn parsed(
                         None if number => value.len(),
                         None => text.len(),
                     };
-                    if text.is_empty() && input_len == 0 && style == 0 && !locked {
+                    let nothing = holds == Holds::Nothing && input_len == 0;
+                    if text.is_empty() && nothing && style == 0 && !locked {
                         continue;
                     }
                     // One shared string can stand in a great many cells, so the text is counted
@@ -1209,6 +1228,7 @@ fn parsed(
                             raw,
                             formula,
                             locked,
+                            holds,
                         },
                     );
                 }
@@ -1230,6 +1250,7 @@ fn parsed(
                                 sheet.cols = sheet.cols.max(c.saturating_add(1));
                                 e.insert(Cell {
                                     locked: true,
+                                    holds: Holds::Unsaid,
                                     ..Cell::default()
                                 });
                             }
@@ -1256,7 +1277,11 @@ fn parsed(
                 }
             }
         }
-        sheets.push(sheet);
+        if hidden {
+            unseen.push(sheet);
+        } else {
+            sheets.push(sheet);
+        }
     }
     if sheets.is_empty() {
         return Err("表格里没有工作表".into());
@@ -1266,7 +1291,81 @@ fn parsed(
         sheets,
         styles,
         date1904,
+        hidden: unseen,
+        names: names(&behind),
+        as_shown: behind.text("xl/workbook.xml").is_some_and(|text| {
+            xml(&text).is_ok_and(|doc| {
+                let calc = kid(doc.root_element(), "calcPr");
+                calc.is_some_and(|calc| matches!(attr(calc, "fullPrecision"), Some("0" | "false")))
+            })
+        }),
     })
+}
+
+/// The parts another part's relationships point at.
+fn rel_targets(zip: &Zip, part: &str) -> Vec<String> {
+    let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let rels = zip.text(&format!("{folder}/_rels/{file}.rels"));
+    let mut targets: Vec<String> = rels
+        .map(|rels| parse_rels(&rels, folder).into_values().collect())
+        .unwrap_or_default();
+    targets.sort();
+    targets
+}
+
+/// What each defined name and table stands for, by its name in lower case. A name several sheets
+/// have, each its own, stands for all of them.
+fn names(zip: &Zip) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut add = |name: &str, words: &str| {
+        let all = out.entry(name.to_lowercase()).or_default();
+        if !all.is_empty() {
+            all.push(',');
+        }
+        all.push_str(words);
+    };
+    if let Some(text) = zip.text("xl/workbook.xml") {
+        if let Ok(doc) = xml(&text) {
+            for node in doc.descendants() {
+                if node.tag_name().name() == "definedName" {
+                    if let Some(name) = attr(node, "name") {
+                        add(name, node.text().unwrap_or_default());
+                    }
+                }
+            }
+        }
+    }
+    for (sheet, part, _) in sheet_parts(zip, false).unwrap_or_default() {
+        for target in rel_targets(zip, &part) {
+            let Some(text) = zip.text(&target).filter(|_| target.contains("/tables/")) else {
+                continue;
+            };
+            let Ok(doc) = xml(&text) else { continue };
+            let table = doc.root_element();
+            let Some((from, to)) = attr(table, "ref").and_then(|r| r.split_once(':')) else {
+                continue;
+            };
+            if let (Some((r0, c0)), Some((r1, c1))) = (cell_ref(from), cell_ref(to)) {
+                let words = format!(
+                    "'{}'!${}${}:${}${}",
+                    sheet.replace('\'', "''"),
+                    column_name(c0),
+                    r0 + 1,
+                    column_name(c1),
+                    r1 + 1
+                );
+                // The two are the same but for tables with odd letters in their names.
+                let (name, other) = (attr(table, "displayName"), attr(table, "name"));
+                if let Some(name) = name {
+                    add(name, &words);
+                }
+                if let Some(other) = other.filter(|other| Some(*other) != name) {
+                    add(other, &words);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What an edit puts in a cell of the file.
@@ -1308,6 +1407,7 @@ fn worded(text: &str) -> Cow<'_, str> {
     let reads = text.starts_with('\'')
         || (text.len() > 1 && text.starts_with('='))
         || truth(text).is_some()
+        || is_error(text)
         || number_of(text).is_some();
     if reads {
         Cow::Owned(format!("'{text}"))
@@ -1322,6 +1422,14 @@ fn truth(text: &str) -> Option<bool> {
         "FALSE" => Some(false),
         _ => None,
     }
+}
+
+/// The errors someone can type, and Excel then has as errors.
+fn is_error(text: &str) -> bool {
+    matches!(
+        text,
+        "#N/A" | "#VALUE!" | "#REF!" | "#DIV/0!" | "#NUM!" | "#NAME?" | "#NULL!"
+    )
 }
 
 /// How a sheet's XML is written: its elements' prefix (`x:` when the file names the
@@ -1359,6 +1467,11 @@ impl Writing {
                 let on = u8::from(on);
                 return Some(format!(
                     "<{p}c r=\"{r}\"{s} t=\"b\"><{p}v>{on}</{p}v></{p}c>"
+                ));
+            }
+            if is_error(value) {
+                return Some(format!(
+                    "<{p}c r=\"{r}\"{s} t=\"e\"><{p}v>{value}</{p}v></{p}c>"
                 ));
             }
         }

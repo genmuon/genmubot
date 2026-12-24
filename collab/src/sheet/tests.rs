@@ -1161,3 +1161,588 @@ fn csv_handles_mid_field_quotes_and_refuses_lossy_overwrite() {
 
     assert_eq!(escape("a\u{FFFE}b\u{FFFF}c"), "abc");
 }
+
+/// A workbook of these sheets, each its name (`Hidden` is one) and what its XML holds, with more
+/// after the workbook's list of sheets and more parts.
+fn sheets(all: &[(&str, &str)], rest: &str, more: &[(&str, &str)]) -> Vec<u8> {
+    let (mut list, mut rels) = (String::new(), String::new());
+    let mut parts = Vec::new();
+    for (i, (name, inside)) in all.iter().enumerate() {
+        let n = i + 1;
+        let state = if *name == "Hidden" {
+            " state=\"hidden\""
+        } else {
+            ""
+        };
+        list += &format!("<sheet name=\"{name}\" sheetId=\"{n}\"{state} r:id=\"rId{n}\"/>");
+        rels +=
+            &format!("<Relationship Id=\"rId{n}\" Type=\"x\" Target=\"worksheets/sheet{n}.xml\"/>");
+        parts.push((
+            format!("xl/worksheets/sheet{n}.xml"),
+            format!("<worksheet {NS}>{inside}</worksheet>"),
+        ));
+    }
+    let xf = |id: u32| format!("<xf numFmtId=\"{id}\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>");
+    parts.extend([
+        (
+            "xl/workbook.xml".into(),
+            format!("<workbook {NS}><sheets>{list}</sheets>{rest}</workbook>"),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels".into(),
+            format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>"),
+        ),
+        // Style 1 is Text, 2 a date.
+        (
+            "xl/styles.xml".into(),
+            format!("<styleSheet {NS}><fonts><font/></fonts><fills><fill/></fills><cellXfs>{}{}{}</cellXfs></styleSheet>", xf(0), xf(49), xf(14)),
+        ),
+    ]);
+    parts.extend(more.iter().map(|(a, b)| (a.to_string(), b.to_string())));
+    let parts: Vec<(&str, &str)> = parts.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+    stored(&parts)
+}
+
+/// Rows of cells given as `A1 t="str"` and what is inside.
+fn data(cells: &[(&str, &str)]) -> String {
+    let mut rows: BTreeMap<u32, String> = BTreeMap::new();
+    for (head, inside) in cells {
+        let (at, rest) = head.split_once(' ').unwrap_or((head, ""));
+        let row = cell_ref(at).unwrap().0;
+        *rows.entry(row).or_default() += &format!("<c r=\"{at}\" {rest}>{inside}</c>");
+    }
+    let rows: String = rows
+        .iter()
+        .map(|(r, cells)| format!("<row r=\"{}\">{cells}</row>", r + 1))
+        .collect();
+    format!("<sheetData>{rows}</sheetData>")
+}
+
+fn part(bytes: &[u8], name: &str) -> String {
+    Zip::open(bytes).unwrap().text(name).unwrap()
+}
+
+/// What sheet `n` of the file has for a cell: its `t` and its value, `None` without one.
+fn kept(bytes: &[u8], n: usize, at: &str) -> Option<(String, String)> {
+    let text = part(bytes, &format!("xl/worksheets/sheet{n}.xml"));
+    let doc = xml(&text).unwrap();
+    let cell = doc
+        .descendants()
+        .find(|c| c.tag_name().name() == "c" && attr(*c, "r") == Some(at))?;
+    let value = kid(cell, "v")?.text().unwrap_or_default().to_owned();
+    Some((attr(cell, "t").unwrap_or("n").to_owned(), value))
+}
+
+fn typed(sheet: &str, at: &str, value: &str) -> Change {
+    let mut edit = edit(at, value);
+    edit.sheet = sheet.into();
+    Change::Cell(edit)
+}
+
+fn moving(sheet: &str, rows: bool, at: u32, count: u32, insert: bool) -> [Change; 1] {
+    let sheet = sheet.to_owned();
+    op(if insert {
+        Op::Insert {
+            sheet,
+            rows,
+            at,
+            count,
+        }
+    } else {
+        Op::Remove {
+            sheet,
+            rows,
+            at,
+            count,
+        }
+    })
+}
+
+#[test]
+fn a_formula_nested_deep_or_long_does_not_run_out_of_stack() {
+    let run = || {
+        let deep =
+            |open: &str, close: &str, n: usize| format!("={}1{}", open.repeat(n), close.repeat(n));
+        let long = [
+            deep("+", "", 8_000),
+            deep("-", "", 8_000),
+            deep("", "+1", 4_000),
+            deep("", "%", 8_000),
+            deep("(", ")", 4_000),
+            deep("ABS(", ")", 1_600),
+            deep("1^-", "", 2_000),
+            // As deep as is still worked out, with a long run at the bottom.
+            format!(
+                "={}1{}{}",
+                "ABS(".repeat(60),
+                "+1".repeat(150),
+                ")".repeat(60)
+            ),
+        ];
+        let mut book = read("x.xlsx", &sheets(&[("S", "<sheetData/>")], "", &[])).unwrap();
+        let edits = long.iter().enumerate().map(|(i, formula)| {
+            let mut edit = edit(&format!("A{}", i + 1), formula);
+            edit.sheet = "S".into();
+            edit
+        });
+        book.apply(&edits.collect::<Vec<_>>());
+        for (i, formula) in long.iter().enumerate() {
+            let wanted = if i == 7 { "151" } else { formula };
+            let shown = text(&book.sheets[0], &format!("A{}", i + 1));
+            assert!(shown == wanted, "{i}: {}", &shown[..shown.len().min(40)]);
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn a_result_is_excels_or_there_is_none() {
+    let given = [
+        ("A1", "<v>123456789012</v>"),
+        ("A2 s=\"2\"", "<v>45292</v>"),
+        ("A3 s=\"2\"", "<v>45323</v>"),
+        ("A4 s=\"1\"", ""),
+        ("A5 t=\"str\"", "<v>x</v>"),
+        ("A6 t=\"b\"", "<v>1</v>"),
+        ("A7", "<v>6</v>"),
+        ("A8 t=\"str\"", "<v>TBD</v>"),
+        ("B4", "<v>1</v>"),
+        ("B5", "<v>2</v>"),
+    ];
+    // `None`: this module cannot be sure, so the file says nothing.
+    let cases: &[(&str, Option<(&str, &str)>)] = &[
+        ("A1&amp;\"\"", Some(("str", "123456789012"))),
+        ("LEFT(A1,8)", Some(("str", "12345678"))),
+        ("LEN(A1)", Some(("n", "12"))),
+        ("ROUND(20241231235959,0)", Some(("n", "20241231235959"))),
+        ("ROUND(1234567890123.45,2)", Some(("n", "1234567890123.45"))),
+        ("ROUND(1.005,2)", Some(("n", "1.01"))),
+        ("INT(1/3*3)", Some(("n", "1"))),
+        ("1/3*3=1", Some(("b", "1"))),
+        ("COUNTIF(A2:A3,\"&gt;=2024-01-01\")", None),
+        ("\"2024-01-15\"+1", None),
+        ("\"$5\"+1", None),
+        ("\"abc\"+1", Some(("e", "#VALUE!"))),
+        ("MONTH(D9)", Some(("n", "1"))),
+        ("YEAR(D9)", Some(("n", "1900"))),
+        ("TEXT(A8,\"yyyy-mm-dd\")", Some(("str", "TBD"))),
+        ("TEXT(A2,\"yyyy-mm-dd\")", Some(("str", "2024-01-01"))),
+        ("AND(A5:A6)", Some(("b", "1"))),
+        ("OR(A5:A6)", Some(("b", "1"))),
+        ("VLOOKUP(D9,A4:B5,2,FALSE)", Some(("e", "#N/A"))),
+        ("\"#\"&amp;A7", Some(("str", "#6"))),
+        ("\"TR\"&amp;\"UE\"", Some(("str", "TRUE"))),
+        ("A7=6", Some(("b", "1"))),
+        ("REPT(\"a\",3)", None),
+        ("SUM(REPT(\"a\",3),1)", None),
+        ("1234567890123456789", None),
+        ("A10", Some(("n", "0"))),
+    ];
+    let mut cells = given.to_vec();
+    let formulas: Vec<(String, String)> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (formula, _))| (format!("F{}", i + 1), format!("<f>{formula}</f><v>7</v>")))
+        .collect();
+    cells.extend(formulas.iter().map(|(at, f)| (&at[..], &f[..])));
+    // Each reads every cell typed over, so that all are worked out again.
+    let book = sheets(&[("S", &data(&cells))], "", &[]);
+    for (i, (formula, wanted)) in cases.iter().enumerate() {
+        let at = format!("F{}", i + 1);
+        let formula = formula.replace("&amp;", "&").replace("&gt;", ">");
+        let saved = change("x.xlsx", &book, &[typed("S", &at, &format!("={formula}"))]).unwrap();
+        let wanted = wanted.map(|(kind, value)| (kind.to_owned(), value.to_owned()));
+        assert_eq!(kept(&saved, 1, &at), wanted, "{formula}");
+        // The rest reads nothing of it, and keeps what Excel said.
+        let other = format!("F{}", (i + 1) % cases.len() + 1);
+        assert_eq!(kept(&saved, 1, &other), Some(("n".into(), "7".into())));
+    }
+    // A Mac workbook counts its dates another way.
+    let old = Zip::open(&book).unwrap().rewrite(&[(
+        "xl/workbook.xml".into(),
+        Some(
+            part(&book, "xl/workbook.xml")
+                .replace("<sheets>", "<workbookPr date1904=\"1\"/><sheets>")
+                .into_bytes(),
+        ),
+    )]);
+    let saved = typed("S", "F1", "=TEXT(A2,\"yyyy\")");
+    let saved = change("x.xlsx", &old, &[saved]).unwrap();
+    assert_eq!(kept(&saved, 1, "F1"), None);
+}
+
+#[test]
+fn only_what_a_change_reaches_is_worked_out_again() {
+    let first = data(&[
+        ("A1", "<v>45000</v>"),
+        ("B1", "<f>EOMONTH(A1,0)</f><v>45016</v>"),
+        ("C1", "<f>B1-A1</f><v>16</v>"),
+        ("D1", "<f>Hidden!A1+A1</f><v>135000</v>"),
+        ("E1", "<f>Total*2</f><v>90000</v>"),
+        ("F1", "<f>TODAY()-A9</f><v>5</v>"),
+        ("G1", "<f>F1+A1</f><v>45005</v>"),
+        ("H1", "<f>INDIRECT(\"A1\")</f><v>45000</v>"),
+        ("I1 t=\"str\"", "<f>A9&amp;\"!\"</f><v>Excel's</v>"),
+        ("J1", "<f>SUM(Sales[Sum])</f><v>45000</v>"),
+        ("K1", "<f>EOMONTH(A9,0)</f><v>31</v>"),
+        ("L1", "<f>K1+1</f><v>32</v>"),
+        ("M1", "<f>SUM(C1:D1)</f><v>135016</v>"),
+        ("N1", "<f t=\"array\" ref=\"N1:N2\">A1:A2*2</f><v>90000</v>"),
+        ("N2", "<v>0</v>"),
+        ("O1", "<f>N2+1</f><v>1</v>"),
+    ]);
+    let hidden = data(&[("A1", "<f>S!A1*2</f><v>90000</v>")]);
+    let table = format!("<table {NS} id=\"1\" name=\"Sales\" displayName=\"Sales\" ref=\"A1:A2\" headerRowCount=\"0\"/>");
+    let book = sheets(
+        &[("S", &first), ("Hidden", &hidden)],
+        "<definedNames><definedName name=\"Total\">S!$A$1</definedName></definedNames>",
+        &[
+            ("xl/tables/table1.xml", &table),
+            ("xl/worksheets/_rels/sheet1.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"x\" Target=\"../tables/table1.xml\"/></Relationships>"),
+        ],
+    );
+    let number = |bytes: &[u8], n, at: &str| kept(bytes, n, at).map(|(_, value)| value);
+    let mut saved = change("x.xlsx", &book, &[typed("S", "A1", "45001")]).unwrap();
+    for again in [false, true] {
+        assert_eq!(number(&saved, 2, "A1").as_deref(), Some("90002"));
+        assert_eq!(number(&saved, 1, "D1").as_deref(), Some("135003"));
+        // What this module does not work out has no result now, nor has anything it feeds.
+        for at in ["B1", "C1", "E1", "G1", "H1", "J1", "M1", "N1", "N2", "O1"] {
+            assert_eq!(number(&saved, 1, at), None, "{at}");
+        }
+        for (at, value) in [("F1", "5"), ("I1", "Excel's"), ("K1", "31"), ("L1", "32")] {
+            assert_eq!(number(&saved, 1, at).as_deref(), Some(value), "{at}");
+        }
+        assert_eq!(number(&saved, 1, "A1").as_deref(), Some("45001"));
+        if !again {
+            // The next save still knows.
+            saved = change("x.xlsx", &saved, &[typed("S", "P1", "=C1")]).unwrap();
+        }
+    }
+    assert_eq!(number(&saved, 1, "P1"), None);
+    assert_eq!(
+        text(&read("x.xlsx", &saved).unwrap().sheets[0], "C1"),
+        "=B1-A1"
+    );
+    let saved = change("x.xlsx", &saved, &[typed("S", "B1", "45016")]).unwrap();
+    assert_eq!(number(&saved, 1, "C1").as_deref(), Some("15"));
+
+    // Of a workbook read in part nothing is worked out, and what a change reaches says nothing.
+    let cells = data(&[
+        ("A1", "<v>1</v>"),
+        ("B1", "<f>A1+1</f><v>2</v>"),
+        ("C1", "<f>A9+1</f><v>1</v>"),
+    ]);
+    let lost = sheets(&[("S", &cells), ("Hidden", "")], "", &[]);
+    let lost = Zip::open(&lost)
+        .unwrap()
+        .rewrite(&[("xl/worksheets/sheet2.xml".into(), None)]);
+    let saved = change("x.xlsx", &lost, &[typed("S", "A1", "5")]).unwrap();
+    assert_eq!(number(&saved, 1, "B1"), None);
+    assert_eq!(number(&saved, 1, "C1").as_deref(), Some("1"));
+    let two = [
+        ("A1 t=\"str\"", "<f>\"a\"&amp;1</f>"),
+        ("A2 t=\"inlineStr\"", "<is><t>a long text</t></is>"),
+    ];
+    let two = sheets(&[("S", &data(&two))], "", &[]);
+    let shown = |limit| {
+        let book = excel_with_options(&two, None, limit, true).unwrap();
+        text(&book.sheets[0], "A1")
+    };
+    assert_eq!((shown(1_000), shown(12)), ("a1".into(), "=\"a\"&1".into()));
+}
+
+#[test]
+fn a_file_too_large_to_work_out_keeps_no_total_that_may_be_old() {
+    let totals = |n: u32| {
+        let rows: String = (1..=n)
+            .map(|r| {
+                format!("<row r=\"{r}\"><c r=\"A{r}\"><v>1</v></c><c r=\"B{r}\"><f>SUM(A$1:A{r})</f><v>{r}</v></c></row>")
+            })
+            .collect();
+        let book = sheets(&[("S", &format!("<sheetData>{rows}</sheetData>"))], "", &[]);
+        let saved = change("x.xlsx", &book, &[typed("S", "A1", "2")]).unwrap();
+        let text = part(&saved, "xl/worksheets/sheet1.xml");
+        let doc = xml(&text).unwrap();
+        let values: Vec<Option<String>> = doc
+            .descendants()
+            .filter(|c| kid(*c, "f").is_some())
+            .map(|c| Some(kid(c, "v")?.text()?.to_owned()))
+            .collect();
+        values
+    };
+    let new: Vec<_> = (1..=1_000).map(|n| Some((n + 1).to_string())).collect();
+    assert_eq!(totals(1_000), new);
+    assert_eq!(totals(5_000), vec![None; 5_000]);
+}
+
+#[test]
+fn rows_taken_out_elsewhere_leave_what_excel_worked_out() {
+    let cells = data(&[
+        ("A1", "<v>1</v>"),
+        ("A2", "<v>2</v>"),
+        ("A3", "<v>3</v>"),
+        ("B1", "<f>SUM(A1:A3)</f><v>6</v>"),
+        ("C1", "<f>EOMONTH(A1,0)</f><v>31</v>"),
+        ("D1", "<f>STDEV(A1:A3)</f><v>1</v>"),
+        ("E1", "<f>MAX(All)</f><v>3</v>"),
+        ("F1", "<f>B1+D1</f><v>7</v>"),
+        ("A9", "<v>9</v>"),
+    ]);
+    // The first of these does not move with the rows below it, the ones sharing its formula do.
+    let other = data(&[
+        (
+            "A1",
+            "<f t=\"shared\" ref=\"A1:A3\" si=\"0\">S!A1*2</f><v>2</v>",
+        ),
+        ("A2", "<f t=\"shared\" si=\"0\"/><v>4</v>"),
+        ("A3", "<f t=\"shared\" si=\"0\"/><v>6</v>"),
+    ]);
+    let names = "<definedNames><definedName name=\"All\">S!$A$1:$A$3</definedName></definedNames>";
+    let book = sheets(&[("S", &cells), ("T", &other)], names, &[]);
+    let values = |bytes: &[u8]| {
+        ["B1", "C1", "D1", "E1", "F1"].map(|at| kept(bytes, 1, at).map(|(_, value)| value))
+    };
+    let far = change("x.xlsx", &book, &moving("S", true, 8, 1, false)).unwrap();
+    assert_eq!(values(&far), values(&book));
+    // Through the block they read, one is worked out and what cannot be says nothing.
+    let near = change("x.xlsx", &book, &moving("S", true, 1, 1, false)).unwrap();
+    let some = |value: &str| Some(value.to_owned());
+    assert_eq!(values(&near), [some("4"), some("31"), None, None, None]);
+    let more = change("x.xlsx", &book, &moving("S", true, 1, 2, true)).unwrap();
+    let doc = read("x.xlsx", &more).unwrap();
+    let follows: Vec<_> = (0..3).map(|r| &doc.sheets[1].cells[&(r, 0)]).collect();
+    assert_eq!(
+        follows.iter().map(|c| &c.input[..]).collect::<Vec<_>>(),
+        ["=S!A1*2", "=S!A4*2", "=S!A5*2"]
+    );
+    assert_eq!(kept(&more, 2, "A3"), Some(("n".into(), "6".into())));
+}
+
+#[test]
+fn rules_and_page_breaks_follow_the_rows_and_what_cannot_is_refused() {
+    let rules = "<conditionalFormatting sqref=\"A2:C10\"><cfRule type=\"expression\" priority=\"1\"><formula>A2&gt;$B2+$D$2</formula></cfRule></conditionalFormatting><conditionalFormatting sqref=\"E2:E10 F5:F9\"><cfRule type=\"expression\" priority=\"2\"><formula>$B$20&gt;5</formula></cfRule></conditionalFormatting><dataValidations count=\"1\"><dataValidation type=\"custom\" sqref=\"C2:C10\"><formula1>$B2&gt;0</formula1></dataValidation></dataValidations><rowBreaks count=\"3\" manualBreakCount=\"2\"><brk id=\"1\" max=\"16383\" man=\"1\"/><brk id=\"5\" max=\"16383\" man=\"1\"/><brk id=\"7\" max=\"16383\"/></rowBreaks><colBreaks count=\"1\" manualBreakCount=\"1\"><brk id=\"4\" man=\"1\"/></colBreaks>";
+    let sheet = |rules: &str| format!("{}{rules}", data(&[("A1", "<v>1</v>"), ("A9", "<v>1</v>")]));
+    let book = sheets(&[("S", &sheet(rules))], "", &[]);
+    let after = |rows, at, insert| {
+        let saved = change("x.xlsx", &book, &moving("S", rows, at, 1, insert)).unwrap();
+        part(&saved, "xl/worksheets/sheet1.xml")
+    };
+    let has = |text: &str, all: &[&str]| {
+        for one in all {
+            assert!(text.contains(one), "{one} in {text}");
+        }
+    };
+    has(
+        &after(true, 1, false),
+        &[
+            "sqref=\"A2:C9\"",
+            // `$D$2` itself is gone; what is relative to the block's corner is not.
+            "<formula>A2&gt;$B2+#REF!</formula>",
+            "<formula>$B$19&gt;5</formula>",
+            "<formula1>$B2&gt;0</formula1>",
+            "<rowBreaks count=\"2\" manualBreakCount=\"1\"><brk id=\"4\" max=\"16383\" man=\"1\"/><brk id=\"6\"",
+        ],
+    );
+    has(
+        &after(false, 0, false),
+        &[
+            "<formula>A2&gt;$A2+$C$2</formula>",
+            "<brk id=\"3\" man=\"1\"/>",
+        ],
+    );
+    has(
+        &after(true, 5, true),
+        &[
+            "<brk id=\"1\"",
+            "<brk id=\"6\"",
+            "<brk id=\"8\"",
+            "sqref=\"A2:C11\"",
+        ],
+    );
+
+    let refused = |book: &[u8], op: &[Change]| {
+        let why = change("x.xlsx", book, op).unwrap_err();
+        assert!(why.starts_with("批注、透视表、表单控件"), "{why}");
+    };
+    // Which corner a formula is written for matters here, and is not sure.
+    let two = "<conditionalFormatting sqref=\"C2 A5:A9\"><cfRule type=\"expression\" priority=\"1\"><formula>B2&gt;5</formula></cfRule></conditionalFormatting>";
+    let two = sheets(&[("S", &sheet(two))], "", &[]);
+    refused(&two, &moving("S", true, 1, 1, false));
+    // A pivot table and a check box on other sheets read this one.
+    let source = format!("<pivotCacheDefinition {NS}><cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:B8\" sheet=\"S\"/></cacheSource></pivotCacheDefinition>");
+    let control = format!("<formControlPr {NS} objectType=\"CheckBox\" fmlaLink=\"S!$B$8\"/>");
+    for (name, text) in [
+        ("xl/pivotCache/pivotCacheDefinition1.xml", &source),
+        ("xl/ctrlProps/ctrlProp1.xml", &control),
+    ] {
+        let more = [(name, &text[..])];
+        let book = sheets(&[("S", &sheet("")), ("T", &sheet(""))], "", &more);
+        refused(&book, &moving("S", true, 1, 1, true));
+        change("x.xlsx", &book, &moving("S", true, 8, 1, true)).unwrap();
+        change("x.xlsx", &book, &moving("T", true, 1, 1, true)).unwrap();
+    }
+}
+
+#[test]
+fn a_column_keeps_its_style_through_a_width_and_gives_it_to_new_cells() {
+    let cells = format!(
+        "<cols><col min=\"1\" max=\"3\" width=\"9\" style=\"1\" outlineLevel=\"1\"/></cols>{}",
+        data(&[("A1 s=\"1\"", "<v>1</v>")])
+    );
+    let book = sheets(&[("S", &cells)], "", &[]);
+    let wide = Op::Width {
+        sheet: "S".into(),
+        from: 1,
+        to: 4,
+        width: 120.0,
+    };
+    let saved = change("x.xlsx", &book, &op(wide)).unwrap();
+    let text = part(&saved, "xl/worksheets/sheet1.xml");
+    assert!(
+        text.contains("<col min=\"1\" max=\"1\" width=\"9\" style=\"1\" outlineLevel=\"1\"/><col min=\"2\" max=\"3\" style=\"1\" outlineLevel=\"1\" width=\"16.43\" customWidth=\"1\"/><col min=\"4\" max=\"5\" width=\"16.43\" customWidth=\"1\"/>"),
+        "{text}"
+    );
+
+    let bold = Op::Look {
+        sheet: "S".into(),
+        block: (4, 1, 4, 1),
+        look: Look {
+            bold: Some(true),
+            ..Look::default()
+        },
+    };
+    let id = "110101199003071234";
+    let changes = [
+        Change::Op(bold.clone()),
+        typed("S", "B5", id),
+        typed("S", "C7", id),
+    ];
+    let saved = change("x.xlsx", &book, &changes).unwrap();
+    let mut here = read("x.xlsx", &book).unwrap();
+    here.restyle(
+        0,
+        (4, 1, 4, 1),
+        &Look {
+            bold: Some(true),
+            ..Look::default()
+        },
+    );
+    here.apply(
+        &[typed("S", "B5", id), typed("S", "C7", id)].map(|change| match change {
+            Change::Cell(edit) => edit,
+            Change::Op(_) => unreachable!(),
+        }),
+    );
+    let saved = read("x.xlsx", &saved).unwrap();
+    for book in [&saved, &here] {
+        for at in [(4, 1), (6, 2)] {
+            let cell = &book.sheets[0].cells[&at];
+            assert_eq!(cell.text, id);
+            assert_eq!(book.styles[cell.style].format, "@");
+            assert_eq!(book.styles[cell.style].bold, at == (4, 1));
+        }
+    }
+}
+
+#[test]
+fn a_small_file_does_not_take_long() {
+    let start = std::time::Instant::now();
+    let mut cells = vec![
+        ("A1".to_owned(), "<v>1</v>".to_owned()),
+        ("A1048576 s=\"1\"".to_owned(), String::new()),
+        ("C1".to_owned(), "<v>12345678</v>".to_owned()),
+        (
+            "D1 t=\"str\"".to_owned(),
+            format!("<v>{}</v>", "a".repeat(2_000)),
+        ),
+    ];
+    for i in 1..=1_000 {
+        cells.push((
+            format!("B{i}"),
+            "<f>SUMIF(A:A,\"&gt;0\",A:A)</f><v>1</v>".to_owned(),
+        ));
+    }
+    for i in 2..=16 {
+        cells.push((format!("C{i}"), format!("<f>C{0}&amp;C{0}</f>", i - 1)));
+    }
+    let stars = format!("MATCH(\"{}b\",D1:D1,0)", "*a".repeat(8));
+    cells.push(("E1".into(), format!("<f>{stars}+A1*0</f><v>1</v>")));
+    let cells: Vec<(&str, &str)> = cells.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+    let book = sheets(&[("S", &data(&cells))], "", &[]);
+    let saved = change("x.xlsx", &book, &[typed("S", "A1", "5")]).unwrap();
+    assert_eq!(kept(&saved, 1, "B1000"), Some(("n".into(), "5".into())));
+    assert_eq!(kept(&saved, 1, "E1"), Some(("e".into(), "#N/A".into())));
+    // The most a cell holds is 32,767 characters.
+    assert_eq!(kept(&saved, 1, "C12").map(|v| v.1.len()), Some(16_384));
+    assert_eq!(kept(&saved, 1, "C13"), None);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
+
+    let look = Op::Look {
+        sheet: "S".into(),
+        block: (0, 0, 0, 0),
+        look: Look::default(),
+    };
+    let many = vec![Change::Op(look); 51];
+    let why = change("x.xlsx", &book, &many).unwrap_err();
+    assert_eq!(why, "一次最多批量操作 50 项");
+    // A row of styles many times over is more than a sheet holds.
+    let row: String = (0..200)
+        .map(|c| format!("<c r=\"{}1\" s=\"1\"/>", column_name(c)))
+        .collect();
+    let wide = format!("<sheetData><row r=\"1\">{row}</row></sheetData>");
+    let wide = sheets(&[("S", &wide)], "", &[]);
+    assert!(change("x.xlsx", &wide, &moving("S", true, 1, 10_000, true)).is_err());
+}
+
+#[test]
+fn a_csv_edit_changes_that_field_and_no_other_byte() {
+    let edited = |text: &str, changes: &[Change]| {
+        String::from_utf8(change("a.csv", text.as_bytes(), changes).unwrap()).unwrap()
+    };
+    let one = |text: &str, at: &str, value: &str| edited(text, &[typed("", at, value)]);
+    // Quotes it needs and quotes it does not, a line for another separator, line ends of every
+    // kind, and none at the end.
+    let messy = "\"Smith, John\",42\r\n\"Smith; John\";42\n\"a\", b \n\"x \"\"y\"\"\",\rlast,\"1\"";
+    assert_eq!(one(messy, "B1", "43"), messy.replace("\",42", "\",43"));
+    assert_eq!(one(messy, "B3", "c,d"), messy.replace(" b ", "\"c,d\""));
+    assert_eq!(one(messy, "C5", "z"), format!("{messy},z"));
+    assert_eq!(one(messy, "A7", "z"), format!("{messy}\r\n\r\nz"));
+    assert_eq!(one(messy, "Z99", ""), messy);
+    assert_eq!(one("a\rb\r", "B3", "c"), "a\rb\r,c\r");
+    assert_eq!(one("", "A1", "c"), "c\n");
+    assert_eq!(one("a,\"b", "C1", "c"), "a,\"b\",c");
+    let cut = moving("", true, 2, 1, false);
+    assert_eq!(edited(messy, &cut), messy.replace("\"a\", b \n", ""));
+    let wider = moving("", false, 1, 1, true);
+    let wide =
+        "\"Smith, John\",,42\r\n\"Smith; John\";42\n\"a\",, b \n\"x \"\"y\"\"\",,\rlast,,\"1\"";
+    assert_eq!(edited(messy, &wider), wide);
+}
+
+#[test]
+fn typing_back_what_a_cell_said_gives_it_back() {
+    let cells = data(&[
+        ("A1 s=\"2\"", "<v>45000.75</v>"),
+        ("A2 t=\"e\"", "<v>#N/A</v>"),
+        ("A3 t=\"str\"", "<v>#N/A</v>"),
+        ("A4 t=\"b\"", "<v>1</v>"),
+        ("A5 t=\"str\"", "<v>TRUE</v>"),
+    ]);
+    let book = sheets(&[("S", &cells)], "", &[]);
+    let sheet = &read("x.xlsx", &book).unwrap().sheets[0];
+    let back: Vec<Change> = (1..=5)
+        .map(|r| typed("S", &format!("A{r}"), &sheet.cells[&(r - 1, 0)].input))
+        .collect();
+    let saved = change("x.xlsx", &book, &back).unwrap();
+    for at in ["A1", "A2", "A4"] {
+        assert_eq!(kept(&saved, 1, at), kept(&book, 1, at), "{at}");
+    }
+    let again = &read("x.xlsx", &saved).unwrap().sheets[0];
+    for at in ["A3", "A5"] {
+        assert_eq!(kept(&saved, 1, at), None, "a text is kept as one");
+        assert_eq!(text(again, at), text(sheet, at));
+    }
+}

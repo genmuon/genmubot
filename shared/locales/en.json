@@ -4379,7 +4379,7 @@
     "这个地址返回了 {0}": "This URL returned {0}",
     "这个地址返回的不是模型列表": "This URL didn't return a model list",
     "这个工作表不能改": "This sheet can't be edited",
-    "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列": "This sheet has comments, a pivot table or a filter. Add or delete rows and columns in Excel",
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列": "Comments, a pivot table, form controls, conditional formatting or a filter use these cells. Add or delete rows and columns in Excel",
     "这个应用没有专属挂件。": "This app has no widget of its own.",
     "这个挂件刚被改过，重新看一下再允许": "This widget just changed. Look it over again before allowing it",
     "这个操作不能修改": "This action can't be edited",

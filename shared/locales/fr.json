@@ -4379,7 +4379,7 @@
     "这个地址返回了 {0}": "Cette URL a renvoyé {0}",
     "这个地址返回的不是模型列表": "Cette URL n’a pas renvoyé de liste de modèles",
     "这个工作表不能改": "Cette feuille de calcul ne peut pas être modifiée",
-    "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列": "Cette feuille contient des commentaires, un tableau croisé ou un filtre. Ajoutez ou supprimez les lignes et colonnes dans Excel",
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列": "Des commentaires, un tableau croisé, des contrôles de formulaire, une mise en forme conditionnelle ou un filtre utilisent ces cellules. Ajoutez ou supprimez les lignes et colonnes dans Excel",
     "这个应用没有专属挂件。": "Cette app n’a pas de widget propre.",
     "这个挂件刚被改过，重新看一下再允许": "Ce widget vient d’être modifié. Examinez-le à nouveau avant d’autoriser",
     "这个操作不能修改": "Cette action ne peut pas être modifiée",
