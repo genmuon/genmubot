@@ -272,15 +272,27 @@ fn cache_context_windows(windows: &HashMap<String, u64>) {
     }
 }
 
+/// What the server knew of `model` when it launched this bridge process.
+pub(crate) fn set_context_window(model: &str, window: Option<u64>) {
+    let name = model.trim().to_lowercase();
+    let base = name.split('[').next().unwrap_or_default().trim();
+    if let Some(window) = window.filter(|_| !base.is_empty()) {
+        cache_context_windows(&HashMap::from([(base.to_owned(), window)]));
+    }
+}
+
 fn builtin_context_window(model: &str) -> Option<u64> {
     let short = model.rsplit('/').next().unwrap_or(model);
     if short.starts_with("gpt-4.1")
         || short.starts_with("gemini-2.5")
         || short.starts_with("gemini-3")
+        || short.starts_with("gemini-4")
     {
         Some(1_000_000)
     } else if short.starts_with("claude-")
         || short.starts_with("gpt-5")
+        || short.starts_with("gpt-6")
+        || short.starts_with("grok-4")
         || short.starts_with("o3")
         || short.starts_with("o4")
     {
@@ -2114,6 +2126,9 @@ mod context_window_tests {
         // Offline built-in fallbacks
         assert_eq!(context_window_for_model("claude-sonnet-4-6"), Some(200_000));
         assert_eq!(context_window_for_model("gpt-5-codex"), Some(200_000));
+        assert_eq!(context_window_for_model("gpt-6-mini"), Some(200_000));
+        assert_eq!(context_window_for_model("grok-4.1-fast"), Some(200_000));
+        assert_eq!(context_window_for_model("gemini-4-pro"), Some(1_000_000));
         assert_eq!(context_window_for_model("o3-mini"), Some(200_000));
         assert_eq!(context_window_for_model("o4-mini"), Some(200_000));
         assert_eq!(context_window_for_model("gpt-4.1-mini"), Some(1_000_000));

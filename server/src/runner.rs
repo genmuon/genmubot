@@ -689,6 +689,7 @@ fn prepare_local_bridge_sessions(
 
 fn prepare_bridge_launch(
     launch: &Launch<'_>,
+    model: &str,
     prompt: &str,
     credential: Option<String>,
     prefix: &str,
@@ -718,6 +719,12 @@ fn prepare_bridge_launch(
         credential,
         lease_endpoint,
         lease_token,
+        // The owner's own server often runs a listed model with a smaller window.
+        context_window: (!launch
+            .vendor
+            .is_some_and(|v| crate::providers::is_local_vendor(&v.id)))
+        .then(|| launch.app.usage.context_window_for(model))
+        .flatten(),
     };
     envelope.encode(prefix, runtime).map_err(|e| {
         scrub_err(
@@ -2053,6 +2060,7 @@ async fn run_cold(
         let credential = (!vendor.key.is_empty()).then(|| vendor.key.clone());
         bridge_stdin = Some(prepare_bridge_launch(
             &launch,
+            model,
             &prompt,
             credential,
             crate::api_bridge::LAUNCH_ENVELOPE_PREFIX,
@@ -2234,6 +2242,7 @@ async fn run_cold(
                 .ok_or(crate::providers::GEMINI_SOURCE_REQUIRED)?;
             bridge_stdin = Some(prepare_bridge_launch(
                 &launch,
+                launch.choice.model.as_deref().unwrap_or_default(),
                 &prompt,
                 Some(vendor.key.clone()),
                 crate::gemini_bridge::LAUNCH_ENVELOPE_PREFIX,

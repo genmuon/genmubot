@@ -776,6 +776,17 @@ fn context_budget_and_subagent_task_parsing_cover_edges() {
     assert_eq!(model_context_budget_tokens("claude-sonnet-4-6"), 200_000);
     assert_eq!(model_context_budget_tokens("gemini-2.5-pro"), 1_000_000);
     assert_eq!(model_context_budget_tokens("unknown-model-xyz-999"), 64_000);
+    // A bridge keeps the window its launch told it.
+    crate::usage::set_context_window("Relay/told-model-xyz[high]", None);
+    assert_eq!(
+        model_context_budget_tokens("Relay/told-model-xyz[high]"),
+        64_000
+    );
+    crate::usage::set_context_window("Relay/told-model-xyz[high]", Some(300_000));
+    assert_eq!(
+        model_context_budget_tokens("Relay/told-model-xyz[high]"),
+        300_000
+    );
 
     // Single-task convenience format.
     let single = parse_subagent_tasks(&json!({"prompt": "Inspect auth.rs"})).unwrap();

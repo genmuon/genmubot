@@ -1676,6 +1676,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let credential = std::mem::take(&mut launch.credential.0);
     let cwd = std::env::current_dir()?;
     let config = cli_args_to_run_config(cli);
+    crate::usage::set_context_window(&config.model, launch.context_window);
     let mut stdout = tokio::io::stdout();
     api_bridge::execute_bridge(
         config,

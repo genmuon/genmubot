@@ -1204,6 +1204,7 @@ fn launch_envelope_round_trips_and_sse_line_cap_is_enforced() {
         credential: Some("secret-key".into()),
         lease_endpoint: Some("http://127.0.0.1:12345".into()),
         lease_token: Some("tok-abc".into()),
+        context_window: Some(300_000),
     };
     let encoded = env.encode(LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
     let decoded = LaunchEnvelope::decode(encoded, LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
@@ -1214,6 +1215,7 @@ fn launch_envelope_round_trips_and_sse_line_cap_is_enforced() {
         Some("http://127.0.0.1:12345")
     );
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+    assert_eq!(decoded.context_window, Some(300_000));
 
     let plain =
         LaunchEnvelope::decode("raw prompt".into(), LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();

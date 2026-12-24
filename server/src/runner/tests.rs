@@ -3648,6 +3648,28 @@ fn api_bridge_sessions_are_per_bot_protected_and_scoped_desktop_hides_secrets_an
 }
 
 #[test]
+fn a_bridge_is_told_the_models_window_except_on_the_owners_own_server() {
+    let app = crate::solo_app();
+    let choice = ModelChoice::default();
+    for (id, window) in [("openai", Some(200_000)), (crate::providers::OLLAMA, None)] {
+        let vendor = Vendor {
+            protocols: Vec::new(),
+            company: false,
+            id: id.into(),
+            name: id.into(),
+            base_url: String::new(),
+            key: String::new(),
+            version: 0,
+        };
+        let launch = account_launch(&app, &choice, "codex", Some(&vendor), None);
+        let prefix = crate::api_bridge::LAUNCH_ENVELOPE_PREFIX;
+        let sent = prepare_bridge_launch(&launch, "gpt-6", "hi", None, prefix, "API").unwrap();
+        let told = crate::bridge_extras::LaunchEnvelope::decode(sent, prefix, "API").unwrap();
+        assert_eq!(told.context_window, window, "{id}");
+    }
+}
+
+#[test]
 fn local_vendors_always_use_native_api_bridge_even_when_codex_cli_installed() {
     for provider in ["codex", "claude", "opencode", "cursor", "antigravity"] {
         for cli_installed in [false, true] {

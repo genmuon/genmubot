@@ -1401,6 +1401,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         credential: Some("sk-secret-123".into()),
         lease_endpoint: Some("http://127.0.0.1:9999".into()),
         lease_token: Some("tok-abc".into()),
+        context_window: Some(300_000),
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
@@ -1413,6 +1414,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         Some("http://127.0.0.1:9999")
     );
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+    assert_eq!(decoded.context_window, Some(300_000));
 
     // Plain prompt fallback works when envelope prefix is absent.
     let plain =
@@ -1448,6 +1450,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         credential: None,
         lease_endpoint: None,
         lease_token: None,
+        context_window: None,
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();

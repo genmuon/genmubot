@@ -3065,6 +3065,7 @@ fn execute_run_inner<'a>(
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse(args)?;
     let mut launch = read_bridge_launch(LAUNCH_ENVELOPE_PREFIX, "API", None, None).await?;
+    crate::usage::set_context_window(&config.model, launch.context_window);
     let credential = std::mem::take(&mut launch.credential.0);
     let workspace = std::env::current_dir()?;
     let mut stdout = tokio::io::stdout();
