@@ -326,7 +326,9 @@ fn edit(s: &State, k: &Kit) -> Option<El> {
                 }),
             ))
         }
-        Request::File { bot, id, name } => copy(crate::desktop::content::file_path(bot, id), name),
+        Request::File { bot, id, name } => {
+            copy(crate::desktop::downloads::attachment_route(bot, id), name)
+        }
         Request::WorkspaceFile { bot, path, name } => {
             copy(crate::desktop::downloads::workspace_route(bot, path), name)
         }
