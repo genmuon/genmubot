@@ -2600,7 +2600,10 @@ fn feed_prompt(child: &mut tokio::process::Child, prompt: Option<String>) {
 /// Why the CLI did not start. A prompt the system will not take as an argument (Linux: 128 KiB
 /// each; macOS: about 1 MiB with the environment) is not a CLI that is missing.
 pub fn launch_error(binary: &str, error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::ArgumentListTooLong {
+    // Windows calls a command line over its 32,767 characters a file name that is too long.
+    let too_long = error.kind() == std::io::ErrorKind::ArgumentListTooLong
+        || (cfg!(windows) && error.raw_os_error() == Some(206));
+    if too_long {
         format!("这一轮的内容太长，超过了系统对 {binary} 命令行参数的长度上限，所以没有启动。请缩短消息或开一个新对话再试；Claude Code 和 Codex 能接收更长的内容。")
     } else {
         format!("Cannot launch {binary}; install and authenticate the official CLI on this server")

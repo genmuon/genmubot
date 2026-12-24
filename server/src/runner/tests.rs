@@ -3109,6 +3109,13 @@ fn an_argument_the_system_refuses_is_not_called_a_missing_cli() {
     assert!(launch_error("agy", &missing).starts_with("Cannot launch agy;"));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_command_line_windows_refuses_is_not_called_a_missing_cli() {
+    let refused = std::io::Error::from_raw_os_error(206);
+    assert!(launch_error("agy", &refused).contains("太长"));
+}
+
 #[test]
 fn loopback_ports_are_the_apis_local_listeners() {
     let origins = [
