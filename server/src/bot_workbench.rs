@@ -12,6 +12,7 @@ mod messages;
 pub mod preview;
 pub mod receipts;
 pub mod threads;
+pub(crate) mod titles;
 
 #[cfg(unix)]
 pub use execution::ephemeral_cli;
@@ -53,6 +54,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     threads::init(c)?;
     bookmarks::init(c)?;
     intro::init(c)?;
+    titles::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
     Ok(())
