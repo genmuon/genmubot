@@ -14,6 +14,8 @@ use super::{
 use crate::ooxml::{attr, parse_rels};
 use crate::zip::Zip;
 
+pub(super) mod whole;
+
 /// The most cells one change of look covers.
 pub const CHANGE_LIMIT: usize = 20_000;
 /// A [`Look`]'s fill or ink that takes the colour away.

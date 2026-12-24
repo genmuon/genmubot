@@ -11,6 +11,7 @@ mod formula;
 
 use crate::ooxml::{attr, parse_xml, rel_id, resolve_target};
 use crate::zip::{Zip, ZipLimits};
+pub use change::whole::{put_back, whole, Held, Whole};
 pub use change::{Change, Look, Op, CHANGE_LIMIT, NO_COLOR};
 pub use format::{general, show};
 
