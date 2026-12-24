@@ -2563,3 +2563,62 @@ fn import_replaces_or_puts_back_folders_that_cannot_be_deleted() {
     import().unwrap();
     assert_eq!(names(&a.workspace_root), ["new"]);
 }
+
+#[test]
+fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&incoming).unwrap();
+    fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
+    let fill = |c: &Connection, links: [(&str, &str, &str); 3], ids: &str| {
+        for (bot, chat, seen) in links {
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex','')",
+                [bot],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO channel_links(bot_id,kind,id,account,name,chat,seen)
+                 VALUES(?1,'discord',?1||?2,?1,?1,?2,?3)",
+                [bot, chat, seen],
+            )
+            .unwrap();
+        }
+        c.execute_batch(ids).unwrap();
+    };
+    fill(
+        &a.db(),
+        [
+            ("behind", "c", "1000"),
+            ("ahead", "c", "99"),
+            ("other", "old", "9"),
+        ],
+        "INSERT INTO sqlite_sequence VALUES('bot_chat_entries',50),('events',7);",
+    );
+    fill(
+        &incoming,
+        [
+            ("behind", "c", "999"),
+            ("ahead", "c", "100"),
+            ("other", "new", "5"),
+        ],
+        "INSERT INTO sqlite_sequence VALUES('events',9);",
+    );
+    drop(incoming);
+    import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap();
+    let c = a.db();
+    let got = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        got("SELECT group_concat(bot_id||seen) FROM (SELECT * FROM channel_links ORDER BY bot_id)"),
+        "ahead100,behind1000,other5"
+    );
+    assert_eq!(
+        got(
+            "SELECT group_concat(name||seq) FROM (SELECT * FROM sqlite_sequence
+             WHERE name IN ('events','bot_chat_entries') ORDER BY name)"
+        ),
+        "bot_chat_entries50,events9"
+    );
+}

@@ -2738,6 +2738,10 @@ fn import_staged_into_live_app(
             |r| r.get(0),
         )
     };
+    let passed = Passed::read(&db_guard).unwrap_or_else(|e| {
+        eprintln!("backup import: the chats' positions were not read: {e}");
+        Passed::default()
+    });
     let owner = read_owner(&db_guard)?
         .or_else(|| a.desktop_primary.as_ref().map(|role| role.owner.clone()));
     if let Some(ref owner) = owner {
@@ -2832,6 +2836,7 @@ fn import_staged_into_live_app(
         let conn = Connection::open(&main_db_path).map_err(|e| e.to_string())?;
         crate::schema::upgrade(&conn, |_from| Ok(())).map_err(|e| e.to_string())?;
         crate::init_db(&conn).map_err(|e| e.to_string())?;
+        passed.keep(&conn).map_err(|e| e.to_string())?;
         if let Some(owner) = owner {
             crate::settings::set(&conn, "desktop_local_account", &owner)
                 .map_err(|e| e.to_string())?;
@@ -2878,6 +2883,64 @@ fn import_staged_into_live_app(
     }
 
     Ok(())
+}
+
+/// How far the outside had come with this computer's data. An older copy put in its place must
+/// not go back behind it.
+#[derive(Default)]
+struct Passed {
+    /// The last message heard in each linked chat, by Bot, service and chat: a reconnect fetches
+    /// and runs all after it.
+    heard: Vec<(String, String, String, String)>,
+    /// The last ID given out: other open devices only ask for entries after theirs.
+    ids: Vec<(String, i64)>,
+}
+
+impl Passed {
+    fn read(c: &Connection) -> rusqlite::Result<Self> {
+        let mut passed = Self::default();
+        if crate::schema::table_exists(c, "channel_links")? {
+            passed.heard = c
+                .prepare(
+                    "SELECT bot_id,kind,chat,seen FROM channel_links
+                     WHERE chat IS NOT NULL AND seen IS NOT NULL",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+        }
+        if crate::schema::table_exists(c, "sqlite_sequence")? {
+            passed.ids = c
+                .prepare(
+                    "SELECT name,seq FROM sqlite_sequence
+                     WHERE name IN ('bot_chat_entries','events')",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(passed)
+    }
+
+    fn keep(&self, c: &Connection) -> rusqlite::Result<()> {
+        for (bot, kind, chat, seen) in &self.heard {
+            // Message IDs order by length first (`channels::newer`).
+            c.execute(
+                "UPDATE channel_links SET seen=?4 WHERE bot_id=?1 AND kind=?2 AND chat=?3
+                 AND (seen IS NULL OR (length(seen),seen)<(length(?4),?4))",
+                [bot, kind, chat, seen],
+            )?;
+        }
+        for (table, id) in &self.ids {
+            let row = rusqlite::params![table, id];
+            if c.execute(
+                "UPDATE sqlite_sequence SET seq=MAX(seq,?2) WHERE name=?1",
+                row,
+            )? == 0
+            {
+                c.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)", row)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn import_route(
