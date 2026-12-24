@@ -13,7 +13,7 @@ use serde_json::{Map, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -32,10 +32,10 @@ const REPLY_CARD_CACHE_CAP: usize = 128;
 const RESOLVED_CACHE_CAP: usize = 64;
 
 // Share the original with the default view when no projection was needed. Local edits
-// are cached per card ID keyed by `(replies.revision, root_ptr)` so steady-state frames
+// are cached per card ID with the revision and the parsed card they came from, so steady-state frames
 // never re-clone or re-project an edited reply card.
 type CachedReplyCard = Option<(Arc<Value>, Arc<Value>)>;
-type ResolvedEntry = (u64, usize, Arc<Value>);
+type ResolvedEntry = (u64, Arc<Value>, Arc<Value>);
 
 thread_local! {
     static REPLY_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
@@ -92,11 +92,12 @@ pub(super) fn parsed_for(s: &State, source: &str, streaming: bool, id: &str) -> 
     let Some(edits) = s.replies.values(id) else {
         return Some(initial);
     };
-    let (rev, root_ptr) = (s.replies.revision, Arc::as_ptr(&root) as usize);
+    let rev = s.replies.revision;
     RESOLVED_CARD_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((r, ptr, tree)) = cache.get(id)
-            && (*r, *ptr) == (rev, root_ptr)
+        if let Some((r, of, tree)) = cache.get(id)
+            && *r == rev
+            && Arc::ptr_eq(of, &root)
         {
             return Some(Arc::clone(tree));
         }
@@ -107,7 +108,7 @@ pub(super) fn parsed_for(s: &State, source: &str, streaming: bool, id: &str) -> 
         if cache.len() >= RESOLVED_CACHE_CAP && !cache.contains_key(id) {
             cache.clear();
         }
-        cache.insert(id.to_owned(), (rev, root_ptr, Arc::clone(&resolved)));
+        cache.insert(id.to_owned(), (rev, root, Arc::clone(&resolved)));
         Some(resolved)
     })
 }
@@ -1267,32 +1268,6 @@ fn secret_key(id: &str, name: &str) -> String {
 }
 
 type Done = (Job, Result<Value, String>);
-type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
-
-/// Bounded 4-worker background pool replacing per-job `thread::spawn`.
-fn spawn_io(task: impl FnOnce() + Send + 'static) {
-    static TX: OnceLock<mpsc::Sender<WorkerTask>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<WorkerTask>();
-        let rx = Arc::new(Mutex::new(rx));
-        for n in 1..=4 {
-            let rx = Arc::clone(&rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("widget-io-{n}"))
-                .spawn(move || {
-                    loop {
-                        let Ok(job) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
-                            break;
-                        };
-                        job();
-                    }
-                });
-        }
-        tx
-    });
-    let _ = tx.send(Box::new(task));
-}
-
 thread_local! {
     static DONE: (mpsc::Sender<Done>, RefCell<mpsc::Receiver<Done>>) = {
         let (send, receive) = mpsc::channel();
@@ -1348,7 +1323,8 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
             let (send, api) = (send.clone(), api.clone());
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             let wake_handle = window_wake.clone();
-            spawn_io(move || {
+            // A thread each: a slow image must not hold up a save, an approval or another widget.
+            std::thread::spawn(move || {
                 let result = job.run(&api);
                 let _ = send.send((job, result));
                 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -1363,14 +1339,18 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
             finish(s, job, result);
         }
     });
-    let busy = !has_instant_wake
-        && (s
-            .widgets
-            .live
-            .iter()
-            .any(|(id, l)| l.busy() && island_dock::showing_body(s, id, visible))
-            || !s.widgets.saves.is_empty());
-    let fallback = (busy || !s.widgets.jobs.is_empty()).then_some(Duration::from_millis(100));
+    let busy = s
+        .widgets
+        .live
+        .iter()
+        .any(|(id, l)| l.busy() && island_dock::showing_body(s, id, visible))
+        || !s.widgets.saves.is_empty();
+    // A job sent before there was a window has nothing to wake, so look now and then anyway.
+    let fallback = if !s.widgets.jobs.is_empty() || (busy && !has_instant_wake) {
+        Some(Duration::from_millis(100))
+    } else {
+        busy.then_some(Duration::from_secs(1))
+    };
     if let Some(w) = min_dur(wake, fallback) {
         tx.wake_after(w.max(Duration::from_millis(16)));
     }

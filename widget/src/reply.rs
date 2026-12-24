@@ -715,6 +715,10 @@ fn replace_ranges<'a, S: AsRef<str>>(
     }
     let (mut out, mut from) = (String::with_capacity(text.len()), 0);
     for (whole, replacement) in iter {
+        // One mark inside another: the inner one comes first and the outer stays as written.
+        if whole.start < from {
+            continue;
+        }
         out.push_str(&text[from..whole.start]);
         out.push_str(replacement.as_ref());
         from = whole.end;

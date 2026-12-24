@@ -1449,3 +1449,12 @@ fn sendable_shows_the_address_of_a_web_link_without_a_scheme() {
         assert_eq!(reply::sendable(link), sent, "{link}");
     }
 }
+
+#[test]
+fn one_mark_or_link_inside_another_is_sent_without_a_crash() {
+    assert_eq!(
+        reply::sendable("[see [b](tone:danger) c](tone:info)"),
+        "[see b c](tone:info)"
+    );
+    reply::sendable("[a [b](x.md) c](y.md)");
+}

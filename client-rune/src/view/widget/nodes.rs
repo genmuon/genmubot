@@ -184,7 +184,7 @@ fn f32_tuple<const N: usize>(item: &Value, key: &str) -> Option<[f32; N]> {
     for (slot, v) in out.iter_mut().zip(arr) {
         *slot = v.as_f64()? as f32;
     }
-    (arr.len() >= N).then_some(out)
+    (arr.len() == N).then_some(out)
 }
 
 fn intersperse(mut box_el: El, items: impl IntoIterator<Item = El>, sep: impl Fn() -> El) -> El {
@@ -1159,7 +1159,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "row" => list_row(cx, node, path),
         "pairs" => pairs(cx, node),
         "steps" => steps(cx, node),
-        "badge" => row().shrink().child(status(cx, node, "value").0),
+        "badge" => row().shrink().child(status(cx, node, "value")),
         "icon" => row().child(icon(k, node)),
         "stat" => stat(cx, node),
         "stack" => vcol(GAP).children(children(cx, node, path)),
@@ -1336,13 +1336,13 @@ fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
         }))
 }
 
-fn status(cx: &Cx, node: &Value, field: &str) -> (El, Option<f32>) {
+fn status(cx: &Cx, node: &Value, field: &str) -> El {
     let (label, color) = (
         str_of(node, field).unwrap_or_default(),
         str_of(node, "tone"),
     );
     if !cx.is_reply() {
-        return (badge(label, tone(color), cx.k), None);
+        return badge(label, tone(color), cx.k);
     }
     let limit = if field == "tag" {
         (cx.room - 24.0).min(104.0)
@@ -1350,12 +1350,11 @@ fn status(cx: &Cx, node: &Value, field: &str) -> (El, Option<f32>) {
         cx.room
     };
     let w = text_width(label, font(cx.k, 12.0, 600.0));
-    let el = if w + 16.0 > limit {
+    if w + 16.0 > limit {
         status_line(cx.k, label, color)
     } else {
         badge(label, tone(color), cx.k)
-    };
-    (el, Some(w.ceil()))
+    }
 }
 
 fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
@@ -1758,7 +1757,10 @@ fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>) -> El {
                     }
                     let mut cancelled = d.cancelled() || session != s.backend_session;
                     if !cancelled
-                        && let Some(repo) = payload.get().and_then(|p| p.4.as_deref())
+                        && let Some(repo) = payload
+                            .get_or_init(|| build_carry(&source, s, &id))
+                            .4
+                            .as_deref()
                         && let Some(at) = loc.workbench
                     {
                         cancelled = island_dock::glance::drop_repository(s, &id, repo, at);
@@ -1972,10 +1974,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         }
     }));
     let tag_str = str_of(node, "tag");
-    let (tag_el, tag_w_opt) = tag_str.map_or((None, None), |_| {
-        let (el, w) = status(cx, node, "tag");
-        (Some(el), w)
-    });
+    let tag_el = tag_str.map(|_| status(cx, node, "tag"));
     let (words, title_face, small) = (
         str_of(node, "title").unwrap_or_default(),
         font(k, 13.0, 500.0),
@@ -2006,11 +2005,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
             (end, end_w) = (Some((val, face, c)), vw + 8.0);
         }
     }
-    let tag_w = match (tag_str, tag_w_opt) {
-        (Some(_), Some(w)) => w + 24.0,
-        (Some(s), None) => text_width_ceil(s, small) + 24.0,
-        _ => 0.0,
-    };
+    let tag_w = tag_str.map_or(0.0, |s| text_width_ceil(s, small) + 24.0);
     let taken: f32 = [("icon", 24.0), ("logo", 40.0), ("image", 48.0)]
         .iter()
         .filter(|(p, _)| str_of(node, p).is_some())
@@ -2578,7 +2573,7 @@ pub(super) fn find<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn format_grouped_number(value: f32, decimals: Option<usize>) -> String {
-    if !value.is_finite() || value.abs() < 1e-6 {
+    if !value.is_finite() || value == 0.0 || (decimals.is_some() && value.abs() < 1e-6) {
         return "0".into();
     }
     let sign = if value < 0.0 { "-" } else { "" };
@@ -3359,18 +3354,17 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<[f32; 2]> {
     pts
 }
 
-type DrawCacheKey = (String, String, u8, u64, u64, u32, bool, [u32; 4], [u32; 4]);
+type DrawCacheKey = (String, String, u8, u64, u64, u32, u64);
+// The reply a drawing came from: its address is in the key, so it stays alive with the entry.
+type DrawCacheEntry = (Option<Arc<Value>>, Shape, Vec<DrawLabel>);
 type DrawLabel = ([f32; 2], String, Color, f32);
 
 thread_local! {
-    static DRAW_CACHE: RefCell<HashMap<DrawCacheKey, (Shape, Vec<DrawLabel>)>> = RefCell::new(HashMap::new());
+    static DRAW_CACHE: RefCell<HashMap<DrawCacheKey, DrawCacheEntry>> = RefCell::new(HashMap::new());
 }
 
 pub(super) fn clear_draw_cache() {
     DRAW_CACHE.with(|c| c.borrow_mut().clear());
-}
-fn color_bits(c: Color) -> [u32; 4] {
-    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
 }
 
 fn tessellate_draw(
@@ -3517,20 +3511,24 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
                 a,
                 b,
                 scale.to_bits(),
-                k.dark,
-                color_bits(k.c.bg_accent),
-                color_bits(k.c.text_base),
+                {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::hash::DefaultHasher::new();
+                    (k.dark, &k.c).hash(&mut h);
+                    h.finish()
+                },
             );
             DRAW_CACHE.with(|cache| {
                 let mut c = cache.borrow_mut();
-                if let Some(hit) = c.get(&ck) {
-                    return hit.clone();
+                if let Some((_, shape, labels)) = c.get(&ck) {
+                    return (shape.clone(), labels.clone());
                 }
                 let built = tessellate_draw(k, p, width, height, scale);
                 if c.len() >= DRAW_CACHE_CAP {
                     c.clear();
                 }
-                c.insert(ck, built.clone());
+                let root = cx.reply.map(|(root, _)| Arc::clone(root));
+                c.insert(ck, (root, built.0.clone(), built.1.clone()));
                 built
             })
         }
