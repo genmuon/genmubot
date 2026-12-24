@@ -1172,12 +1172,16 @@ fn raw_url(url: &str) -> Option<(String, String)> {
     };
     let plain = |part: &&str| {
         !part.is_empty()
-            && !part.starts_with('.')
+            && !matches!(*part, "." | "..")
             && part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    if path.is_empty() || ![owner, repo, reference].iter().all(|p| plain(p)) {
+    if path.is_empty()
+        || ![owner, repo, reference]
+            .iter()
+            .all(|p| plain(p) && !p.starts_with('.'))
+    {
         return None;
     }
     if !path.iter().all(plain) {
@@ -1271,11 +1275,22 @@ mod tests {
             raw_url("https://github.com/acme/kit/blob/main/SKILL.md").map(|(_, stem)| stem),
             Some("kit".into())
         );
+        // Where a project keeps its own skills.
+        let hidden = "https://raw.githubusercontent.com/acme/kit/main/.claude/skills/pdf/SKILL.md"
+            .to_owned();
+        for link in [
+            "https://github.com/acme/kit/tree/main/.claude/skills/pdf",
+            "https://github.com/acme/kit/blob/main/.claude/skills/pdf/SKILL.md",
+        ] {
+            assert_eq!(raw_url(link), Some((hidden.clone(), "pdf".into())));
+        }
         for refused in [
             "http://github.com/acme/kit/blob/main/a.md",
             "https://github.com.evil/acme/kit/blob/main/a.md",
             "https://github.com/acme/kit/blob/main/a.txt",
             "https://github.com/acme/kit/blob/main/../a.md",
+            "https://github.com/acme/kit/blob/main/./a.md",
+            "https://github.com/acme/.kit/blob/main/a.md",
             "https://github.com/acme/kit/raw/main/a.md",
             "https://github.com/acme/kit",
         ] {
