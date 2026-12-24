@@ -2562,6 +2562,8 @@ fn import_replaces_or_puts_back_folders_that_cannot_be_deleted() {
     );
     import().unwrap();
     assert_eq!(names(&a.workspace_root), ["new"]);
+    // The safety copies hold the locked file too, which `TempDir` cannot delete.
+    remove_tree(&app_dir(&a)).unwrap();
 }
 
 #[test]
