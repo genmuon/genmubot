@@ -902,7 +902,8 @@ impl Hub {
                 repositories,
                 directory,
             }),
-            RESPONSE_LIMIT,
+            // Read by this server, never handed to a Bot whole. One comment may run to 64 KiB.
+            8 * MCP_LIMIT,
         )
         .await
     }

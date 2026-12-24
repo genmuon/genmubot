@@ -2731,7 +2731,7 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
     c.execute_batch(
         "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/tmp');
          INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','PRs','completed','t');
-         INSERT INTO events(task_id,kind,data) VALUES('t','output','https://github.com/o/r/pull/7 https://github.com/o/r/pull/8 https://github.com/o/r/pull/9');",
+         INSERT INTO events(task_id,kind,data) VALUES('t','output','https://github.com/o/r/pull/6 https://github.com/o/r/pull/7 https://github.com/o/r/pull/8 https://github.com/o/r/pull/9');",
     )
     .unwrap();
     crate::bot_pulls::follow::set(&c, "b", true).unwrap();
@@ -2747,27 +2747,30 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
             assert!(query.contains("repository { nameWithOwner }"));
             assert!(query.contains("headRepository { nameWithOwner }"));
             assert!(query.contains("headRef { name }"));
-            assert_eq!(request["variables"]["k0"], 9);
-            Json(json!({"data": {
-                "viewer": {"login": "owner"},
-                // The last link first: #9, #8, then #7.
-                "p2": {"pullRequest": {"state": "MERGED", "number": 7,
+            let pull = match request["variables"]["k0"].as_u64().unwrap() {
+                // Too long to read: the others are still followed.
+                6 => json!({"title": "x".repeat(8 * super::requests::MCP_LIMIT)}),
+                7 => json!({"state": "MERGED", "number": 7,
                     "repository": {"nameWithOwner": "o/r"},
-                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/closed"}}},
+                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/closed"}}),
                 // Someone else's PR the Bot only read about is not followed.
-                "p1": {"pullRequest": {"state": "OPEN", "title": "别人的", "headRefOid": "s2",
+                8 => json!({"state": "OPEN", "title": "别人的", "headRefOid": "s2",
                     "number": 8, "repository": {"nameWithOwner": "o/r"},
                     "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/upstream"},
                     "author": {"login": "upstream"}, "mergeable": "CONFLICTING",
                     "statusCheckRollup": {"state": "FAILURE"},
-                    "comments": {"nodes": []}, "reviews": {"nodes": []}}},
-                "p0": {"pullRequest": {"state": "OPEN", "title": "修登录", "headRefOid": "s1",
+                    "comments": {"nodes": []}, "reviews": {"nodes": []}}),
+                // More talk than a Bot may be handed is still read here.
+                9 => json!({"state": "OPEN", "title": "修登录", "headRefOid": "s1",
                     "number": 9, "repository": {"nameWithOwner": "o/r"},
                     "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/login"},
                     "author": {"login": "Owner"},
                     "mergeable": "MERGEABLE", "statusCheckRollup": {"state": "FAILURE"},
-                    "comments": {"nodes": []}, "reviews": {"nodes": []}}}
-            }}))
+                    "comments": {"nodes": [{"databaseId": 1, "body": "x".repeat(RESPONSE_LIMIT)}]},
+                    "reviews": {"nodes": []}}),
+                other => panic!("{other}"),
+            };
+            Json(json!({"data": {"viewer": {"login": "owner"}, "p0": {"pullRequest": pull}}}))
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
@@ -2813,7 +2816,10 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
 #[tokio::test]
 async fn merged_pulls_leave_an_older_open_one_followed() {
     use axum::{routing::post, Json, Router};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
 
     let c = rusqlite::Connection::open_in_memory().unwrap();
     crate::init_db(&c).unwrap();
@@ -2828,27 +2834,24 @@ async fn merged_pulls_leave_an_older_open_one_followed() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
     let open = Arc::new(std::sync::Mutex::new(vec![1]));
-    let state = open.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (state, count) = (open.clone(), asked.clone());
     let upstream = Router::new().route(
         "/graphql",
         post(move |Json(request): Json<Value>| {
-            let state = state.clone();
+            let (state, asked) = (state.clone(), count.clone());
             async move {
-                let mut data = json!({"viewer": {"login": "owner"}});
-                let mut asked = 0;
-                while let Some(number) = request["variables"][format!("k{asked}")].as_u64() {
-                    let open = state.lock().unwrap().contains(&number);
-                    data[format!("p{asked}")] = json!({"pullRequest": {
-                        "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
-                        "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
-                        "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
-                        "author": {"login": "owner"}, "mergeable": "MERGEABLE",
-                        "statusCheckRollup": {"state": "FAILURE"},
-                        "comments": {"nodes": []}, "reviews": {"nodes": []}}});
-                    asked += 1;
-                }
-                assert!(asked <= 8, "{asked}");
-                Json(json!({"data": data}))
+                let number = request["variables"]["k0"].as_u64().unwrap();
+                asked.fetch_add(1, SeqCst);
+                let open = state.lock().unwrap().contains(&number);
+                let pull = json!({
+                    "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
+                    "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
+                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
+                    "author": {"login": "owner"}, "mergeable": "MERGEABLE",
+                    "statusCheckRollup": {"state": "FAILURE"},
+                    "comments": {"nodes": []}, "reviews": {"nodes": []}});
+                Json(json!({"data": {"viewer": {"login": "owner"}, "p0": {"pullRequest": pull}}}))
             }
         }),
     );
@@ -2862,7 +2865,9 @@ async fn merged_pulls_leave_an_older_open_one_followed() {
             open.lock().unwrap().push(20);
         }
         for _ in 0..4 {
-            if crate::bot_pulls::follow::look(&app, "b").await.unwrap() {
+            let looked = crate::bot_pulls::follow::look(&app, "b").await.unwrap();
+            assert!(asked.swap(0, SeqCst) <= 8);
+            if looked {
                 let c = app.db.lock().unwrap();
                 told.push(
                     c.query_row("SELECT prompt FROM tasks WHERE status='queued'", [], |r| {
