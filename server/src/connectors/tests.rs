@@ -4127,6 +4127,46 @@ async fn a_standing_yes_goes_when_a_new_key_or_a_new_sign_in_may_bring_another_a
     );
     assert_eq!(allowed(), ["cloudflare"]);
     a.connectors.disconnect(&id).unwrap();
+
+    // GitHub signs in through the relay, which the app asks until the owner is back.
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','completed','k');
+             INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('card','b','t','github','{}','h','pending',9999999999);",
+        )
+        .unwrap();
+    let card = || -> String {
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT status FROM connector_actions", [], |r| r.get(0))
+            .unwrap()
+    };
+    mock(
+        &a.connectors,
+        vec![
+            ("202 Accepted", String::new()),
+            ("200 OK", r#"{"access_token":"ghu"}"#.into()),
+            ("200 OK", r#"{"login":"owner"}"#.into()),
+        ],
+    )
+    .await;
+    let next = a
+        .connectors
+        .connect_desktop(&a, "github", origin, SCOPE, true)
+        .await
+        .unwrap();
+    let wait = format!(
+        "/api/connectors/github/wait/{}",
+        next["github"]["state"].as_str().unwrap()
+    );
+    let (_, reply) = send(&a, "POST", &wait, json!({})).await;
+    assert_eq!(reply, json!({"pending": true}));
+    assert_eq!(card(), "pending");
+    let (_, reply) = send(&a, "POST", &wait, json!({})).await;
+    assert_eq!(reply["connector"]["status"], "connected");
+    assert_eq!(card(), "cancelled");
 }
 #[tokio::test]
 async fn a_token_the_service_turns_away_is_traded_once_or_stops_showing_as_connected() {

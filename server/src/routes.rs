@@ -313,8 +313,12 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
 }
 
 /// A standing yes was given with one account signed in. A new key or a new sign-in may be another
-/// account's, so each of them starts from asking again, as a disconnect does.
+/// account's, so each of them starts from asking again, as a disconnect does. All that follows a
+/// changed login is here: Notion's cached pages go too, and every client reads the connectors again.
 pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
+    if connector == "notion" {
+        connector_widgets::clear_notion_cache(a);
+    }
     // Replacing one shared login changes the identity behind all of its services.
     let services = json!(a.connectors.login_services(connector)).to_string();
     let c = a.db();
@@ -354,6 +358,7 @@ pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
             bot_workbench::drain(a, &bot);
         }
     }
+    a.sync.bump_boot();
     Ok(())
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
@@ -363,11 +368,7 @@ async fn save_connector(
     Json(values): Json<Map<String, Value>>,
 ) -> ApiResult {
     a.connectors.save(&id, &values).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if a.connectors.status(&a, &id).map_err(bad)?["status"] == "disconnected" {
         return a.connectors.status(&a, &id).map(Json).map_err(bad);
     }
@@ -532,11 +533,7 @@ async fn import_connectors(
 }
 async fn disconnect_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors.disconnect(&id).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if let Ok(status) = a.connectors.status(&a, &id) {
         return Ok(Json(status));
     }
@@ -643,12 +640,7 @@ async fn oauth_callback(
                         })
                         .await
                         .ok()
-                        .filter(|id| {
-                            if *id == "notion" {
-                                connector_widgets::clear_notion_cache(&a);
-                            }
-                            forget_grants(&a, id).is_ok()
-                        })
+                        .filter(|id| forget_grants(&a, id).is_ok())
                 }
                 (_, Some(state)) => {
                     a.connectors
@@ -703,18 +695,21 @@ async fn github_wait(
         #[cfg(not(unix))]
         false
     };
+    // Known limit: when the new token is stored but checking it ends in an error, the old
+    // account's cards stay until the login changes again.
     let reply = a
         .connectors
         .github_wait(&a, &state, scope, current)
         .await
-        .map(Json)
-        .map_err(bad);
-    if let Ok(Json(ref value)) = reply {
-        if value["status"] == "connected" {
+        .map_err(bad)?;
+    // Nothing here while the owner is still at GitHub.
+    if reply["connector"].is_object() {
+        forget_grants(&a, "github")?;
+        if reply["connector"]["status"] == "connected" {
             track_connected(&a, "github", "github");
         }
     }
-    reply
+    Ok(Json(reply))
 }
 async fn github_installed(State(a): State<App>, headers: HeaderMap) -> Response {
     let language = settings::browser_language(&headers);
