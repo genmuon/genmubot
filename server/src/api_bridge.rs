@@ -1588,7 +1588,8 @@ fn choose_anthropic_400_fallback(
 }
 
 // The provider decides which optional feature can be dropped from the next request.
-// Context-length failures go straight to history compaction without changing those options.
+// Context-length failures go straight to history compaction without changing those options,
+// unless the prompt and the reply were too long together.
 pub(crate) async fn send_sse<Compat, Meta>(
     api_key: &str,
     extra_secrets: &[String],
