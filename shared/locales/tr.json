@@ -3975,6 +3975,7 @@
     "数据源需要 get 或 post": "Bir kaynak get veya post gerektirir",
     "文件内容不是有效 UTF-8": "Dosya içeriği geçerli UTF-8 değil",
     "文件内容为空": "Dosya boş",
+    "文件刚被改过，看一下再试一次": "Dosya az önce değişti. Göz atıp yeniden deneyin",
     "文件名不能带路径或控制字符（1–255 字节）": "Yol veya denetim karakteri içermeyen bir görünen dosya adı kullanın (1–255 bayt)",
     "文件后来又改过，不能撤销": "Dosya o zamandan beri değişti, geri alınamaz",
     "文件在撤回前已被修改，无法连续回滚": "Dosyalar geri alınmadan önce değiştirildi; toplu geri alma yapılamıyor",

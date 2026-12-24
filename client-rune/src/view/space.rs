@@ -194,6 +194,10 @@ pub(crate) enum Op {
     SheetSave {
         path: String,
         edits: Vec<genmubot_client_core::collab::sheet::Change>,
+        /// The file's state they were made on.
+        base: Option<String>,
+        /// The state a save left, whose cells these give back.
+        undo: Option<String>,
     },
     /// A file dragged onto the chat, or picked with @: read, then added to that chat's
     /// attachments as `name`. A folder goes as one zip of everything in it.
@@ -218,7 +222,11 @@ pub struct Request {
 pub(crate) enum Reply {
     Json(Value),
     Bytes(Vec<u8>),
-    Sheet(Box<genmubot_client_core::collab::sheet::Book>),
+    /// An Excel or CSV file, and the state it was read in, as the server names it: the SHA-256 of
+    /// its bytes.
+    Sheet(Box<genmubot_client_core::collab::sheet::Book>, String),
+    /// A sheet not saved, in the server's words: the file is no longer the one it was made on.
+    Changed(String),
 }
 
 type Listing = Result<(Vec<Value>, bool), String>;
@@ -799,16 +807,32 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
         Op::Sheet { url, name, .. } => {
             let bytes = api.bytes_limited(url, UPLOAD_LIMIT as usize)?;
             genmubot_client_core::collab::sheet::read(name, &bytes)
-                .map(|book| Reply::Sheet(Box::new(book)))
+                .map(|book| {
+                    let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
+                    let hash = hash.as_ref().iter().map(|byte| format!("{byte:02x}"));
+                    Reply::Sheet(Box::new(book), hash.collect())
+                })
         }
-        Op::SheetSave { path, edits } => {
+        Op::SheetSave { path, edits, base: on, undo } => {
             let (base, rest) = route(path);
             let mut body = serde_json::json!({"path": rest, "edits": edits});
             // The entry knows who is asking; this server takes the name beside the caret.
             if base == "/space" {
                 body["name"] = caret_name().into();
             }
-            post(path, "sheet", body)
+            // Beside the body: a server from before this refuses a body with more in it.
+            let mut url = format!("{base}/sheet");
+            for (name, value) in [("base", on), ("undo", undo)] {
+                if let Some(value) = value {
+                    let mark = if url.contains('?') { '&' } else { '?' };
+                    url += &format!("{mark}{name}={}", query(value));
+                }
+            }
+            match api.post_slow_coded(&url, body, 15) {
+                Ok(item) => Ok(answered(base, item)),
+                Err(refusal) if refusal.status == 409 => Ok(Reply::Changed(refusal.said)),
+                Err(refusal) => Err(refusal.said),
+            }
         }
         Op::Image(path) | Op::ToChat { path, folder: false, .. } => api
             .bytes_limited(&file_route(path), UPLOAD_LIMIT as usize)
@@ -935,7 +959,7 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
         }
         match reply {
             Ok(Reply::Bytes(bytes)) => s.upload_held(scope, key, name, bytes),
-            Ok(Reply::Json(_) | Reply::Sheet(_)) => s.release_attachment(&scope, &key),
+            Ok(_) => s.release_attachment(&scope, &key),
             Err(error) => {
                 s.release_attachment(&scope, &key);
                 s.error = Some(error);

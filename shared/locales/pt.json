@@ -3975,6 +3975,7 @@
     "数据源需要 get 或 post": "Uma fonte precisa de get ou post",
     "文件内容不是有效 UTF-8": "O conteúdo do arquivo não é UTF-8 válido",
     "文件内容为空": "O arquivo está vazio",
+    "文件刚被改过，看一下再试一次": "O arquivo acabou de mudar. Confira e tente novamente",
     "文件名不能带路径或控制字符（1–255 字节）": "Use um nome de arquivo de exibição sem caminhos nem caracteres de controle (1–255 bytes)",
     "文件后来又改过，不能撤销": "O arquivo mudou desde então, não é possível desfazer",
     "文件在撤回前已被修改，无法连续回滚": "Os arquivos foram modificados antes de reverter; não é possível reverter cumulativamente",

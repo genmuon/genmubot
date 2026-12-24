@@ -3975,6 +3975,7 @@
     "数据源需要 get 或 post": "Sumber memerlukan get atau post",
     "文件内容不是有效 UTF-8": "Isi file bukan UTF-8 yang valid",
     "文件内容为空": "File kosong",
+    "文件刚被改过，看一下再试一次": "Berkas baru saja berubah. Periksa dulu, lalu coba lagi",
     "文件名不能带路径或控制字符（1–255 字节）": "Gunakan nama file tampilan tanpa jalur atau karakter kontrol (1–255 byte)",
     "文件后来又改过，不能撤销": "Berkas sudah berubah sejak itu, tidak bisa diurungkan",
     "文件在撤回前已被修改，无法连续回滚": "File telah diubah sebelum dibatalkan; tidak dapat menggulung balik secara beruntun",

@@ -61,6 +61,18 @@ pub(crate) struct Doc {
     asking: Option<tools::Asking>,
     /// The file changed under the copy on screen, which stays until it is read again.
     stale: bool,
+    /// The state of the file (`Reply::Sheet`) the copy on screen is.
+    seen: Option<String>,
+    /// The state what is typed and what can be undone was made on. The server refuses it once
+    /// someone moved rows or columns since. Differs from `seen` only when others changed the file
+    /// after the last save here. `None` for a server that does not say.
+    base: Option<String>,
+    /// What is typed was refused for that. It waits for a look at where it stands now, and Retry.
+    held: bool,
+    /// Cells typed over that held more than their words, each with the state the save that did
+    /// it left, and those of them being given back.
+    kept: BTreeMap<(String, u32, u32), String>,
+    back: BTreeMap<(String, u32, u32), String>,
     /// Rows or columns are moving: nothing is typed until they have.
     moving: bool,
     undo: Vec<Step>,
@@ -89,12 +101,31 @@ impl Doc {
         self.landed.clear();
         // A change that may or may not have landed shows in what is read.
         self.asks.clear();
+        self.forget();
+        (self.asking, self.stale, self.moving) = (None, false, false);
+        (self.reading, self.seen) = (false, None);
+        self.book = None;
+        if !self.held {
+            self.error = None;
+        }
+    }
+
+    /// Nothing done so far can be undone any more: its cells may be elsewhere now.
+    fn forget(&mut self) {
         self.undo.clear();
         self.redo.clear();
-        (self.asking, self.stale, self.moving) = (None, false, false);
-        self.reading = false;
-        self.book = None;
-        self.error = None;
+        self.kept.clear();
+    }
+
+    /// A save landed, and `item` says what it left.
+    fn answered(&mut self, item: &Value) {
+        self.base = item["version"].as_str().map(str::to_owned);
+        if item["behind"] == true {
+            // Others changed other cells before it: not on screen yet.
+            self.stale = true;
+        } else {
+            self.seen.clone_from(&self.base);
+        }
     }
 }
 
@@ -229,9 +260,31 @@ pub(super) fn loaded(space: &mut SpaceState, key: &str, url: &str, reply: Result
     // A save answered while this read was out may be missing from it: the read can have left
     // before the save landed.
     let landed = std::mem::take(&mut doc.landed);
+    if let Ok(Reply::Sheet(_, state)) = &reply {
+        let other = doc.seen.as_ref().is_some_and(|seen| seen != state);
+        if other && !landed.is_empty() {
+            // Which of the two it is, the next read tells.
+            doc.stale = true;
+        } else {
+            doc.seen = Some(state.clone());
+            if doc.held {
+                doc.forget();
+            }
+            let clean = doc.waiting.is_empty() && doc.sending.is_empty() && doc.typing.is_none();
+            if doc.held || doc.base.is_none() || clean && doc.undo.is_empty() && doc.redo.is_empty()
+            {
+                doc.base = Some(state.clone());
+            }
+            // Asked for with the other file on screen.
+            if other && doc.asks.iter().any(|(step, _)| step.moves()) {
+                doc.asks.clear();
+                doc.error = Some(tools::CHANGED.into());
+            }
+        }
+    }
     doc.moving = !doc.asks.is_empty() && doc.moving;
     doc.book = Some(match reply {
-        Ok(Reply::Sheet(mut book)) => {
+        Ok(Reply::Sheet(mut book, _)) => {
             book.apply(&landed);
             Ok(Rc::new(*book))
         }
@@ -247,17 +300,41 @@ pub(super) fn saved(s: &mut State, path: &str, reply: Result<Reply, String>) {
         .get(path)
         .is_some_and(|doc| doc.asking.is_some())
     {
-        let reply = reply.map(|reply| match reply {
-            Reply::Json(item) => item,
-            _ => Value::Null,
-        });
         tools::landed(s, path, reply);
         return;
     }
     if let Some(doc) = s.space.sheets.get_mut(path) {
         let sent = std::mem::take(&mut doc.sending);
         match reply {
-            Ok(_) => {
+            Ok(Reply::Changed(said)) => {
+                unsent(doc, sent);
+                doc.forget();
+                doc.asks.clear();
+                (doc.held, doc.stale, doc.moving) = (true, true, false);
+                doc.error = Some(said);
+                return;
+            }
+            Ok(reply) => {
+                let item = match reply {
+                    Reply::Json(item) => item,
+                    _ => Value::Null,
+                };
+                doc.answered(&item);
+                for edit in &sent {
+                    let cell = (edit.sheet.clone(), edit.row, edit.col);
+                    // What was given back holds more than the words put on screen here.
+                    doc.stale |= doc.back.contains_key(&cell);
+                    let left = item["version"].as_str().filter(|_| item["kept"] == true);
+                    if let Some(left) = left {
+                        doc.kept.insert(cell.clone(), left.to_owned());
+                    }
+                    // Undone already, while it was on its way: given back with the next save.
+                    match left.filter(|_| doc.waiting.contains_key(&cell)) {
+                        Some(left) => doc.back.insert(cell, left.to_owned()),
+                        None if !doc.waiting.contains_key(&cell) => doc.back.remove(&cell),
+                        None => None,
+                    };
+                }
                 if let Some(Ok(book)) = &mut doc.book {
                     Rc::make_mut(book).apply(&sent);
                 }
@@ -353,7 +430,12 @@ fn set_as(s: &mut State, key: &str, cells: Vec<((u32, u32), String)>, to: To) ->
         let was = input_of(doc, sheet, at);
         if was != value {
             before.push((at, was.into_owned()));
-            doc.waiting.insert((sheet.name.clone(), at.0, at.1), value);
+            let cell = (sheet.name.clone(), at.0, at.1);
+            match doc.kept.get(&cell).filter(|_| to == To::Redo) {
+                Some(left) => doc.back.insert(cell.clone(), left.clone()),
+                None => doc.back.remove(&cell),
+            };
+            doc.waiting.insert(cell, value);
         }
     }
     let changed = !before.is_empty();
@@ -365,12 +447,18 @@ fn set_as(s: &mut State, key: &str, cells: Vec<((u32, u32), String)>, to: To) ->
 }
 
 /// Moves as much of what is waiting as one save takes into `sending`; the rest goes when it
-/// is back.
-fn next_batch(doc: &mut Doc) {
+/// is back. Returns the save whose cells these give back.
+fn next_batch(doc: &mut Doc) -> Option<String> {
     let mut bytes = 0;
+    let mut back = None;
     while doc.sending.len() < EDIT_LIMIT
         && let Some(entry) = doc.waiting.first_entry()
     {
+        let from = doc.back.get(entry.key()).cloned();
+        if from != back && !doc.sending.is_empty() {
+            break;
+        }
+        back = from;
         let (sheet, row, col) = entry.key().clone();
         let edit = Edit {
             sheet,
@@ -385,6 +473,7 @@ fn next_batch(doc: &mut Doc) {
         entry.remove();
         doc.sending.push(edit);
     }
+    back
 }
 
 /// Sends what is waiting, unless a save is still on its way.
@@ -392,14 +481,21 @@ fn flush(s: &mut State, key: &str) {
     let Some(doc) = s.space.sheets.get_mut(key) else {
         return;
     };
-    if key == PREVIEW || !doc.sending.is_empty() || doc.asking.is_some() || doc.waiting.is_empty() {
+    if key == PREVIEW
+        || !doc.sending.is_empty()
+        || doc.asking.is_some()
+        || doc.waiting.is_empty()
+        || doc.held
+    {
         return;
     }
-    next_batch(doc);
-    let edits = doc.sending.clone();
+    let undo = next_batch(doc);
+    let (edits, base) = (doc.sending.clone(), doc.base.clone());
     match s.space.queue(Op::SheetSave {
         path: key.to_owned(),
         edits: edits.into_iter().map(Change::Cell).collect(),
+        base,
+        undo,
     }) {
         Some(action) => s.dispatch(action),
         None => {
@@ -878,9 +974,10 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
                     .control_size(rune_kit::ControlSize::Mini)
                     .on_press(move |s: &mut State| {
                         if let Some(doc) = s.space.sheets.get_mut(&key) {
-                            doc.error = None;
+                            (doc.error, doc.held) = (None, false);
                             if discard {
                                 doc.waiting.clear();
+                                doc.back.clear();
                             }
                         }
                         flush(s, &key);
@@ -1645,7 +1742,12 @@ mod tests {
         });
         s.space.sheets.insert("a.csv".into(), doc);
         saved(&mut s, "a.csv", Ok(Reply::Json(Value::Null)));
-        loaded(&mut s.space, "a.csv", "u", Ok(Reply::Sheet(Box::new(old))));
+        loaded(
+            &mut s.space,
+            "a.csv",
+            "u",
+            Ok(Reply::Sheet(Box::new(old), "read".into())),
+        );
         let doc = &s.space.sheets["a.csv"];
         let Some(Ok(book)) = &doc.book else {
             panic!("not read")
@@ -1689,7 +1791,12 @@ mod tests {
         keep(&mut s);
         assert!(s.space.sheets[path].reading && s.space.sheets[path].landed.is_empty());
 
-        loaded(&mut s.space, path, &url, Ok(Reply::Sheet(Box::new(fresh))));
+        loaded(
+            &mut s.space,
+            path,
+            &url,
+            Ok(Reply::Sheet(Box::new(fresh), "read".into())),
+        );
         let doc = &s.space.sheets[path];
         let Some(Ok(book)) = &doc.book else {
             panic!("not read")
@@ -1747,7 +1854,12 @@ mod tests {
         assert!(doc.reading && doc.landed.len() == 1);
 
         // Reload finally arrives with pre-save server content -> landed edit is applied on top.
-        loaded(&mut s.space, path, &url, Ok(Reply::Sheet(Box::new(old))));
+        loaded(
+            &mut s.space,
+            path,
+            &url,
+            Ok(Reply::Sheet(Box::new(old), "read".into())),
+        );
         let doc = &s.space.sheets[path];
         let Some(Ok(book)) = &doc.book else {
             panic!("not read")

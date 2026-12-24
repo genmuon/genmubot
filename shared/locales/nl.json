@@ -3975,6 +3975,7 @@
     "数据源需要 get 或 post": "Een bron heeft get of post nodig",
     "文件内容不是有效 UTF-8": "Bestandsinhoud is geen geldige UTF-8",
     "文件内容为空": "Bestand is leeg",
+    "文件刚被改过，看一下再试一次": "Het bestand is zojuist gewijzigd. Bekijk het en probeer het opnieuw",
     "文件名不能带路径或控制字符（1–255 字节）": "Gebruik een weergavebestandsnaam zonder paden of stuurtekens (1–255 bytes)",
     "文件后来又改过，不能撤销": "Het bestand is sindsdien gewijzigd, ongedaan maken kan niet",
     "文件在撤回前已被修改，无法连续回滚": "Bestanden zijn gewijzigd vóór het terugdraaien; cumulatief terugdraaien is niet mogelijk",

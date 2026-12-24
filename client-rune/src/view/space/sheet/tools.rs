@@ -8,10 +8,15 @@ use rune_kit::TextInput;
 use serde_json::Value;
 
 use super::super::super::{icon_key, icons, menu::Menu, tabs};
-use super::{Data, Doc, KEY, PREVIEW, book_of, cell_key, commit, extent, flush, range, set_as};
+use super::{
+    Data, Doc, KEY, PREVIEW, Reply, book_of, cell_key, commit, extent, flush, range, set_as,
+};
 use crate::model::State;
 use crate::theme::{font, tr};
 
+/// The server's words for a change made with another file on screen, and for an undo of one.
+pub(super) const CHANGED: &str = "文件刚被改过，看一下再试一次";
+const NO_UNDO: &str = "文件后来又改过，不能撤销";
 /// How far back undo goes.
 const UNDO: usize = 100;
 /// The fills and the inks the colour menu offers, pale enough and dark enough to read.
@@ -36,16 +41,18 @@ pub(super) enum Step {
     /// Cells of a sheet set to these.
     Cells(String, Vec<((u32, u32), String)>),
     Op(Op),
-    /// Rows or columns taken out, put back by the version kept before.
+    /// Rows or columns taken out, put back by the version kept before, over only the state of the
+    /// file it `left`.
     Back {
         version: String,
+        left: String,
         again: Op,
     },
 }
 
 impl Step {
     /// Whether it moves cells, so nothing is typed until the file is read again.
-    fn moves(&self) -> bool {
+    pub(super) fn moves(&self) -> bool {
         matches!(
             self,
             Step::Op(Op::Insert { .. } | Op::Remove { .. }) | Step::Back { .. }
@@ -128,9 +135,29 @@ pub(super) fn run(s: &mut State, key: &str) {
     let Some((step, to)) = doc.asks.pop_front() else {
         return;
     };
+    // Rows put in go again only as empty as they came: others may have typed there since.
+    if to == To::Redo && matches!(&step, Step::Op(op) if takes_words(book, op)) {
+        doc.moving = false;
+        doc.forget();
+        doc.error = Some(NO_UNDO.into());
+        return;
+    }
+    let base = match &step {
+        Step::Back { left, .. } => Some(left.clone()),
+        // Rows and columns move on exactly what is on screen.
+        _ if step.moves() => {
+            if doc.seen != doc.base {
+                doc.undo.clear();
+                doc.redo.clear();
+                doc.kept.clear();
+            }
+            doc.seen.clone()
+        }
+        _ => doc.base.clone(),
+    };
     let (op, opposite) = match &step {
         Step::Cells(..) => return,
-        Step::Back { version, again } => (
+        Step::Back { version, again, .. } => (
             Op::Back {
                 version: version.clone(),
             },
@@ -142,10 +169,32 @@ pub(super) fn run(s: &mut State, key: &str) {
     match s.space.queue(super::Op::SheetSave {
         path: key.to_owned(),
         edits: vec![Change::Op(op)],
+        base,
+        undo: None,
     }) {
         Some(action) => s.dispatch(action),
         None => landed(s, key, Err(tr("没能保存"))),
     }
+}
+
+/// Whether a change takes out rows or columns that hold anything.
+fn takes_words(book: &Book, op: &Op) -> bool {
+    let Op::Remove {
+        sheet,
+        rows,
+        at,
+        count,
+    } = op
+    else {
+        return false;
+    };
+    let gone = *at..at.saturating_add(*count);
+    let sheet = book.sheets.iter().find(|each| each.name == *sheet);
+    sheet.is_some_and(|sheet| {
+        sheet.cells.iter().any(|((r, c), cell)| {
+            gone.contains(if *rows { r } else { c }) && !cell.input.is_empty()
+        })
+    })
 }
 
 /// The change on screen before the file has it, and what takes it back. Rows and columns that
@@ -208,7 +257,7 @@ fn draw(book: &mut Book, op: &Op) -> Option<Op> {
 }
 
 /// A change answered. The file is read again either way: it says what the change came to.
-pub(super) fn landed(s: &mut State, key: &str, reply: Result<Value, String>) {
+pub(super) fn landed(s: &mut State, key: &str, reply: Result<Reply, String>) {
     let Some(doc) = s.space.sheets.get_mut(key) else {
         return;
     };
@@ -217,11 +266,22 @@ pub(super) fn landed(s: &mut State, key: &str, reply: Result<Value, String>) {
     };
     doc.stale = true;
     match reply {
-        Ok(item) => {
+        Ok(Reply::Changed(said)) => {
+            doc.asks.clear();
+            doc.forget();
+            doc.error = Some(if to == To::Redo { NO_UNDO.into() } else { said });
+        }
+        Ok(reply) => {
+            let item = match reply {
+                Reply::Json(item) => item,
+                _ => Value::Null,
+            };
+            doc.answered(&item);
             let opposite = match step {
                 Step::Op(again @ Op::Remove { .. }) => {
                     item["before"].as_str().map(|version| Step::Back {
                         version: version.to_owned(),
+                        left: doc.base.clone().unwrap_or_default(),
                         again,
                     })
                 }
@@ -233,6 +293,13 @@ pub(super) fn landed(s: &mut State, key: &str, reply: Result<Value, String>) {
         }
         Err(error) => {
             doc.asks.clear();
+            // What comes after it on the same list is for the file it would have left.
+            if step.moves() {
+                match to {
+                    To::Undo => doc.redo.clear(),
+                    To::Redo => doc.undo.clear(),
+                }
+            }
             doc.error = Some(error);
         }
     }
@@ -253,7 +320,14 @@ pub(super) fn undo(s: &mut State, key: &str, again: bool) {
     } else {
         (&mut doc.undo, To::Redo)
     };
-    match list.pop() {
+    let step = list.pop();
+    // Others changed the file since the last save here, and may have moved what is on the list.
+    if step.as_ref().is_some_and(Step::moves) && doc.seen != doc.base {
+        doc.forget();
+        doc.error = Some(NO_UNDO.into());
+        return;
+    }
+    match step {
         Some(Step::Cells(sheet, cells)) => {
             let Some(book) = book_of(s, key) else { return };
             let (Some(at), Some(doc)) = (
@@ -1002,7 +1076,7 @@ mod tests {
             &mut s.space,
             path,
             &url,
-            Ok(Reply::Sheet(Box::new((*book).clone()))),
+            Ok(Reply::Sheet(Box::new((*book).clone()), "read".into())),
         );
         settle(s, path);
     }
@@ -1062,6 +1136,205 @@ mod tests {
         let doc = &s.space.sheets[&path];
         assert_eq!(doc.redo.len(), 2);
         assert_ne!(doc.sending[0].value, "new");
+    }
+
+    /// The file read again, in the state `state` and as `change` leaves the copy on screen.
+    fn reread(s: &mut State, path: &str, state: &str, change: impl FnOnce(&mut Book)) {
+        let mut book = (*book_of(s, path).unwrap()).clone();
+        change(&mut book);
+        let doc = s.space.sheets.get_mut(path).unwrap();
+        (doc.stale, doc.reading) = (false, true);
+        let url = doc.url.clone();
+        let read = Reply::Sheet(Box::new(book), state.into());
+        loaded(&mut s.space, path, &url, Ok(read));
+        settle(s, path);
+    }
+
+    /// The save on its way: the state it was made on, and the one whose cells it gives back.
+    fn sent(s: &State) -> (Option<&str>, Option<&str>) {
+        let saves: Vec<_> = s
+            .space
+            .pending
+            .iter()
+            .filter_map(|request| match &request.op {
+                crate::view::space::Op::SheetSave { base, undo, .. } => {
+                    Some((base.as_deref(), undo.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saves.len(), 1, "one save at a time");
+        saves[0]
+    }
+
+    fn answer(s: &mut State, path: &str, reply: Reply) {
+        s.space.pending.clear();
+        saved(s, path, Ok(reply));
+    }
+
+    fn ok(version: &str) -> Reply {
+        Reply::Json(serde_json::json!({"version": version}))
+    }
+
+    fn type_in(s: &mut State, path: &str, at: (u32, u32), words: &str) {
+        super::super::set(s, path, vec![(at, words.into())]);
+    }
+
+    #[test]
+    fn each_save_is_made_on_what_the_one_before_left() {
+        let (mut s, path) = workbook();
+        reread(&mut s, &path, "v1", |_| {});
+        type_in(&mut s, &path, (2, 1), "a");
+        type_in(&mut s, &path, (3, 1), "b");
+        assert_eq!(sent(&s), (Some("v1"), None));
+        answer(&mut s, &path, ok("v2"));
+        assert_eq!(sent(&s), (Some("v2"), None));
+        // Rows go only from the file as it is on screen, and come back only over what that left.
+        shift(&mut s, &path, true, None);
+        answer(&mut s, &path, ok("v3"));
+        assert_eq!(sent(&s), (Some("v3"), None));
+        let gone = serde_json::json!({"version": "v4", "before": "id"});
+        answer(&mut s, &path, Reply::Json(gone));
+        reread(&mut s, &path, "v4", |_| {});
+        undo(&mut s, &path, false);
+        assert_eq!(sent(&s), (Some("v4"), None));
+        // A server that does not say what a save left is not told either.
+        answer(&mut s, &path, Reply::Json(Value::Null));
+        reread(&mut s, &path, "v5", |_| {});
+        type_in(&mut s, &path, (2, 1), "c");
+        answer(&mut s, &path, Reply::Json(Value::Null));
+        type_in(&mut s, &path, (2, 1), "d");
+        assert_eq!(sent(&s), (None, None));
+    }
+
+    #[test]
+    fn a_cell_refused_waits_on_screen_until_it_is_sent_again() {
+        let (mut s, path) = workbook();
+        reread(&mut s, &path, "v1", |_| {});
+        type_in(&mut s, &path, (2, 1), "mine");
+        answer(&mut s, &path, Reply::Changed("moved".into()));
+        let doc = &s.space.sheets[&path];
+        assert!(doc.stale && doc.undo.is_empty());
+        assert_eq!(doc.error.as_deref(), Some("moved"));
+        reread(&mut s, &path, "v2", |_| {});
+        // Neither the next cell nor a connection that comes back sends it to where it is not
+        // meant.
+        type_in(&mut s, &path, (3, 1), "more");
+        s.space.begin(None);
+        s.space.begin(Some(1));
+        super::super::keep(&mut s);
+        let doc = &s.space.sheets[&path];
+        assert_eq!((doc.waiting.len(), doc.sending.len()), (2, 0));
+        assert_eq!(doc.error.as_deref(), Some("moved"));
+        assert!(doc.waiting.values().any(|words| words == "mine"));
+        let mut again = State::default();
+        scene(&mut again);
+        let book = again.space.sheets.values_mut().next().unwrap().book.take();
+        s.space.sheets.get_mut(&path).unwrap().book = book;
+        reread(&mut s, &path, "v3", |_| {});
+        let mut rt = Runtime::new(
+            s,
+            crate::fixtures::window,
+            (1180., 800.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        rt.state.space.pending.clear();
+        rt.click("sheet-retry");
+        assert_eq!(sent(&rt.state), (Some("v3"), None));
+        let doc = &rt.state.space.sheets[&path];
+        assert_eq!((doc.waiting.len(), doc.sending.len()), (0, 2));
+    }
+
+    #[test]
+    fn rows_are_not_taken_out_of_a_file_others_changed_meanwhile() {
+        let (mut s, path) = workbook();
+        reread(&mut s, &path, "v1", |_| {});
+        // Asked for before the save says that others typed too.
+        type_in(&mut s, &path, (2, 1), "a");
+        shift(&mut s, &path, true, None);
+        let behind = serde_json::json!({"version": "v3", "behind": true});
+        answer(&mut s, &path, Reply::Json(behind));
+        let doc = &s.space.sheets[&path];
+        assert!(
+            doc.stale && doc.asking.is_none(),
+            "read before anything moves"
+        );
+        reread(&mut s, &path, "v3", |_| {});
+        let doc = &s.space.sheets[&path];
+        assert!(doc.asking.is_none() && doc.asks.is_empty() && !doc.moving);
+        assert_eq!(doc.error.as_deref(), Some(CHANGED));
+        // Seen now, it goes, and what was typed before can still be undone.
+        assert_eq!(doc.undo.len(), 1);
+        shift(&mut s, &path, true, None);
+        assert_eq!(sent(&s), (Some("v3"), None));
+    }
+
+    #[test]
+    fn undoing_an_insertion_keeps_what_others_typed_into_it() {
+        let insert = |version: &str| {
+            let (mut s, path) = workbook();
+            reread(&mut s, &path, "v1", |_| {});
+            shift(&mut s, &path, true, Some(false));
+            answer(&mut s, &path, ok("v2"));
+            // Two rows are selected, and two empty ones are there now.
+            reread(&mut s, &path, version, |book| {
+                book.sheets[0].cells.retain(|(r, _), _| !(2..4).contains(r));
+            });
+            (s, path)
+        };
+        let (mut s, path) = insert("v2");
+        undo(&mut s, &path, false);
+        assert_eq!(sent(&s), (Some("v2"), None));
+        // Changed before it was read again: where the rows are now is not known.
+        let (mut s, path) = insert("v3");
+        undo(&mut s, &path, false);
+        let doc = &s.space.sheets[&path];
+        assert!(doc.asking.is_none() && !doc.moving && doc.undo.is_empty());
+        assert_eq!(doc.error.as_deref(), Some(NO_UNDO));
+        // Typed into by someone else, and seen since.
+        let (mut s, path) = insert("v2");
+        type_in(&mut s, &path, (9, 0), "a");
+        let behind = serde_json::json!({"version": "v4", "behind": true});
+        answer(&mut s, &path, Reply::Json(behind));
+        reread(&mut s, &path, "v4", |book| {
+            book.sheets[0].cells.entry((3, 1)).or_default().input = "theirs".into();
+        });
+        undo(&mut s, &path, false);
+        answer(&mut s, &path, ok("v5"));
+        undo(&mut s, &path, false);
+        let doc = &s.space.sheets[&path];
+        assert!(doc.asking.is_none() && !doc.moving);
+        assert_eq!(doc.error.as_deref(), Some(NO_UNDO));
+    }
+
+    #[test]
+    fn a_cell_that_held_more_than_its_words_is_undone_from_what_the_server_kept() {
+        let kept =
+            |version: &str| Reply::Json(serde_json::json!({"version": version, "kept": true}));
+        let (mut s, path) = workbook();
+        reread(&mut s, &path, "v1", |_| {});
+        type_in(&mut s, &path, (2, 1), "x");
+        answer(&mut s, &path, kept("v2"));
+        type_in(&mut s, &path, (3, 1), "y");
+        answer(&mut s, &path, ok("v3"));
+        undo(&mut s, &path, false);
+        assert_eq!(sent(&s), (Some("v3"), None));
+        // Not in one save with a cell given back.
+        undo(&mut s, &path, false);
+        answer(&mut s, &path, ok("v4"));
+        assert_eq!(sent(&s), (Some("v4"), Some("v2")));
+        answer(&mut s, &path, ok("v5"));
+        let doc = &s.space.sheets[&path];
+        assert!(doc.stale && doc.back.is_empty(), "read for what it holds");
+        // Done again it is only typed, and undone while that is on its way it is still whole.
+        undo(&mut s, &path, true);
+        assert_eq!(sent(&s), (Some("v5"), None));
+        undo(&mut s, &path, false);
+        answer(&mut s, &path, kept("v6"));
+        assert_eq!(sent(&s), (Some("v6"), Some("v6")));
     }
 
     #[test]
