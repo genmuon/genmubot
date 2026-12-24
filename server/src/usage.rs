@@ -785,14 +785,19 @@ impl Usage {
         }
         Ok(())
     }
-    async fn update_prices(&self) -> Result<(), String> {
-        let at: Option<i64> = self
-            .open()
-            .and_then(|c| {
-                c.query_row("SELECT at FROM meta WHERE key='prices'", [], |r| r.get(0))
-                    .optional()
-            })
-            .map_err(|e| e.to_string())?;
+    /// The scan beside it holds the database for a file at a time, so nothing here waits for it on
+    /// an async worker.
+    async fn update_prices(self: &Arc<Self>) -> Result<(), String> {
+        let usage = self.clone();
+        let at: Option<i64> = tokio::task::spawn_blocking(move || {
+            usage
+                .open()?
+                .query_row("SELECT at FROM meta WHERE key='prices'", [], |r| r.get(0))
+                .optional()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
         if at.is_some_and(|at| crate::time_util::now() - at < PRICE_SECONDS) {
             return Ok(());
         }
@@ -807,8 +812,14 @@ impl Usage {
         if clipped {
             return Err("price list is not usable".into());
         }
-        let (table, windows) = parse_price_catalog(&bytes)?;
-        drop(bytes);
+        let usage = self.clone();
+        tokio::task::spawn_blocking(move || usage.store_prices(&bytes))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    fn store_prices(&self, bytes: &[u8]) -> Result<(), String> {
+        let (table, windows) = parse_price_catalog(bytes)?;
         if table.is_empty() {
             return Err("price list is not usable".into());
         }
@@ -828,8 +839,7 @@ impl Usage {
                 }
                 Ok(())
             })
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|e| e.to_string())
     }
 
     /// Hydrates the in-memory context-window catalog from the local usage SQLite cache if needed,
@@ -1483,9 +1493,6 @@ fn workbench_run_rows(
             String::new()
         };
         let provider = launch_provider.unwrap_or(&bot_provider);
-        let model = launch["model"].as_str();
-        let speed = launch["speed"].as_str().unwrap_or("");
-        let vendor = launch["vendor"].as_str().filter(|v| !v.is_empty());
         let Some(row) = run_row(r.get(0)?, &kind, &usage, &launch, provider) else {
             continue;
         };
@@ -1493,10 +1500,7 @@ fn workbench_run_rows(
         let (input, cached, write, output) = (tally.input, tally.cached, tally.write, tally.output);
         if let (Some(prices), Some(bot_id)) = (per_bot_prices, r.get::<_, Option<String>>(4)?) {
             let bot_name: String = r.get(5)?;
-            let run_cost = model
-                .filter(|name| !name.is_empty() && provider != "antigravity")
-                .and_then(|name| cost_for_vendor(prices, &tally, name, speed, vendor))
-                .map(|c| c.total());
+            let run_cost = row_cost(prices, &row).map(|c| c.total());
             let entry = by_bot.entry(bot_id.clone()).or_insert_with(|| BotUsage {
                 bot_id,
                 bot_name,
