@@ -1993,7 +1993,9 @@ async fn a_refresh_is_kept_when_its_caller_stops_or_the_old_token_is_refused_mea
 #[tokio::test]
 async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
     let a = crate::solo_app();
-    for id in ["github", "notion"] {
+    let tokens = ["old", "new", "newer"];
+    // The last one's second try is refused late too, which must not disconnect it.
+    for (id, stored) in [("github", "new"), ("notion", "new"), ("github", "newer")] {
         let hub = hub();
         let keep = |token: &str| {
             hub.store
@@ -2005,11 +2007,13 @@ async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
                 })
                 .unwrap()
         };
-        keep("old");
+        keep(tokens[0]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
         let mut answers = vec![("401 Unauthorized", String::new())];
-        if id == "github" {
+        if stored == "newer" {
+            answers.push(("401 Unauthorized", String::new()));
+        } else if id == "github" {
             answers.push(("200 OK", r#"{"login":"owner"}"#.into()));
         } else {
             answers.extend(listing(json!([{"name":"search"}])));
@@ -2020,10 +2024,10 @@ async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
                 let mut request = vec![0; 8192];
                 let read = stream.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..read]).into_owned();
-                let token = if n == 0 { "Bearer old" } else { "Bearer new" };
-                assert!(request.contains(token), "{id}: {request}");
-                if n == 0 {
-                    keep("new");
+                let token = format!("Bearer {}\r\n", tokens[n.min(1)]);
+                assert!(request.contains(&token), "{id}: {request}");
+                if status.starts_with("401") {
+                    keep(tokens[n + 1]);
                 }
                 let answer = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2035,14 +2039,15 @@ async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
         let asked = async {
             if id == "github" {
                 let user = req("github", "GET", "/user", None);
-                assert_eq!(hub.request(&a, &user).await.unwrap()["status"], 200);
+                let status = if stored == "newer" { 401 } else { 200 };
+                assert_eq!(hub.request(&a, &user).await.unwrap()["status"], status);
             } else {
                 assert_eq!(hub.tools(&a, id).await.unwrap().len(), 1);
             }
         };
         tokio::join!(asked, served);
         let saved = hub.store.get(id).unwrap();
-        assert_eq!(saved.fields["access_token"], "new");
+        assert_eq!(saved.fields["access_token"], stored);
         assert_eq!(saved.fields["expires_at"], "0");
         assert!(saved.verified_at.is_some() && saved.error.is_none());
     }
