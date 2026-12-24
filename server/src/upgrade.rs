@@ -19,14 +19,11 @@ mod secret_values;
 pub use import_formats::{ImportedFile, SkippedItem, REQUEST_LIMIT};
 #[cfg(windows)]
 pub use secret_values::create_private_file;
-pub use secret_values::{
-    has_matching_value, load_instructions, remove_matching_value, sync_workspace_values,
-    workspace_values,
-};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use secret_values::{keep_value, kept_entries};
 pub use secret_values::{kept_values, secret_names, without_secrets};
+pub use secret_values::{load_instructions, sync_workspace_values, workspace_values};
 pub const SECRETS: &str = SECRET_FILE;
 use secret_values::{mask, redact, scan, secrets, walk, write_secrets};
 

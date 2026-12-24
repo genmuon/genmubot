@@ -720,54 +720,6 @@ pub fn create_private_file(path: &FsPath) -> io::Result<File> {
     private::create(path)
 }
 
-pub fn has_matching_value(project: &str, name: &str, value: &str) -> io::Result<bool> {
-    let Some(dir) = old_secret_dir(project)? else {
-        return Ok(false);
-    };
-    let Some(text) = old_secret_text(&dir, SAVED_FILE)? else {
-        return Ok(false);
-    };
-    Ok(parse(&text)?.iter().any(|(n, v)| n == name && v == value))
-}
-
-/// The vault holds the backend's DB lock across this change. Other app-managed writes take
-/// that same lock. Stay in the directory used for comparison and refuse a changed snapshot.
-pub fn remove_matching_value(
-    a: &crate::App,
-    project: &str,
-    name: &str,
-    value: &str,
-) -> io::Result<()> {
-    let Some(dir) = old_secret_dir(project)? else {
-        return Ok(());
-    };
-    let Some(before) = old_secret_text(&dir, SAVED_FILE)? else {
-        return Ok(());
-    };
-    let mut saved = parse(&before)?;
-    let count = saved.len();
-    saved.retain(|(kept_name, kept_value)| kept_name != name || kept_value != value);
-    if saved.len() == count {
-        return Ok(());
-    }
-    let kept = saved
-        .into_iter()
-        .map(|(name, value)| Secret {
-            id: String::new(),
-            name,
-            value,
-        })
-        .collect::<Vec<_>>();
-    replace_workspace_secret(
-        a,
-        project,
-        &dir,
-        Some(&before),
-        &serialize(&kept.iter().collect::<Vec<_>>()),
-        false,
-    )
-}
-
 fn verify_secret_directory(project: &str, dir: &File) -> io::Result<()> {
     let current = old_secret_dir(project)?.ok_or(io::ErrorKind::NotFound)?;
     #[cfg(unix)]
@@ -896,7 +848,7 @@ pub fn sync_workspace_values(
             "Invalid secrets file format",
         ));
     }
-    // The vault holds the same lock while removing a legacy workspace copy.
+    // Every app-managed write to this file takes the same lock.
     let _db = a.db();
     let dir = match old_secret_dir(project)? {
         Some(dir) => dir,
@@ -942,26 +894,6 @@ pub fn sync_workspace_values(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
-
-    #[test]
-    fn legacy_cleanup_preserves_other_keys_and_newer_values() {
-        let a = crate::solo_app();
-        let project = tempfile::tempdir().unwrap();
-        let project = project.path().canonicalize().unwrap();
-        let path = project.to_str().unwrap();
-        keep_value(&a, path, "MATCH", "fixture-old\r\n").unwrap();
-        keep_value(&a, path, "OTHER", "fixture-other").unwrap();
-        assert!(has_matching_value(path, "MATCH", "fixture-old\r\n").unwrap());
-        assert!(!has_matching_value(path, "MATCH", "fixture-old").unwrap());
-        keep_value(&a, path, "MATCH", "fixture-new").unwrap();
-        remove_matching_value(&a, path, "MATCH", "fixture-old\r\n").unwrap();
-        assert!(has_matching_value(path, "MATCH", "fixture-new").unwrap());
-        remove_matching_value(&a, path, "MATCH", "fixture-new").unwrap();
-        assert_eq!(
-            kept_entries(&project),
-            [("OTHER".to_owned(), "fixture-other".to_owned())]
-        );
-    }
 
     #[test]
     fn workspace_mirror_preserves_bytes_and_clears_an_empty_refresh() {

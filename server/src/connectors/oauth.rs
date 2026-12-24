@@ -1215,14 +1215,8 @@ fn token_fields(fields: &mut BTreeMap<String, String>, granted: &Value, token: &
 /// refresh token keeps the one already there.
 fn microsoft_fields(granted: &Value) -> Option<BTreeMap<String, String>> {
     let token = granted["access_token"].as_str().filter(|t| !t.is_empty())?;
-    let until = granted["expires_in"].as_u64().map_or(0, |s| now() + s);
-    let mut fields = BTreeMap::from([
-        ("access_token".to_owned(), token.to_owned()),
-        ("expires_at".to_owned(), until.to_string()),
-    ]);
-    if let Some(refresh) = granted["refresh_token"].as_str().filter(|t| !t.is_empty()) {
-        fields.insert("refresh_token".into(), refresh.into());
-    }
+    let mut fields = BTreeMap::new();
+    token_fields(&mut fields, granted, token);
     Some(fields)
 }
 /// Resolves a loopback (`127.0.0.1` or `localhost`) origin to a validated `http://localhost:<port><path>`.
@@ -1243,9 +1237,6 @@ pub(crate) fn api_oauth_redirect(origin: &str, force_localhost: bool) -> String 
     if force_localhost {
         if let Some(url) = localhost_callback_redirect(origin, "/api/oauth/callback") {
             return url;
-        }
-        if let Some(port) = origin.strip_prefix("http://127.0.0.1:") {
-            return format!("http://localhost:{port}/api/oauth/callback");
         }
     }
     format!("{origin}/api/oauth/callback")
