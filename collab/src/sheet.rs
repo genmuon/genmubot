@@ -207,6 +207,8 @@ pub struct Book {
     names: HashMap<String, String>,
     /// It counts with numbers as they are displayed (`calcPr fullPrecision="0"`).
     as_shown: bool,
+    /// The most text its cells may hold between them.
+    most_text: usize,
 }
 
 impl Book {
@@ -609,6 +611,7 @@ fn delimited(text: &str, comma: char) -> Book {
         hidden: Vec::new(),
         names: HashMap::new(),
         as_shown: false,
+        most_text: TEXT_LIMIT,
     }
 }
 
@@ -1294,6 +1297,7 @@ fn parsed(
         date1904,
         hidden: unseen,
         names: names(&behind),
+        most_text: text_limit,
         as_shown: behind.text("xl/workbook.xml").is_some_and(|text| {
             xml(&text).is_ok_and(|doc| {
                 let calc = kid(doc.root_element(), "calcPr");

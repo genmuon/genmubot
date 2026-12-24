@@ -1449,6 +1449,14 @@ fn moved_formulas(
             new = Cow::Owned(own);
         }
         let new = to.formula(&new, home, sheet);
+        // One formula stands for every cell of a rule: what only its corner has lost would be lost
+        // to them all.
+        let lost = |formula: &str| formula.matches("#REF!").count();
+        if rule.is_some()
+            && lost(&new) > lost(&to.formula(&formula::fixed(words, to.rows), home, sheet))
+        {
+            return Err(ELSEWHERE.into());
+        }
         if new == words {
             continue;
         }

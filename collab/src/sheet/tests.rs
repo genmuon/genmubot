@@ -1309,6 +1309,9 @@ fn a_result_is_excels_or_there_is_none() {
         ("A8 t=\"str\"", "<v>TBD</v>"),
         ("B4", "<v>1</v>"),
         ("B5", "<v>2</v>"),
+        ("B6 t=\"str\"", "<v>1月</v>"),
+        ("B7 t=\"str\"", "<v>2月</v>"),
+        ("B8 t=\"str\"", "<v>13/1</v>"),
     ];
     // `None`: this module cannot be sure, so the file says nothing.
     let cases: &[(&str, Option<(&str, &str)>)] = &[
@@ -1321,6 +1324,10 @@ fn a_result_is_excels_or_there_is_none() {
         ("INT(1/3*3)", Some(("n", "1"))),
         ("1/3*3=1", Some(("b", "1"))),
         ("COUNTIF(A2:A3,\"&gt;=2024-01-01\")", None),
+        // Whether or not Excel takes them for dates.
+        ("COUNTIF(B6:B7,\"1月\")", Some(("n", "1"))),
+        ("COUNTIF(B5:B6,\"1月\")", None),
+        ("COUNTIF(B7:B8,\"1/13\")", None),
         ("\"2024-01-15\"+1", None),
         ("\"$5\"+1", None),
         ("\"abc\"+1", Some(("e", "#VALUE!"))),
@@ -1472,9 +1479,134 @@ fn a_file_too_large_to_work_out_keeps_no_total_that_may_be_old() {
             .collect();
         values
     };
-    let new: Vec<_> = (1..=1_000).map(|n| Some((n + 1).to_string())).collect();
-    assert_eq!(totals(1_000), new);
-    assert_eq!(totals(5_000), vec![None; 5_000]);
+    let new = |n: u32| -> Vec<_> { (1..=n).map(|n| Some((n + 1).to_string())).collect() };
+    assert_eq!(totals(5_000), new(5_000));
+    // Too many to work out: those come to by then are new, and no old one is left.
+    let (some, all) = (totals(25_000), new(25_000));
+    let kept = some.iter().flatten().count();
+    assert!((5_000..25_000).contains(&kept), "{kept}");
+    for (one, new) in some.iter().zip(&all) {
+        assert!(one.is_none() || one == new, "{one:?} for {new:?}");
+    }
+}
+
+#[test]
+fn a_small_file_does_not_take_much_memory() {
+    // A name for many cells, used many times: noted once each, not once for each pair.
+    let name = vec!["S!$A$1"; 1_000].join(",");
+    let names =
+        format!("<definedNames><definedName name=\"X\">{name}</definedName></definedNames>");
+    let formula = format!("<f>{}</f><v>1</v>", vec!["X"; 4_000].join("+"));
+    let cells = [("A1", "<v>1</v>"), ("B1", &formula[..])];
+    let book = sheets(&[("S", &data(&cells))], &names, &[]);
+    assert_eq!(formula::notes(&read("x.xlsx", &book).unwrap()), Some(5_000));
+    let saved = change("x.xlsx", &book, &[typed("S", "A1", "2")]).unwrap();
+    assert_eq!(kept(&saved, 1, "B1"), None);
+
+    // Tall arrays side by side: what is passed over between their cells counts as well.
+    let rows: String = (1..=1_400)
+        .map(|r| {
+            let cells: String = (0..8)
+                .map(|c| {
+                    let c = column_name(c);
+                    format!(
+                        "<c r=\"{c}{r}\"><f t=\"array\" ref=\"{c}{r}:{c}1400\">1</f><v>1</v></c>"
+                    )
+                })
+                .collect();
+            format!("<row r=\"{r}\">{cells}</row>")
+        })
+        .collect();
+    let arrays = sheets(&[("S", &format!("<sheetData>{rows}</sheetData>"))], "", &[]);
+    assert_eq!(formula::notes(&read("x.xlsx", &arrays).unwrap()), None);
+
+    // One long text copied by many formulas is held to what a book may hold.
+    let long = format!("<v>{}</v>", "汉".repeat(10_000));
+    let copies: Vec<String> = (1..=100).map(|r| format!("B{r}")).collect();
+    let mut cells = vec![("A1 t=\"str\"", &long[..])];
+    cells.extend(copies.iter().map(|at| (&at[..], "<f>A$1</f>")));
+    let book = sheets(&[("S", &data(&cells))], "", &[]);
+    let held = |book: &Book| -> usize { book.sheets[0].cells.values().map(|c| c.text.len()).sum() };
+    let seen = read("x.xlsx", &book).unwrap();
+    assert!((TEXT_LIMIT / 2..=TEXT_LIMIT).contains(&held(&seen)));
+    let typed = typed("S", "A1", &"字".repeat(10_000));
+    let saved = change("x.xlsx", &book, &[typed]).unwrap();
+    let text = part(&saved, "xl/worksheets/sheet1.xml");
+    assert!(
+        (20 * 30_000..=TEXT_LIMIT).contains(&text.len()),
+        "{}",
+        text.len()
+    );
+}
+
+#[test]
+fn ordinary_reports_keep_their_totals() {
+    let words = |at: String, text: &str| (format!("{at} t=\"str\""), format!("<v>{text}</v>"));
+    let number = |at: String, n: u32| (at, format!("<v>{n}</v>"));
+    let sum = |at: String, formula: String| (at, format!("<f>{formula}</f><v>0</v>"));
+    let write = |cells: &[(String, String)]| {
+        let cells: Vec<(&str, &str)> = cells.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        data(&cells)
+    };
+    let month = |c: u32| format!("{}月", c + 1);
+    let mut rows = Vec::new();
+    for r in 1..=6_000 {
+        rows.push(words(format!("A{r}"), &format!("P{}", r % 10)));
+        rows.push(words(format!("B{r}"), &month(r / 10 % 12)));
+        rows.push(number(format!("C{r}"), 2));
+        rows.push(sum(format!("D{r}"), format!("COUNTIF(A:A,A{r})")));
+        let twice = format!("<f>C{r}*2</f><v>4</v>");
+        rows.push((format!("E{r}"), twice));
+        let running = format!("<f>SUM(E$1:E{r})</f><v>{}</v>", 4 * r);
+        rows.push((format!("F{r}"), running));
+        rows.push(sum(
+            format!("G{r}"),
+            format!("VLOOKUP(A{r},R!A:N,14,FALSE)"),
+        ));
+    }
+    let mut report = Vec::new();
+    for c in 0..12 {
+        report.push(words(format!("{}1", column_name(c + 1)), &month(c)));
+    }
+    for r in 2..=11 {
+        report.push(words(format!("A{r}"), &format!("P{}", r - 2)));
+        for c in 0..12 {
+            let at = column_name(c + 1);
+            let formula = format!("SUMIFS(D!C:C,D!A:A,$A{r},D!B:B,{at}$1)");
+            report.push(sum(format!("{at}{r}"), formula));
+        }
+        report.push(sum(format!("N{r}"), format!("SUM(B{r}:M{r})/O1")));
+    }
+    // Reads what the formula reading it reads as well.
+    report.push(sum("O1".into(), "SUM(B2:B11)-SUM(B2:B11)+1".into()));
+    let book = sheets(&[("D", &write(&rows)), ("R", &write(&report))], "", &[]);
+    let saved = change(
+        "x.xlsx",
+        &book,
+        &[typed("D", "A10", "P0"), typed("D", "C10", "7")],
+    )
+    .unwrap();
+    let is = |n, at: &str, value: &str| {
+        assert_eq!(
+            kept(&saved, n, at),
+            Some(("n".into(), value.into())),
+            "{at}"
+        );
+    };
+    // Row 10 is the first of `P0`, in the second month.
+    is(2, "C2", "105");
+    is(2, "M11", "100");
+    is(2, "N2", "1205");
+    is(1, "E10", "14");
+    is(1, "F6000", "24010");
+    is(1, "G10", "1205");
+    for n in [1, 2] {
+        let text = part(&saved, &format!("xl/worksheets/sheet{n}.xml"));
+        for bad in ["</f></c>", "<v>0</v>"] {
+            let at = text.find(bad);
+            assert_eq!(at.map(|at| &text[at.saturating_sub(90)..at]), None);
+        }
+    }
 }
 
 #[test]
@@ -1570,6 +1702,21 @@ fn rules_and_page_breaks_follow_the_rows_and_what_cannot_is_refused() {
     let two = "<conditionalFormatting sqref=\"C2 A5:A9\"><cfRule type=\"expression\" priority=\"1\"><formula>B2&gt;5</formula></cfRule></conditionalFormatting>";
     let two = sheets(&[("S", &sheet(two))], "", &[]);
     refused(&two, &moving("S", true, 1, 1, false));
+    // The corner alone loses the row above it, or the one it looks ahead to; the rest have theirs.
+    for rule in [
+        "<conditionalFormatting sqref=\"A2:A10\"><cfRule type=\"expression\" priority=\"1\"><formula>A1&lt;&gt;A2</formula></cfRule></conditionalFormatting>",
+        "<dataValidations count=\"1\"><dataValidation type=\"custom\" sqref=\"A2:A10\"><formula1>A2&gt;A1</formula1></dataValidation></dataValidations>",
+    ] {
+        let above = sheets(&[("S", &sheet(rule))], "", &[]);
+        refused(&above, &moving("S", true, 1, 1, false));
+        let saved = change("x.xlsx", &above, &moving("S", true, 4, 1, false)).unwrap();
+        let text = part(&saved, "xl/worksheets/sheet1.xml");
+        has(&text, &["sqref=\"A2:A9\"", "A1"]);
+        assert!(!text.contains("#REF!"), "{text}");
+    }
+    let ahead = "<conditionalFormatting sqref=\"A2:A10\"><cfRule type=\"expression\" priority=\"1\"><formula>A2&gt;A5</formula></cfRule></conditionalFormatting>";
+    let ahead = sheets(&[("S", &sheet(ahead))], "", &[]);
+    refused(&ahead, &moving("S", true, 4, 1, false));
     // A pivot table and a check box on other sheets read this one.
     let source = format!("<pivotCacheDefinition {NS}><cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:B8\" sheet=\"S\"/></cacheSource></pivotCacheDefinition>");
     let control = format!("<formControlPr {NS} objectType=\"CheckBox\" fmlaLink=\"S!$B$8\"/>");
@@ -1667,12 +1814,22 @@ fn a_small_file_does_not_take_long() {
     for i in 2..=16 {
         cells.push((format!("C{i}"), format!("<f>C{0}&amp;C{0}</f>", i - 1)));
     }
+    // A long criterion is made ready once.
+    for i in 1..=1_000 {
+        cells.push((format!("F{i} t=\"str\""), "<v>字</v>".to_owned()));
+        let long = "汉".repeat(255);
+        cells.push((
+            format!("G{i}"),
+            format!("<f>COUNTIF(E1:F1000,\"{long}\")+A1*0+1</f><v>7</v>"),
+        ));
+    }
     let stars = format!("MATCH(\"{}b\",D1:D1,0)", "*a".repeat(8));
     cells.push(("E1".into(), format!("<f>{stars}+A1*0</f><v>1</v>")));
     let cells: Vec<(&str, &str)> = cells.iter().map(|(a, b)| (&a[..], &b[..])).collect();
     let book = sheets(&[("S", &data(&cells))], "", &[]);
     let saved = change("x.xlsx", &book, &[typed("S", "A1", "5")]).unwrap();
     assert_eq!(kept(&saved, 1, "B1000"), Some(("n".into(), "5".into())));
+    assert_eq!(kept(&saved, 1, "G1000"), Some(("n".into(), "1".into())));
     assert_eq!(kept(&saved, 1, "E1"), Some(("e".into(), "#N/A".into())));
     // The most a cell holds is 32,767 characters.
     assert_eq!(kept(&saved, 1, "C12").map(|v| v.1.len()), Some(16_384));

@@ -3,9 +3,12 @@
 // Known limit: no array formulas, defined names, structured references or functions beyond
 // `call`'s; a cell holding one keeps the result the file stored until something it reads changes.
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-use super::{column_name, format, Book, Cell, Holds, Kind, MAX_COL, MAX_ROW};
+use super::{column_name, format, Book, Cell, Holds, Kind, Sheet, MAX_COL, MAX_ROW};
 
 const LOST: &str = "#REF!";
 
@@ -359,6 +362,14 @@ pub(super) fn filled(formula: &str, rows: i64, cols: i64) -> String {
             Some(Area { from, to })
         });
         Some(moved.map_or_else(|| LOST.to_owned(), |area| area.write()))
+    })
+}
+
+/// The formula without what it counts from its own row, or with `rows` off its own column.
+pub(super) fn fixed(formula: &str, rows: bool) -> String {
+    let free = |c: Corner| matches!(if rows { c.row } else { c.col }, Some((_, false)));
+    replaced(formula, |_, area| {
+        (free(area.from) || area.to.is_some_and(free)).then(|| "0".to_owned())
     })
 }
 
@@ -870,17 +881,50 @@ fn composed(text: &str) -> bool {
     )
 }
 
+/// A text made ready to be looked for in many cells.
+struct Folded {
+    ascii: bool,
+    composed: bool,
+    lower: String,
+    loose: String,
+}
+
+impl Folded {
+    fn new(text: &str) -> Folded {
+        Folded {
+            ascii: text.is_ascii(),
+            composed: composed(text),
+            lower: text.to_lowercase(),
+            loose: loosely(text),
+        }
+    }
+
+    fn is(&self, text: &str) -> Known<bool> {
+        let ascii = text.is_ascii();
+        if self.ascii && ascii {
+            Ok(self.lower.eq_ignore_ascii_case(text))
+        } else if self.lower == text.to_lowercase() {
+            Ok(true)
+        } else if self.loose == loosely(text)
+            || (!self.ascii && !ascii && (self.composed || composed(text)))
+        {
+            Err(Unknown)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Steps folding a cell's text to compare it takes.
+fn folding(text: &str) -> usize {
+    1 + text.len() / 32 + if text.is_ascii() { 0 } else { 3 }
+}
+
 fn same_text(a: &str, b: &str) -> Known<bool> {
     if a.is_ascii() && b.is_ascii() {
         Ok(a.eq_ignore_ascii_case(b))
-    } else if a.to_lowercase() == b.to_lowercase() {
-        Ok(true)
-    } else if loosely(a) == loosely(b)
-        || (!a.is_ascii() && !b.is_ascii() && (composed(a) || composed(b)))
-    {
-        Err(Unknown)
     } else {
-        Ok(false)
+        Folded::new(a).is(b)
     }
 }
 
@@ -1131,7 +1175,7 @@ fn like(pattern: &[Part], text: &str) -> bool {
 
 /// Text to look for, as it is or with stars.
 struct Wanted {
-    text: String,
+    text: Folded,
     pattern: Option<(Vec<Part>, Vec<Part>)>,
 }
 
@@ -1143,14 +1187,14 @@ impl Wanted {
         }
         let parts = stars.then(|| pattern(&text.to_lowercase())).flatten();
         Ok(Wanted {
-            text: text.to_owned(),
+            text: Folded::new(text),
             pattern: parts.zip(pattern(&loosely(text))),
         })
     }
 
     fn is(&self, text: &str) -> Known<bool> {
         let Some((parts, loose)) = &self.pattern else {
-            return same_text(&self.text, text);
+            return self.text.is(text);
         };
         if like(parts, &text.to_lowercase()) {
             Ok(true)
@@ -1163,15 +1207,47 @@ impl Wanted {
 
     /// Steps a look at `text` takes at worst.
     fn cost(&self, text: &str) -> usize {
-        match &self.pattern {
-            Some((parts, _)) => parts.len() * text.len() / 32,
-            None => text.len() / 32,
-        }
+        let parts = self.pattern.as_ref().map_or(0, |(parts, _)| parts.len());
+        folding(text) + parts * text.len() / 16
     }
+}
+
+/// Whether two texts that may be dates (a month's label, `2024/1/5`) surely say different ones: alike
+/// but for a number. `24` may be `2024`, and `1/13` may be `13/1`.
+fn other_date(a: &str, b: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    let apart = |text: &str| -> Option<(Vec<u32>, String)> {
+        let runs = text.split(|c| !digit(c)).filter(|run| !run.is_empty());
+        let numbers = runs.map(|run| run.parse().ok()).collect::<Option<_>>()?;
+        Some((
+            numbers,
+            text.split(digit)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("0"),
+        ))
+    };
+    let (Some((x, words)), Some((y, others))) = (apart(a), apart(b)) else {
+        return false;
+    };
+    let years = |n: u32| (1900..=9999).contains(&n);
+    let mut other = x.iter().zip(&y).filter(|(x, y)| x != y);
+    words == others
+        && x.len() == y.len()
+        && other
+            .clone()
+            .all(|(x, y)| (*x < 32 && *y < 32) || (years(*x) && years(*y)))
+        && match other.by_ref().count() {
+            0 => false,
+            1 => true,
+            _ => a.chars().all(|c| digit(c) || !c.is_ascii()),
+        }
 }
 
 /// What COUNTIF and its kin test for: `>=10`, `app*`, or a value.
 enum Criterion {
+    /// A text that may be a date: whichever it is, a cell with the same text meets it.
+    Date(Wanted, String),
     Number(&'static str, f64),
     Bool(bool),
     Words(Wanted),
@@ -1207,14 +1283,39 @@ impl Criterion {
                 Err(Unknown)
             };
         }
-        if let Some(n) = number_in(rest)? {
-            return Ok(Criterion::Number(sign, n));
+        match number_in(rest) {
+            Ok(Some(n)) => return Ok(Criterion::Number(sign, n)),
+            Ok(None) => {}
+            Err(_) if sign == "=" => {
+                return Ok(Criterion::Date(Wanted::new(rest, false)?, rest.to_owned()));
+            }
+            Err(_) => return Err(Unknown),
         }
         match (truth_in(rest), sign) {
             (true, "=") => Ok(Criterion::Bool(rest.eq_ignore_ascii_case("true"))),
             (true, _) => Err(Unknown),
             (false, "=") => Ok(Criterion::Words(Wanted::new(rest, false)?)),
             (false, _) => Ok(Criterion::Order(sign, rest.to_owned())),
+        }
+    }
+
+    /// The cells worth asking whether they meet it.
+    fn like(&self) -> Like<'_> {
+        match self {
+            Criterion::Number("=", n) => Like::Number(*n),
+            Criterion::Words(wanted) => Like::Words(wanted),
+            _ => Like::Any,
+        }
+    }
+
+    /// Steps asking takes.
+    fn cost(&self, value: &Value) -> usize {
+        match (self, value) {
+            (Criterion::Words(wanted), Value::Text(text)) => wanted.cost(text),
+            (Criterion::Order(_, wanted), Value::Text(text)) => folding(wanted) + folding(text),
+            (Criterion::Date(..), Value::Text(text)) => 4 * folding(text),
+            (_, Value::Text(text)) => folding(text),
+            _ => 1,
         }
     }
 
@@ -1228,6 +1329,16 @@ impl Criterion {
                 Some(here) => Ok(number_order(here, *n, true)?.is_eq()),
                 None => Ok(false),
             },
+            (Criterion::Date(..), Value::Number(_)) => Err(Unknown),
+            (Criterion::Date(wanted, date), Value::Text(text)) => {
+                if wanted.is(text)? {
+                    Ok(true)
+                } else if other_date(date, text) || number_in(text).is_ok_and(|n| n.is_none()) {
+                    Ok(false)
+                } else {
+                    Err(Unknown)
+                }
+            }
             (Criterion::Bool(wanted), Value::Bool(here)) => Ok(wanted == here),
             (Criterion::Bool(_), Value::Text(text)) if truth_in(text) => Err(Unknown),
             (Criterion::Words(wanted), Value::Text(text)) => wanted.is(text),
@@ -1264,14 +1375,131 @@ macro_rules! ok {
     };
 }
 
+/// What to look for in a column.
+enum Like<'t> {
+    Any,
+    Number(f64),
+    Words(&'t Wanted),
+}
+
+/// What a column's cells hold, read once: totals and look-ups by the thousand go through the same
+/// few columns.
+struct Column {
+    /// By row, without the empty ones.
+    cells: Vec<(u32, Known<Value>)>,
+    /// Where each number is, one written as text too, smallest first.
+    numbers: Vec<(f64, usize)>,
+    /// Where texts are by the hash of their loosest form.
+    words: HashMap<u64, Vec<usize>>,
+    /// Cells that leave a comparison with anything unsure.
+    unsure: Vec<usize>,
+}
+
+fn hashed(loose: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    loose.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Column {
+    fn push(&mut self, row: u32, value: Known<Value>) {
+        let at = self.cells.len();
+        match &value {
+            Ok(Value::Number(n)) => self.numbers.push((*n, at)),
+            Ok(Value::Text(text)) => {
+                match number_in(text) {
+                    Ok(Some(n)) => self.numbers.push((n, at)),
+                    Ok(None) => {}
+                    Err(_) => self.unsure.push(at),
+                }
+                if !text.is_ascii() && composed(text) {
+                    self.unsure.push(at);
+                }
+                let words = self.words.entry(hashed(&loosely(text)));
+                words.or_default().push(at);
+            }
+            Ok(_) => {}
+            Err(_) => self.unsure.push(at),
+        }
+        self.cells.push((row, value));
+    }
+
+    /// Every cell that is, or may be, what is looked for, in order. `None`: any may.
+    fn like(&self, wanted: &Like) -> Option<Vec<usize>> {
+        let mut out = self.unsure.clone();
+        match wanted {
+            Like::Number(n) => {
+                // Wider than any two numbers `number_order` is not sure to tell apart.
+                let around = n.abs() * 1e-12;
+                let from = self.numbers.partition_point(|(x, _)| *x < n - around);
+                let near = self.numbers[from..].iter();
+                out.extend(near.take_while(|(x, _)| *x <= n + around).map(|(_, at)| at));
+            }
+            Like::Words(wanted) if wanted.pattern.is_none() && !wanted.text.composed => {
+                out.extend(
+                    self.words
+                        .get(&hashed(&wanted.text.loose))
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            _ => return None,
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+}
+
+/// By sheet and column; `None` for one whose text is too much to keep.
+type Columns = HashMap<(usize, u32), Option<Rc<Column>>>;
+
+/// The cells of a block that meet a criterion: a report asks for the same twelve months in every
+/// row.
+type Picks = HashMap<(usize, Bounds, String), Rc<Vec<(u32, u32)>>>;
+/// The most of them kept, and the most numbers one function takes.
+const PLACES: usize = 4_000_000;
+
+/// The most text of columns kept beside the book's own.
+const COLUMN_TEXT: usize = 16 << 20;
+
 struct Work<'a> {
     book: &'a Book,
     /// The formulas to work out again, and those worked out so far; `None` when one cannot be.
     stale: &'a BTreeSet<At>,
     done: HashMap<At, Option<Value>>,
+    /// How many of each column's formulas are still to be worked out.
+    left: HashMap<(usize, u32), usize>,
+    columns: std::cell::RefCell<Columns>,
+    texts: std::cell::Cell<usize>,
+    picks: std::cell::RefCell<Picks>,
+    held: std::cell::Cell<usize>,
     /// Formulas whose stored result was right when the file was saved and need not be now.
     aged: &'a BTreeSet<At>,
     spent: std::cell::Cell<usize>,
+}
+
+/// Goes through the cells of a block the sheet has, in order. It jumps from one to the next: a
+/// block may be a million rows with two in it. Each jump is a `None`, for who counts the steps.
+fn across(
+    sheet: &Sheet,
+    (r0, c0, r1, c1): Bounds,
+) -> impl Iterator<Item = Option<((u32, u32), &Cell)>> {
+    let mut run = sheet.cells.range((r0, c0)..=(r1, c1));
+    std::iter::from_fn(move || {
+        let (&(r, c), cell) = run.next()?;
+        if c < c0 {
+            run = sheet.cells.range((r, c0)..=(r1, c1));
+        } else if c > c1 {
+            if r == r1 {
+                return None;
+            }
+            run = sheet.cells.range((r + 1, c0)..=(r1, c1));
+        } else {
+            return Some(Some(((r, c), cell)));
+        }
+        Some(None)
+    })
 }
 
 impl Work<'_> {
@@ -1307,42 +1535,96 @@ impl Work<'_> {
         cell.map_or(Ok(Value::Empty), |cell| self.value((sheet, r, c), cell))
     }
 
-    /// Goes through the cells of a block the sheet has, in order, until `f` has seen enough. It
-    /// jumps from one the sheet has to the next: a block may be a million rows with two in it.
-    fn walk(&self, cells: &Cells, mut f: impl FnMut(At, &Cell) -> Known<bool>) -> Known<()> {
-        let sheet = self.book.sheet(cells.sheet);
-        let (r0, c0, r1, c1) = cells.bounds;
-        let mut run = sheet.cells.range((r0, c0)..=(r1, c1));
-        while let Some((&(r, c), cell)) = run.next() {
-            self.spend(1)?;
-            if c < c0 {
-                run = sheet.cells.range((r, c0)..=(r1, c1));
-            } else if c > c1 {
-                if r == r1 {
-                    break;
-                }
-                run = sheet.cells.range((r + 1, c0)..=(r1, c1));
-            } else if !f((cells.sheet, r, c), cell)? {
+    /// A column read once, unless formulas in it are still to come.
+    fn column(&self, sheet: usize, col: u32) -> Known<Option<Rc<Column>>> {
+        if self.left.get(&(sheet, col)).is_some_and(|left| *left > 0) {
+            return Ok(None);
+        }
+        if let Some(column) = self.columns.borrow().get(&(sheet, col)) {
+            return Ok(column.clone());
+        }
+        let mut column = Column {
+            cells: Vec::new(),
+            numbers: Vec::new(),
+            words: HashMap::new(),
+            unsure: Vec::new(),
+        };
+        let mut letters = self.texts.get();
+        for one in across(self.book.sheet(sheet), (0, col, MAX_ROW - 1, col)) {
+            self.spend(2)?;
+            let Some(((r, c), cell)) = one else { continue };
+            self.spend(folding(&cell.text))?;
+            let value = self.value((sheet, r, c), cell);
+            if let Ok(Value::Text(text)) = &value {
+                letters += text.len();
+            }
+            if letters > COLUMN_TEXT {
                 break;
             }
+            if !matches!(value, Ok(Value::Empty)) {
+                column.push(r, value);
+            }
         }
-        Ok(())
+        column.numbers.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let column = (letters <= COLUMN_TEXT).then(|| {
+            self.texts.set(letters);
+            Rc::new(column)
+        });
+        let mut columns = self.columns.borrow_mut();
+        columns.insert((sheet, col), column.clone());
+        Ok(column)
     }
 
-    /// What the cells of a block hold and where, counted from its corner, leaving out empty ones.
+    /// Goes through what the cells of a block hold and where, counted from its corner, in order
+    /// and without empty ones, until `f` has seen enough. It may pass over any that are not
+    /// `like` what is looked for.
     fn each(
         &self,
         cells: &Cells,
-        mut f: impl FnMut((u32, u32), Value) -> Known<bool>,
+        like: Like,
+        mut f: impl FnMut((u32, u32), &Value) -> Known<bool>,
     ) -> Known<()> {
-        let (r0, c0, ..) = cells.bounds;
-        self.walk(cells, |at, cell| {
-            self.spend(cell.text.len() / 64)?;
-            match self.value(at, cell)? {
-                Value::Empty => Ok(true),
-                value => f((at.1 - r0, at.2 - c0), value),
+        let (r0, c0, r1, c1) = cells.bounds;
+        let column = if c0 == c1 && r1 - r0 >= 32 {
+            self.column(cells.sheet, c0)?
+        } else {
+            None
+        };
+        if let Some(column) = column {
+            let from = column.cells.partition_point(|(r, _)| *r < r0);
+            let to = column.cells.partition_point(|(r, _)| *r <= r1);
+            let places = column.like(&like);
+            self.spend(1 + places.as_ref().map_or(0, Vec::len))?;
+            for i in 0..places.as_ref().map_or(to - from, Vec::len) {
+                let at = places.as_ref().map_or(from + i, |places| places[i]);
+                // Next to a walk through the sheet going down a column takes no time.
+                if i % 8 == 0 {
+                    self.spend(1)?;
+                }
+                if !(from..to).contains(&at) {
+                    continue;
+                }
+                let (r, value) = &column.cells[at];
+                if !f((r - r0, 0), value.as_ref().map_err(|_| Unknown)?)? {
+                    break;
+                }
             }
-        })
+            return Ok(());
+        }
+        for one in across(self.book.sheet(cells.sheet), cells.bounds) {
+            self.spend(1)?;
+            let Some(((r, c), cell)) = one else { continue };
+            self.spend(cell.text.len() / 64)?;
+            match self.value((cells.sheet, r, c), cell)? {
+                Value::Empty => {}
+                value => {
+                    if !f((r - r0, c - c0), &value)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn eval(&self, node: &Node) -> Known<Value> {
@@ -1433,10 +1715,10 @@ impl Work<'_> {
         for arg in args {
             match arg {
                 Node::Missing => out.push(0.0),
-                Node::Cells(cells) => self.each(cells, |_, value| {
+                Node::Cells(cells) => self.each(cells, Like::Any, |_, value| {
                     match value {
-                        Value::Number(n) => out.push(n),
-                        Value::Error(_) => fail(&mut failed, value)?,
+                        Value::Number(n) => out.push(*n),
+                        Value::Error(_) => fail(&mut failed, value.clone())?,
                         _ => {}
                     }
                     Ok(true)
@@ -1455,6 +1737,9 @@ impl Work<'_> {
                     }
                 }
             }
+            if out.len() > PLACES {
+                return Err(Unknown);
+            }
         }
         Ok(failed.map_or(Ok(out), Err))
     }
@@ -1464,14 +1749,33 @@ impl Work<'_> {
         let mut out = Vec::new();
         for arg in args {
             if let Node::Cells(cells) = arg {
-                self.each(cells, |_, value| {
-                    out.push((value, true));
+                self.each(cells, Like::Any, |_, value| {
+                    let text = if let Value::Text(text) = value {
+                        text
+                    } else {
+                        ""
+                    };
+                    self.spend(1 + text.len() / 16)?;
+                    out.push((value.clone(), true));
                     Ok(true)
                 })?;
             } else {
                 out.push((self.eval(arg)?, false));
             }
         }
+        Ok(out)
+    }
+
+    /// The cells of a block, counted from its corner, that meet a criterion.
+    fn meeting(&self, cells: &Cells, wanted: &Criterion) -> Known<Vec<(u32, u32)>> {
+        let mut out = Vec::new();
+        self.each(cells, wanted.like(), |at, value| {
+            self.spend(wanted.cost(value))?;
+            if wanted.met(value)? {
+                out.push(at);
+            }
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -1486,19 +1790,24 @@ impl Work<'_> {
             if *size.get_or_insert(cells.size()) != cells.size() {
                 return Err(Unknown);
             }
-            let wanted = Criterion::new(&self.eval(wanted)?)?;
-            let mut here = Vec::new();
-            self.each(cells, |at, value| {
-                if let (Criterion::Words(wanted), Value::Text(text)) = (&wanted, &value) {
-                    self.spend(wanted.cost(text))?;
+            let wanted = self.eval(wanted)?;
+            let key = (cells.sheet, cells.bounds, format!("{wanted:?}"));
+            let here = self.picks.borrow().get(&key).cloned();
+            let here = match here {
+                Some(here) => here,
+                None => {
+                    let here = Rc::new(self.meeting(cells, &Criterion::new(&wanted)?)?);
+                    self.held
+                        .set(self.held.get() + here.len() + key.2.len() / 8);
+                    if self.held.get() < PLACES {
+                        self.picks.borrow_mut().insert(key, here.clone());
+                    }
+                    here
                 }
-                if wanted.met(&value)? {
-                    here.push(at);
-                }
-                Ok(true)
-            })?;
+            };
+            self.spend(here.len() / 8)?;
             out = Some(match out {
-                None => here,
+                None => here.to_vec(),
                 // Both in order.
                 Some(mut out) => {
                     out.retain(|at| here.binary_search(at).is_ok());
@@ -1543,30 +1852,42 @@ impl Work<'_> {
         };
         let mut last = None;
         let mut before: Option<Value> = None;
-        self.each(cells, |(r, c), value| {
+        let like = match (&words, wanted) {
+            _ if near => Like::Any,
+            (Some(words), _) => Like::Words(words),
+            (_, Value::Number(n)) => Like::Number(*n),
+            _ => Like::Any,
+        };
+        self.each(cells, like, |(r, c), value| {
             // A cell of another kind never matches, an empty one included.
-            if std::mem::discriminant(&value) != std::mem::discriminant(wanted) {
+            if std::mem::discriminant(value) != std::mem::discriminant(wanted) {
                 return Ok(true);
             }
             if near {
+                self.spend(1)?;
+                for one in [value, wanted] {
+                    if let Value::Text(text) = one {
+                        self.spend(2 * folding(text))?;
+                    }
+                }
                 // Excel halves its way to it, so in a run out of order it lands anywhere.
                 if let Some(before) = &before {
-                    if compare(before, &value, true)?.is_gt() {
+                    if compare(before, value, true)?.is_gt() {
                         return Err(Unknown);
                     }
                 }
-                if compare(&value, wanted, true)?.is_le() {
+                if compare(value, wanted, true)?.is_le() {
                     last = Some(r + c);
                 }
-                before = Some(value);
+                before = Some(value.clone());
                 return Ok(true);
             }
-            let same = match (&words, &value) {
+            let same = match (&words, value) {
                 (Some(words), Value::Text(text)) => {
                     self.spend(words.cost(text))?;
                     words.is(text)?
                 }
-                _ => equal(&value, wanted, true)?,
+                _ => equal(value, wanted, true)?,
             };
             if same {
                 last = Some(r + c);
@@ -1634,6 +1955,7 @@ impl Work<'_> {
                     (from, Some(ok!(self.number(args, 1)?)))
                 };
                 let mut all = ok!(self.numbers(from)?);
+                self.spend(all.len())?;
                 all.sort_by(f64::total_cmp);
                 let n = all.len();
                 match rank {
@@ -1688,8 +2010,8 @@ impl Work<'_> {
                 };
                 let (rows, cols) = cells.size();
                 let mut left = f64::from(rows + 1) * f64::from(cols + 1);
-                self.each(cells, |_, value| {
-                    if value != Value::Text(String::new()) {
+                self.each(cells, Like::Any, |_, value| {
+                    if !matches!(value, Value::Text(text) if text.is_empty()) {
                         left -= 1.0;
                     }
                     Ok(true)
@@ -1708,15 +2030,16 @@ impl Work<'_> {
                         return Err(Unknown);
                     }
                     let mut here = BTreeMap::new();
-                    self.each(cells, |at, value| {
+                    self.each(cells, Like::Any, |at, value| {
                         match value {
                             Value::Number(n) => {
-                                here.insert(at, n);
+                                self.spend(2)?;
+                                here.insert(at, *n);
                             }
-                            Value::Error(_) if failed.as_ref().is_some_and(|e| *e != value) => {
+                            Value::Error(_) if failed.as_ref().is_some_and(|e| e != value) => {
                                 return Err(Unknown)
                             }
-                            Value::Error(_) => failed = Some(value),
+                            Value::Error(_) => failed = Some(value.clone()),
                             _ => {}
                         }
                         Ok(true)
@@ -2113,14 +2436,23 @@ fn stored(cell: &Cell) -> Known<Value> {
 // ---- What feeds what ----
 
 /// The most steps finding what a change reaches takes, and the most working it out does: a
-/// second or two at worst. Past either no result is kept that the change may have reached.
+/// second or two at worst. Past the first no result is kept, past the second those worked out
+/// by then are.
 const REACH_LIMIT: usize = 50_000_000;
 const WORK_LIMIT: usize = 20_000_000;
+/// Steps noting down one reader takes, for the memory it stays in.
+const NOTE: usize = 10;
+/// The sheets of what stands between a cell and its readers, at a row of its own: a defined name
+/// and a block of cells. Many formulas read one of many cells without a note for each pair.
+const NAMES: usize = usize::MAX;
+const BLOCKS: usize = usize::MAX - 1;
 
 /// What a formula reads, going by its words, so also for one this module does not work out.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Reach {
     cells: Vec<Cells>,
+    /// By number.
+    names: Vec<u32>,
     /// Cells its words do not name: INDIRECT and the like.
     anywhere: bool,
     /// The time, or chance.
@@ -2145,10 +2477,15 @@ fn ties(words: &str, after_table: bool) -> bool {
     }
 }
 
-/// `names` says what each defined name and table reads; without it this is such a definition,
-/// whose own names are not followed.
-fn reach(book: &Book, home: usize, formula: &str, names: Option<&HashMap<String, Reach>>) -> Reach {
+/// `names` numbers the defined names and tables. The home of what one stands for is [`NAMES`].
+fn reach(book: &Book, home: usize, formula: &str, names: &HashMap<&str, u32>) -> Reach {
     let mut out = Reach::default();
+    // Longer than Excel takes.
+    if formula.len() > FORMULA_TEXT && formula.chars().count() > FORMULA_TEXT {
+        out.anywhere = true;
+        return out;
+    }
+    let defines = home == NAMES;
     let mut resized = false;
     let mut table = false;
     for (token, from, to) in tokens(formula) {
@@ -2157,8 +2494,8 @@ fn reach(book: &Book, home: usize, formula: &str, names: Option<&HashMap<String,
             Token::Area(sheet, area) => {
                 let held = |c: Corner| c.row.is_none_or(|r| r.1) && c.col.is_none_or(|c| c.1);
                 // In a definition a reference without `$` is counted from the cell using it.
-                out.anywhere |= names.is_none() && !(held(area.from) && area.to.is_none_or(held));
-                if names.is_none() && sheet.is_none() {
+                out.anywhere |= defines && !(held(area.from) && area.to.is_none_or(held));
+                if defines && sheet.is_none() {
                     out.anywhere = true;
                 } else if let Some(sheet) = sheet_at(book, home, sheet.as_deref()) {
                     out.cells.push(Cells {
@@ -2168,16 +2505,9 @@ fn reach(book: &Book, home: usize, formula: &str, names: Option<&HashMap<String,
                 }
             }
             Token::Name(name) | Token::Function(name)
-                if book.names.contains_key(&name.to_lowercase()) =>
+                if names.contains_key(&name.to_lowercase()[..]) =>
             {
-                match names.and_then(|names| names.get(&name.to_lowercase())) {
-                    Some(reach) => {
-                        out.cells.extend(&reach.cells);
-                        out.anywhere |= reach.anywhere;
-                        out.clock |= reach.clock;
-                    }
-                    None => out.anywhere = true,
-                }
+                out.names.push(names[&name.to_lowercase()[..]]);
                 table = true;
             }
             Token::Function(name) => match name.as_str() {
@@ -2193,7 +2523,7 @@ fn reach(book: &Book, home: usize, formula: &str, names: Option<&HashMap<String,
         }
     }
     if resized {
-        match names.and_then(|_| parse(book, home, formula)) {
+        match (!defines).then(|| parse(book, home, formula)).flatten() {
             Some(node) => gather(&node, &mut out.cells),
             None => out.anywhere = true,
         }
@@ -2214,9 +2544,10 @@ enum Lane {
 /// Who reads each cell and each block.
 struct Readers<'a> {
     book: &'a Book,
-    one: HashMap<At, Vec<At>>,
-    blocks: Vec<(Bounds, Vec<At>)>,
-    lanes: HashMap<Lane, Vec<usize>>,
+    /// Each cell, name or block with one that reads it, in order.
+    one: Vec<(At, At)>,
+    blocks: Vec<Bounds>,
+    lanes: HashMap<Lane, Vec<u32>>,
     anywhere: Vec<At>,
     clock: Vec<At>,
     /// Array formulas and data tables, by the corner their formula is in.
@@ -2225,15 +2556,11 @@ struct Readers<'a> {
 
 impl<'a> Readers<'a> {
     fn new(book: &'a Book, formulas: &BTreeSet<At>) -> Option<Readers<'a>> {
-        let names: HashMap<String, Reach> = book
-            .names
-            .iter()
-            .map(|(name, words)| (name.clone(), reach(book, usize::MAX, words, None)))
-            .collect();
-        let mut known: HashMap<(usize, Bounds), usize> = HashMap::new();
+        let names: HashMap<&str, u32> = book.names.keys().map(String::as_str).zip(0..).collect();
+        let mut known: HashMap<(usize, Bounds), u32> = HashMap::new();
         let mut out = Readers {
             book,
-            one: HashMap::new(),
+            one: Vec::new(),
             blocks: Vec::new(),
             lanes: HashMap::new(),
             anywhere: Vec::new(),
@@ -2249,34 +2576,38 @@ impl<'a> Readers<'a> {
         let mut steps = 0;
         let mut filled = BTreeSet::new();
         for (at, cells) in &out.spread {
-            for one in out.inside(cells) {
-                steps += 1;
-                if one != *at {
-                    filled.insert(one);
+            for one in across(book.sheet(cells.sheet), cells.bounds) {
+                steps += 5;
+                if steps > REACH_LIMIT {
+                    return None;
                 }
-            }
-            if steps > REACH_LIMIT {
-                return None;
+                let one = one.map(|((r, c), _)| (cells.sheet, r, c));
+                filled.extend(one.filter(|one| one != at));
             }
         }
-        for &at in formulas {
+        let defined = names
+            .iter()
+            .map(|(name, i)| ((NAMES, *i, 0), &book.names[*name][..]));
+        let written = formulas.iter().filter_map(|&at| {
             let cell = &book.sheet(at.0).cells[&(at.1, at.2)];
-            if !cell.formula {
-                // A data table, or a cell the file says shares a formula it does not have.
-                if !filled.contains(&at) {
-                    out.anywhere.push(at);
-                }
+            // Without one it is in a data table, or shares a formula the file does not have.
+            let formula = if cell.formula { words(cell) } else { "" };
+            (cell.formula || !filled.contains(&at)).then_some((at, formula))
+        });
+        for (at, formula) in defined.chain(written) {
+            if formula.is_empty() {
+                out.anywhere.push(at);
                 continue;
             }
-            let reach = reach(book, at.0, words(cell), Some(&names));
-            steps += reach.cells.len();
+            let reach = reach(book, at.0, formula, &names);
+            steps += NOTE * (reach.cells.len() + reach.names.len());
             if steps > REACH_LIMIT {
                 return None;
             }
             for cells in &reach.cells {
                 let (sheet, (r0, c0, r1, c1)) = (cells.sheet, cells.bounds);
                 if cells.size() == (0, 0) {
-                    out.one.entry((sheet, r0, c0)).or_default().push(at);
+                    out.one.push(((sheet, r0, c0), at));
                     continue;
                 }
                 let i = *known.entry((sheet, cells.bounds)).or_insert_with(|| {
@@ -2287,14 +2618,18 @@ impl<'a> Readers<'a> {
                         }
                         _ => vec![Lane::Sheet(sheet)],
                     };
+                    let i = out.blocks.len() as u32;
+                    steps += NOTE * lanes.len();
                     for lane in lanes {
-                        out.lanes.entry(lane).or_default().push(out.blocks.len());
+                        out.lanes.entry(lane).or_default().push(i);
                     }
-                    out.blocks.push((cells.bounds, Vec::new()));
-                    out.blocks.len() - 1
+                    out.blocks.push(cells.bounds);
+                    i
                 });
-                out.blocks[i].1.push(at);
+                out.one.push(((BLOCKS, i, 0), at));
             }
+            let names = reach.names.iter();
+            out.one.extend(names.map(|&i| ((NAMES, i, 0), at)));
             if reach.anywhere {
                 out.anywhere.push(at);
             }
@@ -2302,14 +2637,8 @@ impl<'a> Readers<'a> {
                 out.clock.push(at);
             }
         }
+        out.one.sort_unstable();
         Some(out)
-    }
-
-    fn inside(&self, cells: &Cells) -> impl Iterator<Item = At> + 'a {
-        let (sheet, (r0, c0, r1, c1)) = (cells.sheet, cells.bounds);
-        let all = self.book.sheet(sheet).cells.range((r0, c0)..=(r1, c1));
-        all.map(move |(&(r, c), _)| (sheet, r, c))
-            .filter(move |(.., c)| (c0..=c1).contains(c))
     }
 
     /// `roots` and every formula they feed, straight or through others.
@@ -2323,7 +2652,9 @@ impl<'a> Readers<'a> {
             if !seen.insert(at) {
                 continue;
             }
-            next.extend(self.one.get(&at).into_iter().flatten());
+            let from = self.one.partition_point(|(read, _)| *read < at);
+            let readers = self.one[from..].iter().take_while(|(read, _)| *read == at);
+            next.extend(readers.map(|(_, reader)| reader));
             for lane in [
                 Lane::Row(at.0, at.1),
                 Lane::Column(at.0, at.2),
@@ -2337,20 +2668,34 @@ impl<'a> Readers<'a> {
                     return None;
                 }
                 blocks.retain(|&i| {
-                    let ((r0, c0, r1, c1), readers) = &self.blocks[i];
-                    let inside = (r0..=r1).contains(&&at.1) && (c0..=c1).contains(&&at.2);
+                    let (r0, c0, r1, c1) = self.blocks[i as usize];
+                    let inside = (r0..=r1).contains(&at.1) && (c0..=c1).contains(&at.2);
                     if inside {
-                        next.extend(readers);
+                        next.push((BLOCKS, i, 0));
                     }
                     !inside
                 });
             }
             if let Some(cells) = self.spread.get(&at) {
-                next.extend(self.inside(cells));
+                for one in across(self.book.sheet(cells.sheet), cells.bounds) {
+                    steps += 1;
+                    next.extend(one.map(|((r, c), _)| (cells.sheet, r, c)));
+                }
             }
         }
         Some(seen)
     }
+}
+
+/// How many notes of who reads what a book takes.
+#[cfg(test)]
+pub(super) fn notes(book: &Book) -> Option<usize> {
+    let sheets = book.every_sheet().enumerate();
+    let cells =
+        sheets.flat_map(|(i, sheet)| sheet.cells.iter().map(move |(at, cell)| (i, at, cell)));
+    let formulas = cells.filter(|(.., cell)| cell.formula || cell.locked);
+    let formulas = formulas.map(|(i, (r, c), _)| (i, *r, *c)).collect();
+    Some(Readers::new(book, &formulas)?.one.len())
 }
 
 fn words(cell: &Cell) -> &str {
@@ -2383,7 +2728,6 @@ pub(super) fn work_out(book: &mut Book, touched: Option<&BTreeSet<At>>) -> Vec<A
         let results = match results {
             Ok(results) => results,
             Err(_) if touched.is_none() => Vec::new(),
-            // Some totals new and some old would be worse than none.
             Err(lost) => lost.into_iter().map(|at| (at, None)).collect(),
         };
         for (at, value) in results {
@@ -2430,8 +2774,8 @@ fn settle(book: &mut Book, (i, r, c): At, value: Option<Value>) -> bool {
     true
 }
 
-/// What each formula that may say something else now comes to. When finding that out takes too
-/// long, or a sheet was not read whole, all that may.
+/// What each formula that may say something else now comes to. When it takes too long to find
+/// those, or a sheet was not read whole, all that may.
 fn again(
     book: &Book,
     formulas: &BTreeSet<At>,
@@ -2453,28 +2797,92 @@ fn again(
     }
     let clock = readers.clock.iter().copied();
     let aged = readers.fed(clock).ok_or_else(everything)?;
+    let mut left: HashMap<(usize, u32), usize> = HashMap::new();
+    for &(sheet, _, c) in &stale {
+        *left.entry((sheet, c)).or_default() += 1;
+    }
+    let by_column: BTreeSet<At> = stale.iter().map(|&(sheet, r, c)| (sheet, c, r)).collect();
+    // Results count against the text a book may hold as what they take the place of did.
+    let mut letters = 0;
+    for (i, sheet) in book.every_sheet().enumerate() {
+        for (&(r, c), cell) in &sheet.cells {
+            let old = stale.contains(&(i, r, c));
+            letters += cell.input.len() + if old { 0 } else { cell.text.len() };
+        }
+    }
     let mut work = Work {
         book,
         stale: &stale,
         done: HashMap::new(),
+        left,
+        columns: Default::default(),
+        texts: Default::default(),
+        picks: Default::default(),
+        held: Default::default(),
         aged: &aged,
         spent: std::cell::Cell::new(0),
     };
     // Each formula after the ones it reads, without recursion: a running balance is a chain as
     // long as its column.
     let mut open: BTreeSet<At> = BTreeSet::new();
-    for &first in &stale {
-        let mut stack = vec![(first, None::<Option<Node>>)];
-        while let Some((at, node)) = stack.pop() {
+    // Blocks whose formulas are done, or are what waits for this one, round a circle.
+    let mut looked: HashSet<(usize, Bounds)> = HashSet::new();
+    // Column by column, so that what goes over a column finds it done.
+    'all: for &(sheet, c, r) in &by_column {
+        let mut stack = vec![((sheet, r, c), None::<(Option<Node>, Vec<Cells>)>)];
+        while let Some((at, waits)) = stack.pop() {
+            // Those done by now read nothing that is not, so they stay.
+            if work.over() {
+                break 'all;
+            }
             if work.done.contains_key(&at) {
                 continue;
             }
-            if let Some(node) = node {
+            if let Some((node, mut areas)) = waits {
+                // One block after another: the formulas of the next may read this one.
+                if let Some(Cells { sheet, bounds }) = areas.pop() {
+                    stack.push((at, Some((node, areas))));
+                    if !looked.insert((sheet, bounds)) {
+                        continue;
+                    }
+                    let (r0, c0, r1, c1) = bounds;
+                    let mut found = |one: At| {
+                        if !work.done.contains_key(&one) && !open.contains(&one) {
+                            stack.push((one, None));
+                            let _ = work.spend(8);
+                        }
+                        work.spend(1).is_ok()
+                    };
+                    // By whichever is fewer, so that only the block's own are looked at.
+                    if r1 - r0 < c1 - c0 {
+                        (r0..=r1).all(|r| {
+                            let here = stale.range((sheet, r, c0)..=(sheet, r, c1));
+                            work.spend(1).is_ok() && here.copied().all(&mut found)
+                        });
+                    } else {
+                        (c0..=c1).all(|c| {
+                            let left = work.left.get(&(sheet, c)).is_some_and(|left| *left > 0);
+                            let here = by_column.range((sheet, c, r0)..=(sheet, c, r1));
+                            let mut here = here.map(|&(sheet, c, r)| (sheet, r, c));
+                            work.spend(1).is_ok() && (!left || here.all(&mut found))
+                        });
+                    }
+                    continue;
+                }
                 let value = node.and_then(|node| work.eval(&node).ok());
                 if work.over() {
-                    return Err(stale);
+                    break 'all;
                 }
-                work.done.insert(at, value);
+                let length = match &value {
+                    Some(Value::Text(text)) => text.len(),
+                    _ => 0,
+                };
+                let fits = letters + length <= book.most_text;
+                letters += if fits { length } else { 0 };
+                work.done.insert(at, value.filter(|_| fits));
+                if let Some(left) = work.left.get_mut(&(at.0, at.2)) {
+                    *left -= 1;
+                }
                 continue;
             }
             if !open.insert(at) {
@@ -2489,23 +2897,15 @@ fn again(
             if let Some(node) = &node {
                 gather(node, &mut areas);
             }
-            stack.push((at, Some(node)));
+            stack.push((at, Some((node, areas))));
             let _ = work.spend(1 + cell.input.len() / 16);
-            for area in &areas {
-                let _ = work.walk(area, |one, cell| {
-                    if (cell.formula || cell.locked)
-                        && stale.contains(&one)
-                        && !work.done.contains_key(&one)
-                        && !open.contains(&one)
-                    {
-                        stack.push((one, None));
-                    }
-                    Ok(true)
-                });
-            }
         }
     }
-    Ok(work.done.into_iter().collect())
+    let mut done = work.done;
+    Ok(stale
+        .iter()
+        .map(|at| (*at, done.remove(at).flatten()))
+        .collect())
 }
 
 fn gather(node: &Node, out: &mut Vec<Cells>) {
