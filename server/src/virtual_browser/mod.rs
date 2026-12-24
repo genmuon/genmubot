@@ -160,14 +160,12 @@ fn detect_platform_browser() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let home_dir = PathBuf::from(home);
-        for candidate in MAC_CANDIDATES {
-            let rel = candidate.trim_start_matches('/');
-            let path = home_dir.join(rel);
-            if path.is_file() {
-                return Some(path);
-            }
+    // The account's own home: a desktop backend's HOME is the app's isolated profile.
+    let profile = crate::service::Profile::from_env();
+    for candidate in MAC_CANDIDATES {
+        let path = profile.cli_home().join(candidate.trim_start_matches('/'));
+        if path.is_file() {
+            return Some(path);
         }
     }
     find_in_path(&[

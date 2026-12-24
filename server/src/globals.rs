@@ -29,7 +29,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("computer/direct.rs", "static OFFERS", "Computer use is one per desktop and off in team mode."),
     ("computer/direct.rs", "static SESSION", "Computer use is one per desktop and off in team mode."),
     ("computer/files.rs", "static UPLOADS", "Computer use is one per desktop and off in team mode."),
-    ("computer/files.rs", "var_os(\"HOME\")", "Personal desktop file-drop destination; computer use is off in team mode."),
     ("computer/routes.rs", "static PAUSE_CONTROL", "Tests only: task-local pause hook for control-request interleaving tests."),
     ("computer/terminal.rs", "static NEXT", "This computer's shells: never offered in team mode (`offered`); phase 3 keeps that gate."),
     ("computer/terminal.rs", "static SAID", "This computer's shells: never offered in team mode (`offered`); phase 3 keeps that gate."),
@@ -78,7 +77,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("usage.rs", "static THEIRS", "Keyed by computer UUID: each desktop's last report."),
     ("usage/scan.rs", "service::home()", "Runs inside the person's own sandbox, whose HOME is theirs."),
     ("virtual_browser/mod.rs", "static AVAILABLE", "Host browser executable discovery, shared across the machine."),
-    ("virtual_browser/mod.rs", "var(\"HOME\")", "Host browser executable discovery under ~/Applications on macOS."),
 ];
 
 /// Reads of where a person's things are. `Profile::from_env` is the one place they belong.

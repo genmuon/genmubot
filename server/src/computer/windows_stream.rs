@@ -792,10 +792,8 @@ mod imp {
                         chosen_output = Some((output, desc));
                         break;
                     }
-                    if chosen_output.is_none() {
-                        chosen_output = Some((output, desc));
-                    }
                 }
+                // On another graphics card: GDI captures that monitor instead.
                 let (output, desc) = chosen_output?;
                 let src_width =
                     (desc.desktop_coordinates.right - desc.desktop_coordinates.left).max(2) as u32;

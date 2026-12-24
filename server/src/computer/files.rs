@@ -67,8 +67,8 @@ fn uploads() -> &'static Mutex<HashMap<String, ActiveUpload>> {
     UPLOADS.get_or_init(Default::default)
 }
 
-pub(super) async fn handle(arguments: Value) -> Result<Value, String> {
-    file_request(arguments, |data| {
+pub(super) async fn handle(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, |data| {
         let mut reply = json!({"isError": false, "content": [{"type":"text"}]});
         reply["content"][0]["text"] = Value::String(data.to_string());
         reply
@@ -76,16 +76,21 @@ pub(super) async fn handle(arguments: Value) -> Result<Value, String> {
     .await
 }
 
-pub(super) async fn handle_json(arguments: Value) -> Result<Value, String> {
-    file_request(arguments, std::convert::identity).await
+pub(super) async fn handle_json(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, std::convert::identity).await
 }
 
 // Keep both file I/O and encoding large tool replies off the async worker.
-async fn file_request(arguments: Value, reply: fn(Value) -> Value) -> Result<Value, String> {
+async fn file_request(
+    a: &crate::App,
+    arguments: Value,
+    reply: fn(Value) -> Value,
+) -> Result<Value, String> {
+    let roots = roots_of(&a.profile);
     tokio::task::spawn_blocking(move || {
         let req: FileRequest =
             serde_json::from_value(arguments).map_err(|_| "输入无效".to_owned())?;
-        handle_sync(req, &default_roots()?).map(reply)
+        handle_sync(req, &roots).map(reply)
     })
     .await
     .map_err(|_| "电脑操作失败了。".to_owned())?
@@ -105,16 +110,13 @@ impl Roots {
     }
 }
 
-fn default_roots() -> Result<Roots, String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "路径无效".to_owned())?;
-    Ok(Roots {
+fn roots_of(profile: &crate::service::Profile) -> Roots {
+    // The account's own home: a desktop backend's HOME is the app's isolated profile.
+    let home = profile.cli_home();
+    Roots {
         desktop: home.join("Desktop"),
         downloads: home.join("Downloads"),
-    })
+    }
 }
 
 fn valid_transfer_id(id: &str) -> bool {
@@ -544,6 +546,27 @@ mod tests {
         fs::create_dir_all(&desktop).unwrap();
         fs::create_dir_all(&downloads).unwrap();
         (dir, Roots { desktop, downloads })
+    }
+
+    #[tokio::test]
+    async fn files_go_to_the_accounts_own_desktop_not_the_app_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, account) = (dir.path().join("profile"), dir.path().join("account"));
+        fs::create_dir_all(home.join("Desktop")).unwrap();
+        fs::create_dir_all(account.join("Desktop")).unwrap();
+        let (mut a, _folder) = crate::tests::with_bot();
+        let mut profile = (*a.profile).clone();
+        (profile.home, profile.history) = (home, Some(account.clone()));
+        a.profile = std::sync::Arc::new(profile);
+        let sent = json!({
+            "action":"upload_chunk", "transfer_id":uuid::Uuid::new_v4().to_string(),
+            "name":"notes.txt", "target":"desktop", "offset":0, "data":b64(b"hello"), "final":true,
+        });
+        handle_json(&a, sent).await.unwrap();
+        assert_eq!(
+            fs::read(account.join("Desktop/notes.txt")).unwrap(),
+            b"hello"
+        );
     }
 
     fn b64(data: &[u8]) -> String {

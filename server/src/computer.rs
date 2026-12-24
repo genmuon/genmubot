@@ -46,8 +46,8 @@ pub use shell::{
 };
 #[cfg(windows)]
 pub use shell::{windows_device_shell, WINDOWS_DEVICE_SHELL};
-pub use terminal::bot_shells;
 pub use terminal::route as terminal;
+pub use terminal::{bot_shells, close_bot_shell};
 pub use tools::definitions;
 
 /// Approvals to use an app share the connector action table under this name.
@@ -623,7 +623,8 @@ struct Remote {
     terminal: bool,
     /// A Mac's system permissions, as its helper last read them.
     permissions: Option<Permissions>,
-    active: Option<(String, u32)>,
+    /// The bot's action it is running.
+    active: Option<String>,
     jobs: mpsc::UnboundedSender<Value>,
     inbox: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>>,
 }

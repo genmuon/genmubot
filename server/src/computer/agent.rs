@@ -211,10 +211,12 @@ pub fn spawn(a: App) {
 // Move potentially large files and screenshots into the response without reserializing them.
 fn job_reply(id: impl serde::Serialize, done: Result<Value, String>) -> Value {
     let mut reply = json!({"job":id});
-    reply["result"] = done.unwrap_or_else(
-        |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
-    );
+    reply["result"] = done.unwrap_or_else(failed);
     reply
+}
+
+pub(super) fn failed(message: String) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":message}]})
 }
 
 /// A Linux computer's step, run beside the poll: a read waits for the shell, and the keys typed
@@ -245,7 +247,7 @@ fn shell(
         let arguments = job["arguments"].take();
         let done = match job["tool"].as_str() {
             Some("terminal") => terminal::step(arguments).await,
-            Some("files") => files::handle(arguments).await,
+            Some("files") => files::handle(&a, arguments).await,
             _ => Err("这台电脑只有终端。".into()),
         };
         let body = job_reply(&job["id"], done);
@@ -547,7 +549,7 @@ pub(super) async fn serve_with_relay(
             Err("这台电脑还不能传视频。".into())
         }
     } else if tool == "files" {
-        files::handle(arguments).await
+        files::handle(a, arguments).await
     } else if screen::OWNER.contains(&tool) {
         #[cfg(windows)]
         let windows_busy = tool == "input" && super::windows_bot::busy();

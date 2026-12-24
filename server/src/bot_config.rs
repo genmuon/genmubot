@@ -1761,6 +1761,7 @@ pub async fn delete(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     mark_deleted(&tx, &id)?;
     tx.commit()?;
     a.warm_pool.evict_bot(&id);
+    computer::close_bot_shell(&id);
     a.sync.remove_chat(&id);
     a.sync.bump_bots();
     a.sync.bump_waiting();
@@ -2064,6 +2065,7 @@ async fn purge_files(a: App, id: String) -> ApiResult {
             .remove_previous_workspace(&project, &id)
             .map_err(|error| conflict(&error))?;
         a.warm_pool.evict_bot(&id);
+        computer::close_bot_shell(&id);
         for directory in directories {
             delete_bot_directory(&directory)?;
         }
