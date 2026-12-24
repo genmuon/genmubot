@@ -8,10 +8,14 @@ license = "AGPL-3.0-only"
 [lib]
 name = "genmubot_server"
 path = "src/lib.rs"
+# Neither the documentation nor main.rs has tests. Looking there makes `cargo test` compile the whole
+# server a second time.
+doctest = false
 
 [[bin]]
 name = "genmubot"
 path = "src/main.rs"
+test = false
 
 [features]
 test-support = []
