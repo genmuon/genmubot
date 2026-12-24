@@ -124,8 +124,7 @@ pub fn moved(a: &App, path: &str, to: Option<&str>, name: Option<&str>) -> Resul
                 writable_folder(a, &c, &mine(to)).map_err(failed)?,
             )
         };
-        let moved =
-            move_into(&a.space.live, &file, &from, (&dir, &prefix, skills)).map_err(failed)?;
+        let moved = move_into(a, &file, &from, (&dir, &prefix, skills)).map_err(failed)?;
         touched(&a.space, &moved);
         key = moved["path"].as_str().unwrap_or_default().to_owned();
     }

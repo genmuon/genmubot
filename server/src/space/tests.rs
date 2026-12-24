@@ -2383,3 +2383,121 @@ async fn batch_move_requires_existing_directory_destination() {
     assert_eq!(body["succeeded"], json!(["mine/sub/a.md"]));
     assert!(mine_root.join("a.md").exists());
 }
+
+#[tokio::test]
+async fn a_watch_follows_a_move_and_hears_of_what_is_put_back() {
+    let (a, dir) = fixture();
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+        )
+        .unwrap();
+    let watch = |path: &str| {
+        let made =
+            crate::routines::create_watch(&a, &a.db(), "b", "watch", path, "look", true).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let post = |uri: &'static str, body: Value| {
+        let a = a.clone();
+        async move {
+            let (status, said) = call(&a, "POST", uri, json_body(body)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {said}");
+            said
+        }
+    };
+    let at = crate::time_util::now();
+    // The path watched, and the files its Bot has yet to be told of.
+    let state = |id: &str| -> (String, Vec<String>) {
+        crate::routines::tick(&a, at).unwrap();
+        a.db()
+            .query_row(
+                "SELECT path,pending FROM routine_watch WHERE routine_id=?1",
+                [id],
+                |r| {
+                    let pending: Option<String> = r.get(1)?;
+                    let pending: live::Changes = pending
+                        .map(|text| serde_json::from_str(&text).unwrap())
+                        .unwrap_or_default();
+                    Ok((r.get(0)?, pending.into_keys().collect()))
+                },
+            )
+            .unwrap()
+    };
+    let told = |id: &str| {
+        a.db()
+            .execute(
+                "UPDATE routine_watch SET pending=NULL WHERE routine_id=?1",
+                [id],
+            )
+            .unwrap();
+    };
+
+    let mine = dir.path().join("Genmubot");
+    for folder in ["in_100%", "in_100%2", "other"] {
+        std::fs::create_dir(mine.join(folder)).unwrap();
+    }
+    tools::write(&a, "in_100%/a.md", "one", None, "Sam").unwrap();
+    tools::write(&a, "in_100%2/a.md", "one", None, "Sam").unwrap();
+    crate::routines::tick(&a, at).unwrap();
+    let file = watch("mine/in_100%/a.md");
+    let neighbour = watch("mine/in_100%2/a.md");
+
+    // One change already collected and one not yet: both go along with a rename.
+    tools::write(&a, "in_100%/a.md", "two", None, "Sam").unwrap();
+    assert_eq!(state(&file).1, ["mine/in_100%/a.md"]);
+    let named = json!({"path": "mine/in_100%/a.md", "name": "b.md"});
+    post("/api/space/rename", named).await;
+    assert_eq!(
+        state(&file),
+        ("mine/in_100%/b.md".into(), vec!["mine/in_100%/b.md".into()])
+    );
+    told(&file);
+    tools::write(&a, "in_100%/b.md", "three", None, "Sam").unwrap();
+    tools::moved(&a, "in_100%/b.md", None, Some("c.md")).unwrap();
+    assert_eq!(
+        state(&file),
+        ("mine/in_100%/c.md".into(), vec!["mine/in_100%/c.md".into()])
+    );
+    told(&file);
+
+    // So does a move of the folder it is in, each way there is to move one.
+    let into = json!({"path": "mine/in_100%", "to": "mine/other"});
+    post("/api/space/move", into).await;
+    assert_eq!(state(&file).0, "mine/other/in_100%/c.md");
+    let back = json!({"action": "move", "paths": ["mine/other/in_100%"], "to": "mine"});
+    post("/api/space/batch", back).await;
+    assert_eq!(state(&file).0, "mine/in_100%/c.md");
+    tools::moved(&a, "in_100%/c.md", Some("other"), Some("d.md")).unwrap();
+    assert_eq!(state(&file).0, "mine/other/d.md");
+    told(&file);
+    tools::write(&a, "other/d.md", "four", None, "Sam").unwrap();
+    assert_eq!(state(&file).1, ["mine/other/d.md"]);
+    assert_eq!(
+        state(&neighbour),
+        ("mine/in_100%2/a.md".into(), Vec::new()),
+        "a name that only starts the same"
+    );
+
+    // A file out of the trash and an earlier version of a spreadsheet are changes too.
+    let folder = watch("mine/other");
+    std::fs::write(mine.join("other/list.csv"), "a,b\n").unwrap();
+    let edits = json!([{"sheet": "", "row": 0, "col": 0, "value": "x"}]);
+    let edit = json!({"path": "mine/other/list.csv", "edits": edits});
+    post("/api/space/sheet", edit).await;
+    state(&folder);
+    told(&folder);
+    let uri = format!("/api/space/history?path={}", enc("mine/other/list.csv"));
+    let (_, versions) = call(&a, "GET", &uri, None).await;
+    let first = versions["versions"].as_array().unwrap().last().unwrap()["id"].clone();
+    let earlier = json!({"path": "mine/other/list.csv", "id": first});
+    post("/api/space/history/restore", earlier).await;
+    assert_eq!(state(&folder).1, ["mine/other/list.csv"]);
+    told(&folder);
+    post("/api/space/delete", json!({"path": "mine/other/list.csv"})).await;
+    assert!(state(&folder).1.is_empty());
+    let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
+    let kept = json!({"id": trash["items"][0]["id"]});
+    post("/api/space/trash/restore", kept).await;
+    assert_eq!(state(&folder).1, ["mine/other/list.csv"]);
+}

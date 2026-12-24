@@ -179,6 +179,35 @@ pub fn create_watch(
     Ok(made)
 }
 
+/// `from`, a file or folder in My files, is at `to` now: what watches it, or something in it,
+/// goes on watching it there. Moved out of My files, it can no longer be watched.
+/// Known limit: a move that reports an error after the file arrived leaves the watch behind.
+pub fn follow(a: &App, c: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+    if from == to || !from.starts_with("mine/") || !to.starts_with("mine/") {
+        return Ok(());
+    }
+    a.space.live.follow(from, to);
+    let watches = c
+        .prepare("SELECT routine_id,path,pending FROM routine_watch")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<(String, String, Option<String>)>, _>>()?;
+    for (id, path, pending) in watches {
+        let now = space::live::moved_key(&path, from, to).unwrap_or_else(|| path.clone());
+        let told = pending
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .map(|changes| space::live::moved_changes(changes, from, to))
+            .and_then(|changes| serde_json::to_string(&changes).ok());
+        if now != path || told != pending {
+            c.execute(
+                "UPDATE routine_watch SET path=?2,pending=?3 WHERE routine_id=?1",
+                params![id, now, told],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_name(name: &str) -> Result<&str, ApiError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || name.len() > 100 {

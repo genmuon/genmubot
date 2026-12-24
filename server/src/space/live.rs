@@ -269,6 +269,21 @@ pub struct Session {
 /// File key → who changed it (`ChangeAuthor::Other` for external or unnamed edits).
 pub type Changes = BTreeMap<String, BTreeSet<ChangeAuthor>>;
 
+/// Where `key` is once `from` was moved to `to`: none when it is neither `from` nor in it.
+pub fn moved_key(key: &str, from: &str, to: &str) -> Option<String> {
+    let rest = key.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+}
+
+pub fn moved_changes(changes: Changes, from: &str, to: &str) -> Changes {
+    let mut moved = Changes::new();
+    for (key, who) in changes {
+        let key = moved_key(&key, from, to).unwrap_or(key);
+        moved.entry(key).or_default().extend(who);
+    }
+    moved
+}
+
 /// The sessions open on one server.
 #[derive(Default)]
 pub struct Sessions {
@@ -402,7 +417,14 @@ impl Sessions {
         std::mem::take(&mut self.changes.lock().unwrap())
     }
 
-    /// Someone made, put or moved a file to `key` (`/api/space/new`, `upload`, `move`).
+    /// What changed at `from` before it was moved to `to`, and was not collected yet, changed
+    /// there.
+    pub fn follow(&self, from: &str, to: &str) {
+        let mut changes = self.changes.lock().unwrap();
+        *changes = moved_changes(std::mem::take(&mut changes), from, to);
+    }
+
+    /// Someone made, put, moved or restored a file at `key`.
     pub fn touched(&self, key: &str) {
         self.changes
             .lock()
