@@ -487,6 +487,7 @@ fn request(id: &str) -> BotMessage {
         queue: false,
         supplement: None,
         expected_task: None,
+        expected_question: None,
         mode: None,
     }
 }
@@ -526,6 +527,7 @@ async fn attachments_bind_retry_and_stay_in_the_working_directory() {
         queue: false,
         supplement: None,
         expected_task: None,
+        expected_question: None,
         mode: None,
     };
     let first = send(
@@ -6180,6 +6182,103 @@ async fn a_tab_is_another_conversation_with_the_same_bot() {
     )
     .await
     .is_err());
+}
+
+/// Words typed into a system notification answer the question it showed or nothing at all.
+#[tokio::test]
+async fn words_for_one_question_never_answer_another_or_approve() {
+    let plain = json!([{"question":"Which city?","options":[]}]);
+    for (case, questions, accepted) in [
+        ("plain", plain.clone(), true),
+        (
+            "no options field",
+            json!([{"question":"Which city?"}]),
+            true,
+        ),
+        (
+            "a confirmation",
+            json!([{"question":"Delete it?","options":["Yes","No"]}]),
+            false,
+        ),
+        (
+            "two questions",
+            json!([{"question":"a","options":[]},{"question":"b","options":[]}]),
+            false,
+        ),
+        (
+            "a key",
+            json!([{"question":"Key?","options":[],"secret":"API_KEY"}]),
+            false,
+        ),
+        (
+            "a command",
+            json!([{"question":"Run it","options":[],"command":"ls"}]),
+            false,
+        ),
+        ("replaced", plain.clone(), false),
+        ("answered", plain, false),
+    ] {
+        let (a, _d) = fixture();
+        let (id, approval) = {
+            let mut c = a.db.lock().unwrap();
+            let task = saved_task(&a, &mut c, "asks", "p", "running");
+            let approval = crate::approvals::create(
+                &a,
+                &c,
+                "b",
+                &task,
+                &serde_json::from_value(json!({
+                    "connector":"github","method":"POST","path":"/repos/a/b/issues","body":{}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let card = crate::approvals::ask(&a, &c, "b", &task, questions).unwrap();
+            match case {
+                "replaced" => {
+                    crate::approvals::ask(
+                        &a,
+                        &c,
+                        "b",
+                        &task,
+                        json!([{"question":"Send it now?","options":[]}]),
+                    )
+                    .unwrap();
+                }
+                "answered" => {
+                    crate::approvals::answer_in_chat(&c, "b", "", None).unwrap();
+                }
+                _ => {}
+            }
+            (card["id"].as_str().unwrap().to_owned(), approval)
+        };
+        let statuses = || {
+            let c = a.db.lock().unwrap();
+            let mut query = c
+                .prepare("SELECT status FROM connector_actions ORDER BY rowid")
+                .unwrap();
+            let rows = query.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let before = statuses();
+        let post = || {
+            let mut m = request("quick-notice");
+            m.expected_question = Some(id.clone());
+            send(State(a.clone()), Path("b".into()), Json(m))
+        };
+        let sent = post().await;
+        if accepted {
+            let sent = sent.unwrap();
+            assert_eq!(statuses()[1], "answered", "{case}");
+            // The same notification reporting its words twice is the same message.
+            assert_eq!(post().await.unwrap()["task"]["id"], sent["task"]["id"]);
+        } else {
+            assert_eq!(sent.unwrap_err().0, StatusCode::CONFLICT, "{case}");
+            assert_eq!(statuses(), before, "{case}");
+        }
+        assert_eq!(approval["status"], "pending");
+        assert_eq!(statuses()[0], "pending", "{case}");
+    }
 }
 
 #[tokio::test]

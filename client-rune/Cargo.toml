@@ -68,12 +68,13 @@ libc = "0.2"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# System notifications on both, with a reply box; the macOS window helpers besides.
+rune-mac = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
 tray-icon = { version = "=0.25.1", default-features = false }
 # Only mail letters, document previews and the in-app checkout use an embedded browser.
 wry = "=0.57.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rune-mac = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
 plist = "1.10"
 libc = "0.2"
 # Mail's sandbox blocks page-world evaluation. Use WebKit's isolated client world
@@ -86,7 +87,6 @@ block2 = "=0.6.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls-native-roots", "system-proxy"] }
-winrt-notification = { package = "tauri-winrt-notification", version = "0.8.1" }
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

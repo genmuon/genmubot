@@ -1826,6 +1826,32 @@ pub fn answer_in_chat(
     }
 }
 
+/// Whether words typed away from the chat can answer question `id`: it is the only one open in
+/// the tab, and it asks one thing in plain words. Choices are how a Bot confirms what has no
+/// approval card, and a key or a command needs its own control, so those wait for the chat.
+pub fn words_answer(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    author: Option<&str>,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    let open = workbench_questions(c, bot, thread, author)?;
+    if !matches!(open.as_slice(), [(only, _)] if only == id) {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT COALESCE(json_array_length(request,'$.body.questions')=1
+             AND COALESCE(json_array_length(request,'$.body.questions[0].options'),0)=0
+             AND json_type(request,'$.body.questions[0].question')='text'
+             AND NOT EXISTS(SELECT 1 FROM json_each(request,'$.body.questions[0]')
+                 WHERE key IN ('secret','secret_fields','command') AND type<>'null'),0)
+         FROM connector_actions WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )
+}
+
 pub fn workbench_questions(
     c: &Connection,
     bot: &str,

@@ -3,6 +3,7 @@
 use crate::composition::{MessageReply, References, Scope, SendSnapshot, encode, vault_command};
 use crate::model::{Action, SendOrigin, State};
 use crate::theme::tr;
+use genmubot_client_core::i18n::{t, t_server};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,16 @@ enum Trigger {
     Starter(String),
     Question,
     Repair(String),
+    /// Typed into a system notification. No page shows the words, so a send that fails puts them
+    /// into the conversation's draft ([`kept`]).
+    Notice {
+        id: String,
+        question: Option<String>,
+        text: String,
+    },
 }
+
+const RESTARTED: &str = "后台已经重启，请检查当前状态后手动重试。";
 
 pub(crate) struct Pending {
     key: String,
@@ -110,6 +120,101 @@ pub(super) fn repair(s: &mut State, bot: &str, routine: &str, text: &str, detail
     );
 }
 
+/// Sends words typed into notification `id`. One notification is one request: the system
+/// reporting it again finds the same message, on the server too.
+pub(crate) fn reply(s: &mut State, id: &str, scope: Scope, question: Option<String>, text: &str) {
+    if text.trim().is_empty() || sending(s, &format!("{REQUEST_PREFIX}{id}")) {
+        return;
+    }
+    let at = scope.conversation.clone();
+    if s.backend_session != Some(scope.session) || bot_name(s, &at.bot).is_none() {
+        return kept(s, &at, text, RESTARTED);
+    }
+    let trigger = Trigger::Notice {
+        id: id.to_owned(),
+        question,
+        text: text.to_owned(),
+    };
+    if !send(s, scope, trigger, text, None) {
+        let why = s.error.take().unwrap_or_default();
+        kept(s, &at, text, &why);
+    }
+}
+
+/// The question these words are for, if they answer one.
+pub(crate) fn question(s: &State, key: &str) -> Option<String> {
+    s.quick_actions.iter().find_map(|p| match &p.trigger {
+        Trigger::Notice { question, .. } if p.key == key => question.clone(),
+        _ => None,
+    })
+}
+
+fn bot_name(s: &State, bot: &str) -> Option<String> {
+    s.bots
+        .iter()
+        .find(|b| b["id"] == bot && b["deleted"] != true)
+        .map(|b| b["name"].as_str().unwrap_or("Bot").to_owned())
+}
+
+/// Words that were not sent wait in their conversation's draft, after anything already there.
+/// Without the Bot no draft can show them, so the message itself does.
+fn kept(s: &mut State, at: &crate::composition::Conversation, text: &str, why: &str) {
+    s.error = Some(match bot_name(s, &at.bot) {
+        Some(name) => {
+            // A closed tab shows no draft either; the main conversation is always there.
+            let gone = "找不到这段对话";
+            let mut at = at.clone();
+            if why == gone || why == t_server(gone) {
+                at.thread.clear();
+            }
+            s.append_draft(&at, text);
+            let told = t(
+                "给「{0}」的回复没有发出，已放进草稿：{1}",
+                &[&name, &t_server(why)],
+            );
+            unsent(&at, name, &told);
+            told
+        }
+        None => t("回复没有发出，原来的对话已经不在这里：{0}", &[text]),
+    });
+}
+
+/// Says so where the words were typed, when the window is not in front to show it. A click opens
+/// the conversation with the draft.
+fn unsent(at: &crate::composition::Conversation, name: String, told: &str) {
+    use crate::desktop::notifications::{Notice, Target, native};
+    if crate::desktop::chat_focused() {
+        return;
+    }
+    // The window has the message as well, so nothing more is said when this cannot be shown.
+    let _ = native::post(&Notice {
+        id: format!("unsent-{}", genmubot_client_core::Api::request_id()),
+        title: name,
+        body: told.to_owned(),
+        target: Target {
+            bot: at.bot.clone(),
+            tab: Some(at.thread.clone()),
+        },
+        asks: false,
+        reply: None,
+    });
+}
+
+/// Ends a request nobody waits for any more, without losing typed words.
+fn end(s: &mut State, i: usize, why: &str) {
+    let p = s.quick_actions.swap_remove(i);
+    if let Trigger::Notice { text, .. } = &p.trigger {
+        kept(s, &p.scope.conversation, text, why);
+    }
+}
+
+/// The session is over. Whatever was on its way is not sent again.
+pub(crate) fn reset(s: &mut State) {
+    while !s.quick_actions.is_empty() {
+        end(s, 0, RESTARTED);
+    }
+}
+
 fn send(
     s: &mut State,
     scope: Scope,
@@ -156,10 +261,13 @@ fn send(
     if s.plan_mode.get(&target.key()).copied().unwrap_or(false) {
         snapshot.mode = Some("plan".into());
     }
-    let key = format!(
-        "{REQUEST_PREFIX}{}",
-        genmubot_client_core::Api::request_id()
-    );
+    let key = match &trigger {
+        Trigger::Notice { id, .. } => format!("{REQUEST_PREFIX}{id}"),
+        _ => format!(
+            "{REQUEST_PREFIX}{}",
+            genmubot_client_core::Api::request_id()
+        ),
+    };
     s.error = None;
     s.actions.push(Action::Send {
         origin: SendOrigin::Widget,
@@ -187,9 +295,11 @@ pub(crate) fn sending(s: &State, key: &str) -> bool {
 }
 
 pub(crate) fn failed(s: &mut State, key: &str, message: &str) {
-    if sending(s, key) {
-        s.quick_actions.retain(|p| p.key != key);
+    if sending(s, key)
+        && let Some(i) = s.quick_actions.iter().position(|p| p.key == key)
+    {
         s.error = Some(message.into());
+        end(s, i, message);
     }
 }
 
@@ -223,8 +333,13 @@ pub(crate) fn accepted(s: &mut State, key: &str, task: Option<String>) -> bool {
 
 pub(crate) fn poll(s: &mut State, tx: &mut rune::Tx) {
     let now = Instant::now();
-    s.quick_actions
-        .retain(|p| Some(p.scope.session) == s.backend_session);
+    while let Some(i) = s
+        .quick_actions
+        .iter()
+        .position(|p| Some(p.scope.session) != s.backend_session)
+    {
+        end(s, i, RESTARTED);
+    }
     for p in &mut s.quick_actions {
         if let Some(r) = &mut p.receipt
             && let Some(next) = r.next
@@ -280,6 +395,120 @@ pub(crate) fn received(s: &mut State, path: &str, result: Result<Value, String>)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn away() -> State {
+        State {
+            ready: true,
+            backend_session: Some(1),
+            selected: Some("open".into()),
+            composer: rune::TextEdit::new("half a thought"),
+            bots: vec![
+                json!({"id":"open","name":"Open"}),
+                json!({"id":"other","name":"Other"}),
+            ],
+            drafts: [("other#tab".to_owned(), "earlier".to_owned())].into(),
+            ..State::default()
+        }
+    }
+
+    fn typed(s: &mut State, bot: &str, tab: Option<&str>, session: u32) {
+        reply(s, "notice-1", Scope::new(session, bot, tab), None, "yes");
+    }
+
+    /// The open conversation, its draft and the selection are as they were.
+    fn untouched(s: &State) -> bool {
+        s.selected.as_deref() == Some("open")
+            && s.thread.is_none()
+            && s.composer.text == "half a thought"
+    }
+
+    #[test]
+    fn a_notification_reply_is_one_request_to_the_conversation_it_names() {
+        let mut s = away();
+        let scope = Scope::new(1, "other", Some("tab"));
+        reply(&mut s, "notice-1", scope, Some("ask-1".into()), "yes");
+        // The system may report the same reply again while the first is on its way.
+        typed(&mut s, "other", Some("tab"), 1);
+        assert_eq!(s.actions.len(), 1);
+        let Some(Action::Send {
+            origin: SendOrigin::Widget,
+            session: 1,
+            bot,
+            thread,
+            key,
+            sent,
+            ..
+        }) = s.actions.pop()
+        else {
+            panic!("missing request")
+        };
+        assert_eq!((bot.as_str(), thread.as_deref()), ("other", Some("tab")));
+        assert_eq!((key.as_str(), sent.as_str()), ("quick-notice-1", "yes"));
+        assert_eq!(question(&s, &key).as_deref(), Some("ask-1"));
+        assert!(accepted(&mut s, &key, Some("task".into())));
+        assert!(untouched(&s) && s.error.is_none());
+        assert_eq!(s.drafts["other#tab"], "earlier");
+        typed(&mut s, "other", None, 1);
+        assert_eq!(question(&s, "quick-notice-1"), None);
+        reply(&mut s, "notice-2", Scope::new(1, "other", None), None, " ");
+        assert_eq!(s.actions.len(), 1);
+    }
+
+    #[test]
+    fn notification_words_that_were_not_sent_join_their_own_draft() {
+        type Case = (&'static str, fn(&mut State));
+        let cases: [Case; 6] = [
+            ("another session", |s| typed(s, "other", Some("tab"), 2)),
+            ("not connected", |s| {
+                s.ready = false;
+                typed(s, "other", Some("tab"), 1);
+            }),
+            ("refused", |s| {
+                typed(s, "other", Some("tab"), 1);
+                failed(s, "quick-notice-1", "refused");
+                // A late second failure adds nothing.
+                failed(s, "quick-notice-1", "refused");
+            }),
+            ("the session ends", |s| {
+                typed(s, "other", Some("tab"), 1);
+                reset(s);
+            }),
+            ("a new session", |s| {
+                typed(s, "other", Some("tab"), 1);
+                s.backend_session = Some(2);
+                poll(s, &mut rune::Tx::default());
+            }),
+            ("a closed tab", |s| {
+                s.drafts.insert("other".into(), "earlier".into());
+                typed(s, "other", Some("tab"), 1);
+                failed(s, "quick-notice-1", "找不到这段对话");
+            }),
+        ];
+        for (case, run) in cases {
+            let mut s = away();
+            run(&mut s);
+            let key = if case == "a closed tab" {
+                "other"
+            } else {
+                "other#tab"
+            };
+            assert_eq!(s.drafts[key], "earlier\n\nyes", "{case}");
+            assert!(s.quick_actions.is_empty() && untouched(&s), "{case}");
+            assert!(s.error.as_deref().unwrap().contains("Other"), "{case}");
+        }
+        // The open conversation's draft is the composer itself.
+        let mut s = away();
+        typed(&mut s, "open", None, 2);
+        assert_eq!(s.composer.text, "half a thought\n\nyes");
+        // Without the Bot there is no draft to find the words in, so the message carries them.
+        let mut s = away();
+        for (bot, session) in [("gone", 1), ("", 0)] {
+            typed(&mut s, bot, None, session);
+            assert!(s.actions.is_empty() && untouched(&s));
+            assert!(s.error.take().unwrap().contains("yes"));
+        }
+        assert_eq!(s.drafts.len(), 1);
+    }
 
     #[test]
     fn repair_uses_the_matching_receipt_and_refreshes_only_after_completion() {
