@@ -792,7 +792,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         } else {
             rows.danger(
                 "approval-deployment-unavailable",
-                tr("无法读取内容，请重试。"),
+                t("无法读取{0}，请重试。", &[&tr("内容")]),
             );
             None
         };
@@ -983,7 +983,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         } else {
             rows.danger(
                 "approval-gmail-unavailable",
-                tr("无法读取邮件正文，请重试。"),
+                t("无法读取{0}，请重试。", &[&tr("邮件正文")]),
             );
         }
         &["raw"][..]
