@@ -156,6 +156,13 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
                 }),
             );
         }
+        let on_card = |words: El| {
+            crate::theme::card(k)
+                .max_w(REPLY_WIDTH)
+                .px(12.0)
+                .py(8.0)
+                .child(words)
+        };
         let body = message["text"].as_str().unwrap_or("");
         let warning = reply_warning(
             k,
@@ -174,14 +181,16 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
             && let Some(action) =
                 super::notice::recovery_button(s, k, body, Some(bot), Some(message))
         {
-            return row()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(warning)
-                .child(action);
+            return on_card(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(warning)
+                    .child(action),
+            );
         }
-        return warning;
+        return on_card(warning);
     }
     let origin = message["origin"].as_str().unwrap_or("");
     if origin == "compact" || message["auto_compact"] == true {

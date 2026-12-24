@@ -905,12 +905,6 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 .child(copy_btn)
                 .children(clear_btn),
         )
-        .child(
-            text(tr("把提示词发给旧 AI，再把回复粘贴到下面"))
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
         .child(textarea)
 }
 

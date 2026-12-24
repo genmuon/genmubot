@@ -231,7 +231,9 @@ pub(crate) fn startup(s: &State, k: &Kit, reduced: bool, (width, height): (f32, 
                     Some(progress(f32::from(s.update_percent) / 100.0))
                 }
                 Some(UpdateNotice::Ready(_) | UpdateNotice::Installing(_)) => Some(progress(1.0)),
-                Some(UpdateNotice::Failed(_)) => content(s, k, bar),
+                Some(UpdateNotice::Failed(_)) => {
+                    content(s, k, bar).map(|words| crate::theme::card(k).child(words))
+                }
             });
     }
     let canvas = col()
@@ -328,7 +330,24 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             Some((tr("重试"), UpdateCommand::Check)),
         ),
     };
-    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(
+    // Side by side; a reason too long for that takes the lines under the title.
+    let wide =
+        |words: &str, size, weight| rune::text::measure(words, &[], font(k, size, weight), None).0;
+    let keys = if s.startup_update { 0.0 } else { 132.0 };
+    let beside = detail.as_ref().is_some_and(|detail| {
+        wide(&title, 13.0, 500.0) + 8.0 + wide(detail, 12.0, 400.0) <= width - 24.0 - keys
+    });
+    let mut line_of = if beside {
+        row().gap(8.0).center_y()
+    } else {
+        col().gap(2.0)
+    };
+    line_of = match (s.startup_update, beside) {
+        (true, true) => line_of.justify_center(),
+        (true, false) => line_of.items_center(),
+        _ => line_of,
+    };
+    line_of = line_of.child(
         text(title)
             .font(font(k, 13.0, 500.0).lh(line(k, 20.0)))
             .color(k.c.text_base)
@@ -336,7 +355,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             .max_lines(2),
     );
     if let Some(detail) = detail {
-        words = words.child(
+        line_of = line_of.child(
             text(detail)
                 .key("desktop-update-detail")
                 .font(font(k, 12.0, 400.0).lh(line(k, 18.0)))
@@ -347,6 +366,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .max_lines(if s.startup_update { 3 } else { 2 }),
         );
     }
+    let mut words = col().grow(1.0).min_w(0.0).gap(6.0).child(line_of.w_full());
     // The startup gate draws its own bar.
     if !s.startup_update && matches!(status, UpdateNotice::Downloading(_)) {
         words = words.child(super::parts::progress(
@@ -656,7 +676,8 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         28.0,
         k,
         |s| s.release_notes = None,
-    );
+    )
+    .default_button();
     let header = row()
         .w_full()
         .gap(8.0)
@@ -700,35 +721,17 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     .grow(1.0)
     .min_h(0.0);
 
-    let footer = row()
-        .w_full()
-        .mt(16.0)
-        .gap(8.0)
-        .justify_between()
-        .flex_wrap()
-        .center_y()
-        .child(
-            crate::theme::Button::new(tr("查看完整更新日志"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| {
-                    s.release_notes = None;
-                    super::panels::open(s, "about", Some("/settings"));
-                })
-                .build(k)
-                .key("release-notes-history"),
-        )
-        .child(
-            crate::theme::Button::new(tr("关闭"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| {
-                    s.release_notes = None;
-                })
-                .build(k)
-                .key("release-notes-ack")
-                .default_button(),
-        );
+    let footer = row().w_full().mt(16.0).gap(8.0).justify_end().child(
+        crate::theme::Button::new(tr("查看完整更新日志"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut State| {
+                s.release_notes = None;
+                super::panels::open(s, "about", Some("/settings"));
+            })
+            .build(k)
+            .key("release-notes-history"),
+    );
 
     let card = col()
         .w_full()
@@ -1010,7 +1013,8 @@ mod tests {
         };
         let gate = startup_window(Some(UpdateNotice::Failed(long.clone())), 390.0);
         let card = window(Some(UpdateNotice::Failed(long)), 390.0);
-        assert!(height(&gate) > height(&card) * 1.4);
+        let (gate, card) = (height(&gate), height(&card));
+        assert!(gate > card * 1.4, "{gate} {card}");
     }
 
     #[test]
@@ -1202,7 +1206,7 @@ mod tests {
         // Primary acknowledge button closes the popup card.
         rt.update(|s, _| s.release_notes = Some(("0.6.8".into(), vec![json!({"zh":"一"})])));
         rt.frame(0.0);
-        let (x, y) = rt.find("release-notes-ack").unwrap();
+        let (x, y) = rt.find("release-notes-close").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -1295,7 +1299,7 @@ mod tests {
                 card.rect
             );
             assert!(rt.find("release-notes-close").is_some());
-            assert!(rt.find("release-notes-ack").is_some());
+            assert!(rt.find("release-notes-close").is_some());
             assert!(rt.find("release-notes-history").is_some());
             assert!(rt.find("release-notes-section-notices").is_none());
             assert_eq!(
@@ -1519,7 +1523,7 @@ mod tests {
         assert!(rt.find("release-notes").is_some());
 
         // Dismissing release notes clears coverage.
-        let (x, y) = rt.find("release-notes-ack").unwrap();
+        let (x, y) = rt.find("release-notes-close").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -1566,7 +1570,9 @@ mod tests {
             card.rect
         );
         assert!(rt.find("release-notes-scroll").is_some());
-        let (ax, ay) = rt.find("release-notes-ack").expect("clickable ack button");
+        let (ax, ay) = rt
+            .find("release-notes-close")
+            .expect("clickable ack button");
         assert!(
             ay >= card.rect[1] && ay <= card.rect[1] + card.rect[3],
             "ack button inside clamped card"

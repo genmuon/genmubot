@@ -1673,17 +1673,16 @@ fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
 fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
     let key = secret_key(id, name);
     let edit = s.edits.get(&key).cloned().unwrap_or_default();
-    let ready = !busy && !trim_js(&edit.text).is_empty();
-    let (ek, sk, island, sec) = (key.clone(), key, id.to_owned(), name.to_owned());
+    let (ek, sk, island, sec) = (key.clone(), key.clone(), id.to_owned(), name.to_owned());
     let save = move |s: &mut State| {
         let value = s
             .edits
             .get(&sk)
             .map(|e| trim_js(&e.text).to_owned())
             .unwrap_or_default();
-        if !value.is_empty()
-            && let Some(run) = run_scope(s, &island)
-        {
+        if value.is_empty() {
+            super::field::ask_for(s, &sk, |s| s.edits.entry(sk.clone()).or_default());
+        } else if let Some(run) = run_scope(s, &island) {
             s.widgets.jobs.push(Job::Secret {
                 island: island.clone(),
                 run,
@@ -1701,7 +1700,9 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
         .disabled(busy)
         .on_edit(move |s: &mut State| s.edits.entry(ek.clone()).or_default())
         .on_submit(move |s: &mut State, _| save2(s))
-        .build(k)
+        .plain()
+        .build(k);
+    let field = crate::theme::well_state(k, field, super::field::state(s, &key, &edit))
         .key(format!("widget-secret-{name}"))
         .grow(1.0)
         .min_w(0.0);
@@ -1710,14 +1711,14 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
         format!("widget-secret-save-{name}"),
         "保存",
         Btn::Submit,
-        !ready,
+        busy,
         save,
     );
     notice(
         k,
         &format!("widget-secret-card-{name}"),
         i18n::t("填写密钥「{0}」", &[name]),
-        [tr("只存在你的服务器上，挂件读不到。")],
+        [],
         row().w_full().gap(6.0).center_y().child(field).child(b),
     )
 }

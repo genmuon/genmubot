@@ -883,14 +883,19 @@ fn form_mut(s: &mut State) -> &mut RoutineForm {
         .get_or_insert_with(|| RoutineForm::new(String::new(), false))
 }
 
+/// While the form is open the page is named for it.
+pub(super) fn form_title(s: &State) -> Option<&'static str> {
+    let form = s.routines.form.as_ref()?;
+    Some(if form.editing_id.is_some() {
+        "编辑定时任务"
+    } else {
+        "新建定时任务"
+    })
+}
+
 fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
     let locked = !s.ready || s.busy;
     let editing = form.editing_id.is_some();
-    let heading_text = if editing {
-        tr("编辑定时任务")
-    } else {
-        tr("新建定时任务")
-    };
 
     let named = |label: &str, control: El| super::super::field::field(k, tr(label), false, control);
 
@@ -1060,7 +1065,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         Ok(s) => (
             &icons::CLOCK,
             k.c.text_accent,
-            t("预览：{0}", &[&s]),
+            s.to_string(),
             500.0,
             k.c.text_base,
         ),
@@ -1096,37 +1101,24 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             .key("routines-form-prompt"),
     );
 
-    let quiet_row = col()
+    let quiet_row = row()
         .w_full()
-        .gap(2.0)
-        .py(4.0)
+        .min_h(32.0)
+        .gap(12.0)
+        .center_y()
+        .child(super::general::label("有事才说", k).grow(1.0))
         .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(super::general::label("有事才说", k).grow(1.0))
-                .child(
-                    crate::theme::Toggle::new(form.quiet)
-                        .label(tr("有事才说"))
-                        .hide_label()
-                        .disabled(locked)
-                        .on_toggle(|s: &mut State| {
-                            if let Some(form) = s.routines.form.as_mut() {
-                                form.quiet = !form.quiet;
-                            }
-                        })
-                        .build(k)
-                        .key("routines-form-quiet"),
-                ),
-        )
-        .child(
-            text(tr(
-                "开启后，仅在有新发现或需要处理时发消息，无事时静默记录。",
-            ))
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .wrap_anywhere(),
+            crate::theme::Toggle::new(form.quiet)
+                .label(tr("有事才说"))
+                .hide_label()
+                .disabled(locked)
+                .on_toggle(|s: &mut State| {
+                    if let Some(form) = s.routines.form.as_mut() {
+                        form.quiet = !form.quiet;
+                    }
+                })
+                .build(k)
+                .key("routines-form-quiet"),
         );
 
     let validation_error = build_body_for(s, form).err();
@@ -1211,11 +1203,6 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         .key("routines-builder")
         .w_full()
         .gap(12.0)
-        .child(
-            text(heading_text)
-                .font(font(k, 15.0, 600.0))
-                .color(k.c.text_base),
-        )
         .child(
             crate::theme::card(k)
                 .px(10.0)

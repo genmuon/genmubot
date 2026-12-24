@@ -3035,16 +3035,20 @@ fn here_lacks(s: &State, k: &Kit) -> Option<El> {
     let me = found.iter().find(|c| here(s, c))?;
     let id = me["id"].as_str()?.to_owned();
     (crate::view::bot_details::lacks_permission(me) && me["online"] != false).then(|| {
-        row()
+        let line = row()
             .w_full()
+            .px(10.0)
+            .py(4.0)
             .gap(8.0)
             .center_y()
             .justify_end()
             .flex_wrap()
             .child(
                 crate::view::muted_selectable(tr("本设备还差系统权限，其他设备控制不了它"), k)
+                    .wrap_anywhere()
                     .grow(1.0)
-                    .flex_basis(BESIDE),
+                    .flex_basis(BESIDE)
+                    .min_w(0.0),
             )
             .child(small_action(
                 k,
@@ -3054,7 +3058,8 @@ fn here_lacks(s: &State, k: &Kit) -> Option<El> {
                 move |s| {
                     ask(s, Ask::Permissions(id.clone()));
                 },
-            ))
+            ));
+        crate::theme::card(k).child(line)
     })
 }
 

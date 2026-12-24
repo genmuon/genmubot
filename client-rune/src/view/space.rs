@@ -3867,9 +3867,11 @@ fn trash(s: &State, k: &Kit) -> El {
                         lead,
                         item["name"].as_str().unwrap_or_default(),
                         k.c.text_base,
-                        Some(place_name(s, &path)),
+                        None,
                         Some(trailing),
                     )
+                    // Where it goes back to; beside the name it left the name no room.
+                    .help(place_name(s, &path))
                 })
                 .collect();
             super::grouped(k, rows)

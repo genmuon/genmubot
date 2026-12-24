@@ -373,7 +373,11 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             "立即重试"
         };
         let ink = crate::theme::danger(k);
-        let words = |line: String| copy(line, k).color(ink).w_full().min_w(0.0);
+        // One sentence: how it stands, then what it last failed with.
+        let words = match last_error.as_str() {
+            "" => warning,
+            error => format!("{warning}\u{2003}{error}"),
+        };
         card = card.child(
             row()
                 .key(format!("{prefix}-error-{rid}"))
@@ -386,12 +390,11 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .fill(k.c.danger.bg.alpha(k.c.danger.bg.a * 0.5))
                 .role("alert")
                 .child(
-                    col()
+                    copy(words, k)
+                        .color(ink)
                         .grow(1.0)
                         .flex_basis(180.0)
-                        .min_w(0.0)
-                        .child(words(warning))
-                        .children((!last_error.is_empty()).then(|| words(last_error))),
+                        .min_w(0.0),
                 )
                 .child(
                     row()

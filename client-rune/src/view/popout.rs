@@ -1406,7 +1406,7 @@ mod tests {
                 vec![serde_json::json!({"zh":"一","ja":"一","en":"One"})],
             ));
         });
-        let key = check(&mut rt, "release-notes-ack");
+        let key = check(&mut rt, "release-notes-close");
         // The updater starts the app behind whatever is in front: no window has the keyboard.
         rt.window_focus(false);
         rt.with_window(&key, |w| {
