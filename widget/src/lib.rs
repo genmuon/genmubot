@@ -1,32 +1,29 @@
 //! A widget is a script the bot writes; this runs it in QuickJS with nothing but the prelude's
 //! globals. The desktop and the server share it; the website's demo evals the same prelude in a
 //! Web Worker. Every call crosses as JSON through `__host`, so all hosts see the same rules.
-use rquickjs::{context::EvalOptions, Context, Function, Runtime};
+use rquickjs::{
+    context::EvalOptions, Context, Ctx, Function, Module, Persistent, Runtime, WriteOptions,
+};
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 pub mod reply;
 
 pub const PRELUDE: &str = include_str!("../prelude.js");
-/// Code a bot may save.
 pub const CODE_LIMIT: usize = 256 * 1024;
+pub const MAX_SOURCES: usize = 8;
 const MEMORY: usize = 16 << 20;
-/// One render, event or timer, in this thread's CPU time: a busy computer slows a widget down
-/// without making it fail.
 pub const CALL: Duration = Duration::from_millis(50);
-/// Loading also compiles the code.
 const LOAD: Duration = Duration::from_millis(500);
-
-/// Genmubot itself, the connector a widget names to read or change the app it runs in.
 pub const OWN: &str = "genmubot";
-/// What `request()` may change there, as the app's own API takes it (`*` is one segment), and
-/// what that is called: the server refuses anything else, the host says it on the confirm card
-/// and the Bot reads it in the widget tool's instructions. Left out on purpose: approving what
-/// waits (a widget can read it), sign-in and payments, connected accounts, another computer, a
-/// Bot's permissions and persona, and anything that deletes.
+pub const LOOK: &str = "/desktop/preferences";
 pub const CHANGES: [(&str, &str, &str); 7] = [
     ("PATCH", LOOK, "外观"),
     ("PATCH", "/settings", "设置"),
@@ -36,52 +33,296 @@ pub const CHANGES: [(&str, &str, &str); 7] = [
     ("PATCH", "/routines/*", "开关定时任务"),
     ("POST", "/bots/*/processes/*/stop", "停止后台进程"),
 ];
-/// Only a current user event may change the look without a separate confirmation.
-pub const LOOK: &str = "/desktop/preferences";
 
-/// Whether `path` is the address `pattern` names.
 pub fn fits(pattern: &str, path: &str) -> bool {
-    let (mut wanted, mut given) = (pattern.split('/'), path.split('/'));
+    let (mut w, mut g) = (pattern.split('/'), path.split('/'));
     loop {
-        match (wanted.next(), given.next()) {
+        match (w.next(), g.next()) {
             (None, None) => return true,
-            (Some(w), Some(g)) if w == g || (w == "*" && !g.is_empty()) => {}
+            (Some(a), Some(b)) if a == b || (a == "*" && !b.is_empty()) => {}
             _ => return false,
         }
     }
 }
 
-/// What this request to Genmubot changes, or None when a widget may not make it.
 pub fn change(method: &str, path: &str) -> Option<&'static str> {
     CHANGES
         .iter()
-        .find(|(m, pattern, _)| *m == method && fits(pattern, path))
-        .map(|(.., what)| *what)
+        .find(|(m, pat, _)| *m == method && fits(pat, path))
+        .map(|(.., w)| *w)
 }
 
-/// CPU time this thread has used. QuickJS asks the interrupt handler on the thread running the
-/// code, the same thread `host` sets the deadline on.
+/// Canonical JSON with sorted object keys.
+pub fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut kv: Vec<_> = m.iter().collect();
+            kv.sort_unstable_by_key(|(k, _)| *k);
+            let inner: Vec<_> = kv
+                .into_iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+        ),
+        _ => v.to_string(),
+    }
+}
+
+/// Validated, canonicalized widget manifest (`BTreeMap` guarantees canonical key order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Manifest {
+    pub needs: Vec<String>,
+    pub sources: BTreeMap<String, Value>,
+    pub schedule: Option<f64>,
+    pub private: bool,
+}
+
+fn valid_ident(s: &str, upper: bool) -> bool {
+    let b = s.as_bytes();
+    (1..=32).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..].iter().all(|c| {
+            c.is_ascii_lowercase()
+                || (upper && c.is_ascii_uppercase())
+                || c.is_ascii_digit()
+                || *c == b'_'
+        })
+}
+
+fn valid_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let hp = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host = hp
+        .strip_prefix('[')
+        .map_or_else(|| hp.split(':').next(), |s| s.split(']').next());
+    host.is_some_and(|h| !h.is_empty())
+}
+
+fn validate_source(name: &str, src: &Value, declared: &HashSet<&str>) -> Result<(), String> {
+    let err = |m: &str| format!("Source {name}: {m}");
+    if !valid_ident(name, true) {
+        return Err(format!("Source name {name} must be a short identifier"));
+    }
+    let obj = src
+        .as_object()
+        .ok_or_else(|| format!("Source {name} must be an object"))?;
+    let nn = |k: &str| obj.get(k).filter(|v| !v.is_null());
+    if let Some(ev) = nn("every") {
+        let n = ev.as_f64().ok_or_else(|| err("every must be a number"))?;
+        if !n.is_finite() || (n != 0.0 && n < 60.0) {
+            return Err(err("every is 0 or at least 60 seconds"));
+        }
+    }
+    if let Some(conn) = nn("connector") {
+        let ok = conn.is_string()
+            && nn("get")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.starts_with('/'));
+        return ok
+            .then_some(())
+            .ok_or_else(|| err("a connector source is { connector, get: \"/path\" }"));
+    }
+    let url = match (nn("get"), nn("post")) {
+        (Some(v), None) | (None, Some(v)) => v.as_str().filter(|u| valid_https_url(u)),
+        _ => None,
+    }
+    .ok_or_else(|| err("give get or post with an https:// address"))?;
+    if url.contains("{secret:") || nn("body").is_some_and(|b| b.to_string().contains("{secret:")) {
+        return Err(err("a secret only goes in headers"));
+    }
+    if let Some(hdrs) = nn("headers") {
+        let map = hdrs
+            .as_object()
+            .ok_or_else(|| err("headers must be an object"))?;
+        for (k, v) in map {
+            let mut rest = v
+                .as_str()
+                .ok_or_else(|| format!("Source {name}: header {k} must be text"))?;
+            while let Some(i) = rest.find("{secret:") {
+                let after = &rest[i + 8..];
+                let end = after
+                    .find('}')
+                    .ok_or_else(|| err("{secret:...} missing }"))?;
+                let sec = &after[..end];
+                if sec.is_empty()
+                    || !sec
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(err("invalid secret placeholder"));
+                }
+                if !declared.contains(sec) {
+                    return Err(format!("Source {name} uses secret:{sec}; add it to needs"));
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Manifest {
+    /// Parses and validates a widget manifest JSON value.
+    pub fn parse(m: &Value) -> Result<Self, String> {
+        let arr = m["needs"]
+            .as_array()
+            .ok_or("Manifest needs must be an array")?;
+        let (mut needs, mut declared, mut has_sched) =
+            (Vec::with_capacity(arr.len()), HashSet::new(), false);
+        for item in arr {
+            let need = item
+                .as_str()
+                .ok_or("Manifest needs entries must be strings")?;
+            if need == "schedule" {
+                has_sched = true;
+            } else if let Some(sec) = need.strip_prefix("secret:") {
+                if !valid_ident(sec, false) {
+                    return Err(format!("Invalid secret capability name: {need}"));
+                }
+                declared.insert(sec);
+            } else {
+                return Err(format!("Unsupported capability in needs: {need}"));
+            }
+            needs.push(need.to_owned());
+        }
+        let schedule = match m.get("schedule").filter(|s| !s.is_null()) {
+            Some(s) => {
+                if !has_sched {
+                    return Err("A schedule needs \"schedule\" in needs".into());
+                }
+                let ev = s["every"]
+                    .as_f64()
+                    .ok_or("Manifest schedule.every must be a number")?;
+                if !ev.is_finite() || ev < 300.0 {
+                    return Err("Manifest schedule.every must be at least 300 seconds".into());
+                }
+                Some(ev)
+            }
+            None => None,
+        };
+        let src_obj = m["sources"]
+            .as_object()
+            .ok_or("Manifest sources must be an object")?;
+        if src_obj.len() > MAX_SOURCES {
+            return Err(format!(
+                "Manifest sources takes up to {MAX_SOURCES} named sources"
+            ));
+        }
+        let mut sources = BTreeMap::new();
+        for (name, src) in src_obj {
+            validate_source(name, src, &declared)?;
+            sources.insert(name.clone(), src.clone());
+        }
+        Ok(Self {
+            needs,
+            sources,
+            schedule,
+            private: m["private"] == true,
+        })
+    }
+}
+
 #[cfg(unix)]
-fn spent() -> Duration {
+fn spent_nanos() -> u64 {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `t` is a live, writable timespec for the call.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    (t.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(t.tv_nsec as u64)
 }
-// Known limit: wall clock on Windows, GetThreadTimes if widgets time out there under load.
 #[cfg(not(unix))]
+fn spent_nanos() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+#[cfg(test)]
 fn spent() -> Duration {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed()
+    Duration::from_nanos(spent_nanos())
+}
+fn deadline_for(budget: Duration) -> u64 {
+    spent_nanos().saturating_add(budget.as_nanos().min(u64::MAX as u128) as u64)
+}
+
+/// Precompiles `PRELUDE` to QuickJS module bytecode once per process.
+fn prelude_bytecode() -> &'static [u8] {
+    static BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTECODE.get_or_init(|| {
+        let rt = Runtime::new().expect("QuickJS runtime");
+        let ctx = Context::full(&rt).expect("QuickJS context");
+        ctx.with(|ctx| {
+            Module::declare(ctx, "prelude.js", PRELUDE)
+                .expect("prelude compiles")
+                .write(WriteOptions {
+                    strip_source: true,
+                    ..Default::default()
+                })
+                .expect("prelude bytecode")
+        })
+    })
+}
+
+fn js_error(ctx: &Ctx<'_>, fallback: Option<String>, timeout: String, with_line: bool) -> String {
+    let text = ctx
+        .catch()
+        .as_exception()
+        .map(|x| {
+            let msg = x.message().unwrap_or_default();
+            let line = with_line
+                .then(|| {
+                    x.stack()?.split("widget.js:").nth(1).map(|l| {
+                        l.chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                    })
+                })
+                .flatten()
+                .filter(|l| !l.is_empty());
+            line.map_or(msg.clone(), |l| format!("widget.js:{l} {msg}"))
+        })
+        .or(fallback)
+        .unwrap_or_default();
+    if text.contains("interrupted") || text.is_empty() {
+        timeout
+    } else {
+        text
+    }
 }
 
 pub struct Widget {
+    // Drop order is load-bearing: `host_fn` must drop before `context` and `_runtime`.
+    host_fn: Persistent<Function<'static>>,
     context: Context,
     _runtime: Runtime,
-    deadline: Arc<Mutex<Duration>>,
+    deadline: Arc<AtomicU64>,
     manifest: Value,
     initial: Value,
 }
@@ -95,83 +336,64 @@ impl Widget {
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(MEMORY);
         runtime.set_max_stack_size(512 << 10);
-        let deadline = Arc::new(Mutex::new(spent() + LOAD));
+        let deadline = Arc::new(AtomicU64::new(deadline_for(LOAD)));
         let watch = deadline.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || spent() > *watch.lock().unwrap())));
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            spent_nanos() > watch.load(Ordering::Relaxed)
+        })));
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        context.with(|ctx| {
-            let eval = |source: &str, file: &str| {
-                let mut options = EvalOptions::default();
-                options.global = true;
-                options.strict = true;
-                options.filename = Some(file.into());
-                ctx.eval_with_options::<(), _>(source, options)
-                    .map_err(|e| {
-                        let thrown = ctx.catch();
-                        let text = thrown
-                            .as_exception()
-                            .map(|x| {
-                                let line = x.stack().and_then(|s| {
-                                    s.split("widget.js:").nth(1).map(|l| {
-                                        l.chars()
-                                            .take_while(char::is_ascii_digit)
-                                            .collect::<String>()
-                                    })
-                                });
-                                match line {
-                                    Some(line) if !line.is_empty() => format!(
-                                        "widget.js:{line} {}",
-                                        x.message().unwrap_or_default()
-                                    ),
-                                    _ => x.message().unwrap_or_default(),
-                                }
-                            })
-                            .unwrap_or_else(|| e.to_string());
-                        if text.contains("interrupted") {
-                            "The code took too long to start".to_string()
-                        } else {
-                            text
-                        }
-                    })
-            };
-            eval(PRELUDE, "prelude.js")?;
-            eval(code, "widget.js")?;
-            Ok::<_, String>(())
+        let host_fn = context.with(|ctx| {
+            // SAFETY: `prelude_bytecode()` is `'static` bytecode compiled by this QuickJS runtime.
+            let (_, promise) = unsafe { Module::load(ctx.clone(), prelude_bytecode()) }
+                .and_then(|m| m.eval())
+                .map_err(|e| e.to_string())?;
+            promise.finish::<()>().map_err(|e| e.to_string())?;
+            let saved = Persistent::save(
+                &ctx,
+                ctx.globals()
+                    .get::<_, Function>("__host")
+                    .map_err(|e| e.to_string())?,
+            );
+            let mut opts = EvalOptions::default();
+            (opts.global, opts.strict, opts.filename) = (true, true, Some("widget.js".into()));
+            ctx.eval_with_options::<(), _>(code, opts).map_err(|e| {
+                js_error(
+                    &ctx,
+                    Some(e.to_string()),
+                    "The code took too long to start".into(),
+                    true,
+                )
+            })?;
+            Ok::<_, String>(saved)
         })?;
-        let mut widget = Widget {
+        let mut w = Widget {
+            host_fn,
             context,
             _runtime: runtime,
             deadline,
             manifest: Value::Null,
             initial: Value::Null,
         };
-        let mut loaded = widget.host("load", &json!({ "source": code }), LOAD)?;
-        widget.initial = loaded
+        let mut loaded = w.host("load", &json!({ "source": code }), LOAD)?;
+        w.initial = loaded
             .as_object_mut()
-            .and_then(|manifest| manifest.remove("initial"))
+            .and_then(|m| m.remove("initial"))
             .unwrap_or(Value::Null);
-        widget.manifest = loaded;
-        Ok(widget)
+        w.manifest = loaded;
+        Ok(w)
     }
-    /// `{needs, sources, schedule, private}` as the code declared them.
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
-    /// Effects produced while starting the program, including the complete timer list.
-    /// The host applies these once before the first render and only ticks while visible.
     pub fn initial_effects(&self) -> &Value {
         &self.initial
     }
-    /// Merges into what `view` and handlers see: data, errors, kept, width, locale, currency,
-    /// dark, bot_id, island_id.
     pub fn set(&self, patch: &Value) -> Result<(), String> {
         self.host("set", patch, CALL).map(|_| ())
     }
-    /// The checked part tree; handlers are `{"$h": n}` until the next render.
     pub fn render(&self) -> Result<Value, String> {
         self.host("render", &Value::Null, CALL)
     }
-    /// A press, change or submit. Effects: `{keep?, requests, open, refresh, timers?, notify}`.
     pub fn event(&self, handler: u64, value: &Value) -> Result<Value, String> {
         self.host(
             "event",
@@ -182,7 +404,6 @@ impl Widget {
     pub fn tick(&self, timer: u64) -> Result<Value, String> {
         self.host("tick", &json!({ "timer": timer }), CALL)
     }
-    /// The reply to a `request()` the owner confirmed, or why it failed.
     pub fn done(&self, id: u64, reply: &Value, error: Option<&str>) -> Result<Value, String> {
         self.host(
             "done",
@@ -190,125 +411,104 @@ impl Widget {
             CALL,
         )
     }
-    /// The server's timed run; only here may the code `notify()`.
     pub fn schedule(&self) -> Result<Value, String> {
         self.host("schedule", &Value::Null, CALL)
     }
-    /// What a save tries before it keeps the code: the start-up timers once, then each control
-    /// pressed, typed into or switched in turn, redrawing after each, as an owner would. The
-    /// first error names what was being done. Effects go nowhere, so nothing is kept or sent.
+
+    /// Exercises start-up timers and interactive controls before saving.
     pub fn exercise(&self) -> Result<(), String> {
         let started = Instant::now();
         let tick = |timers: &Value, after: &str| -> Result<(), String> {
-            for timer in timers.as_array().into_iter().flatten().take(3) {
-                if let Some(id) = timer[0].as_u64() {
-                    self.tick(id)
-                        .map_err(|e| format!("The timer {after} failed: {e}"))?;
-                }
+            for id in timers
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .filter_map(|t| t[0].as_u64())
+            {
+                self.tick(id)
+                    .map_err(|e| format!("The timer {after} failed: {e}"))?;
             }
             Ok(())
         };
         tick(&self.initial["timers"], "set at start")?;
-        let mut seed: u64 = 7;
-        let mut done = 0;
-        let mut last = String::new();
-        // Controls come and go as the view changes, so each is known by what it is, not where it
-        // was: a newly shown form or button gets its turn. A draw is tapped up to 24 times, and
-        // dragged over and typed on 12 times each, every phase and key in turn.
-        let mut tried: std::collections::HashMap<String, u32> = Default::default();
-        // Known limit: one pass over the controls with set test values; a fuller fuzz if bots slip past it.
+        let (mut seed, mut done, mut last, mut tried) =
+            (7u64, 0usize, String::new(), HashMap::<String, u32>::new());
         while done < 60 && started.elapsed() < Duration::from_secs(3) {
-            let tree = self.render().map_err(|e| match done {
-                0 => e,
-                _ => format!("After {last}, the view failed: {e}"),
+            let tree = self.render().map_err(|e| {
+                if done == 0 {
+                    e
+                } else {
+                    format!("After {last}, the view failed: {e}")
+                }
             })?;
-            let mut controls = vec![];
+            let (mut controls, mut seen) = (vec![], HashMap::<String, u32>::new());
             collect(&tree, &mut controls);
-            let mut seen: std::collections::HashMap<String, u32> = Default::default();
-            let next = controls.iter().find_map(|control| {
-                let name = identity(control.1, control.2);
+            let Some(((h, part, key), id, turn)) = controls.iter().find_map(|c| {
+                let words: Vec<_> = ["key", "label", "title", "placeholder", "source"]
+                    .iter()
+                    .filter_map(|k| c.1["p"][*k].as_str())
+                    .collect();
+                let name = format!(
+                    "{}/{}/{}",
+                    c.1["t"].as_str().unwrap_or(""),
+                    c.2,
+                    words.join("/")
+                );
                 let nth = seen.entry(name.clone()).or_default();
                 *nth += 1;
                 let id = format!("{name}#{nth}");
-                let limit = match (control.1["t"].as_str(), control.2) {
+                let limit = match (c.1["t"].as_str(), c.2) {
                     (Some("draw"), "press") => 24,
                     (Some("draw"), _) => 12,
                     _ => 1,
                 };
                 let turn = tried.get(&id).copied().unwrap_or(0);
-                (turn < limit).then_some((control, id, turn as usize))
-            });
-            let Some((handler, what, value, id)) = next.map(|((h, part, key), id, turn)| {
-                if part["t"] == "draw" {
-                    seed = seed
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    let wide = part["p"]["width"].as_f64().unwrap_or(1.0);
-                    let high = part["p"]["height"].as_f64().unwrap_or(1.0);
-                    let x = ((seed >> 33) % 1000) as f64 / 1000.0 * wide;
-                    let y = ((seed >> 13) % 1000) as f64 / 1000.0 * high;
-                    match *key {
-                        "key" => {
-                            let name = ["left", "right", "up", "down", "space", "enter"][turn % 6];
-                            let what = format!("pressing the {name} key on the draw");
-                            (*h, what, json!({"key": name}), id)
-                        }
-                        "move" => {
-                            let phase = ["down", "move", "up"][turn % 3];
-                            let what = format!("dragging over the draw at ({x:.0}, {y:.0})");
-                            (*h, what, json!({"x": x, "y": y, "phase": phase}), id)
-                        }
-                        _ => {
-                            let what = format!("tapping the draw at ({x:.0}, {y:.0})");
-                            (*h, what, json!({"x": x, "y": y}), id)
-                        }
-                    }
-                } else {
-                    let (what, value) = trial(part, key);
-                    (*h, what, value, id)
-                }
+                (turn < limit).then_some((*c, id, turn as usize))
             }) else {
                 break;
             };
+            let (what, value) = trial(part, key, turn, &mut seed);
             let effects = self
-                .event(handler, &value)
+                .event(h, &value)
                 .map_err(|e| format!("{what} failed: {e}"))?;
             tick(&effects["timers"], &format!("started by {what}"))?;
-            done += 1;
-            last = what;
+            (done, last) = (done + 1, what);
             *tried.entry(id).or_default() += 1;
         }
         Ok(())
     }
+
     fn host(&self, op: &str, input: &Value, budget: Duration) -> Result<Value, String> {
-        *self.deadline.lock().unwrap() = spent() + budget;
+        self.deadline.store(deadline_for(budget), Ordering::Relaxed);
         let reply: Result<String, String> = self.context.with(|ctx| {
-            let host: Function = ctx.globals().get("__host").map_err(|e| e.to_string())?;
+            let host = self
+                .host_fn
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
             host.call((op, input.to_string())).map_err(|_| {
-                let thrown = ctx.catch();
-                let message = thrown
-                    .as_exception()
-                    .and_then(|x| x.message())
-                    .unwrap_or_default();
-                if message.contains("interrupted") || message.is_empty() {
-                    format!("The widget took over {} ms", budget.as_millis())
-                } else {
-                    message
-                }
+                js_error(
+                    &ctx,
+                    None,
+                    format!("The widget took over {} ms", budget.as_millis()),
+                    false,
+                )
             })
         });
-        let reply: Value = serde_json::from_str(&reply?).map_err(|e| e.to_string())?;
-        match reply.get("error").and_then(Value::as_str) {
-            Some(error) => Err(error.to_string()),
-            None => Ok(reply["ok"].clone()),
+        let mut reply: Value = serde_json::from_str(&reply?).map_err(|e| e.to_string())?;
+        if let Some(err) = reply.get("error").and_then(Value::as_str) {
+            return Err(err.to_owned());
         }
+        Ok(reply
+            .as_object_mut()
+            .and_then(|o| o.remove("ok"))
+            .unwrap_or(Value::Null))
     }
 }
 
-/// Every control in a drawn tree: its handler, the part and which of its handlers it is.
 fn collect<'a>(node: &'a Value, out: &mut Vec<(u64, &'a Value, &'static str)>) {
-    let disabled_button = node["t"] == "button" && node["p"]["disabled"] == true;
-    if !disabled_button {
+    if !(node["t"] == "button" && node["p"]["disabled"] == true) {
         for key in ["press", "change", "submit", "move", "key"] {
             if let Some(h) = node["p"][key]["$h"].as_u64() {
                 out.push((h, node, key));
@@ -319,49 +519,65 @@ fn collect<'a>(node: &'a Value, out: &mut Vec<(u64, &'a Value, &'static str)>) {
         collect(child, out);
     }
 }
-/// A control as the owner sees it: its kind, which handler, and its fixed words. Values are left
-/// out, since typing into an input changes them.
-fn identity(part: &Value, key: &str) -> String {
-    let p = &part["p"];
-    let words: Vec<&str> = ["key", "label", "title", "placeholder", "source"]
-        .iter()
-        .filter_map(|k| p[*k].as_str())
-        .collect();
-    format!(
-        "{}/{key}/{}",
-        part["t"].as_str().unwrap_or(""),
-        words.join("/")
-    )
-}
-/// What an owner might do with a control, in words for the error, and the value it sends.
-fn trial(part: &Value, key: &str) -> (String, Value) {
-    let p = &part["p"];
+
+fn trial(part: &Value, key: &str, turn: usize, seed: &mut u64) -> (String, Value) {
+    let (p, t) = (&part["p"], part["t"].as_str().unwrap_or("part"));
+    if t == "draw" {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let x = ((*seed >> 33) % 1000) as f64 / 1000.0 * p["width"].as_f64().unwrap_or(1.0);
+        let y = ((*seed >> 13) % 1000) as f64 / 1000.0 * p["height"].as_f64().unwrap_or(1.0);
+        return match key {
+            "key" => {
+                let k = ["left", "right", "up", "down", "space", "enter"][turn % 6];
+                (
+                    format!("pressing the {k} key on the draw"),
+                    json!({"key": k}),
+                )
+            }
+            "move" => {
+                let ph = ["down", "move", "up"][turn % 3];
+                (
+                    format!("dragging over the draw at ({x:.0}, {y:.0})"),
+                    json!({"x": x, "y": y, "phase": ph}),
+                )
+            }
+            _ => (
+                format!("tapping the draw at ({x:.0}, {y:.0})"),
+                json!({"x": x, "y": y}),
+            ),
+        };
+    }
     let name = ["label", "title", "placeholder", "value"]
         .iter()
         .find_map(|k| p[*k].as_str().filter(|s| !s.is_empty()))
         .map_or(String::new(), |s| {
             format!(" \"{}\"", s.chars().take(30).collect::<String>())
         });
-    let t = part["t"].as_str().unwrap_or("part");
     match (t, key) {
         ("input", _) => {
-            // As the hosts send it: a number input gives a number.
             let typed = match p["kind"].as_str() {
                 Some("number") => json!(1.0),
                 Some("date") => json!("2026-01-01"),
                 Some("time") => json!("09:00"),
                 _ => json!("test"),
             };
-            let verb = if key == "submit" {
-                "submitting"
-            } else {
-                "typing into"
-            };
-            (format!("{verb} input{name} with {typed}"), typed)
+            (
+                format!(
+                    "{} input{name} with {typed}",
+                    if key == "submit" {
+                        "submitting"
+                    } else {
+                        "typing into"
+                    }
+                ),
+                typed,
+            )
         }
         ("select" | "tabs", _) => {
-            let options = p["options"].as_array();
-            let pick = options
+            let pick = p["options"]
+                .as_array()
                 .and_then(|o| o.get(1).or(o.first()))
                 .map_or(Value::Null, |o| o["value"].clone());
             (format!("choosing {pick} in {t}"), pick)
