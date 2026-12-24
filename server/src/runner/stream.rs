@@ -170,13 +170,9 @@ pub fn key_refused(text: &str) -> bool {
     KEY_REFUSED_MARKERS.iter().any(|said| text.contains(said))
 }
 
-/// Transient upstream/overload/network/timeout failures eligible for automatic failover.
-/// Strictly excludes auth/client 4xx, key refusal, sandbox restrictions, context limits, and
-/// safety/refusal stops.
-pub(super) fn upstream_error_hit(text: &str) -> bool {
-    if key_refused(text) || rejection(text).is_some() {
-        return false;
-    }
+/// Failures another try cannot mend: auth/client 4xx, key refusal, sandbox restrictions,
+/// context limits, and safety/refusal stops.
+pub(crate) fn permanent_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const PERMANENT_MARKERS: &[&str] = &[
         "invalid_api_key",
@@ -189,13 +185,20 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
         "response refused",
         "safety",
     ];
-    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
+    key_refused(text)
+        || rejection(text).is_some()
+        || PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
         || ["400", "401", "403", "404"]
             .iter()
             .any(|code| crate::has_http_status_indicator(&lower, code))
-    {
+}
+
+/// Transient upstream/overload/network/timeout failures eligible for automatic failover.
+pub(crate) fn upstream_error_hit(text: &str) -> bool {
+    if permanent_failure(text) {
         return false;
     }
+    let lower = text.to_ascii_lowercase();
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",

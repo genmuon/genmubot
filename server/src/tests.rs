@@ -1621,6 +1621,11 @@ fn failover_error_classifier_covers_transient_and_rejects_permanent_errors() {
         "504 Gateway Timeout",
         "API Error: stream timed out",
         "API Error: network Upstream request timed out",
+        "API Error: stream api_error: Internal server error",
+        "API Error: incomplete model stream",
+        "API Error: stream Upstream response stream interrupted",
+        "API Error: stream Upstream connection failed",
+        "API Error: stream Upstream request timed out",
     ] {
         assert!(is_failover_eligible_error(err), "expected eligible: {err}");
         assert_eq!(failover_reason(err), Some("upstream_error"), "err={err}");
