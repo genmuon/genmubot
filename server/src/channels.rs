@@ -2218,8 +2218,9 @@ struct Speaker {
     /// The event everything waits behind, and since when.
     stuck: Option<(i64, Instant)>,
 }
-/// How long one event may hold up the rest of a chat that takes other messages.
-const GIVE_UP: Duration = Duration::from_secs(600);
+/// How long one event may hold up the rest of a chat that takes other messages. Each look in
+/// that time sends the parts before a failing one again, so it is a few looks and no more.
+const GIVE_UP: Duration = Duration::from_secs(60);
 /// A chat refusal is final, or one blocked chat would stall the queue; 401 breaks the link.
 async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
     let sent = match item {
@@ -2299,15 +2300,18 @@ async fn speak_once(a: &App, bot: &str, id: &str, client: &Client, speaker: &mut
             Out::Approval { .. } => ("", ChannelPhrase::Waiting),
             Out::Text(_) => ("⚠️ ", ChannelPhrase::Failed),
         };
+        let since = match speaker.stuck {
+            Some((stuck, since)) if stuck == event => Some(since),
+            _ => None,
+        };
+        // Asked before the event is tried: an outage that ends just after it, while the few
+        // words below go out, is not the event's fault.
+        let blamed =
+            since.is_some_and(|since| since.elapsed() >= GIVE_UP) && client.me().await.is_ok();
         let mut sent = deliver(a, client, &chat, item).await;
         if sent == Delivery::Retry {
-            let since = match speaker.stuck {
-                Some((stuck, since)) if stuck == event => since,
-                _ => Instant::now(),
-            };
-            speaker.stuck = Some((event, since));
-            // In an outage these few words do not get through either, and the event waits on.
-            if since.elapsed() >= GIVE_UP {
+            speaker.stuck = Some((event, since.unwrap_or_else(Instant::now)));
+            if blamed {
                 let lang =
                     crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
                 let words = format!("{}{}", instead.0, channel_text(lang, instead.1));

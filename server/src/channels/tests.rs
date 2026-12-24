@@ -3346,14 +3346,22 @@ async fn a_part_refused_while_the_chat_is_down_goes_again_alone() {
 /// gets through while others do gives way after a while, and an outage loses nothing.
 #[tokio::test]
 async fn a_message_the_chat_never_takes_holds_up_the_rest_only_for_a_while() {
-    use std::sync::atomic::AtomicBool;
-    let (calls, down) = (Calls::default(), Arc::new(AtomicBool::new(true)));
+    use std::sync::atomic::AtomicUsize;
+    // How many more messages the chat is down for.
+    let (calls, down) = (Calls::default(), Arc::new(AtomicUsize::new(usize::MAX)));
     let base = serve(|_| {
         let (calls, down) = (calls.clone(), down.clone());
-        Router::new().fallback(move |body: String| async move {
-            let fault = down.load(Ordering::SeqCst) || body.contains("unsendable");
-            calls.lock().unwrap().push(body);
-            Json(json!({"ok": !fault, "error": "internal_error"}))
+        Router::new().fallback(move |uri: Uri, body: String| async move {
+            let mut fault = down.load(Ordering::SeqCst) > 0;
+            if uri.path() == "/chat.postMessage" {
+                down.store(
+                    down.load(Ordering::SeqCst).saturating_sub(1),
+                    Ordering::SeqCst,
+                );
+                fault |= body.contains("unsendable");
+                calls.lock().unwrap().push(body);
+            }
+            Json(json!({"ok": !fault, "error": "internal_error", "team_id": "T", "user_id": "U"}))
         })
     })
     .await;
@@ -3386,16 +3394,20 @@ async fn a_message_the_chat_never_takes_holds_up_the_rest_only_for_a_while() {
     speaker.stuck = Some((first.0, first.1 - GIVE_UP));
     assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
     assert!(!reached("later"));
-    // Back up. The message is tried again before anything else is said.
-    down.store(false, Ordering::SeqCst);
-    calls.lock().unwrap().clear();
-    speaker.stuck = Some(first);
-    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
-    assert!(calls
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|call| call.contains("unsendable")));
+    // Back up right after the message was tried, or not yet for long: it is tried again before
+    // anything else is said.
+    for (faults, since) in [(5, first.1 - GIVE_UP), (0, first.1)] {
+        down.store(faults, Ordering::SeqCst);
+        calls.lock().unwrap().clear();
+        speaker.stuck = Some((first.0, since));
+        assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+        assert_eq!(down.load(Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|call| call.contains("unsendable")),
+            "{calls:?}"
+        );
+    }
     speaker.stuck = Some((first.0, first.1 - GIVE_UP));
     assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
     let calls = calls.lock().unwrap();
