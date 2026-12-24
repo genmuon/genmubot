@@ -368,19 +368,14 @@ impl WarmPool {
     #[cfg(all(test, unix))]
     fn with_limits(capacity: usize, ttl: Duration) -> Self {
         Self {
-            state: Arc::new(Mutex::new(PoolState {
-                entries: HashMap::new(),
-                closed: false,
-                next_id: 1,
-            })),
             capacity,
             ttl,
+            ..Self::new()
         }
     }
 
     /// Spawn a lightweight background reaper that drops expired entries using a weak reference,
     /// stopping automatically when the owning `Arc<WarmPool>` is dropped.
-    #[allow(dead_code)]
     pub fn start_reaper(pool: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(pool);
         tokio::spawn(async move {
@@ -507,39 +502,24 @@ impl WarmPool {
         drop(removed);
     }
 
-    pub fn evict_bot(&self, bot_id: &str) {
-        let removed: Vec<WarmEntry> = {
-            let mut state = self.state.lock().unwrap();
-            let slots: Vec<WarmSlot> = state
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.key.bot_id == bot_id)
-                .map(|(slot, _)| slot.clone())
-                .collect();
-            slots
-                .into_iter()
-                .filter_map(|slot| state.entries.remove(&slot))
-                .collect()
-        };
+    fn evict_where(&self, mut gone: impl FnMut(&WarmEntry) -> bool) {
+        let removed: Vec<WarmEntry> = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .extract_if(|_, entry| gone(entry))
+            .map(|(_, entry)| entry)
+            .collect();
         drop(removed);
     }
 
-    #[allow(dead_code)]
+    pub fn evict_bot(&self, bot_id: &str) {
+        self.evict_where(|entry| entry.key.bot_id == bot_id);
+    }
+
     pub fn evict_provider(&self, provider: &str) {
-        let removed: Vec<WarmEntry> = {
-            let mut state = self.state.lock().unwrap();
-            let slots: Vec<WarmSlot> = state
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.key.provider == provider)
-                .map(|(slot, _)| slot.clone())
-                .collect();
-            slots
-                .into_iter()
-                .filter_map(|slot| state.entries.remove(&slot))
-                .collect()
-        };
-        drop(removed);
+        self.evict_where(|entry| entry.key.provider == provider);
     }
 
     /// Permanently close the pool (e.g. during shutdown/retirement), evicting all current entries
@@ -553,13 +533,8 @@ impl WarmPool {
         drop(removed);
     }
 
-    #[allow(dead_code)]
     pub fn evict_all(&self) {
-        let removed: Vec<WarmEntry> = {
-            let mut state = self.state.lock().unwrap();
-            state.entries.drain().map(|(_, entry)| entry).collect()
-        };
-        drop(removed);
+        self.evict_where(|_| true);
     }
 
     pub fn reap_expired(&self) -> usize {

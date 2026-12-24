@@ -636,29 +636,15 @@ fn claude_local_vendor_dir(vendor: &Vendor, vendor_key: &VendorKey) -> PathBuf {
 }
 
 fn bot_session_scope(bot_id: Option<&str>, project: &Path) -> String {
-    match bot_id {
-        Some(id) if valid_session_id(id) => id.to_owned(),
-        Some(id) => {
-            use sha2::{Digest, Sha256};
-            use std::fmt::Write;
-            let digest = Sha256::digest(id.as_bytes());
-            let mut hex = String::with_capacity(32);
-            for b in &digest[..16] {
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            format!("bot-{hex}")
-        }
-        None => {
-            use sha2::{Digest, Sha256};
-            use std::fmt::Write;
-            let digest = Sha256::digest(project.to_string_lossy().as_bytes());
-            let mut hex = String::with_capacity(32);
-            for b in &digest[..16] {
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            format!("proj-{hex}")
-        }
-    }
+    use sha2::{Digest, Sha256};
+    let folder = project.to_string_lossy();
+    let (kind, name) = match bot_id {
+        Some(id) if valid_session_id(id) => return id.to_owned(),
+        Some(id) => ("bot", id),
+        None => ("proj", &*folder),
+    };
+    let digest = Sha256::digest(name.as_bytes());
+    format!("{kind}-{}", crate::checkpoints::hex(&digest[..16]))
 }
 
 fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {

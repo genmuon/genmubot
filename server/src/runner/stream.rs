@@ -638,19 +638,6 @@ pub fn final_reply(provider: &str, v: &Value) -> Option<String> {
     text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }
 
-const USAGE_COUNTERS: [&str; 10] = [
-    "input_tokens",
-    "output_tokens",
-    "cached_input_tokens",
-    "cache_write_input_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-    "reported_cache_read_tokens",
-    "thinking_tokens",
-    "context_tokens",
-    "context_window",
-];
-
 const USAGE_KEYS: [&str; 11] = [
     "input_tokens",
     "output_tokens",
@@ -673,8 +660,9 @@ pub fn terminal_usage(value: &Value) -> Option<Value> {
         return None;
     }
     let usage = &value["usage"];
-    let mut counters: serde_json::Map<String, Value> = USAGE_COUNTERS
+    let mut counters: serde_json::Map<String, Value> = USAGE_KEYS
         .into_iter()
+        .filter(|key| *key != "api_bridge")
         .filter_map(|key| Some((key.to_owned(), json!(usage[key].as_i64()?.max(0)))))
         .collect();
     let has_usage = counters.contains_key("reported_cache_read_tokens")

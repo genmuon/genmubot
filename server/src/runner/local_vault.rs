@@ -218,18 +218,7 @@ fn native_requirement(binary: &str) -> ([u64; 3], &'static str) {
 /// Boundary for Genmubot's built-in `api-bridge` runtime: uses the OS sandbox directly
 /// without probing external `claude` or `codex` CLI versions.
 pub(super) fn api_bridge_boundary(local: bool, access: Access) -> Result<Option<Boundary>, String> {
-    if !local || access == Access::Full {
-        return Ok(None);
-    }
-    if cfg!(target_os = "macos") && Path::new(SANDBOX_EXEC).is_file() {
-        Ok(Some(Boundary::Seatbelt))
-    } else if cfg!(target_os = "linux") && Path::new(BWRAP).is_file() {
-        Ok(Some(Boundary::Bubblewrap))
-    } else if cfg!(target_os = "linux") {
-        Err("此受限模式需要 Linux 的 Bubblewrap（/usr/bin/bwrap）保护本机保险箱。".to_owned())
-    } else {
-        Err("此受限模式无法保护本机保险箱，已停止启动。".to_owned())
-    }
+    boundary(local, "gemini", access, false).map_err(str::to_owned)
 }
 
 /// Resolves the effective local vault boundary. Restricted local turns NEVER skip the boundary
@@ -361,6 +350,11 @@ pub(super) fn command(
     }
 }
 
+/// Mounts `path` at the same place inside the sandbox.
+fn bind(args: &mut Vec<OsString>, flag: &str, path: &Path) {
+    args.extend([flag.into(), path.into(), path.into()]);
+}
+
 fn bubblewrap(
     program: PathBuf,
     root: &Path,
@@ -431,29 +425,21 @@ fn bubblewrap(
 
     for dir in &state_dirs {
         if !under_data(dir) && dir.is_dir() {
-            args.extend(["--bind".into(), dir.as_path().into(), dir.as_path().into()]);
+            bind(&mut args, "--bind", dir);
         }
     }
     for prefix in &state_prefixes {
         if !under_data(prefix) && prefix.is_file() {
-            args.extend([
-                "--bind".into(),
-                prefix.as_path().into(),
-                prefix.as_path().into(),
-            ]);
+            bind(&mut args, "--bind", prefix);
         }
     }
     if writes.write_project {
         if !under_data(&project_real) && project_real.is_dir() {
-            args.extend([
-                "--bind".into(),
-                project_real.as_path().into(),
-                project_real.as_path().into(),
-            ]);
+            bind(&mut args, "--bind", &project_real);
         }
         for dir in &shared_real {
             if !under_data(dir) && dir.is_dir() {
-                args.extend(["--bind".into(), dir.as_path().into(), dir.as_path().into()]);
+                bind(&mut args, "--bind", dir);
             }
         }
     }
@@ -469,11 +455,7 @@ fn bubblewrap(
             } else {
                 "--ro-bind"
             };
-            args.extend([
-                flag.into(),
-                project_real.as_path().into(),
-                project_real.as_path().into(),
-            ]);
+            bind(&mut args, flag, &project_real);
         }
         for dir in &shared_real {
             if dir.starts_with(data_dir) && dir.is_dir() {
@@ -482,12 +464,12 @@ fn bubblewrap(
                 } else {
                     "--ro-bind"
                 };
-                args.extend([flag.into(), dir.as_path().into(), dir.as_path().into()]);
+                bind(&mut args, flag, dir);
             }
         }
         for dir in &state_dirs {
             if dir.starts_with(data_dir) && dir.is_dir() {
-                args.extend(["--bind".into(), dir.as_path().into(), dir.as_path().into()]);
+                bind(&mut args, "--bind", dir);
             }
         }
         if let Some((source, target)) = own {
@@ -495,11 +477,7 @@ fn bubblewrap(
         }
         for file in &readable {
             if file.starts_with(data_dir) && file.is_file() {
-                args.extend([
-                    "--ro-bind".into(),
-                    file.as_path().into(),
-                    file.as_path().into(),
-                ]);
+                bind(&mut args, "--ro-bind", file);
             }
         }
         args.extend(["--remount-ro".into(), data_dir.as_path().into()]);
@@ -524,16 +502,12 @@ fn bubblewrap(
             args.extend(["--tmpfs".into(), hidden_real.as_path().into()]);
             for dir in &state_dirs {
                 if dir.starts_with(&hidden_real) && dir.is_dir() {
-                    args.extend(["--bind".into(), dir.as_path().into(), dir.as_path().into()]);
+                    bind(&mut args, "--bind", dir);
                 }
             }
             for file in &readable {
                 if file.starts_with(&hidden_real) && file.is_file() {
-                    args.extend([
-                        "--ro-bind".into(),
-                        file.as_path().into(),
-                        file.as_path().into(),
-                    ]);
+                    bind(&mut args, "--ro-bind", file);
                 }
             }
             args.extend(["--remount-ro".into(), hidden_real.as_path().into()]);
