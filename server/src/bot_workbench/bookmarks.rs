@@ -789,6 +789,7 @@ mod tests {
         let _ = super::super::forget(
             State(a.clone()),
             Path(("b".into(), "t-main".into())),
+            Query(Default::default()),
             axum::http::HeaderMap::new(),
         )
         .await

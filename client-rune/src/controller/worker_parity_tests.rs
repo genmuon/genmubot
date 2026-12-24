@@ -728,7 +728,7 @@ fn chat_reads_and_message_sends_do_not_wait_for_each_other() {
                         "/api/bots/beta/chat?latest=true" => page(21),
                         "/api/bots/beta/chat?latest=true&thread=review" => page(22),
                         // A retry deletes the turn it replaces before it sends again.
-                        "/api/bots/beta/turns/old" => {
+                        "/api/bots/beta/turns/old?all=true" => {
                             assert_eq!(found.method, "DELETE");
                             forgot_first.store(true, Ordering::SeqCst);
                             json!({"task_id":"old"})

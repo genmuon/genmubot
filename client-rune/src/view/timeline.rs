@@ -832,6 +832,20 @@ impl TimelineIndex {
         }
     }
 
+    /// The row that ends the newest turn: its last visible reply, or its message when it has none
+    /// (stopped before it started).
+    fn last_shown(&self, s: &State, task: &str) -> Option<usize> {
+        self.visible_rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| {
+                let m = &s.messages[i];
+                m["role"] == "assistant" && m["task_id"] == task
+            })
+            .or(self.last_user)
+    }
+
     pub(super) fn has_other_author(s: &State, task: &str) -> bool {
         if s.chat_ui_fingerprint.is_none() {
             return s
@@ -1407,6 +1421,15 @@ pub(super) fn message_row_indexed(
             super::quota::PHONE,
         ));
     }
+    // The newest turn can be taken back: its reply asked for again, its message edited.
+    let latest = idx
+        .last_user
+        .map(|u| &s.messages[u])
+        .filter(|user| user["task_id"] == m["task_id"])
+        .and_then(|user| latest_turn_for(s, user));
+    let mut answers = latest
+        .filter(|task| idx.last_shown(s, task) == Some(i))
+        .and_then(|task| answer_keys(s, task, k));
     if role == "assistant"
         && m["notice"] != true
         && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
@@ -1497,12 +1520,6 @@ pub(super) fn message_row_indexed(
         } else {
             (time.map(|time| time.pl(8.0).pr(4.0)), None)
         };
-        // The newest turn can be taken back: its reply asked for again, its message edited.
-        let latest = idx
-            .last_user
-            .map(|u| &s.messages[u])
-            .filter(|user| user["task_id"] == m["task_id"])
-            .and_then(|user| latest_turn_for(s, user));
         let regenerate = regenerable_turn(m, latest).map(|task| {
             let task = task.to_owned();
             tool_key(
@@ -1556,6 +1573,7 @@ pub(super) fn message_row_indexed(
                 })
             }))
             .children(regenerate)
+            .children(answers.take_if(|_| prose))
             .child(
                 tool_key(format!("message-react-{id}"), "贴表情", &icons::SMILE, k)
                     .on_press(move |s: &mut State| open_reactions(s, id)),
@@ -1695,6 +1713,14 @@ pub(super) fn message_row_indexed(
         if has_marks {
             bubble = bubble.child(marks);
         }
+    }
+    // No row of reply keys to stand in: nothing was said, or only an emoji.
+    if let Some(answers) = answers {
+        bubble = bubble.child(if user {
+            answers.self_end()
+        } else {
+            answers.self_start()
+        });
     }
     // A hover group only counts its own box, so it reaches up over the bar: on the way to the
     // bar the pointer would otherwise leave the bubble and the bar fade before it is pressed.
@@ -2273,6 +2299,65 @@ fn regenerable_turn<'a>(message: &Value, latest: Option<&'a str>) -> Option<&'a 
     latest.filter(|task| {
         message["role"] == "assistant" && message["task_id"] == *task && message["failed"] != true
     })
+}
+
+/// "‹ 1/2 ›" under the newest turn `task`, finished or not, once its message has been answered more
+/// than once: shows the other answers, and the Bot goes on from the one shown.
+fn answer_keys(s: &State, task: &str, k: &Kit) -> Option<El> {
+    let asked = s
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user" && m["task_id"] == task)?;
+    let answers = asked["answers"].as_array()?;
+    let shown = answers.iter().position(|answer| answer == task)?;
+    if answers.len() < 2 {
+        return None;
+    }
+    // As large as the reply's other keys.
+    let (key_box, key_glyph) = if super::island_dock::narrow(s) {
+        (super::panels::KEY, 16.0)
+    } else {
+        (24.0, 14.0)
+    };
+    let key = |name: &str, label: &str, glyph: &'static rune::Icon, to: Option<&Value>| {
+        let show = to
+            .and_then(Value::as_str)
+            .filter(|_| s.ready && !s.busy)
+            .map(|answer| (task.to_owned(), answer.to_owned()));
+        let key = tool_key(format!("message-answer-{name}"), label, glyph, key_glyph, k)
+            .size(key_box, key_box);
+        match show {
+            Some((task, answer)) => key.on_press(move |s: &mut State| {
+                if let Some(scope) = s.composition_scope().filter(|_| s.ready && !s.busy) {
+                    s.dispatch(Action::ShowAnswer(crate::composition::ShowAnswer {
+                        scope,
+                        task: task.clone(),
+                        answer: answer.clone(),
+                    }));
+                }
+            }),
+            None => key.disabled(true).opacity(0.35),
+        }
+    };
+    let before = shown.checked_sub(1).and_then(|i| answers.get(i));
+    Some(
+        row()
+            .key("message-answers")
+            .center_y()
+            .child(key("previous", "上一个回答", &icons::CHEVRON_LEFT, before))
+            .child(
+                text(format!("{}/{}", shown + 1, answers.len()))
+                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted),
+            )
+            .child(key(
+                "next",
+                "下一个回答",
+                &icons::CHEVRON_RIGHT,
+                answers.get(shown + 1),
+            )),
+    )
 }
 
 /// First visible message strictly after `s.unread_divider_after`, provided an earlier message exists.

@@ -2041,6 +2041,7 @@ mod tests {
         let _ = bot_workbench::forget(
             State(app.clone()),
             Path(("b".into(), "gone".into())),
+            Query(Default::default()),
             HeaderMap::new(),
         )
         .await

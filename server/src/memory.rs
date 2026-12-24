@@ -554,20 +554,46 @@ pub fn share(c: &Connection, _bot: &str, task: &str, text: &str) -> Result<Value
 }
 /// A deleted turn's lines leave shared memory, unless the owner has since changed them.
 pub fn unshare(c: &Connection, task: &str) -> rusqlite::Result<()> {
+    withhold(c, task)?;
+    drop_shared(c, task)
+}
+/// What a turn shared is not kept for [`share_again`] any longer.
+pub fn drop_shared(c: &Connection, task: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM app_settings WHERE key=?1", [shared_by(task)])?;
+    Ok(())
+}
+/// [`withhold`] undone. Lines that no longer fit stay out.
+pub fn share_again(c: &Connection, task: &str) -> rusqlite::Result<()> {
+    let Some(lines) = setting(c, &shared_by(task))? else {
+        return Ok(());
+    };
+    let saved = shared_text(c)?;
+    let joined = format!("{}\n{}", saved.trim_end(), lines.trim_end());
+    if joined.len() <= SHARED_LIMIT {
+        settings::set(c, SHARED, joined.trim_start())?;
+    }
+    Ok(())
+}
+/// Takes a turn's lines out of shared memory while another answer is shown in its place. Only the
+/// ones still there are kept for [`share_again`]: the owner deleted or changed the others.
+pub fn withhold(c: &Connection, task: &str) -> rusqlite::Result<()> {
     let Some(lines) = setting(c, &shared_by(task))? else {
         return Ok(());
     };
     let saved = shared_text(c)?;
     let mut kept: Vec<&str> = saved.lines().collect();
+    let mut removed = String::new();
     for line in lines.lines() {
         if let Some(at) = kept.iter().rposition(|saved| *saved == line) {
             kept.remove(at);
+            removed.push_str(&format!("{line}\n"));
         }
     }
-    if kept.len() < saved.lines().count() {
-        settings::set(c, SHARED, &kept.join("\n"))?;
+    if removed.is_empty() {
+        return drop_shared(c, task);
     }
-    c.execute("DELETE FROM app_settings WHERE key=?1", [shared_by(task)])?;
+    settings::set(c, SHARED, &kept.join("\n"))?;
+    settings::set(c, &shared_by(task), &removed)?;
     Ok(())
 }
 /// Where the company folders are and what is at their top, or nothing when there are none.

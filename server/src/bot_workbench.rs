@@ -3,6 +3,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 
+pub(crate) mod answers;
 pub mod bookmarks;
 mod execution;
 pub mod export;
@@ -54,6 +55,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     threads::init(c)?;
     bookmarks::init(c)?;
     intro::init(c)?;
+    answers::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
     titles::init(c)?;
@@ -1006,6 +1008,7 @@ async fn chat_for(
     }
     out["team_read"] = read_point(next_cursor)?;
     out["bot"] = bot;
+    out["answers"] = json!(answers::offered(&c, &id, &q.thread)?);
     out["actions"] = Value::Array(actions);
     out["reactions"] = reactions::for_bot(
         &c,
@@ -1073,6 +1076,9 @@ pub struct BotMessage {
     mentions: Option<mentions::Mentions>,
     #[serde(default)]
     retry_of: Option<String>,
+    /// Regenerate: the tab's newest turn, which this message answers again (`answers`).
+    #[serde(default)]
+    answer_of: Option<String>,
     #[serde(default)]
     queue: bool,
     #[serde(default)]
@@ -1114,9 +1120,44 @@ use widget_card::WidgetCard;
 pub async fn forget(
     State(a): State<App>,
     Path((bot, task)): Path<(String, String)>,
+    Query(forget): Query<Forget>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
+    changeable(&a, &c, &headers, &bot, &task)?;
+    let thread = threads::thread_of(&c, &task)?;
+    let tx = c.unchecked_transaction()?;
+    delete_turn(&tx, &bot, &task)?;
+    if forget.all {
+        answers::delete(&tx, &task)?;
+    } else {
+        answers::gone(&tx, &bot, &thread, &task)?;
+    }
+    tx.commit()?;
+    a.sync.bump_chat(&bot);
+    a.sync.bump_bots();
+    Ok(Json(json!({ "task_id": task })))
+}
+#[derive(Default, Deserialize)]
+pub struct Forget {
+    /// Edit: the message goes with every answer to it. Without this, deleting a turn that did not
+    /// finish brings back the answer it was to replace (`answers::gone`).
+    #[serde(default)]
+    all: bool,
+}
+fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
+    unretry(c, &execution::retry_sources(c, task)?)?;
+    leave_chat(c, bot, task)?;
+    crate::memory::unshare(c, task)
+}
+/// Whether this person may take `task` out of the chat now: it is shown, theirs to change and over.
+fn changeable(
+    a: &App,
+    c: &Connection,
+    headers: &axum::http::HeaderMap,
+    bot: &str,
+    task: &str,
+) -> Result<(), ApiError> {
     let shown: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_chat_entries WHERE task_id=?1 AND bot_id=?2)",
         params![task, bot],
@@ -1125,32 +1166,25 @@ pub async fn forget(
     if !shown {
         return Err(unknown("找不到这条消息"));
     }
-    if a.hooks.policy().shared(&a) {
-        let user = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
-        let thread = a.hooks.policy().central_task_thread(&c, &task)?;
+    if a.hooks.policy().shared(a) {
+        let user = a.hooks.policy().author(a, headers).map(|(user, _)| user);
+        let thread = a.hooks.policy().central_task_thread(c, task)?;
         a.hooks.policy().central_watch_only(
-            &a,
-            (user.as_deref(), a.hooks.policy().admin(&headers)),
-            &bot,
+            a,
+            (user.as_deref(), a.hooks.policy().admin(headers)),
+            bot,
             &thread,
         )?;
     }
     let busy: bool = c.query_row(
         "SELECT status IN ('queued','running') FROM tasks WHERE id=?1",
-        [&task],
+        [task],
         |r| r.get(0),
     )?;
     if busy {
         return Err(conflict("请等这条回复结束后再删除"));
     }
-    let tx = c.unchecked_transaction()?;
-    unretry(&tx, &execution::retry_sources(&tx, &task)?)?;
-    leave_chat(&tx, &bot, &task)?;
-    crate::memory::unshare(&tx, &task)?;
-    tx.commit()?;
-    a.sync.bump_chat(&bot);
-    a.sync.bump_bots();
-    Ok(Json(json!({ "task_id": task })))
+    Ok(())
 }
 /// Turns sent again (`messages::retried`) are deleted once the turn sent in their place is, is
 /// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
@@ -1169,6 +1203,14 @@ fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
+    set_aside(c, bot, task)?;
+    c.execute("DELETE FROM turn_memory_receipts WHERE task_id=?1", [task])?;
+    c.execute("DELETE FROM turn_memory_baselines WHERE task_id=?1", [task])?;
+    Ok(())
+}
+/// [`leave_chat`] for a turn that can come back (`answers::show`).
+/// Known limit: its reactions and saved-message marks go and do not come back with it.
+fn set_aside(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
     c.execute(
         "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) VALUES(?1,?2)",
         params![task, bot],
@@ -1183,8 +1225,6 @@ fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
     )?;
     crate::search::delete_task(c, task)?;
     c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task])?;
-    c.execute("DELETE FROM turn_memory_receipts WHERE task_id=?1", [task])?;
-    c.execute("DELETE FROM turn_memory_baselines WHERE task_id=?1", [task])?;
     Ok(())
 }
 

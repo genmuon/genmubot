@@ -45,6 +45,7 @@ pub async fn bootstrap(State(a): State<App>) -> ApiResult {
         "personal_ssh": true,
         "widget_cards": true,
         "widget_sources": true,
+        "answer_versions": true,
     });
     Ok(Json(
         json!({"platform":std::env::consts::OS,"requires_full":cfg!(windows),"csrf_token":a.csrf,"connectors":a.connectors.catalog(&a),"runners":runner::catalog(&a),"redirect_uris":redirects,"cli_jobs":a.cli.snapshot(),"cli_updates":cli_setup::updates(&a),"owner_avatar":owner_avatar,"currency":currency,"rates":rates,"keep_awake":keep_awake,"stay_online":stay_online,"entitlements":entitlements,"node_capabilities":node_capabilities}),
@@ -825,6 +826,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route(
             "/api/bots/{id}/turns/{task}",
             axum::routing::delete(bot_workbench::forget),
+        )
+        .route(
+            "/api/bots/{id}/turns/{task}/answer",
+            post(bot_workbench::answers::show),
         )
         .route(
             "/api/bots/{id}/turns/{task}/revert",

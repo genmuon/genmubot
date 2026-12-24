@@ -105,6 +105,28 @@ impl ForgetTurn {
         }
     }
 }
+/// Shows another answer to the message that `task`, the newest turn, answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShowAnswer {
+    pub scope: Scope,
+    pub task: String,
+    pub answer: String,
+}
+impl ShowAnswer {
+    pub fn request(&self, current: &Scope) -> Result<HttpAction, String> {
+        self.scope.ensure_current(current)?;
+        Ok(HttpAction {
+            scope: self.scope.clone(),
+            method: Method::Post,
+            path: format!(
+                "/bots/{}/turns/{}/answer",
+                encode(&self.scope.conversation.bot),
+                encode(&self.task)
+            ),
+            body: Some(json!({ "answer": self.answer })),
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevertTurn {
     pub scope: Scope,

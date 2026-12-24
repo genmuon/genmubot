@@ -579,6 +579,7 @@ impl Chat {
                 "follow_up",
                 "background",
                 "reactions",
+                "answers",
                 "has_more",
                 "bot",
                 "forgotten",
@@ -679,6 +680,17 @@ impl Chat {
             }
             // Keep `self.tasks` as the single source of truth instead of duplicating full task
             // JSON objects onto every entry in `self.entries`.
+            // A turn read again from its prompt on came back to the chat (`ShowAnswer`): its
+            // entries have new IDs, and the old ones may have gone unnoticed between two reads.
+            if !before {
+                let returned: HashSet<&str> = incoming
+                    .iter()
+                    .filter(|e| e["kind"] == "user_message")
+                    .filter_map(|e| e["task_id"].as_str())
+                    .collect();
+                self.entries
+                    .retain(|e| !returned.contains(e["task_id"].as_str().unwrap_or("")));
+            }
             for entry in &mut incoming {
                 let task_id = entry["task_id"].as_str().unwrap_or("").to_owned();
                 if !task_id.is_empty()
@@ -1660,10 +1672,10 @@ fn forget_replaced_turn(
     task: &str,
 ) -> Result<(), String> {
     let forget = crate::composition::ForgetTurn::confirmed(scope.clone(), task, None)?;
-    forget.accepted(&composition_request(
-        client,
-        forget.request(&forget.scope)?,
-    )?)?;
+    let mut request = forget.request(&forget.scope)?;
+    // With every answer to the message: none comes back beside the one sent in its place.
+    request.path.push_str("?all=true");
+    forget.accepted(&composition_request(client, request)?)?;
     emit(Event::TurnForgot {
         scope: forget.scope,
         task: forget.task,
@@ -2903,24 +2915,21 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         };
         let mut forgot = false;
         let start = mutation_api(&self.api, session).and_then(|client| {
-            // The old turn goes first, so the Bot answers afresh; were the send to
-            // fail then, its words go back into the composer. Its files could not go
-            // back with them (they are sent already), so a turn with files is kept.
-            if let Some(task) = snapshot
-                .replaces
+            let boot = self
+                .cached_lists
                 .as_ref()
-                .filter(|_| snapshot.attachment_ids.is_empty())
-            {
+                .map_or(&Value::Null, |lists| &lists.boot);
+            let (delete, answer_of) = replaced_turn(&snapshot, boot);
+            if let Some(task) = delete {
                 forget_replaced_turn(&self.emit, client, &snapshot.scope, task)?;
                 forgot = true;
             }
             let mut request = retry_request(&snapshot, &mut self.retries)?;
             if let Some(body) = &mut request.body {
-                let boot = self
-                    .cached_lists
-                    .as_ref()
-                    .map_or(&Value::Null, |lists| &lists.boot);
                 crate::capabilities::adapt_widget_reply(body, boot);
+                if let Some(task) = answer_of {
+                    body["answer_of"] = task.into();
+                }
             }
             Ok(SendPoll::start(
                 &self.poll_pool,
@@ -5569,6 +5578,7 @@ fn mutate(
             });
             api.post_slow(&format!("/bots/{}/threads/fork", encode(&bot)), body, 120)
         }
+        Action::ShowAnswer(action) => composition_request(api, action.request(&action.scope)?),
         Action::ForgetTurn(action) => {
             let response = composition_request(api, action.request(&action.scope)?)?;
             action.accepted(&response)?;
@@ -5789,6 +5799,26 @@ fn retry_request(
         .or_insert_with(Api::request_id)
         .clone();
     snapshot.request(&request_id, &snapshot.scope)
+}
+
+/// The answered turn a Regenerate replaces: one to delete before sending, or one the message
+/// names. The server swaps the answers as it accepts the message; an older host can only delete
+/// the old turn first, and were the send to fail then, its words go back into the composer. Files
+/// could not go back with them and are not sent twice, so a turn with files is kept beside the new
+/// one.
+fn replaced_turn<'a>(
+    snapshot: &'a crate::composition::SendSnapshot,
+    boot: &Value,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let task = snapshot
+        .replaces
+        .as_deref()
+        .filter(|_| snapshot.attachment_ids.is_empty());
+    if crate::capabilities::node_answer_versions(boot) {
+        (None, task)
+    } else {
+        (task, None)
+    }
 }
 
 /// Panel reads that run off the main worker loop via `Uploads::read_panel`.
@@ -6574,6 +6604,54 @@ mod etag_tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn regenerate_deletes_first_only_on_a_host_that_cannot_keep_the_answer() {
+        let mut snapshot = crate::composition::SendSnapshot::retry(
+            Scope::new(1, "alpha", None),
+            &json!({"id":1,"kind":"user_message","content":"Ask"}),
+        )
+        .unwrap();
+        let new = json!({"node_capabilities":{"answer_versions":true}});
+        assert_eq!(replaced_turn(&snapshot, &new), (None, None));
+        snapshot.replaces = Some("old".into());
+        assert_eq!(replaced_turn(&snapshot, &new), (None, Some("old")));
+        assert_eq!(replaced_turn(&snapshot, &json!({})), (Some("old"), None));
+        snapshot.attachment_ids = vec!["file".into()];
+        assert_eq!(replaced_turn(&snapshot, &new), (None, None));
+    }
+
+    /// Answers switched there and back between two reads: the one shown was never reported gone,
+    /// and comes again under new entry IDs.
+    #[test]
+    fn an_answer_shown_again_is_drawn_once() {
+        let mut chat = Chat::default();
+        let turn = |task: &str, id: i64| {
+            json!([{"id":id,"kind":"user_message","task_id":task,"content":"Ask"},
+                   {"id":id+1,"kind":"event","task_id":task,"event":{"kind":"output","data":
+                       {"type":"item.completed","item":{"type":"agent_message","text":task}}}}])
+        };
+        let page = |task: &str, id: i64, gone: Value| {
+            json!({"entries":turn(task, id),"next_cursor":id+1,"has_more":false,"forgotten":gone,
+                   "answers":["a","b"],
+                   "tasks":[{"id":task,"bot_id":"alpha","status":"completed"}]})
+        };
+        chat.merge(page("b", 1, json!(["a"])), false).unwrap();
+        chat.merge(page("b", 5, json!(["a"])), false).unwrap();
+        let shown = chat.prepare("alpha", None, false).messages;
+        let users: Vec<_> = shown.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["answers"], json!(["a", "b"]));
+        chat.merge(page("a", 9, json!(["b"])), false).unwrap();
+        let shown = chat.prepare("alpha", None, false).messages;
+        assert!(shown.iter().all(|m| m["task_id"] == "a") && shown.len() == 2);
+        // A silent turn of the Bot's own settled the choice: nothing else in the page is new.
+        let settled =
+            json!({"entries":[],"next_cursor":10,"has_more":false,"forgotten":["b"],"answers":[]});
+        assert!(chat.accept(settled, false).unwrap());
+        let shown = chat.prepare("alpha", None, false).messages;
+        assert!(shown.iter().all(|m| m["answers"].is_null()));
     }
 
     #[test]
