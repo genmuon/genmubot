@@ -1937,6 +1937,8 @@ fn newer_functions_are_stored_as_excel_stores_them_and_read_as_typed() {
     edits.extend([
         typed("S", "C1", "=xlookup(A1,A:A,A:A)&\"IFS(\"&SUM(IFNA(A1,0),1)"),
         typed("S", "C2", "=SUM(_XLFN.IFS(TRUE,A1))+SUMIFS(A:A,A:A,2)"),
+        // Letters that only read as a function's name in upper case.
+        typed("S", "C3", "=ıfs(TRUE,A1)"),
     ]);
     let saved = change("x.xlsx", &book, &edits).unwrap();
     let sheet = part(&saved, "xl/worksheets/sheet1.xml");
@@ -1944,6 +1946,7 @@ fn newer_functions_are_stored_as_excel_stores_them_and_read_as_typed() {
         "<f>_xlfn.xlookup(A1,A:A,A:A)&amp;&quot;IFS(&quot;&amp;SUM(_xlfn.IFNA(A1,0),1)</f>",
         "<f>SUM(_xlfn.IFS(TRUE,A1))+SUMIFS(A:A,A:A,2)</f>",
         "<f>_xlfn.LET(_xlpm.x,_xlfn.IFNA(A1,0),_xlpm.x)</f>",
+        "<f>ıfs(TRUE,A1)</f>",
     ] {
         assert!(sheet.contains(formula), "{formula} in {sheet}");
     }

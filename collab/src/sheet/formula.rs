@@ -351,10 +351,13 @@ pub(super) fn prefixed(formula: &str, prefix: &str) -> String {
     let mut at = 0;
     for (token, from, to) in tokens(formula) {
         if let Token::Function(name) = token {
-            if NEWER.contains(&name.as_str()) {
+            // `ıfs` is IFS in upper case only, and no function of Excel's.
+            let bare = to.saturating_sub(name.len());
+            let same = |said: &str| said.eq_ignore_ascii_case(&name);
+            if NEWER.contains(&name.as_str()) && formula.get(bare..to).is_some_and(same) {
                 out.push_str(&formula[at..from]);
                 out.push_str(prefix);
-                at = to - name.len();
+                at = bare;
             }
         }
     }
