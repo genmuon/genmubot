@@ -2012,7 +2012,7 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
 async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_token() {
     // Generic Bearer & ya29. redaction works even with empty secrets list.
     let s = scrub_multiline(
-        "hdr: Bearer tok-abc123, oauth: ya29.a0AfH6SMB_secret_val, lower: bearer xyz-999",
+        "hdr: Bearer tok-abc123, oauth: ya29.a0AfH6SMB_secret_val, lower: bearer xyz-99999",
         &[],
     );
     assert!(!s.contains("tok-abc123"), "Bearer token leaked: {s}");
@@ -2020,14 +2020,14 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
         !s.contains("ya29.a0AfH6SMB_secret_val"),
         "ya29 token leaked: {s}"
     );
-    assert!(!s.contains("xyz-999"), "lowercase bearer leaked: {s}");
+    assert!(!s.contains("xyz-99999"), "lowercase bearer leaked: {s}");
     assert!(s.contains("Bearer [REDACTED]"));
 
-    let mut val = json!({"out": "leaked ya29.secret_json_tok and Bearer json_bearer_tok"});
+    let mut val = json!({"out": "leaked ya29.secret_json_tok and Bearer json_bearer_tok_1"});
     scrub_json_value(&mut val, &[]);
     let dumped = val.to_string();
     assert!(!dumped.contains("ya29.secret_json_tok"));
-    assert!(!dumped.contains("json_bearer_tok"));
+    assert!(!dumped.contains("json_bearer_tok_1"));
 
     // Vertex SA end-to-end: 2 concurrent subagents share the parent's cached OAuth2 token
     // (1 token exchange total!) AND subagent output echoing the minted token is scrubbed.
@@ -2069,7 +2069,7 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
                             "candidates": [{
                                 "content": {
                                     "role": "model",
-                                    "parts": [{"text": "Report with ya29.vertex-minted-secret-token and Bearer another-tok"}]
+                                    "parts": [{"text": "Report with ya29.vertex-minted-secret-token and Bearer another-tok-1"}]
                                 },
                                 "finishReason": "STOP"
                             }],
@@ -2184,7 +2184,7 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
     let bodies = parent_bodies.lock().unwrap();
     let report = bodies[1]["contents"][2]["parts"][0]["functionResponse"]["response"].to_string();
     assert!(!report.contains("ya29.vertex-minted-secret-token"));
-    assert!(!report.contains("another-tok"));
+    assert!(!report.contains("another-tok-1"));
     assert!(report.contains("[REDACTED]"));
 }
 

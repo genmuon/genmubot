@@ -137,6 +137,53 @@ fn resolve_tool_path_blocks_escaping_and_dangling_symlinks() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_file_tools_work_through_links_and_parent_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("a.txt"), "needle").unwrap();
+    std::os::unix::fs::symlink(&other, workspace.join("link")).unwrap();
+    std::os::unix::fs::symlink(other.join("a.txt"), workspace.join("file")).unwrap();
+    let ctx = ToolContext::init(
+        workspace,
+        Access::Full,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    for path in ["../other/a.txt", "link/a.txt", "file"] {
+        for (tool, input) in [
+            ("read_file", json!({"path":path})),
+            ("grep_search", json!({"path":path,"pattern":"needle"})),
+            (
+                "edit_file",
+                json!({"path":path,"old_string":"needle","new_string":"needle"}),
+            ),
+            ("write_file", json!({"path":path,"content":"needle"})),
+        ] {
+            let (reply, failed) = ctx.execute(tool, &input).await;
+            assert!(!failed, "{tool} {path}: {reply}");
+            assert!(!reply.contains("No matches"), "{tool} {path}: {reply}");
+        }
+    }
+    let input = json!({"path":"link","pattern":"needle"});
+    assert!(ctx.execute("grep_search", &input).await.0.contains("a.txt"));
+    let input = json!({"path":"link/new/b.txt","content":"new"});
+    let (reply, failed) = ctx.execute("write_file", &input).await;
+    assert!(!failed, "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(other.join("new/b.txt")).unwrap(),
+        "new"
+    );
+}
+
 #[test]
 fn sse_decoder_preserves_multibyte_utf8_split_across_chunks() {
     let full = "event: content_block_delta\ndata: {\"text\":\"你好世界🚀\"}\n\n";
@@ -1545,7 +1592,9 @@ async fn offline_commands_and_no_builtin_tools_block_execution() {
 #[test]
 fn scrub_text_preserves_large_tool_output_and_redacts_case_insensitive_bearer() {
     let mut raw = "a".repeat(10_240);
-    raw.push_str(" bearer secret-lower-tok BEARER Secret-Upper-Tok Bearer MixedTok sk-my-key ");
+    raw.push_str(
+        " bearer secret-lower-tok-1 BEARER Secret-Upper-Tok-2 Bearer MixedTok3 sk-my-key ",
+    );
     raw.push_str(&"b".repeat(2048));
     let scrubbed = scrub_text(&raw, "sk-my-key");
     assert!(
@@ -6922,6 +6971,127 @@ async fn a_silent_end_after_a_tool_succeeds_unless_it_was_cut() {
             assert!(result.unwrap_err().contains("output limit reached"));
         }
     }
+}
+
+#[tokio::test]
+async fn an_empty_end_after_a_tool_succeeds_and_resumes_on_every_protocol() {
+    for protocol in [
+        Protocol::Anthropic,
+        Protocol::OpenAi,
+        Protocol::Responses,
+        Protocol::Gemini,
+    ] {
+        let calls = Arc::new(Mutex::new(0usize));
+        let app = Router::new().fallback(post(move || {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            let tool = *calls == 1;
+            let events = match protocol {
+                Protocol::Anthropic if tool => vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"t1","name":"list_files","input":{"path":"."}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                Protocol::Anthropic => vec![
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                Protocol::OpenAi if tool => vec![json!({"choices":[{
+                    "finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"t1",
+                        "function":{"name":"list_files","arguments":"{}"}}]}}]})],
+                Protocol::OpenAi => {
+                    vec![json!({"choices":[{"finish_reason":"stop","delta":{"content":""}}]})]
+                }
+                Protocol::Responses => {
+                    let output = if tool {
+                        json!([{"type":"function_call","call_id":"t1",
+                            "name":"list_files","arguments":"{}"}])
+                    } else {
+                        json!([])
+                    };
+                    vec![json!({"type":"response.completed","response":{
+                        "status":"completed","output":output}})]
+                }
+                Protocol::Gemini => {
+                    let parts = if tool {
+                        json!([{"functionCall":{"name":"list_files","args":{}}}])
+                    } else {
+                        json!([])
+                    };
+                    vec![json!({"candidates":[{"finishReason":"STOP",
+                        "content":{"role":"model","parts":parts}}]})]
+                }
+            };
+            async move { ([("content-type", "text/event-stream")], sse_data(&events)) }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut config = fixture_config(protocol, base_url);
+        config.sessions_dir = Some(sessions.path().to_owned());
+        let (result, events) = fixture_run(&config, dir.path()).await;
+        assert_eq!(result, Ok(()), "{protocol:?}");
+        // The saved chat still resumes. Silence with no tool in the turn stays an error.
+        config.resume = Some(events[0]["session_id"].as_str().unwrap().to_owned());
+        let (result, _) = fixture_run(&config, dir.path()).await;
+        server.abort();
+        assert!(
+            result.as_ref().unwrap_err().contains("empty response"),
+            "{protocol:?}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_thinking_only_ending_does_not_lock_a_saved_session() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let call = *calls;
+        let refused = body["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "assistant"
+                && message["content"].as_array().is_some_and(|blocks| {
+                    blocks.last().is_some_and(|b| b["type"] == "thinking")
+                })
+        });
+        async move {
+            if refused {
+                let error = json!({"type":"error","error":{"type":"invalid_request_error",
+                    "message":"messages.3: The final block in an assistant message cannot be `thinking`."}});
+                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+            }
+            let (block, stop) = match call {
+                1 => (
+                    json!({"type":"tool_use","id":"t1","name":"list_files","input":{"path":"."}}),
+                    "tool_use",
+                ),
+                2 => (
+                    json!({"type":"thinking","thinking":"Nothing to add.","signature":"sig"}),
+                    "end_turn",
+                ),
+                _ => (json!({"type":"text","text":"answer"}), "end_turn"),
+            };
+            let events = [
+                json!({"type":"content_block_start","index":0,"content_block":block}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+                json!({"type":"message_stop"}),
+            ];
+            ([("content-type", "text/event-stream")], sse_data(&events)).into_response()
+        }
+    }));
+    let (base_url, server) = spawn_mock_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(Protocol::Anthropic, base_url);
+    config.sessions_dir = Some(sessions.path().to_owned());
+    let (result, events) = fixture_run(&config, dir.path()).await;
+    assert_eq!(result, Ok(()));
+    config.resume = Some(events[0]["session_id"].as_str().unwrap().to_owned());
+    let (result, _) = fixture_run(&config, dir.path()).await;
+    server.abort();
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]

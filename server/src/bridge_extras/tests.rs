@@ -1679,6 +1679,17 @@ fn apply_file_edit_rejects_empty_old_string() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world\n");
 }
 
+#[tokio::test]
+async fn a_command_keeps_its_double_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_shell_command(r#"echo "a  b""#, dir.path(), Duration::from_secs(10), 1024)
+        .await
+        .unwrap();
+    // cmd.exe prints the quotes, a POSIX shell removes them.
+    let expected = if cfg!(windows) { "\"a  b\"" } else { "a  b" };
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+}
+
 #[test]
 fn redact_bearer_and_oauth_tokens_handles_utf8_and_edge_cases() {
     // Multibyte UTF-8 surrounding Bearer and ya29. tokens must never panic and must redact cleanly.
@@ -1691,8 +1702,8 @@ fn redact_bearer_and_oauth_tokens_handles_utf8_and_edge_cases() {
         "请求失败（[REDACTED])结束"
     );
     assert_eq!(
-        redact_bearer_and_oauth_tokens("前置 bEaReR 秘钥值 后续"),
-        "前置 bEaReR [REDACTED] 后续"
+        redact_bearer_and_oauth_tokens("前置 bEaReR secret_1（后续）"),
+        "前置 bEaReR [REDACTED]（后续）"
     );
     assert_eq!(
         redact_bearer_and_oauth_tokens("中文ya29.tok_999"),
@@ -1702,9 +1713,24 @@ fn redact_bearer_and_oauth_tokens_handles_utf8_and_edge_cases() {
     // Case-insensitive Bearer and delimiter handling.
     assert_eq!(
         redact_bearer_and_oauth_tokens(
-            r#"{"auth":"bearer tok_one","next":'BEARER tok_two', "oauth": [ya29.abc_123]}"#
+            r#"{"auth":"bearer token_01","next":'BEARER token_02', "oauth": [ya29.abc_123]}"#
         ),
         r#"{"auth":"bearer [REDACTED]","next":'BEARER [REDACTED]', "oauth": [[REDACTED]]}"#
+    );
+
+    // Code and prose stay whole, and so does what follows a token.
+    for kept in [
+        "Authorization: `Bearer ${token}`",
+        "format!(\"Bearer {token}\")",
+        "Bearer <token>",
+        "Bearer $TOKEN",
+        "the bearer of this letter",
+    ] {
+        assert_eq!(redact_bearer_and_oauth_tokens(kept), kept);
+    }
+    assert_eq!(
+        redact_bearer_and_oauth_tokens("`Bearer abcdefghijklmnopqrst`"),
+        "`Bearer [REDACTED]`"
     );
 
     // Empty token edge cases must terminate without looping or corrupting surrounding text.
