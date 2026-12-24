@@ -1250,16 +1250,7 @@ fn cli_home_of_app(a: &App) -> std::path::PathBuf {
         .execution()
         .cli_home(a)
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| {
-            #[cfg(not(windows))]
-            {
-                a.profile.cli_home().to_path_buf()
-            }
-            #[cfg(windows)]
-            {
-                a.profile.home.clone()
-            }
-        })
+        .unwrap_or_else(|| a.profile.cli_home().to_path_buf())
 }
 
 async fn remove_paths(a: &App, targets: &[std::path::PathBuf]) -> bool {
