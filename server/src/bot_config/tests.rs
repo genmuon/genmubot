@@ -645,6 +645,87 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     assert!(project.join("new.txt").is_file());
 }
 
+#[cfg(unix)]
+fn moved_aside_in(root: &FsPath) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".deleted-")
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_that_cannot_be_erased_yet_go_after_the_bot_and_not_under_the_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, _temp) = fixture();
+    let project = record_delete_workspace(&a, "erase", true);
+    let stuck = project.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), "x").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // The Bot is gone for good before any file is, so nothing waits for the disk.
+    let reply = delete_with_files(State(a.clone()), Path("erase".into())).await;
+    assert_eq!(reply.unwrap().0["files_deleted"], true);
+    assert!(bot_workbench::bot(&a, &a.db(), "erase").is_err());
+    let left = moved_aside_in(project.parent().unwrap());
+    assert_eq!(left.len(), 1);
+    // Whatever takes the freed name is not what the next start erases.
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("new.txt"), "new Bot's work").unwrap();
+    std::fs::set_permissions(
+        left[0].join("stuck"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    resume_purges(&a).unwrap();
+    for _ in 0..200 {
+        if moved_aside(&a.db(), "erase").unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+    assert!(!left[0].exists());
+    assert!(project.join("new.txt").is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_or_cut_off_deletion_leaves_the_bot_and_its_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, _temp) = fixture();
+    let project = record_delete_workspace(&a, "erase", true);
+    let root = project.parent().unwrap();
+    let run = || delete_with_files(State(a.clone()), Path("erase".into()));
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = run().await;
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refused.unwrap_err().0, StatusCode::CONFLICT);
+    assert!(project.join("notes.txt").is_file());
+    assert!(bot_workbench::bot(&a, &a.db(), "erase").is_ok());
+    assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+    // Ended between the move and the commit: the next start puts the folder back.
+    let moved = root.join(".deleted-cut-off");
+    let aside: Aside = vec![(project.clone(), moved.clone())];
+    settings::set(
+        &a.db(),
+        &aside_key("erase"),
+        &serde_json::to_string(&aside).unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(&project, &moved).unwrap();
+    resume_purges(&a).unwrap();
+    assert!(project.join("notes.txt").is_file());
+    assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+    assert_eq!(run().await.unwrap().0["files_deleted"], true);
+    assert!(!project.exists());
+    assert!(moved_aside_in(root).is_empty());
+}
+
 #[tokio::test]
 async fn delete_with_files_refuses_user_paths_shared_subfolders_and_active_bots() {
     let (a, _temp) = fixture();

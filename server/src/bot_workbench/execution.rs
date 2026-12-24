@@ -1820,6 +1820,7 @@ pub fn drain(a: &App, bot_id: &str) {
 }
 
 pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
+    bot_config::resume_purges(a)?;
     rooms::recover(a)?;
     fleet::release(a);
     let bots = {

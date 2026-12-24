@@ -1045,10 +1045,6 @@ pub trait LifecycleHooks: Send + Sync {
 
     fn configure_remote_host(&self, _a: &mut App) {}
 
-    fn recover_primary_move<'a>(&'a self, _a: &'a App, _data: &'a FsPath) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
     fn verify_desktop_primary<'a>(&'a self, _a: &'a mut App) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -1064,10 +1060,6 @@ pub trait LifecycleHooks: Send + Sync {
             }
             Ok(())
         })
-    }
-
-    fn is_replaced_headless<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
     }
 
     fn start_background_tasks(&self, _a: &App, _replaced: bool) -> rusqlite::Result<()> {
@@ -1092,10 +1084,6 @@ pub trait LifecycleHooks: Send + Sync {
         Box::new(|| false)
     }
 
-    fn primary_move_status(&self, _a: &App) -> Value {
-        json!({"state": "idle"})
-    }
-
     fn primary_move<'a>(
         &'a self,
         a: &'a App,
@@ -1118,14 +1106,6 @@ pub trait LifecycleHooks: Send + Sync {
                 Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
             }
         }
-    }
-
-    fn primary_move_take_place<'a>(
-        &'a self,
-        _a: &'a App,
-        _body: Value,
-    ) -> BoxFuture<'a, Result<tokio::task::JoinHandle<Result<(), ApiError>>, ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
     }
 
     fn genmu_access<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, Result<Option<String>, ApiError>> {

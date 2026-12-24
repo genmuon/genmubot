@@ -1870,6 +1870,83 @@ fn delete_bot_directory(path: &attachments::workspace_files::PinnedPath) -> Resu
     }
 }
 
+/// The folders of a Bot being deleted, each with the name beside it that it is moved to.
+type Aside = Vec<(PathBuf, PathBuf)>;
+
+fn aside_key(id: &str) -> String {
+    format!("bot_files_aside:{id}")
+}
+
+fn moved_aside(c: &Connection, id: &str) -> rusqlite::Result<Aside> {
+    let saved: Option<String> = c
+        .query_row(
+            "SELECT value FROM app_settings WHERE key=?1",
+            [aside_key(id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(saved
+        .and_then(|saved| serde_json::from_str(&saved).ok())
+        .unwrap_or_default())
+}
+
+fn rename_bot_directory(from: &FsPath, to: &FsPath) -> Result<(), ApiError> {
+    let pinned = bot_owned_directory(from)?;
+    let beside = pinned
+        .as_path()
+        .with_file_name(to.file_name().unwrap_or_default());
+    match std::fs::rename(pinned.as_path(), beside) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(conflict("没能删除所有 Bot 文件，请重试。"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Erases what a finished deletion moved aside, or puts it back. Whether nothing is left to do.
+fn settle_aside(aside: &Aside, deleted: bool) -> bool {
+    aside.iter().rev().fold(true, |settled, (path, moved)| {
+        let done = if deleted {
+            bot_owned_directory(moved).and_then(|directory| delete_bot_directory(&directory))
+        } else {
+            rename_bot_directory(moved, path)
+        };
+        done.is_ok() && settled
+    })
+}
+
+fn forget_aside(c: &Connection, id: &str) -> rusqlite::Result<usize> {
+    c.execute("DELETE FROM app_settings WHERE key=?1", [aside_key(id)])
+}
+
+/// Finishes the deletions a crash or a failed erase left half done. Runs before any Bot does.
+pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
+    let c = a.db.lock().unwrap();
+    let left = c
+        .prepare(
+            "SELECT id,EXISTS(SELECT 1 FROM app_settings WHERE key='bot_files_deleted:'||id)
+             FROM (SELECT substr(key,17) id FROM app_settings WHERE key GLOB 'bot_files_aside:*')",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+    for (id, deleted) in left {
+        let aside = moved_aside(&c, &id)?;
+        if !deleted {
+            if settle_aside(&aside, false) {
+                forget_aside(&c, &id)?;
+            }
+            continue;
+        }
+        let a = a.clone();
+        std::thread::spawn(move || {
+            if settle_aside(&aside, true) {
+                let _ = forget_aside(&a.db.lock().unwrap(), &id);
+            }
+        });
+    }
+    Ok(())
+}
+
 /// The central workbench stores named and per-author conversation homes beside the project.
 fn conversation_directories(a: &App, c: &Connection, bot: &str) -> Result<Vec<PathBuf>, ApiError> {
     if !a.hooks.policy().shared(a) {
@@ -1973,7 +2050,7 @@ fn bot_file_directories(
     c: &Connection,
     id: &str,
     project: &FsPath,
-) -> Result<Vec<attachments::workspace_files::PinnedPath>, ApiError> {
+) -> Result<Vec<PathBuf>, ApiError> {
     let mut paths = conversation_directories(a, c, id)?;
     paths.push(project.to_owned());
     // The browser's cookies: its sign-ins go with the Bot.
@@ -1982,7 +2059,10 @@ fn bot_file_directories(
             paths.push(profile);
         }
     }
-    paths.iter().map(|path| bot_owned_directory(path)).collect()
+    for path in &paths {
+        bot_owned_directory(path)?;
+    }
+    Ok(paths)
 }
 
 /// Erase just the file locations this workbench owns for a Bot before hiding it.
@@ -2053,23 +2133,54 @@ async fn purge_files(a: App, id: String) -> ApiResult {
         if queued || task_context::running(&a, &c, &id)? {
             return Err(conflict("等这个 Bot 正在处理和排队的消息都完成"));
         }
-        let directories = bot_file_directories(&a, &c, &id, &project)?;
-        let tx = c.transaction()?;
-        mark_deleted(&tx, &id)?;
-        tx.execute("DELETE FROM managed_bot_workspaces WHERE bot_id=?1", [&id])?;
-        a.hooks.execution().delete_bot_records(&tx, &id)?;
-        tx.execute("UPDATE bots SET project='' WHERE id=?1", [&id])?;
-        settings::set(&tx, &format!("bot_files_deleted:{id}"), "1")?;
-        a.hooks
-            .execution()
-            .remove_previous_workspace(&project, &id)
-            .map_err(|error| conflict(&error))?;
-        a.warm_pool.evict_bot(&id);
-        computer::close_bot_shell(&id);
-        for directory in directories {
-            delete_bot_directory(&directory)?;
+        // A failed try whose folders could not be put back keeps its only record of them.
+        if !settle_aside(&moved_aside(&c, &id)?, false) {
+            return Err(conflict("没能删除所有 Bot 文件，请重试。"));
         }
-        tx.commit()?;
+        // Erasing can take long and every request needs this lock, so the folders only move
+        // aside under it. Where they went is saved first: `resume_purges` finishes after a crash.
+        let aside: Aside = bot_file_directories(&a, &c, &id, &project)?
+            .into_iter()
+            .map(|path| {
+                let moved = path.with_file_name(format!(".deleted-{}", Uuid::new_v4()));
+                (path, moved)
+            })
+            .collect();
+        let saved = serde_json::to_string(&aside)
+            .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?;
+        settings::set(&c, &aside_key(&id), &saved)?;
+        let deleted = (|| -> Result<(), ApiError> {
+            let tx = c.transaction()?;
+            mark_deleted(&tx, &id)?;
+            tx.execute("DELETE FROM managed_bot_workspaces WHERE bot_id=?1", [&id])?;
+            a.hooks.execution().delete_bot_records(&tx, &id)?;
+            crate::memory::forget_bot(&tx, &id)?;
+            tx.execute("UPDATE bots SET project='' WHERE id=?1", [&id])?;
+            settings::set(&tx, &format!("bot_files_deleted:{id}"), "1")?;
+            a.warm_pool.evict_bot(&id);
+            computer::close_bot_shell(&id);
+            for (path, moved) in &aside {
+                rename_bot_directory(path, moved)?;
+            }
+            a.hooks
+                .execution()
+                .remove_previous_workspace(&project, &id)
+                .map_err(|error| conflict(&error))?;
+            Ok(tx.commit()?)
+        })();
+        if let Err(error) = deleted {
+            if settle_aside(&aside, false) {
+                forget_aside(&c, &id)?;
+            }
+            return Err(error);
+        }
+        drop(c);
+        if let Some(keep) = &a.space.live.keep {
+            crate::space::keep::forget(keep, &format!("bots/{id}"));
+        }
+        if settle_aside(&aside, true) {
+            forget_aside(&a.db.lock().unwrap(), &id)?;
+        }
         a.warm_pool.evict_bot(&id);
         a.sync.remove_chat(&id);
         a.sync.bump_bots();
