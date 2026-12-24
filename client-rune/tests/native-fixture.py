@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Launch an isolated Rune client with the server's offline protocol stand-ins.
+"""Launch the Rune client and its server in an isolated profile, with a local account stand-in.
 
-No installed model CLI, credential environment, proxy, or real account is inherited.
-The UI remains interactive for native acceptance. This is protocol QA, not provider QA.
+No credential environment, proxy, or real account is inherited. The server finds installed model
+CLIs, but they start with an empty home and keychain, so they are signed out.
+The local service also answers as a model with one fixed reply; its address is printed as `model_url`.
 """
 import argparse
-import ast
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -16,12 +16,10 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
-import sys
 import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
-root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument("--client", required=True, type=Path)
 parser.add_argument("--server", required=True, type=Path)
@@ -38,35 +36,13 @@ directory.mkdir(parents=True, exist_ok=True)
 bindir = directory / "bin"
 bindir.mkdir(exist_ok=True)
 profile = directory / "profile"
+home = directory / "home"
+home.mkdir(exist_ok=True)
 data = profile / ".genmubot/data"
 data.mkdir(parents=True, exist_ok=True)
 
-# Reuse the repository's tested app-server protocol without importing/running its test suite.
-tree = ast.parse((root / "tests/e2e-fixtures.py").read_text())
-values = {}
-for node in ast.walk(tree):
-    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-        name = node.targets[0].id
-        if name in ("mock", "CODEX_QUESTIONS", "CURRENCY_NOTE"):
-            try:
-                values[name] = ast.literal_eval(node.value)
-            except (ValueError, TypeError):
-                pass
-if set(values) != {"mock", "CODEX_QUESTIONS", "CURRENCY_NOTE"}:
-    raise SystemExit("The offline protocol fixture changed; update this launcher before use.")
-constants = {
-    "LOG": str(directory / "invocations.jsonl"),
-    "PROBES": str(directory / "control-probes.jsonl"),
-    "GATE": str(directory / "gate"),
-    "CODEX_QUESTIONS": values["CODEX_QUESTIONS"],
-    "CURRENCY_NOTE": values["CURRENCY_NOTE"],
-}
-for name in ("codex", "claude", "agent"):
-    path = bindir / name
-    path.write_text("#!" + sys.executable + "\n" + "".join(f"{key} = {value!r}\n" for key, value in constants.items()) + values["mock"])
-    path.chmod(0o700)
-(profile / ".codex").mkdir(exist_ok=True)
-(profile / ".codex/auth.json").write_text("{}\n")
+# The server links the login keychain into its profile unless one is there.
+(profile / "Library/Keychains").mkdir(parents=True, exist_ok=True)
 git = shutil.which("git")
 if git:
     link = bindir / "git"
@@ -109,6 +85,8 @@ class AccountFixture(BaseHTTPRequestHandler):
             return self.respond(200, {"email_code_enabled": True, "terms_version": "qa-terms", "privacy_version": "qa-privacy"})
         if self.path == "/v1/remote/desktop/hosts":
             return self.respond(200, {"hosts": []})
+        if path == "/v1/models":
+            return self.respond(200, {"object": "list", "data": [{"id": "fixture-model", "object": "model"}]})
         self.respond(404, {})
 
     def do_POST(self):
@@ -143,7 +121,19 @@ class AccountFixture(BaseHTTPRequestHandler):
             return self.signed_in("fixture-rune")
         if self.path == "/api/v1/sdk/auth/logout":
             return self.respond(200, {})
+        if self.path == "/v1/chat/completions":
+            return self.reply("This is a scripted reply.")
         self.respond(404, {})
+
+    def reply(self, text):
+        chunk = {"id": "fixture", "object": "chat.completion.chunk", "model": "fixture-model"}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for choice, usage in (({"delta": {"role": "assistant", "content": text}, "finish_reason": None}, None),
+                              ({"delta": {}, "finish_reason": "stop"}, {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})):
+            self.wfile.write(f"data: {json.dumps(chunk | {'choices': [{'index': 0} | choice], 'usage': usage})}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
 
     def signed_in(self, account):
         return self.respond(200, {"outcome": "authenticated", "authentication": {
@@ -164,9 +154,11 @@ threading.Thread(target=cloud.serve_forever, daemon=True).start()
 cloud_url = f"http://127.0.0.1:{cloud.server_port}"
 environment = {
     "PATH": str(bindir),
-    # The client uses this only to reject the installed profile. Its owned server gets
-    # the separate explicit profile below as HOME/USERPROFILE.
-    "HOME": str(Path.home()),
+    # The client hands this home to its server as the place of the person's own CLI chats, sign-ins
+    # and usage, so it is an empty one. The server's HOME is the separate explicit profile below.
+    "HOME": str(home),
+    # The inspection socket saves pictures only under the temporary directory.
+    "TMPDIR": str(directory),
     "LANG": "zh_CN.UTF-8",
     "GENMUBOT_RUNE_HOME": str(profile),
     "GENMUBOT_PORT": str(args.port),
@@ -179,7 +171,7 @@ environment = {
 }
 with (directory / "client.log").open("a") as log:
     process = subprocess.Popen([str(args.client.resolve(strict=True)), *args.client_arg], env=environment, stdout=log, stderr=subprocess.STDOUT)
-    print(json.dumps({"pid": process.pid, "port": args.port, "offline_standins": True}), flush=True)
+    print(json.dumps({"pid": process.pid, "port": args.port, "model_url": cloud_url + "/v1"}), flush=True)
     try:
         raise SystemExit(process.wait())
     except KeyboardInterrupt:
