@@ -4700,6 +4700,10 @@ fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_co
         state.last_seen_compact.get(&ctx_path).map(String::as_str),
         Some("100")
     );
+    assert_eq!(
+        state.notice, None,
+        "compaction notice banner must clear once in-place compaction finishes"
+    );
 
     // Subsequent poll with the same completed compact ID does NOT thrash the fresh meter cache.
     state.panel_cache.insert(
@@ -4741,6 +4745,86 @@ fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_co
     );
     assert_eq!(state.panel_cache[&ctx_path]["context"]["used_tokens"], 1200);
     assert_eq!(asked(&state), 1);
+
+    // Fast-failed in-place compaction must clear the compaction notice banner
+    // (while a stale pre-compact poll that has not seen the task yet keeps the notice).
+    let fail_scope = Scope::new(state.backend_session.unwrap(), "alpha", Some("t-origin"));
+    state.handoff_in_flight = Some(fail_scope.clone());
+    apply_ev(
+        &mut state,
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(
+                s,
+                fail_scope,
+                Ok(json!({
+                    "ok": true,
+                    "thread_id": "t-origin",
+                    "task_id": "compact-task-fail",
+                    "in_place": true
+                })),
+            )
+        })),
+    );
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(crate::theme::tr("正在压缩上下文…").as_str())
+    );
+    let stale_view = state.chat_view;
+    apply_fixture_chat(
+        &mut state,
+        stale_view,
+        "alpha".into(),
+        Some("t-origin".into()),
+        json!({
+            "bot": {"id": "alpha"},
+            "entries": [],
+            "running": false,
+            "threads": [{"id": "t-origin", "title": "Origin"}]
+        }),
+        &mut tx,
+    );
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(crate::theme::tr("正在压缩上下文…").as_str()),
+        "stale poll before the compact task appears must not clear the notice prematurely"
+    );
+    let fail_view = state.chat_view;
+    apply_fixture_chat(
+        &mut state,
+        fail_view,
+        "alpha".into(),
+        Some("t-origin".into()),
+        json!({
+            "bot": {"id": "alpha"},
+            "entries": [
+                {
+                    "id": 102,
+                    "task_id": "compact-task-fail",
+                    "kind": "user_message",
+                    "origin": "compact",
+                    "content": "压缩上下文",
+                    "task": {"id": "compact-task-fail", "status": "failed"}
+                },
+                {
+                    "id": 103,
+                    "task_id": "compact-task-fail",
+                    "kind": "event",
+                    "origin": "compact",
+                    "event": {
+                        "kind": "failed",
+                        "data": {"message": "执行失败"}
+                    }
+                }
+            ],
+            "running": false,
+            "threads": [{"id": "t-origin", "title": "Origin"}]
+        }),
+        &mut tx,
+    );
+    assert_eq!(
+        state.notice, None,
+        "failed in-place compaction must clear the stuck compaction notice banner"
+    );
 
     // Error recovery: rejected /threads/compact clears handoff_in_flight and surfaces state.error.
     let err_scope = Scope::new(state.backend_session.unwrap(), "alpha", Some("t-origin"));

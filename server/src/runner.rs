@@ -1756,6 +1756,27 @@ async fn cut_args(
     Ok(true)
 }
 
+/// Whether an in-place compaction turn should keep the Bot's own capped access tier
+/// instead of downgrading to `Access::ReadOnly`, because this provider/environment
+/// cannot run in read-only mode (while explicit `plan_mode` still fails closed).
+fn compact_keeps_bot_access(launch: &Launch<'_>) -> bool {
+    if !launch.compact_mode || launch.plan_mode {
+        return false;
+    }
+    if cfg!(windows) {
+        return launch.provider != "codex";
+    }
+    match launch.provider {
+        "antigravity" => launch.run.is_some() || !cfg!(target_os = "macos"),
+        "cursor" => launch.run.is_none(),
+        _ => false,
+    }
+}
+
+fn launch_read_only_mode(launch: &Launch<'_>) -> bool {
+    launch.plan_mode || (launch.compact_mode && !compact_keeps_bot_access(launch))
+}
+
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
@@ -1767,7 +1788,7 @@ async fn run_cold(
     let auth = TurnAuth::for_launch(&launch);
     let team_opencode = launch.team_opencode();
     let plan_mode = launch.plan_mode;
-    let read_only_mode = launch.plan_mode || launch.compact_mode;
+    let read_only_mode = launch_read_only_mode(&launch);
     let scoped_desktop = launch.scoped_desktop_profile;
     let machine_profile = match scoped_desktop {
         Some(ScopedDesktopProfile::Machine { profile, .. }) => Some(profile),
@@ -2828,6 +2849,95 @@ mod plan_tests {
                 "antigravity plan_mode must fail closed without macOS Seatbelt: {agy:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_keeps_bot_access_only_where_read_only_is_unsupported() {
+        let a = crate::solo_app();
+        let choice = ModelChoice::default();
+        let origins = Vec::new();
+        let base = Launch {
+            app: &a,
+            bot_id: None,
+            provider: "antigravity",
+            project: "/tmp",
+            prompt: "compact",
+            connector_directory: None,
+            resume_id: None,
+            access: Access::Workspace,
+            choice: &choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: None,
+            review: false,
+            keep_awake: false,
+            workspaces: Path::new("/tmp"),
+            data: Path::new("/tmp"),
+            origins: &origins,
+            profile: &a.profile,
+            run: Some("team-run-1"),
+            scoped_desktop_profile: None,
+            team_desktop: false,
+            plan_mode: false,
+            compact_mode: true,
+        };
+
+        // Team server Antigravity compaction keeps the Bot's Workspace/Full access tier
+        // instead of downgrading to ReadOnly (which team Antigravity rejects).
+        assert!(!launch_read_only_mode(&base));
+        let mut team_ws = base.clone();
+        let ro = launch_read_only_mode(&team_ws);
+        if enabled("antigravity") && !cfg!(windows) {
+            let capped = cap_access(&mut team_ws, false, ro).unwrap();
+            assert_eq!(capped, Access::Workspace);
+            assert_eq!(team_ws.access, Access::Workspace);
+        }
+
+        // A ReadOnly Bot never escalates even during compaction.
+        let mut team_ro = Launch {
+            access: Access::ReadOnly,
+            ..base.clone()
+        };
+        if enabled("antigravity") && !cfg!(windows) {
+            let ro = launch_read_only_mode(&team_ro);
+            let _ = cap_access(&mut team_ro, false, ro).unwrap();
+            assert_eq!(team_ro.access, Access::ReadOnly);
+        }
+
+        // Explicit plan_mode still enforces read_only_mode on team Antigravity.
+        let team_plan = Launch {
+            plan_mode: true,
+            compact_mode: false,
+            ..base.clone()
+        };
+        assert!(launch_read_only_mode(&team_plan));
+
+        // Local Antigravity on macOS still enforces read_only_mode via Seatbelt,
+        // while non-macOS local Antigravity and local Cursor keep Bot access for compaction.
+        let local_agy = Launch {
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert_eq!(launch_read_only_mode(&local_agy), cfg!(target_os = "macos"));
+
+        let local_cursor = Launch {
+            provider: "cursor",
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert!(!launch_read_only_mode(&local_cursor));
+
+        // Team Claude/Codex compaction still uses read_only_mode on Unix.
+        let team_claude = Launch {
+            provider: "claude",
+            ..base
+        };
+        assert_eq!(launch_read_only_mode(&team_claude), !cfg!(windows));
     }
 
     #[test]
