@@ -1594,6 +1594,73 @@ fn sse_decoder_enforces_line_and_event_data_caps() {
 }
 
 #[tokio::test]
+async fn an_unfinished_search_or_an_unreadable_folder_is_not_called_empty() {
+    let ws = tempfile::tempdir().unwrap();
+    let deep = ws
+        .path()
+        .join("a/".repeat(crate::bridge_shared::MAX_GREP_DEPTH + 1));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("deep.txt"), "needle").unwrap();
+    std::fs::write(ws.path().join("big.log"), "needle\n".repeat(200_000)).unwrap();
+    std::fs::write(ws.path().join("gbk.txt"), b"needle \xd6\xd0").unwrap();
+    std::fs::write(ws.path().join("bin"), b"needle\0").unwrap();
+    std::fs::write(ws.path().join("plain.txt"), "text").unwrap();
+    std::fs::create_dir(ws.path().join("empty")).unwrap();
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let grep = async |input: Value| ctx.execute("grep_search", &input).await.0;
+    // The deep folder, the log and the GBK text; a binary file holds no text to miss.
+    let none = grep(json!({"pattern":"needle"})).await;
+    assert!(
+        none.starts_with("No matches found.\n[3 files or folders not searched"),
+        "{none}"
+    );
+    let named = grep(json!({"pattern":"needle","path":"big.log"})).await;
+    assert!(
+        named.contains("[1 files or folders not searched"),
+        "{named}"
+    );
+    assert_eq!(
+        grep(json!({"pattern":"needle","path":"plain.txt"})).await,
+        "No matches found."
+    );
+    // The folder too deep to search no longer hides what sorts after it.
+    std::fs::write(ws.path().join("z.txt"), "needle\nneedle").unwrap();
+    let found = grep(json!({"pattern":"needle"})).await;
+    assert!(found.starts_with("z.txt:1: needle"), "{found}");
+    let cut = grep(json!({"pattern":"needle","path":"z.txt","max_matches":1})).await;
+    assert!(cut.contains("[search stopped early"), "{cut}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = ws.path().join("empty/shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads every folder.
+        if std::fs::read_dir(&shut).is_err() {
+            for tool in ["list_files", "grep_search"] {
+                let (said, failed) = ctx
+                    .execute(tool, &json!({"path":"empty/shut","pattern":"x"}))
+                    .await;
+                assert!(failed && said.contains("Cannot read directory"), "{said}");
+            }
+            let (listed, _) = ctx.execute("list_files", &json!({"path":"empty"})).await;
+            assert_eq!(listed, "shut/ (cannot be read)");
+        }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn edit_file_caps_size_and_grep_skips_heavy_dirs() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(ws.path().join("node_modules/pkg")).unwrap();

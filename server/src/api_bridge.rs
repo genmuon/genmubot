@@ -555,20 +555,29 @@ impl ToolContext {
                     Ok(out)
                 }
             }
-            BuiltinOutput::Grep { matches, truncated } => {
-                if matches.is_empty() {
-                    Ok("No matches found.".into())
+            BuiltinOutput::Grep {
+                matches,
+                truncated,
+                skipped,
+            } => {
+                let mut out = if matches.is_empty() {
+                    "No matches found.".to_owned()
                 } else {
-                    let mut out = matches
+                    matches
                         .into_iter()
                         .map(|m| format!("{}:{}: {}", m.file, m.line, m.text))
                         .collect::<Vec<_>>()
-                        .join("\n");
-                    if truncated {
-                        out.push_str("\n...[matches truncated]");
-                    }
-                    Ok(out)
+                        .join("\n")
+                };
+                if truncated {
+                    out.push_str("\n...[search stopped early: narrow the path or pattern]");
                 }
+                if skipped > 0 {
+                    out.push_str(&format!(
+                        "\n[{skipped} files or folders not searched: over 1 MiB, not UTF-8, too deep or unreadable]"
+                    ));
+                }
+                Ok(out)
             }
             BuiltinOutput::Web(text) => Ok(text),
             BuiltinOutput::WriteFile { path, bytes } => {

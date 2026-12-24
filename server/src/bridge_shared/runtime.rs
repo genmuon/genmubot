@@ -643,6 +643,7 @@ pub(crate) enum BuiltinOutput {
     Grep {
         matches: Vec<super::GrepMatch>,
         truncated: bool,
+        skipped: usize,
     },
     Web(String),
     WriteFile {
@@ -869,8 +870,13 @@ impl BridgeToolset {
                     "list_files" => super::list_files_sync(&workspace, access, &input).map(
                         |(entries, truncated)| BuiltinOutput::ListFiles { entries, truncated },
                     ),
-                    _ => super::grep_search_sync(&workspace, access, &input)
-                        .map(|(matches, truncated)| BuiltinOutput::Grep { matches, truncated }),
+                    _ => super::grep_search_sync(&workspace, access, &input).map(
+                        |(matches, truncated, skipped)| BuiltinOutput::Grep {
+                            matches,
+                            truncated,
+                            skipped,
+                        },
+                    ),
                 })
                 .await
                 .unwrap_or_else(|_| Err(format!("{name} task failed")))
