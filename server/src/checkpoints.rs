@@ -888,44 +888,86 @@ fn read_sim_state(root: &Path, path: &str) -> SimState {
     }
 }
 
+/// The name a file at `path` has on disk: one that ignores case opens README.md as readme.md too.
+fn name_on_disk(root: &Path, path: &str) -> PathBuf {
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let path = Path::new(path);
+    root.join(path)
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.strip_prefix(root).ok().map(Path::to_owned))
+        .filter(|real| folded(real) == folded(path))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// What changes to files would leave, worked out without touching the disk.
+#[derive(Default)]
+struct Simulation {
+    /// What each file changed so far would hold, by its name on disk.
+    state: BTreeMap<PathBuf, SimState>,
+    changed: BTreeSet<String>,
+    missing: BTreeSet<String>,
+}
+
+impl Simulation {
+    /// Takes `files` from `expected` to `desired`, in the order [`apply_files`] does.
+    fn apply(
+        &mut self,
+        store: &Path,
+        root: &Path,
+        mut files: Vec<&Value>,
+        expected: &str,
+        desired: &str,
+    ) {
+        order_changes(&mut files, desired);
+        for file in files {
+            let path = file["path"].as_str().unwrap_or_default();
+            let current = self
+                .state
+                .entry(name_on_disk(root, path))
+                .or_insert_with(|| read_sim_state(root, path));
+            if !current.matches(&file[expected], root, path) {
+                self.changed.insert(path.to_owned());
+                continue;
+            }
+            if let Some(hash) = file[desired].as_str() {
+                if !object(store, hash).exists() {
+                    self.missing.insert(path.to_owned());
+                    continue;
+                }
+                *current = SimState::File(hash.to_owned());
+            } else {
+                *current = SimState::Absent;
+            }
+        }
+    }
+
+    /// `(changed, missing)`
+    fn result(self) -> PathLists {
+        (
+            self.changed.into_iter().collect(),
+            self.missing.into_iter().collect(),
+        )
+    }
+}
+
 /// Pure in-memory simulation of reversing `plan` (ordered newest-to-oldest) without touching disk.
 /// Returns `(changed, missing)`.
 fn simulate_rollback(
     store: &Path,
     root: &Path,
     plan: &[(TurnCheckpoint, BTreeSet<String>)],
-) -> (Vec<String>, Vec<String>) {
-    let mut changed = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    let mut state: BTreeMap<String, SimState> = BTreeMap::new();
+) -> PathLists {
+    let mut simulation = Simulation::default();
     for (turn, selected) in plan {
         let Some(real_root) = verified_root(root, &turn.changes) else {
-            changed.extend(selected.iter().cloned());
+            simulation.changed.extend(selected.iter().cloned());
             continue;
         };
-        let mut files = selected_files(&turn.changes, Some(selected));
-        order_changes(&mut files, "before");
-        for file in files {
-            let path = file["path"].as_str().unwrap_or_default();
-            let current = state
-                .entry(path.to_owned())
-                .or_insert_with(|| read_sim_state(&real_root, path));
-            if !current.matches(&file["after"], &real_root, path) {
-                changed.insert(path.to_owned());
-                continue;
-            }
-            if let Some(before_hash) = file["before"].as_str() {
-                if !object(store, before_hash).exists() {
-                    missing.insert(path.to_owned());
-                    continue;
-                }
-                *current = SimState::File(before_hash.to_owned());
-            } else {
-                *current = SimState::Absent;
-            }
-        }
+        let files = selected_files(&turn.changes, Some(selected));
+        simulation.apply(store, &real_root, files, "after", "before");
     }
-    (changed.into_iter().collect(), missing.into_iter().collect())
+    simulation.result()
 }
 
 fn reapply_selected(
@@ -945,22 +987,11 @@ fn reapply_selected(
     let root = real_root.as_path();
 
     // Pre-flight check every selected file before mutating disk so we never leave a half-reapplied state.
-    let mut changed = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    for file in &files {
-        let path = file["path"].as_str().unwrap_or_default();
-        if !read_sim_state(root, path).matches(&file["before"], root, path) {
-            changed.insert(path.to_owned());
-            continue;
-        }
-        if let Some(after_hash) = file["after"].as_str() {
-            if !object(store, after_hash).exists() {
-                missing.insert(path.to_owned());
-            }
-        }
-    }
+    let mut simulation = Simulation::default();
+    simulation.apply(store, root, files.clone(), "before", "after");
+    let (changed, missing) = simulation.result();
     if !changed.is_empty() || !missing.is_empty() {
-        return Err((changed.into_iter().collect(), missing.into_iter().collect()));
+        return Err((changed, missing));
     }
 
     let (done, failed) = apply_files(store, root, files, "before", "after");
