@@ -237,6 +237,11 @@ fn file_kinds_are_known_by_their_names() {
     assert_eq!(Kind::of("README.MARKDOWN"), Some(Kind::Page));
     assert_eq!(Kind::of("客户.table"), Some(Kind::Table));
     assert_eq!(Kind::of("报价.pdf"), None);
+    assert_eq!(Kind::of("a.JSON"), None);
+    assert_eq!(Kind::editable("a.JSON"), Some(Kind::Page));
+    assert_eq!(Kind::editable("客户.table"), Some(Kind::Table));
+    assert_eq!(Kind::editable("json"), None);
+    assert_eq!(Kind::editable("报价.xlsx"), None);
     let id = table::new_id('r');
     assert_eq!(id.len(), 11);
     assert_ne!(id, table::new_id('r'));

@@ -373,6 +373,37 @@ format_icon!(
     "format-bold",
     "M7 5h6a3.5 3.5 0 0 1 0 7H7zM7 12h7a3.5 3.5 0 0 1 0 7H7z"
 );
+format_icon!(ALIGN_LEFT, "format-align-left", "M4 6h16M4 12h10M4 18h13");
+format_icon!(
+    ALIGN_CENTER,
+    "format-align-center",
+    "M4 6h16M7 12h10M5.5 18h13"
+);
+format_icon!(
+    ALIGN_RIGHT,
+    "format-align-right",
+    "M4 6h16M10 12h10M7 18h13"
+);
+format_icon!(
+    FILL_COLOR,
+    "format-fill",
+    "M10.5 3.5 4 10a2 2 0 0 0 0 2.8l4.7 4.7a2 2 0 0 0 2.8 0l6.5-6.5zM8 1.5l2.5 2.500M4 11.500h13.500M20.500 15.500s-1.700 2-1.700 3.200a1.700 1.700 0 0 0 3.400 0c0-1.200-1.700-3.200-1.700-3.200z"
+);
+format_icon!(
+    NUMBER_FORMAT,
+    "format-number",
+    "M18.500 5.500l-13 13M7.500 4.800a2.700 2.700 0 1 0 0 5.400 2.700 2.700 0 0 0 0-5.400zM16.500 13.800a2.700 2.700 0 1 0 0 5.400 2.700 2.700 0 0 0 0-5.400z"
+);
+format_icon!(
+    UNDO,
+    "format-undo",
+    "M8.500 4.500 4 9l4.500 4.500M4 9h10a5.500 5.500 0 0 1 0 11h-3"
+);
+format_icon!(
+    REDO,
+    "format-redo",
+    "M15.500 4.500 20 9l-4.500 4.500M20 9H10a5.500 5.500 0 0 0 0 11h3"
+);
 format_icon!(ITALIC_TEXT, "format-italic", "M19 4h-9M14 20H5M15 4 9 20");
 format_icon!(
     UNDERLINE_TEXT,

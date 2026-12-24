@@ -2855,7 +2855,6 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.pending_operations.clear();
             interrupt_model_changes(state);
             bridge.reset_prefs_tracking();
-            state.quick_actions.clear();
             crate::view::selection_bar::fail_pending(
                 state,
                 "后台已经重启，请检查当前状态后手动重试。",
@@ -3200,10 +3199,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         "后台已经重启，消息仍保留在草稿中；请检查后手动重试。"
                     }
                     .to_owned();
+                    state.error = Some(message.clone());
                     if matches!(origin, crate::model::SendOrigin::Widget) {
-                        crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
+                        crate::view::selection_bar::outcome(state, &key, Err(message));
                     }
-                    state.error = Some(message);
                     changed = true;
                     continue;
                 }
@@ -3254,8 +3253,11 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     _ => body.to_string(),
                 };
                 if origin == SendOrigin::Widget && quick_action::sending(state, &key) {
-                    // An independent action must never steer, stop or answer a running turn.
-                    if !state
+                    // An independent action must never steer, stop or answer a running turn. Words
+                    // for one question say which, and the server takes them for no other.
+                    if let Some(question) = quick_action::question(state, &key) {
+                        body["expected_question"] = question.into();
+                    } else if !state
                         .bots
                         .iter()
                         .any(|b| b["id"] == bot && b["members"].is_array())
@@ -3314,10 +3316,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         "后台连接已结束，消息仍保留在草稿中。"
                     }
                     .to_owned();
+                    state.error = Some(message.clone());
                     if matches!(origin, crate::model::SendOrigin::Widget) {
-                        crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
+                        crate::view::selection_bar::outcome(state, &key, Err(message));
                     }
-                    state.error = Some(message);
                 } else if follow {
                     // Follow the explicit send, never a late receipt after the reader scrolled up.
                     state.unread_divider_after = None;
@@ -4554,6 +4556,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.long_send.clear();
     state.rollback_pending_send(false);
     state.editing_turn = None;
+    quick_action::reset(state);
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
     retire_dictation(state);
     state.leave_after_sign_out = None;
@@ -6040,25 +6043,7 @@ fn apply_unsent(
     if let Err(error) = restore {
         state.error = Some(error);
     }
-    let key = if at.thread.is_empty() {
-        at.bot.clone()
-    } else {
-        format!("{}#{}", at.bot, at.thread)
-    };
-    // Match by conversation key rather than session so disconnect/reconnect still restores
-    // into the live composer instead of being overwritten by saved(state) on reconnect.
-    if state.draft_key() != key {
-        // Another conversation is open: the words wait in their own one's draft.
-        let draft = state.drafts.entry(key).or_default();
-        *draft = if draft.trim().is_empty() {
-            text
-        } else {
-            format!("{}\n\n{text}", draft.trim_end())
-        };
-        return false;
-    }
-    state.ask_in_composer(&text);
-    true
+    state.append_draft(&at, &text)
 }
 
 fn apply_turn_forgot(state: &mut State, scope: crate::composition::Scope, task: String) -> bool {

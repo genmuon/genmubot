@@ -11,6 +11,12 @@ use std::{
 
 const IMAGE_PIXELS: u64 = 24_000_000;
 const PREVIEW_SIDE: u32 = 1600;
+/// A picture this many times as tall as wide, as a long screenshot is, fills the width and scrolls.
+const TALL: u32 = 3;
+/// The tallest texture every graphics card takes.
+const TALL_SIDE: u32 = 8192;
+/// A small picture is not blown up past this on its longer side.
+const SMALL_SIDE: f32 = 240.0;
 const INTERVAL: Duration = Duration::from_millis(40);
 const READ_ERROR: &str = "读不了这张图片";
 const CROP_ERROR: &str = "无法准备图片选区。";
@@ -95,12 +101,13 @@ fn read_image(bytes: &[u8]) -> Result<DynamicImage, ()> {
 
 fn preview(bytes: Vec<u8>) -> Result<Image, String> {
     let image = read_image(&bytes).map_err(|_| READ_ERROR.to_owned())?;
-    let image = if image.width().max(image.height()) > PREVIEW_SIDE {
-        image.resize(
-            PREVIEW_SIDE,
-            PREVIEW_SIDE,
-            image::imageops::FilterType::Triangle,
-        )
+    let tallest = if tall([image.width(), image.height()]) {
+        TALL_SIDE
+    } else {
+        PREVIEW_SIDE
+    };
+    let image = if image.width() > PREVIEW_SIDE || image.height() > tallest {
+        image.resize(PREVIEW_SIDE, tallest, image::imageops::FilterType::Triangle)
     } else {
         image
     }
@@ -153,6 +160,10 @@ pub(super) fn open(s: &State, request: &Request) -> Option<Preview> {
         selection: None,
         preparing: None,
     })
+}
+
+fn tall([w, h]: [u32; 2]) -> bool {
+    h > w.saturating_mul(TALL)
 }
 
 fn fit([w, h]: [u32; 2], [vw, vh]: [f32; 2]) -> [f32; 4] {
@@ -416,13 +427,21 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
                 .color(k.c.text_muted),
         );
     };
-    let mut canvas = el()
+    let (wide, high) = image.pixels.size();
+    let natural = (SMALL_SIDE / wide.max(high) as f32).max(1.0);
+    let scrolls = tall([wide, high]);
+    let canvas = el()
         .key("image-region-canvas")
         .role("image")
         .label(p.name.clone())
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .max_w(wide as f32 * natural);
+    let canvas = if scrolls {
+        canvas.h(p.viewport[0] * high as f32 / wide as f32)
+    } else {
+        canvas.h_full().max_h(high as f32 * natural)
+    };
+    let mut canvas = canvas
         .pixels_fit(&image.pixels, SurfaceFit::Fit)
         .on_layout_tx(|s: &mut State, rect, tx| {
             if let Some(p) = &mut s.image_region {
@@ -455,7 +474,21 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
             );
         }
     }
-    let mut body = col().w_full().grow(1.0).min_h(0.0).child(canvas);
+    let frame = el().w_full().grow(1.0).min_h(0.0);
+    let frame = if scrolls {
+        super::super::parts::bare_scrollbar(
+            k,
+            frame
+                .key("image-region-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(row().w_full().justify_center().child(canvas)),
+        )
+    } else {
+        frame.center().child(canvas)
+    };
+    let mut body = col().w_full().grow(1.0).min_h(0.0).child(frame);
     if selecting {
         body = body.child(
             row()
@@ -625,6 +658,47 @@ mod tests {
             }
             assert!(rt.find("image-region-ask").is_some());
         }
+    }
+
+    #[test]
+    fn a_small_picture_keeps_its_size_and_a_long_one_fills_the_width_and_scrolls() {
+        let shown = |wide: u32, high: u32| {
+            let mut s = State {
+                fixture: true,
+                ready: true,
+                ..State::default()
+            };
+            scene(&mut s);
+            let mut source = Bytes::new(Vec::new());
+            image::RgbImage::new(wide, high)
+                .write_to(&mut source, ImageFormat::Png)
+                .unwrap();
+            s.image_region.as_mut().unwrap().image = Some(preview(source.into_inner()).unwrap());
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::view::view,
+                (1180.0, 800.0),
+                rune::Env::new(false, 1.0),
+            );
+            for _ in 0..4 {
+                rt.frame(0.0);
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            let canvas = rt.presented("image-region-canvas").unwrap().0;
+            let scrolls = rt.find("image-region-scroll").is_some();
+            let p = rt.state.image_region.as_ref().unwrap();
+            let [_, _, w, h] = image_bounds(p.image.as_ref().unwrap(), [canvas[2], canvas[3]]);
+            (w, h, canvas, scrolls)
+        };
+        let (w, h, _, scrolls) = shown(48, 24);
+        assert_eq!((w.round(), h.round(), scrolls), (240.0, 120.0, false));
+        let (w, h, _, scrolls) = shown(320, 200);
+        assert_eq!((w.round(), h.round(), scrolls), (320.0, 200.0, false));
+        // A phone's long screenshot is read by its width, not shrunk into a thin strip.
+        let (w, h, canvas, scrolls) = shown(300, 3000);
+        assert!(scrolls, "{canvas:?}");
+        assert!(w > 250.0 && (h / w - 10.0).abs() < 0.1, "{canvas:?}");
     }
 
     #[test]

@@ -426,60 +426,44 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                 .named("archive")
                 .filter(|_| b.role() != Some("archive"))
                 .map(str::to_owned);
-            let header = row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    small(t("已选 {0} 封", &[&b.selected.len().to_string()]), k)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(crate::view::panels::beside_chat(
-                    s,
-                    k,
-                    ButtonVariant::Ghost,
-                    "mail-select-cancel",
-                    "取消",
-                    false,
-                    s.action(|s| {
-                        if let Some(b) = s.mail.mailbox_mut() {
-                            b.selecting = false;
-                            b.selected.clear();
-                        }
-                    }),
-                ));
             let mut actions = row()
-                .w_full()
-                .gap(4.0)
+                .gap(2.0)
                 .center_y()
-                .child(
-                    crate::theme::Button::new(tr("标为已读"))
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Submit)
-                        .disabled(none)
-                        .on_press(s.action(|s: &mut State| {
-                            let ids = ids(s);
-                            invoke(s, |scope| MailAction::Mark {
-                                scope,
-                                ids,
-                                seen: Some(true),
-                                flagged: None,
-                            });
-                        }))
-                        .build_beside_chat(s, k)
-                        .key("mail-mark-true"),
-                )
-                .child(btn(s, "mail-mark-false", "标为未读", none, k, |s| {
-                    let ids = ids(s);
-                    invoke(s, |scope| MailAction::Mark {
-                        scope,
-                        ids,
-                        seen: Some(false),
-                        flagged: None,
-                    });
-                }))
-                .child(btn(
+                .child(tool(
+                    s,
+                    "mail-mark-true",
+                    "标为已读",
+                    &crate::view::icons::CHECK,
+                    none,
+                    k,
+                    |s| {
+                        let ids = ids(s);
+                        invoke(s, |scope| MailAction::Mark {
+                            scope,
+                            ids,
+                            seen: Some(true),
+                            flagged: None,
+                        });
+                    },
+                ))
+                .child(tool(
+                    s,
+                    "mail-mark-false",
+                    "标为未读",
+                    &crate::view::panels::icons::MAIL,
+                    none,
+                    k,
+                    |s| {
+                        let ids = ids(s);
+                        invoke(s, |scope| MailAction::Mark {
+                            scope,
+                            ids,
+                            seen: Some(false),
+                            flagged: None,
+                        });
+                    },
+                ))
+                .child(tool(
                     s,
                     "mail-mark-star",
                     if all_starred {
@@ -487,6 +471,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     } else {
                         "标星"
                     },
+                    &crate::view::icons::STAR,
                     none,
                     k,
                     move |s| {
@@ -500,15 +485,22 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     },
                 ));
             if let Some(archive) = archive_folder {
-                actions =
-                    actions.child(btn(s, "mail-select-archive", "归档", none, k, move |s| {
+                actions = actions.child(tool(
+                    s,
+                    "mail-select-archive",
+                    "归档",
+                    &crate::view::icons::ARCHIVE,
+                    none,
+                    k,
+                    move |s| {
                         let ids = ids(s);
                         let to = archive.clone();
                         invoke(s, |scope| MailAction::Move { scope, ids, to });
-                    }));
+                    },
+                ));
             }
             actions = actions
-                .child(btn(
+                .child(tool(
                     s,
                     "mail-delete",
                     if b.permanent_delete() {
@@ -516,6 +508,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     } else {
                         "删除"
                     },
+                    &crate::view::icons::TRASH_2,
                     none,
                     k,
                     |s| {
@@ -541,11 +534,37 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         }
                     },
                 ));
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(header)
-                .child(actions.flex_wrap())
+            let cancel = tool(
+                s,
+                "mail-select-cancel",
+                "取消",
+                &crate::view::icons::X,
+                false,
+                k,
+                |s| {
+                    if let Some(b) = s.mail.mailbox_mut() {
+                        b.selecting = false;
+                        b.selected.clear();
+                    }
+                },
+            );
+            crate::theme::card(k)
+                .px(6.0)
+                .py(4.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .pl(4.0)
+                        .center_y()
+                        .child(
+                            small(t("已选 {0} 封", &[&b.selected.len().to_string()]), k)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(cancel),
+                )
+                .child(actions)
         } else {
             const STRIP: &str = "mail-filters";
             let iconic = pane_w < 270.0 + (s.font_size - 14.0).max(0.0) * 10.0;

@@ -827,20 +827,9 @@ pub(super) fn choice(
 
 #[derive(Default)]
 pub(super) struct ChoiceDetail {
-    below: Option<String>,
     trailing: Option<(String, El)>,
     server: bool,
     compact: bool,
-}
-
-impl ChoiceDetail {
-    pub(super) fn note(line: String) -> Self {
-        Self {
-            below: Some(line),
-            server: true,
-            ..Default::default()
-        }
-    }
 }
 
 fn mark_spacing(compact: bool) -> (f32, f32) {
@@ -916,7 +905,6 @@ pub(super) fn choice_card(
     press: impl Fn(&mut State) + 'static,
 ) -> El {
     let ChoiceDetail {
-        below,
         trailing,
         server,
         compact,
@@ -924,12 +912,10 @@ pub(super) fn choice_card(
     let label = trailing
         .as_ref()
         .map(|(line, _)| line)
-        .or(below.as_ref())
         .map_or_else(|| name.clone(), |line| format!("{name}, {line}"));
-    let (ink, muted, glyph) = (k.c.text_base, k.c.text_muted, k.c.icon_base);
+    let (ink, glyph) = (k.c.text_base, k.c.icon_base);
     let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
-    let note = crate::theme::font(k, 12.0, 500.0);
     let tile = if server { 36.0 } else { MODEL_TILE };
     let choice = crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
@@ -950,21 +936,13 @@ pub(super) fn choice_card(
                         .a11y_hidden(),
                 )
                 .child(
-                    col()
+                    text(name)
+                        .font(title)
+                        .color(ink)
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(name)
-                                .font(title)
-                                .color(ink)
-                                .min_w(0.0)
-                                .max_lines(1)
-                                .truncate(),
-                        )
-                        .children(below.map(|line| {
-                            text(line).font(note).color(muted).max_lines(2).min_w(0.0)
-                        })),
+                        .max_lines(1)
+                        .truncate(),
                 )
                 .children(trailing.map(|(_, element)| element))
                 .child(
@@ -979,7 +957,7 @@ pub(super) fn choice_card(
         .w_full()
         .px(if compact { 8.0 } else { 12.0 })
         .py(6.0);
-    // Model choices use the standard row. Server rows can include a two-line note.
+    // Model choices use the standard row; a server row is taller.
     if server { choice.min_h(60.0) } else { choice }
 }
 
@@ -2006,12 +1984,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 }
             } else {
                 if !o.workbenches() && o.primary.is_none() {
-                    list = list.child(choice_card(
+                    list = list.child(choice(
                         k,
                         "onboarding-local",
                         &crate::view::icons::MONITOR_BOLD,
                         tr("使用本设备"),
-                        ChoiceDetail::note(tr("这台电脑成为主服务器，你的 Bot 在这里运行")),
+                        None,
                         busy || o.moving["state"] == "working",
                         |s| s.onboarding.select(None),
                     ));
@@ -2526,7 +2504,6 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
                         .color(k.c.text_base)
                         .selectable(true),
                 )
-                .child(label(k, &tr("等管理员批准这台设备")).align(rune::Align::Center))
                 .child(
                     label(k, &tr("把上面的数字告诉管理员，批准后这里会自动继续"))
                         .align(rune::Align::Center),

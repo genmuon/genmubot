@@ -302,6 +302,7 @@ pub fn protected_paths(
     // Not there until the first connector signs in, the space first keeps a version or a deleted
     // file, or the first vault item is saved, so their names are listed up front. The backups
     // beside the data (`backup::dir`) hold copies of the sign-ins and of every Bot's folder.
+    // `outlive` writes the launch token beside a run that has already started.
     let mut paths = vec![
         data.join("credentials.json"),
         data.join("vault-items.bin"),
@@ -314,6 +315,8 @@ pub fn protected_paths(
         data.join("genmubot.sqlite3-shm"),
         data.join("usage.sqlite3"),
         data.join("space-keep"),
+        data.join(crate::outlive::NOTE),
+        data.join(crate::outlive::NOTE).with_extension("new"),
         data.with_file_name("backups"),
     ];
     paths.extend(entries(&data));

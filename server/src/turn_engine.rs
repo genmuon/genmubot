@@ -3182,6 +3182,11 @@ pub async fn settle_turn(
     if let Some(bot) = reported {
         bot_workbench::drain(a, &bot);
     }
+    tokio::spawn(bot_workbench::titles::after_turn(
+        a.clone(),
+        bot.to_owned(),
+        id.to_owned(),
+    ));
 }
 
 fn classify_blocked_error(message: &str) -> &'static str {

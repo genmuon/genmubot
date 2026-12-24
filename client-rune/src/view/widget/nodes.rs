@@ -2015,11 +2015,18 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         + tag_w
         + 48.0 * ends.len() as f32;
     let left = cx.room - taken - text_width_ceil(words, title_face) - 8.0;
-    let apart = asides
-        .iter()
-        .map(|(w, f, _)| text_width_ceil(w, *f) + 8.0)
-        .sum::<f32>()
-        .min(cx.room * 0.38);
+    let wide = |asides: &[(&str, TextStyle, Color)]| {
+        asides
+            .iter()
+            .map(|(w, f, _)| text_width_ceil(w, *f) + 8.0)
+            .sum::<f32>()
+    };
+    // Facts are read whole: past half the row the ones between the first (where it stands) and
+    // the last (when) go, and only then is a lone one cut.
+    while !reply && asides.len() > 1 && wide(&asides) > cx.room * 0.5 {
+        asides.remove(1);
+    }
+    let apart = wide(&asides).min(cx.room * 0.38);
     let under = reply && left < apart && cx.room - taken - apart < 120.0;
     let title = cx.clamp_text(
         stxt(title_face, k.c.text_base, words.to_owned()).shrink(),
@@ -2050,13 +2057,19 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         tag_el
     };
     let aside = (!asides.is_empty()).then(|| {
+        // Up to half the row the title is the one cut.
+        let whole = !reply && wide(&asides) <= cx.room * 0.5;
+        let most = left.max(if whole { wide(&asides) } else { cx.room * 0.38 });
         let said = asides
             .into_iter()
             .map(|i| cx.clamp_text(aside_text(i).align(Align::End), 1));
         let box_el = row().gaps(0.0, 8.0).justify_end().children(said);
-        (if reply { box_el.flex_wrap() } else { box_el })
-            .max_w(left.max(cx.room * 0.38))
-            .shrink()
+        let box_el = (if reply { box_el.flex_wrap() } else { box_el }).max_w(most);
+        if whole {
+            box_el.shrink_by(0.0)
+        } else {
+            box_el.shrink()
+        }
     });
     e = e
         .child(line.children(tag_el))

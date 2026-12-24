@@ -43,6 +43,112 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub target: Target,
+    /// The Bot newly waits on something; what that is decides about the reply ([`offer_answer`]).
+    pub asks: bool,
+    /// What words typed into the notification are for. None leaves only the click.
+    pub reply: Option<Reply>,
+}
+
+/// No backend session has this number. Each account's backend counts its own sessions, so an old
+/// number may be another account's current one.
+pub const ENDED: u32 = u32::MAX;
+
+/// The longest question answered from a notification, in Latin letters; the rest of a longer one
+/// would be answered unseen.
+const SHOWN_WHOLE: usize = 80;
+
+/// How much room words take, counting anything beyond ASCII as a wide character.
+fn room(words: &str) -> usize {
+    words
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// Words typed into a notification go to its target, on the backend session it came from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// [`ENDED`] once that session is over.
+    pub session: u32,
+    /// The question the words answer; None is an ordinary message after a finished reply.
+    pub question: Option<String>,
+}
+
+/// Lets the notice of a waiting Bot take the answer, when one plain question is all it waits on.
+/// `waiting` reads the raw waiting list; it is asked only when the answer can matter.
+///
+/// An approval beside the question, a key or a command to run, several questions or a list this
+/// cannot account for leave the click alone. So do choices: they are how a Bot confirms a send,
+/// a deletion or a payment that has no approval card. The question must also be readable in the
+/// notification, whole, so none is answered with previews off.
+pub fn offer_answer(
+    notice: &mut Notice,
+    session: u32,
+    bot: &Value,
+    preferences: Preferences,
+    waiting: impl FnOnce() -> Value,
+) {
+    if !notice.asks
+        || !preferences.show_preview
+        || bot["pending_actions"].as_u64() != Some(1)
+        || bot["members"].is_array()
+    {
+        return;
+    }
+    let waiting = waiting();
+    let id = notice.target.bot.as_str();
+    let (Some(actions), Some(questions)) = (
+        waiting["actions"].as_array(),
+        waiting["questions"].as_array(),
+    ) else {
+        return;
+    };
+    let of_bot = |row: &&Value| row["bot_id"] == id || row["home"] == id;
+    let mut mine = questions.iter().filter(of_bot);
+    let (Some(card), None) = (mine.next(), mine.next()) else {
+        return;
+    };
+    if actions.iter().any(|row| of_bot(&row))
+        || card["bot_id"] != id
+        || card["home"] != id
+        || !card["source"].is_null()
+        || card["status"] != "pending"
+    {
+        return;
+    }
+    let Some([question]) = card["request"]["body"]["questions"]
+        .as_array()
+        .map(Vec::as_slice)
+    else {
+        return;
+    };
+    if !question["options"].as_array().is_none_or(Vec::is_empty)
+        || ["secret", "secret_fields", "command"]
+            .iter()
+            .any(|key| !question[*key].is_null())
+    {
+        return;
+    }
+    // The card's own redaction, as the conversation shows it.
+    let shown = crate::presentation::waiting_questions(&waiting["questions"]);
+    let Some(words) = shown
+        .iter()
+        .find(|row| row["id"] == card["id"])
+        .and_then(|row| row["request"]["body"]["questions"][0]["question"].as_str())
+        .map(str::trim)
+        .filter(|words| !words.is_empty() && !words.contains('\n') && room(words) <= SHOWN_WHOLE)
+    else {
+        return;
+    };
+    let (Some(question), Some(tab)) = (card["id"].as_str(), card["thread"].as_str()) else {
+        return;
+    };
+    notice.body = plain(words, SHOWN_WHOLE);
+    notice.target.tab = Some(tab.to_owned());
+    notice.reply = Some(Reply {
+        session,
+        question: Some(question.to_owned()),
+    });
 }
 
 pub struct Observer {
@@ -153,6 +259,8 @@ impl Observer {
                         bot: id.to_owned(),
                         tab: None,
                     },
+                    asks: false,
+                    reply: None,
                 });
             }
             let busy = bot["can_change_provider"] == false;
@@ -193,18 +301,28 @@ impl Observer {
             } else {
                 preview.to_owned()
             };
+            let tab = if asks {
+                None
+            } else {
+                bot["unread_tab"].as_str().map(str::to_owned)
+            };
+            // A room has its own rules for who is spoken to, and next to something that waits
+            // for a decision typed words could be read as that decision.
+            let reply =
+                (tab.is_some() && pending == 0 && !bot["members"].is_array()).then_some(Reply {
+                    session: self.session,
+                    question: None,
+                });
             notices.push(Notice {
                 id: self.next_id(id),
                 title: name,
                 body: plain(&body, 500),
                 target: Target {
                     bot: id.to_owned(),
-                    tab: if asks {
-                        None
-                    } else {
-                        bot["unread_tab"].as_str().map(str::to_owned)
-                    },
+                    tab,
                 },
+                asks,
+                reply,
             });
         }
         self.working.retain(|id, _| seen.contains(id));
@@ -233,7 +351,7 @@ pub(crate) fn plain(value: &str, limit: usize) -> String {
 }
 
 pub mod native {
-    use super::{Notice, Target};
+    use super::{Notice, Reply, Target};
     use std::{
         collections::{HashMap, VecDeque},
         sync::{Arc, Mutex, OnceLock},
@@ -244,16 +362,9 @@ pub mod native {
 
     #[cfg(all(target_os = "windows", not(test)))]
     pub fn set_process_identity() -> Result<(), String> {
-        let id = windows_core::HSTRING::from(APP_ID);
-        // SAFETY: an HSTRING's buffer is NUL terminated and `id` outlives the call.
-        let result = unsafe {
-            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr())
-        };
-        if result < 0 {
-            Err("无法注册 Windows 应用通知身份。".into())
-        } else {
-            Ok(())
-        }
+        // The installer's Start-menu shortcut carries the id; nothing is written here.
+        rune_mac::notify::adopt(&rune_mac::notify::Identity::new(APP_ID, "Genmubot"))
+            .map_err(|_| "无法注册 Windows 应用通知身份。".into())
     }
 
     /// Submission is not proof that the OS displayed the banner. The OS may suppress it,
@@ -267,11 +378,32 @@ pub mod native {
         Unavailable,
     }
 
-    type ClickHandler = Arc<dyn Fn(Target, String) + Send + Sync>;
+    /// What someone did with a notification.
+    pub enum Click {
+        /// The activation token a Linux desktop hands over with the click, for bringing the
+        /// window forward; it is empty elsewhere.
+        Open { target: Target, token: String },
+        /// The words are private: never log them.
+        Reply {
+            notice: String,
+            target: Target,
+            reply: Reply,
+            text: String,
+        },
+    }
+
+    type ClickHandler = Arc<dyn Fn(Click) + Send + Sync>;
+
+    struct Route {
+        target: Target,
+        reply: Option<Reply>,
+        /// Its session is over: a click no longer leads anywhere.
+        stale: bool,
+    }
 
     #[derive(Default)]
     struct Routes {
-        targets: HashMap<String, Target>,
+        targets: HashMap<String, Route>,
         order: VecDeque<String>,
         callback: Option<ClickHandler>,
     }
@@ -282,8 +414,14 @@ pub mod native {
             if !self.targets.contains_key(&notice.id) {
                 self.order.push_back(notice.id.clone());
             }
-            self.targets
-                .insert(notice.id.clone(), notice.target.clone());
+            self.targets.insert(
+                notice.id.clone(),
+                Route {
+                    target: notice.target.clone(),
+                    reply: notice.reply.clone(),
+                    stale: false,
+                },
+            );
             while self.order.len() > MAX_ROUTES {
                 if let Some(oldest) = self.order.pop_front() {
                     self.targets.remove(&oldest);
@@ -291,8 +429,40 @@ pub mod native {
             }
         }
 
-        fn click(&self, id: &str) -> Option<(ClickHandler, Target)> {
-            Some((self.callback.clone()?, self.targets.get(id)?.clone()))
+        fn click(&self, id: &str, token: String) -> Option<(ClickHandler, Click)> {
+            let route = self.targets.get(id).filter(|route| !route.stale)?;
+            let target = route.target.clone();
+            Some((self.callback.clone()?, Click::Open { target, token }))
+        }
+
+        /// Typed words always reach the handler. A banner from before a restart has no route:
+        /// its words name no Bot, which the handler reports instead of dropping them.
+        fn reply(&self, id: &str, text: String) -> Option<(ClickHandler, Click)> {
+            let route = self.targets.get(id);
+            let target = route.map(|route| route.target.clone()).unwrap_or(Target {
+                bot: String::new(),
+                tab: None,
+            });
+            let click = Click::Reply {
+                notice: id.to_owned(),
+                target,
+                reply: route.and_then(|r| r.reply.clone()).unwrap_or_default(),
+                text,
+            };
+            Some((self.callback.clone()?, click))
+        }
+
+        /// Forgets where clicks led. What can still be replied to stays, its session ended, so
+        /// words already being typed into it are kept and never sent.
+        fn retire(&mut self) {
+            self.targets.retain(|_, route| {
+                route.stale = true;
+                if let Some(reply) = &mut route.reply {
+                    reply.session = super::ENDED;
+                }
+                route.reply.is_some()
+            });
+            self.order.retain(|id| self.targets.contains_key(id));
         }
     }
 
@@ -305,40 +475,67 @@ pub mod native {
         not(test),
         any(target_os = "macos", target_os = "windows", target_os = "linux")
     ))]
-    fn deliver(id: &str, token: String) {
-        let click = routes()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .click(id);
+    fn deliver(find: impl FnOnce(&Routes) -> Option<(ClickHandler, Click)>) {
+        let click = find(
+            &routes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         // A handler can enqueue UI work; never invoke it while holding the route lock.
-        if let Some((callback, target)) = click {
-            callback(target, token);
+        if let Some((callback, click)) = click {
+            callback(click);
         }
     }
+
+    /// The text box of a notification that takes a reply.
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+    const REPLY: &str = "reply";
 
     /// Install at launch on the UI thread. This installs a callback without requesting
     /// notification permission. It accepts only routes submitted by this process; external
     /// user-info, action strings and old notifications cannot supply arbitrary destinations.
     /// The UI must additionally check the target bot still exists before navigating to it.
-    /// The callback's second argument is the activation token a Linux desktop hands over with
-    /// the click, for bringing the window forward; it is empty elsewhere.
-    pub fn install_click_handler(callback: impl Fn(Target, String) + Send + Sync + 'static) {
+    pub fn install_click_handler(callback: impl Fn(Click) + Send + Sync + 'static) {
         routes()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .callback = Some(Arc::new(callback));
-        #[cfg(all(target_os = "macos", not(test)))]
-        rune_mac::notify::on_click(|click| deliver(&click.id, String::new()));
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+        rune_mac::notify::on_click(|click| match (click.action(), click.input(REPLY)) {
+            (Some(REPLY), text) => {
+                let text = text.unwrap_or_default().to_owned();
+                deliver(|routes| routes.reply(&click.id, text));
+            }
+            _ => deliver(|routes| routes.click(&click.id, String::new())),
+        });
     }
 
     /// Forget destinations on session reset or shutdown. A stale OS banner then only brings
     /// the application forward and cannot select a removed or different backend's bot.
     pub fn clear_routes() {
-        let mut routes = routes()
+        routes()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        routes.targets.clear();
-        routes.order.clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retire();
+    }
+
+    /// Takes back every notification with a text box when the app quits: nobody would be there
+    /// for what is typed into it.
+    pub fn withdraw_replies() {
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+        {
+            let routes = routes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ids: Vec<String> = routes
+                .targets
+                .iter()
+                .filter(|(_, route)| route.reply.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            drop(routes);
+            rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        }
     }
 
     /// UI-thread-only focus snapshot. A closed window is unfocused. Keep its result in an
@@ -381,8 +578,11 @@ pub mod native {
         {
             return Err("通知目标无效".into());
         }
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
+            // Windows packaging must install a Start-menu shortcut with this AppUserModelID.
+            // Never impersonate PowerShell's notification identity as a fallback.
+            #[cfg(target_os = "macos")]
             if !rune_mac::notify::available() {
                 return Ok(Submission::Unavailable);
             }
@@ -390,42 +590,37 @@ pub mod native {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(notice);
-            let notification =
+            let mut notification =
                 rune_mac::notify::Notification::new(&notice.id, &notice.title).body(&notice.body);
-            if rune_mac::notify::post(&notification) {
-                Ok(Submission::Submitted)
-            } else {
-                Ok(Submission::Unavailable)
+            if notice.reply.is_some() {
+                let words = |key| genmubot_client_core::i18n::t(key, &[]);
+                notification = notification.reply(REPLY, words("写下回复内容…"), words("回复"));
             }
-        }
-        #[cfg(all(target_os = "windows", not(test)))]
-        {
-            // Packaging must install a Start-menu shortcut with this AppUserModelID.
-            // Never impersonate PowerShell's notification identity as a fallback.
-            let id = notice.id.clone();
-            routes()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(notice);
-            let result = winrt_notification::Toast::new(APP_ID)
-                .title(&notice.title)
-                .text1(&notice.body)
-                .sound(None)
-                .on_activated(move |_| {
-                    deliver(&id, String::new());
-                    Ok(())
-                })
-                .show();
-            if result.is_err() {
+            if rune_mac::notify::post(&notification) {
+                return Ok(Submission::Submitted);
+            }
+            #[cfg(target_os = "macos")]
+            return Ok(Submission::Unavailable);
+            #[cfg(target_os = "windows")]
+            {
                 routes()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .targets
                     .remove(&notice.id);
+                // Turned off by the person: their choice, not a failure to report.
+                let (tell, told) = std::sync::mpsc::channel();
+                rune_mac::notify::permission(move |now| {
+                    let _ = tell.send(now);
+                });
+                if told.recv_timeout(std::time::Duration::from_secs(1))
+                    == Ok(rune_mac::notify::Permission::Denied)
+                {
+                    return Ok(Submission::Submitted);
+                }
                 // OS errors never need the private notification text in application logs.
-                return Err("系统未接受通知请求".into());
+                Err("系统未接受通知请求".into())
             }
-            Ok(Submission::Submitted)
         }
         #[cfg(all(target_os = "linux", not(test)))]
         {
@@ -504,7 +699,7 @@ pub mod native {
                     Some("ActionInvoked") => {
                         let token = tokens.remove(&id).unwrap_or_default();
                         if value == "default" {
-                            deliver(&id.to_string(), token);
+                            deliver(|routes| routes.click(&id.to_string(), token));
                         }
                     }
                     _ => {}
@@ -521,7 +716,7 @@ pub mod native {
         #[test]
         fn click_routes_are_bounded_and_ignore_unsubmitted_ids() {
             let mut routes = Routes {
-                callback: Some(Arc::new(|_, _| {})),
+                callback: Some(Arc::new(|_| {})),
                 ..Default::default()
             };
             for index in 0..300 {
@@ -533,12 +728,41 @@ pub mod native {
                         bot: format!("bot-{index}"),
                         tab: None,
                     },
+                    asks: false,
+                    reply: (index % 2 == 0).then_some(Reply {
+                        session: 7,
+                        question: None,
+                    }),
                 });
             }
-            assert!(routes.click("notice-0").is_none());
-            assert!(routes.click("unsubmitted").is_none());
-            assert_eq!(routes.click("notice-299").unwrap().1.bot, "bot-299");
+            let opened = |routes: &Routes, id: &str| match routes.click(id, String::new())?.1 {
+                Click::Open { target, .. } => Some(target.bot),
+                Click::Reply { .. } => panic!("a click is not a reply"),
+            };
+            let replied = |routes: &Routes, id: &str| match routes.reply(id, "hi".into())?.1 {
+                Click::Reply {
+                    target,
+                    reply,
+                    text,
+                    ..
+                } => Some((target.bot, reply.session, text)),
+                Click::Open { .. } => panic!("a reply does not open anything"),
+            };
+            let lost = Some((String::new(), 0, "hi".to_owned()));
+            assert!(opened(&routes, "notice-0").is_none());
+            assert!(opened(&routes, "unsubmitted").is_none());
+            assert_eq!(replied(&routes, "unsubmitted"), lost);
+            assert_eq!(opened(&routes, "notice-299").unwrap(), "bot-299");
             assert_eq!(routes.targets.len(), 256);
+            // After its session a click leads nowhere, but typed words still say where from.
+            routes.retire();
+            assert!(opened(&routes, "notice-298").is_none());
+            assert_eq!(
+                replied(&routes, "notice-298"),
+                Some(("bot-298".into(), super::super::ENDED, "hi".into()))
+            );
+            assert_eq!(replied(&routes, "notice-299"), lost);
+            assert_eq!((routes.targets.len(), routes.order.len()), (128, 128));
         }
 
         #[test]
@@ -551,6 +775,8 @@ pub mod native {
                     bot: "bot-1".into(),
                     tab: None,
                 },
+                asks: false,
+                reply: None,
             };
             assert_eq!(post(&notice).unwrap(), Submission::Unavailable);
         }
@@ -674,6 +900,179 @@ mod tests {
         );
         waiting["pending_actions"] = json!(0);
         assert!(observer.observe(&[waiting], preferences()).is_empty());
+    }
+
+    #[test]
+    fn a_finished_reply_takes_an_answer_in_its_own_tab_unless_something_waits() {
+        let row = |change: Value| {
+            let mut bot = json!({"id":"bot-1", "name":"小助手", "can_change_provider":true,
+                "unread":true, "unread_cursor":9, "unread_tab":"", "unread_preview":"好了"});
+            bot.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            bot
+        };
+        for (case, change, offered) in [
+            ("main", json!({}), true),
+            ("a tab", json!({"unread_tab":"tab-1"}), true),
+            ("nothing waits", json!({"pending_actions":0}), true),
+            ("a card still waits", json!({"pending_actions":1}), false),
+            ("an unknown tab", json!({"unread_tab":null}), false),
+            ("a room", json!({"members":[]}), false),
+        ] {
+            for show_preview in [true, false] {
+                let mut observer = observer();
+                let mut seen = row(change.clone());
+                seen["unread_cursor"] = json!(3);
+                assert!(observer.observe(&[seen], preferences()).is_empty());
+                let shown = Preferences {
+                    enabled: true,
+                    show_preview,
+                };
+                let bot = row(change.clone());
+                let notices = observer.observe(std::slice::from_ref(&bot), shown);
+                assert_eq!(notices.len(), 1, "{case}");
+                assert!(!notices[0].asks, "{case}");
+                let reply = Reply {
+                    session: 7,
+                    question: None,
+                };
+                assert_eq!(notices[0].reply, offered.then_some(reply), "{case}");
+                assert_eq!(notices[0].target.tab.as_deref(), bot["unread_tab"].as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_plain_question_can_be_answered_from_a_notification() {
+        let card = |question: Value| {
+            json!({"id":"ask-1", "bot_id":"bot-1", "home":"bot-1", "thread":"tab-1",
+                "task_id":"t", "connector":"question", "status":"pending", "payload_hash":"h",
+                "request":{"connector":"question", "method":"ASK", "path":"/",
+                    "body":{"questions":[question]}}})
+        };
+        let plain = json!({"question":"去哪个城市？", "options":[]});
+        let with = |key: &str, value: Value| {
+            let mut question = plain.clone();
+            question[key] = value;
+            json!({"actions":[], "questions":[card(question)]})
+        };
+        let row_with = |key: &str, value: Value| {
+            let mut row = card(plain.clone());
+            row[key] = value;
+            json!({"actions":[], "questions":[row]})
+        };
+        let good = json!({"actions":[], "questions":[card(plain.clone())]});
+        let approval = |bot: &str, home: &str| {
+            let mut waiting = good.clone();
+            waiting["actions"] = json!([{"id":"a", "bot_id":bot, "home":home, "connector":"gmail",
+                "status":"pending"}]);
+            waiting
+        };
+        let mut two = good.clone();
+        two["questions"][0]["request"]["body"]["questions"] = json!([plain, plain]);
+        let mut twice = good.clone();
+        twice["questions"] = json!([card(plain.clone()), card(plain.clone())]);
+        for (case, waiting, pending, offered) in [
+            ("plain", good.clone(), 1, true),
+            ("another Bot's approval", approval("b2", "b2"), 1, true),
+            ("an approval", approval("bot-1", "bot-1"), 1, false),
+            (
+                "another Bot's approval here",
+                approval("b2", "bot-1"),
+                1,
+                false,
+            ),
+            ("more waits than listed", good.clone(), 2, false),
+            (
+                "only an approval",
+                json!({"actions":[{"id":"a","bot_id":"bot-1","home":"bot-1"}],
+                "questions":[]}),
+                1,
+                false,
+            ),
+            ("an unread list", Value::Null, 1, false),
+            ("an older list", json!({"actions":[]}), 1, false),
+            (
+                "choices",
+                with("options", json!(["删除", "算了"])),
+                1,
+                false,
+            ),
+            ("a key", with("secret", json!("API_KEY")), 1, false),
+            ("key fields", with("secret_fields", json!(["id"])), 1, false),
+            ("a command", with("command", json!("ls")), 1, false),
+            (
+                "too long to read here",
+                with("question", json!("长".repeat(41))),
+                1,
+                false,
+            ),
+            (
+                "more lines than may show",
+                with("question", json!("背景\n要删掉旧的吗？")),
+                1,
+                false,
+            ),
+            ("two questions", two, 1, false),
+            ("two cards", twice, 1, false),
+            (
+                "another Bot asks",
+                row_with("bot_id", json!("b2")),
+                1,
+                false,
+            ),
+            (
+                "asked for a room",
+                row_with("home", json!("room")),
+                1,
+                false,
+            ),
+            (
+                "asked for another Bot",
+                row_with("source", json!({"bot_id":"b2"})),
+                1,
+                false,
+            ),
+            (
+                "already answered",
+                row_with("status", json!("answered")),
+                1,
+                false,
+            ),
+        ] {
+            for show_preview in [true, false] {
+                let shown = Preferences {
+                    enabled: true,
+                    show_preview,
+                };
+                let mut observer = observer();
+                let mut row = bot(false);
+                row["unread"] = json!(false);
+                assert!(observer.observe(&[row.clone()], shown).is_empty());
+                row["pending_actions"] = json!(pending);
+                let mut notices = observer.observe(&[row.clone()], shown);
+                let notice = &mut notices[0];
+                assert!(notice.asks && notice.reply.is_none(), "{case}");
+                offer_answer(notice, 7, &row, shown, || waiting.clone());
+                if offered && show_preview {
+                    assert_eq!(
+                        notice.reply,
+                        Some(Reply {
+                            session: 7,
+                            question: Some("ask-1".into()),
+                        }),
+                        "{case}"
+                    );
+                    assert_eq!(notice.target.tab.as_deref(), Some("tab-1"));
+                    assert_eq!(notice.body, "去哪个城市？");
+                } else {
+                    assert_eq!(notice.reply, None, "{case}");
+                    assert_eq!(notice.target.tab, None, "{case}");
+                    assert_eq!(notice.body, t("需要你", &[]), "{case}");
+                }
+            }
+        }
     }
 
     #[test]

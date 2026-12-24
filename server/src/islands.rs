@@ -1288,7 +1288,7 @@ pub fn spawn_scheduler(a: App) {
             if a.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if !a.accepting_work() {
+            if !a.starting_work() {
                 continue;
             }
             let due: Vec<(String, Stored)> = {

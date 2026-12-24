@@ -13,6 +13,7 @@ mod messages;
 pub mod preview;
 pub mod receipts;
 pub mod threads;
+pub(crate) mod titles;
 
 #[cfg(unix)]
 pub use execution::ephemeral_cli;
@@ -57,6 +58,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     answers::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
+    titles::init(c)?;
     Ok(())
 }
 /// A completed run's reply is in its final messages, so the deltas that streamed it are only
@@ -1084,6 +1086,10 @@ pub struct BotMessage {
     /// A non-interrupting follow-up is scoped to the turn visible at send time.
     #[serde(default)]
     expected_task: Option<String>,
+    /// The one open question these words were typed for, away from the chat (a notification).
+    /// They answer that question or are refused, never whatever is open by the time they arrive.
+    #[serde(default)]
+    expected_question: Option<String>,
     /// Per-turn execution mode: `"execute"` (default) or `"plan"` (read-only planning).
     #[serde(default)]
     pub mode: Option<String>,

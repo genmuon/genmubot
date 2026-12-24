@@ -243,6 +243,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("space-page-notes", fixtures::space_page_notes),
             ("space-card-table", |s| fixtures::space_card_table(s, false)),
             ("space-card-sheet", crate::view::space::sheet::scene),
+            ("space-card-text", fixtures::space_card_text),
             ("space-card-board", |s| fixtures::space_card_table(s, true)),
             ("space-card-empty", fixtures::space_card_empty),
             ("space-card-preview", fixtures::space_card_preview),

@@ -61,7 +61,7 @@ async function open(name,heard){
   return page;
 }
 test('actual Word, Excel and slides match the source document readers',async()=>{
-  for(const name of ['word.docx','sheet.xlsx','slides.pptx']){
+  for(const name of ['word.docx','sheet.xlsx','slides.pptx','old.doc','old.xls','old.ppt','open.odt','notes.ipynb','files.zip']){
     const page=await open(name);
     assert.equal(await page.locator('#document').getAttribute('data-state'),'ready',name);
     assert((await page.locator('#document').innerText()).trim().length>0,name);
@@ -160,13 +160,19 @@ test('selected PDF text is one outline that keeps to its column and copies as a 
   await page.keyboard.press('Control+=');
   await page.waitForFunction(width=>document.querySelector('.ui-pdf-textlayer span').getBoundingClientRect().width>width*1.1,lines[0].right-lines[0].left);
   assert.equal(await copied(page),sentence);
-  const find=page.locator('.ui-pdf-toolbar input').last();
+  // The search field opens on its key and leaves the bar on Escape.
+  const find=page.locator('.ui-doc-search-field input');
+  assert.equal(await find.isVisible(),false);
+  await page.keyboard.press('Control+f');
   await find.fill('column');
   await page.locator('mark.ui-pdf-hit').first().waitFor();
   assert.equal(await outlines(),1);
   // The search box copies its own words.
   await find.selectText();
   assert.equal(await copied(page),null);
+  await page.keyboard.press('Escape');
+  assert.equal(await find.isVisible(),false);
+  assert.equal(await page.locator('mark.ui-pdf-hit').count(),0);
   // Everything, including a page further down.
   await page.locator('.ui-pdf-textlayer span').first().click();
   await page.keyboard.press('Control+a');
@@ -209,6 +215,68 @@ test('text files in Shift_JIS, Big5 and UTF-16 read as written',async()=>{
   const unicode=await open('bom.txt');
   assert.equal(await unicode.locator('code').innerText(),'名前\t値');
   await unicode.close();
+});
+test('an SVG shows as a picture whose script never runs, on a ground its ink reads on',async()=>{
+  const page=await open('dark.svg');
+  assert.equal(await page.locator('#document').getAttribute('data-state'),'ready');
+  assert.equal(await page.locator('#document img').count(),1);
+  assert.equal(await page.locator('#document svg:has(script)').count(),0);
+  assert.equal(await page.evaluate(()=>window.documentPwned),undefined);
+  await page.close();
+  assert.deepEqual(attempts,[]);
+});
+test('no reader scrolls sideways or keeps a bar above the file',async()=>{
+  for(const name of ['word.docx','links.md','slides.pptx','page.pdf','table.csv','bom.txt']){
+    const page=await open(name);
+    const seen=await page.evaluate(()=>{
+      const bar=document.querySelector('.ui-doc-tools')?.getBoundingClientRect();
+      return {wide:document.documentElement.scrollWidth>innerWidth,bar:bar&&bar.top>innerHeight/2&&bar.bottom<=innerHeight};
+    });
+    assert.deepEqual(seen,{wide:false,bar:true},name);
+    await page.close();
+  }
+});
+test('every row of a long table on a slide can be reached and a shortened chart says so',async()=>{
+  // Hand-made: 20 rows at 8 points in a frame for 17, a hidden slide whose words have no place,
+  // and a chart of 300 points.
+  const page=await open('crowded.pptx');
+  assert.equal(await page.locator('#document').getAttribute('data-state'),'ready');
+  assert.equal(await page.locator('.ui-slide').count(),3);
+  const table=page.locator('.ui-slide').first().locator('.ui-tablewrap');
+  // As a hand does it: a script can scroll what a person cannot.
+  await table.hover();
+  await page.mouse.wheel(0,400);
+  await page.waitForFunction(()=>document.querySelector('.ui-slide .ui-tablewrap').scrollTop>0,undefined,{timeout:5000}).catch(()=>{});
+  const seen=await table.evaluate(wrap=>{
+    const last=wrap.querySelector('tr:last-child td');
+    const [box,frame]=[last.getBoundingClientRect(),wrap.getBoundingClientRect()];
+    return {said:last.textContent,inside:box.bottom<=frame.bottom+1&&box.top>=frame.top,points:parseFloat(getComputedStyle(last).fontSize)*960/wrap.closest('.ui-slide').clientWidth};
+  });
+  assert.deepEqual({...seen,points:Math.round(seen.points*10)/10},{said:'Row 20',inside:true,points:8});
+  const unplaced=await page.locator('.ui-slide').nth(1).evaluate(slide=>{
+    const frame=slide.getBoundingClientRect();
+    return Array.from(slide.querySelectorAll('.ui-slide-text'),text=>{const {top,bottom}=text.getBoundingClientRect();return {said:text.innerText.trim().replace(/\s+/g,' '),inside:top>=frame.top&&bottom<=frame.bottom};});
+  });
+  assert.deepEqual(unplaced,['A hidden slide','Words without a place Second line','More words without a place'].map(said=>({said,inside:true})));
+  const chart=page.locator('.ui-slide').nth(2);
+  assert.equal(await chart.locator('tr').count(),201);
+  assert.match(await chart.locator('.ui-note').innerText(),/200/);
+  await page.close();
+});
+test('JSON on one line is laid out only when it is JSON, and never changes a number',async()=>{
+  const said=async name=>{const page=await open(name);await page.locator('.ui-code-line').first().waitFor();const lines=await page.locator('.ui-code-line').allTextContents();await page.close();return lines;};
+  assert.deepEqual(await said('broken.json'),['{"a": 1,"b":[tru e,  2],"c":"x']);
+  assert.deepEqual(await said('exact.json'),['{','  "id": 12345678901234567890,','  "list": [','    1.10,','    {}','  ]','}']);
+  // Brackets without end are not indented without end.
+  const deep=await said('deep.json');
+  assert.equal(deep.join('').replaceAll(' ',''),'['.repeat(3000)+']'.repeat(3000));
+  assert(deep.every(line=>line.length<=202));
+});
+test('a long table of contents scrolls instead of squeezing its lines',async()=>{
+  const page=await open('long.md');
+  await page.locator('.ui-doc-tools button').first().click();
+  assert(await page.locator('.ui-doc-toc-item').evaluateAll(items=>items.length===40&&items.every(item=>item.scrollHeight<=item.clientHeight)));
+  await page.close();
 });
 test('malformed document shows an error without executing fallback content',async()=>{
   const page=await open('invalid.docx');

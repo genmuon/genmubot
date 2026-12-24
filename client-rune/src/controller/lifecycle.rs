@@ -150,11 +150,12 @@ impl Control {
                 (false, false)
             }
         };
-        if stop {
-            // Never hold our mutex while Server::quit waits for its child.
-            server.quit();
+        // Never hold our mutex while the server waits for its child.
+        if stop && !conflict {
+            server.leave();
         }
         if conflict {
+            server.quit();
             Err("后台退出控制已经绑定其他进程。".into())
         } else {
             Ok(())
@@ -176,8 +177,8 @@ impl Control {
         ));
     }
 
-    /// Stop only the installed child. Idempotent, and safe before install or while
-    /// a blocking API call owns another Arc to the same Server.
+    /// The app quits: the installed child stops, or finishes its work first. Idempotent, and safe
+    /// before install or while a blocking API call owns another Arc to the same Server.
     pub(super) fn stop(&self) {
         self.request_quit();
         let server = self
@@ -188,7 +189,7 @@ impl Control {
             .take();
         self.inner.server_taken.notify_all();
         if let Some(server) = server {
-            server.quit();
+            server.leave();
         }
     }
 }
@@ -202,7 +203,7 @@ impl Drop for Inner {
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
-            server.quit();
+            server.leave();
         }
     }
 }

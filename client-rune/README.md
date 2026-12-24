@@ -73,8 +73,8 @@ Robot path assets are in `assets/art/`; the bundled fonts and their OFL license 
 `assets/fonts/`.
 
 The client builds without `web/`. What it shares with the website lives in `shared/`:
-the translations (`shared/locales`), the emoji catalog (`shared/emoji`) and the office
-readers (`shared/officeRead.ts`). Its icons are in `assets/`. The npm packages here are
+the translations (`shared/locales`), the emoji catalog (`shared/emoji`) and the file
+readers (`shared/officeRead.ts`, `slideRead.ts`, `oldOffice.ts` and `webRead.ts`). Its icons are in `assets/`. The npm packages here are
 only for the document viewer and its browser test:
 
 ```sh

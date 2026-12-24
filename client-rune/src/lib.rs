@@ -27,6 +27,8 @@ pub mod liquid;
 pub mod mail_operations;
 pub mod model;
 pub mod onboarding;
+#[cfg(test)]
+mod phone_language_tests;
 pub mod presentation;
 mod video;
 // A phone has the one profile, and of this only its name.

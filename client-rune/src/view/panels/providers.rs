@@ -508,9 +508,17 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             let current_job = job(provider);
             let failed = cli_job_failed(provider, current_job);
             let is_default = default_provider(s) == Some(id);
-            let subtitle = cli_status(provider, current_job);
+            let mut subtitle = cli_status(provider, current_job);
+            // A phone's row says how it stands; the account and the models are a tap away.
+            if mobile {
+                subtitle.truncate(subtitle.find('\u{2003}').unwrap_or(subtitle.len()));
+                if is_default && provider["signed_in"] == true && !failed {
+                    subtitle.clear();
+                }
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let subtitle = if supports_edge_limits(s, id)
+            let subtitle = if !mobile
+                && supports_edge_limits(s, id)
                 && s.usage_edge_hidden.iter().any(|entry| entry == id)
             {
                 format!("{subtitle}\u{2003}{}", tr("侧边栏已隐藏"))
@@ -530,9 +538,11 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 console.and_then(|v| team_badge(s, k, v))
             };
             let models = console.unwrap_or(provider);
-            let count = (provider["installed"] == true
+            let count = (!mobile
+                && provider["installed"] == true
                 && choices::listed_models(models).next().is_some())
-            .then(|| choices::summary(s, models));
+            .then(|| choices::summary(s, models))
+            .flatten();
             cli_rows.push(list_row(
                 k,
                 format!("provider-toggle-{id}"),
@@ -586,7 +596,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             } else if stale {
                 tr(vendor::STALE)
             } else if let Some(v) = saved {
-                choices::summary(s, v)
+                choices::summary(s, v).unwrap_or_else(|| tr("可用"))
             } else {
                 tr("未配置")
             };
@@ -1033,9 +1043,12 @@ fn head(
     failed: bool,
     tail: Vec<El>,
 ) -> El {
+    let (natural, _) = rune::text::measure(subtitle, &[], crate::theme::font(k, 13.0, 500.0), None);
     let status = row()
         .grow(1.0)
-        .min_w(116.0)
+        // The tile, its gap and the words on one line; the actions go under before these break.
+        .flex_basis(28.0 + 10.0 + natural.ceil() + 1.0)
+        .min_w(0.0)
         .gap(10.0)
         .center_y()
         .child(brands::tile(mark, 28.0, k))
@@ -1668,13 +1681,6 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             .build(k)
             .key("provider-edge-enable-global")
     });
-    let title = label(tr("在侧边用量栏显示"), k);
-    let master_copy = if s.usage_edge {
-        title.grow(1.0).min_w(0.0)
-    } else {
-        let off = tr("全局侧边用量栏当前已关闭");
-        crate::view::titled(k, title, &off, k.c.text_muted)
-    };
     let master_row = row()
         .w_full()
         .min_h(44.0)
@@ -1682,7 +1688,7 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
         .py(8.0)
         .gap(12.0)
         .center_y()
-        .child(master_copy)
+        .child(label(tr("在侧边用量栏显示"), k).grow(1.0).min_w(0.0))
         .child(super::general::switch(
             k,
             &format!("provider-edge-toggle-{id}"),

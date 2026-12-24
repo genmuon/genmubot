@@ -950,17 +950,25 @@ async fn send_as(
         if let Some(task) = &m.supplement {
             payload["supplement"] = json!(task);
         }
-        if let Some(expected) = &m.expected_task {
+        if m.expected_task.is_some() || m.expected_question.is_some() {
             if m.queue
                 || m.supplement.is_some()
                 || room
                 || m.retry_of.is_some()
                 || m.display_content.is_some()
+                || (m.expected_task.is_some() && m.expected_question.is_some())
                 || crate::channels::outside(&a, &m.request_id)
             {
                 return Err(bad("发送选项无效。"));
             }
-            payload["expected_task"] = json!(expected);
+            for (field, id) in [
+                ("expected_task", &m.expected_task),
+                ("expected_question", &m.expected_question),
+            ] {
+                if let Some(id) = id {
+                    payload[field] = json!(id);
+                }
+            }
         }
         // A team Bot gives an admin's turns its whole toolset (`team::central::member_turn`).
         if admin && author.is_some() {
@@ -1081,6 +1089,11 @@ async fn send_as(
             };
             if current.as_ref() != Some(target) {
                 return Err(conflict("当前任务已变化，消息仍保留在草稿中。"));
+            }
+        }
+        if let Some(question) = &m.expected_question {
+            if !approvals::words_answer(&tx, &bot_id, &m.thread, by, question)? {
+                return Err(conflict("问题已经变化，请重新读取。"));
             }
         }
         let answered = if m.queue || m.supplement.is_some() || m.expected_task.is_some() {

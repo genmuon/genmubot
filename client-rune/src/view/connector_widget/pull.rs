@@ -1494,10 +1494,16 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                         .iter()
                         .filter_map(|c| author_sheet(s, k, pull_data, c, None)),
                 )
-                .children(
-                    (pull_data["more_comments"] == true)
-                        .then(|| muted(tr("更早的评论在 GitHub 上。"), k)),
-                )
+                .children((pull_data["more_comments"] == true).then(|| {
+                    let url = self::page(pull, pull.private);
+                    theme::card(k).child(super::super::panels::open_row(
+                        k,
+                        "pull-more-comments",
+                        "更早的评论在 GitHub 上。",
+                        false,
+                        move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())),
+                    ))
+                }))
         }));
     }
     if can_reply {

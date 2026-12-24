@@ -1000,6 +1000,8 @@ impl Hub {
         github_query: Option<GitHubQuery<'_>>,
         limit: usize,
     ) -> Result<Reply, String> {
+        let _written = (c.id == "calendar" && !["GET", "HEAD"].contains(&request.method.as_str()))
+            .then(|| CalendarWrite(self));
         let team_github = c.auth == Auth::GitHub && a.hooks.policy().shared(a);
         let mut token = self.token(a, c).await?;
         let installation = team_github
@@ -1451,19 +1453,36 @@ impl Hub {
         };
         let directory = listing
             .result
-            .get_or_init(|| async {
-                let mut grant = listing.grant.clone();
-                let (names, incomplete) = self.read_github_directory(a, &mut grant).await?;
-                Ok(Arc::new(GitHubDirectory {
-                    grant,
-                    names,
-                    incomplete,
-                }))
-            })
+            .get_or_init(|| self.github_directory(a, listing.grant.clone()))
             .await
             .clone()?;
         self.github_token_for_git(&directory.grant)?;
         Ok(directory)
+    }
+
+    /// The directory as of this call, never one whose read began earlier: what a write is
+    /// allowed by.
+    pub(crate) async fn github_current_directory(
+        &self,
+        a: &crate::App,
+    ) -> Result<Arc<GitHubDirectory>, String> {
+        let grant = self.github_directory_grant(a).await?;
+        let directory = self.github_directory(a, grant).await?;
+        self.github_token_for_git(&directory.grant)?;
+        Ok(directory)
+    }
+
+    async fn github_directory(
+        &self,
+        a: &crate::App,
+        mut grant: GitHubGrant,
+    ) -> Result<Arc<GitHubDirectory>, String> {
+        let (names, incomplete) = self.read_github_directory(a, &mut grant).await?;
+        Ok(Arc::new(GitHubDirectory {
+            grant,
+            names,
+            incomplete,
+        }))
     }
 
     async fn read_github_directory(

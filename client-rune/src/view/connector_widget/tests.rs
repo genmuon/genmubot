@@ -1071,7 +1071,7 @@ fn manual_calendar_refresh_keeps_the_visible_week_and_expires_other_weeks_in_sco
     assert_eq!(
         s.actions
             .iter()
-            .filter(|a| matches!(a, Action::ReadPanel(p) if p == &path))
+            .filter(|a| matches!(a, Action::ReadPanel(p) if p == &past_memory(&path)))
             .count(),
         1
     );
@@ -1107,7 +1107,7 @@ fn opening_notion_shows_the_last_list_at_once_and_reads_again_over_it() {
     );
     assert_eq!(s.panel_cache[path]["sections"], rows("Old"));
     assert!(s.connector_widgets.synced_at[APP_NOTION][0].is_none());
-    let fresh = format!("{path}{FRESH_PARAM}");
+    let fresh = past_memory(path);
     assert_eq!(asked(&mut s), [fresh.as_str()]);
     answer(&mut s, fresh.clone(), Ok(json!({"sections": rows("New")})));
     assert_eq!(s.panel_cache[path]["sections"], rows("New"));
@@ -1178,6 +1178,48 @@ fn manual_notion_refresh_appends_fresh_once_and_caches_under_canonical_path() {
             Ok(json!({"_connector_error": true, "status":403, "error":"Denied"})),
         );
         assert_eq!(s.panel_cache.get(canonical).unwrap()["status"], 403);
+    }
+}
+
+#[test]
+fn a_calendar_refresh_asks_past_the_servers_cache() {
+    for (kind, week, canonical, fresh) in [
+        (
+            "calendar",
+            0,
+            "/connector-widgets/calendar",
+            "/connector-widgets/calendar?fresh=true",
+        ),
+        (
+            "team-calendar",
+            1,
+            "/team/connector-widgets/calendar?week_offset=1",
+            "/team/connector-widgets/calendar?week_offset=1&fresh=true",
+        ),
+    ] {
+        let mut s = State {
+            ready: true,
+            islands: vec![json!({"id": "cal", "kind": kind})],
+            ..State::default()
+        };
+        super::island_dock::fixture_show(&mut s, "cal");
+        s.connector_widgets.calendar_week[slot(kind)] = week;
+        assert_eq!(calendar_path(&s, kind), canonical);
+        s.panel_cache
+            .insert(canonical.into(), json!({"events": []}));
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        manual_refresh(&mut s, kind);
+        assert!(
+            s.actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == fresh))
+        );
+        let reply = json!({"events": [{"id": "new"}], "calendars": []});
+        answer(&mut s, fresh.into(), Ok(reply.clone()));
+        assert!(!s.connector_widgets.reading.contains(canonical));
+        assert_eq!(s.panel_cache.get(canonical), Some(&reply));
+        assert!(!s.panel_cache.contains_key(fresh));
     }
 }
 

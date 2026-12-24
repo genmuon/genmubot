@@ -47,7 +47,7 @@ fn card_open(s: &State) -> bool {
 pub(crate) fn card_width(s: &State) -> f32 {
     let shown = s.space.shown.as_ref();
     let kind = shown.and_then(|item| item["of"]["kind"].as_str().or(item["kind"].as_str()));
-    if matches!(kind, Some("table" | "image")) || shown.is_some_and(sheet::is_sheet) {
+    if matches!(kind, Some("table" | "image" | "text")) || shown.is_some_and(sheet::is_sheet) {
         980.0
     } else {
         720.0
@@ -169,6 +169,12 @@ pub(crate) enum Op {
         name: String,
         text: String,
     },
+    /// A copy in My files of a file that is only read where it is (from `url`), opened to be
+    /// edited.
+    Keep {
+        url: String,
+        name: String,
+    },
     /// A message in `bot`'s chat, as if typed there.
     Tell {
         bot: String,
@@ -184,10 +190,14 @@ pub(crate) enum Op {
         url: String,
         name: String,
     },
-    /// Cells typed into the Excel or CSV file at `path`, written into the file itself.
+    /// Changes to the Excel or CSV file at `path`, written into the file itself.
     SheetSave {
         path: String,
-        edits: Vec<genmubot_client_core::collab::sheet::Edit>,
+        edits: Vec<genmubot_client_core::collab::sheet::Change>,
+        /// The file's state they were made on.
+        base: Option<String>,
+        /// The state a save left, whose cells these give back.
+        undo: Option<String>,
     },
     /// A file dragged onto the chat, or picked with @: read, then added to that chat's
     /// attachments as `name`. A folder goes as one zip of everything in it.
@@ -212,7 +222,11 @@ pub struct Request {
 pub(crate) enum Reply {
     Json(Value),
     Bytes(Vec<u8>),
-    Sheet(Box<genmubot_client_core::collab::sheet::Book>),
+    /// An Excel or CSV file, and the state it was read in, as the server names it: the SHA-256 of
+    /// its bytes.
+    Sheet(Box<genmubot_client_core::collab::sheet::Book>, String),
+    /// A sheet not saved, in the server's words: the file is no longer the one it was made on.
+    Changed(String),
 }
 
 type Listing = Result<(Vec<Value>, bool), String>;
@@ -726,6 +740,10 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
         }
         Op::Paste { folder, name, bytes, .. } => upload(folder, name, bytes.clone()),
         Op::Save { name, text } => upload("mine", name, text.clone().into_bytes()),
+        Op::Keep { url, name } => {
+            let bytes = api.bytes_limited(url, UPLOAD_LIMIT as usize)?;
+            upload("mine", name, bytes)
+        }
         Op::Comments(path) => {
             let (base, rest) = route(path);
             api.get_slow(&format!("{base}/comments?path={}", query(rest)), 30)
@@ -789,16 +807,32 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
         Op::Sheet { url, name, .. } => {
             let bytes = api.bytes_limited(url, UPLOAD_LIMIT as usize)?;
             genmubot_client_core::collab::sheet::read(name, &bytes)
-                .map(|book| Reply::Sheet(Box::new(book)))
+                .map(|book| {
+                    let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
+                    let hash = hash.as_ref().iter().map(|byte| format!("{byte:02x}"));
+                    Reply::Sheet(Box::new(book), hash.collect())
+                })
         }
-        Op::SheetSave { path, edits } => {
+        Op::SheetSave { path, edits, base: on, undo } => {
             let (base, rest) = route(path);
             let mut body = serde_json::json!({"path": rest, "edits": edits});
             // The entry knows who is asking; this server takes the name beside the caret.
             if base == "/space" {
                 body["name"] = caret_name().into();
             }
-            post(path, "sheet", body)
+            // Beside the body: a server from before this refuses a body with more in it.
+            let mut url = format!("{base}/sheet");
+            for (name, value) in [("base", on), ("undo", undo)] {
+                if let Some(value) = value {
+                    let mark = if url.contains('?') { '&' } else { '?' };
+                    url += &format!("{mark}{name}={}", query(value));
+                }
+            }
+            match api.post_slow_coded(&url, body, 15) {
+                Ok(item) => Ok(answered(base, item)),
+                Err(refusal) if refusal.status == 409 => Ok(Reply::Changed(refusal.said)),
+                Err(refusal) => Err(refusal.said),
+            }
         }
         Op::Image(path) | Op::ToChat { path, folder: false, .. } => api
             .bytes_limited(&file_route(path), UPLOAD_LIMIT as usize)
@@ -925,7 +959,7 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
         }
         match reply {
             Ok(Reply::Bytes(bytes)) => s.upload_held(scope, key, name, bytes),
-            Ok(Reply::Json(_) | Reply::Sheet(_)) => s.release_attachment(&scope, &key),
+            Ok(_) => s.release_attachment(&scope, &key),
             Err(error) => {
                 s.release_attachment(&scope, &key);
                 s.error = Some(error);
@@ -1101,6 +1135,26 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
                 space.shown = Some(item);
                 crate::view::popout::show(s, CARD);
             }
+        }
+        (Op::Keep { .. }, Ok(Reply::Json(item))) => {
+            space.remove_listing("mine");
+            space.recent = None;
+            super::content::close(s);
+            match (item["path"].as_str(), item["name"].as_str()) {
+                (Some(path), Some(name)) if plain(name) => {
+                    super::island_dock::show_space(s);
+                    s.space.trail = trail_of(s, parent(path));
+                    edit(s, path, name);
+                }
+                (Some(_), _) => {
+                    super::island_dock::show_space(s);
+                    go(s, &item);
+                }
+                _ => {}
+            }
+        }
+        (Op::Keep { .. }, Err(error)) => {
+            s.content_status = Some(genmubot_client_core::i18n::t_server(&error));
         }
         (Op::Upload { folder, cell, .. }, Ok(Reply::Json(item))) => {
             space.remove_listing(&folder);
@@ -1494,7 +1548,7 @@ fn shown_document(s: &State) -> Option<&str> {
     s.space
         .shown
         .as_ref()
-        .filter(|item| matches!(item["kind"].as_str(), Some("page" | "table")))
+        .filter(|item| matches!(item["kind"].as_str(), Some("page" | "table" | "text")))
         .and_then(|item| item["path"].as_str())
         .filter(|_| s.ready && s.backend_session.is_some())
         .filter(|_| card_open(s))
@@ -1785,6 +1839,11 @@ fn press(s: &mut State, item: &Value) {
             s.space.shown = Some(normalized);
         }
         "recent" => open_recent(s),
+        // The phone has no web view to read it in first.
+        _ if cfg!(any(target_os = "ios", target_os = "android")) && plain(path) => {
+            normalized["kind"] = "text".into();
+            s.space.shown = Some(normalized);
+        }
         // The phone has no web view: the file's name and size instead.
         _ if cfg!(any(target_os = "ios", target_os = "android")) || s.fixture => {
             s.space.shown = Some(normalized)
@@ -1802,6 +1861,39 @@ fn press(s: &mut State, item: &Value) {
     }
     if s.space.shown.as_ref().is_some_and(carded) {
         crate::view::popout::show(s, CARD);
+    }
+}
+
+/// Whether a file is code, settings or data someone may type into.
+fn plain(name: &str) -> bool {
+    genmubot_client_core::collab::plain(name)
+}
+
+/// Whether the file read at `path` is one to edit here, in a folder that takes changes.
+pub(crate) fn editable(s: &State, path: &str) -> bool {
+    plain(path) && matches!(s.space.listings.get(parent(path)), Some(Ok((_, true))))
+}
+
+/// The file at `path` opened to type into, over its preview.
+pub(crate) fn edit(s: &mut State, path: &str, name: &str) {
+    s.space.close_menus();
+    s.space.error = None;
+    s.space.shown = Some(serde_json::json!({"path": path, "name": name, "kind": "text"}));
+    crate::view::popout::show(s, CARD);
+}
+
+/// Whether a copy of a file this name has can be edited once it is in My files.
+pub(crate) fn keeps(name: &str) -> bool {
+    plain(name)
+        || genmubot_client_core::collab::Kind::of(name).is_some()
+        || genmubot_client_core::collab::sheet::kind_of(name).is_some()
+}
+
+/// Puts a copy of the file at `url` in My files and opens it to be edited.
+pub(crate) fn keep_copy(s: &mut State, url: String, name: String) {
+    s.content_status = None;
+    if let Some(action) = s.space.queue(Op::Keep { url, name }) {
+        s.dispatch(action);
     }
 }
 
@@ -2116,49 +2208,69 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
             back,
         ));
     }
-    header = header
-        // A title after a leading key keeps 4pt from it.
-        .child(
-            super::reader::title(s, k, "space-card-title", title(item)).ml(if versions {
-                4.0
-            } else {
-                0.0
-            }),
-        )
-        .children(
-            (!versions && can_talk_about(path))
-                .then(|| {
-                    page::reader_for(s, path).map(|(bot, bot_name)| {
-                        let about = path.to_owned();
-                        icon_button(
-                            "space-card-chat",
-                            genmubot_client_core::i18n::t("和 {0} 聊", &[&bot_name]),
-                            &super::panels::icons::BOT,
-                            28.0,
-                            k,
-                            move |s| {
-                                close_card(s);
-                                talk_about(s, &bot, &about);
-                            },
-                        )
-                    })
-                })
-                .flatten(),
-        )
-        .children(
-            ((matches!(kind, "page" | "table") || sheet::is_sheet(item))
-                && page::memory_scope(path).is_none())
-            .then(|| icon_button("space-history", tr("历史"), &HISTORY, 28.0, k, open_history)),
-        )
-        .child(super::full_key(s, k))
-        .child(icon_button(
-            "space-card-close",
-            tr("关闭面板"),
-            &icons::X,
+    // Back from typing to how the file reads.
+    let read = kind == "text" && cfg!(not(any(target_os = "ios", target_os = "android")));
+    if read {
+        let (path, name) = (path.to_owned(), title(item));
+        header = header.child(icon_button(
+            "space-card-read",
+            tr("返回"),
+            &icons::ARROW_LEFT,
             28.0,
             k,
-            close_card,
+            move |s| {
+                close_card(s);
+                super::content::open(
+                    s,
+                    crate::desktop::content::Request::SpaceFile {
+                        path: path.clone(),
+                        name: name.clone(),
+                    },
+                );
+            },
         ));
+    }
+    header =
+        header
+            // A title after a leading key keeps 4pt from it.
+            .child(
+                super::reader::title(s, k, "space-card-title", title(item))
+                    .ml(if versions || read { 4.0 } else { 0.0 }),
+            )
+            .children(
+                (!versions && can_talk_about(path))
+                    .then(|| {
+                        page::reader_for(s, path).map(|(bot, bot_name)| {
+                            let about = path.to_owned();
+                            icon_button(
+                                "space-card-chat",
+                                genmubot_client_core::i18n::t("和 {0} 聊", &[&bot_name]),
+                                &super::panels::icons::BOT,
+                                28.0,
+                                k,
+                                move |s| {
+                                    close_card(s);
+                                    talk_about(s, &bot, &about);
+                                },
+                            )
+                        })
+                    })
+                    .flatten(),
+            )
+            .children(
+                ((matches!(kind, "page" | "table" | "text") || sheet::is_sheet(item))
+                    && page::memory_scope(path).is_none())
+                .then(|| icon_button("space-history", tr("历史"), &HISTORY, 28.0, k, open_history)),
+            )
+            .child(super::full_key(s, k))
+            .child(icon_button(
+                "space-card-close",
+                tr("关闭面板"),
+                &icons::X,
+                28.0,
+                k,
+                close_card,
+            ));
     // The notes over the file keep the reading layout's sides; the file sets its own.
     let mut notes = notices(s, k, col().w_full().gap(12.0).px(super::reader::SIDE));
     if path.ends_with(".table")
@@ -2167,7 +2279,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         notes = notes.child(note);
     }
     let shown = match kind {
-        "page" => page::view(s, k, path),
+        "page" | "text" => page::view(s, k, path),
         "table" => grid::view(s, k, path),
         "image" => image(s, k, path),
         "history" => history(s, k, path),
@@ -2180,7 +2292,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     // A page keeps its own column (page::view); a table, a sheet or a picture runs the card's
     // width; the rest read in the column.
     let shown = shown.grow(1.0).min_h(0.0);
-    let shown = if kind == "page" {
+    let shown = if matches!(kind, "page" | "text") {
         shown
     } else if matches!(kind, "table" | "image") || sheet::is_sheet(item) {
         super::reader::bleed(shown)
@@ -3755,9 +3867,11 @@ fn trash(s: &State, k: &Kit) -> El {
                         lead,
                         item["name"].as_str().unwrap_or_default(),
                         k.c.text_base,
-                        Some(place_name(s, &path)),
+                        None,
                         Some(trailing),
                     )
+                    // Where it goes back to; beside the name it left the name no room.
+                    .help(place_name(s, &path))
                 })
                 .collect();
             super::grouped(k, rows)

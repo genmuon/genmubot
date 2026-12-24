@@ -3026,19 +3026,29 @@ fn devices(s: &State, k: &Kit) -> Option<El> {
     ))
 }
 
+/// The least the device or a note is squeezed to before the keys beside it go under.
+const BESIDE: f32 = 200.0;
+
 /// This Mac, short of a permission the others need to use it, with the way to give it.
 fn here_lacks(s: &State, k: &Kit) -> Option<El> {
     let found = s.screen.computers.as_ref()?["computers"].as_array()?;
     let me = found.iter().find(|c| here(s, c))?;
     let id = me["id"].as_str()?.to_owned();
     (crate::view::bot_details::lacks_permission(me) && me["online"] != false).then(|| {
-        row()
+        let line = row()
             .w_full()
+            .px(10.0)
+            .py(4.0)
             .gap(8.0)
             .center_y()
+            .justify_end()
+            .flex_wrap()
             .child(
                 crate::view::muted_selectable(tr("本设备还差系统权限，其他设备控制不了它"), k)
-                    .grow(1.0),
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .flex_basis(BESIDE)
+                    .min_w(0.0),
             )
             .child(small_action(
                 k,
@@ -3048,7 +3058,8 @@ fn here_lacks(s: &State, k: &Kit) -> Option<El> {
                 move |s| {
                     ask(s, Ask::Permissions(id.clone()));
                 },
-            ))
+            ));
+        crate::theme::card(k).child(line)
     })
 }
 
@@ -3096,7 +3107,12 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .items_start()
-        .child(devices(s, k).map_or_else(|| el().grow(1.0), |list| list.grow(1.0).min_w(0.0)));
+        .justify_end()
+        .flex_wrap()
+        .child(devices(s, k).map_or_else(
+            || el().grow(1.0),
+            |list| list.grow(1.0).flex_basis(BESIDE).min_w(0.0),
+        ));
     if crate::view::bot_details::lacks_permission(computer) && computer["online"] == true {
         let id = computer["id"].as_str().unwrap_or_default().to_owned();
         head = head.child(small_action(

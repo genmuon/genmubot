@@ -330,6 +330,7 @@ pub(super) fn proposal(s: &State, k: &Kit, width: f32) -> El {
         Some(i) => col().px(6.0).py(4.0).child(detail(k, s, plan, i)),
         None => flow::graph(s, k, plan, (width - 16.0).max(120.0)),
     };
+    let (heading, _) = rune::text::measure(title(plan), &[], font(k, 15.0, 600.0), None);
     theme::card(k)
         .radius(radius::XL)
         .max_w(width)
@@ -351,6 +352,7 @@ pub(super) fn proposal(s: &State, k: &Kit, width: f32) -> El {
                         .color(k.c.text_base)
                         .wrap_anywhere()
                         .grow(1.0)
+                        .flex_basis(heading.ceil() + 1.0)
                         .min_w(0.0),
                 )
                 .child(caption(k, count).self_center())
@@ -754,11 +756,16 @@ pub(super) fn content(
         .min_w(0.0)
         .gap(10.0)
         .pt(4.0)
-        .child(col().pl(left).pr(right).child(heading));
+        .child(
+            col()
+                .pl(left)
+                .pr(right)
+                .child(theme::card(k).px(12.0).py(8.0).child(heading)),
+        );
     if s.collaboration_ui.records {
         return page.child(history);
     }
-    let max_lane_h = (height - 172.0).max(180.0);
+    let max_lane_h = (height - 188.0).max(180.0);
     let mut body = col()
         .key("coord-content")
         .pl(left)

@@ -153,6 +153,15 @@ impl Accounts {
         }
     }
 
+    /// Whether an earlier run of the app left any account's work going. An update that installs
+    /// before the backends start would leave the app talking to an older one.
+    #[cfg(updates)]
+    pub fn left_working(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|account| genmubot_client_core::server::working_on(&account.profile))
+    }
+
     /// The folder of the account the window is on.
     pub fn profile(&self) -> &Path {
         &self.accounts[self.current].profile
@@ -182,18 +191,40 @@ impl Accounts {
     }
 
     /// Whether the window's account is the only one with a backend running. One signed out of
-    /// keeps its backend until the app quits but has nothing to run, so it does not count.
-    #[cfg(any(updates, test))]
+    /// keeps its backend until the app quits but has nothing to run, so it does not count, except
+    /// for one an earlier app left at work.
+    #[cfg(any(updates, target_os = "macos", target_os = "windows", test))]
     pub fn alone(&self) -> bool {
         self.accounts
             .iter()
             .enumerate()
             .filter(|(index, account)| {
-                account.backend.is_some()
-                    && (*index == self.current || name(&account.profile).is_some())
+                account.backend.as_ref().is_some_and(|backend| {
+                    *index == self.current
+                        || name(&account.profile).is_some()
+                        || backend.left_at_work()
+                })
             })
             .count()
             <= 1
+    }
+
+    /// Whether a backend an earlier app left still works for any account.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub fn left_at_work(&self) -> bool {
+        self.accounts
+            .iter()
+            .filter_map(|account| account.backend.as_ref())
+            .any(|backend| backend.left_at_work())
+    }
+
+    /// The window's account and the signed-in ones have a backend, and so does one signed out of
+    /// whose backend an earlier app left at work: else nothing here could stop that work.
+    fn wants_backend(&self, index: usize) -> bool {
+        let profile = &self.accounts[index].profile;
+        index == self.current
+            || name(profile).is_some()
+            || genmubot_client_core::server::working_on(profile)
     }
 
     /// Whether the worker the window last left its account with has ended.
@@ -287,10 +318,8 @@ impl Accounts {
     /// `hot` is a verified hot-updated backend and its build, for the ones not yet running.
     pub fn start(&mut self, hot: Option<(u32, PathBuf)>) -> Arc<Server> {
         for index in 0..self.accounts.len() {
-            let account = &mut self.accounts[index];
-            if account.backend.is_none()
-                && (index == self.current || name(&account.profile).is_some())
-            {
+            if self.accounts[index].backend.is_none() && self.wants_backend(index) {
+                let account = &mut self.accounts[index];
                 #[cfg(updates)]
                 {
                     account.build = hot.as_ref().map(|(build, _)| *build);
@@ -391,7 +420,7 @@ impl Accounts {
 }
 
 /// The app is closing. The workers the window left finish saving what they were handed, then
-/// every account's backend stops, so nothing of theirs is running when the process goes.
+/// every account's backend stops, or finishes the work it has under way first.
 impl Drop for Accounts {
     fn drop(&mut self) {
         for account in &mut self.accounts {
@@ -399,7 +428,7 @@ impl Drop for Accounts {
                 let _ = worker.join();
             }
             if let Some(backend) = account.backend.take() {
-                backend.quit();
+                backend.leave();
             }
         }
     }
@@ -666,6 +695,45 @@ mod tests {
             accounts.others(),
             Some(vec![(2, "b@example.test".into(), None)])
         );
+    }
+
+    #[test]
+    fn work_left_in_a_signed_out_account_is_found_and_can_be_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let mut accounts = open(&home);
+        accounts.named(Some("a@example.test"));
+        accounts.switch(AccountRequest::Add, || None).unwrap();
+        accounts.accounts[0].backend = None;
+        let first = accounts.accounts[0].profile.clone();
+        std::fs::rename(first.join(NAME), first.join(LEFT)).unwrap();
+        assert!(!accounts.wants_backend(0) && !accounts.left_at_work() && accounts.alone());
+
+        let data = first.join(".genmubot/data");
+        std::fs::create_dir_all(&data).unwrap();
+        let lock = std::fs::File::create(data.join("server.lock")).unwrap();
+        lock.lock().unwrap();
+        let left = r#"{"app":"another","port":4438,"launch":"left","pid":1}"#;
+        std::fs::write(data.join("desktop-left.json"), left).unwrap();
+        assert!(accounts.wants_backend(0));
+        // The program is not there: only the backend already running counts.
+        let start = |profile: &Path, port| {
+            let program = profile.join("no-such-program");
+            let log = profile.join("log");
+            Some(Arc::new(Server::start(
+                program,
+                port,
+                profile.into(),
+                log,
+                "none".into(),
+            )))
+        };
+        accounts.accounts[1].backend = start(&accounts.accounts[1].profile, 4439);
+        assert!(!accounts.left_at_work() && accounts.alone());
+        accounts.accounts[0].backend = start(&first, 4438);
+        assert!(accounts.left_at_work() && !accounts.alone());
+        drop(accounts);
+        drop(lock);
     }
 
     #[test]

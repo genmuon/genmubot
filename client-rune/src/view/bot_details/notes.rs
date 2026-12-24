@@ -19,15 +19,12 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         .iter()
         .map(|(title, part)| {
             let path = format!("bots/{id}/{part}");
-            line(title, k).child(
-                button(
-                    k,
-                    format!("bot-note-{part}-open"),
-                    tr("打开"),
-                    !s.ready,
-                    move |s| crate::view::space::reveal(s, &path),
-                )
-                .label(genmubot_client_core::i18n::t("打开 {0}", &[&tr(title)])),
+            crate::view::panels::open_row(
+                k,
+                format!("bot-note-{part}-open"),
+                title,
+                !s.ready,
+                move |s| crate::view::space::reveal(s, &path),
             )
         })
         .collect();

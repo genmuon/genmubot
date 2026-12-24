@@ -136,14 +136,14 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                         ))
                         .child(sign_in(s, k));
                     if b.relogin && s.mail.microsoft.is_none() {
-                        account = account.child(btn(
+                        account = account.child(row().w_full().justify_end().child(btn(
                             s,
                             "mail-relogin-cancel",
                             "取消",
                             blocked,
                             k,
                             cancel_relogin,
-                        ));
+                        )));
                     }
                     account
                 } else {
@@ -232,16 +232,16 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
     ));
     // Under the two fields it saves: the folder boxes and the switch below save themselves.
     let dirty = !mail_settings_changes(b).is_empty();
-    rows.push(btn(
+    rows.push(row().w_full().justify_end().child(btn(
         s,
         "mail-save-settings",
-        "保存邮箱设置",
+        "保存",
         blocked || !dirty,
         k,
         save_mail_settings,
-    ));
+    )));
     if !b.pop() {
-        let mut roles = row().gap(5.0).flex_wrap();
+        let mut roles = row().gap(5.0).flex_wrap().justify_end();
         // Only the roles that can become tabs: a box for any other would change nothing.
         for role in &TAB_ROLES[1..] {
             let role = role.to_string();
@@ -275,10 +275,13 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
             );
         }
         rows.push(
-            col()
+            row()
                 .w_full()
-                .gap(4.0)
-                .child(copy(tr("挂件里显示"), k))
+                .min_h(32.0)
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .child(crate::view::panels::general::label("挂件里显示", k).grow(1.0))
                 .child(roles),
         );
         rows.push(
@@ -300,6 +303,8 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
     rows.push(mailbox_grants(s, k, blocked));
     rows.push(
         row()
+            .w_full()
+            .pt(2.0)
             .gap(6.0)
             .flex_wrap()
             .child(btn(
@@ -367,16 +372,13 @@ pub(super) fn save_mail_settings(s: &mut State) {
 /// Who may use the mailbox: folded away, and open, a table with a switch for every Bot.
 pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
     let open = s.mail.grants_open;
-    let table = col()
-        .w_full()
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::lifted_fill(k))
-        .child(
-            crate::view::disclosure_head(k, "mail-grants", tr("允许哪些 Bot 使用这个邮箱"), open)
-                .on_press(s.action(|s: &mut State| {
-                    s.mail.grants_open = !s.mail.grants_open;
-                })),
-        );
+    let table = col().w_full().child(
+        crate::view::disclosure_head(k, "mail-grants", tr("允许哪些 Bot 使用这个邮箱"), open)
+            .px(0.0)
+            .on_press(s.action(|s: &mut State| {
+                s.mail.grants_open = !s.mail.grants_open;
+            })),
+    );
     if !open {
         return table;
     }
@@ -417,19 +419,9 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         .collect();
     table
         .children(allowed.is_none().then(|| {
-            el().px(10.0)
-                .py(8.0)
+            el().py(8.0)
                 .child(note(tr("请更新主服务器后查看和修改邮箱的 Bot 授权。"), k))
         }))
         .child(crate::theme::hairline(k))
-        .child(
-            col()
-                .w_full()
-                .fill(crate::theme::well_fill(k))
-                .child(crate::view::divided(k, rows).px(10.0)),
-        )
-        .child(el().px(10.0).py(8.0).child(note(
-            tr("授权不取消原有审批。Bot 发信、移动、删除仍按审批规则等待批准。"),
-            k,
-        )))
+        .child(crate::view::divided(k, rows).pl(10.0))
 }

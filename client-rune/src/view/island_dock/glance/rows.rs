@@ -357,16 +357,11 @@ fn card_row(
         connector_widget::app(kind),
     );
     let gh = app == "github";
-    let detail = if gh
-        && let (Some(repo), Some(num)) = (p["pull"]["repo"].as_str(), p["pull"]["number"].as_u64())
-    {
-        let st = p["notes"][0][0].as_str().unwrap_or("");
-        let sub = if st.is_empty() {
-            format!("{repo} #{num}")
-        } else {
-            format!("{repo} #{num}\u{2003}{st}")
-        };
-        source_card::summary(kind, title, &sub).meta
+    let detail = if gh && let Some(num) = p["pull"]["number"].as_u64() {
+        // Where it stands; the repository and the number are in its card.
+        p["notes"][0][0]
+            .as_nonempty_str()
+            .map_or_else(|| format!("#{num}"), str::to_owned)
     } else if !gh && !meta.is_empty() {
         meta.into()
     } else {

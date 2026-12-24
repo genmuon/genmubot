@@ -1076,7 +1076,7 @@ fn the_model_picker_previews_drag_beside_the_heading_then_commits_once() {
     fixtures::model_picker(&mut s);
     s.bots[0]["effort"] = Value::Null;
     s.actions.clear();
-    let mut rt = runtime(s, (360.0, 740.0));
+    let mut rt = runtime(s, (420.0, 740.0));
     let [x, y, w, h] = rect(&rt, "model-effort");
     let y = y + h * 0.5;
     let title = rect(&rt, "model-effort-title");

@@ -945,18 +945,24 @@ fn has_tools_menu(s: &State) -> bool {
 }
 
 fn status_line(k: &Kit, key: &str, words: String, failed: bool) -> El {
-    text(words)
+    let line = text(words)
         .key(key)
         .role(if failed { "alert" } else { "status" })
-        .px(16.0)
-        .pb(6.0)
         .font(font(k, 12.0, 400.0))
         .color(if failed {
             crate::theme::danger(k)
         } else {
             k.c.text_muted
         })
-        .wrap_anywhere()
+        .wrap_anywhere();
+    row().w_full().pb(6.0).child(
+        crate::theme::card(k)
+            .shrink()
+            .min_w(0.0)
+            .px(12.0)
+            .py(6.0)
+            .child(line),
+    )
 }
 
 fn banner_row(

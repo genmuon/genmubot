@@ -905,12 +905,6 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 .child(copy_btn)
                 .children(clear_btn),
         )
-        .child(
-            text(tr("把提示词发给旧 AI，再把回复粘贴到下面"))
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
         .child(textarea)
 }
 
@@ -1144,11 +1138,21 @@ pub(super) fn picker_toggle(s: &State, k: &Kit) -> El {
         }
     })
     .expanded(state.expanded);
-    if blocked {
+    let toggle = if blocked {
         toggle.disabled(true).opacity(0.45)
     } else {
         toggle
-    }
+    };
+    // On a phone without room beside Cancel and Create it has the line over them.
+    let natural = if super::island_dock::narrow(s) {
+        rune::text::measure(&label, &[], font(k, 13.0, 500.0), None)
+            .0
+            .ceil()
+            + 24.0
+    } else {
+        0.0
+    };
+    row().grow(1.0).flex_basis(natural).min_w(0.0).child(toggle)
 }
 
 /// What to bring along, once the toggle is open or something is picked.

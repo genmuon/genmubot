@@ -427,19 +427,7 @@ fn report<H: Host>(
                 .w_full()
                 .min_w(0.0)
                 .gap(6.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            super::general::label("额度", k)
-                                .role("heading")
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .children(computer),
-                )
+                .child(super::extras::heading_with(k, "额度", computer))
                 .children(if !quota_groups.is_empty() {
                     Some(bubble(limit_list(quota_groups, k, width), k))
                 } else {
@@ -1263,15 +1251,12 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
             .hover(crate::theme::hover_fill(k))
             .focus_halo(k, crate::theme::radius::SM)
             .child(
-                col()
+                row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        text(tr("今天"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_weak),
-                    )
+                    .gap(8.0)
+                    .center_y()
+                    .child(super::general::label("今天", k))
                     .child(
                         text(count)
                             .font(tnum(font(k, 15.0, 600.0)))
@@ -1516,8 +1501,7 @@ fn limit_list_with(
                         .w_full()
                         .gap(12.0)
                         .center_y()
-                        .child(heading.grow(1.0))
-                        .child(reset)
+                        .child(crate::view::titled_or_under(heading, reset))
                         .child(figure),
                 )
                 .child(bar)
@@ -1568,18 +1552,7 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     }
     let Some(report) = s.panel_cache.get(USAGE_STORAGE) else {
         if s.usage.storage_error.is_none() {
-            page = page.child(
-                row()
-                    .key("usage-storage-loading")
-                    .role("status")
-                    .label(tr("正在统计"))
-                    .w_full()
-                    .center()
-                    .gap(8.0)
-                    .py(16.0)
-                    .child(crate::view::parts::spinner(k, 16.0))
-                    .child(note("正在统计", k)),
-            );
+            page = page.child(crate::view::loading(k).key("usage-storage-loading"));
         }
         if s.team().is_none() && h.is_main() {
             page = page.child(storage_backup_for(
@@ -1604,12 +1577,17 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
         })
         .collect();
     let total: u64 = kinds.iter().map(|kind| kind.3).sum();
-    let mut summary = row().w_full().gap(12.0).justify_between().child(
-        text(size(total))
-            .key("usage-storage-total")
-            .font(tnum(font(k, 32.0, 600.0)))
-            .color(k.c.text_base),
-    );
+    let mut summary = row()
+        .w_full()
+        .gaps(0.0, 12.0)
+        .justify_between()
+        .flex_wrap()
+        .child(
+            text(size(total))
+                .key("usage-storage-total")
+                .font(tnum(font(k, 32.0, 600.0)))
+                .color(k.c.text_base),
+        );
     if let Some(free) = report["free"].as_u64() {
         summary = summary.child(
             text(t("磁盘还剩 {0}", &[&size(free)]))
@@ -1701,43 +1679,19 @@ fn storage_backup_for<H: Host>(h: &H, k: &Kit, mobile: bool) -> El {
 }
 
 fn storage_backup_link<H: Host>(k: &Kit) -> El {
-    bubble(
-        row()
-            .key("usage-storage-backup-link")
-            .w_full()
-            .padding(BUBBLE)
-            .gap(12.0)
-            .center_y()
-            .flex_wrap()
-            .child({
-                let said = t(
-                    "在「{0} › {1}」管理文件夹路径与本地备份。",
-                    &[&tr("设置"), &tr("存放位置")],
-                );
-                let words = text(said.clone())
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere();
-                let title = text(tr("本地数据备份与存放位置"))
-                    .font(font(k, 13.0, 500.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere();
-                crate::view::titled_with(k, title, &said, words).min_w(160.0)
-            })
-            .child(
-                crate::theme::Button::new(tr("前往设置"))
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .build(k)
-                    .key("usage-open-storage")
-                    .on_press(|h: &mut H| {
-                        h.on_main(|s| {
-                            super::open(s, super::storage::PAGE, None);
-                        });
-                    }),
-            ),
-        k,
-    )
+    crate::theme::card(k)
+        .key("usage-storage-backup-link")
+        .child(super::open_row(
+            k,
+            "usage-open-storage",
+            "本地数据备份与存放位置",
+            false,
+            |h: &mut H| {
+                h.on_main(|s| {
+                    super::open(s, super::storage::PAGE, None);
+                });
+            },
+        ))
 }
 
 // Allow the pointer to cross the gap between the shortcut and its card in either direction.

@@ -1159,7 +1159,9 @@ fn a_windows_installer_failure_keeps_its_reason_until_a_new_version_runs() {
     old.complete_check(Err("offline".into()));
     assert_eq!(
         old.phase(),
-        Phase::KeptPrevious("请先在托盘里退出 Genmubot，再重试。".into())
+        Phase::KeptPrevious(
+            "Genmubot 还没完全停下。请打开它，从托盘停止任务并退出，再重试。".into()
+        )
     );
     let new = Updater::open(profile.path(), 4438, "0.7.2", || {});
     new.complete_check(Err("offline".into()));
