@@ -220,13 +220,14 @@ fn repack_parked(
     };
     let mut moved = false;
     let mut slots = if restoring {
-        let mut init = Vec::new();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        init.extend(crate::desktop::edge::occupied());
-        init
+        Vec::new()
     } else {
         occupied(s, "")
     };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if restoring {
+        slots.extend(crate::desktop::edge::occupied());
+    }
     for id in ids {
         let ok = !restoring || allowed(s, &id);
         let (side, frame, host) = {

@@ -160,6 +160,8 @@ fn source_fingerprint(s: &State, id: &str, limit: usize) -> Option<u64> {
         s.island_dock.layouts_revision,
         pane,
         std::mem::discriminant(&dest),
+        // Rows show a time for today and a date for other days.
+        chrono::Local::now().date_naive(),
     )
         .hash(&mut h);
     match &dest {
@@ -216,7 +218,8 @@ fn source_fingerprint(s: &State, id: &str, limit: usize) -> Option<u64> {
                 folder,
                 std::mem::discriminant(&f),
                 b.needs_refresh,
-                &sc.address,
+                // A row opens its letter only within the scope it was built for.
+                (&sc.address, sc.revision, &sc.login_id),
                 page.list.len(),
             )
                 .hash(&mut h);
@@ -248,12 +251,11 @@ fn source_fingerprint(s: &State, id: &str, limit: usize) -> Option<u64> {
         let slot = usize::from(connector_widget::team(kind));
         (
             std::mem::discriminant(&s.connector_widgets.pr_filter[slot]),
+            s.connector_widgets.pr_query[slot].text.trim(),
             &s.repositories.chosen,
             s.repositories.pr_count,
         )
             .hash(&mut h);
-    } else if app == "calendar" {
-        chrono::Local::now().date_naive().hash(&mut h);
     }
     Some(h.finish())
 }
@@ -470,7 +472,10 @@ fn collect_reply_rows(ctx: (&str, &str, &Value, bool, usize), node: &Value, out:
         }
         Some("pairs") => {
             for item in p.list("items") {
-                pair(out, reply_val(&item[0]), reply_val(&item[1]));
+                let name = reply_val(&item[0]);
+                if !name.is_empty() {
+                    pair(out, name, reply_val(&item[1]));
+                }
             }
         }
         Some("stat") => pair(out, reply_val(&p["label"]), reply_val(&p["value"])),

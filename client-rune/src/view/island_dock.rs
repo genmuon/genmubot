@@ -121,7 +121,7 @@ pub(crate) struct DockState {
     restore_pending: bool,
     expand_pending: Option<String>,
     placement_due: Option<std::time::Instant>,
-    calendar_due: Option<std::time::Instant>,
+    calendar_due: Option<std::time::SystemTime>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
     space: Cell<Space>,
@@ -156,7 +156,7 @@ struct DockCaches {
     github: HashMap<String, (u64, String, GithubAttention)>,
     calendar: HashMap<String, (Option<u64>, Vec<CachedMeeting>)>,
     calendar_wakes: bool,
-    measure: HashMap<(String, u32, u32), f32>,
+    measure: HashMap<(String, u32, u32, String), f32>,
     usage: Option<(u64, UsageSummary)>,
 }
 
@@ -194,6 +194,8 @@ pub(super) fn measure_width(s: &State, text: &str, style: rune::TextStyle) -> f3
         text.to_owned(),
         style.size.to_bits(),
         style.weight.to_bits(),
+        // The interface language picks the font.
+        s.language.clone(),
     );
     if let Some(&width) = s.island_dock.caches.borrow().measure.get(&key) {
         return width;
@@ -3735,7 +3737,7 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
                 Menu::Ask => ("widget-ask", [360., 220.]),
-                Menu::Rename => ("widget-rename", [360., 150.]),
+                Menu::Rename => ("widget-rename", [360., 180.]),
                 Menu::Delete if unpins => ("widget-unpin", UNPIN_SIZE),
                 Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
             }

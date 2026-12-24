@@ -306,7 +306,8 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
     if s.island_dock.carry.is_some() || s.island_dock.windows.is_empty() {
         return false;
     }
-    let (now, utc) = (Instant::now(), chrono::Utc::now());
+    // Meetings start by the wall clock, which keeps going while the computer sleeps.
+    let (now, utc) = (std::time::SystemTime::now(), chrono::Utc::now());
     let (mut cals, mut active) = (Vec::new(), Vec::new());
     let mut rev_changed = false;
     for (id, w) in &s.island_dock.windows {
@@ -369,7 +370,7 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
         }
         let (due_at, wakes) = match wait {
             Some(w) => {
-                tx.wake_after(w);
+                tx.wake_at_wall_time(now + w);
                 (now + w, true)
             }
             None => (now + Duration::from_secs(3600), false),
@@ -379,7 +380,7 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
     } else if s.island_dock.caches.borrow().calendar_wakes
         && let Some(at) = s.island_dock.calendar_due
     {
-        tx.wake_after(at.saturating_duration_since(now));
+        tx.wake_at_wall_time(at);
     }
     let changed = !changes.is_empty();
     for (id, live) in changes {
@@ -1244,7 +1245,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .then(|| bookmark_initials(&glance::all(s)).remove(id))
         .flatten();
     let (mark, cue) = desktop_mark(s, k, &item, 22.0, initial);
-    let mut face = row()
+    let face = row()
         .key("widget-face")
         .role("button")
         .label(label.clone())
@@ -1278,9 +1279,11 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         })
         .on_secondary_press(|s: &mut State, _, tx: &mut Tx| dock_current(s, tx));
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if id == USAGE {
-        face = super::usage_scroll(face);
-    }
+    let face = if id == USAGE {
+        super::usage_scroll(face)
+    } else {
+        face
+    };
     let face = if snapped(s, id).is_some() {
         super::edge_peek::bind(face, id)
     } else if folded {

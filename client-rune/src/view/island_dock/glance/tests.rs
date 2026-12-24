@@ -2885,6 +2885,29 @@ fn previewing_mail_keeps_the_unrelated_mailbox_and_never_requests_a_message_body
 }
 
 #[test]
+fn kept_mail_rows_follow_the_mailbox_when_its_view_changes() {
+    let mut s = bench();
+    links::add(
+        &mut s,
+        Destination::Mail {
+            pane: MAIL.into(),
+            folder: s.mail.boxes[MAIL].folder.clone(),
+            filter: Filter::Unread,
+        },
+    );
+    let id = s.island_dock.glance.saved.links[0].id.clone();
+    let usable = |s: &State| {
+        let rows = rows::cached(s, &id, 3);
+        assert!(!rows.is_empty());
+        rows.iter().all(|r| r.item.as_ref().unwrap().available(s))
+    };
+    assert!(usable(&s));
+    // The same letters after another folder, filter or search was opened and closed.
+    s.mail.boxes.get_mut(MAIL).unwrap().revision += 1;
+    assert!(usable(&s));
+}
+
+#[test]
 fn a_mail_bookmark_refreshes_the_saved_view_once_even_before_the_first_status() {
     use crate::mail_operations::MailAction;
     let mut s = bench();
