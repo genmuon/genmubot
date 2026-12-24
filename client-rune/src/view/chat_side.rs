@@ -192,11 +192,6 @@ fn shown_tab(s: &State) -> crate::model::ChatSideTab {
     }
 }
 
-/// The panel would open on `tab`, whether or not another one was chosen that this chat lacks.
-pub(super) fn in_sight(s: &State, tab: crate::model::ChatSideTab) -> bool {
-    !s.chat_side && shown_tab(s) == tab
-}
-
 pub(super) fn shows(s: &State, tab: crate::model::ChatSideTab) -> bool {
     s.chat_side && shown_tab(s) == tab
 }

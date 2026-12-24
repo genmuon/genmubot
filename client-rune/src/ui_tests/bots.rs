@@ -2885,8 +2885,6 @@ fn the_sidebar_shows_its_tab_again_after_a_visit_to_a_chat_without_it() {
         assert!(rt.has(body), "{tab}");
         visit(&mut rt, "room");
         assert!(rt.has("chat-side-body") && rt.no(body), "{tab} in the room");
-        rt.clicks(&["chat-side-toggle", "chat-side-toggle"]);
-        assert!(rt.has("chat-side-body") && rt.no(body), "{tab} reopened");
         visit(&mut rt, "alpha");
         assert!(rt.has(body), "{tab} after the room");
     }
@@ -3181,4 +3179,31 @@ fn bubble_changes_strip_sums_up_the_turn_and_the_code_tab_undoes_it() {
             .iter()
             .any(|e| e.path.contains("bubble-changes-t1/") && e.text == Some(tr("已撤回")))
     );
+}
+
+/// Overview stands in for a tab the chat does not have yet, and makes way once it does. Asked for
+/// by its own key, it stays. Space presses the keys as a click does.
+#[test]
+fn overview_stays_once_its_own_key_is_pressed() {
+    for asked in [false, true] {
+        let mut rt = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+        rt.tap_key(conversation::CONTEXT_MENU);
+        let path = dev_context_path(rt.state.selected.as_deref().unwrap(), None);
+        let figures = rt.state.panel_cache[&path].clone();
+        rt.upd(|s| {
+            s.panel_cache.remove(&path);
+        });
+        settle_rt(&mut rt);
+        assert!(rt.has("chat-side-body") && rt.no("chat-side-context"));
+        if asked {
+            rt.tap_key("chat-side-toggle");
+            assert!(!rt.state.chat_side);
+            key_press(&mut rt, Key::Text(" ".into()));
+            assert!(rt.state.chat_side);
+        }
+        rt.upd(|s| s.put(path.clone(), figures));
+        settle_rt(&mut rt);
+        assert_eq!(rt.has("chat-side-body"), asked);
+        assert_eq!(rt.has("chat-side-context"), !asked);
+    }
 }

@@ -319,6 +319,7 @@ fn chat_tools(
     }
     if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
+        let open = s.panel.as_deref() == Some(MORE_MENU);
         keys.push(
             super::icon_key::keeps_typing(
                 strip_key(
@@ -331,7 +332,12 @@ fn chat_tools(
                 ),
                 super::quota::PHONE,
             )
-            .expanded(s.panel.as_deref() == Some(MORE_MENU))
+            .expanded(open)
+            .fill(if open {
+                crate::theme::hover_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
             .on_press(|s: &mut State| open_panel(s, MORE_MENU, None)),
         );
     }
@@ -499,8 +505,6 @@ fn side_keys(
             .on_press(move |s: &mut State| {
                 if super::chat_side::shows(s, tab) {
                     super::chat_side::close(s);
-                } else if super::chat_side::in_sight(s, tab) {
-                    super::chat_side::open(s);
                 } else {
                     super::chat_side::open_tab(s, tab);
                 }
@@ -533,7 +537,7 @@ fn side_keys(
                     None => strip_glyph(k, &icons::PANEL_RIGHT, open),
                 };
                 let value = format!("{context}, {}", team_label(&title, hint.is_some()));
-                let label = tr("这段对话");
+                let label = tr("概览");
                 let key = strip_key(k, "chat-side-toggle", label.clone(), 28.0, open, glyph)
                     .a11y_value(value.clone());
                 let key = if open {

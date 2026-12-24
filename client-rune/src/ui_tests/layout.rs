@@ -2338,7 +2338,7 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     };
     assert_eq!(
         tab(&rt, "chat-side-toggle"),
-        ("button", Some(true), tr("这段对话"), String::new())
+        ("button", Some(true), tr("概览"), String::new())
     );
     assert_eq!(
         tab(&rt, "chat-side-tab-changes"),
