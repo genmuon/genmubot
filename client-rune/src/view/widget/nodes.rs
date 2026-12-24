@@ -70,6 +70,17 @@ impl<'a> Cx<'a> {
     fn is_reply(&self) -> bool {
         self.reply.is_some()
     }
+    /// What a group of parts stands on: a card, or a tinted block when a bubble is around it.
+    fn block(&self) -> El {
+        if self.in_bubble() {
+            T::inset(self.k)
+        } else {
+            T::card(self.k)
+        }
+    }
+    fn in_bubble(&self) -> bool {
+        self.is_reply() && !self.pane
+    }
     fn with_room(&self, room: f32) -> Self {
         Self { room, ..*self }
     }
@@ -248,7 +259,7 @@ pub(super) fn answer(
         } else if field_row(node) {
             let mut rows = Vec::new();
             push_fields(&mut rows, cx, node, &root);
-            let list = panels::list(k, rows);
+            let list = panels::list_rows(k, cx.block(), rows);
             if matches!(kind, "pairs" | "rows" | "spread") {
                 list.key(format!("widget-{kind}-{root}"))
             } else {
@@ -618,23 +629,27 @@ fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: [f32; 2]
     })
 }
 
-fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
-    intersperse(T::card(k).w_full().children(head), lines, || T::hairline(k))
+fn frame(cx: &Cx, head: Option<El>, lines: Vec<El>) -> El {
+    intersperse(cx.block().children(head), lines, || T::hairline(cx.k))
 }
 
-fn band(k: &Kit) -> El {
+fn band(cx: &Cx) -> El {
     row()
         .w_full()
         .px(SIDE)
         .py(8.0)
         .corners([R::MD, R::MD, 0.0, 0.0])
-        .fill(T::well_fill(k))
+        .fill(if cx.in_bubble() {
+            T::inset_fill(cx.k)
+        } else {
+            T::well_fill(cx.k)
+        })
 }
 
 fn board(cx: &Cx, node: &Value) -> Option<El> {
     let list = |(name, items): &Group| {
         let inset = cx.with_room((cx.room - 2.0 * SIDE).max(0.0));
-        let head = name.map(|n| band(cx.k).child(group_name(cx.k, n).role("heading")));
+        let head = name.map(|n| band(cx).child(group_name(cx.k, n).role("heading")));
         let lines = glance(cx, items, SIDE).map_or_else(
             || {
                 pair_lines(&inset, items)
@@ -644,7 +659,7 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
             },
             |f| vec![f],
         );
-        frame(cx.k, head, lines)
+        frame(cx, head, lines)
     };
     if compared(node) {
         let groups = pair_groups(node.list("c"))?;
@@ -653,7 +668,7 @@ fn board(cx: &Cx, node: &Value) -> Option<El> {
         }));
     }
     if let Some(figs) = stat_pairs(node) {
-        return glance(cx, &figs, SIDE).map(|f| frame(cx.k, None, vec![f]));
+        return glance(cx, &figs, SIDE).map(|f| frame(cx, None, vec![f]));
     }
     let group = named_pairs(node)?;
     (!group.1.is_empty()).then(|| list(&group))
@@ -826,7 +841,7 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
             .map(|(n, _)| group_name(k, n.unwrap_or_default()).w(cell).align(a));
         ruled(
             k,
-            band(k),
+            band(cx),
             (!over).then(|| el().w(names)).into_iter().chain(heads),
             [8.0; 2],
         )
@@ -895,7 +910,7 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
             }
         })
         .collect();
-    Some(frame(k, head, built))
+    Some(frame(cx, head, built))
 }
 
 fn pair_lines(cx: &Cx, items: &[Value]) -> Vec<El> {
@@ -1024,7 +1039,7 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 let list = if nested {
                     panels::list_rows(cx.k, col().self_stretch().mr(-10.0), rows)
                 } else {
-                    panels::list(cx.k, rows)
+                    panels::list_rows(cx.k, cx.block(), rows)
                 };
                 items.push(list.key(format!("reply-fields-{path}-{i}")));
             }
@@ -1153,7 +1168,11 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                 true,
                 |_, _, _, e| (e, Vec::new()),
             );
-            crate::view::diff::wrap_card(k, diff, true)
+            if cx.in_bubble() {
+                cx.block().clip_rounded(R::MD).min_w(0.0).child(diff)
+            } else {
+                crate::view::diff::wrap_card(k, diff, true)
+            }
         }
         "text" => words(cx, node),
         "rows" => rows_part(cx, node, path, &key),
@@ -1330,17 +1349,23 @@ fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
     } else {
         fit.clamp(1, 2)
     };
-    el().w_full()
-        .gaps(3.0, GAP)
-        .equal_columns(cols)
-        .children(items.iter().enumerate().map(|(i, item)| {
-            status_line(
-                k,
-                str_of(item, "value").unwrap_or_default(),
-                str_of(item, "tone"),
-            )
-            .key(format!("widget-badge-{}", child_path(path, i, item)))
-        }))
+    let line =
+        el().w_full()
+            .gaps(3.0, GAP)
+            .equal_columns(cols)
+            .children(items.iter().enumerate().map(|(i, item)| {
+                status_line(
+                    k,
+                    str_of(item, "value").unwrap_or_default(),
+                    str_of(item, "tone"),
+                )
+                .key(format!("widget-badge-{}", child_path(path, i, item)))
+            }));
+    if cx.in_bubble() {
+        cx.block().px(10.0).py(8.0).child(line)
+    } else {
+        line
+    }
 }
 
 fn status(cx: &Cx, node: &Value, field: &str) -> El {
@@ -2491,6 +2516,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         if multiline {
             well = well.px(10.0);
         }
+        if cx.in_bubble() && !edit.focused {
+            // Paper on the tint: a grey well would look soiled on it.
+            well = well.fill(T::raised_fill(cx.k).alpha(1.0));
+        }
         captioned(cx, str_of(node, "label"), well, 128.0)
     } else {
         built.w_full()
@@ -3510,7 +3539,7 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         edit_key(cx, key),
     );
     // A reply's drawing fills the bubble, but not the whole screen with it.
-    let drawn = cx.room.min(DRAWN * width / height);
+    let drawn = (cx.room - 20.0).max(40.0).min(DRAWN * width / height);
     let scale = cx.s.widgets.cards.get(&mkey).copied().map_or(
         cx.s.widgets
             .live
@@ -3583,7 +3612,7 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
     }
     if cx.is_reply() {
         let e = e.max_w(drawn).label(prop_str(node, "label"));
-        return row().w_full().justify_center().child(e);
+        return cx.block().padding(10.0).items_center().child(e);
     }
     e = e.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
         if s.widgets

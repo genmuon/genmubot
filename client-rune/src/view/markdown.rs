@@ -966,6 +966,12 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
     } else {
         k.c.text_base.alpha(0.05)
     };
+    // A page's table stands on the page; a message's, inside its bubble.
+    let (slab, head) = if doc {
+        (crate::theme::face_fill(k), crate::theme::well_fill(k))
+    } else {
+        (crate::theme::inset_fill(k), crate::theme::inset_fill(k))
+    };
     let mono = super::code_block::mono(k);
     let ((h1, l1, w1), (h2, l2, w2), (h3, l3, w3), lh) = if doc {
         let [h1, h2, h3] = PAGE_HEADINGS;
@@ -990,10 +996,10 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         } else {
             k.c.text_accent.alpha(0.38)
         })
-        // DataTable text tables: one raised slab, a well-filled caption header in ink-3 at
+        // DataTable text tables: one slab, a caption header in ink-3 at
         // 500, separator rules between rows and columns, 10pt cells.
-        .table_frame(crate::theme::face_fill(k), crate::theme::separator(k), 0.0)
-        .table_header_fill(crate::theme::well_fill(k))
+        .table_frame(slab, crate::theme::separator(k), 0.0)
+        .table_header_fill(head)
         .table_header_text(k.c.text_faint)
         .table_header_weight(500.0)
         .table_rules(crate::theme::separator(k))

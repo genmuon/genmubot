@@ -192,6 +192,11 @@ pub fn list(k: &Kit, rows: Vec<El>) -> El {
     list_rows(k, crate::theme::card(k), rows)
 }
 
+/// The same rows inside a bubble or a card.
+pub(in crate::view) fn inset_list(k: &Kit, rows: Vec<El>) -> El {
+    list_rows(k, crate::theme::inset(k), rows)
+}
+
 pub(in crate::view) fn list_rows(k: &Kit, mut card: El, rows: Vec<El>) -> El {
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {

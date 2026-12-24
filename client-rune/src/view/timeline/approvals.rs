@@ -164,7 +164,7 @@ fn facts(rows: Vec<(usize, String, String)>, k: &Kit) -> El {
         .into_iter()
         .map(|(depth, name, said)| fact(k, depth, name, said))
         .collect();
-    let list = panels::list(k, lines)
+    let list = panels::inset_list(k, lines)
         .key("approval-payload")
         .w_full()
         .min_w(0.)
@@ -551,7 +551,7 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         .key("approval-editor")
         .focus_return(format!("edit-{id}"))
         .children((!shown.is_empty()).then(|| facts(shown, k)))
-        .children((!fields.is_empty()).then(|| panels::list(k, fields)))
+        .children((!fields.is_empty()).then(|| panels::inset_list(k, fields)))
 }
 
 /// Declarative approval detail row shared across all connector renderers.
@@ -577,7 +577,7 @@ fn render_detail_lines(k: &Kit, lines: impl IntoIterator<Item = DetailLine>) -> 
             continue;
         }
         if !fields.is_empty() {
-            out.push(panels::list(k, std::mem::take(&mut fields)));
+            out.push(panels::inset_list(k, std::mem::take(&mut fields)));
         }
         let el = if line.danger {
             super::super::notice::danger(k, line.text)
@@ -593,7 +593,7 @@ fn render_detail_lines(k: &Kit, lines: impl IntoIterator<Item = DetailLine>) -> 
         out.push(line.key.map_or(el.clone(), |key| el.key(key)));
     }
     if !fields.is_empty() {
-        out.push(panels::list(k, fields));
+        out.push(panels::inset_list(k, fields));
     }
     out
 }

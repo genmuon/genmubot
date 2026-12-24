@@ -497,6 +497,8 @@ impl CodeBlock {
         let clay = crate::theme::is_clay(k);
         let well = if clay {
             crate::theme::well_fill(k)
+        } else if self.sunken {
+            crate::theme::inset_fill(k)
         } else {
             k.c.text_base.alpha(0.05)
         };
