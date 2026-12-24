@@ -298,6 +298,24 @@ pub async fn recent_cards(
     Ok(Json(json!({ "cards": cards })))
 }
 
+/// The final text of the message that the `message_start` frame `start` began, once it is saved.
+fn streamed_text(c: &Connection, start: i64) -> rusqlite::Result<Option<execution::OutputText>> {
+    let mut finals = c.prepare_cached(
+        "SELECT f.data FROM events s CROSS JOIN events f INDEXED BY events_task_cursor
+         ON f.task_id=s.task_id AND f.id>s.id AND f.kind='output'
+         WHERE s.id=?1 AND json_extract(s.data,'$.event.message.id') IN
+             (json_extract(f.data,'$.message.id'),json_extract(f.data,'$.item.id'))
+         ORDER BY f.id DESC",
+    )?;
+    let mut rows = finals.query([start])?;
+    while let Some(row) = rows.next()? {
+        if let Some(text) = execution::extract_output_text(row.get_ref(0)?.as_str()?) {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn add(
     State(a): State<App>,
     Path(bot): Path<String>,
@@ -312,14 +330,15 @@ pub async fn add(
         let c = a.db.lock().unwrap();
         let _ = super::bot(&a, &c, &bot)?;
         let entry_sql = format!(
-            "SELECT ce.kind, ce.content, bm.payload, e.kind, e.data, {}
+            "SELECT ce.kind, ce.content, bm.payload, e.kind, e.data, {}, e.id
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id = ce.task_id
              LEFT JOIN events e ON e.id = ce.event_id
              WHERE ce.id = ?1 AND ce.bot_id = ?2
                AND {}
                AND (e.kind IS NOT 'output'
-                    OR (json_extract(e.data, '$.type') IS NOT 'stream_event'
+                    OR ((json_extract(e.data, '$.type') IS NOT 'stream_event'
+                         OR json_extract(e.data, '$.event.type') = 'message_start')
                         AND (json_extract(e.data, '$.type') IS NOT 'system'
                              OR json_extract(e.data, '$.subtype') IS NOT 'thinking_tokens')))",
             threads::entry_shown("ce.task_id", "ce.bot_id"),
@@ -332,6 +351,7 @@ pub async fn add(
             event_kind: Option<String>,
             event_data: Option<String>,
             thread: String,
+            event: Option<i64>,
         }
         let found: Option<EntryRow> = c
             .query_row(&entry_sql, params![body.entry_id, bot], |r| {
@@ -342,6 +362,7 @@ pub async fn add(
                     event_kind: r.get(3)?,
                     event_data: r.get(4)?,
                     thread: r.get(5)?,
+                    event: r.get(6)?,
                 })
             })
             .optional()?;
@@ -352,6 +373,7 @@ pub async fn add(
             event_kind,
             event_data,
             thread,
+            event,
         }) = found
         else {
             return Err(unknown("找不到这条消息"));
@@ -363,11 +385,17 @@ pub async fn add(
                 execution::user_message_text(payload.as_deref(), content),
             )
         } else if kind == "task_event" && event_kind.as_deref() == Some("output") {
-            let Some(spoken) = event_data
+            let spoken = match event_data
                 .as_deref()
                 .and_then(execution::extract_output_text)
-                .map(execution::OutputText::into_text)
-            else {
+            {
+                Some(spoken) => Some(spoken),
+                None => event
+                    .map(|start| streamed_text(&c, start))
+                    .transpose()?
+                    .flatten(),
+            };
+            let Some(spoken) = spoken.map(execution::OutputText::into_text) else {
                 return Err(unknown("找不到这条消息"));
             };
             ("bot", spoken)

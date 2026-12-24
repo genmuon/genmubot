@@ -210,7 +210,8 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
         .iter()
         .position(|message| has_entry(message, entry_id))
         .map(|index| (index, entry_id));
-    // Presentation can coalesce a spoken stream event into the final message of its turn.
+    // Presentation can coalesce a spoken stream event into the final message of its turn, and
+    // shows a streamed reply under the frame that began it, which comes before the hit.
     let row = row.or_else(|| {
         let entry = entries
             .iter()
@@ -234,7 +235,7 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
                     .chain(message["id"].as_i64())
                     .map(move |id| (index, id))
             })
-            .min_by_key(|(_, id)| id.abs_diff(entry_id))
+            .min_by_key(|(_, id)| (*id > entry_id, id.abs_diff(entry_id)))
     });
     if let Some((index, entry)) = row {
         let card = location.card;
@@ -1250,6 +1251,59 @@ mod tests {
                 now.fill, *fill,
                 "card jump must not wash the enclosing message bubble"
             );
+        }
+    }
+
+    #[test]
+    fn a_hit_in_a_streamed_reply_lands_on_the_message_that_holds_it() {
+        let output = |id: i64, data: Value| {
+            json!({"id": id, "task_id": "t", "kind": "task_event",
+                "event": {"kind": "output", "data": data}})
+        };
+        let start = |id, message: &str| {
+            output(
+                id,
+                json!({"type": "stream_event",
+                    "event": {"type": "message_start", "message": {"id": message}}}),
+            )
+        };
+        let reply = |id, message: &str, text: &str| {
+            output(
+                id,
+                json!({"type": "assistant", "message": {"id": message,
+                    "content": [{"type": "text", "text": text}]}}),
+            )
+        };
+        let entries = json!([
+            {"id": 1, "task_id": "t", "kind": "user_message", "content": "Run check"},
+            start(2, "first"),
+            reply(6, "first", "Checking the build logs first."),
+            start(7, "second"),
+            reply(9, "second", "Build succeeded cleanly."),
+        ]);
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        let mut tx = Tx::default();
+        let view = state.chat_view;
+        apply(
+            &mut state,
+            Event::ChatPrepared {
+                view,
+                bot: "alpha".into(),
+                thread: None,
+                prepared: prepared_fixture(json!({"entries": entries.clone()})),
+            },
+            &mut tx,
+        );
+        for (hit, shown) in [(6, 2), (9, 7)] {
+            state.search.location = Some(crate::model::SearchLocation {
+                scope: state.composition_scope().unwrap(),
+                entry_id: hit,
+                assistant: true,
+                card: None,
+            });
+            assert!(after_chat(&mut state, entries.as_array().unwrap(), &mut tx));
+            assert_eq!(state.search.highlight.as_ref().unwrap().0, shown);
         }
     }
 

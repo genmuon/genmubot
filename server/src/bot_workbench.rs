@@ -77,13 +77,15 @@ fn deltas(one: bool) -> String {
              WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
          ) f ON f.task_id=e.task_id
          WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
-         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
+         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
+         AND json_extract(e.data,'$.event.type') IS NOT 'message_start'"
     )
 }
 /// A completed run's reply is in its final messages, so the deltas that streamed it are only
 /// weight: thousands of rows per run for every later page load. A stopped run and the
 /// attempts before a fallback keep them, because they may contain the only copy of that
-/// model's last words. `task` is the run just finished, found by
+/// model's last words. Each message keeps its first frame: clients show the reply under that
+/// entry, so marks and bookmarks point at it. `task` is the run just finished, found by
 /// its own events; without one, the last week's runs, for a trim that failed or never came
 /// (the server stopped right after a run) — never all of history again at every start.
 pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {

@@ -2501,8 +2501,61 @@ fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
         [
             ("message_start".into(), None),
             ("content_block_start".into(), Some("started first".into())),
+            ("message_start".into(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn marks_on_a_streamed_reply_outlive_its_frames() {
+    let (a, _d) = fixture();
+    let task = saved_task(&a, &mut a.db(), "one", "p", "running");
+    let output = |data: Value| {
+        event(&a.db(), &task, "output", data).unwrap();
+        a.db()
+            .query_row("SELECT max(id) FROM bot_chat_entries", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let assistant =
+        |block: Value| json!({"type":"assistant","message":{"id":"m","content":[block]}});
+    // Clients keep showing the reply under the frame that began it.
+    let shown = output(
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}),
+    );
+    let delta = output(json!({"type":"stream_event","event":{"type":"content_block_delta"}}));
+    let headers = axum::http::HeaderMap::new;
+    let bookmark = |entry_id| {
+        bookmarks::add(
+            State(a.clone()),
+            Path("b".into()),
+            headers(),
+            Json(bookmarks::BookmarkRequest { entry_id }),
+        )
+    };
+    let mark = json!({"entry":shown,"emoji":"👍","text":"Final words"});
+    let _ = crate::reactions::set(
+        State(a.clone()),
+        Path("b".into()),
+        headers(),
+        Json(serde_json::from_value(mark).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bookmark(shown).await.unwrap_err().0, StatusCode::NOT_FOUND);
+
+    output(assistant(json!({"type":"text","text":"Final words"})));
+    output(assistant(json!({"type":"tool_use","name":"Read"})));
+    crate::finish_task(&a, &a.db(), &task, Ok(())).unwrap();
+    drop_deltas(&a.db(), Some(&task)).unwrap();
+    let saved = bookmark(shown).await.unwrap();
+    assert_eq!(saved["preview"], "Final words");
+    assert_eq!(bookmark(delta).await.unwrap_err().0, StatusCode::NOT_FOUND);
+    let next = saved_task(&a, &mut a.db(), "two", "p", "queued");
+    assert!(crate::reactions::note(&a.db(), "b", &next)
+        .unwrap()
+        .contains("👍"));
 }
 
 #[tokio::test]
