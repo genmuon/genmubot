@@ -2,8 +2,7 @@
 //! globals. The desktop and the server share it; the website's demo evals the same prelude in a
 //! Web Worker. Every call crosses as JSON through `__host`, so all hosts see the same rules.
 use rquickjs::{
-    context::{intrinsic, EvalOptions},
-    Context, Ctx, Function, Module, Persistent, Runtime, WriteOptions,
+    context::EvalOptions, Context, Ctx, Function, Module, Persistent, Runtime, WriteOptions,
 };
 use serde_json::{json, Value};
 use std::{
@@ -273,27 +272,12 @@ fn deadline_for(budget: Duration) -> u64 {
     spent_nanos().saturating_add(budget.as_nanos().min(u64::MAX as u128) as u64)
 }
 
-type WidgetIntrinsics = (
-    intrinsic::Date,
-    intrinsic::Eval,
-    intrinsic::RegExpCompiler,
-    intrinsic::RegExp,
-    intrinsic::Json,
-    intrinsic::Proxy,
-    intrinsic::MapSet,
-    intrinsic::TypedArrays,
-    intrinsic::Promise,
-);
-
 /// Precompiles `PRELUDE` to QuickJS module bytecode once per process.
 fn prelude_bytecode() -> &'static [u8] {
     static BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
     BYTECODE.get_or_init(|| {
         let rt = Runtime::new().expect("QuickJS runtime");
-        let ctx = Context::builder()
-            .with::<WidgetIntrinsics>()
-            .build(&rt)
-            .expect("QuickJS context");
+        let ctx = Context::full(&rt).expect("QuickJS context");
         ctx.with(|ctx| {
             Module::declare(ctx, "prelude.js", PRELUDE)
                 .expect("prelude compiles")
@@ -357,10 +341,7 @@ impl Widget {
         runtime.set_interrupt_handler(Some(Box::new(move || {
             spent_nanos() > watch.load(Ordering::Relaxed)
         })));
-        let context = Context::builder()
-            .with::<WidgetIntrinsics>()
-            .build(&runtime)
-            .map_err(|e| e.to_string())?;
+        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let host_fn = context.with(|ctx| {
             // SAFETY: `prelude_bytecode()` is `'static` bytecode compiled by this QuickJS runtime.
             let (_, promise) = unsafe { Module::load(ctx.clone(), prelude_bytecode()) }

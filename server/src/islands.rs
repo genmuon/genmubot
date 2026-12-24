@@ -245,9 +245,17 @@ fn secret_names(m: &Value) -> Vec<String> {
 pub fn secret_key(id: &str) -> String {
     format!("widget:{id}")
 }
-#[cfg(test)]
 fn validate_manifest(m: &Value) -> Result<(), String> {
-    Manifest::parse(m).map(|_| ())
+    // An address the client cannot use fails when it is saved, not at the first fetch.
+    for (name, source) in Manifest::parse(m)?.sources {
+        let url = source["get"].as_str().or(source["post"].as_str());
+        if source["connector"].is_null() && url.and_then(host).is_none() {
+            return Err(format!(
+                "Source {name}: give get or post with an https:// address"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_name(name: &str) -> Result<(), String> {
@@ -284,7 +292,7 @@ fn check_connectors(manifest: &Value, exists: impl Fn(&str) -> bool) -> Result<(
 pub fn check(name: &str, code: &str) -> Result<Value, String> {
     check_name(name)?;
     let manifest = Widget::load(code)?.manifest().clone();
-    Manifest::parse(&manifest)?;
+    validate_manifest(&manifest)?;
     check_connectors(&manifest, connectors::known)?;
     Ok(manifest)
 }
@@ -622,7 +630,7 @@ async fn try_out_inner(
     let (manifest, fast_tree) = tokio::task::spawn_blocking(move || {
         let w = Widget::load(&code_init)?;
         let manifest = w.manifest().clone();
-        Manifest::parse(&manifest)?;
+        validate_manifest(&manifest)?;
         check_connectors(&manifest, |id| connectors.exists(id))?;
         let sources = manifest["sources"].as_object();
         if shared_task
@@ -1286,7 +1294,7 @@ pub fn spawn_scheduler(a: App) {
             let due: Vec<(String, Stored)> = {
                 let c = a.read_db();
                 c.prepare("SELECT i.id,i.bot_id,i.code,i.version,i.data,i.manifest,i.granted,i.data_version FROM islands i LEFT JOIN bot_metadata m ON m.bot_id=i.bot_id WHERE i.kind IS NULL AND i.manifest LIKE '%\"schedule\":{%' AND COALESCE(m.widgets_enabled,1)<>0")
-                    .and_then(|mut q| q.query_map([], |r| Ok((r.get::<_, String>(0)?, Stored::from_row(r, 1)?)))?.collect::<Result<Vec<_>, _>>())
+                    .and_then(|mut q| q.query_map([], |r| Ok((r.get::<_, String>(0)?, Stored::from_row(r, 1)?)))?.filter_map(Result::ok).collect::<Vec<_>>())
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|(id, s)| s.may_run() && last.get(id).is_none_or(|t| t.elapsed().as_secs() >= s.manifest["schedule"]["every"].as_u64().unwrap_or(0).max(300)))

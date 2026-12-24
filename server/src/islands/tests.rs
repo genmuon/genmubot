@@ -1691,6 +1691,14 @@ async fn manifest_validation_and_fetch_block_undeclared_secrets_and_malformed_so
         );
     }
 
+    // An address no client can use is refused when saved.
+    for url in ["https://a.test:99999/", "https://a^b/x", "https://[::1/x"] {
+        assert!(
+            validate_manifest(&json!({"needs": [], "sources": {"a": {"get": url}}})).is_err(),
+            "{url}"
+        );
+    }
+
     // Valid manifest passes.
     assert!(validate_manifest(&json!({
         "needs": ["secret:kuro", "schedule"],

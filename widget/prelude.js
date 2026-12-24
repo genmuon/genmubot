@@ -6,7 +6,7 @@
   // QuickJS frees weak entries unsafely (quickjs-ng#1835); no widget needs them.
   for (const name of ["WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry"]) delete g[name];
   const parseJSON = JSON.parse, stringifyJSON = JSON.stringify;
-  const { keys: jsonKeys, entries: objectEntries, freeze: freezeObject, create: jsonObject, setPrototypeOf: jsonPrototype, defineProperty: jsonProperty, getOwnPropertyDescriptor: getOwnDesc } = Object;
+  const { keys: jsonKeys, entries: objectEntries, freeze: freezeObject, create: jsonObject, setPrototypeOf: jsonPrototype, defineProperty: jsonProperty } = Object;
   const jsonArray = Array.isArray, numberIsFinite = Number.isFinite;
   const toNumber = Number, toString = String, toBoolean = Boolean, mathMax = Math.max;
   const bind = (fn) => Function.prototype.call.bind(fn);
@@ -19,15 +19,12 @@
   const arrPush = bind(Array.prototype.push), setHas = bind(Set.prototype.has);
   const mapGet = bind(Map.prototype.get), mapSet = bind(Map.prototype.set);
   const mapDel = bind(Map.prototype.delete), mapEntries = bind(Map.prototype.entries);
-  const PROTOS = [Object.prototype, Array.prototype, String.prototype, Number.prototype, Boolean.prototype];
-  const protosClean = () => {
-    for (let i = 0; i < PROTOS.length; i++) if (getOwnDesc(PROTOS[i], "toJSON") !== undefined) return false;
-    return true;
-  };
   const def = (o, k, v) => jsonProperty(o, k, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
   function deepFreeze(v) {
     if (v === null || typeof v !== "object") return v;
-    for (const k of jsonKeys(v)) deepFreeze(v[k]);
+    // By index: guest code can replace the array iterator that for…of calls.
+    const keys = jsonKeys(v);
+    for (let i = 0; i < keys.length; i++) deepFreeze(v[keys[i]]);
     return freezeObject(v);
   }
   function snapshot(value, callbacks = false) {
@@ -54,6 +51,8 @@
     }
     return out;
   }
+  // Always a snapshot, whatever the prototypes look like: a toJSON inherited from further up, or
+  // set on a live object, would replace what was checked.
   const encode = (value) => stringifyJSON(snapshot(value));
 
   const KINDS = {
@@ -221,7 +220,9 @@
   }
   const isPrivate = (sources = spec?.sources ?? {}) => {
     if (privateData) return true;
-    for (const name of jsonKeys(sources)) { const s = sources[name]; if (s.connector || (s.headers && strInc(stringifyJSON(s.headers), "{secret:"))) return (privateData = true); }
+    // By index: guest code can replace the array iterator that for…of calls.
+    const names = jsonKeys(sources);
+    for (let i = 0; i < names.length; i++) { const s = sources[names[i]]; if (s.connector || strInc(encode(s.headers ?? {}), "{secret:")) return (privateData = true); }
     return false;
   };
   function allowed(u) {
@@ -338,7 +339,7 @@
       if (typeof patch?.bot_id !== "string") next.bot_id = ctx.bot_id;
       if (typeof patch?.island_id !== "string") next.island_id = ctx.island_id;
       ctx = next;
-      if (patch?.data) seen = protosClean() ? stringifyJSON(ctx.data) : encode(ctx.data);
+      if (patch?.data) seen = encode(ctx.data);
       return null;
     },
     render: () => { handlers = []; const tree = snapshot(spec.view({ ...ctx }), true); return check(jsonArray(tree) || !plain(tree) || !tree.t ? g.stack(tree) : tree, 0, { n: 0 }); },
@@ -415,7 +416,7 @@
       try {
         if (!ops[op]) fail(`Unknown op ${op}`);
         const res = ops[op](parseJSON(json)) ?? null;
-        return op === "render" && protosClean() ? stringifyJSON({ __proto__: null, ok: res }) : encode({ ok: res });
+        return encode({ ok: res });
       } catch (error) {
         const where = reExec(LINE_RE, toString(error?.stack ?? ""));
         return encode({ error: `${where ? `widget.js:${where[1]} ` : ""}${error?.message ?? error}` });
