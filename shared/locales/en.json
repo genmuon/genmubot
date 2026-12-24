@@ -3064,7 +3064,6 @@
     "返回服务器选择": "Back to servers",
     "返回模型设置": "Back to models",
     "返回看板": "Back to board",
-    "还不知道这个模型的上下文上限，先按对话轮数显示。": "This model's context limit isn't known yet, so turns are shown instead.",
     "还原": "Restore size",
     "还原窗口": "Restore window",
     "还在后台运行": "Still running in the background",

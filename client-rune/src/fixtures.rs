@@ -2274,6 +2274,8 @@ pub fn chat_dev_corner(s: &mut State) {
     let bot = s.selected.clone().unwrap_or_default();
     let used = if full { 176_000 } else { 126_400 };
     let max_tok = 200_000;
+    // GENMUBOT_SCENE_NO_LIMIT: a model whose context limit nobody knows.
+    let known = std::env::var_os("GENMUBOT_SCENE_NO_LIMIT").is_none();
     let msg_tok = if full { 148_200 } else { 98_600 };
     let last_compacted_at = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
     s.put(
@@ -2283,8 +2285,8 @@ pub fn chat_dev_corner(s: &mut State) {
         "node":{"name":crate::theme::tr("主服务器"),"online":!full},
         "context":{
             "used_tokens": used,
-            "max_tokens": max_tok,
-            "free_tokens": max_tok - used,
+            "max_tokens": known.then_some(max_tok),
+            "free_tokens": known.then_some(max_tok - used),
             "turns": if full { 24 } else { 16 },
             "model": "claude-opus-5-5",
             "continuation": true,

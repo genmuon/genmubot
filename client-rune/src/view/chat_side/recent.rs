@@ -58,8 +58,9 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
     let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
     let mut rows = Vec::with_capacity(items.len());
-    // The heading, the gaps and the card's inset below.
-    let mut total = (32. * scale).ceil() + ROW_INSET + ROW_GAP * (items.len() - 1) as f32;
+    // The heading, the lines between with their gaps, and the card's inset below.
+    let mut total =
+        (32. * scale).ceil() + ROW_INSET + (2. * ROW_GAP + 1.) * (items.len() - 1) as f32;
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
@@ -142,6 +143,6 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             line
         });
     }
-    let rows = col().w_full().gap(ROW_GAP).role("list").children(rows);
+    let rows = lined(k, rows).role("list");
     Some((group(k, "chat-side-recent", head, Some(rows)), total))
 }

@@ -154,7 +154,7 @@ pub(crate) fn reply_card_highlighted(
             answers::handle(s, k, id, source, &node, owner)
         }
     });
-    let room = s.widgets.reply_room.get().clamp(120., 520.);
+    let room = s.widgets.reply_room.get().max(120.);
     let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).w(room);
     let note = (!streaming && node["p"]["partial"] == true).then(|| {
         pane_txt(

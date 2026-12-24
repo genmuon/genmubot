@@ -158,9 +158,12 @@ row is `view/list_row.rs`. In a Bot's reply a link to a file, or a named link to
 `APP_HOSTS` (`view/markdown.rs`, whole host names only), is a chip with that file's or app's
 icon; any other page, an address written out in full and a link in a table stay underlined
 words. A Bot colours words by what they mean, `[down 40%](tone:danger)`: `tone_ink` there names
-the tones, each a theme ink, and there is no way to ask for a colour of its own. A table is as
-wide as the reply's words, keeps short cells on one line and scrolls by itself when it cannot
-fit. A formula is a `latex` block with its preview. A dismiss key
+the tones, each a theme ink, and there is no way to ask for a colour of its own. Everything in a
+reply that is not plain words (a table, a code block, a `genmubot-card`) is as wide as the
+reply's words, however short the sentence above it. A chart gains height with that width; a
+drawing stops at 360pt tall and stands in the middle. A table keeps short cells on one line and
+scrolls by itself when it cannot fit. Rows of a list on a card are parted by a hairline
+(`panels::list_rows`). A formula is a `latex` block with its preview. A dismiss key
 (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.

@@ -3274,7 +3274,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     // In the replies' column: past the Bot's face, short of the owner's, no wider than a reply.
     col()
         .w_full()
-        .max_w(REPLY_WIDTH)
+        .max_w(REPLY_WIDTH + owner_gutter(s))
         .pr(owner_gutter(s))
         .child(if is_landed(s, m) {
             card.build(k)

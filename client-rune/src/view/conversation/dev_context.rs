@@ -206,7 +206,7 @@ impl DevContextMeter {
                     None => format!("{used_s} / {max_s}"),
                 }
             }
-            None if self.turns > 0 => {
+            None if self.used_tokens == 0 => {
                 genmubot_client_core::i18n::t("{0} 轮", &[&self.turns.to_string()])
             }
             None => format_context_tokens(self.used_tokens),

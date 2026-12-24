@@ -3064,7 +3064,6 @@
     "返回服务器选择": "Retour aux serveurs",
     "返回模型设置": "Retour aux modèles",
     "返回看板": "Retour au tableau",
-    "还不知道这个模型的上下文上限，先按对话轮数显示。": "La limite de contexte de ce modèle n'est pas encore connue : les tours sont affichés à la place.",
     "还原": "Rétablir la largeur",
     "还原窗口": "Restaurer la fenêtre",
     "还在后台运行": "Tourne encore en arrière-plan",

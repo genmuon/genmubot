@@ -3041,8 +3041,8 @@ fn reply_card_reads_top_down_as_one_form() {
         assert!(restore[0] - pin[0] - pin[2] >= 7.5);
         let copy = rect(&rt, &answer_key(&rt, "widget-button-"));
         assert!(copy[1] > field[1] && copy[1] < source[1]);
-        // One width whatever the sentence above it, and never wider than the screen.
-        assert!(card[2] <= 520.5 && card[0] + card[2] <= w + 0.5, "{card:?}");
+        // Never wider than the screen.
+        assert!(card[0] + card[2] <= w + 0.5, "{card:?}");
         // A tick that shows another part is an option, not a finished task.
         let check = answer_key(&rt, "widget-check-");
         rt.tap_key(&check);
@@ -3050,16 +3050,19 @@ fn reply_card_reads_top_down_as_one_form() {
         rt.tap_key(&reset);
         assert!(!rt.shows("Tax included"));
     }
-    // One width whatever the sentence above it.
+    // As wide as the bubble's words, whatever the sentence above it.
     let width = |sentence: &str| {
         let mut s = state();
         s.messages[0]["text"] = json!(format!("{sentence}\n```genmubot-card\n{card}\n```"));
         let rt = runtime(s, (1280., 900.));
-        rect(&rt, &answer_key(&rt, "widget-card-reply-"))[2]
+        let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"))[2];
+        (card, rt.state.widgets.reply_room.get())
     };
     let long = "A sentence that runs well past the width of the card under it. ".repeat(4);
-    assert!((width("Short.") - 520.).abs() < 0.5, "{}", width("Short."));
-    assert!((width(&long) - 520.).abs() < 0.5, "{}", width(&long));
+    for sentence in ["Short.", &long] {
+        let (card, words) = width(sentence);
+        assert!(words > 700. && (card - words).abs() < 0.5, "{card} {words}");
+    }
 }
 
 #[test]

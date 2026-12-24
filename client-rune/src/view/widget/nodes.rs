@@ -12,6 +12,7 @@ const SELECT_PREFIX: &str = "widget-select:";
 const GAP: f32 = 8.0;
 const SIDE: f32 = 14.0;
 const CHART: f32 = 64.0;
+const DRAWN: f32 = 360.0;
 const BAR_GAP: f32 = 4.0;
 const MAX_BARS: usize = 64;
 const MAX_LINE_POINTS: usize = 512;
@@ -1180,7 +1181,13 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "columns" | "spread"
             if kind == "columns" || (kind == "spread" && reply && icon_caption(node)) =>
         {
-            let inside = cx.with_room(each_of(cx, node.list("c").len().max(1)));
+            let cells = node.list("c");
+            let inside = cx.with_room(each_of(cx, cells.len().max(1)));
+            // A ring closes its cell, right beside the next one's name.
+            if reply && cells.iter().all(|c| tag(c) == "ring") {
+                let rings = children(&inside, node, path).into_iter().map(flex);
+                return ruled(cx.k, row().w_full(), rings, [0.0; 2]).key(key);
+            }
             row().w_full().gap(GAP).children(
                 node.list("c")
                     .iter()
@@ -2790,8 +2797,14 @@ fn f32_clamped(p: &Value, k: &str, d: f32, lo: f32, hi: f32) -> f32 {
         .map_or(d, |v| (v as f32).clamp(lo, hi))
 }
 
-fn chart_height(node: &Value) -> f32 {
-    f32_clamped(props(node), "height", CHART, 48.0, 220.0)
+/// A reply's chart grows taller with its width, so its shape does not flatten.
+fn chart_height(cx: &Cx, node: &Value) -> f32 {
+    let usual = if cx.is_reply() {
+        (cx.room / 7.0).clamp(CHART, 104.0)
+    } else {
+        CHART
+    };
+    f32_clamped(props(node), "height", usual, 48.0, 220.0)
 }
 
 struct ChartScale {
@@ -3044,7 +3057,7 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         values.iter().copied().fold(0.0, f32::min),
     );
     let flat = cx.is_reply() && scale.is_flat();
-    let bh = if flat { 40.0 } else { chart_height(node) };
+    let bh = if flat { 40.0 } else { chart_height(cx, node) };
     let (show_zeros, accent, hk) = (
         flat && cx.room >= 16.0 * values.len() as f32,
         k.c.bg_accent,
@@ -3094,7 +3107,7 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
 }
 
 fn line(cx: &Cx, node: &Value, key: &str) -> El {
-    let (k, bh, given) = (cx.k, chart_height(node), &props(node)["values"]);
+    let (k, bh, given) = (cx.k, chart_height(cx, node), &props(node)["values"]);
     let series: Vec<Vec<f32>> = match given.as_array() {
         Some(lists) if lists.first().is_some_and(Value::is_array) => lists
             .iter()
@@ -3496,11 +3509,13 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         f32_prop(p, "height", 100.0).max(1.0),
         edit_key(cx, key),
     );
+    // A reply's drawing fills the bubble, but not the whole screen with it.
+    let drawn = cx.room.min(DRAWN * width / height);
     let scale = cx.s.widgets.cards.get(&mkey).copied().map_or(
         cx.s.widgets
             .live
             .get(cx.id)
-            .map_or(if cx.is_reply() { cx.room } else { width }, |l| {
+            .map_or(if cx.is_reply() { drawn } else { width }, |l| {
                 (l.width - 24.0).max(40.0)
             })
             / width,
@@ -3554,8 +3569,10 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
             .clip_rounded(R::MD),
         width * scale,
     );
+    // Words stay words at any width.
+    let letters = if cx.is_reply() { scale.min(1.5) } else { scale };
     for ([x, y], words, ink, size) in labels {
-        let sz = (size * scale).clamp(6.0, 96.0);
+        let sz = (size * letters).clamp(6.0, 96.0);
         e = e.child(
             row()
                 .absolute(x * scale - span, y * scale - sz)
@@ -3565,7 +3582,8 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         );
     }
     if cx.is_reply() {
-        return e.label(prop_str(node, "label"));
+        let e = e.max_w(drawn).label(prop_str(node, "label"));
+        return row().w_full().justify_center().child(e);
     }
     e = e.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
         if s.widgets
@@ -4257,10 +4275,24 @@ mod tests {
             .rect;
         assert!((ring_rect[3] - 96.0).abs() < 1.0, "{ring_rect:?}");
 
-        assert_eq!(chart_height(&json!({"p": {}})), 64.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 20}})), 48.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 140}})), 140.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 500}})), 220.0);
+        let (s, k, root) = (
+            State::default(),
+            crate::theme::kit(false),
+            Arc::new(json!({})),
+        );
+        let widget = Cx::base(&s, &k, "w", 720.0);
+        let reply = |room| Cx {
+            reply: Some((&root, "o")),
+            ..Cx::base(&s, &k, "w", room)
+        };
+        let tall = |cx: &Cx, p: Value| chart_height(cx, &json!({ "p": p }));
+        assert_eq!(tall(&widget, json!({})), 64.0);
+        assert_eq!(tall(&widget, json!({"height": 20})), 48.0);
+        assert_eq!(tall(&widget, json!({"height": 140})), 140.0);
+        assert_eq!(tall(&widget, json!({"height": 500})), 220.0);
+        // A reply as wide as the bubble keeps a chart's shape; a phone's stays as low as before.
+        assert!(tall(&reply(720.0), json!({})) > 100.0);
+        assert_eq!(tall(&reply(320.0), json!({})), 64.0);
 
         fn bars_view(s: &State, _: &mut rune::Cx<State>) -> El {
             let node = json!({
