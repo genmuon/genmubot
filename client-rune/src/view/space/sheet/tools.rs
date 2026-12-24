@@ -549,9 +549,8 @@ fn swatches(d: &Data, label: &str, ink: bool, now: Option<u32>) -> El {
         .label(tr(label))
         .w_full()
         .h(32.0)
-        .px(4.0)
         .gap(4.0)
-        .center_y();
+        .center();
     let colors = if ink { INKS } else { FILLS };
     for (i, color) in std::iter::once(NO_COLOR).chain(colors).enumerate() {
         let shade = crate::theme::parse(&format!("#{color:06x}")).filter(|_| color != NO_COLOR);
