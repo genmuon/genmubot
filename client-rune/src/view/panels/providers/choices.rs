@@ -78,8 +78,9 @@ fn is_hidden(p: &Value, hidden: &[String], id: &str) -> bool {
     hidden.iter().any(|entry| matches_model_id(p, entry, id))
 }
 
-/// Count only discoverable models; hidden IDs may also include historical entries.
-pub(super) fn summary(s: &State, p: &Value) -> String {
+/// How many models are shown, when some are not. Counts only discoverable models: hidden IDs may
+/// also include historical entries.
+pub(super) fn summary(s: &State, p: &Value) -> Option<String> {
     let hidden = list(p, "hidden");
     let mut total = 0;
     let mut visible = 0;
@@ -89,14 +90,16 @@ pub(super) fn summary(s: &State, p: &Value) -> String {
             visible += 1;
         }
     }
-    genmubot_client_core::i18n::t(
-        if shared_vendor(s, p) {
-            "已开放 {0} / {1}"
-        } else {
-            "已显示 {0} / {1}"
-        },
-        &[&visible.to_string(), &total.to_string()],
-    )
+    (visible < total || total == 0).then(|| {
+        genmubot_client_core::i18n::t(
+            if shared_vendor(s, p) {
+                "已开放 {0} / {1}"
+            } else {
+                "已显示 {0} / {1}"
+            },
+            &[&visible.to_string(), &total.to_string()],
+        )
+    })
 }
 
 fn set_hidden(provider: &Value, body: &mut Value, hidden: Vec<String>) {
@@ -334,7 +337,7 @@ pub(super) fn choices(
             .justify_end()
             .center_y()
             .child(
-                text(summary(s, p))
+                text(summary(s, p).unwrap_or_default())
                     .key(format!("provider-count-{id}"))
                     .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
                     .color(k.c.text_muted)

@@ -756,7 +756,7 @@ fn only_the_actual_shared_default_is_marked_and_nodes_keep_their_own_preference(
                 && e.path.contains("provider-preferred-openai-trigger"))
     );
     rt.clicks(&["providers-back", "vendor-toggle-anthropic"]);
-    assert_texts(&rt, &["设为团队默认", "已开放 1 / 1"]);
+    assert_texts(&rt, &["设为团队默认"]);
     rt.clicks(&["provider-preferred-anthropic-trigger", "option0"]);
     let (id, op, _, body) = last_provider_op(&rt);
     assert_eq!((id, op), ("anthropic", "choices"));
@@ -765,7 +765,7 @@ fn only_the_actual_shared_default_is_marked_and_nodes_keep_their_own_preference(
     rt.clear();
     pick_computer(&mut rt, "desk");
     // The same detail is still open, but choices now apply to the node.
-    assert_texts(&rt, &["首选模型", "已显示 1 / 1"]);
+    assert_texts(&rt, &["首选模型"]);
     assert!(!rt.has_text("团队默认"));
 }
 

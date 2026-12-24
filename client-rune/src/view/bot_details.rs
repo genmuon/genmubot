@@ -793,7 +793,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .w_full()
             .min_h(52.0)
             .pl(if tab.is_some() && bot["special"].is_null() {
-                12.0
+                8.0
             } else {
                 20.0
             })
@@ -803,11 +803,15 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .center_y();
         if tab.is_some() && bot["special"].is_null() {
             header = header.child(
-                crate::theme::Button::new(tr("返回"))
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(go_back)
-                    .build(k)
-                    .key("bot-details-back"),
+                super::icon_button(
+                    "bot-details-back",
+                    tr("返回"),
+                    &super::icons::ARROW_LEFT,
+                    28.0,
+                    k,
+                    |_| {},
+                )
+                .on_press(go_back),
             );
         }
         header = header
@@ -824,6 +828,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
                 .max_lines(1)
                 .truncate(),
             )
+            .children(tab.and_then(|tab| header_tools(s, k, bot, tab)))
             .child(close_btn);
         let Some(tab) = tab else {
             return root.child(header).child(
@@ -891,6 +896,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
                 .max_lines(1)
                 .truncate(),
         )
+        .children(header_tools(s, k, bot, tab))
         .child(close_btn);
     let content = body(s, k, bot, tab)
         .gap(16.0)
@@ -929,6 +935,11 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .child(nav)
         .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
         .child(page)
+}
+
+/// The keys that act on the whole page, on the title's line.
+fn header_tools(s: &State, k: &Kit, bot: &Value, tab: Tab) -> Option<El> {
+    (tab == Tab::Routines).then(|| routines::tools(s, k, bot))
 }
 
 fn can_make_main(bot: &Value) -> bool {

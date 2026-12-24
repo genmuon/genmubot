@@ -601,16 +601,10 @@ fn github_link(s: &State) -> Option<&str> {
 }
 
 fn skill_tools(s: &State, k: &Kit, key: &str) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .child(
-            super::super::panels::search_well(s, k, key, "搜索，或粘贴 GitHub 链接", Vec::new())
-                .w(300.0)
-                .min_w(0.0)
-                .shrink(),
-        )
-        .child(el().grow(1.0))
+    row().w_full().child(super::super::panels::search_width(
+        s,
+        super::super::panels::search_well(s, k, key, "搜索，或粘贴 GitHub 链接", Vec::new()),
+    ))
 }
 
 /// Skills: shared skills library at top, then every Bot's skills under its name, or, for a pasted

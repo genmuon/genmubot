@@ -3325,38 +3325,35 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             .child(grow_text(name, face, k.c.text_base))
             .child(trailing)
     };
-    let (mail_ok, enabled, no_mail) = (
-        s.ready && !s.mail.busy && s.mail.session.is_some(),
-        s.ready && !s.busy,
-        s.mail.session.is_none(),
-    );
-    let mut rows = vec![
-        entry(
-            "island-add-mail".into(),
-            super::icons::hover_glyph(
-                &panels::icons::MAIL,
-                20.0,
-                1.8,
-                [k.c.icon_base, k.c.text_accent],
-                false,
-            ),
-            tr("邮箱"),
-            if no_mail {
-                "当前环境暂不可用"
-            } else {
-                "收信和回信"
-            },
-            if no_mail { "不可用" } else { "添加" },
-            mail_ok,
-        )
-        .on_press(|s: &mut State| {
-            if s.ready && !s.mail.busy && s.mail.session.is_some() {
-                close_popup(s);
-                s.mail
-                    .enqueue(crate::mail_operations::MailAction::CreateMailbox { settings: false });
-            }
-        }),
-    ];
+    let enabled = s.ready && !s.busy;
+    let mut rows = Vec::new();
+    if s.mail.session.is_some() {
+        rows.push(
+            entry(
+                "island-add-mail".into(),
+                super::icons::hover_glyph(
+                    &panels::icons::MAIL,
+                    20.0,
+                    1.8,
+                    [k.c.icon_base, k.c.text_accent],
+                    false,
+                ),
+                tr("邮箱"),
+                "收信和回信",
+                "添加",
+                s.ready && !s.mail.busy,
+            )
+            .on_press(|s: &mut State| {
+                if s.ready && !s.mail.busy && s.mail.session.is_some() {
+                    close_popup(s);
+                    s.mail
+                        .enqueue(crate::mail_operations::MailAction::CreateMailbox {
+                            settings: false,
+                        });
+                }
+            }),
+        );
+    }
     let mut setup = Vec::new();
     for (kind, name, brief) in add_choices(s) {
         let app = connector_widget::app(kind);
