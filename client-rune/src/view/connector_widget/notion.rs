@@ -2,7 +2,11 @@
 //! of the Notion app. It reads, edits the page block by block as it reads ([`blocks`]), makes a
 //! new private page and sends one to Notion's trash. Notion's own page stays one key away in
 //! the header.
+use super::card;
 use super::*;
+use crate::theme::{self, radius};
+use crate::view::markdown;
+use crate::view::panels::{icons as picons, quiet_action, small_action, small_primary};
 use blocks::{Block, Kind};
 use genmubot_client_core::i18n::t;
 use rune::{Mark, MarkRange, TextEdit};
@@ -65,28 +69,23 @@ fn path(kind: &str, url: &str) -> String {
     super::at(kind, &format!("{PAGE}?id={id}"))
 }
 
-/// The open page's read, when there is a page to read.
 pub(super) fn reading(s: &State) -> Option<String> {
-    let card = &s.connector_widgets.notion;
-    card.url.as_deref().map(|url| path(card.kind, url))
+    let c = &s.connector_widgets.notion;
+    c.url.as_deref().map(|url| path(c.kind, url))
 }
 
-/// The open page's address in Notion.
 pub(crate) fn link(s: &State) -> Option<String> {
     s.connector_widgets.notion.url.clone()
 }
 
-/// A change this card sent, answered as a read is.
 pub(super) fn writes(path: &str) -> bool {
     matches!(super::route(path).1, PAGE | DELETE)
 }
 
-/// A save or delete is out, from this card or one closed since: nothing else is sent meanwhile.
 fn writing(s: &State) -> bool {
-    s.connector_widgets.reading.iter().any(|path| writes(path))
+    card::writing(s, writes)
 }
 
-/// The kind of Notion widget `id` is, if it is one.
 fn own(s: &State, id: &str) -> Option<&'static str> {
     s.islands
         .iter()
@@ -95,12 +94,11 @@ fn own(s: &State, id: &str) -> Option<&'static str> {
         .filter(|kind| super::app(kind) == "notion")
 }
 
-/// Takes the card away and keeps it if something typed in it was not saved.
 fn put_away(s: &mut State) {
-    let mut card = std::mem::take(&mut s.connector_widgets.notion);
-    if card.unsaved() {
-        card.deleting = false;
-        s.connector_widgets.notion_drafts.push(card);
+    let mut c = std::mem::take(&mut s.connector_widgets.notion);
+    if c.unsaved() {
+        c.deleting = false;
+        s.connector_widgets.notion_drafts.push(c);
     }
 }
 
@@ -111,7 +109,6 @@ pub(super) fn grant<'a>(s: &'a State, kind: &str) -> Option<&'a str> {
     }
 }
 
-/// Another administrator can reconnect the team widget without opening our settings.
 pub(super) fn observe(s: &mut State, index: usize, next: Option<&str>) {
     let kind = ["notion", "team-notion"][index];
     if grant(s, kind) != next {
@@ -120,27 +117,21 @@ pub(super) fn observe(s: &mut State, index: usize, next: Option<&str>) {
     s.connector_widgets.notion_grants[index] = Some(next.map(str::to_owned));
 }
 
-/// The card put away with words for this page, or for a new one.
 fn kept(s: &mut State, kind: &str, url: Option<&str>) -> Option<Card> {
-    let saving = writing(s);
-    let drafts = &s.connector_widgets.notion_drafts;
-    let current = grant(s, kind);
-    // A new page on its way to Notion is not begun a second time.
-    let i = drafts.iter().position(|card| {
-        card.kind == kind
-            && card.grant_id.as_deref() == current
-            && card.url.as_deref() == url
-            && !(saving && card.sent && url.is_none())
-    })?;
-    Some(s.connector_widgets.notion_drafts.remove(i))
+    let (saving, current) = (writing(s), grant(s, kind).map(str::to_owned));
+    card::take_draft(&mut s.connector_widgets.notion_drafts, |c| {
+        c.kind == kind
+            && c.grant_id == current
+            && c.url.as_deref() == url
+            && !(saving && c.sent && url.is_none())
+    })
 }
 
-/// A row of the Notion widget was pressed: its page opens here. Any other row answers false.
+/// Keeps any valid cached page visible immediately (SWR) while refreshing stale data in place.
 pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
     let Some(kind) = own(s, id).filter(|_| url.starts_with("https://")) else {
         return false;
     };
-    s.panel_cache.remove(&path(kind, url));
     put_away(s);
     s.connector_widgets.notion = kept(s, kind, Some(url)).unwrap_or_else(|| Card {
         kind,
@@ -149,6 +140,7 @@ pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
         ..Card::default()
     });
     crate::view::popout::show(s, CARD);
+    super::reload(s, path(kind, url));
     super::read(s);
     true
 }
@@ -166,40 +158,38 @@ pub(crate) fn create(s: &mut State, kind: &'static str) {
 }
 
 fn display_title(raw: Option<&str>) -> String {
-    raw.filter(|t| !t.trim().is_empty())
-        .map_or_else(|| tr("未命名"), str::to_owned)
+    card::non_empty_or(raw, "未命名")
 }
 
 pub(crate) fn close(s: &mut State) {
-    if writing(s) {
-        return;
-    }
-    put_away(s);
-    if s.panel.as_deref() == Some(CARD) {
-        s.panel = None;
+    if !writing(s) {
+        put_away(s);
+        if s.panel.as_deref() == Some(CARD) {
+            s.panel = None;
+        }
     }
 }
 
 pub(crate) fn edit(s: &mut State) {
     let page = reading(s).and_then(|path| s.panel_cache.get(&path));
-    let current_title = page
-        .and_then(|page| page["title"].as_str())
+    let title = page
+        .and_then(|p| p["title"].as_str())
         .unwrap_or("")
         .to_owned();
     let content = page
-        .and_then(|page| page["content"].as_str())
+        .and_then(|p| p["content"].as_str())
         .unwrap_or("")
         .to_owned();
     let mut blocks = blocks::parse(&content);
     if blocks.iter().all(|b| b.kind == Kind::Fixed) {
         blocks.push(paragraph(""));
     }
-    let card = &mut s.connector_widgets.notion;
-    card.title = Some(TextEdit::new(&current_title));
-    card.original_title = Some(current_title);
-    card.original = content;
-    card.editing = Some(blocks);
-    card.error = None;
+    let c = &mut s.connector_widgets.notion;
+    c.title = Some(TextEdit::new(&title));
+    c.original_title = Some(title);
+    c.original = content;
+    c.editing = Some(blocks);
+    c.error = None;
 }
 
 fn paragraph(indent: &str) -> Block {
@@ -211,26 +201,22 @@ fn paragraph(indent: &str) -> Block {
     )
 }
 
-/// The field of block `i`.
 fn block_field(s: &mut State, i: usize) -> &mut TextEdit {
-    // While a save is out, what is typed would be lost to its answer.
     let busy = writing(s);
-    let card = &mut s.connector_widgets.notion;
-    match card.editing.as_mut() {
+    let c = &mut s.connector_widgets.notion;
+    match c.editing.as_mut() {
         Some(blocks) if i < blocks.len() && !busy => &mut blocks[i].edit,
-        _ => &mut card.spare,
+        _ => &mut c.spare,
     }
 }
 
-/// Typing goes on in block `i`, at byte `at`.
 fn focus(blocks: &mut [Block], i: usize, at: usize) {
-    for (j, block) in blocks.iter_mut().enumerate() {
-        block.edit.focused = j == i;
+    for (j, b) in blocks.iter_mut().enumerate() {
+        b.edit.focused = j == i;
     }
     blocks[i].edit.set_caret(at);
 }
 
-/// A field's words from `from` to `to`, with their marks; a pill goes only whole.
 fn part(edit: &TextEdit, from: usize, to: usize) -> TextEdit {
     let marks = edit
         .marks()
@@ -244,8 +230,6 @@ fn part(edit: &TextEdit, from: usize, to: usize) -> TextEdit {
     blocks::field(edit.text[from..to].to_owned(), marks)
 }
 
-/// Return in block `i`: an item goes on with the next one, any other block with a paragraph,
-/// the words after the caret going along. Return in an empty item ends the list.
 fn enter(s: &mut State, i: usize) {
     if writing(s) {
         return;
@@ -267,52 +251,50 @@ fn enter(s: &mut State, i: usize) {
     let marker = match block.kind {
         Kind::Bullet if block.marker.contains('[') => "- [ ] ".to_owned(),
         Kind::Bullet => block.marker.clone(),
-        Kind::Number => {
-            let n: u64 = block.marker.trim_end_matches(". ").parse().unwrap_or(0);
-            format!("{}. ", n + 1)
-        }
+        Kind::Number => format!(
+            "{}. ",
+            block
+                .marker
+                .trim_end_matches(". ")
+                .parse::<u64>()
+                .unwrap_or(0)
+                + 1
+        ),
         _ => String::new(),
     };
     let kind = if list { block.kind } else { Kind::Text };
-    let indent = match block.kind {
-        Kind::Heading(_) => String::new(),
-        _ => block.indent.clone(),
+    let indent = if matches!(block.kind, Kind::Heading(_)) {
+        String::new()
+    } else {
+        block.indent.clone()
     };
     let (before, after) = (
         part(&block.edit, 0, at),
         part(&block.edit, at, block.edit.text.len()),
     );
     if at == 0 && !after.text.is_empty() {
-        // At a block's start, an empty one goes in above it.
         blocks.insert(i, Block::new(kind, &indent, &marker, before));
-        return focus(blocks, i + 1, 0);
+    } else {
+        block.edit = before;
+        blocks.insert(i + 1, Block::new(kind, &indent, &marker, after));
     }
-    block.edit = before;
-    blocks.insert(i + 1, Block::new(kind, &indent, &marker, after));
     focus(blocks, i + 1, 0);
 }
 
-/// Backspace at block `i`'s start: an empty item goes, a heading, item or quote becomes a
-/// paragraph, and a paragraph joins the block before it. `true` when the key was taken.
 fn back(s: &mut State, i: usize, event: &rune::KeyEvent) -> bool {
-    if writing(s) {
+    if writing(s) || event.key != rune::Key::Backspace || event.mods != rune::Mods::default() {
         return false;
     }
     let Some(blocks) = s.connector_widgets.notion.editing.as_mut() else {
         return false;
     };
-    let Some(block) = blocks.get(i) else {
+    let Some(block) = blocks
+        .get(i)
+        .filter(|b| b.edit.preedit().is_none() && b.edit.range() == (0, 0))
+    else {
         return false;
     };
-    let plain = event.mods == rune::Mods::default();
-    if event.key != rune::Key::Backspace || !plain || block.edit.preedit().is_some() {
-        return false;
-    }
-    if block.edit.range() != (0, 0) {
-        return false;
-    }
     let empty = block.edit.text.is_empty();
-    // The block before, past blank lines.
     let before = (0..i)
         .rev()
         .find(|&j| blocks[j].kind != Kind::Fixed || !blocks[j].raw.trim().is_empty())
@@ -327,8 +309,7 @@ fn back(s: &mut State, i: usize, event: &rune::KeyEvent) -> bool {
                     .iter()
                     .map(|m| MarkRange::new(m.start + end..m.end + end, m.mark.clone())),
             );
-            let text = format!("{}{}", into.text, from.text);
-            blocks[j].edit = blocks::field(text, marks);
+            blocks[j].edit = blocks::field(format!("{}{}", into.text, from.text), marks);
             blocks.remove(i);
             focus(blocks, j, end);
         }
@@ -342,27 +323,23 @@ fn back(s: &mut State, i: usize, event: &rune::KeyEvent) -> bool {
             focus(blocks, j, end);
         }
         _ => {
-            let block = &mut blocks[i];
-            block.kind = Kind::Text;
-            block.marker.clear();
+            blocks[i].kind = Kind::Text;
+            blocks[i].marker.clear();
         }
     }
     true
 }
 
-/// Flips a Markdown todo checkbox (`- [ ] ` <-> `- [x] `) in block `i`.
 fn toggle_todo(s: &mut State, i: usize) {
-    if writing(s) {
-        return;
-    }
-    if let Some(block) = s
-        .connector_widgets
-        .notion
-        .editing
-        .as_mut()
-        .and_then(|blocks| blocks.get_mut(i))
+    if !writing(s)
+        && let Some(b) = s
+            .connector_widgets
+            .notion
+            .editing
+            .as_mut()
+            .and_then(|v| v.get_mut(i))
     {
-        block.toggle_todo();
+        b.toggle_todo();
     }
 }
 
@@ -375,65 +352,64 @@ fn add_paragraph(s: &mut State) {
 }
 
 fn cancel(s: &mut State) {
-    let card = &mut s.connector_widgets.notion;
-    card.editing = None;
-    if card.url.is_none() {
+    let c = &mut s.connector_widgets.notion;
+    c.editing = None;
+    if c.url.is_none() {
         return close(s);
     }
-    card.title = None;
-    card.original_title = None;
-    card.error = None;
+    c.title = None;
+    c.original_title = None;
+    c.error = None;
 }
 
 fn send(s: &mut State, path: &str, mut body: Value) {
     if !s.ready || writing(s) {
         return;
     }
-    // Only one is out at a time: an answer that never came is not this one's.
-    for card in &mut s.connector_widgets.notion_drafts {
-        card.sent = false;
+    for d in &mut s.connector_widgets.notion_drafts {
+        d.sent = false;
     }
-    let card = &mut s.connector_widgets.notion;
-    if let Some(grant) = &card.grant_id {
+    let c = &mut s.connector_widgets.notion;
+    if let Some(grant) = &c.grant_id {
         body["grant_id"] = json!(grant);
     }
-    card.sent = true;
-    card.error = None;
-    let path = super::at(card.kind, path);
-    s.connector_widgets.reading.insert(path.clone());
-    s.dispatch(Action::ConnectorWrite(path, body));
+    c.sent = true;
+    c.error = None;
+    let route_path = super::at(c.kind, path);
+    card::send_write(s, route_path, body);
 }
 
 fn save(s: &mut State) {
-    let card = &s.connector_widgets.notion;
-    let content = card
+    let c = &s.connector_widgets.notion;
+    let content = c
         .editing
         .as_deref()
         .map(blocks::markdown)
         .unwrap_or_default();
-    let body = match &card.url {
+    let body = match &c.url {
         None => {
-            let Some(title) = &card.title else {
+            let Some(title) = &c.title else {
                 return;
             };
             let mut body = json!({"title": title.text.trim(), "content": content});
-            if let Some(parent_id) = card.parent_id.as_deref().filter(|id| !id.is_empty()) {
-                body["parent_id"] = json!(parent_id);
+            if let Some(pid) = c.parent_id.as_deref().filter(|id| !id.is_empty()) {
+                body["parent_id"] = json!(pid);
             }
             body
         }
         Some(url) => {
             let mut body = json!({"id": url, "content": content});
-            if let Some(title) = &card.title {
-                let trimmed = title.text.trim();
-                let changed = card
-                    .original_title
+            if let Some(trimmed) = c
+                .title
+                .as_ref()
+                .map(|t| t.text.trim())
+                .filter(|t| !t.is_empty())
+                && c.original_title
                     .as_deref()
-                    .is_some_and(|orig| orig.trim() != trimmed);
-                if changed && !trimmed.is_empty() {
-                    body["title"] = json!(trimmed);
-                    body["title_changed"] = json!(true);
-                }
+                    .is_some_and(|orig| orig.trim() != trimmed)
+            {
+                body["title"] = json!(trimmed);
+                body["title_changed"] = json!(true);
             }
             body
         }
@@ -451,20 +427,13 @@ fn delete(s: &mut State) {
 
 fn handoff_page(s: &mut State) {
     let kind = s.connector_widgets.notion.kind;
-    let Some((bot_id, thread_id)) = super::preferred_bot(s, kind) else {
+    let (Some((bot_id, thread_id)), Some(page)) = (
+        super::preferred_bot(s, kind),
+        reading(s).and_then(|p| s.panel_cache.get(&p)).cloned(),
+    ) else {
         return;
     };
-    let page = reading(s)
-        .and_then(|path| s.panel_cache.get(&path))
-        .cloned();
-    let Some(page) = page else {
-        return;
-    };
-    let title = page["title"]
-        .as_str()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or("Notion")
-        .to_owned();
+    let title = card::non_empty_or(page["title"].as_str(), "Notion");
     let url = s
         .connector_widgets
         .notion
@@ -483,76 +452,62 @@ fn handoff_page(s: &mut State) {
         quote.push_str(cleaned.trim());
     }
     let prompt = tr("请阅读这份 Notion 页面内容，帮我梳理重点。");
-    if !s.allow_chat_texts(&[&quote, &title, &prompt]) {
-        return;
-    }
-    close(s);
-    s.select_bot_and_thread(&bot_id, thread_id.as_deref());
-    if s.selected.as_deref() != Some(bot_id.as_str()) {
-        return;
-    }
-    s.handoff_selection_note(title, &quote, MAX_HANDOFF_QUOTE_BYTES, &prompt, true);
+    card::handoff_note(
+        s,
+        (&bot_id, thread_id.as_deref()),
+        (title, &quote, MAX_HANDOFF_QUOTE_BYTES),
+        &prompt,
+        close,
+    );
 }
 
-/// Notion answered a change. A refusal stays on the card with what was typed; a saved page is
-/// shown as Notion now has it, a new one opens, a deleted one closes; the widget reads again.
 pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
     let (slot, path) = super::route(path);
     let widget = ["notion", "team-notion"][slot];
-    let card = &mut s.connector_widgets.notion;
-    // Another page was opened since: the widget hears of it, and a card kept for its words lets
-    // them go when they are saved.
-    if !card.sent || card.kind != widget {
-        let drafts = &mut s.connector_widgets.notion_drafts;
-        match reply {
-            Ok(_) => {
-                drafts.retain(|card| !card.sent || card.kind != widget);
-                super::refresh(s, widget);
-            }
-            Err(error) => {
-                if let Some(card) = drafts
-                    .iter_mut()
-                    .find(|card| card.sent && card.kind == widget)
-                {
-                    card.sent = false;
-                    card.error = Some(error);
-                }
-            }
+    let c = &mut s.connector_widgets.notion;
+    if !c.sent || c.kind != widget {
+        if card::settle_drafts(
+            &mut s.connector_widgets.notion_drafts,
+            |d| d.sent && d.kind == widget,
+            |d, err| {
+                d.sent = false;
+                d.error = Some(err);
+            },
+            reply,
+        ) {
+            super::refresh(s, widget);
         }
         return;
     }
-    card.sent = false;
+    c.sent = false;
     let value = match reply {
         Ok(value) => value,
         Err(error) => {
-            card.error = Some(error);
+            c.error = Some(error);
             return;
         }
     };
     if path == DELETE {
         close(s);
-    } else if card.url.is_none() {
-        match value["url"]
-            .as_str()
-            .filter(|url| url.starts_with("https://"))
-        {
+    } else if c.url.is_none() {
+        match card::https_url(&value, "url") {
             Some(url) => {
-                *card = Card {
-                    kind: card.kind,
-                    grant_id: card.grant_id.take(),
+                *c = Card {
+                    kind: c.kind,
+                    grant_id: c.grant_id.take(),
                     url: Some(url.to_owned()),
                     ..Card::default()
                 }
             }
             None => {
-                card.editing = None;
-                close(s)
+                c.editing = None;
+                close(s);
             }
         }
     } else {
-        card.editing = None;
-        card.title = None;
-        card.original_title = None;
+        c.editing = None;
+        c.title = None;
+        c.original_title = None;
     }
     super::refresh(s, widget);
 }
@@ -598,17 +553,18 @@ fn shown_cached(content: &str) -> std::sync::Arc<str> {
 }
 
 pub(crate) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El> {
-    let card = &s.connector_widgets.notion;
-    if !card.deleting {
+    if !s.connector_widgets.notion.deleting {
         return None;
     }
     let name = display_title(
         reading(s)
-            .and_then(|path| s.panel_cache.get(&path))
-            .and_then(|page| page["title"].as_str()),
+            .and_then(|p| s.panel_cache.get(&p))
+            .and_then(|p| p["title"].as_str()),
     );
-    let title = t("删除「{0}」？", &[&name]);
-    let details = tr("会放进 Notion 的废纸篓，可以在 Notion 里恢复。");
+    let (title, details) = (
+        t("删除「{0}」？", &[&name]),
+        tr("会放进 Notion 的废纸篓，可以在 Notion 里恢复。"),
+    );
     Some(
         super::super::confirm_dialog::Confirm::ask(
             k,
@@ -630,109 +586,76 @@ pub(crate) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
     )
 }
 
-/// Cached sidebar pages that can serve as a parent for a newly created page.
 fn parent_candidates(s: &State, kind: &str) -> Vec<(String, String)> {
-    let path = super::at(kind, &format!("{}?q=", super::NOTION));
-    let Some(sidebar) = s.panel_cache.get(&path) else {
+    let Some(sidebar) = s
+        .panel_cache
+        .get(&super::at(kind, &format!("{}?q=", super::NOTION)))
+    else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for section in sidebar.list("sections") {
-        for item in section.list("pages") {
-            let Some(id) = item
+    sidebar
+        .list("sections")
+        .iter()
+        .flat_map(|s| s.list("pages"))
+        .filter_map(|item| {
+            let id = item
                 .str_nonempty("id")
-                .or_else(|| item["url"].as_str().filter(|u| u.starts_with("https://")))
-            else {
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            let title = item["title"]
-                .as_str()
-                .filter(|t| !t.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| tr("未命名"));
-            out.push((id.to_owned(), title));
-            if out.len() >= 6 {
-                return out;
-            }
-        }
-    }
-    out
+                .or_else(|| card::https_url(item, "url"))?;
+            seen.insert(id.to_owned())
+                .then(|| (id.to_owned(), display_title(item["title"].as_str())))
+        })
+        .take(6)
+        .collect()
 }
 
 fn writer(s: &State, k: &Kit) -> El {
-    let card = &s.connector_widgets.notion;
+    let c = &s.connector_widgets.notion;
     let blocked = writing(s) || !s.ready;
-    let mut page = col().w_full().gap(10.0);
-    if let Some(title) = &card.title {
-        page = page.child(
-            crate::theme::well(
-                k,
-                TextInput::new(title)
-                    .label(tr("标题"))
-                    .placeholder(tr("标题"))
-                    .width(None)
-                    .disabled(writing(s))
-                    .on_edit(|s: &mut State| {
-                        let card = &mut s.connector_widgets.notion;
-                        card.title.get_or_insert_default()
-                    })
-                    .plain()
-                    .build(k),
-                title.focused,
-            )
-            .key("notion-title"),
-        );
+    let mut page = card::v(10.0);
+    if let Some(title) = &c.title {
+        let input = TextInput::new(title)
+            .label(tr("标题"))
+            .placeholder(tr("标题"))
+            .width(None)
+            .disabled(writing(s))
+            .on_edit(|s: &mut State| s.connector_widgets.notion.title.get_or_insert_default())
+            .plain()
+            .build(k);
+        page = page.child(theme::well(k, input, title.focused).key("notion-title"));
     }
-    if card.url.is_none() {
-        let parents = parent_candidates(s, card.kind);
+    if c.url.is_none() {
+        let parents = parent_candidates(s, c.kind);
         if !parents.is_empty() {
-            let mut strip =
-                super::super::tabs::choices(k, "notion-parent-picker", "创建位置").gap(0.0);
-            strip = strip.child(super::super::tabs::choice_on(
-                k,
-                "notion-parent-picker",
-                "notion-parent-private",
-                &tr("私人页面"),
-                card.parent_id.is_none(),
-                blocked,
-                |s: &mut State| s.connector_widgets.notion.parent_id = None,
-            ));
-            for (idx, (pid, label)) in parents.into_iter().enumerate() {
-                let selected = card.parent_id.as_deref() == Some(pid.as_str());
-                strip = strip.child(super::super::tabs::choice_on(
-                    k,
-                    "notion-parent-picker",
-                    &format!("notion-parent-{idx}"),
-                    &label,
-                    selected,
-                    blocked,
-                    move |s: &mut State| s.connector_widgets.notion.parent_id = Some(pid.clone()),
-                ));
-            }
-            page = page.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(tr("创建位置"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_muted),
+            let items = std::iter::once(("notion-parent-private".to_owned(), None, tr("私人页面")))
+                .chain(
+                    parents
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (pid, l))| (format!("notion-parent-{i}"), Some(pid), l)),
+                )
+                .map(|(key, pid, label)| {
+                    (
+                        key,
+                        label,
+                        c.parent_id == pid,
+                        blocked,
+                        move |s: &mut State| {
+                            s.connector_widgets.notion.parent_id = pid.clone();
+                        },
                     )
+                });
+            let strip =
+                card::choice_strip(k, "notion-parent-picker", "创建位置", None, items).gap(0.0);
+            page = page.child(
+                card::h(8.0)
+                    .child(card::label(k, tr("创建位置"), 12.0, 500.0, k.c.text_muted))
                     .child(strip.shrink().min_w(0.0).scroll_x()),
             );
         }
     }
-    let empty = card.url.is_none()
-        && card
-            .title
-            .as_ref()
-            .is_some_and(|title| title.text.trim().is_empty());
-    let blocks = card.editing.as_deref().unwrap_or_default();
+    let empty = c.url.is_none() && c.title.as_ref().is_some_and(|t| t.text.trim().is_empty());
+    let blocks = c.editing.as_deref().unwrap_or_default();
     let mut body = col().w_full().key("notion-text");
     let list = |b: &Block| matches!(b.kind, Kind::Bullet | Kind::Number);
     let mut number = 0;
@@ -742,14 +665,13 @@ fn writer(s: &State, k: &Kit) -> El {
             (Kind::Number, _) => block.marker.trim_end_matches(". ").parse().unwrap_or(1),
             _ => 0,
         };
-        // Items of one list sit line under line, as the page reads them.
         let tight = i == 0 || list(block) && list(&blocks[i - 1]);
         if let Some(el) = block_el(s, k, i, block, number, blocks.len() == 1) {
             body = body.child(el.pt(if tight { 0.0 } else { 8.0 }));
         }
     }
     page.child(body)
-        .child(row().w_full().child(super::super::panels::small_action(
+        .child(row().w_full().child(small_action(
             k,
             "notion-add-paragraph",
             "＋ 段落",
@@ -761,14 +683,8 @@ fn writer(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .justify_end()
-                .child(super::super::panels::quiet_action(
-                    k,
-                    "notion-cancel",
-                    "取消",
-                    writing(s),
-                    cancel,
-                ))
-                .child(super::super::panels::small_primary(
+                .child(quiet_action(k, "notion-cancel", "取消", writing(s), cancel))
+                .child(small_primary(
                     k,
                     "notion-save",
                     "保存",
@@ -778,23 +694,18 @@ fn writer(s: &State, k: &Kit) -> El {
         )
 }
 
-/// Block `i` set as it reads, typed in where it can be: a heading at its size, an item after
-/// its bullet or number, a quote beside its bar. What cannot be typed in reads as it is.
 fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool) -> Option<El> {
-    use crate::theme::{font, line};
-    let ink = k.c.text_base;
-    let size = 13.0;
+    let (ink, size) = (k.c.text_base, 13.0);
     if block.kind == Kind::Fixed {
         let words = shown_cached(&block.raw);
-        return (!words.trim().is_empty())
-            .then(|| super::super::markdown::render(s, &words, false, size, k));
+        return (!words.trim().is_empty()).then(|| markdown::render(s, &words, false, size, k));
     }
     let face = match block.kind {
         Kind::Heading(n) => {
-            let (size, height, weight) = super::super::markdown::CHAT_HEADINGS[(n - 1).min(2)];
-            font(k, size, weight).lh(line(k, height))
+            let (sz, h, w) = markdown::CHAT_HEADINGS[(n - 1).min(2)];
+            font(k, sz, w).lh(theme::line(k, h))
         }
-        _ => font(k, size, 400.0).lh(line(k, size * 1.6)),
+        _ => font(k, size, 400.0).lh(theme::line(k, size * 1.6)),
     };
     let mut field = rune::text_input(&block.edit, face)
         .key(format!("notion-block-{i}"))
@@ -802,10 +713,9 @@ fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool
         .min_w(0.0)
         .color(ink)
         .caret(ink, k.selection())
-        // Links and code as the page reads them.
         .rich_style(rune::RichStyle {
             link: k.c.text_accent,
-            code_bg: k.c.text_base.alpha(0.05),
+            code_bg: ink.alpha(0.05),
             ..rune::RichStyle::default()
         })
         .label(tr("正文"))
@@ -815,41 +725,37 @@ fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool
     if only || block.edit.focused {
         field = field.placeholder(tr("开始写…"), k.c.text_faint);
     }
-    // Lists sit a step in, as the page reads them.
     let step = size * 1.4;
     let marker = |words: String| text(words).font(face).color(ink).w(step).a11y_hidden();
     let item = match block.kind {
         Kind::Bullet if block.marker.contains('[') => {
             let checked = block.marker != "- [ ] ";
-            let glyph = if checked { "☑" } else { "☐" };
-            let blocked = writing(s);
-            let toggle = el()
-                .key(format!("notion-todo-{i}"))
-                .role("checkbox")
-                .label(if checked {
-                    tr("取消完成")
+            let toggle = card::interactive(
+                el().key(format!("notion-todo-{i}")),
+                k,
+                "checkbox",
+                tr(if checked {
+                    "取消完成"
                 } else {
-                    tr("标记完成")
-                })
-                .checked(checked)
-                .focusable(!blocked)
-                .focus_halo(k, crate::theme::radius::XS)
-                .hover(crate::theme::hover_fill(k))
-                .cursor(rune::Cursor::Pointer)
-                .w(step)
-                .h(24.0)
-                .radius(crate::theme::radius::XS)
-                .center()
-                .child(
-                    text(glyph)
-                        .font(face)
-                        .color(if checked { k.c.text_accent } else { ink })
-                        .a11y_hidden(),
-                )
-                .on_press(move |s: &mut State| toggle_todo(s, i));
+                    "标记完成"
+                }),
+                !writing(s),
+                radius::XS,
+            )
+            .checked(checked)
+            .size(step, 24.0)
+            .radius(radius::XS)
+            .center()
+            .child(
+                text(if checked { "☑" } else { "☐" })
+                    .font(face)
+                    .color(if checked { k.c.text_accent } else { ink })
+                    .a11y_hidden(),
+            )
+            .on_press(move |s: &mut State| toggle_todo(s, i));
             row().w_full().center_y().child(toggle).child(field)
         }
-        Kind::Bullet => row().w_full().child(marker("•".to_owned())).child(field),
+        Kind::Bullet => row().w_full().child(marker("•".into())).child(field),
         Kind::Number => row()
             .w_full()
             .child(marker(format!("{number}.")))
@@ -871,133 +777,99 @@ fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool
 }
 
 pub(crate) fn card(s: &State, k: &Kit) -> El {
-    let card = &s.connector_widgets.notion;
-    let read = reading(s).map(|path| reply(s, k, &path, card.kind));
-    let page = read.as_ref().and_then(|read| read.as_ref().ok());
-    let title = match (&card.url, page) {
+    let c = &s.connector_widgets.notion;
+    let read = reading(s).map(|path| reply(s, k, &path, c.kind));
+    let page = read.as_ref().and_then(|r| r.as_ref().ok());
+    let title = match (&c.url, page) {
         (None, _) => tr("新页面"),
-        (Some(_), Some(page)) => display_title(page["title"].as_str()),
+        (Some(_), Some(p)) => display_title(p["title"].as_str()),
         _ => "Notion".to_owned(),
     };
-    let viewing = card.editing.is_none();
-    let editable = viewing && page.is_some_and(|page| page["editable"] == true);
+    let viewing = c.editing.is_none();
+    let editable = viewing && page.is_some_and(|p| p["editable"] == true);
     let busy = writing(s) || !s.ready;
-    let url = card.url.clone();
-    let mut header = super::super::reader::bar("notion-card-header").child(
-        super::super::reader::title(s, k, "notion-card-title", title),
-    );
-    if viewing && page.is_some() && super::preferred_bot(s, card.kind).is_some() {
-        header = header.child(icon_button_off(
+    let btn = |key: &'static str, tip, glyph: &'static rune::Icon, off, on: fn(&mut State)| {
+        icon_button_off(key, tr(tip), glyph, 28.0, k, off, on)
+    };
+    let mut actions = Vec::new();
+    if viewing && page.is_some() && super::preferred_bot(s, c.kind).is_some() {
+        actions.push(btn(
             "notion-handoff-bot",
-            tr("带到聊天"),
-            &super::super::panels::icons::BOT,
-            28.0,
-            k,
+            "带到聊天",
+            &picons::BOT,
             !s.ready,
             handoff_page,
         ));
     }
     if editable {
-        header = header.child(icon_button_off(
-            "notion-edit",
-            tr("编辑"),
-            &super::super::panels::icons::PENCIL,
-            28.0,
-            k,
-            busy,
-            edit,
-        ));
+        actions.extend([
+            btn("notion-edit", "编辑", &picons::PENCIL, busy, edit),
+            btn("notion-delete-open", "删除", &icons::TRASH_2, busy, |s| {
+                s.connector_widgets.notion.deleting = true;
+            }),
+        ]);
     }
-    if editable {
-        header = header.child(icon_button_off(
-            "notion-delete-open",
-            tr("删除"),
-            &icons::TRASH_2,
-            28.0,
+    if let Some(url) = c.url.clone().filter(|_| viewing) {
+        let glyph =
+            super::super::panels::connections::brands::glyph("notion").unwrap_or(&icons::HYPERLINK);
+        actions.push(card::open_url_btn(
             k,
-            busy,
-            |s| s.connector_widgets.notion.deleting = true,
-        ));
-    }
-    if let Some(url) = url.filter(|_| viewing) {
-        header = header.child(icon_button(
             "notion-card-open",
-            tr("在 Notion 打开"),
-            super::super::panels::connections::brands::glyph("notion").unwrap_or(&icons::HYPERLINK),
-            28.0,
-            k,
-            move |s| s.dispatch(Action::OpenUrl(url.clone())),
+            "在 Notion 打开",
+            glyph,
+            url,
         ));
     }
-    header = header.child(icon_button_off(
-        "notion-card-close",
-        tr("关闭面板"),
-        &icons::X,
-        28.0,
-        k,
-        writing(s),
-        close,
-    ));
-    let mut content = col().w_full().gap(10.0);
-    if let Some(error) = &card.error {
-        content = content.child(notice::danger(k, error));
-    }
-    // Words kept from before: a save replaces the whole page.
-    if !viewing && page.is_some_and(|page| page["content"] != card.original) {
+    let mut content = card::v(10.0).children(c.error.as_deref().map(|e| notice::danger(k, e)));
+    if !viewing && page.is_some_and(|p| p["content"] != c.original) {
         content = content.child(
             notice::caution(k, tr("这个页面在 Notion 里又改过，保存会覆盖那些改动。"))
                 .key("notion-changed-since"),
         );
     }
     if viewing
-        && let Some(page) = page
-        && page["editable"] != true
+        && let Some(p) = page
+        && p["editable"] != true
     {
-        let reason = page["read_only_reason"]
-            .as_str()
-            .filter(|r| !r.trim().is_empty())
+        let reason = p
+            .str_nonempty("read_only_reason")
             .map(t_server)
             .unwrap_or_else(|| tr("此页面暂不支持直接编辑，可在 Notion 中打开。"));
         content = content.child(
-            row()
+            card::h(6.0)
                 .key("notion-read-only-note")
-                .w_full()
-                .gap(6.0)
                 .px(10.0)
                 .py(6.0)
-                .radius(crate::theme::radius::MD)
-                .fill(crate::theme::tint(k))
-                .center_y()
+                .radius(radius::MD)
+                .fill(theme::tint(k))
                 .child(
                     rune::icon(&icons::CIRCLE_ALERT, 14.0)
                         .color(k.c.icon_base)
                         .a11y_hidden(),
                 )
-                .child(
-                    text(reason)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+                .child(card::wrap_text(
+                    reason,
+                    font(k, 12.0, 400.0),
+                    k.c.text_muted,
+                )),
         );
     }
     let body = match (viewing, read) {
         (false, _) => writer(s, k),
-        (true, Some(Ok(page))) => {
-            let content = shown_cached(page["content"].as_str().unwrap_or(""));
-            super::super::markdown::document(s, &content, k)
+        (true, Some(Ok(p))) => {
+            markdown::document(s, &shown_cached(p["content"].as_str().unwrap_or("")), k)
         }
         (true, Some(Err(status))) => *status,
         (true, None) => col(),
     };
-    super::super::reader::card_shell(
+    card::shell(
+        s,
         k,
-        "notion-card",
-        super::super::reader::head(k, header),
+        ("notion-card", title, false),
+        actions,
+        (writing(s), close),
+        None,
         content.child(body),
-        false,
     )
 }
 
@@ -1258,5 +1130,39 @@ mod tests {
             Some(Action::ConnectorWrite(p, body))
                 if p == PAGE && body["title"] == "子页面" && body["parent_id"] == "parent-abc"
         ));
+    }
+
+    #[test]
+    fn open_keeps_cached_page_visible_swr_and_schedules_background_refresh() {
+        let url = "https://www.notion.so/cached-page";
+        let page_path = path("notion", url);
+        let mut s = State {
+            ready: true,
+            islands: vec![json!({"id": "n1", "kind": "notion"})],
+            ..State::default()
+        };
+        s.panel_cache.insert(
+            page_path.clone(),
+            json!({"title": "Cached Spec", "url": url, "editable": true, "content": "Hello"}),
+        );
+
+        assert!(open(&mut s, "n1", url));
+        // Cached data stays visible immediately (no spinner) while a background refresh is queued.
+        assert_eq!(s.panel_cache[&page_path]["title"], "Cached Spec");
+        assert!(s.connector_widgets.reading.contains(&page_path));
+        assert!(
+            s.actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == &page_path))
+        );
+
+        // Cached error entries are evicted on re-open so retry works cleanly.
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        s.panel_cache
+            .insert(page_path.clone(), json!({"error": "upstream 502"}));
+        assert!(open(&mut s, "n1", url));
+        assert!(!s.panel_cache.contains_key(&page_path));
+        assert!(s.connector_widgets.reading.contains(&page_path));
     }
 }

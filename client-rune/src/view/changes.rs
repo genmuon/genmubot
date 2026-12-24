@@ -35,11 +35,39 @@ pub(crate) const MAX_PENDING_POLLS: u8 = 12;
 
 /// Gentle backoff (`8s -> 15s -> 30s`) while a PR preview deployment is building.
 pub(crate) fn pending_backoff(attempt: u8) -> Duration {
-    match attempt {
-        0 => Duration::from_secs(8),
-        1 => Duration::from_secs(15),
-        _ => Duration::from_secs(30),
+    Duration::from_secs(match attempt {
+        0 => 8,
+        1 => 15,
+        _ => 30,
+    })
+}
+
+/// Shared pending-preview polling step: `Some(None)` = poll now, `Some(Some(wait))` = wait, `None` = capped.
+pub(crate) fn step_preview_poll(
+    attempts: &mut u8,
+    next_due: &mut Option<Instant>,
+    now: Instant,
+) -> Option<Option<Duration>> {
+    if *attempts >= MAX_PENDING_POLLS {
+        return None;
     }
+    let due = *next_due.get_or_insert_with(|| now + pending_backoff(*attempts));
+    if now < due {
+        return Some(Some(due - now));
+    }
+    *attempts += 1;
+    *next_due = None;
+    Some(None)
+}
+
+pub(crate) fn preview_is_open(result: &Value) -> bool {
+    result["state"]
+        .as_str()
+        .is_none_or(|state| state.eq_ignore_ascii_case("OPEN"))
+}
+
+pub(crate) fn preview_is_pending(result: &Value) -> bool {
+    result["preview"]["status"] == "pending" && preview_is_open(result)
 }
 
 #[derive(Default)]
@@ -48,7 +76,7 @@ pub(crate) struct PreviewPolls {
     chat_view: u64,
     initiated: HashSet<String>,
     in_flight: HashSet<String>,
-    pending: HashMap<String, (u8, Instant)>,
+    pending: HashMap<String, (u8, Option<Instant>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -616,16 +644,6 @@ pub(super) fn preview_url(preview: &Value) -> Option<String> {
     .then(|| parsed.to_string())
 }
 
-fn preview_is_open(result: &Value) -> bool {
-    result["state"]
-        .as_str()
-        .is_none_or(|state| state.eq_ignore_ascii_case("OPEN"))
-}
-
-fn preview_is_pending(result: &Value) -> bool {
-    result["preview"]["status"] == "pending" && preview_is_open(result)
-}
-
 fn dispatch_preview_open(s: &mut State, read: &crate::model::GithubPreviewRead) {
     if s.ready
         && s.chat_view == read.view
@@ -641,25 +659,16 @@ fn dispatch_preview_open(s: &mut State, read: &crate::model::GithubPreviewRead) 
 
 pub(crate) fn ci_answered(s: &mut State, path: &str, now: Instant) {
     s.preview_polls.in_flight.remove(path);
-    let pending = s
-        .panel_cache
+    if s.panel_cache
         .get(path)
-        .is_some_and(|value| value.is_object() && preview_is_pending(value));
-    if pending {
-        let count = s
+        .is_some_and(|v| v.is_object() && preview_is_pending(v))
+    {
+        let (attempts, due) = s
             .preview_polls
             .pending
-            .get(path)
-            .map_or(0, |(count, _)| *count);
-        if count < MAX_PENDING_POLLS {
-            s.preview_polls
-                .pending
-                .insert(path.to_owned(), (count, now + pending_backoff(count)));
-        } else {
-            s.preview_polls
-                .pending
-                .insert(path.to_owned(), (MAX_PENDING_POLLS, now));
-        }
+            .entry(path.to_owned())
+            .or_insert((0, None));
+        *due = (*attempts < MAX_PENDING_POLLS).then(|| now + pending_backoff(*attempts));
     } else {
         s.preview_polls.pending.remove(path);
     }
@@ -735,25 +744,18 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
             s.preview_polls.pending.remove(path);
             continue;
         }
-        let (count, due) = *s
+        let (attempts, due) = s
             .preview_polls
             .pending
             .entry(path.clone())
-            .or_insert_with(|| (0, now + pending_backoff(0)));
-        if count >= MAX_PENDING_POLLS {
-            continue;
-        }
-        if now >= due {
-            let next_count = count + 1;
-            s.preview_polls.pending.insert(
-                path.clone(),
-                (next_count, now + pending_backoff(next_count)),
-            );
-            s.preview_polls.in_flight.insert(path.clone());
-            s.dispatch(Action::ReadPanel(path.clone()));
-        } else {
-            let wait = due - now;
-            wake = Some(wake.map_or(wait, |prev| prev.min(wait)));
+            .or_insert((0, None));
+        match step_preview_poll(attempts, due, now) {
+            Some(None) => {
+                s.preview_polls.in_flight.insert(path.clone());
+                s.dispatch(Action::ReadPanel(path.clone()));
+            }
+            Some(Some(wait)) => wake = Some(wake.map_or(wait, |prev| prev.min(wait))),
+            None => {}
         }
     }
     if let Some(wait) = wake {
@@ -775,12 +777,9 @@ pub(crate) fn github_preview_answered(
     }
     let value = value.unwrap_or_else(|error| serde_json::json!({"error":error}));
     // The fresh reply may show a new revision, but opening it needs a new click.
-    let link =
-        if preview_is_open(&value) && value["head_sha"].as_str() == Some(read.head_sha.as_str()) {
-            preview_url(&value["preview"])
-        } else {
-            None
-        };
+    let link = (preview_is_open(&value) && value["head_sha"].as_str() == Some(&read.head_sha))
+        .then(|| preview_url(&value["preview"]))
+        .flatten();
     let path = read.path.clone();
     s.panel_cache.insert(read.path, value);
     ci_answered(s, &path, Instant::now());
