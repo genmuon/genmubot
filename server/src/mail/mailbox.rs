@@ -386,9 +386,8 @@ pub(super) fn download_dir(a: &App) -> std::path::PathBuf {
     if a.hooks.policy().in_team(a) {
         return a.data_dir().join("downloads");
     }
-    std::env::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Downloads")
+    // The desktop app's own HOME is a folder of its profile.
+    a.profile.cli_home().join("Downloads")
 }
 
 pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, String> {
@@ -400,6 +399,11 @@ pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, 
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.'))
         .unwrap_or_else(|| "附件".into());
+    let name = if cfg!(windows) {
+        name.replace(['<', '>', ':', '"', '|', '?', '*'], "_")
+    } else {
+        name
+    };
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
         _ => (name.clone(), String::new()),
@@ -499,9 +503,58 @@ pub(super) fn named_role(label: &str) -> Option<&'static str> {
         | "送信済み"
         | "送信済みアイテム"
         | "送信済みメール"
-        | "送信箱" => "sent",
-        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" | "垃圾邮件" | "垃圾郵件"
-        | "迷惑メール" | "スパム" => "junk",
+        | "送信箱"
+        | "已寄出"
+        | "gesendet"
+        | "gesendete elemente"
+        | "gesendete objekte"
+        | "enviados"
+        | "elementos enviados"
+        | "envoyés"
+        | "messages envoyés"
+        | "éléments envoyés"
+        | "terkirim"
+        | "item terkirim"
+        | "inviata"
+        | "posta inviata"
+        | "보낸편지함"
+        | "보낸 편지함"
+        | "보낸 항목"
+        | "verzonden"
+        | "verzonden items"
+        | "wysłane"
+        | "elementy wysłane"
+        | "itens enviados"
+        | "отправленные"
+        | "gönderilmiş postalar"
+        | "gönderilmiş öğeler" => "sent",
+        "junk"
+        | "spam"
+        | "junk e-mail"
+        | "junk email"
+        | "bulk mail"
+        | "垃圾邮件"
+        | "垃圾郵件"
+        | "迷惑メール"
+        | "スパム"
+        | "junk-e-mail"
+        | "correo no deseado"
+        | "indésirables"
+        | "courrier indésirable"
+        | "posta indesiderata"
+        | "스팸"
+        | "스팸편지함"
+        | "스팸메일함"
+        | "정크 메일"
+        | "ongewenste e-mail"
+        | "wiadomości-śmieci"
+        | "lixo eletrônico"
+        | "lixo eletrónico"
+        | "спам"
+        | "нежелательная почта"
+        | "gereksiz"
+        | "gereksiz e-posta"
+        | "önemsiz e-posta" => "junk",
         "trash"
         | "deleted"
         | "deleted messages"
@@ -515,9 +568,48 @@ pub(super) fn named_role(label: &str) -> Option<&'static str> {
         | "ごみ箱"
         | "削除済み"
         | "削除済みアイテム"
-        | "削除済みメール" => "trash",
-        "archive" | "archives" | "归档" | "存档" | "封存" | "アーカイブ" => "archive",
-        "drafts" | "draft" | "草稿" | "草稿箱" | "草稿匣" | "下書き" => "drafts",
+        | "削除済みメール"
+        | "垃圾桶"
+        | "刪除的郵件"
+        | "已刪除的郵件"
+        | "papierkorb"
+        | "gelöscht"
+        | "gelöschte elemente"
+        | "gelöschte objekte"
+        | "papelera"
+        | "elementos eliminados"
+        | "corbeille"
+        | "messages supprimés"
+        | "éléments supprimés"
+        | "sampah"
+        | "item terhapus"
+        | "cestino"
+        | "posta eliminata"
+        | "휴지통"
+        | "지운편지함"
+        | "지운 편지함"
+        | "삭제된 항목"
+        | "prullenbak"
+        | "verwijderde items"
+        | "kosz"
+        | "elementy usunięte"
+        | "lixeira"
+        | "lixo"
+        | "itens excluídos"
+        | "itens eliminados"
+        | "корзина"
+        | "удаленные"
+        | "удалённые"
+        | "çöp"
+        | "çöp kutusu"
+        | "silinmiş öğeler" => "trash",
+        "archive" | "archives" | "归档" | "存档" | "封存" | "アーカイブ" | "archiv" | "archivo"
+        | "arsip" | "archivio" | "보관함" | "archief" | "archiwum" | "arquivo" | "архив"
+        | "arşiv" => "archive",
+        "drafts" | "draft" | "草稿" | "草稿箱" | "草稿匣" | "下書き" | "entwürfe"
+        | "borradores" | "brouillons" | "draf" | "konsep" | "bozze" | "임시보관함"
+        | "임시 보관함" | "concepten" | "wersje robocze" | "kopie robocze" | "rascunhos"
+        | "черновики" | "taslaklar" => "drafts",
         _ => return None,
     })
 }
@@ -615,13 +707,7 @@ pub(super) async fn change(
     for (key, flag) in [("seen", "\\Seen"), ("flagged", "\\Flagged")] {
         if let Some(on) = body[key].as_bool() {
             let sign = if on { '+' } else { '-' };
-            let _: Vec<_> = s
-                .uid_store(&id, format!("{sign}FLAGS ({flag})"))
-                .await
-                .map_err(failed)?
-                .try_collect()
-                .await
-                .map_err(failed)?;
+            store(&mut s, &id, sign, flag).await?;
         }
     }
     if let Some(to) = body["move_to"].as_str() {
@@ -630,19 +716,20 @@ pub(super) async fn change(
     park(a, s, Some(folder));
     Ok(json!({"changed": true}))
 }
-/// Marks (`+`) or unmarks (`-`) these letters \Deleted; none is nothing to do.
-pub(super) async fn deleted(s: &mut Imap, which: &str, sign: &str) -> Result<(), String> {
+/// Sets (`+`) or clears (`-`) a flag on these letters; none is nothing to do.
+async fn store(s: &mut Imap, which: &str, sign: char, flag: &str) -> Result<(), String> {
     if which.is_empty() {
         return Ok(());
     }
-    let _: Vec<_> = s
-        .uid_store(which, format!("{sign}FLAGS (\\Deleted)"))
+    // async-imap's STORE and EXPUNGE streams omit the tagged completion status.
+    s.run_command_and_check_ok(format!("UID STORE {which} {sign}FLAGS ({flag})"))
         .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
-    Ok(())
+        .map_err(failed)
+}
+fn offers(caps: &async_imap::types::Capabilities, extension: &str) -> bool {
+    use async_imap::types::Capability;
+    caps.iter()
+        .any(|cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(extension)))
 }
 pub(super) async fn remove(a: &Account, folder: &str, id: &str) -> Result<Value, String> {
     if a.pop {
@@ -678,20 +765,14 @@ pub(super) async fn mv(s: &mut Imap, id: &str, to: &str) -> Result<(), String> {
     use async_imap::types::Capability;
 
     let caps = s.capabilities().await.map_err(failed)?;
-    let has_extension = |extension: &str| {
-        caps.iter().any(
-            |cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(extension)),
-        )
-    };
-    if has_extension("MOVE") || has_extension("IMAP4rev2") {
+    if offers(&caps, "MOVE") || offers(&caps, "IMAP4rev2") {
         // A failed MOVE may have already moved some of the UIDs.
         return s.uid_mv(id, to).await.map_err(failed);
     }
-    if !caps.has(&Capability::Imap4rev1) || !has_extension("UIDPLUS") {
+    if !caps.has(&Capability::Imap4rev1) || !offers(&caps, "UIDPLUS") {
         return Err("邮件服务器不支持安全移动邮件".into());
     }
     s.uid_copy(id, to).await.map_err(failed)?;
-    // async-imap's STORE and EXPUNGE streams omit the tagged completion status.
     s.run_command_and_check_ok(format!("UID STORE {id} +FLAGS.SILENT (\\Deleted)"))
         .await
         .map_err(failed)?;
@@ -701,9 +782,16 @@ pub(super) async fn mv(s: &mut Imap, id: &str, to: &str) -> Result<(), String> {
 }
 /// Deletes these letters of the selected folder for good.
 pub(super) async fn expunge(s: &mut Imap, id: &str) -> Result<(), String> {
+    let deleted = "\\Deleted";
+    if offers(&s.capabilities().await.map_err(failed)?, "UIDPLUS") {
+        store(s, id, '+', deleted).await?;
+        return s
+            .run_command_and_check_ok(format!("UID EXPUNGE {id}"))
+            .await
+            .map_err(failed);
+    }
     // EXPUNGE takes every letter in the folder marked \Deleted, not only these: whatever else
-    // was marked is unmarked for it and marked again after.
-    // Known limit: UID EXPUNGE (UIDPLUS) would skip the dance where the server has it.
+    // was marked is unmarked for it and marked again after, also when it failed.
     let ours: Vec<&str> = id.split(',').collect();
     let others = s
         .uid_search("DELETED")
@@ -714,14 +802,11 @@ pub(super) async fn expunge(s: &mut Imap, id: &str) -> Result<(), String> {
         .filter(|n| !ours.contains(&n.as_str()))
         .collect::<Vec<_>>()
         .join(",");
-    deleted(s, &others, "-").await?;
-    deleted(s, id, "+").await?;
-    let _: Vec<_> = s
-        .expunge()
-        .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
-    deleted(s, &others, "+").await
+    store(s, &others, '-', deleted).await?;
+    let done = match store(s, id, '+', deleted).await {
+        Ok(()) => s.run_command_and_check_ok("EXPUNGE").await.map_err(failed),
+        refused => refused,
+    };
+    let marked = store(s, &others, '+', deleted).await;
+    done.and(marked)
 }

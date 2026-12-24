@@ -244,6 +244,12 @@ async fn a_deleted_mail_assistant_is_replaced_by_a_fresh_one() {
     let first = make().await;
     assert_eq!(status().await, first);
     assert_eq!(make().await, first);
+    a.connectors
+        .store
+        .update(&key(&i), |e| {
+            e.fields.insert("watched".into(), "0:3".into());
+        })
+        .unwrap();
     let Json(gone) = bot_config::delete(State(a.clone()), Path(first.as_str().unwrap().into()))
         .await
         .unwrap();
@@ -253,6 +259,16 @@ async fn a_deleted_mail_assistant_is_replaced_by_a_fresh_one() {
     let second = make().await;
     assert_ne!(second, first);
     assert_eq!(status().await, second);
+    // Its first look marks where the inbox stands: what came before it is not news.
+    assert_eq!(
+        a.connectors
+            .store
+            .get(&key(&i))
+            .unwrap()
+            .fields
+            .get("watched"),
+        None
+    );
     let soul = |id: &Value| {
         std::fs::read_to_string(
             memory::file(&a.db.lock().unwrap(), id.as_str().unwrap(), "AGENTS.md").unwrap(),
@@ -914,7 +930,7 @@ async fn an_imap_mailbox_lists_reads_marks_moves_and_deletes() {
         "UID STORE 7 -FLAGS (\\Seen)",
         "UID MOVE 7 \"Archive\"",
         "UID MOVE 7 \"&XfJSIJZk-\"",
-        "UID STORE 5 -FLAGS (\\Deleted)\nUID STORE 7 +FLAGS (\\Deleted)\nEXPUNGE\nUID STORE 5 +FLAGS (\\Deleted)",
+        "UID STORE 7 +FLAGS (\\Deleted)\nUID EXPUNGE 7",
         "APPEND \"Sent Messages\" (\\Seen)",
     ] {
         assert!(heard.contains(said), "{said} in {heard}");
@@ -2136,4 +2152,141 @@ async fn personal_mail_watch_runs_in_dedicated_tab_and_forgets_silent_checks() {
         bot_workbench::plan_start(&a.db(), "w", &watch_task_2, None, None, None).unwrap();
     assert!(mail_plan.resume_id.is_none());
     assert!(mail_plan.handoff.is_none());
+}
+
+#[tokio::test]
+async fn plain_words_leave_with_their_charset_and_an_id_of_the_senders_domain() {
+    let acct = from_fields(&fields("imap", 1, 1)).unwrap();
+    let a = crate::solo_app();
+    let body = json!({"to": "z@example.test", "text": "你好，周报见附件"});
+    let sent = letter(&acct, "INBOX", &body, true, Caller::Bot(&a, "b"))
+        .await
+        .unwrap()
+        .formatted();
+    let raw = String::from_utf8_lossy(&sent);
+    assert!(
+        raw.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+        "{raw}"
+    );
+    assert!(raw.contains("MIME-Version: 1.0\r\n"), "{raw}");
+    let read = MessageParser::default().parse(sent.as_slice()).unwrap();
+    assert_eq!(read.body_text(0).unwrap(), "你好，周报见附件");
+    assert!(
+        read.message_id().unwrap().ends_with("@example.test"),
+        "{raw}"
+    );
+}
+#[tokio::test]
+async fn a_refused_mark_or_deletion_is_an_error_and_spares_other_letters() {
+    let a = crate::solo_app();
+    let search = "UID SEARCH DELETED";
+    let (spare, mark, restore) = (
+        "UID STORE 5 -FLAGS (\\Deleted)",
+        "UID STORE 7 +FLAGS (\\Deleted)",
+        "UID STORE 5 +FLAGS (\\Deleted)",
+    );
+    let read = "UID STORE 7 +FLAGS (\\Seen)";
+    let trash = "&XfJSIJZk-";
+    let (old, new) = ("IMAP4rev1", "IMAP4rev1 UIDPLUS");
+    let cases: [(_, _, _, &[_]); 7] = [
+        ("PATCH", old, Some("UID STORE "), &[read]),
+        (
+            "DELETE",
+            old,
+            None,
+            &[search, spare, mark, "EXPUNGE", restore],
+        ),
+        // Letter 5 could not be spared, so nothing is expunged.
+        ("DELETE", old, Some("UID STORE 5 -"), &[search, spare]),
+        (
+            "DELETE",
+            old,
+            Some("UID STORE 7 "),
+            &[search, spare, mark, restore],
+        ),
+        (
+            "DELETE",
+            old,
+            Some("EXPUNGE"),
+            &[search, spare, mark, "EXPUNGE", restore],
+        ),
+        ("DELETE", new, None, &[mark, "UID EXPUNGE 7"]),
+        (
+            "DELETE",
+            new,
+            Some("UID EXPUNGE "),
+            &[mark, "UID EXPUNGE 7"],
+        ),
+    ];
+    for (method, capabilities, refuse, expected) in cases {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let port = imap_server_with(heard.clone(), capabilities, refuse, None, None).await;
+        let out = smtp_server(Arc::new(Mutex::new(String::new()))).await;
+        let hub = Hub::new(Store::memory());
+        sign_in(&a, &hub, "i", fields("imap", port, out))
+            .await
+            .unwrap();
+        let call = Request {
+            connector: CONNECTOR.into(),
+            method: method.into(),
+            path: "/i/messages/7".into(),
+            query: [("folder".to_owned(), json!(trash))].into_iter().collect(),
+            body: (method == "PATCH").then(|| json!({"seen": true})),
+        };
+        let answer = request(&a, &hub, &call).await;
+        assert_eq!(answer.is_err(), refuse.is_some(), "{refuse:?}: {answer:?}");
+        assert_eq!(move_commands(&heard), expected, "{capabilities} {refuse:?}");
+    }
+}
+#[test]
+fn a_picture_whose_id_begins_like_another_ones_still_shows() {
+    let raw = "Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:img1\"><img src=\"cid:img10\">\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <img1>\r\nContent-Transfer-Encoding: base64\r\n\r\nQUFB\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <img10>\r\nContent-Transfer-Encoding: base64\r\n\r\nQkJC\r\n--b--\r\n";
+    let page = page(raw.as_bytes()).unwrap();
+    for data in ["QUFB", "QkJC"] {
+        assert!(
+            page.contains(&format!("src=\"data:image/png;base64,{data}\"")),
+            "{page}"
+        );
+    }
+}
+#[test]
+fn the_trash_is_known_by_its_name_in_every_language_of_the_app() {
+    for name in [
+        "Trash",
+        "已删除",
+        "垃圾桶",
+        "ゴミ箱",
+        "Papierkorb",
+        "INBOX.Papelera",
+        "Corbeille",
+        "Sampah",
+        "Cestino",
+        "휴지통",
+        "Prullenbak",
+        "Kosz",
+        "Lixeira",
+        "Корзина",
+        "Çöp Kutusu",
+    ] {
+        assert_eq!(named_role(name), Some("trash"), "{name}");
+    }
+}
+#[test]
+fn the_owners_attachments_go_to_the_computer_accounts_downloads() {
+    let mut a = crate::solo_app();
+    let mut profile = (*a.profile).clone();
+    profile.home = "/profile/of/the/app".into();
+    profile.history = Some("/home/ann".into());
+    a.profile = Arc::new(profile.clone());
+    assert_eq!(
+        mailbox::download_dir(&a),
+        std::path::Path::new("/home/ann").join("Downloads")
+    );
+    // A trial with a home of its own stays in it.
+    profile.history = None;
+    a.profile = Arc::new(profile);
+    assert_eq!(
+        mailbox::download_dir(&a),
+        std::path::Path::new("/profile/of/the/app").join("Downloads")
+    );
 }

@@ -195,6 +195,12 @@ pub(super) async fn letter(
     };
     let mut message = lettre::Message::builder()
         .from(from.clone())
+        // The copy filed in Sent needs one too: a reply to it threads by it.
+        .message_id(Some(format!(
+            "<{}@{}>",
+            uuid::Uuid::new_v4(),
+            from.email.domain()
+        )))
         .subject(subject);
     if to.is_empty() {
         // A draft may not know who it is for yet.
@@ -252,7 +258,7 @@ pub(super) async fn letter(
     if files.is_empty() {
         return match words {
             Some(words) => message.multipart(words),
-            None => message.body(text),
+            None => message.singlepart(SinglePart::plain(text)),
         }
         .map_err(|_| "邮件内容不完整".into());
     }
