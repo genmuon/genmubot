@@ -54,9 +54,9 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     threads::init(c)?;
     bookmarks::init(c)?;
     intro::init(c)?;
-    titles::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
+    titles::init(c)?;
     Ok(())
 }
 /// A completed run's reply is in its final messages, so the deltas that streamed it are only
