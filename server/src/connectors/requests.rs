@@ -391,27 +391,58 @@ impl Hub {
                 .as_ref()
                 .is_err_and(|error| *error == unauthorized(c))
         };
-        let mut answer = self.mcp_once(a, c, method, params.clone()).await;
-        // The token may only be stale, whatever its expiry said: trade the refresh token once.
-        // Nothing ran on a 401, so asking again repeats no work.
-        if refused(&answer) && self.expire(c, None) {
-            answer = self.mcp_once(a, c, method, params).await;
+        let test_mode = self.allow_test(a);
+        let mut token = self.token(a, c).await?;
+        let mut answer = self
+            .mcp_with_token(test_mode, c, method, params.clone(), &token)
+            .await;
+        // The token may only be stale, whatever its expiry said. Nothing ran on a 401, so asking
+        // again repeats no work.
+        if refused(&answer) {
+            if let Some(next) = self.next_token(a, c, &token, false).await? {
+                token = next;
+                answer = self
+                    .mcp_with_token(test_mode, c, method, params, &token)
+                    .await;
+            }
         }
         if refused(&answer) {
-            self.lost(c, &unauthorized(c), None);
+            self.turned_away(c, &token);
         }
         answer
     }
-    async fn mcp_once(
+    /// The token to ask once more with after a 401 on `used`: the refresh token is traded while
+    /// `used` is still the stored one. Another request may have traded it already, and what it
+    /// got is used as it is, unless the caller is `bound` to the sign-in `used` came from.
+    async fn next_token(
         &self,
         a: &crate::App,
         c: &Connector,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        let token = self.token(a, c).await?;
-        self.mcp_with_token(self.allow_test(a), c, method, params, &token)
-            .await
+        used: &str,
+        bound: bool,
+    ) -> Result<Option<String>, String> {
+        let replaced = || {
+            self.store.with_entry(c.vault, |e| {
+                e.and_then(|e| e.fields.get("access_token"))
+                    .is_some_and(|token| token != used)
+            })
+        };
+        if !self.expire(c, Some(used)) && (bound || !replaced()) {
+            return Ok(None);
+        }
+        self.token_from(a, c, bound.then_some(used)).await.map(Some)
+    }
+    /// A 401 on `used` says nothing about a sign-in stored since. A pasted key has no access
+    /// token to compare.
+    fn turned_away(&self, c: &Connector, used: &str) {
+        let saved = self.store.get(c.vault).filter(|e| {
+            e.fields
+                .get("access_token")
+                .is_none_or(|token| token == used)
+        });
+        if let Some(saved) = saved {
+            self.lost(c, &unauthorized(c), Some(&saved.fields));
+        }
     }
     /// Use the token we checked, including on a retry after a 401. A second administrator
     /// can replace the Notion workspace while the first one still has a page open.
@@ -871,7 +902,8 @@ impl Hub {
                 repositories,
                 directory,
             }),
-            RESPONSE_LIMIT,
+            // Read by this server, never handed to a Bot whole. One comment may run to 64 KiB.
+            8 * MCP_LIMIT,
         )
         .await
     }
@@ -1035,42 +1067,36 @@ impl Hub {
                 github_query,
             )
             .await?;
+        let refused = |response: &Option<reqwest::Response>| {
+            response
+                .as_ref()
+                .is_none_or(|response| response.status() == 401)
+        };
         // A 401 from the selected installation list or the actual request gets one refresh.
-        let expected_token = (team_github || directory.is_some()).then_some(token.as_str());
-        if response
-            .as_ref()
-            .is_none_or(|response| response.status() == 401)
-            && self.expire(c, expected_token)
-        {
-            token = self.token_from(a, c, expected_token).await?;
-            response = self
-                .rest_scoped(
-                    test_mode,
-                    c,
-                    request,
-                    &token,
-                    timeout,
-                    installation,
-                    github_query,
-                )
-                .await?;
+        if refused(&response) {
+            let bound = team_github || directory.is_some();
+            if let Some(next) = self.next_token(a, c, &token, bound).await? {
+                token = next;
+                response = self
+                    .rest_scoped(
+                        test_mode,
+                        c,
+                        request,
+                        &token,
+                        timeout,
+                        installation,
+                        github_query,
+                    )
+                    .await?;
+            }
         }
-        if response
-            .as_ref()
-            .is_none_or(|response| response.status() == 401)
-        {
-            let expected = if let Some(id) = installation {
-                Some(self.team_github_entry(&token, id)?)
+        if refused(&response) {
+            if let Some(id) = installation {
+                self.team_github_entry(&token, id)?;
             } else if directory.is_some() {
-                Some(self.github_grant(&token).ok_or("授权会话已经改变。")?)
-            } else {
-                None
-            };
-            self.lost(
-                c,
-                &unauthorized(c),
-                expected.as_ref().map(|entry| &entry.fields),
-            );
+                self.github_grant(&token).ok_or("授权会话已经改变。")?;
+            }
+            self.turned_away(c, &token);
         }
         let response = response.ok_or("GitHub 安装已不可用，请重新连接团队 GitHub。")?;
         let reply = Reply::read(response, limit, token, installation).await?;

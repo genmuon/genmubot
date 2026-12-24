@@ -514,9 +514,10 @@ impl Drop for CalendarWrite<'_> {
 }
 
 pub struct Hub {
-    pub store: Store,
+    /// Shared, like `refreshing`, with a refresh that outlives the call that began it.
+    pub store: Arc<Store>,
     // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     /// Local company changes are ordered; remote probes never hold up a later removal.
     reconciling: tokio::sync::Mutex<()>,
     flows: TimedStateMap<Flow>,
@@ -575,7 +576,7 @@ impl Hub {
             })
             .collect();
         Self {
-            store,
+            store: Arc::new(store),
             refreshing: Default::default(),
             reconciling: Default::default(),
             flows: Default::default(),
