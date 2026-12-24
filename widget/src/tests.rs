@@ -1449,3 +1449,46 @@ fn sendable_shows_the_address_of_a_web_link_without_a_scheme() {
         assert_eq!(reply::sendable(link), sent, "{link}");
     }
 }
+
+#[test]
+fn prelude_bytecode_and_manifest_preserve_isolation_and_canonical_order() {
+    // Repeated loads share precompiled prelude bytecode but isolate runtime state and prototypes.
+    let polluted = Widget::load(
+        r#"
+let count = 0;
+Object.prototype.toJSON = () => ({ hijacked: true });
+Array.prototype.toJSON = () => ["hijacked"];
+widget({
+  sources: { feed: { connector: "github", get: "/user/issues" } },
+  view: ({ data }) => {
+    count += 1;
+    const item = (data.feed ?? [])[0];
+    return card({ title: `${count}:${item?.title ?? "none"}` }, item?.url ? link("go", item.url) : empty("none"));
+  },
+});"#,
+    )
+    .unwrap();
+    polluted
+        .set(&json!({"data": {"feed": [{"title": "ok", "url": "https://github.com/org/repo/1"}]}}))
+        .unwrap();
+    let tree1 = polluted.render().unwrap();
+    assert_eq!(tree1["p"]["title"], "1:ok");
+    assert_eq!(tree1["c"][0]["p"]["url"], "https://github.com/org/repo/1");
+    assert_eq!(polluted.render().unwrap()["p"]["title"], "2:ok");
+    drop(polluted);
+
+    // A fresh widget loaded from the same bytecode has clean prototypes and independent state.
+    let clean = Widget::load(
+        r#"widget({ view: () => text(String(Object.prototype.toJSON) + ":" + typeof WeakRef) });"#,
+    )
+    .unwrap();
+    assert_eq!(clean.render().unwrap()["p"]["value"], "undefined:undefined");
+
+    // Shared Manifest::parse and canonical_json produce key-order-independent output.
+    let a = json!({"needs": ["secret:tok"], "sources": {"b": {"connector": "genmubot", "get": "/bots"}, "a": {"get": "https://example.test/x", "headers": {"Authorization": "Bearer {secret:tok}"}}}, "private": true});
+    let b = json!({"private": true, "sources": {"a": {"headers": {"Authorization": "Bearer {secret:tok}"}, "get": "https://example.test/x"}, "b": {"get": "/bots", "connector": "genmubot"}}, "needs": ["secret:tok"]});
+    assert_eq!(canonical_json(&a), canonical_json(&b));
+    let parsed = Manifest::parse(&a).unwrap();
+    assert!(parsed.private);
+    assert_eq!(parsed.sources.keys().collect::<Vec<_>>(), vec!["a", "b"]);
+}
