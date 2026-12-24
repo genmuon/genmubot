@@ -201,10 +201,19 @@ the names to the last line, and one kind of content is one table, in one size of
   the note's column it follows the figure, and the head names both.
 - A comparison (`compare`): a first head line names the things compared, a second one the figure
   and note columns of each. Without room, each thing is a table of its own, in line with the others.
-- A list (`roster`): name, state, description, amount. The state is a coloured word, not a pill.
-  On a phone each name takes a line and the other columns stand under it, their heads too.
-- Shares (`meters`): name, bar, figure. A ring in a reply is drawn as such a bar, so rings and
-  bars never mix; desktop widgets keep their rings.
+- A list (`roster`): name, description, amount. On a phone each name takes a line and the other
+  columns stand under it, their heads too.
+
+Progress is not a table and does not borrow its look: no columns, no head, no rules between
+columns.
+
+- Things with a state (`progress_list`) are gathered under it. The state stands once, with a mark
+  in the shapes of `steps`: an open ring is to do, half filled under way, barred stuck, full with
+  a tick done. Under it each thing has a line, with its figure named beside it (Budget $860). On
+  a phone what is said of a thing goes under its name, in the same size. A list whose rows have
+  no state, or more than four, stays a table.
+- A share (`meters`) is a block that fills up, with its name and figure on it. A ring in a reply
+  is drawn the same way; desktop widgets keep their rings.
 
 A row with a control of its own is a setting, not a line of a table. A chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one

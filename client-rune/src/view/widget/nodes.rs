@@ -1154,42 +1154,160 @@ fn listed(node: &Value) -> bool {
     }
 }
 
+/// What a row says: its name, its state, what there is to say of it, how much.
+fn row_said(r: &Value) -> [String; 4] {
+    let states = str_of(r, "tag")
+        .into_iter()
+        .chain(r.list("c").iter().filter_map(|c| str_of(c, "value")));
+    let notes = props(r).list("notes").iter();
+    let said = notes
+        .filter_map(|n| n[0].as_nonempty_str())
+        .chain(str_of(r, "meta"));
+    [
+        str_of(r, "title").unwrap_or_default().to_owned(),
+        states.collect::<Vec<_>>().join(" / "),
+        said.collect::<Vec<_>>().join(" / "),
+        str_of(r, "value").unwrap_or_default().to_owned(),
+    ]
+}
+
+/// The rows of a run of lists, and the names the Bot gave their columns.
+fn listed_rows<'a>(nodes: &[&'a Value]) -> (Vec<&'a Value>, Option<&'a Value>) {
+    let rows = nodes.iter().flat_map(|n| match tag(n) {
+        "rows" => n.list("c").iter().collect(),
+        _ => vec![*n],
+    });
+    (rows.collect(), nodes.iter().find_map(|n| given_names(n)))
+}
+
+/// How far a thing has come, in the shapes of `steps`: an open ring is still to do, a half-filled
+/// one is under way, a barred one is stuck, a full one with a tick is done.
+fn state_mark(k: &Kit, tone: Option<&str>) -> El {
+    const D: f32 = 18.0;
+    let ink = ink(k, tone).unwrap_or(k.c.text_muted);
+    if tone == Some("success") {
+        return row()
+            .size(D, D)
+            .radius(R::PILL)
+            .center()
+            .fill(ink)
+            .child(ico(k.glyph.check, 13.0, k.c.knob_on));
+    }
+    let circle = |r: f32, to: f32| arc(D / 2.0, D / 2.0, r, -FRAC_PI_2, -FRAC_PI_2 + to);
+    let mut shape =
+        Shape::new()
+            .view_box(D, D)
+            .stroke_with(circle(7.5, TAU), true, 1.75, LineCap::Round, ink);
+    shape = match tone {
+        None | Some("muted" | "text") => shape,
+        Some("danger") => shape.stroke(vec![[6.0, D / 2.0], [D - 6.0, D / 2.0]], 1.75, ink),
+        _ => shape.fill(circle(4.5, PI), ink),
+    };
+    canvas(shape).size(D, D)
+}
+
+/// Things under way, gathered by how they stand: the state once, with its mark, and under it a
+/// line for each thing. It is a progress report and not a table, so it has no columns to name.
+/// None for a list whose rows have no states, or nearly as many states as rows to tell apart.
+fn progress_list(cx: &Cx, nodes: &[&Value]) -> Option<El> {
+    const INDENT: f32 = 18.0 + GAP;
+    const SPACE: f32 = 16.0;
+    let (k, room) = (cx.k, cx.room - 2.0 * SIDE - INDENT);
+    let (rows, given) = listed_rows(nodes);
+    let said: Vec<_> = rows.iter().map(|r| row_said(r)).collect();
+    let mut states: Vec<&str> = Vec::new();
+    for s in &said {
+        if !states.contains(&s[1].as_str()) {
+            states.push(&s[1]);
+        }
+    }
+    if rows.len() < 2 || states.contains(&"") || states.len() > 4 {
+        return None;
+    }
+    // The figure says what it is: nothing above it does.
+    let unit = given.and_then(|g| g["value"].as_nonempty_str());
+    let unit_w = unit.map_or(0.0, |u| text_width_ceil(u, font(k, 13.0, 400.0)) + 6.0);
+    let most = |i: usize, face: TextStyle| {
+        said.iter()
+            .map(|s| text_width_ceil(&s[i], face))
+            .fold(0.0, f32::max)
+    };
+    let name = most(0, font(k, 13.0, 500.0));
+    let note = most(2, font(k, 13.0, 400.0));
+    let figure = Some(most(3, tnum_font(k, 13.0, 600.0)))
+        .filter(|w| *w > 0.0)
+        .map_or(0.0, |w| (w + unit_w).min(room / 2.0));
+    let gap = |w: f32| if w > 0.0 { SPACE } else { 0.0 };
+    // In one line while the names are whole; if not, what is said of a thing goes under its name.
+    let wide = name + gap(note) + note.min(160.0) + gap(figure) + figure <= room;
+    let line = |node: &Value, s: &[String; 4]| {
+        let title = wtxt(k, 13.0, 500.0, k.c.text_base, s[0].clone()).wrap_anywhere();
+        let title = match str_of(node, "icon").and_then(glyph) {
+            Some(g) => row()
+                .gap(6.0)
+                .items_start()
+                .child(ico(g, 16.0, k.c.icon_base))
+                .child(title.shrink()),
+            None => title,
+        };
+        let says = wmuted(k, 13.0, s[2].clone()).wrap_anywhere();
+        let much = (!s[3].is_empty()).then(|| {
+            hrow(6.0)
+                .children(unit.map(|u| wmuted(k, 13.0, u.to_owned())))
+                .child(amount(k, s[3].clone(), "", 13.0).shrink())
+        });
+        let facts = s[1..].iter().filter(|s| !s.is_empty()).cloned();
+        let label = format!("{}: {}", s[0], facts.collect::<Vec<_>>().join(", "));
+        let body = row().w_full().gap(SPACE).items_start();
+        if wide {
+            body.child(title.w(name))
+                .child(flex(says))
+                .children(much.map(|m| m.w(figure)))
+                .label(label)
+        } else {
+            let under = (!s[2].is_empty() || much.is_some()).then(|| {
+                body.children((!s[2].is_empty()).then(|| flex(says)))
+                    .children(much.map(|m| m.w(figure)))
+            });
+            vcol(2.0).child(title).children(under).label(label)
+        }
+    };
+    let groups = states.iter().map(|state| {
+        let mine: Vec<_> = (rows.iter().zip(&said))
+            .filter(|(_, s)| s[1] == *state)
+            .collect();
+        let tone = mine.iter().find_map(|(n, _)| props(n)["tone"].as_str());
+        let head = hrow(GAP).child(state_mark(k, tone)).child(wtxt(
+            k,
+            13.0,
+            600.0,
+            ink(k, tone).unwrap_or(k.c.text_muted),
+            (*state).to_owned(),
+        ));
+        let lines = mine.iter().map(|(n, s)| line(n, s).role("listitem"));
+        col()
+            .w_full()
+            .px(SIDE)
+            .py(12.0)
+            .gap(8.0)
+            .child(head.role("heading"))
+            .child(vcol(10.0).pl(INDENT).children(lines))
+    });
+    Some(frame(cx, None, groups.collect()).role("list"))
+}
+
 /// A list as a table: what it is, how it stands, what there is to say, how much. Every cell is
 /// one size, and a state is a word in its colour rather than a pill.
 fn roster(cx: &Cx, nodes: &[&Value]) -> El {
     let (k, room) = (cx.k, cx.room - 2.0 * SIDE);
-    let rows: Vec<&Value> = nodes
-        .iter()
-        .flat_map(|n| match tag(n) {
-            "rows" => n.list("c").iter().collect(),
-            _ => vec![*n],
-        })
-        .collect();
-    let cells: Vec<[String; 4]> = rows
-        .iter()
-        .map(|r| {
-            let states = str_of(r, "tag")
-                .into_iter()
-                .chain(r.list("c").iter().filter_map(|c| str_of(c, "value")));
-            let notes = props(r).list("notes").iter();
-            let said = notes
-                .filter_map(|n| n[0].as_nonempty_str())
-                .chain(str_of(r, "meta"));
-            [
-                str_of(r, "title").unwrap_or_default().to_owned(),
-                states.collect::<Vec<_>>().join(" / "),
-                said.collect::<Vec<_>>().join(" / "),
-                str_of(r, "value").unwrap_or_default().to_owned(),
-            ]
-        })
-        .collect();
+    let (rows, given) = listed_rows(nodes);
+    let cells: Vec<[String; 4]> = rows.iter().map(|r| row_said(r)).collect();
     let face = |i: usize| match i {
         0 => font(k, 13.0, 500.0),
         3 => tnum_font(k, 13.0, 500.0),
         _ => font(k, 13.0, 400.0),
     };
     let has = |i: usize| cells.iter().any(|c| !c[i].is_empty());
-    let given = nodes.iter().find_map(|n| given_names(n));
     let name = |i: usize| {
         let own = given.and_then(|g| g[["title", "tag", "meta", "value"][i]].as_nonempty_str());
         own.map(str::to_owned).unwrap_or_else(|| match i {
@@ -1307,46 +1425,40 @@ fn gauges(node: &Value) -> Vec<&Value> {
     }
 }
 
-/// Every share of a whole, whether it was sent as a ring or as a bar, in one table: its name, a
-/// bar, its figure.
+/// Every share of a whole, whether it was sent as a ring or as a bar: a block that fills up, with
+/// its name and its figure on it.
 fn meters(cx: &Cx, nodes: &[&Value]) -> El {
     let (k, room) = (cx.k, cx.room - 2.0 * SIDE);
     let items: Vec<&Value> = nodes.iter().flat_map(|n| gauges(n)).collect();
-    let names = [tr("名称"), tr("进度"), tr("数值")];
-    let head = |i: usize| text_width_ceil(&names[i], font(k, 13.0, 600.0));
-    let most =
-        |i: usize, of: &dyn Fn(&Value) -> f32| items.iter().map(|n| of(n)).fold(head(i), f32::max);
-    let name = most(0, &|n| {
-        text_width_ceil(str_of(n, "label").unwrap_or_default(), font(k, 13.0, 400.0))
-    });
-    let figure = most(2, &|n| amount_width(k, &share_figure(n), 13.0));
-    let bar = room - name - figure - 2.0 * COLUMN_GAP;
-    let table = items.len() > 1 && bar >= 56.0;
-    let lines = items.iter().map(|n| {
-        let line = row().w_full().px(SIDE).py(10.0);
-        if !table {
-            return line.child(progress(&cx.with_room(room), n));
-        }
-        let (label, said) = (str_of(n, "label").unwrap_or_default(), share_figure(n));
-        let cells = [
-            wmuted(k, 13.0, label.to_owned()).w(name),
-            flex(row()).self_center().child(share_bar(k, n)),
-            amount(k, said.clone(), "", 13.0).w(figure),
-        ];
-        ruled(k, line, cells, [10.0; 2])
+    let name = items
+        .iter()
+        .map(|n| text_width_ceil(str_of(n, "label").unwrap_or_default(), font(k, 13.0, 500.0)));
+    let name = name.fold(0.0, f32::max).min(room * 0.5);
+    col().w_full().gap(6.0).children(items.iter().map(|n| {
+        let (label, said) = (str_of(n, "label"), share_figure(n));
+        let tone = series_color(k, props(n)["tone"].as_str());
+        let filled = el()
+            .absolute(0.0, 0.0)
+            .w_frac(share_percent(props(n)).0)
+            .h_full()
+            .fill(tone.alpha(if k.dark { 0.3 } else { 0.22 }))
+            .a11y_hidden();
+        let words = label.map(|l| {
+            wtxt(k, 13.0, 500.0, k.c.text_base, l.to_owned())
+                .wrap_anywhere()
+                .w(name)
+        });
+        let line = row().w_full().gap(16.0).px(SIDE).py(10.0).items_start();
+        cx.block()
+            .clip_rounded(R::MD)
+            .child(filled)
+            .child(
+                line.children(words)
+                    .child(flex(amount(k, said.clone(), "", 13.0))),
+            )
             .role("progressbar")
-            .label(progress_a11y_label(cx, Some(label), &said))
-    });
-    let lines = lines.collect();
-    let heads = table.then(|| {
-        let cells = [
-            group_name(k, &names[0]).w(name),
-            flex(group_name(k, &names[1])),
-            group_name(k, &names[2]).w(figure),
-        ];
-        ruled(k, row().w_full(), cells, [8.0; 2])
-    });
-    frame(cx, band(cx, heads), lines)
+            .label(progress_a11y_label(cx, label, &said))
+    }))
 }
 
 fn pairs(cx: &Cx, node: &Value) -> El {
@@ -1461,7 +1573,7 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 run.push(next);
             }
             let table = if list {
-                roster(cx, &run)
+                progress_list(cx, &run).unwrap_or_else(|| roster(cx, &run))
             } else {
                 meters(cx, &run)
             };
@@ -5006,7 +5118,35 @@ mod tests {
         assert_eq!(at(&all, "Due")[0], at(&all, "today, before 18:00")[0]);
         assert_eq!(all.iter().filter(|e| e.0 == "Task").count(), 1);
 
-        // Rings and bars are one table: a name, a bar, a figure.
+        // Things with a state are a progress report: each state once, its things under it, and
+        // no names of columns. The figure says what it is by itself.
+        let row = |title: &str, tag: &str, tone: &str, meta: &str| json!({"t":"row","p":{"title":title,"tag":tag,"tone":tone,"meta":meta,"value":"$5"}});
+        let work = json!([{"t":"rows","p":{"heads":{"title":"Task","value":"Budget"}},"c":[
+            row("Login", "Doing", "warning", "by Monday"),
+            row("Export", "Done", "success", "shipped"),
+            row("Billing", "Doing", "warning", long),
+        ]}]);
+        for room in [300., 640.] {
+            let all = shown(work.clone(), room);
+            let count = |w: &str| all.iter().filter(|e| e.0 == w).count();
+            assert_eq!((count("Doing"), count("Done"), count("Task")), (1, 1, 0));
+            assert_eq!(count("Budget"), 3);
+            let order = ["Doing", "Login", "Billing", "Done", "Export"].map(|w| at(&all, w)[1]);
+            assert!(order.is_sorted_by(|a, b| a < b), "{room}: {all:?}");
+            for (title, meta) in [
+                ("Login", "by Monday"),
+                ("Billing", long),
+                ("Export", "shipped"),
+            ] {
+                let (title, meta) = (at(&all, title), at(&all, meta));
+                assert_eq!(title[0], at(&all, "Doing")[0]);
+                assert_eq!(room > 600., title[1] == meta[1], "{all:?}");
+                assert_eq!(room > 600., title[0] < meta[0], "{all:?}");
+                assert!(meta[0] + meta[2] <= room, "{all:?}");
+            }
+        }
+
+        // Rings and bars are one kind of block: the name and the figure stand on what fills it.
         let shares = json!([
             {"t":"columns","p":{},"c":[
                 {"t":"ring","p":{"label":"Budget","value":72,"max":100,"center":"7,200 / 10,000"}},
@@ -5016,16 +5156,16 @@ mod tests {
         ]);
         for room in [300., 560.] {
             let all = shown(shares.clone(), room);
-            for name in ["名称", "进度", "数值"] {
-                assert!(at(&all, name)[1] < at(&all, "Budget")[1]);
-            }
             for (name, figure) in [
                 ("Budget", "7,200 / 10,000"),
                 ("Goal", "40%"),
                 ("Daily", "97%"),
             ] {
-                assert_eq!(at(&all, name)[1], at(&all, figure)[1], "{all:?}");
-                assert_eq!(at(&all, name)[0], at(&all, "名称")[0]);
+                let (name, figure) = (at(&all, name), at(&all, figure));
+                assert_eq!(name[1], figure[1], "{all:?}");
+                assert_eq!(name[0], at(&all, "Budget")[0]);
+                assert_eq!(figure[0], at(&all, "40%")[0]);
+                assert!(name[0] + name[2] <= figure[0], "{all:?}");
             }
         }
         let figures = json!([{"t":"grid","p":{},"c":[
