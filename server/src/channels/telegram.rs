@@ -176,6 +176,7 @@ impl ExternalChannel for Api {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), u16>> {
         Box::pin(async move {
+            let size = bytes.len();
             insist(|| {
                 let form = reqwest::multipart::Form::new()
                     .text("chat_id", chat.to_owned())
@@ -184,8 +185,7 @@ impl ExternalChannel for Api {
                         reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned()),
                     );
                 async move {
-                    let sent = HTTP
-                        .post(self.url("sendDocument"))
+                    let sent = upload(HTTP.post(self.url("sendDocument")), size)
                         .multipart(form)
                         .send()
                         .await;

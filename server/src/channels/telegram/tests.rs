@@ -533,7 +533,16 @@ async fn telegram_approval_sends_inline_buttons_and_resolves_callback_only_from_
     }
 
     // 1. speak_once sends sendMessage with inline_keyboard approve/reject callback_data.
-    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
+    assert!(
+        speak_once(
+            &a,
+            "b",
+            "l",
+            &(Arc::new(api.clone()) as Client),
+            &mut Speaker::default()
+        )
+        .await
+    );
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -737,7 +746,16 @@ async fn telegram_approval_preserves_globs_truncates_callback_answer_and_rejects
         )
         .unwrap();
     }
-    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
+    assert!(
+        speak_once(
+            &a,
+            "b",
+            "l",
+            &(Arc::new(api.clone()) as Client),
+            &mut Speaker::default()
+        )
+        .await
+    );
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);
