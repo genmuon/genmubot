@@ -150,6 +150,7 @@ async fn complete(
         params![island, address.chars().take(24).collect::<String>()],
     )
     .map_err(|error| error.to_string())?;
+    a.sync.bump_islands();
     Ok(())
 }
 
@@ -399,7 +400,9 @@ mod tests {
         );
         assert!(f.kept().is_empty());
 
+        let announced = f.a.sync.islands_revision();
         assert_eq!(finish(&f.a, Some("first"), &state, None).await, Some(true));
+        assert!(f.a.sync.islands_revision() > announced);
         {
             let forms = f.forms.lock().unwrap();
             assert_eq!(forms.len(), 1);

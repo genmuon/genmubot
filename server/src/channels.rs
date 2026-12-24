@@ -1437,6 +1437,11 @@ pub struct Me {
     /// Where the owner finds it to send the code.
     pub open: Option<String>,
 }
+/// The client's own limit would cut off a large file on a slow uplink at every try. This one
+/// leaves room for 32 KiB a second.
+fn upload(request: reqwest::RequestBuilder, size: usize) -> reqwest::RequestBuilder {
+    request.timeout(Duration::from_secs(120 + size as u64 / (32 * 1024)))
+}
 async fn send_checked(request: reqwest::RequestBuilder) -> Result<Vec<u8>, RetryErr> {
     let response = request.send().await.map_err(|_| RetryErr::status(0))?;
     let status = response.status();
@@ -2206,6 +2211,16 @@ enum Delivery {
     Retry,
     Broken,
 }
+/// What the sender of one link remembers between looks.
+#[derive(Default)]
+struct Speaker {
+    typed: Option<Instant>,
+    /// The event everything waits behind, and since when.
+    stuck: Option<(i64, Instant)>,
+}
+/// How long one event may hold up the rest of a chat that takes other messages. Each look in
+/// that time sends the parts before a failing one again, so it is a few looks and no more.
+const GIVE_UP: Duration = Duration::from_secs(60);
 /// A chat refusal is final, or one blocked chat would stall the queue; 401 breaks the link.
 async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
     let sent = match item {
@@ -2242,13 +2257,7 @@ async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
         Ok(()) | Err(_) => Delivery::Done,
     }
 }
-async fn speak_once(
-    a: &App,
-    bot: &str,
-    id: &str,
-    client: &Client,
-    typed: &mut Option<Instant>,
-) -> bool {
+async fn speak_once(a: &App, bot: &str, id: &str, client: &Client, speaker: &mut Speaker) -> bool {
     let kind = client_kind(client);
     let work = {
         let c = a.db.lock().unwrap();
@@ -2275,8 +2284,8 @@ async fn speak_once(
     let Some(chat) = current.chat else {
         return true;
     };
-    if typing && typed.is_none_or(|at| at.elapsed() >= TYPING_LASTS) {
-        *typed = Some(Instant::now());
+    if typing && speaker.typed.is_none_or(|at| at.elapsed() >= TYPING_LASTS) {
+        speaker.typed = Some(Instant::now());
         client.typing(&chat).await;
     }
     let mut reached = top;
@@ -2286,7 +2295,30 @@ async fn speak_once(
             reached = event - 1;
             break;
         }
-        match deliver(a, client, &chat, item).await {
+        let instead = match &item {
+            Out::File { .. } => ("", ChannelPhrase::FileUnavailable),
+            Out::Approval { .. } => ("", ChannelPhrase::Waiting),
+            Out::Text(_) => ("⚠️ ", ChannelPhrase::Failed),
+        };
+        let since = match speaker.stuck {
+            Some((stuck, since)) if stuck == event => Some(since),
+            _ => None,
+        };
+        // Asked before the event is tried: an outage that ends just after it, while the few
+        // words below go out, is not the event's fault.
+        let blamed =
+            since.is_some_and(|since| since.elapsed() >= GIVE_UP) && client.me().await.is_ok();
+        let mut sent = deliver(a, client, &chat, item).await;
+        if sent == Delivery::Retry {
+            speaker.stuck = Some((event, since.unwrap_or_else(Instant::now)));
+            if blamed {
+                let lang =
+                    crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
+                let words = format!("{}{}", instead.0, channel_text(lang, instead.1));
+                sent = deliver(a, client, &chat, Out::Text(words)).await;
+            }
+        }
+        match sent {
             Delivery::Done => delivered = Some(event),
             Delivery::Retry => {
                 reached = event - 1;
@@ -2311,13 +2343,13 @@ async fn speak_once(
     true
 }
 async fn speak(a: App, bot: String, id: String, client: Client) {
-    let mut typed: Option<Instant> = None;
+    let mut speaker = Speaker::default();
     while !a.shutting_down.load(Ordering::SeqCst) {
         tokio::time::sleep(SPEAK_EVERY).await;
         if !a.hooks.policy().ready(&a) {
             continue;
         }
-        if !speak_once(&a, &bot, &id, &client, &mut typed).await {
+        if !speak_once(&a, &bot, &id, &client, &mut speaker).await {
             return;
         }
     }

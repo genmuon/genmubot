@@ -1753,6 +1753,8 @@ pub async fn delete(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     computer::close_bot_shell(&id);
     a.sync.remove_chat(&id);
     a.sync.bump_bots();
+    // Its widgets went to the main Bot.
+    a.sync.bump_islands();
     a.sync.bump_waiting();
     Ok(Json(json!({"deleted":true,"id":id})))
 }
@@ -2186,6 +2188,8 @@ async fn purge_files(a: App, id: String) -> ApiResult {
         a.warm_pool.evict_bot(&id);
         a.sync.remove_chat(&id);
         a.sync.bump_bots();
+        // Its widgets went to the main Bot.
+        a.sync.bump_islands();
         a.sync.bump_waiting();
         Ok(success(&id))
     })

@@ -64,6 +64,10 @@ impl Slack {
                 | "token_expired",
             ) => 401,
             Some("ratelimited") => 429,
+            // Slack's own faults, told inside a 200.
+            Some("internal_error" | "fatal_error" | "service_unavailable" | "request_timeout") => {
+                503
+            }
             _ if status != 200 => status,
             _ => 400,
         };
@@ -171,7 +175,8 @@ impl ExternalChannel for Slack {
             else {
                 return Err(400);
             };
-            insist(|| send_checked(HTTP.post(url).body(bytes.clone()))).await?;
+            insist(|| send_checked(upload(HTTP.post(url), bytes.len()).body(bytes.clone())))
+                .await?;
             let files = json!([{"id":file,"title":name}]).to_string();
             let complete_form = [("files", files.as_str()), ("channel_id", chat)];
             insist(|| self.call(&self.bot, "files.completeUploadExternal", &complete_form))
@@ -437,11 +442,15 @@ fn unescape(text: &str) -> String {
         .replace("&gt;", ">")
         .replace("&amp;", "&")
 }
-/// A person's message: not an edit, a join or the bot's own reply.
+/// A person's message: not an edit, a join or the bot's own reply. A reply in a thread that is
+/// also sent to the chat has a subtype of its own.
 fn heard(message: &Value, chat: &str) -> Option<Heard> {
     let person = message["type"] == "message"
         && message["bot_id"].is_null()
-        && matches!(message["subtype"].as_str(), None | Some("file_share"));
+        && matches!(
+            message["subtype"].as_str(),
+            None | Some("file_share" | "thread_broadcast")
+        );
     if !person {
         return None;
     }

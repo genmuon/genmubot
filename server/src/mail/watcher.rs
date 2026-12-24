@@ -397,17 +397,13 @@ pub(super) async fn watch(a: &App, island: &str) -> Result<(), String> {
         .transpose()
         .map_err(|e| e.to_string())?;
     let found = match last {
-        Some(last) => {
-            s.uid_search(format!("UID {}:* UNSEEN", last.saturating_add(1)))
-                .await
-        }
+        Some(last) => search(&mut s, &format!("UID {}:* UNSEEN", last.saturating_add(1))).await?,
         // The first look only marks where the inbox stands: what was there is not news.
         None => match inbox.uid_next {
-            Some(next) => Ok([next.saturating_sub(1)].into()),
-            None => s.uid_search("ALL").await,
+            Some(next) => [next.saturating_sub(1)].into(),
+            None => search(&mut s, "ALL").await?,
         },
-    }
-    .map_err(failed)?;
+    };
     let fresh: Vec<u32> = found
         .into_iter()
         .filter(|uid| last.is_none_or(|last| *uid > last))
