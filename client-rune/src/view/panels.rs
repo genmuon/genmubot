@@ -764,7 +764,14 @@ pub(crate) fn owned_team_rows(
         let status = (!online && !deleting).then(|| tr(owned_team_server_status(team)));
         let title = super::copy(name, k).max_lines(1).help(name.to_owned());
         let words = match &status {
-            Some(status) => super::titled(k, title, status, k.c.text_muted),
+            // Read whole: several languages have no room for it beside the name on a phone.
+            Some(status) => super::titled_or_under(
+                title,
+                text(status)
+                    .font(crate::theme::font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap(),
+            ),
             None => title.grow(1.0).min_w(0.0),
         };
         let action = if deleting {
