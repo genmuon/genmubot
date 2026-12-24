@@ -413,6 +413,10 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         service::add_cli_path();
     }
     if business {
+        if backup::unfinished(&data) {
+            preopened_db = None;
+            backup::recover(&data)?;
+        }
         let c = match preopened_db.take() {
             #[cfg(unix)]
             Some(c) if preopened_id.is_some() && preopened_id == db_file_id(&database) => c,
@@ -473,6 +477,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         a.limits.refresh(&a);
         providers::warm(&a);
         runner::warm_pool::WarmPool::start_reaper(&a.warm_pool);
+        backup::sweep_imports(data.clone(), backup::dir());
         backup::spawn_daily(
             data.clone(),
             (*a.workspace_root).clone(),
