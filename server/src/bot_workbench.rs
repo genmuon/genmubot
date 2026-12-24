@@ -25,7 +25,7 @@ pub(crate) use execution::{ready_bot, recovery, retry_sources, unconfirmed, HAND
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
-    room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
+    room_turn, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
 pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop, noted};
@@ -536,6 +536,138 @@ fn chat_entries(
     Ok((entries, more))
 }
 
+/// How to join a tab's entries and its tasks, as `ce`/`t` and `tt`.
+/// A short tab can run out of entries before LIMIT and scan the entire Bot.
+/// Bound both the number of entries and the number of tasks (including empty
+/// ones) before using the task index for the page and its latest status.
+/// A live poll on the newest task can skip counting and sorting the tab.
+fn tab_joins(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    live: bool,
+) -> rusqlite::Result<(&'static str, &'static str)> {
+    if thread.is_empty() {
+        return Ok((
+            "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
+            "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
+        ));
+    }
+    let live_tail = live
+        && c.prepare_cached(
+            "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
+                 SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
+             )",
+        )?
+        .exists(params![thread, bot])?;
+    Ok(if live_tail
+        || c.prepare_cached(
+            "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
+        )?
+        .exists(params![thread, PAGE])?
+    {
+        (
+            "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
+            "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
+        )
+    } else {
+        (
+            "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id AND tt.thread_id=?4",
+            "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
+        )
+    })
+}
+
+/// One page of a tab's entries between two cursors, and whether there are more.
+fn page(
+    c: &Connection,
+    source: &str,
+    bot: &str,
+    thread: &str,
+    (after, before, order): (i64, i64, &str),
+    viewer: Option<&str>,
+) -> rusqlite::Result<(Vec<Value>, bool)> {
+    // Most forward polls are already at the end. Skip the joined page, but
+    // still refresh permissions, pending cards, and tasks without new events.
+    if after > 0
+        && !c
+            .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
+            .exists(params![bot, after])?
+    {
+        return Ok((Vec::new(), false));
+    }
+    // What `remark` says has no message above it; the empty one would be drawn as a bubble.
+    // A `hidden` message is only for the bot, like where an answered key was saved.
+    // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
+    // they do not take up the page or obscure the actual messages when opening an existing chat.
+    let mut query = c.prepare_cached(&format!(
+        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
+         FROM {source}
+         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
+         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
+         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
+         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
+         ORDER BY ce.id {order} LIMIT ?5",
+        threads::entry_tab("tt.thread_id", "ce.bot_id")
+    ))?;
+    let rows = query.query(params![bot, after, before, thread, PAGE + 1])?;
+    chat_entries(rows, viewer)
+}
+
+fn latest_task(
+    c: &Connection,
+    tasks_join: &str,
+    bot: &str,
+    thread: &str,
+) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(&format!(
+        "SELECT t.id FROM {tasks_join} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
+         AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
+                 AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+         AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+         ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+    ))?
+    .query_row(params![bot, thread], |r| r.get(0))
+    .optional()
+}
+
+fn attach_files(c: &Connection, entries: &mut [Value]) -> rusqlite::Result<()> {
+    let sent = |e: &Value| e["kind"] == "user_message" && e["event"].is_null();
+    let tasks: Vec<&str> = entries
+        .iter()
+        .filter(|e| sent(e))
+        .filter_map(|e| e["task_id"].as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let files = attachments::for_tasks(c, &tasks)?;
+    for entry in entries.iter_mut().filter(|e| sent(e)) {
+        let task = entry["task_id"].as_str().unwrap();
+        entry["attachments"] = json!(files.get(task).map(Vec::as_slice).unwrap_or(&[]));
+    }
+    Ok(())
+}
+
+/// Which tab each task runs in, so another tab doesn't show it as going, and its room.
+fn place_tasks(
+    c: &Connection,
+    tasks: &mut [Value],
+    ids: &[&str],
+    room: Option<&str>,
+) -> rusqlite::Result<()> {
+    let tabs = threads::threads_of_batch(c, ids)?;
+    for task in tasks {
+        if let Some(room) = room {
+            task["room"] = json!(room);
+        }
+        let id = task["id"].as_str().unwrap_or_default();
+        task["thread"] = json!(tabs.get(id).map(String::as_str).unwrap_or(""));
+    }
+    Ok(())
+}
+
 async fn chat_for(
     a: App,
     id: String,
@@ -562,6 +694,13 @@ async fn chat_for(
             event["kind"].as_str(),
             Some("connector_action" | "connector_action_started" | "connector_action_finished")
         ) && event["data"]["automatic"] != true
+    };
+    let owned_tab = || {
+        if q.thread.is_empty() {
+            Ok(Some(true))
+        } else {
+            threads::owned_open(&c, &id, &q.thread)
+        }
     };
     let delta_candidate =
         q.delta_only && q.after > 0 && !q.latest && q.before.is_none() && !history;
@@ -592,73 +731,19 @@ async fn chat_for(
                     }
                     other => other.into(),
                 })?;
-            let tab = if q.thread.is_empty() {
-                Some(true)
-            } else {
-                threads::owned_open(&c, &id, &q.thread)?
-            };
-            if tab == Some(true) {
-                let live_tail = !q.thread.is_empty()
-                    && c.prepare_cached(
-                        "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
-                             SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
-                         )",
-                    )?
-                    .exists(params![q.thread, id])?;
-                let (source, tasks_join) = if q.thread.is_empty() {
-                    (
-                        "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
-                        "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
-                    )
-                } else if live_tail
-                    || c.prepare_cached(
-                        "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-                         ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
-                    )?
-                    .exists(params![q.thread, PAGE])?
-                {
-                    (
-                        "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
-                        "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
-                    )
-                } else {
-                    (
-                        "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-                         ON ce.task_id=tt.task_id AND tt.thread_id=?4",
-                        "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
-                    )
-                };
-                let (mut entries, more) = if !c
-                    .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
-                    .exists(params![id, q.after])?
-                {
-                    (Vec::new(), false)
-                } else {
-                    let mut query = c.prepare_cached(&format!(
-                        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
-                         FROM {source}
-                         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
-                         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
-                         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
-                         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
-                         ORDER BY ce.id ASC LIMIT ?5",
-                        threads::entry_tab("tt.thread_id", "ce.bot_id")
-                    ))?;
-                    let rows = query.query(params![id, q.after, i64::MAX, q.thread, PAGE + 1])?;
-                    chat_entries(rows, viewer)?
-                };
+            if owned_tab()? == Some(true) {
+                let (source, tasks_join) = tab_joins(&c, &id, &q.thread, true)?;
+                let (mut entries, more) = page(
+                    &c,
+                    source,
+                    &id,
+                    &q.thread,
+                    (q.after, i64::MAX, "ASC"),
+                    viewer,
+                )?;
                 let has_approval_entry = entries.iter().any(|e| approval_event(&e["event"]));
                 if !has_approval_entry {
-                    let latest_task: Option<String> = c
-                        .prepare_cached(&format!(
-                            "SELECT t.id FROM {tasks_join} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
-                             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
-                                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
-                             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-                             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
-                        ))?
-                        .query_row(params![id, q.thread], |r| r.get(0))
-                        .optional()?;
+                    let latest_task = latest_task(&c, tasks_join, &id, &q.thread)?;
                     let room = bot_provider == rooms::PROVIDER;
                     let active = if room {
                         rooms::active(&c, &id)?
@@ -686,34 +771,8 @@ async fn chat_for(
                     let id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
                     let mut tasks = tasks_batch(&c, &id_list)?;
                     if !tasks.is_empty() && tasks.iter().all(|t| t["status"] == "running") {
-                        let user_msg_task_ids: Vec<&str> = entries
-                            .iter()
-                            .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
-                            .filter_map(|e| e["task_id"].as_str())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        if !user_msg_task_ids.is_empty() {
-                            let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
-                            for entry in &mut entries {
-                                if entry["kind"] == "user_message" && entry["event"].is_null() {
-                                    let tid = entry["task_id"].as_str().unwrap();
-                                    entry["attachments"] = json!(task_attachments
-                                        .get(tid)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]));
-                                }
-                            }
-                        }
-                        let task_threads = threads::threads_of_batch(&c, &id_list)?;
-                        for task in &mut tasks {
-                            if room {
-                                task["room"] = json!(id);
-                            }
-                            let tid = task["id"].as_str().unwrap_or_default();
-                            task["thread"] =
-                                json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
-                        }
+                        attach_files(&c, &mut entries)?;
+                        place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
                         let next_cursor = entries
                             .last()
                             .and_then(|v| v["cursor"].as_i64())
@@ -800,11 +859,7 @@ async fn chat_for(
         };
         Ok(json!({"tab":q.thread,"cursor":cursor,"needed":needed}))
     };
-    let tab = if q.thread.is_empty() {
-        Some(true)
-    } else {
-        threads::owned_open(&c, &id, &q.thread)?
-    };
+    let tab = owned_tab()?;
     if tab != Some(true) {
         // An unopened private tab still belongs to the team member. Its empty page can acknowledge a manual mark.
         let private_draft = viewer.is_some_and(|reader| {
@@ -836,99 +891,20 @@ async fn chat_for(
     } else {
         (q.after, i64::MAX, "ASC")
     };
-    // A short tab can run out of entries before LIMIT and scan the entire Bot.
-    // Bound both the number of entries and the number of tasks (including empty
-    // ones) before using the task index for the page and its latest status.
-    // A live poll on the newest task can skip counting and sorting the tab.
-    let live_tail = after > 0
-        && !q.thread.is_empty()
-        && c.prepare_cached(
-            "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
-                 SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
-             )",
-        )?
-        .exists(params![q.thread, id])?;
-    let (source, tasks) = if q.thread.is_empty() {
-        (
-            "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
-            "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
-        )
-    } else if live_tail
-        || c.prepare_cached(
-            "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-             ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
-        )?
-        .exists(params![q.thread, PAGE])?
-    {
-        (
-            "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
-            "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
-        )
-    } else {
-        (
-            "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-             ON ce.task_id=tt.task_id AND tt.thread_id=?4",
-            "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
-        )
-    };
-    // What `remark` says has no message above it; the empty one would be drawn as a bubble.
-    // A `hidden` message is only for the bot, like where an answered key was saved.
-    // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
-    // they do not take up the page or obscure the actual messages when opening an existing chat.
-    // Most forward polls are already at the end. Skip the joined page, but
-    // still refresh permissions, pending cards, and tasks without new events.
-    let (mut entries, more) = if after > 0
-        && !c
-            .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
-            .exists(params![id, after])?
-    {
-        (Vec::new(), false)
-    } else {
-        let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
-        FROM {source}
-        LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
-        WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
-        AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
-        AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
-        ORDER BY ce.id {order} LIMIT ?5",threads::entry_tab("tt.thread_id","ce.bot_id")))?;
-        let rows = query.query(params![id, after, before, q.thread, PAGE + 1])?;
-        chat_entries(rows, viewer)?
-    };
+    let (source, tasks_join) = tab_joins(&c, &id, &q.thread, after > 0)?;
+    let (mut entries, more) = page(&c, source, &id, &q.thread, (after, before, order), viewer)?;
     if back {
         entries.reverse();
     }
-    let user_msg_task_ids: Vec<&str> = entries
-        .iter()
-        .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
-        .filter_map(|e| e["task_id"].as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
-    for entry in &mut entries {
-        if entry["kind"] == "user_message" && entry["event"].is_null() {
-            let tid = entry["task_id"].as_str().unwrap();
-            entry["attachments"] =
-                json!(task_attachments.get(tid).map(Vec::as_slice).unwrap_or(&[]));
-        }
-    }
+    attach_files(&c, &mut entries)?;
     let next_cursor = entries
         .last()
         .and_then(|v| v["cursor"].as_i64())
         .unwrap_or(q.after);
-    let latest_task: Option<String> = if history {
+    let latest_task = if history {
         None
     } else {
-        c
-        .prepare_cached(&format!(
-            "SELECT t.id FROM {tasks} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
-             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
-                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
-             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
-        ))?
-        .query_row(params![id, q.thread], |r| r.get(0))
-        .optional()?
+        latest_task(&c, tasks_join, &id, &q.thread)?
     };
     let room = bot["provider"] == rooms::PROVIDER;
     let active = if room && !history {
@@ -948,24 +924,10 @@ async fn chat_for(
     }
     let id_list: Vec<&str> = ids.into_iter().collect();
     let mut tasks = tasks_batch(&c, &id_list)?;
-    let task_threads = threads::threads_of_batch(&c, &id_list)?;
-    for task in &mut tasks {
-        if room {
-            task["room"] = json!(id);
-        }
-        // Which tab it runs in, so another tab doesn't show it as going.
-        let tid = task["id"].as_str().unwrap_or_default();
-        task["thread"] = json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
-    }
+    place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
     let memory_receipts = crate::memory::turn_receipts(&c, &id_list)?;
     attach_memory_receipts(&c, &mut entries, &memory_receipts)?;
     // A card waiting in another tab is answered there.
-    let approval_event = |event: &Value| {
-        matches!(
-            event["kind"].as_str(),
-            Some("connector_action" | "connector_action_started" | "connector_action_finished")
-        ) && event["data"]["automatic"] != true
-    };
     let mut actions =
         if !history || (reader.is_some() && entries.iter().any(|e| approval_event(&e["event"]))) {
             approvals::in_thread(&a, &c, &id, &q.thread)?

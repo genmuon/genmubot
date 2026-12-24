@@ -2275,7 +2275,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             [rooms::PROVIDER],
         )
         .unwrap();
-        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0).unwrap();
+        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0, "").unwrap();
         let room_task: String = c
             .query_row(
                 "SELECT task_id FROM bot_messages WHERE id=?1",

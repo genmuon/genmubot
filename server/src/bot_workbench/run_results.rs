@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 /// The command a shell wrapper such as Codex's `/bin/zsh -lc '…'` runs; None when its quoting
 /// can't be read plainly.
-fn unwrapped(command: &str) -> Option<&str> {
+pub(super) fn unwrapped(command: &str) -> Option<&str> {
     let command = command.trim();
     ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "]
         .into_iter()
@@ -246,21 +246,25 @@ fn brief(name: &str, input: &Value) -> Option<String> {
     None
 }
 
+/// A tool call's input, which some engines send as JSON text.
+pub(super) fn parsed_input(value: &Value) -> Value {
+    match value {
+        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+        other => other.clone(),
+    }
+}
+
 /// The brief of a tool call in any engine's shape: Claude's tool_use (and the engines retold as
 /// it), or Codex's items.
 pub(crate) fn step_brief(block: &Value) -> Option<String> {
-    let parsed = |value: &Value| match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
-        other => other.clone(),
-    };
     match block["type"].as_str()? {
         "tool_use" | "server_tool_use" => brief(
             block["name"].as_str().unwrap_or(""),
-            &parsed(&block["input"]),
+            &parsed_input(&block["input"]),
         ),
         "mcp_tool_call" => brief(
             block["tool"].as_str().unwrap_or(""),
-            &parsed(&block["arguments"]),
+            &parsed_input(&block["arguments"]),
         ),
         "command_execution" => brief("", &json!({"command": block["command"]})),
         "web_search" => clip(block["query"].as_str()?, 100, false),

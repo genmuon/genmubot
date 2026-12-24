@@ -343,12 +343,9 @@ fn last_reply_filtered(
 }
 
 fn is_ask_user_call(name: &str, input: &Value) -> bool {
-    name == "ask_user"
-        || name.ends_with("__ask_user")
-        || (name == "call_mcp_tool"
-            && input["ToolName"]
-                .as_str()
-                .is_some_and(|tool| tool == "ask_user" || tool.ends_with("__ask_user")))
+    let unwrapped = run_results::unwrap_mcp_call(name, input);
+    let name = unwrapped.as_ref().map_or(name, |(name, _)| name);
+    name == "ask_user" || name.ends_with("__ask_user")
 }
 
 /// Preserves pre-`ask_user` deliverables across engines whose final `result` event only contains a
@@ -543,22 +540,6 @@ pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<Str
     Ok(format!("上轮进度（仅作记录，计划不代表执行成功）。继续时先核对回执，更新未完成的步骤，不要重复提交或重试结果不明的写入。\n{}\n", clip(&snapshot.to_string(), 6144)))
 }
 
-fn unwrap_shell_command(command: &str) -> &str {
-    let command = command.trim();
-    for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "] {
-        if let Some(rest) = command.strip_prefix(prefix) {
-            if let Some(inner) = rest
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-            {
-                return inner.trim();
-            }
-        }
-    }
-    command
-}
-
 fn has_sensitive_command_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     for needle in [
@@ -661,13 +642,6 @@ fn sanitize_handoff_arg(raw: &str, max_chars: usize, keep_tail: bool) -> Option<
     })
 }
 
-fn parse_tool_input(raw: &Value) -> Value {
-    match raw {
-        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-        other => other.clone(),
-    }
-}
-
 fn push_unique_call(calls: &mut Vec<String>, seen: &mut HashSet<String>, entry: String) {
     if seen.insert(entry.clone()) {
         calls.push(entry);
@@ -732,22 +706,9 @@ fn collect_tool_call_entries(
         return;
     }
 
-    let raw_cmd = match &input["command"] {
-        Value::Array(words) => Some(
-            words
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        other => other
-            .as_str()
-            .or_else(|| text("CommandLine"))
-            .or_else(|| text("cmd"))
-            .map(str::to_owned),
-    };
-    if let Some(cmd) = raw_cmd.filter(|c| !c.trim().is_empty()) {
-        let unwrapped = unwrap_shell_command(&cmd);
+    let command = run_results::extract_command(input).or_else(|| text("cmd").map(str::to_owned));
+    if let Some(cmd) = command {
+        let unwrapped = run_results::unwrapped(&cmd).unwrap_or(&cmd);
         let item = if has_sensitive_command_token(unwrapped) {
             let exe = unwrapped.split_whitespace().next().unwrap_or("");
             match sanitize_handoff_arg(exe, 32, false) {
@@ -809,7 +770,7 @@ fn turn_tool_summary(c: &Connection, task: &str) -> rusqlite::Result<String> {
                     for b in blocks {
                         if matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
                             let name = b["name"].as_str().unwrap_or("");
-                            let input = parse_tool_input(&b["input"]);
+                            let input = run_results::parsed_input(&b["input"]);
                             collect_tool_call_entries(name, &input, &mut calls, &mut seen_calls);
                         }
                     }
@@ -873,7 +834,7 @@ fn turn_tool_summary(c: &Connection, task: &str) -> rusqlite::Result<String> {
                     Some("mcp_tool_call") => {
                         if first_time_item {
                             let name = item["tool"].as_str().unwrap_or("");
-                            let args = parse_tool_input(&item["arguments"]);
+                            let args = run_results::parsed_input(&item["arguments"]);
                             collect_tool_call_entries(name, &args, &mut calls, &mut seen_calls);
                         }
                         if is_completed && (item["status"] == "failed" || !item["error"].is_null())

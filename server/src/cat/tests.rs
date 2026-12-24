@@ -722,12 +722,12 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
     ]);
     // Default/main provider is claude (not installed) -> picks an installed engine instead.
     assert_eq!(
-        choose_provider(Some("claude"), &catalog, false, |_| None).as_deref(),
+        choose_provider(Some("claude"), &catalog, false, true, |_| None).as_deref(),
         Some("codex")
     );
     // Prefers a signed-in installed engine when known.
     assert_eq!(
-        choose_provider(Some("claude"), &catalog, false, |id| match id {
+        choose_provider(Some("claude"), &catalog, false, true, |id| match id {
             "codex" => Some(false),
             "opencode" => Some(true),
             _ => None,
@@ -737,12 +737,12 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
     );
     // Keeps the preferred provider (returns None for create_cat SQL default) when installed.
     assert_eq!(
-        choose_provider(Some("codex"), &catalog, false, |_| None),
+        choose_provider(Some("codex"), &catalog, false, true, |_| None),
         None
     );
     // No preferred provider -> picks an installed engine.
     assert_eq!(
-        choose_provider(None, &catalog, false, |_| None).as_deref(),
+        choose_provider(None, &catalog, false, true, |_| None).as_deref(),
         Some("codex")
     );
     // Nothing installed -> returns None to preserve existing fallback.
@@ -751,7 +751,7 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
         {"id":"codex","installed":false,"enabled":true}
     ]);
     assert_eq!(
-        choose_provider(Some("claude"), &none_installed, false, |_| None),
+        choose_provider(Some("claude"), &none_installed, false, true, |_| None),
         None
     );
 }
@@ -764,7 +764,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
     ]);
     // Cursor is NEVER picked on any OS, even when signed in.
     assert_eq!(
-        choose_provider_for_os(Some("claude"), &cursor_and_agy, false, true, |id| {
+        choose_provider(Some("claude"), &cursor_and_agy, false, true, |id| {
             Some(id == "cursor")
         })
         .as_deref(),
@@ -772,7 +772,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
     );
     // Non-macOS excludes both cursor and antigravity.
     assert_eq!(
-        choose_provider_for_os(Some("claude"), &cursor_and_agy, false, false, |_| Some(
+        choose_provider(Some("claude"), &cursor_and_agy, false, false, |_| Some(
             true
         )),
         None
@@ -781,7 +781,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
         {"id":"cursor","installed":true,"enabled":true}
     ]);
     assert_eq!(
-        choose_provider_for_os(None, &cursor_only, false, true, |_| Some(true)),
+        choose_provider(None, &cursor_only, false, true, |_| Some(true)),
         None
     );
 
@@ -828,7 +828,7 @@ mod provider_selection_properties {
                     {
                         for &sign in &signed_patterns {
                             let picked =
-                                choose_provider_for_os(preferred, &catalog, team, macos, |_| sign);
+                                choose_provider(preferred, &catalog, team, macos, |_| sign);
                             if eligible.is_empty()
                                 || preferred.is_some_and(|p| eligible.contains(&p))
                             {
@@ -900,7 +900,7 @@ mod provider_selection_properties {
                     .and_then(|idx| signed_states[idx])
             };
 
-            let picked = choose_provider_for_os(preferred, &catalog, team, macos, sign_for);
+            let picked = choose_provider(preferred, &catalog, team, macos, sign_for);
             if eligible.is_empty() || preferred.is_some_and(|p| eligible.contains(&p)) {
                 prop_assert_eq!(picked, None);
             } else {
@@ -958,15 +958,15 @@ mod provider_selection_properties {
             let vendors: Vec<VendorCandidate> = vendor_specs
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (engine, is_console, model))| VendorCandidate {
-                    id: if engine == "opencode" && is_console {
+                .map(|(idx, (engine, is_console, model))| (
+                    if engine == "opencode" && is_console {
                         providers::OPENCODE_CONSOLE.to_owned()
                     } else {
                         format!("vendor-{idx}")
                     },
-                    engine: engine.to_owned(),
+                    engine.to_owned(),
                     model,
-                })
+                ))
                 .collect();
             let default_vendor_owned = default_vendor_pick.map(|idx| format!("vendor-{idx}"));
             let default_vendor = default_vendor_owned.as_deref();
@@ -992,15 +992,15 @@ mod provider_selection_properties {
             let opencode_installed = eligible_clis.contains(&"opencode");
             let eligible_default_vendor = default_vendor.and_then(|dv| {
                 vendors.iter().find(|v| {
-                    v.id == dv
-                        && vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
+                    v.0 == dv
+                        && vendor_supports_workspace(&v.0, &v.1, team, opencode_installed)
                 })
             });
             let first_eligible_vendor = vendors.iter().find(|v| {
-                vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
+                vendor_supports_workspace(&v.0, &v.1, team, opencode_installed)
             });
 
-            let picked = choose_target_for_os(
+            let picked = choose_target(
                 preferred,
                 default_vendor,
                 &catalog,
@@ -1014,9 +1014,9 @@ mod provider_selection_properties {
                 prop_assert_eq!(
                     picked,
                     Some(CatTarget {
-                        engine: dv.engine.clone(),
-                        vendor: Some(dv.id.clone()),
-                        model: dv.model.clone(),
+                        engine: dv.1.clone(),
+                        vendor: Some(dv.0.clone()),
+                        model: dv.2.clone(),
                     })
                 );
             } else if !eligible_clis.is_empty() {
@@ -1042,9 +1042,9 @@ mod provider_selection_properties {
                 prop_assert_eq!(
                     &chosen,
                     &CatTarget {
-                        engine: v.engine.clone(),
-                        vendor: Some(v.id.clone()),
-                        model: v.model.clone(),
+                        engine: v.1.clone(),
+                        vendor: Some(v.0.clone()),
+                        model: v.2.clone(),
                     }
                 );
                 prop_assert_ne!(chosen.engine.as_str(), "cursor");
@@ -1429,19 +1429,19 @@ async fn cat_vendor_candidates_skips_errored_and_unrunnable_opencode_vendors() {
     // opencode-console on personal workbenches, and excludes opencode in team mode.
     let empty_catalog = test_catalog(&[]);
     let vendors = vec![
-        VendorCandidate {
-            id: "custom-opencode".into(),
-            engine: "opencode".into(),
-            model: Some("custom-oc-model".into()),
-        },
-        VendorCandidate {
-            id: providers::OPENCODE_CONSOLE.into(),
-            engine: "opencode".into(),
-            model: Some("console-free".into()),
-        },
+        (
+            "custom-opencode".into(),
+            "opencode".into(),
+            Some("custom-oc-model".into()),
+        ),
+        (
+            providers::OPENCODE_CONSOLE.into(),
+            "opencode".into(),
+            Some("console-free".into()),
+        ),
     ];
     assert_eq!(
-        choose_target_for_os(None, None, &empty_catalog, &vendors, false, true, |_| None),
+        choose_target(None, None, &empty_catalog, &vendors, false, true, |_| None),
         Some(CatTarget {
             engine: "opencode".into(),
             vendor: Some(providers::OPENCODE_CONSOLE.into()),
@@ -1449,7 +1449,7 @@ async fn cat_vendor_candidates_skips_errored_and_unrunnable_opencode_vendors() {
         })
     );
     assert_eq!(
-        choose_target_for_os(None, None, &empty_catalog, &vendors, true, true, |_| None),
+        choose_target(None, None, &empty_catalog, &vendors, true, true, |_| None),
         None
     );
 }
