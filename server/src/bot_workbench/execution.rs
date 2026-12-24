@@ -680,6 +680,9 @@ fn collect_tool_call_entries(
     calls: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
+    if let Some((name, args)) = run_results::unwrap_mcp_call(raw_name, input) {
+        return collect_tool_call_entries(&name, &args, calls, seen);
+    }
     let Some(name) = sanitize_handoff_tool_name(raw_name) else {
         return;
     };
@@ -720,22 +723,13 @@ fn collect_tool_call_entries(
         return;
     }
 
-    for key in [
-        "file_path",
-        "filePath",
-        "notebook_path",
-        "path",
-        "AbsolutePath",
-        "TargetFile",
-    ] {
-        if let Some(raw_path) = text(key) {
-            push_unique_call(
-                calls,
-                seen,
-                format_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true),
-            );
-            return;
-        }
+    if let Some(raw_path) = run_results::input_path(input) {
+        push_unique_call(
+            calls,
+            seen,
+            format_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true),
+        );
+        return;
     }
 
     let raw_cmd = match &input["command"] {
@@ -767,9 +761,11 @@ fn collect_tool_call_entries(
         return;
     }
 
-    for key in ["pattern", "query", "repo", "url", "bot", "topic", "target"] {
+    for key in [
+        "pattern", "query", "Query", "repo", "url", "Url", "bot", "topic", "target",
+    ] {
         if let Some(val) = text(key) {
-            let val = if key == "url" {
+            let val = if key.eq_ignore_ascii_case("url") {
                 if has_sensitive_command_token(val) {
                     continue;
                 }
@@ -1774,8 +1770,28 @@ pub(super) fn next_run(a: &App, c: &Connection, bot_id: &str) -> Result<Option<S
         a.hooks.policy().shared(a),
     )?)
 }
+/// Ends the processes of turns stopped in a transaction that has since been committed
+/// (`messages::steer_as`).
+fn signal_stopped(a: &App) -> rusqlite::Result<()> {
+    let registered: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
+    if registered.is_empty() {
+        return Ok(());
+    }
+    let c = a.db();
+    let mut stopped = c.prepare_cached(
+        "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) AND status='stopped'",
+    )?;
+    let mut rows = stopped.query([json!(registered).to_string()])?;
+    while let Some(row) = rows.next()? {
+        crate::signal_stop(a, row.get_ref(0)?.as_str()?);
+    }
+    Ok(())
+}
 /// Starts queued chats until every available conversation has a worker.
 pub fn drain(a: &App, bot_id: &str) {
+    if let Err(e) = signal_stopped(a) {
+        eprintln!("could not signal stopped turns: {e}");
+    }
     // Whatever just ended may be the last thing a held report waited for.
     fleet::release(a);
     // Check-then-launch must be one step, or two callers could start two runs.
@@ -1816,6 +1832,43 @@ pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
         drain(a, &bot);
     }
     Ok(())
+}
+
+#[test]
+fn a_handoff_names_what_antigravitys_wrapped_tools_worked_on() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','antigravity','');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','','completed','t');",
+    )
+    .unwrap();
+    for (name, input) in [
+        (
+            "call_mcp_tool",
+            json!({"ServerName":"genmubot","ToolName":"connector_get",
+                "Arguments":"{\"connector\":\"github\",\"path\":\"/user/repos?page=2\"}"}),
+        ),
+        ("list_dir", json!({"DirectoryPath":"/work/src"})),
+        ("search_web", json!({"Query":"tokio watch"})),
+    ] {
+        let block = json!([{"type":"tool_use","name":name,"input":input}]);
+        event(
+            &c,
+            "t",
+            "output",
+            json!({"type":"assistant","message":{"content":block}}),
+        )
+        .unwrap();
+    }
+    let summary = turn_tool_summary(&c, "t").unwrap();
+    for shown in [
+        "connector_get(github /user/repos)",
+        "list_dir(/work/src)",
+        "search_web(tokio watch)",
+    ] {
+        assert!(summary.contains(shown), "{summary}");
+    }
 }
 
 #[test]

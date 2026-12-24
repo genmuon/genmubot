@@ -248,7 +248,9 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
 }
 
 fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
-    let c = a.read_db();
+    let guard = a.read_db();
+    // One snapshot: a turn deleted between two of these reads would fail the whole list.
+    let c = guard.unchecked_transaction()?;
     // Only the entry's own read names a reader; a person's request never reaches this list.
     let shared = a.hooks.policy().shared(a);
     let reader = reader.filter(|_| shared);

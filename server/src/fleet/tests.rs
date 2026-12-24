@@ -518,7 +518,7 @@ async fn an_answer_continues_the_delegated_job_without_raising_its_scope() {
     )
     .unwrap();
     assert_eq!(
-        bot_workbench::steer_as(&a, &c, "b", "", "Another job", None).unwrap(),
+        bot_workbench::steer_as(&c, "b", "", "Another job", None).unwrap(),
         ("Another job".to_owned(), None)
     );
     assert_eq!(task(&c, &continued).unwrap()["status"], "running");

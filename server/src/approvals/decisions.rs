@@ -182,7 +182,6 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             let owner = a.hooks.policy().author_of(&tx, task)?;
             let thread = bot_workbench::thread_of(&tx, task)?;
             bot_workbench::steer_as(
-                &a,
                 &tx,
                 &bot,
                 &thread,
