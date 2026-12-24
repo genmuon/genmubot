@@ -102,6 +102,11 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 """
 
+KATEX_FONTS = """Copyright (c) 2009-2010 Design Science, Inc.
+Copyright (c) 2014-2018 Khan Academy (KaTeX)
+
+""" + (root / "client-rune/assets/fonts/OFL.txt").read_text().split("\n\n", 1)[1].strip()
+
 # Code we adapted, plus data, fonts and icons that ship inside the app.
 by_hand = [
     ("T3 Code", "MIT", "https://github.com/pingdotgg/t3code", MIT.format("2026 T3 Tools Inc.")),
@@ -114,6 +119,9 @@ by_hand = [
     ("Unicode Emoji", "Unicode-3.0", "https://www.unicode.org/emoji/", UNICODE),
     ("Allo", "OFL-1.1", "https://allo.joshpuckett.me", (root / "client-rune/assets/fonts/Allo-OFL.txt").read_text().strip()),
     ("Geist, Noto Sans, Noto Serif, Noto Color Emoji", "OFL-1.1", "https://fonts.google.com", (root / "client-rune/assets/fonts/OFL.txt").read_text().strip()),
+    # The formula engine and its fonts, which rune-kit carries as assets and not as crates.
+    ("RaTeX", "MIT", "https://github.com/erweixin/RaTeX", MIT.format("erweixin")),
+    ("KaTeX Fonts", "OFL-1.1", "https://github.com/KaTeX/KaTeX", KATEX_FONTS),
     ("Solar Icons", "CC-BY-4.0", "https://www.figma.com/community/file/1166831539721848736", ""),
     ("Lucide", "ISC", "https://lucide.dev", LUCIDE),
     ("Simple Icons", "CC0-1.0", "https://simpleicons.org", ""),
