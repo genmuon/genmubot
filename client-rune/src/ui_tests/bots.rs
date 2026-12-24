@@ -2126,7 +2126,7 @@ fn the_phone_s_drawer_has_what_waits_and_the_files_and_makes_way_for_a_choice() 
     let mut rt = open_rt((390., 844.), |s| {
         s.messages = vec![
             json!({"id":"1","entry":1,"role":"user","text":"见 [周报](<genmubot-space:mine/周报.md>)",
-                "attachments":[{"id":"a","filename":"报价.pdf"},{"id":"b","filename":"素材.zip"}]}),
+                "attachments":[{"id":"a","filename":"报价.pdf"},{"id":"b","filename":"素材.rar"}]}),
             ask("q-1", 2, &"这一版的报价先发给谁确认？".repeat(20)),
             ask("q-2", 3, "发给谁？\n先看价格再定。"),
         ];

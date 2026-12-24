@@ -115,32 +115,22 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
             "empty": t("空表格", &[]),
             "rows": t("只显示前 {0} 行", &["{0}"]),
             "sheet": t("工作表", &[]),
+            "noFiles": t("没有文件", &[]),
             "copy": t("复制", &[]),
             "copied": t("已复制", &[]),
             "copyFailed": t("复制失败", &[]),
             "fitWidth": t("适应宽度", &[]),
-            "prevPage": t("上一页", &[]),
-            "nextPage": t("下一页", &[]),
             "prevMatch": t("上一个", &[]),
             "nextMatch": t("下一个", &[]),
             "findPlaceholder": t("查找…", &[]),
             "closeSearch": t("关闭搜索", &[]),
             "toc": t("目录", &[]),
             "filterRows": t("筛选行…", &[]),
-            "wrap": t("换行", &[]),
-            "lineNumbers": t("行号", &[]),
-            "prettyJson": t("格式化", &[]),
-            "rawJson": t("原始", &[]),
             "noMatches": t("无匹配", &[]),
-            "sheetDimensions": t("{0} 行 × {1} 列", &["{0}", "{1}"]),
-            "lineCount": t("{0} 行", &["{0}"]),
-            "charCount": t("{0} 字", &["{0}"]),
             "pageIndicator": t("第 {0} / {1} 页", &["{0}", "{1}"]),
             "rendering": t("正在渲染…", &[]),
             "zoomIn": t("放大视图", &[]),
             "zoomOut": t("缩小视图", &[]),
-            "fontIncrease": t("增大字号", &[]),
-            "fontDecrease": t("减小字号", &[]),
         }
     });
     if let Some((start, end)) = target_line {
@@ -922,9 +912,6 @@ fn build_code_preview(
             "zoomIn": t("放大预览", &[]),
             "zoomOut": t("缩小预览", &[]),
             "zoomReset": t("重置缩放", &[]),
-            "bgLight": t("浅色背景", &[]),
-            "bgDark": t("深色背景", &[]),
-            "bgGrid": t("透明棋盘", &[]),
             "previewFailed": t("预览失败", &[]),
             "unsupportedMermaid": t("暂不支持此 Mermaid 图表类型，已切换为源码视图", &[]),
         }
@@ -941,9 +928,9 @@ fn build_code_preview(
         14.0
     };
     let palette = if options.dark {
-        "--ui-ink:#f2f2f7;--ui-ink-2:#c5c5ce;--ui-ink-3:#aaaab7;--gm-raised-fill:#25252b;--gm-well-fill:#1e1e24;--gm-separator:#ffffff20;--gm-tint:#ffffff08;--ui-accent-ink:#a7b5ff;--cp-grid-bg:#1e1e24;--cp-grid-tile:#2c2c36;"
+        "--ui-ink:#f2f2f7;--ui-ink-2:#c5c5ce;--ui-ink-3:#aaaab7;--gm-raised-fill:#25252b;--gm-well-fill:#1e1e24;--gm-separator:#ffffff20;--gm-tint:#ffffff08;--ui-accent-ink:#a7b5ff;"
     } else {
-        "--ui-ink:#202026;--ui-ink-2:#62626b;--ui-ink-3:#85858e;--gm-raised-fill:#ffffff;--gm-well-fill:#f2f2f6;--gm-separator:#00000018;--gm-tint:#00000004;--ui-accent-ink:#4c5dd6;--cp-grid-bg:#f4f4f8;--cp-grid-tile:#dcdce4;"
+        "--ui-ink:#202026;--ui-ink-2:#62626b;--ui-ink-3:#85858e;--gm-raised-fill:#ffffff;--gm-well-fill:#f2f2f6;--gm-separator:#00000018;--gm-tint:#00000004;--ui-accent-ink:#4c5dd6;"
     };
     let html_frame = if kind == CodePreviewKind::Html {
         "<iframe id=\"html-frame\" class=\"cp-frame\" sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\"></iframe>"
@@ -1067,8 +1054,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unpreviewable_svg_unknown_and_invalid_names() {
-        for name in ["script.svg", "x.exe", "", "x\n.txt"] {
+    fn rejects_unknown_and_invalid_names() {
+        for name in ["x.exe", "", "x\n.txt"] {
             assert!(page(name, b"x", Options::default()).is_err());
         }
         assert!(page("x.txt", &vec![0; MAX_BYTES + 1], Options::default()).is_err());
@@ -1123,8 +1110,6 @@ mod tests {
         let labels = payload["labels"].as_object().unwrap();
         for key in [
             "fitWidth",
-            "prevPage",
-            "nextPage",
             "prevMatch",
             "nextMatch",
             "findPlaceholder",
@@ -1152,6 +1137,8 @@ mod tests {
             ("doc.docx", "word"),
             ("sheet.xlsx", "sheet"),
             ("deck.pptx", "slides"),
+            ("book.epub", "book"),
+            ("logo.svg", "picture"),
             ("readme.md", "text"),
             ("config.json", "text"),
         ];
@@ -1170,17 +1157,7 @@ mod tests {
             let payload = extract_payload_json(&html);
             assert_eq!(payload["kind"].as_str(), Some(expected_kind));
             let labels = payload["labels"].as_object().unwrap();
-            for key in [
-                "toc",
-                "filterRows",
-                "wrap",
-                "lineNumbers",
-                "prettyJson",
-                "rawJson",
-                "sheetDimensions",
-                "lineCount",
-                "charCount",
-            ] {
+            for key in ["toc", "filterRows", "copy", "noFiles"] {
                 assert!(
                     labels
                         .get(key)
@@ -1454,20 +1431,6 @@ mod tests {
         assert!(light_doc.contains("--ui-shimmer-base:#f6f7fa;"));
         assert!(dark_doc.contains("--ui-shimmer-base:#2a2a32;"));
 
-        let light_cp = String::from_utf8(
-            code_preview(
-                CodePreviewKind::Html,
-                "<p>hi</p>",
-                "HTML",
-                Options {
-                    dark: false,
-                    ..Options::default()
-                },
-            )
-            .unwrap()
-            .body,
-        )
-        .unwrap();
         let dark_cp = String::from_utf8(
             code_preview(
                 CodePreviewKind::Html,
@@ -1482,10 +1445,6 @@ mod tests {
             .body,
         )
         .unwrap();
-        assert!(light_cp.contains("--cp-grid-bg:#f4f4f8;"));
-        assert!(dark_cp.contains("--cp-grid-bg:#1e1e24;"));
-        assert!(light_cp.contains("--cp-grid-tile:#dcdce4;"));
-        assert!(dark_cp.contains("--cp-grid-tile:#2c2c36;"));
         let css = code_preview_css();
         let frame_rule = css
             .split(".cp-frame")
@@ -1584,10 +1543,19 @@ mod tests {
             ("word.docx", include_bytes!("../tests/office/libreoffice.docx")),
             ("sheet.xlsx", include_bytes!("../tests/office/libreoffice.xlsx")),
             ("slides.pptx", include_bytes!("../tests/office/libreoffice.pptx")),
+            ("crowded.pptx", include_bytes!("../tests/office/crowded.pptx")),
             ("table.csv", "名称,值\n中文,3\n\"多行\n内容\",4\n".as_bytes()),
             ("unsafe.html", b"<script>window.documentPwned=true;fetch('https://example.invalid/leak')</script><iframe src='file:///etc/passwd'></iframe>"),
             ("links.md", b"# Safe heading\n\n[unsafe](javascript:alert(1)) ![remote image](https://example.invalid/tracker.png)\n\n<script>window.documentPwned=true</script>\n\n| A | B |\n| - | - |\n| 1 | 2 |"),
             ("invalid.docx", b"not a zip"),
+            ("old.doc", include_bytes!("../tests/office/old.doc")),
+            ("old.xls", include_bytes!("../tests/office/old.xls")),
+            ("old.ppt", include_bytes!("../tests/office/old.ppt")),
+            ("open.odt", include_bytes!("../tests/office/open.odt")),
+            // Any zip lists its files; this one happens to be a document.
+            ("files.zip", include_bytes!("../tests/office/libreoffice.docx")),
+            ("notes.ipynb", br##"{"nbformat":4,"cells":[{"cell_type":"markdown","source":["# Sales"]},{"cell_type":"code","source":"df","outputs":[{"output_type":"execute_result","data":{"text/html":"<table><tr><td>1</td></tr></table><script>window.documentPwned=true</script><img src=x onerror='window.documentPwned=true'>"}}]}]}"##),
+            ("dark.svg", b"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60'><script>window.documentPwned=true</script><circle cx='30' cy='30' r='20' fill='#111'/><image href='https://example.invalid/leak.png' width='9' height='9'/></svg>"),
             ("sjis.csv", b"\x82\xb2\x90\xbf\x8b\x81\x8f\x91,\x8b\xe0\x8a\x7a\r\n\x83\x65\x83\x58\x83\x67,100"),
             ("taiwan.csv", b"\xb5\x6f\xb2\xbc\xaa\xf7\xc3\x42\xa6\x58\xad\x70,1"),
             ("bom.txt", b"\xff\xfe\x0d\x54\x4d\x52\x09\x00\x24\x50"),
@@ -1604,13 +1572,28 @@ mod tests {
         let rows = (0..2002)
             .map(|index| format!("row{index},value\n"))
             .collect::<String>();
-        let long = page("long.csv", rows.as_bytes(), Options::default()).unwrap();
-        std::fs::write(
-            directory.join("long.csv.headers.json"),
-            serde_json::to_vec(&long.headers).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(directory.join("long.csv.html"), long.body).unwrap();
+        let headings = (0..40)
+            .map(|index| format!("## Part {index}\n\ntext\n\n"))
+            .collect::<String>();
+        // JSON on one line that ends too early, and one with a number no float holds.
+        let broken = r#"{"a": 1,"b":[tru e,  2],"c":"x"#.to_string();
+        let exact = r#"{"id":12345678901234567890,"list":[1.10,{}]}"#.to_string();
+        let deep = "[".repeat(3000) + &"]".repeat(3000);
+        for (name, text) in [
+            ("long.csv", rows),
+            ("long.md", headings),
+            ("broken.json", broken),
+            ("exact.json", exact),
+            ("deep.json", deep),
+        ] {
+            let long = page(name, text.as_bytes(), Options::default()).unwrap();
+            std::fs::write(
+                directory.join(format!("{name}.headers.json")),
+                serde_json::to_vec(&long.headers).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(directory.join(format!("{name}.html")), long.body).unwrap();
+        }
         let shape = pdf_file(&[
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 4 0 R >>",
             "<< /Length 24 >>\nstream\n0.2 0.3 0.8 rg 10 10 80 50 re f\nendstream",
