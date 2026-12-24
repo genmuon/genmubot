@@ -2887,11 +2887,12 @@ fn previewing_mail_keeps_the_unrelated_mailbox_and_never_requests_a_message_body
 #[test]
 fn kept_mail_rows_follow_the_mailbox_when_its_view_changes() {
     let mut s = bench();
+    let folder = s.mail.boxes[MAIL].folder.clone();
     links::add(
         &mut s,
         Destination::Mail {
             pane: MAIL.into(),
-            folder: s.mail.boxes[MAIL].folder.clone(),
+            folder,
             filter: Filter::Unread,
         },
     );
