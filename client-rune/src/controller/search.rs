@@ -152,7 +152,8 @@ pub(super) fn found(
     tx: &mut Tx,
 ) -> bool {
     let find = &mut state.search.find;
-    if find.read.as_ref() != Some(&read) {
+    // Enter can ask again before the first answer: the second one moves nothing.
+    if find.read.as_ref() != Some(&read) || find.hits.is_some() {
         return false;
     }
     match reply {
@@ -180,11 +181,20 @@ pub(crate) fn jump_to_match(state: &mut State, tx: &mut Tx) {
         assistant,
         card: None,
     });
-    // One newer than the page is shown by the chat's next read.
+    // One newer than the page is shown by the chat's next read. What a compaction kept stands in
+    // its own row, under the entry that asked for it.
     if crate::model::max_message_entry_id(&state.messages).is_some_and(|newest| entry_id <= newest)
+        || state
+            .messages
+            .iter()
+            .any(|message| compaction(message, &entry["task_id"]))
     {
         after_chat(state, &[entry], tx);
     }
+}
+
+fn compaction(message: &Value, task: &Value) -> bool {
+    message["origin"] == "compact" && message["task_id"] == *task
 }
 
 pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> bool {
@@ -215,7 +225,10 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| message["task_id"] == task && message["role"] == role)
+            .filter(|(_, message)| {
+                message["task_id"] == task
+                    && (message["role"] == role || compaction(message, &entry["task_id"]))
+            })
             .flat_map(|(index, message)| {
                 entry_ids(message)
                     .chain(message["id"].as_i64())
@@ -883,6 +896,61 @@ mod tests {
             assert!(rt.state.composer.text.contains('!'));
             // The answer to a closed bar moves nothing.
             assert!(!found(&mut rt.state, read, Ok(vec![]), &mut Tx::default()));
+        }
+    }
+
+    #[test]
+    fn a_second_answer_to_the_same_words_keeps_the_place() {
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        open_find(&mut rt);
+        let read = found_in(&mut rt, "天气", &[110, 130, 164]);
+        find_key(&mut rt, Key::Enter, Mods::default());
+        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        assert!(!found(&mut rt.state, read, Ok(vec![]), &mut Tx::default()));
+        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+    }
+
+    #[test]
+    fn a_match_in_what_a_compaction_kept_leads_to_its_row() {
+        // Followed by another turn, and as the last thing in the chat.
+        for later in [true, false] {
+            let mut rt = find_chat(None, (1180.0, 800.0));
+            let mut entries = (100..165).map(entry).collect::<Vec<_>>();
+            entries.push(json!({"id":170,"kind":"user_message","task_id":"c","origin":"compact","content":"压缩上下文"}));
+            entries.push(json!({"id":171,"kind":"event","task_id":"c",
+                "event":{"id":9,"kind":"output","data":{"type":"item.completed","item":{"type":"agent_message","text":"天气的摘要"}}}}));
+            if later {
+                entries.push(entry(180));
+            }
+            rt.update_if(|state, tx| {
+                apply(
+                    state,
+                    Event::ChatPrepared {
+                        view: state.chat_view,
+                        bot: "alpha".into(),
+                        thread: None,
+                        prepared: prepared_fixture(json!({"entries": entries, "older": true,
+                            "tasks": [{"id":"c","status":"completed"}]})),
+                    },
+                    tx,
+                )
+            });
+            let hit = FindHit {
+                entry_id: 171,
+                from: "bot".into(),
+                task_id: "c".into(),
+            };
+            open_find(&mut rt);
+            rt.state.search.find.hits = Some(vec![hit]);
+            rt.update_if(|state, tx| {
+                jump_to_match(state, tx);
+                true
+            });
+            assert!(
+                rt.state.search.highlight.is_some_and(|(on, _)| on == 170),
+                "{later}"
+            );
+            assert!(rt.state.search.location.is_none() && rt.state.error.is_none());
         }
     }
 

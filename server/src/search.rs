@@ -659,6 +659,11 @@ fn collect_hits(
     Ok(())
 }
 
+/// CROSS keeps the match outermost. For one Bot SQLite would otherwise run it again for each of
+/// its entries.
+const MATCHED: &str =
+    "chat_search_fts CROSS JOIN bot_chat_entries ce ON ce.id=chat_search_fts.rowid";
+
 fn scan_with_sync(
     c: &Connection,
     q: &str,
@@ -683,7 +688,7 @@ fn scan_with_sync(
     let mut search = |fts: Option<String>, hits: &mut Vec<Value>| {
         let (source, order, predicate, term, output) = if let Some(expr) = fts {
             (
-                "chat_search_fts JOIN bot_chat_entries ce ON ce.id=chat_search_fts.rowid",
+                MATCHED,
                 "chat_search_fts.rowid",
                 "chat_search_fts MATCH ?1".to_owned(),
                 expr,
@@ -1890,6 +1895,23 @@ mod tests {
             assert_eq!(visible.len(), 1, "fts={fts}");
             assert_eq!(visible[0]["text"], "喵，到设置页修改。");
         }
+    }
+
+    #[test]
+    fn finding_in_one_bot_matches_the_words_once() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        let first: String = c
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT ce.id FROM {MATCHED}
+                     WHERE chat_search_fts MATCH ?1 AND ce.bot_id=?2 ORDER BY chat_search_fts.rowid DESC"
+                ),
+                ["a", "b"],
+                |r| r.get("detail"),
+            )
+            .unwrap();
+        assert!(first.contains("chat_search_fts"), "{first}");
     }
 
     #[tokio::test]
