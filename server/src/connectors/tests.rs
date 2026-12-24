@@ -395,12 +395,13 @@ async fn a_long_tool_reply_is_cut_for_bots_but_whole_for_cards() {
     signed_in(&hub, "notion");
     let long = "长".repeat(RESPONSE_LIMIT / 2);
     let reply = rpc(2, json!({"content":[{"type":"text","text":long}]}));
-    let answers = [
+    let answers = vec![
         (MCP_HELLO.0, rpc(1, json!({}))),
         ("202 Accepted", String::new()),
+        ("200 OK", reply.clone()),
         ("200 OK", reply),
     ];
-    mock(&hub, [answers.clone(), answers].concat()).await;
+    mock(&hub, answers).await;
     let fetch = req(
         "notion",
         "TOOL",
@@ -423,17 +424,13 @@ async fn a_broken_or_repeating_second_page_never_becomes_the_catalog() {
         let a = crate::solo_app();
         let hub = hub();
         signed_in(&hub, "notion");
-        let mut answers = Vec::new();
-        for body in [
-            json!({"tools":[{"name":"first"}],"nextCursor":"again"}),
-            page,
-        ] {
-            answers.extend([
-                (MCP_HELLO.0, rpc(1, json!({}))),
-                ("202 Accepted", String::new()),
-                ("200 OK", rpc(2, body)),
-            ]);
-        }
+        let first = json!({"tools":[{"name":"first"}],"nextCursor":"again"});
+        let answers = vec![
+            (MCP_HELLO.0, rpc(1, json!({}))),
+            ("202 Accepted", String::new()),
+            ("200 OK", rpc(2, first)),
+            ("200 OK", rpc(3, page)),
+        ];
         mock(&hub, answers).await;
         assert!(hub
             .list_tools(&a, builtin("notion").unwrap())
@@ -517,14 +514,18 @@ async fn tool_pagination_cannot_cache_an_incomplete_catalog() {
     let a = crate::solo_app();
     let hub = hub();
     signed_in(&hub, "notion");
-    let mut answers = Vec::new();
-    for page in 0..10 {
-        answers.extend([
-            (MCP_HELLO.0, rpc(1, json!({}))),
-            ("202 Accepted", String::new()),
-            ("200 OK", rpc(2, json!({"tools":[{"name":format!("tool-{page}")}],"nextCursor":format!("page-{}",page+1)}))),
-        ]);
-    }
+    let mut answers = vec![
+        (MCP_HELLO.0, rpc(1, json!({}))),
+        ("202 Accepted", String::new()),
+    ];
+    answers.extend((0..10).map(|page| {
+        let next = format!("page-{}", page + 1);
+        let tools = json!([{"name":format!("tool-{page}")}]);
+        (
+            "200 OK",
+            rpc(2 + page, json!({"tools":tools,"nextCursor":next})),
+        )
+    }));
     mock(&hub, answers).await;
     let error = hub
         .list_tools(&a, builtin("notion").unwrap())
@@ -1091,21 +1092,18 @@ async fn notion_sidebar_caches_missing_optional_tools_but_not_failed_calls() {
         }
         let mut answers = listing(json!(tools));
         if failed.is_some() {
+            // A failed call ends the shared session; the next opens its own.
             answers.extend([
+                ("503 Unavailable", String::new()),
                 (MCP_HELLO.0, rpc(1, json!({}))),
                 ("202 Accepted", String::new()),
-                ("503 Unavailable", String::new()),
             ]);
         }
         let page = json!({"results":[{"title":"Doc","url":"https://app.notion.com/p/1"}]});
-        answers.extend([
-            (MCP_HELLO.0, rpc(1, json!({}))),
-            ("202 Accepted", String::new()),
-            (
-                "200 OK",
-                rpc(2, json!({"content":[{"text":page.to_string()}]})),
-            ),
-        ]);
+        answers.push((
+            "200 OK",
+            rpc(2, json!({"content":[{"text":page.to_string()}]})),
+        ));
         mock(&a.connectors, answers).await;
         let read = || {
             notion(
@@ -1123,6 +1121,79 @@ async fn notion_sidebar_caches_missing_optional_tools_but_not_failed_calls() {
             assert_eq!(read().await.unwrap().0, first);
         }
     }
+}
+
+#[tokio::test]
+async fn notion_calls_share_a_session_until_notion_ends_it() {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(AtomicUsize::new(0));
+    let ids: Arc<Mutex<Vec<(String, u64)>>> = Default::default();
+    let upstream = Router::new().fallback({
+        let (hellos, ended, ids) = (hellos.clone(), ended.clone(), ids.clone());
+        move |headers: HeaderMap, Json(msg): Json<Value>| async move {
+            let session = headers.get("mcp-session-id").map(|v| v.to_str().unwrap());
+            match msg["method"].as_str().unwrap() {
+                "initialize" => {
+                    let id = format!("s{}", hellos.fetch_add(1, Ordering::SeqCst) + 1);
+                    ([("mcp-session-id", id)], Json(json!({"id":1,"result":{}}))).into_response()
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                _ if session == Some(&format!("s{}", ended.load(Ordering::SeqCst))) => {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+                _ => {
+                    let id = msg["id"].as_u64().unwrap();
+                    ids.lock().unwrap().push((session.unwrap().into(), id));
+                    Json(json!({"id":id,"result":{}})).into_response()
+                }
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = crate::solo_app();
+    signed_in(&a.connectors, "notion");
+    a.connectors
+        .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let notion = builtin("notion").unwrap();
+    let call = || {
+        a.connectors
+            .mcp(&a, notion, "tools/call", json!({"name":"x"}))
+    };
+
+    // Reads sent together wait for one handshake, and no id repeats within the session.
+    let (one, two) = tokio::join!(call(), call());
+    one.and(two).unwrap();
+    assert_eq!(hellos.load(Ordering::SeqCst), 1);
+    let mut seen = std::mem::take(&mut *ids.lock().unwrap());
+    seen.sort();
+    assert_eq!(seen, [("s1".to_owned(), 2), ("s1".to_owned(), 3)]);
+
+    ended.store(1, Ordering::SeqCst);
+    call().await.unwrap();
+    assert_eq!(hellos.load(Ordering::SeqCst), 2);
+    assert_eq!(*ids.lock().unwrap(), [("s2".to_owned(), 2)]);
+
+    // Another sign-in never speaks in the session of the one before it.
+    a.connectors
+        .store
+        .update("notion", |e| {
+            e.fields.insert("access_token".into(), "other".into());
+        })
+        .unwrap();
+    call().await.unwrap();
+    assert_eq!(hellos.load(Ordering::SeqCst), 3);
+    server.abort();
 }
 
 /// Notion renamed the tools that list pages, and the widget said the owner had no pages.
