@@ -510,6 +510,7 @@ fn switch_account(state: &mut State) -> bool {
             }
             // Each backend counts its own sessions.
             *monitor().lock().unwrap_or_else(|error| error.into_inner()) = Monitor::default();
+            notifications::native::withdraw_replies();
             notifications::native::clear_routes();
             content::invalidate();
             downloads::invalidate();

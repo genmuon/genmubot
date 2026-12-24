@@ -49,9 +49,18 @@ pub struct Notice {
     pub reply: Option<Reply>,
 }
 
+/// No backend session has this number. Each account's backend counts its own sessions, so an old
+/// number may be another account's current one.
+pub const ENDED: u32 = u32::MAX;
+
+/// The longest question answered from a notification. Windows shows about three lines of it and a
+/// macOS banner two; the rest would be answered unseen.
+const SHOWN_WHOLE: usize = 80;
+
 /// Words typed into a notification go to its target, on the backend session it came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reply {
+    /// [`ENDED`] once that session is over.
     pub session: u32,
     /// The question the words answer; None is an ordinary message after a finished reply.
     pub question: Option<String>,
@@ -118,14 +127,17 @@ pub fn offer_answer(
         .iter()
         .find(|row| row["id"] == card["id"])
         .and_then(|row| row["request"]["body"]["questions"][0]["question"].as_str())
-        .filter(|words| !words.trim().is_empty() && words.chars().count() <= 400)
+        .map(str::trim)
+        .filter(|words| {
+            !words.is_empty() && !words.contains('\n') && words.chars().count() <= SHOWN_WHOLE
+        })
     else {
         return;
     };
     let (Some(question), Some(tab)) = (card["id"].as_str(), card["thread"].as_str()) else {
         return;
     };
-    notice.body = format!("{}\n{}", notice.body, plain(words, 400));
+    notice.body = format!("{}\n{}", notice.body, plain(words, SHOWN_WHOLE));
     notice.target.tab = Some(tab.to_owned());
     notice.reply = Some(Reply {
         session,
@@ -434,11 +446,14 @@ pub mod native {
             Some((self.callback.clone()?, click))
         }
 
-        /// Forgets where clicks led. What can still be replied to keeps its (ended) session, so
-        /// words already being typed into it can be told apart and kept.
+        /// Forgets where clicks led. What can still be replied to stays, its session ended, so
+        /// words already being typed into it are kept and never sent.
         fn retire(&mut self) {
             self.targets.retain(|_, route| {
                 route.stale = true;
+                if let Some(reply) = &mut route.reply {
+                    reply.session = super::ENDED;
+                }
                 route.reply.is_some()
             });
             self.order.retain(|id| self.targets.contains_key(id));
@@ -587,6 +602,16 @@ pub mod native {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .targets
                     .remove(&notice.id);
+                // Turned off by the person: their choice, not a failure to report.
+                let (tell, told) = std::sync::mpsc::channel();
+                rune_mac::notify::permission(move |now| {
+                    let _ = tell.send(now);
+                });
+                if told.recv_timeout(std::time::Duration::from_secs(1))
+                    == Ok(rune_mac::notify::Permission::Denied)
+                {
+                    return Ok(Submission::Submitted);
+                }
                 // OS errors never need the private notification text in application logs.
                 Err("系统未接受通知请求".into())
             }
@@ -728,7 +753,7 @@ pub mod native {
             assert!(opened(&routes, "notice-298").is_none());
             assert_eq!(
                 replied(&routes, "notice-298"),
-                Some(("bot-298".into(), 7, "hi".into()))
+                Some(("bot-298".into(), super::super::ENDED, "hi".into()))
             );
             assert_eq!(replied(&routes, "notice-299"), lost);
             assert_eq!((routes.targets.len(), routes.order.len()), (128, 128));
@@ -973,7 +998,13 @@ mod tests {
             ("a command", with("command", json!("ls")), 1, false),
             (
                 "too long to read here",
-                with("question", json!("长".repeat(401))),
+                with("question", json!("长".repeat(81))),
+                1,
+                false,
+            ),
+            (
+                "more lines than may show",
+                with("question", json!("背景\n要删掉旧的吗？")),
                 1,
                 false,
             ),

@@ -168,12 +168,35 @@ fn kept(s: &mut State, at: &crate::composition::Conversation, text: &str, why: &
                 at.thread.clear();
             }
             s.append_draft(&at, text);
-            t(
+            let told = t(
                 "给「{0}」的回复没有发出，已放进草稿：{1}",
                 &[&name, &t_server(why)],
-            )
+            );
+            unsent(&at, name, &told);
+            told
         }
         None => t("回复没有发出，原来的对话已经不在这里：{0}", &[text]),
+    });
+}
+
+/// Says so where the words were typed, when the window is not in front to show it. A click opens
+/// the conversation with the draft.
+fn unsent(at: &crate::composition::Conversation, name: String, told: &str) {
+    use crate::desktop::notifications::{Notice, Target, native};
+    if native::app_focused() {
+        return;
+    }
+    // The window has the message as well, so nothing more is said when this cannot be shown.
+    let _ = native::post(&Notice {
+        id: format!("unsent-{}", genmubot_client_core::Api::request_id()),
+        title: name,
+        body: told.to_owned(),
+        target: Target {
+            bot: at.bot.clone(),
+            tab: Some(at.thread.clone()),
+        },
+        asks: false,
+        reply: None,
     });
 }
 
