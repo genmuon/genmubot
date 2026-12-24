@@ -1623,6 +1623,7 @@ fn failover_error_classifier_covers_transient_and_rejects_permanent_errors() {
         "API Error: network Upstream request timed out",
         "API Error: stream api_error: Internal server error",
         "API Error: incomplete model stream",
+        "API Error: response stopped by upstream (insufficient_system_resource)",
         "API Error: stream Upstream response stream interrupted",
         "API Error: stream Upstream connection failed",
         "API Error: stream Upstream request timed out",

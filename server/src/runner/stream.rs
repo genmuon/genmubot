@@ -206,6 +206,7 @@ pub(crate) fn upstream_error_hit(text: &str) -> bool {
         "service unavailable",
         "gateway timeout",
         "stream timed out",
+        "insufficient_system_resource",
         "api error: network ",
         // A built-in API runner's stream that broke again on its single replay. The colon
         // keeps out Claude Code's own `is_api_error_message` and `api_error_*` keys.
