@@ -1077,9 +1077,14 @@ fn failure_category(raw_data: &str) -> &'static str {
     let msg = parsed["message"]
         .as_str()
         .or_else(|| parsed["error"].as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if msg.contains("401")
+        .unwrap_or("");
+    match crate::turn_engine::failure_reason(msg) {
+        Some("limited") => return "额度不足",
+        Some(_) => return "网络超时",
+        None => {}
+    }
+    let msg = msg.to_ascii_lowercase();
+    if crate::has_http_status_indicator(&msg, "401")
         || msg.contains("unauthorized")
         || msg.contains("invalid api key")
         || msg.contains("authentication")
@@ -1090,7 +1095,7 @@ fn failure_category(raw_data: &str) -> &'static str {
         || msg.contains("token expired")
     {
         "认证失效"
-    } else if msg.contains("429")
+    } else if crate::has_http_status_indicator(&msg, "429")
         || msg.contains("quota")
         || msg.contains("rate limit")
         || msg.contains("billing")

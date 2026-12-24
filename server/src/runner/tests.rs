@@ -729,6 +729,7 @@ fn walls_become_each_clis_own_rules() {
         paths: vec![
             PathBuf::from("/data/credentials.json"),
             PathBuf::from("/data with space/x"),
+            PathBuf::from("/spaces/[dev] bot"),
         ],
         hosts: vec![
             "127.0.0.1".into(),
@@ -770,6 +771,10 @@ fn walls_become_each_clis_own_rules() {
     );
     let write = rules(&write);
     assert!(write.contains(&json!("Read(//data/credentials.json)")));
+    // Brackets in a folder's name are no character class.
+    for tool in ["Read", "Edit", "Write", "NotebookEdit"] {
+        assert!(write.contains(&json!(format!("{tool}(//spaces/?dev? bot)"))));
+    }
     assert!(write.contains(&json!("WebFetch(domain:primary.example.test)")));
     assert!(write.iter().all(|r| r != "WebFetch(domain:::1)"));
 
@@ -1857,7 +1862,8 @@ async fn antigravity_and_opencode_are_retold_as_claude() {
     );
     assert_eq!(
         out.last().unwrap()["usage"],
-        json!({"input_tokens":18,"output_tokens":7})
+        json!({"input_tokens":15,"cache_read_input_tokens":50,"cache_creation_input_tokens":3,
+            "output_tokens":7,"context_tokens":5})
     );
 
     let (summary, out) = retold("opencode", &[
@@ -3108,6 +3114,13 @@ fn an_argument_the_system_refuses_is_not_called_a_missing_cli() {
     assert!(launch_error("agy", &missing).starts_with("Cannot launch agy;"));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_command_line_windows_refuses_is_not_called_a_missing_cli() {
+    let refused = std::io::Error::from_raw_os_error(206);
+    assert!(launch_error("agy", &refused).contains("太长"));
+}
+
 #[test]
 fn loopback_ports_are_the_apis_local_listeners() {
     let origins = [
@@ -3643,6 +3656,32 @@ fn api_bridge_sessions_are_per_bot_protected_and_scoped_desktop_hides_secrets_an
             "ScopedDesktopProfile::Api api-bridge walls.paths missing {}",
             must_hide.display()
         );
+    }
+}
+
+#[test]
+fn a_bridge_is_told_the_models_window_except_on_the_owners_own_server() {
+    let app = crate::solo_app();
+    let choice = ModelChoice::default();
+    for (id, base_url, window) in [
+        ("openai", "https://api.openai.com/v1", Some(200_000)),
+        (crate::providers::OLLAMA, "", None),
+        ("custom", "http://127.0.0.1:8000/v1", None),
+    ] {
+        let vendor = Vendor {
+            protocols: Vec::new(),
+            company: false,
+            id: id.into(),
+            name: id.into(),
+            base_url: base_url.into(),
+            key: String::new(),
+            version: 0,
+        };
+        let launch = account_launch(&app, &choice, "codex", Some(&vendor), None);
+        let prefix = crate::api_bridge::LAUNCH_ENVELOPE_PREFIX;
+        let sent = prepare_bridge_launch(&launch, "gpt-6", "hi", None, prefix, "API").unwrap();
+        let told = crate::bridge_extras::LaunchEnvelope::decode(sent, prefix, "API").unwrap();
+        assert_eq!(told.context_window, window, "{id}");
     }
 }
 

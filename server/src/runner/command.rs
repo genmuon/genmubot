@@ -705,7 +705,13 @@ pub(super) fn claude_settings(a: &crate::App, access: Access, walls: &Walls) -> 
             } else {
                 ""
             };
-            format!("Read(/{}{tail})", p.display())
+            // The file tools and the shell sandbox both read these as globs, and the sandbox knows
+            // no escapes. `?` stands for any one character in both, so `[x]` in a name is closed.
+            let path = p.display().to_string().replace(
+                |c| matches!(c, '[' | ']') || (c == '\\' && !cfg!(windows)),
+                "?",
+            );
+            format!("Read(/{path}{tail})")
         })
         .collect();
     if access == Access::ReadOnly {

@@ -1264,50 +1264,17 @@ pub fn failover_reason(err: &str) -> Option<&'static str> {
     if err == runner::STOPPED || err == runner::KEY_REFUSED {
         return None;
     }
-    let lower = err.to_ascii_lowercase();
-    const PERMANENT_MARKERS: &[&str] = &[
-        "invalid_api_key",
-        "authentication",
-        "unauthorized",
-        "permission",
-        "context_length",
-        "maximum context",
-        "content_filter",
-        "response refused",
-        "safety",
-    ];
-    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
-        || runner::stream::key_refused(err)
-        || runner::stream::rejection(err).is_some()
-        || ["400", "401", "403", "404"]
-            .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
-    {
+    if runner::stream::permanent_failure(err) {
         return None;
     }
+    let lower = err.to_ascii_lowercase();
     if lower.contains("rate_limit_error")
         || lower.contains("too many requests")
         || has_http_status_indicator(&lower, "429")
     {
         return Some("limited");
     }
-    const UPSTREAM_MARKERS: &[&str] = &[
-        "server_error",
-        "overloaded_error",
-        "bad gateway",
-        "service unavailable",
-        "gateway timeout",
-        "stream timed out",
-        "api error: network ",
-    ];
-    if UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
-        || ["500", "502", "503", "504", "529"]
-            .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
-    {
-        return Some("upstream_error");
-    }
-    None
+    runner::stream::upstream_error_hit(err).then_some("upstream_error")
 }
 
 /// Whether `err` represents a transient upstream/rate-limit failure eligible for auto-failover.
@@ -3207,11 +3174,28 @@ pub async fn settle_turn(
     ));
 }
 
-fn classify_blocked_error(message: &str) -> &'static str {
+/// `failover_reason` of a saved error, which may carry a routine's name in front.
+pub(crate) fn failure_reason(message: &str) -> Option<&'static str> {
+    if message.contains(runner::LIMITED) {
+        Some("limited")
+    } else if message.contains(runner::UPSTREAM_ERROR) {
+        Some("upstream_error")
+    } else {
+        failover_reason(message)
+    }
+}
+
+pub(crate) fn classify_blocked_error(message: &str) -> &'static str {
+    match failure_reason(message) {
+        Some("limited") => return "api_quota_or_rate",
+        Some(_) => return "network_or_proxy",
+        None => {}
+    }
     let lower = message.to_ascii_lowercase();
-    if lower.contains("authentication")
+    if message.contains(runner::KEY_REFUSED)
+        || lower.contains("authentication")
         || lower.contains("unauthorized")
-        || lower.contains("401")
+        || has_http_status_indicator(&lower, "401")
         || lower.contains("login")
         || message.contains("未登录")
         || message.contains("重新登录")
@@ -3222,7 +3206,7 @@ fn classify_blocked_error(message: &str) -> &'static str {
         || lower.contains("rate limit")
         || lower.contains("quota")
         || lower.contains("billing")
-        || lower.contains("429")
+        || has_http_status_indicator(&lower, "429")
         || lower.contains("insufficient")
         || message.contains("额度")
         || message.contains("余额")

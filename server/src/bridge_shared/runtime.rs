@@ -371,6 +371,7 @@ pub(crate) struct BridgeLaunch {
     pub(crate) prompt: String,
     pub(crate) credential: SecretString,
     pub(crate) lease_config: Option<ProxyConfig>,
+    pub(crate) context_window: Option<u64>,
 }
 
 fn credential_fallback(
@@ -439,11 +440,13 @@ pub(crate) async fn read_bridge_launch(
         .filter(|(ep, tok)| !ep.is_empty() && !tok.is_empty())
         .map(|(endpoint, token)| ProxyConfig { endpoint, token });
     let prompt = std::mem::take(&mut envelope.prompt);
+    let context_window = envelope.context_window;
     drop(envelope);
     Ok(BridgeLaunch {
         prompt,
         credential,
         lease_config,
+        context_window,
     })
 }
 
@@ -640,6 +643,7 @@ pub(crate) enum BuiltinOutput {
     Grep {
         matches: Vec<super::GrepMatch>,
         truncated: bool,
+        skipped: usize,
     },
     Web(String),
     WriteFile {
@@ -866,8 +870,13 @@ impl BridgeToolset {
                     "list_files" => super::list_files_sync(&workspace, access, &input).map(
                         |(entries, truncated)| BuiltinOutput::ListFiles { entries, truncated },
                     ),
-                    _ => super::grep_search_sync(&workspace, access, &input)
-                        .map(|(matches, truncated)| BuiltinOutput::Grep { matches, truncated }),
+                    _ => super::grep_search_sync(&workspace, access, &input).map(
+                        |(matches, truncated, skipped)| BuiltinOutput::Grep {
+                            matches,
+                            truncated,
+                            skipped,
+                        },
+                    ),
                 })
                 .await
                 .unwrap_or_else(|_| Err(format!("{name} task failed")))

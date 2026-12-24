@@ -1477,3 +1477,30 @@ async fn cat_adopt_clears_inherited_main_vendor_when_choosing_installed_cli() {
     assert_eq!(cat["provider"], "codex");
     assert!(cat["vendor"].is_null());
 }
+
+#[test]
+fn a_failed_turn_is_named_by_its_real_cause() {
+    let routine = format!("Morning news: {}", crate::runner::LIMITED);
+    for (said, category, telemetry) in [
+        (crate::runner::LIMITED, "额度不足", "api_quota_or_rate"),
+        (&routine, "额度不足", "api_quota_or_rate"),
+        ("HTTP 429", "额度不足", "api_quota_or_rate"),
+        (
+            crate::runner::UPSTREAM_ERROR,
+            "网络超时",
+            "network_or_proxy",
+        ),
+        (crate::runner::KEY_REFUSED, "认证失效", "cli_auth_expired"),
+        ("API Error: 401", "认证失效", "cli_auth_expired"),
+        // Digits inside another number are no status.
+        ("line 14013 column 4290", "其他错误", "network_or_proxy"),
+    ] {
+        let saved = json!({"message": said}).to_string();
+        assert_eq!(failure_category(&saved), category, "{said}");
+        assert_eq!(
+            crate::turn_engine::classify_blocked_error(said),
+            telemetry,
+            "{said}"
+        );
+    }
+}

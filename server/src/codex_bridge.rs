@@ -634,6 +634,12 @@ impl Bridge {
                     .collect();
                 step.print.push(json!({"type":"item.updated","item":{"type":"todo_list","id":params["turnId"],"items":items}}));
             }
+            // `thread/resume` replays the last call of an earlier turn, under that turn's id.
+            (Some("thread/tokenUsage/updated"), _)
+                if !theirs
+                    && params["turnId"]
+                        .as_str()
+                        .is_some_and(|id| self.active_turn_id.as_deref() != Some(id)) => {}
             (Some("thread/tokenUsage/updated"), _) => {
                 let last = &params["tokenUsage"]["last"];
                 let n = |k: &str| last[k].as_i64().unwrap_or(0);
@@ -2151,6 +2157,34 @@ mod tests {
         assert_eq!(turn2.send[0]["method"], "turn/start");
         assert_eq!(turn2.send[0]["id"], 5);
         assert_eq!(turn2.send[0]["params"]["input"][0]["text"], "turn 2");
+    }
+
+    #[test]
+    fn a_resumed_turn_does_not_count_the_replayed_usage_of_an_earlier_turn() {
+        let ask = parse(&args(&["exec", "resume", "t1", "--", "hi"])).unwrap();
+        let used = |turn: &str, input: u64| {
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":turn,
+                "tokenUsage":{"last":{"inputTokens":input,"cachedInputTokens":0,"outputTokens":3,"reasoningOutputTokens":0}}}})
+        };
+        let ack = json!({"id":2,"result":{"turn":{"id":"new"}}});
+        for early in [true, false] {
+            let mut b = Bridge::new(&ask, std::path::Path::new("/p"));
+            b.step(&json!({"id":0,"result":{}}));
+            b.step(&json!({"id":1,"result":{"thread":{"id":"t1"}}}));
+            if early {
+                b.step(&used("old", 200));
+                b.step(&ack);
+            } else {
+                b.step(&ack);
+                b.step(&used("old", 200));
+            }
+            b.step(&used("new", 70));
+            let end = b.step(&json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"new","status":"completed"}}}));
+            let usage = &end.print[0]["usage"];
+            assert_eq!(usage["input_tokens"], 70, "early={early}");
+            assert_eq!(usage["output_tokens"], 3);
+            assert_eq!(usage["context_tokens"], 70);
+        }
     }
 
     proptest::proptest! {

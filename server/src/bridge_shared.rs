@@ -138,7 +138,7 @@ pub(crate) fn builtin_tool_specs(
         },
         BuiltinToolSpec {
             name: "grep_search",
-            description: "Search for a literal substring across workspace text files (skips .git, node_modules, and target; bounded matches).".into(),
+            description: "Search for a literal substring across workspace UTF-8 text files up to 1 MiB (skips .git, node_modules, and target; bounded matches).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -456,6 +456,8 @@ pub(crate) fn list_files_sync(
     let canonical_ws = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_owned());
+    // `is_dir` succeeds on a folder whose contents this account may not read.
+    std::fs::read_dir(&root).map_err(|e| format!("Cannot read directory {path_str}: {e}"))?;
     let mut entries = Vec::new();
     let mut truncated = false;
 
@@ -477,6 +479,9 @@ pub(crate) fn list_files_sync(
             return;
         }
         let Ok(read_dir) = std::fs::read_dir(dir) else {
+            if let Some(entry) = out.last_mut() {
+                entry.push_str(" (cannot be read)");
+            }
             return;
         };
         let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
@@ -557,13 +562,15 @@ struct GrepState {
     bytes_scanned: u64,
     deadline: Instant,
     truncated: bool,
+    /// Files and folders that may hold a match but were not searched.
+    skipped: usize,
 }
 
 pub(crate) fn grep_search_sync(
     workspace: &Path,
     access: Access,
     input: &Value,
-) -> Result<(Vec<GrepMatch>, bool), String> {
+) -> Result<(Vec<GrepMatch>, bool, usize), String> {
     let pattern = input["pattern"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -578,6 +585,9 @@ pub(crate) fn grep_search_sync(
     };
     let max_matches = positive_argument(input, "max_matches", 100)?.unwrap_or(100);
     let target = resolve_tool_path(workspace, path_str, access, false)?;
+    if target.is_dir() {
+        std::fs::read_dir(&target).map_err(|e| format!("Cannot read directory {path_str}: {e}"))?;
+    }
     let needle = if case_insensitive {
         pattern.to_lowercase()
     } else {
@@ -590,6 +600,7 @@ pub(crate) fn grep_search_sync(
         bytes_scanned: 0,
         deadline: Instant::now() + MAX_GREP_DURATION,
         truncated: false,
+        skipped: 0,
     };
 
     fn walk(
@@ -611,17 +622,19 @@ pub(crate) fn grep_search_sync(
             return;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
+            state.skipped += 1;
             return;
         };
         if meta.is_dir() {
-            if depth >= MAX_GREP_DEPTH {
-                state.truncated = true;
-                return;
-            }
             if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
                 return;
             }
+            if depth >= MAX_GREP_DEPTH {
+                state.skipped += 1;
+                return;
+            }
             let Ok(read_dir) = std::fs::read_dir(path) else {
+                state.skipped += 1;
                 return;
             };
             let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
@@ -646,11 +659,16 @@ pub(crate) fn grep_search_sync(
             }
             return;
         }
-        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+        if !meta.is_file() {
+            return;
+        }
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            state.skipped += 1;
             return;
         }
         state.files_scanned += 1;
         let Ok(bytes) = read_file_bounded(path, MAX_GREP_FILE_BYTES, "1 MiB grep") else {
+            state.skipped += 1;
             return;
         };
         state.bytes_scanned = state.bytes_scanned.saturating_add(bytes.len() as u64);
@@ -658,6 +676,7 @@ pub(crate) fn grep_search_sync(
             return;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
+            state.skipped += 1;
             return;
         };
         let rel = path
@@ -706,7 +725,7 @@ pub(crate) fn grep_search_sync(
         0,
         &mut state,
     );
-    Ok((state.matches, state.truncated))
+    Ok((state.matches, state.truncated, state.skipped))
 }
 
 pub(crate) fn write_file_sync(

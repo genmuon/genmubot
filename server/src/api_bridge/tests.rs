@@ -1401,6 +1401,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         credential: Some("sk-secret-123".into()),
         lease_endpoint: Some("http://127.0.0.1:9999".into()),
         lease_token: Some("tok-abc".into()),
+        context_window: Some(300_000),
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
@@ -1413,6 +1414,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         Some("http://127.0.0.1:9999")
     );
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+    assert_eq!(decoded.context_window, Some(300_000));
 
     // Plain prompt fallback works when envelope prefix is absent.
     let plain =
@@ -1448,6 +1450,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         credential: None,
         lease_endpoint: None,
         lease_token: None,
+        context_window: None,
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
@@ -1588,6 +1591,73 @@ fn sse_decoder_enforces_line_and_event_data_caps() {
         assert!(dec2.push_chunk(line.as_bytes()).is_ok());
     }
     assert!(dec2.push_chunk(line.as_bytes()).is_err());
+}
+
+#[tokio::test]
+async fn an_unfinished_search_or_an_unreadable_folder_is_not_called_empty() {
+    let ws = tempfile::tempdir().unwrap();
+    let deep = ws
+        .path()
+        .join("a/".repeat(crate::bridge_shared::MAX_GREP_DEPTH + 1));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("deep.txt"), "needle").unwrap();
+    std::fs::write(ws.path().join("big.log"), "needle\n".repeat(200_000)).unwrap();
+    std::fs::write(ws.path().join("gbk.txt"), b"needle \xd6\xd0").unwrap();
+    std::fs::write(ws.path().join("bin"), b"needle\0").unwrap();
+    std::fs::write(ws.path().join("plain.txt"), "text").unwrap();
+    std::fs::create_dir(ws.path().join("empty")).unwrap();
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let grep = async |input: Value| ctx.execute("grep_search", &input).await.0;
+    // The deep folder, the log and the GBK text; a binary file holds no text to miss.
+    let none = grep(json!({"pattern":"needle"})).await;
+    assert!(
+        none.starts_with("No matches found.\n[3 files or folders not searched"),
+        "{none}"
+    );
+    let named = grep(json!({"pattern":"needle","path":"big.log"})).await;
+    assert!(
+        named.contains("[1 files or folders not searched"),
+        "{named}"
+    );
+    assert_eq!(
+        grep(json!({"pattern":"needle","path":"plain.txt"})).await,
+        "No matches found."
+    );
+    // The folder too deep to search no longer hides what sorts after it.
+    std::fs::write(ws.path().join("z.txt"), "needle\nneedle").unwrap();
+    let found = grep(json!({"pattern":"needle"})).await;
+    assert!(found.starts_with("z.txt:1: needle"), "{found}");
+    let cut = grep(json!({"pattern":"needle","path":"z.txt","max_matches":1})).await;
+    assert!(cut.contains("[search stopped early"), "{cut}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = ws.path().join("empty/shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads every folder.
+        if std::fs::read_dir(&shut).is_err() {
+            for tool in ["list_files", "grep_search"] {
+                let (said, failed) = ctx
+                    .execute(tool, &json!({"path":"empty/shut","pattern":"x"}))
+                    .await;
+                assert!(failed && said.contains("Cannot read directory"), "{said}");
+            }
+            let (listed, _) = ctx.execute("list_files", &json!({"path":"empty"})).await;
+            assert_eq!(listed, "shut/ (cannot be read)");
+        }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2670,12 +2740,13 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
-                        3..=5 => (
+                        3..=5 | 9 => (
                             StatusCode::OK,
                             [("content-type", "text/event-stream")],
                             Body::from(match m {
                                 3 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
                                 4 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream abort\"}}\n\n",
+                                9 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"insufficient_system_resource\"}]}\n\ndata: [DONE]\n\n",
                                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
                             }),
                         ).into_response(),
@@ -2727,11 +2798,12 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (3, "incomplete"),
         (4, "upstream abort"),
         (5, "cancelled"),
+        (9, "insufficient_system_resource"),
         (6, "upstream refused"),
         (7, "max_output_tokens"),
         (8, "duplicate tool call"),
     ] {
-        if case >= 6 {
+        if (6..=8).contains(&case) {
             config.protocol = Protocol::Responses;
         }
         *mode.lock().unwrap() = case;
@@ -3768,7 +3840,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
             has_inline_attachments: true,
         },
     ];
-    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None);
+    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None, false);
     assert_eq!(
         oai_msgs[1]["content"],
         json!("Old turn\n[Attachment: .genmubot/attachments/turn1.png]")
@@ -4638,7 +4710,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(msg["role"], expected, "role mismatch at index {idx}");
     }
-    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None);
+    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None, false);
     assert_eq!(oai_msgs[0]["role"], "system");
     assert_eq!(oai_msgs[1]["role"], "user");
     assert_eq!(oai_msgs[2]["role"], "assistant");
@@ -5131,7 +5203,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
     }
-    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None);
+    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None, false);
     assert_eq!(oai[0]["role"], "system");
     assert_eq!(oai[1]["role"], "user");
     assert_eq!(oai[2]["role"], "assistant");
@@ -5896,7 +5968,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         },
     ];
 
-    let (chat_msgs, _) = build_openai_messages("sys", &turns, &[], false, None);
+    let (chat_msgs, _) = build_openai_messages("sys", &turns, &[], false, None, false);
     let dumped = serde_json::to_string(&chat_msgs).unwrap();
     assert!(
         !dumped.contains("DEAD_HISTORICAL_REASONING"),
@@ -5905,6 +5977,26 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
     assert!(
         dumped.contains("LIVE_ACTIVE_REASONING"),
         "active turn reasoning_content must be preserved for active tool chains"
+    );
+
+    // DeepSeek wants the field on every assistant message, also where no reasoning is saved.
+    let mut with_plain = turns.clone();
+    with_plain[0].steps.push(Step {
+        assistant: vec![ContentBlock::Text {
+            text: "Summary".into(),
+            thought_signature: None,
+        }],
+        tool_results: Vec::new(),
+    });
+    let (chat_msgs, _) = build_openai_messages("sys", &with_plain, &[], false, None, true);
+    let reasoning: Vec<&Value> = chat_msgs
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| &m["reasoning_content"])
+        .collect();
+    assert_eq!(
+        reasoning,
+        ["DEAD_HISTORICAL_REASONING", "", "LIVE_ACTIVE_REASONING"]
     );
 
     // Also verify Responses encrypted reasoning replay is suppressed on historical turns.
@@ -5931,7 +6023,8 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         content: "old".into(),
         is_error: false,
     });
-    let (resp_items, _) = build_openai_messages("sys", &resp_turns, &[], false, Some(&replay));
+    let (resp_items, _) =
+        build_openai_messages("sys", &resp_turns, &[], false, Some(&replay), false);
     let resp_dumped = serde_json::to_string(&resp_items).unwrap();
     assert!(!resp_dumped.contains("OLD_ENC"));
     assert!(resp_dumped.contains("LIVE_ENC"));
@@ -5993,6 +6086,72 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         .unwrap()
         .starts_with("gmb-"));
     assert!(reqs[1].get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wanted() {
+    // The model, whether the server insists, and the requests the second message takes.
+    for (model, insists, sent) in [
+        ("DeepSeek-V4", true, 1),
+        ("relayed", true, 2),
+        ("relayed", false, 1),
+    ] {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_clone.clone();
+                async move {
+                    let lacking = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "assistant" && m.get("reasoning_content").is_none());
+                    seen.lock().unwrap().push(body);
+                    if insists && lacking {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API."}})),
+                        )
+                            .into_response();
+                    }
+                    let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }
+            }),
+        );
+        let (base_url, server) = spawn_mock_server(app).await;
+        let ws = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut cfg = fixture_config(Protocol::OpenAi, base_url);
+        cfg.model = model.into();
+        cfg.effort = Some("high".into());
+        cfg.sessions_dir = Some(sessions.path().to_owned());
+        let mut out = Vec::new();
+        execute_run(&cfg, ws.path(), "one", "", None, &mut out)
+            .await
+            .unwrap();
+        let init: Value =
+            serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        cfg.resume = Some(init["session_id"].as_str().unwrap().to_owned());
+        execute_run(&cfg, ws.path(), "two", "", None, &mut Vec::new())
+            .await
+            .unwrap();
+        server.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1 + sent, "{model} {insists}");
+        let last = seen.last().unwrap();
+        let reply = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        let expected = insists.then(|| json!("why"));
+        assert_eq!(reply.get("reasoning_content"), expected.as_ref(), "{model}");
+        assert_eq!(last["reasoning_effort"], "high");
+    }
 }
 
 #[tokio::test]
@@ -6440,7 +6599,8 @@ fn inline_attachments_stay_pinned_to_initial_turn_across_follow_ups_and_pass2_fo
         "Anthropic image must stay on initial turn only: {anth:?}"
     );
 
-    let (oai, _) = build_openai_messages("sys", &turns, std::slice::from_ref(&img), true, None);
+    let (oai, _) =
+        build_openai_messages("sys", &turns, std::slice::from_ref(&img), true, None, false);
     let oai_image_indices: Vec<usize> = oai
         .iter()
         .enumerate()
