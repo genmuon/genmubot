@@ -1376,6 +1376,11 @@ pub fn inset_fill(k: &Kit) -> Color {
     k.c.bg_accent.alpha(if k.dark { 0.1 } else { 0.07 })
 }
 
+/// [`inset_fill`] on a bubble's face as one opaque colour, for what must cover a line under it.
+pub fn inset_paper(k: &Kit) -> Color {
+    over(raised_fill(k).alpha(1.0), inset_fill(k))
+}
+
 pub fn inset(k: &Kit) -> El {
     let block = rune::col()
         .w_full()
@@ -1470,7 +1475,7 @@ fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
 }
 
 /// `wash` laid over an opaque `ground`.
-fn over(ground: Color, wash: Color) -> Color {
+pub(crate) fn over(ground: Color, wash: Color) -> Color {
     mix_srgb(ground, wash.alpha(1.0), wash.a)
 }
 

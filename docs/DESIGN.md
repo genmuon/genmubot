@@ -164,7 +164,11 @@ icon; any other page, an address written out in full and a link in a table stay 
 words. A Bot colours words by what they mean, `[down 40%](tone:danger)`: `tone_ink` there names
 the tones, each a theme ink, and there is no way to ask for a colour of its own. Everything in
 a reply that is not plain words (a table, a code block, a `genmubot-card`) is as wide as the
-reply's words, however short the sentence above it. A chart gains height with that width; a
+reply's words, however short the sentence above it, and a table or a card opens the reply to its
+whole width. A chart gains height with that width and has a vertical axis (`Axis`): round steps
+with their figures, a hairline at each, so it reads without pointing at it. Bars start at zero
+and are one colour; only the one pointed at is darker. A formula (`latex`, or `$...$` in a line)
+and a `mermaid` diagram are drawn at once; the source shows only when it cannot be drawn. A
 drawing stops at 360pt tall and stands in the middle. Each of them, the answers to a question
 and the lists on an approval card stand on `theme::inset`: a flat block with a little of the
 theme's accent in it, so it parts from the bubble. A table's or code block's head wears a
@@ -172,9 +176,15 @@ second coat, and a field on it is filled with paper. An approval card lists what
 written as names in one column and values right beside them (`approvals::facts`): where it
 goes, then its title and words, then the rest. What else an item of a list carries stands in
 a column to its right. An object or a list gets no line of its own, but
-every value in it is said, and its keys stand on the card without a grey strip. A table keeps
-short cells on one line and scrolls by itself when it cannot fit. Rows of a list on a card are
-parted by a hairline (`panels::list_rows`). A formula is a `latex` block with its preview. A
+every value in it is said, and its keys stand on the card without a grey strip. Mail uses the
+same list (From, To, Cc, Subject, Message), and the tool names and kinds of content that are
+known are in the reader's language (`tool_name`, `part_kind`). A table keeps
+short cells on one line, wraps the long ones, and scrolls by itself only when a column has no
+room for four characters. A reply's Markdown table looks as a card's does, and a `diff` block as
+a card's `diff` part does (`diff::render_body`). A quote, an empty state and a source line stand
+on `theme::inset` too: no words lie bare on the bubble. A task list and a state on its own wear
+the marks of the progress list below, not checkboxes or dots. Rows of a list on a card are
+parted by a hairline (`panels::list_rows`). A
 dismiss key (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.

@@ -2922,12 +2922,16 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
     let mut rt = runtime(s, (320., 800.));
     let key = answer_key(&rt, "widget-line-");
     let [x, y, w, _] = rect(&rt, &key);
+    let dot = rect(&rt, &format!("{key}-sample-1"));
+    // The plot starts beside the figures of its axis.
+    assert!(dot[0] > x + 8.0 && dot[2] == dot[3] && dot[2] > 0.);
+    let (x, w) = (dot[0], x + w - dot[0]);
     for (frac, values) in [
         (0.1, "A: 0.0001, -0.0004, 0.0006"),
         (0.7, "B: 0.0002, 0.0005"),
         (0.9, "C: 0.0003"),
     ] {
-        rt.pointer_move(x + frac * w, y + 12.);
+        rt.pointer_move(x + frac * w, y + 20.);
         settle_rt(&mut rt);
         assert!(
             rt.elements()
@@ -2936,8 +2940,6 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
             "{values}"
         );
     }
-    let dot = rect(&rt, &format!("{key}-sample-1"));
-    assert!((dot[0] - x).abs() < 0.5 && dot[2] == dot[3] && dot[2] > 0.);
 }
 
 #[test]

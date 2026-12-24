@@ -1831,7 +1831,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "empty" => {
             let msg = wmuted(k, 13.0, prop_str(node, "value"));
             if reply {
-                msg
+                cx.block().px(SIDE).py(10.0).child(msg)
             } else {
                 col()
                     .w_full()
@@ -1898,10 +1898,10 @@ fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
 }
 
 fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
-    let (k, face, items) = (cx.k, font(cx.k, 12.0, 500.0), node.list("c"));
+    let (k, face, items) = (cx.k, font(cx.k, 13.0, 500.0), node.list("c"));
     let width = items
         .iter()
-        .map(|i| text_width(str_of(i, "value").unwrap_or_default(), face) + 13.0)
+        .map(|i| text_width(str_of(i, "value").unwrap_or_default(), face) + 25.0)
         .fold(64.0, f32::max);
     let fit = ((cx.room + GAP) / (width + GAP)) as usize;
     let cols = if fit >= items.len()
@@ -1935,16 +1935,14 @@ fn status(cx: &Cx, node: &Value, field: &str) -> El {
         str_of(node, field).unwrap_or_default(),
         str_of(node, "tone"),
     );
-    if !cx.is_reply() {
-        return badge(label, tone(color), cx.k);
-    }
-    if text_width(label, font(cx.k, 12.0, 600.0)) + 16.0 > cx.room {
+    if cx.is_reply() {
         status_line(cx.k, label, color)
     } else {
         badge(label, tone(color), cx.k)
     }
 }
 
+/// A state beside the mark a progress list gives it.
 fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
     row()
         .shrink()
@@ -1953,9 +1951,9 @@ fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
         .center_y()
         .role("status")
         .label(label.to_owned())
-        .child(dot(6.0, ink(k, color).unwrap_or(k.c.text_muted)).a11y_hidden())
+        .child(state_mark(k, color).a11y_hidden())
         .child(
-            wtxt(k, 12.0, 500.0, k.c.text_muted, label.to_owned())
+            wtxt(k, 13.0, 500.0, k.c.text_base, label.to_owned())
                 .shrink()
                 .a11y_hidden(),
         )
@@ -2209,9 +2207,11 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     let mark = str_of(node, "icon").and_then(glyph);
     if reply && (mark.is_some() || str_of(node, "source").is_some()) {
         body = body.child(
-            hrow(6.0)
-                .children(mark.map(|g| ico(g, 14.0, k.c.icon_base)))
-                .child(grow(wmuted(k, 12.0, prop_str(node, "source")))),
+            cx.block().px(SIDE).py(8.0).child(
+                hrow(6.0)
+                    .children(mark.map(|g| ico(g, 14.0, k.c.icon_base)))
+                    .child(grow(wmuted(k, 13.0, prop_str(node, "source")))),
+            ),
         );
     }
     let press = handler(node, "press");
@@ -3408,7 +3408,7 @@ fn f32_clamped(p: &Value, k: &str, d: f32, lo: f32, hi: f32) -> f32 {
 /// A reply's chart grows taller with its width, so its shape does not flatten.
 fn chart_height(cx: &Cx, node: &Value) -> f32 {
     let usual = if cx.is_reply() {
-        (cx.room / 7.0).clamp(CHART, 104.0)
+        (cx.room / 5.0).clamp(96.0, 136.0)
     } else {
         CHART
     };
@@ -3449,6 +3449,111 @@ impl ChartScale {
     }
 }
 
+/// The scale down the left of a reply's chart: round figures, a hairline across at each, and the
+/// line they stand on. A desktop widget is too small for one.
+struct Axis {
+    ticks: Vec<(f32, String)>,
+    gutter: f32,
+}
+
+/// Round steps from at or under `low` to at or over `top`, as many as `h` has room for.
+fn round_ticks(low: f32, top: f32, h: f32) -> Vec<f64> {
+    // Nothing to compare: the one figure is read against zero.
+    let (low, top) = if low == top {
+        (low.min(0.0), if top == 0.0 { 1.0 } else { top.max(0.0) })
+    } else {
+        (low, top)
+    };
+    let (low, top) = (f64::from(low), f64::from(top));
+    let raw = (top - low) / f64::from((h / 32.0).floor().clamp(1.0, 4.0));
+    let unit = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .iter()
+        .map(|n| n * unit)
+        .find(|step| *step >= raw * 0.999)
+        .unwrap_or(raw);
+    let (first, last) = (
+        (low / step + 1e-6).floor() as i64,
+        (top / step - 1e-6).ceil() as i64,
+    );
+    (first..=last).map(|i| i as f64 * step).collect()
+}
+
+impl Axis {
+    fn new(cx: &Cx, low: f32, top: f32, h: f32) -> Option<Self> {
+        if !cx.is_reply() || !(top - low).is_finite() {
+            return None;
+        }
+        let ticks = round_ticks(low, top, h);
+        let step = ticks.get(1)? - ticks[0];
+        let decimals = (0..6)
+            .find(|d| {
+                let shown = step * 10f64.powi(*d);
+                (shown - shown.round()).abs() < 1e-6 * shown
+            })
+            .unwrap_or(6) as usize;
+        let ticks: Vec<_> = ticks
+            .into_iter()
+            .map(|v| (v as f32, format_grouped_number(v as f32, Some(decimals))))
+            .collect();
+        let widest = ticks
+            .iter()
+            .map(|(_, words)| text_width_ceil(words, tnum_font(cx.k, 12.0, 400.0)))
+            .fold(0.0, f32::max);
+        let gutter = widest + 8.0;
+        (gutter <= cx.room * 0.4).then_some(Self { ticks, gutter })
+    }
+    fn scale(&self) -> ChartScale {
+        ChartScale::from_bounds(self.ticks[self.ticks.len() - 1].0, self.ticks[0].0)
+    }
+    /// The hairlines behind the plot, each where `y` puts its figure, and the axis itself.
+    fn rules(&self, k: &Kit, h: f32, y: impl Fn(f32) -> f32) -> Vec<El> {
+        let ink = T::separator(k);
+        let (low, top) = (self.ticks[0].0, self.ticks[self.ticks.len() - 1].0);
+        self.ticks
+            .iter()
+            .map(|(v, _)| {
+                el().absolute(0.0, (y(*v) - 0.5).clamp(0.0, h - 1.0))
+                    .w_full()
+                    .h(1.0)
+                    .fill(if *v == 0.0 { k.c.border_base } else { ink })
+            })
+            .chain([el()
+                .absolute(0.0, y(top))
+                .w(1.0)
+                .h(y(low) - y(top))
+                .fill(k.c.border_base)])
+            .collect()
+    }
+    /// `plot` with the figures beside it.
+    fn beside(&self, k: &Kit, h: f32, y: impl Fn(f32) -> f32, plot: El) -> El {
+        let line = T::line(k, 16.0);
+        row()
+            .w_full()
+            .items_start()
+            .pt(line / 2.0)
+            .child(
+                el().w(self.gutter)
+                    .h(h)
+                    .a11y_hidden()
+                    .children(self.ticks.iter().map(|(v, words)| {
+                        el().absolute(0.0, y(*v) - line / 2.0)
+                            .w(self.gutter - 8.0)
+                            .child(
+                                stxt(
+                                    tnum_font(k, 12.0, 400.0).lh(line),
+                                    k.c.text_muted,
+                                    words.clone(),
+                                )
+                                .w_full()
+                                .align(Align::End),
+                            )
+                    })),
+            )
+            .child(plot.grow(1.0).min_w(0.0))
+    }
+}
+
 fn series_color(k: &Kit, tone: Option<&str>) -> Color {
     color(k, tone).unwrap_or(k.c.bg_accent)
 }
@@ -3477,6 +3582,7 @@ fn bind_chart_hover(e: El, hk: String, idx: usize) -> El {
     })
 }
 
+/// The plot with the figure pointed at on it and its labels under it.
 fn chart_frame(
     cx: &Cx,
     node: &Value,
@@ -3524,11 +3630,7 @@ fn chart_frame(
         }
         None => plot,
     };
-    named_chart(
-        cx,
-        node,
-        vcol(4.0).child(wrap).children(labels(cx, node, bar_count)),
-    )
+    vcol(4.0).child(wrap).children(labels(cx, node, bar_count))
 }
 
 fn labels(cx: &Cx, node: &Value, bars: Option<usize>) -> Option<El> {
@@ -3660,12 +3762,30 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     if cx.is_reply() && values.len() <= 1 {
         return sample(cx, node, key, &values);
     }
-    let scale = ChartScale::from_bounds(
+    let (top, low) = (
         values.iter().copied().fold(0.0, f32::max),
         values.iter().copied().fold(0.0, f32::min),
     );
-    let flat = cx.is_reply() && scale.is_flat();
+    let flat = cx.is_reply() && top == low;
     let bh = if flat { 40.0 } else { chart_height(cx, node) };
+    let axis = Axis::new(cx, low, top, bh).filter(|_| !flat);
+    let scale = axis
+        .as_ref()
+        .map_or_else(|| ChartScale::from_bounds(top, low), Axis::scale);
+    let inner;
+    let cx = match &axis {
+        Some(axis) => {
+            inner = cx.with_room(cx.room - axis.gutter);
+            &inner
+        }
+        None => cx,
+    };
+    let y = |v: f32| (1.0 - scale.normalize(v)) * bh;
+    // With figures down the side a bar is as wide as reads well and no wider.
+    let slim = axis.as_ref().map(|_| {
+        let pitch = cx.room / values.len().max(1) as f32;
+        (pitch * 0.6).min(36.0)
+    });
     let (show_zeros, accent, hk) = (
         flat && cx.room >= 16.0 * values.len() as f32,
         k.c.bg_accent,
@@ -3675,12 +3795,23 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     let band = row()
         .w_full()
         .h(bh)
-        .gap(bar_gap(cx, values.len()))
+        .gap(if slim.is_some() {
+            0.0
+        } else {
+            bar_gap(cx, values.len())
+        })
         .role("img")
         .label(chart_label(cx, node, &values, values.len()))
         .children(values.iter().enumerate().map(|(i, v)| {
             let (h, y) = scale.bar_box(*v, bh, flat);
-            let active = hovered.map_or(i + 1 == values.len(), |h| h == i);
+            let fill = match hovered {
+                Some(at) if at == i => accent,
+                // Solid, so the hairlines do not run through it.
+                None if cx.is_reply() => T::over(T::inset_paper(k), accent.alpha(0.72)),
+                None if i + 1 == values.len() => accent,
+                _ => accent.alpha(0.38),
+            };
+            let bar = el().h(h).radius(R::XS).fill(fill);
             bind_chart_hover(
                 flex(el().key(format!("{key}-bar-{i}")).center_y())
                     .h(bh)
@@ -3691,27 +3822,31 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
                             .self_center()
                             .a11y_hidden()
                     }))
-                    .child(
-                        el().absolute(0.0, y)
+                    .child(match slim {
+                        Some(w) => row()
+                            .absolute(0.0, y)
                             .w_full()
-                            .h(h)
-                            .radius(R::XS)
-                            .fill(if active { accent } else { accent.alpha(0.38) }),
-                    ),
+                            .justify_center()
+                            .child(bar.w(w)),
+                        None => bar.absolute(0.0, y).w_full(),
+                    }),
                 hk.clone(),
                 i,
             )
         }));
     let ro = hovered.map(|i| (format_grouped_number(values[i], None), i));
-    chart_frame(
-        cx,
-        node,
-        key,
-        el().w_full().h(bh).child(band),
-        ro,
-        values.len(),
-        Some(values.len()),
-    )
+    let plot = el()
+        .w_full()
+        .h(bh)
+        .children(axis.iter().flat_map(|axis| axis.rules(k, bh, y)))
+        .child(band);
+    let count = values.len();
+    let plot = chart_frame(cx, node, key, plot, ro, count, Some(count));
+    let shown = match &axis {
+        Some(axis) => axis.beside(k, bh, y, plot),
+        None => plot,
+    };
+    named_chart(cx, node, shown)
 }
 
 fn line(cx: &Cx, node: &Value, key: &str) -> El {
@@ -3735,10 +3870,28 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     }
     let hk = edit_key(cx, key);
     let hovered = chart_hovered(cx, &hk, max_len);
-    let scale = ChartScale::from_bounds(
+    let (top, low) = (
         series.iter().flatten().copied().fold(f32::MIN, f32::max),
         series.iter().flatten().copied().fold(f32::MAX, f32::min),
     );
+    // Figures that reach down half way to zero are read from zero, so a change keeps its size.
+    let from = if low > 0.0 && low < top / 2.0 {
+        0.0
+    } else {
+        low
+    };
+    let axis = Axis::new(cx, from, top, bh);
+    let scale = axis
+        .as_ref()
+        .map_or_else(|| ChartScale::from_bounds(top, low), Axis::scale);
+    let inner;
+    let cx = match &axis {
+        Some(axis) => {
+            inner = cx.with_room(cx.room - axis.gutter);
+            &inner
+        }
+        None => cx,
+    };
     let end = max_len.max(2) as f32 - 1.0;
     let (mut shape, mut dots) = (Shape::new().view_box(end, 1.0), Vec::new());
     let ord = |v: f32| {
@@ -3748,6 +3901,8 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             (1.0 - scale.normalize(v)) * 0.88 + 0.06
         }
     };
+    let y = |v: f32| ord(v) * bh;
+    let floor = axis.as_ref().map_or(1.0, |axis| ord(axis.ticks[0].0));
     for (i, values) in series.iter().enumerate().rev() {
         let ink = series_color(k, Some(LEGEND[i]));
         if values.len() < 2 {
@@ -3776,7 +3931,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .collect();
         if series.len() == 1 {
             let mut wash = pts.clone();
-            wash.extend([[end, 1.0], [0.0, 1.0]]);
+            wash.extend([[end, floor], [0.0, floor]]);
             shape = shape.fill(wash, ink.alpha(0.12));
         }
         shape = shape.stroke_with(pts, false, 2.0, LineCap::Round, ink);
@@ -3789,6 +3944,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     let mut plot = el()
         .w_full()
         .h(bh)
+        .children(axis.iter().flat_map(|axis| axis.rules(k, bh, y)))
         .child(canvas(shape).w_full().h(bh).role("img").label(said))
         .children(dots);
     if max_len > 0 {
@@ -3824,7 +3980,12 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .collect();
         (!vals.is_empty()).then(|| (vals.join(", "), i))
     });
-    chart_frame(cx, node, key, plot, ro, max_len, None)
+    let plot = chart_frame(cx, node, key, plot, ro, max_len, None);
+    let shown = match &axis {
+        Some(axis) => axis.beside(k, bh, y, plot),
+        None => plot,
+    };
+    named_chart(cx, node, shown)
 }
 
 fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
@@ -4910,9 +5071,9 @@ mod tests {
         assert_eq!(tall(&widget, json!({"height": 20})), 48.0);
         assert_eq!(tall(&widget, json!({"height": 140})), 140.0);
         assert_eq!(tall(&widget, json!({"height": 500})), 220.0);
-        // A reply as wide as the bubble keeps a chart's shape; a phone's stays as low as before.
+        // A reply as wide as the bubble keeps a chart's shape; a phone's has room for an axis.
         assert!(tall(&reply(720.0), json!({})) > 100.0);
-        assert_eq!(tall(&reply(320.0), json!({})), 64.0);
+        assert_eq!(tall(&reply(320.0), json!({})), 96.0);
 
         fn bars_view(s: &State, _: &mut rune::Cx<State>) -> El {
             let node = json!({
@@ -5058,6 +5219,28 @@ mod tests {
             .map(|e| e.rect[0])
             .collect();
         assert!(starts.len() == 2 && starts[0] == starts[1], "{starts:?}");
+    }
+
+    #[test]
+    fn an_axis_counts_in_round_steps_around_every_value() {
+        for (low, top, h, ticks) in [
+            (
+                0.0,
+                8400.0,
+                130.0,
+                vec![0.0, 2500.0, 5000.0, 7500.0, 10000.0],
+            ),
+            (-3.0, 4.0, 130.0, vec![-4.0, -2.0, 0.0, 2.0, 4.0]),
+            (0.1, 0.3, 64.0, vec![0.1, 0.2, 0.3]),
+            (5.0, 5.0, 32.0, vec![0.0, 5.0]),
+            (0.0, 0.0, 32.0, vec![0.0, 1.0]),
+        ] {
+            let shown = round_ticks(low, top, h);
+            assert_eq!(shown.len(), ticks.len(), "{low}..{top}: {shown:?}");
+            for (a, b) in shown.iter().zip(&ticks) {
+                assert!((a - b).abs() < 1e-6, "{low}..{top}: {shown:?}");
+            }
+        }
     }
 
     #[test]

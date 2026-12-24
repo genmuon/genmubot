@@ -4,7 +4,8 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, PartialEq)]
 enum Segment {
@@ -12,6 +13,8 @@ enum Segment {
         text: Arc<str>,
         hash: u64,
         has_table: bool,
+        /// Words quoted from elsewhere, which stand on a ground of their own.
+        quote: bool,
     },
     Code(CodeBlock),
 }
@@ -21,6 +24,7 @@ struct ProsePart {
     text: Arc<str>,
     hash: u64,
     has_table: bool,
+    quote: bool,
 }
 
 #[cfg(test)]
@@ -32,6 +36,7 @@ impl Segment {
             text,
             hash,
             has_table: false,
+            quote: false,
         }
     }
 }
@@ -56,6 +61,29 @@ const PROSE_CACHE_MAX_BYTES: usize = 512 * 1024;
 type SegmentsCacheKey = (u64, usize);
 type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
 
+/// Formulas are set off the UI thread. This counts the times some finished, so that words drawn
+/// while theirs was still on its way are built again.
+static FORMULAS_SET: AtomicU64 = AtomicU64::new(0);
+static FORMULAS: LazyLock<rune_kit::math::Client> = LazyLock::new(Default::default);
+
+pub(crate) fn wake_for_formulas(wake: rune::Waker) {
+    FORMULAS.set_waker(wake);
+}
+
+pub(crate) fn poll_formulas() -> bool {
+    let changed = FORMULAS.changed();
+    if changed {
+        FORMULAS_SET.fetch_add(1, Ordering::Relaxed);
+    }
+    changed
+}
+
+/// Lets go of every picture and of the typesetter; the next formula starts it again.
+pub(crate) fn release_formulas() {
+    FORMULAS.rest();
+    FORMULAS.hold();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RenderedCacheKey {
     source_hash: u64,
@@ -66,6 +94,7 @@ struct RenderedCacheKey {
     from_hash: u64,
     block_keys_hash: u64,
     room: u32,
+    formulas: u64,
 }
 
 struct RenderedCacheEntry {
@@ -300,107 +329,6 @@ fn display_math(source: &str) -> Option<(&str, usize)> {
     (alone && whole).then(|| (tex.trim(), end + line.len()))
 }
 
-/// Inline TeX that plain characters can say, as those characters: `$E = mc^2$` reads E = mc².
-/// Rune sets a formula apart only as a picture, so anything harder stays as the Bot wrote it,
-/// and so does a sum of money that only looks like one.
-fn plain_math(tex: &str) -> Option<String> {
-    const WORDS: &[(&str, &str)] = &[
-        ("times", "×"),
-        ("cdot", "·"),
-        ("div", "÷"),
-        ("pm", "±"),
-        ("leq", "≤"),
-        ("le", "≤"),
-        ("geq", "≥"),
-        ("ge", "≥"),
-        ("neq", "≠"),
-        ("ne", "≠"),
-        ("approx", "≈"),
-        ("infty", "∞"),
-        ("to", "→"),
-        ("rightarrow", "→"),
-        ("sum", "∑"),
-        ("alpha", "α"),
-        ("beta", "β"),
-        ("gamma", "γ"),
-        ("delta", "δ"),
-        ("Delta", "Δ"),
-        ("theta", "θ"),
-        ("lambda", "λ"),
-        ("mu", "μ"),
-        ("pi", "π"),
-        ("sigma", "σ"),
-        ("omega", "ω"),
-        ("%", "%"),
-        (",", " "),
-        ("quad", " "),
-    ];
-    const PLAIN: &str = "0123456789+-=()ni";
-    const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ";
-    const LOWERED: &str = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₙᵢ";
-    let mut letters = tex.chars();
-    let single = letters.next().is_some_and(char::is_alphabetic) && letters.next().is_none();
-    if !single && !tex.contains(['=', '^', '_', '\\']) {
-        return None;
-    }
-    let mut out = String::new();
-    let mut rest = tex;
-    while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '\\' => {
-                let word = rest.len()
-                    - rest
-                        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-                        .len();
-                let word = if word == 0 {
-                    rest.chars().next()?.len_utf8()
-                } else {
-                    word
-                };
-                out.push_str(WORDS.iter().find(|(name, _)| *name == &rest[..word])?.1);
-                rest = &rest[word..];
-            }
-            '^' | '_' => {
-                let (part, after) = match rest.strip_prefix('{') {
-                    Some(inner) => inner.split_once('}')?,
-                    None => rest.split_at(rest.chars().next()?.len_utf8()),
-                };
-                let set = if c == '^' { RAISED } else { LOWERED };
-                for c in part.chars() {
-                    out.push(set.chars().nth(PLAIN.find(c)?)?);
-                }
-                rest = after;
-            }
-            '{' | '}' | '|' | '\n' => return None,
-            '*' | '<' | '>' | '[' | ']' | '`' | '~' | '#' | '&' => out.extend(['\\', c]),
-            c => out.push(c),
-        }
-    }
-    Some(out)
-}
-
-/// `source` with the inline formulas [`plain_math`] can say said that way.
-fn with_plain_math(source: String) -> String {
-    use pulldown_cmark::{Event, Options, Parser};
-    if !source.contains('$') {
-        return source;
-    }
-    let options = Options::ENABLE_TABLES | Options::ENABLE_MATH;
-    let said: Vec<_> = Parser::new_ext(&source, options)
-        .into_offset_iter()
-        .filter_map(|(event, range)| match event {
-            Event::InlineMath(tex) => Some((range, plain_math(&tex)?)),
-            _ => None,
-        })
-        .collect();
-    let mut out = source;
-    for (range, words) in said.into_iter().rev() {
-        out.replace_range(range, &words);
-    }
-    out
-}
-
 /// Every cell starts at the left, whatever side the source asks for: a table reads the same way
 /// in words as it does on a card.
 fn from_the_left(table: &str) -> String {
@@ -503,12 +431,15 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
 /// Parses one prose chunk in a single pulldown-cmark pass (plus optional inline-math expansion):
 /// splits top-level tables, starts their cells at the left, and inserts zero-width breaks
 /// around inline code spans.
+fn may_quote(prose: &str) -> bool {
+    prose.lines().any(|line| line.trim_start().starts_with('>'))
+}
+
 fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-    let prose = with_plain_math(prose);
     let has_pipe = prose.contains('|');
     let has_tick = prose.contains('`');
-    if !has_pipe && !has_tick {
+    if !has_pipe && !has_tick && !may_quote(&prose) {
         if prose.trim().is_empty() {
             return Vec::new();
         }
@@ -518,6 +449,7 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
             text,
             hash,
             has_table: false,
+            quote: false,
         }];
     }
     let options =
@@ -525,13 +457,19 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     let mut depth = 0usize;
     let mut labels: Vec<bool> = Vec::new();
     let mut code_cuts: Vec<usize> = Vec::new();
-    let mut top_tables: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut top_blocks: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
     let mut active_table: Option<std::ops::Range<usize>> = None;
     let mut nested_table_starts: Vec<usize> = Vec::new();
 
     for (event, range) in Parser::new_ext(&prose, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => depth += 1,
+            Event::Start(Tag::BlockQuote(_)) => {
+                if depth == 0 {
+                    top_blocks.push((range, true));
+                }
+                depth += 1;
+            }
+            Event::Start(Tag::List(_)) => depth += 1,
             Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => depth = depth.saturating_sub(1),
             Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
                 labels.push(!matches!(
@@ -553,7 +491,7 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
                 if depth == 0
                     && let Some(table_range) = active_table.take()
                 {
-                    top_tables.push(table_range);
+                    top_blocks.push((table_range, false));
                 }
             }
             Event::Code(_) if !labels.contains(&true) => {
@@ -563,10 +501,10 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
         }
     }
 
-    let mut out = Vec::with_capacity(top_tables.len() * 2 + 1);
+    let mut out = Vec::with_capacity(top_blocks.len() * 2 + 1);
     let mut cursor = 0usize;
     let mut cut_idx = 0usize;
-    let mut emit = |start: usize, end: usize, table: bool| {
+    let mut emit = |start: usize, end: usize, table: bool, quote: bool| {
         let part = &prose[start..end];
         if part.trim().is_empty() {
             return;
@@ -595,30 +533,33 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
             text,
             hash,
             has_table,
+            quote,
         });
     };
 
-    for range in &top_tables {
-        emit(cursor, range.start, false);
-        emit(range.start, range.end, true);
+    for (range, quote) in &top_blocks {
+        emit(cursor, range.start, false, false);
+        emit(range.start, range.end, !quote, *quote);
         cursor = range.end;
     }
-    emit(cursor, prose.len(), false);
+    emit(cursor, prose.len(), false, false);
     out
 }
 
-/// Prose cut around its tables, so that one too wide for the bubble scrolls alone.
+/// Prose cut around its tables, so that one too wide for the bubble scrolls alone, and around
+/// what it quotes.
 fn push_prose(out: &mut Vec<Segment>, prose: String) {
     if prose.trim().is_empty() {
         return;
     }
-    if !prose.contains(['$', '|', '`']) {
+    if !prose.contains(['|', '`']) && !may_quote(&prose) {
         let text: Arc<str> = Arc::from(prose);
         let hash = hash_str(&text);
         out.push(Segment::Markdown {
             text,
             hash,
             has_table: false,
+            quote: false,
         });
         return;
     }
@@ -634,6 +575,7 @@ fn push_prose(out: &mut Vec<Segment>, prose: String) {
             text: Arc::clone(&part.text),
             hash: part.hash,
             has_table: part.has_table,
+            quote: part.quote,
         });
     }
 }
@@ -856,6 +798,9 @@ pub(crate) fn document(s: &State, source: &str, k: &Kit) -> El {
     draw(s, source, false, 15.0, k, Prose::Plain)
 }
 
+/// The words of a bubble's table, as large as those of a card's.
+const TABLE_SIZE: f32 = 13.0;
+
 fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
     let doc = size >= 15.0 && !reply;
     let clay = crate::theme::is_clay(k);
@@ -881,13 +826,24 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         (h1, h2, h3, if reply { 1.7 } else { 1.6 })
     };
     let heading = |size: f32, height: f32, weight: f32| font(k, size, weight).lh(line(k, height));
-    rune_kit::markdown::MarkdownStyle::from_kit(k)
+    let style = rune_kit::markdown::MarkdownStyle::from_kit(k);
+    // A heading stands nearer to what it heads than to what came before it.
+    let style = if doc {
+        style
+    } else {
+        style
+            .heading_margin(1, 24.0, 6.0)
+            .heading_margin(2, 22.0, 5.0)
+            .heading_margin(3, 18.0, 3.0)
+            .table_font(font(k, TABLE_SIZE, 400.0).lh(line(k, 19.5)))
+    };
+    style
         .body_font(font(k, size, 400.0).lh(line(k, size * lh)))
         .heading_font(1, heading(h1, l1, w1))
         .heading_font(2, heading(h2, l2, w2))
         .heading_font(3, heading(h3, l3, w3))
-        // Document bullets stay muted so prose leads; chat keeps the bubble's ink.
-        .muted(if doc { k.c.text_muted } else { k.c.text_base })
+        // Bullets and numbers stay muted so the words lead.
+        .muted(k.c.text_muted)
         .link(k.c.text_accent)
         // The underline is the accent at 38%.
         .link_underline(if doc {
@@ -896,15 +852,16 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         } else {
             k.c.text_accent.alpha(0.38)
         })
-        // DataTable text tables: one slab, a caption header in ink-3 at
-        // 500, separator rules between rows and columns, 10pt cells.
+        // DataTable text tables: one slab, separator rules between rows and columns. A
+        // bubble's has the size, the heads and the cells of a card's table; a page's has a
+        // caption header in ink-3 at 500.
         .table_frame(slab, crate::theme::separator(k), 0.0)
         .table_header_fill(head)
-        .table_header_text(k.c.text_faint)
-        .table_header_weight(500.0)
+        .table_header_text(if doc { k.c.text_faint } else { k.c.text_base })
+        .table_header_weight(if doc { 500.0 } else { 600.0 })
         .table_rules(crate::theme::separator(k))
         .table_column_rules(Some(crate::theme::separator(k)))
-        .table_cell_padding(10.0, 6.0)
+        .table_cell_padding(if doc { 10.0 } else { 12.0 }, if doc { 6.0 } else { 9.0 })
         // A bubble's table is as wide as the bubble; a page's keeps to its content.
         .table_full_width(!doc)
         // Short cells stay on one line and the long ones wrap.
@@ -932,17 +889,28 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
                 0.0
             },
         )
-        .rule_margin(if doc { 32.0 } else { 12.0 }, if doc { 32.0 } else { 12.0 })
+        .rule(crate::theme::separator(k))
+        .rule_margin(if doc { 32.0 } else { 14.0 }, if doc { 32.0 } else { 14.0 })
+        // The marks a progress list has: they say how a thing stands, and are not keys.
         .task_checkbox(
             16.0,
-            crate::theme::radius::XS,
+            crate::theme::radius::PILL,
             0.0,
             None,
-            k.c.bg_accent,
+            k.c.success.fg,
             k.c.knob_on,
             Color::TRANSPARENT,
-            crate::theme::accent_line(k, k.c.bg_accent),
+            k.c.text_muted,
         )
+        .diagram(crate::theme::neutral_25(k), k.c.border_base, k.c.text_weak)
+        // What a line's own words stand on, so the line does not run through them.
+        .diagram_surface(
+            crate::theme::inset_paper(k),
+            Color::TRANSPARENT,
+            crate::theme::well_fill(k),
+        )
+        .diagram_font(font(k, 13.0, 500.0))
+        .diagram_hover(k.c.text_accent, false)
         .syntax_highlight(false)
         .code_block_padding(10.0, 8.0)
         .code_block_font(mono)
@@ -1184,7 +1152,7 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
 }
 
 /// The width a table needs before it reads badly: every column its longest word, and its cells
-/// whole up to nine characters, since a line may break inside any CJK word. A table that needs more
+/// whole up to four characters, since a line may break inside any CJK word. A table that needs more
 /// than its bubble has is given this width and scrolls; any other takes the bubble's own.
 fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -1206,10 +1174,10 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
                 let widest = words
                     .split(|c: char| c.is_whitespace() || cjk(c))
                     .map(wide)
-                    .fold(wide(&words).min(face.size * 9.0), f32::max);
+                    .fold(wide(&words).min(face.size * 4.0), f32::max);
                 if let Some(width) = columns.get_mut(column) {
                     // The padding, and the rule beside the column.
-                    *width = width.max(widest.ceil() + code + 21.0);
+                    *width = width.max(widest.ceil() + code + 25.0);
                 }
                 column += 1;
             }
@@ -1218,6 +1186,54 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
         }
     }
     needs.ceil()
+}
+
+fn formula(language: &str) -> bool {
+    ["latex", "tex", "math"]
+        .iter()
+        .any(|name| language.eq_ignore_ascii_case(name))
+}
+
+/// A diagram on the ground every block of a reply has, one press from the larger view. While its
+/// fence is `arriving` only whole lines are drawn, and nothing shows until they make a drawing;
+/// `None` is for a diagram Rune cannot draw, whose source is shown instead.
+fn diagram(
+    k: &Kit,
+    style: &rune_kit::markdown::MarkdownStyle,
+    source: &str,
+    arriving: bool,
+    room: f32,
+) -> Option<El> {
+    const PAD: f32 = 12.0;
+    let lines = match source.rfind('\n') {
+        Some(end) if arriving => &source[..end],
+        _ => source,
+    };
+    let room = if room > 0.0 { room - 2.0 * PAD } else { 640.0 };
+    let Some(drawn) = rune_kit::mermaid::drawing(lines, style, room) else {
+        return (arriving && rune_kit::mermaid::may_draw(lines)).then(el);
+    };
+    let wide = drawn.size[0] > room;
+    let picture = drawn.el.label(tr("图表"));
+    let block = crate::theme::inset(k)
+        .key(format!(
+            "diagram-{:016x}",
+            crate::fnv1a_64(source.as_bytes())
+        ))
+        .padding(PAD);
+    let block = if wide {
+        block.child(row().min_w(0.0).scroll_x().child(picture))
+    } else {
+        block.items_center().child(picture)
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let block = {
+        let source = source.to_owned();
+        block
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| super::code_block::open_diagram(s, source.clone()))
+    };
+    Some(block)
 }
 
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
@@ -1319,7 +1335,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 text: source,
                 hash: source_hash,
                 has_table,
+                quote,
             } => {
+                let quote = *quote && (reply || typed);
+                let room = if quote && room > 0.0 {
+                    room - 24.0
+                } else {
+                    room
+                };
                 let block_keys = marks.remove(&index).unwrap_or_default();
                 let block_keys_hash = if block_keys.is_empty() {
                     0
@@ -1339,13 +1362,18 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     from_hash,
                     block_keys_hash,
                     room: room.to_bits(),
+                    formulas: if rune_kit::math::may_have_math(source) {
+                        FORMULAS_SET.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    },
                 };
                 let render_cache = if streaming {
                     &STREAMING_RENDERED_CACHE
                 } else {
                     &RENDERED_MARKDOWN_CACHE
                 };
-                if let Some(el) = render_cache
+                let words = if let Some(el) = render_cache
                     .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
                 {
                     el
@@ -1361,12 +1389,15 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         source.as_ref()
                     };
                     let needs = if room > 0.0 {
-                        table_needs(source, crate::theme::tnum(font(k, size, 600.0)))
+                        table_needs(source, crate::theme::tnum(font(k, TABLE_SIZE, 600.0)))
                     } else {
                         0.0
                     };
                     let wide = needs > room;
                     let mut style = style.clone();
+                    if quote {
+                        style = style.quote(Color::TRANSPARENT, 0.0, 0.0, k.c.text_base);
+                    }
                     if wide {
                         style = style.text_width(needs);
                     } else if room > 0.0 {
@@ -1441,6 +1472,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             .insert(cache_key, source, from, block_keys, &built);
                     });
                     built
+                };
+                if quote {
+                    crate::theme::inset(k).px(12.0).py(8.0).child(words)
+                } else if reply && *has_table && room > 0.0 {
+                    // As wide as a card's table: the reply opens to its whole width for it.
+                    col().w(room).max_w_frac(1.0).child(words)
+                } else {
+                    words
                 }
             }
             // A completed child is useful before the rest of the reply arrives.
@@ -1485,6 +1524,28 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             }
             // A fence whose first line is still arriving is not yet a code block, or a card.
             Segment::Code(code) if streaming && code.source().is_empty() => el(),
+            Segment::Code(code) if formula(&code.language) => {
+                let tex = format!("```latex\n{}\n```", code.source());
+                let style = style
+                    .clone()
+                    .code_block(Color::TRANSPARENT, Color::TRANSPARENT);
+                let style = if room > 0.0 {
+                    style.text_width(room - 24.0)
+                } else {
+                    style
+                };
+                crate::theme::inset(k).px(12.0).py(4.0).child(
+                    Markdown::new(&tex)
+                        .scroll_wide(true)
+                        .selectable(true)
+                        .render(&style),
+                )
+            }
+            Segment::Code(code) if code.language.eq_ignore_ascii_case("mermaid") => {
+                let arriving = streaming && index + 1 == parsed.len();
+                diagram(k, &style, code.source(), arriving, room)
+                    .unwrap_or_else(|| code.markdown(s, k, message_key, streaming, room))
+            }
             Segment::Code(code) => code.markdown(s, k, message_key, streaming, room),
         });
     }
@@ -1930,10 +1991,9 @@ mod tests {
         assert!(long[3][3] > 2.0 * small[3][3], "{long:?}");
     }
 
-    /// A table is as wide as the words over it, which set the bubble's width; one too wide for
-    /// the reply gets the whole width to scroll in.
+    /// A table takes the reply's whole width, as a card's does, however little it says.
     #[test]
-    fn a_table_is_as_wide_as_its_bubble_and_does_not_widen_it() {
+    fn a_table_opens_its_bubble_to_the_whole_width() {
         let shown = |words: &str, cell: &str| {
             let mut state = State::default();
             state.composer.text = format!("{words}\n\n| Key | Value |\n|---|---|\n| a | {cell} |");
@@ -1957,13 +2017,7 @@ mod tests {
             let bubble = width(&|e| e.key.as_deref() == Some("bubble"));
             (bubble, width(&|e| e.role == "table"))
         };
-        let words = "Words that make the bubble wider than its table";
-        let (bubble, table) = shown(words, "b");
-        assert!(
-            (bubble - table).abs() < 1.0 && bubble < 500.0,
-            "{bubble} {table}"
-        );
-        assert_eq!(shown("Hi", "b").0, shown("Hi", "b").1);
+        assert_eq!(shown("Hi", "b"), (540.0, 540.0));
         assert_eq!(shown("Hi", &"x".repeat(200)).0, 540.0);
     }
 
@@ -1973,7 +2027,7 @@ mod tests {
         let needs = |cell: &str| table_needs(&format!("| 名 |\n|---|\n| {cell} |"), face);
         let whole = rune::text::measure("企业版", &[], face, None).0;
         assert!(needs("企业版") >= whole + 20.0);
-        assert!(needs(&"很长的说明".repeat(20)) <= 15.0 * 9.0 + 24.0);
+        assert!(needs(&"很长的说明".repeat(20)) <= 15.0 * 4.0 + 28.0);
         assert!(needs(&"x".repeat(80)) > 400.0);
     }
 
@@ -2044,23 +2098,19 @@ mod tests {
     }
 
     #[test]
-    fn a_simple_inline_formula_reads_as_plain_characters() {
-        let said = |source: &str| with_plain_math(source.into());
-        assert_eq!(
-            said("so $E = mc^2$ and $x_{10} \\leq 3$."),
-            "so E = mc² and x₁₀ ≤ 3."
-        );
-        assert_eq!(said("let $n$ be"), "let n be");
-        assert_eq!(said("$a = 2 * 3$"), "a = 2 \\* 3");
-        for kept in [
-            "from $5 to $10",
-            "about $5-$10 a day",
-            "`$x = 1$`",
-            r"$\frac{a}{b} = 1$",
-            r"$x^{ab}$",
+    fn a_diagram_is_drawn_and_never_shows_its_source_first() {
+        let k = crate::theme::kit(false);
+        let style = style(15.0, &k, true);
+        let drawn = |source: &str, arriving| diagram(&k, &style, source, arriving, 480.0).is_some();
+        assert!(drawn("graph LR\n  A[甲] --> B[乙]", false));
+        for arriving in [
+            "graph LR",
+            "graph LR\n  A[甲] --",
+            "graph LR\n  A --> B\n  B --",
         ] {
-            assert_eq!(said(kept), kept);
+            assert!(drawn(arriving, true), "{arriving}");
         }
+        assert!(!drawn("not a diagram", false) && !drawn("not a diagram", true));
     }
 
     #[test]

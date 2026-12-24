@@ -738,13 +738,14 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     assert_ne!(k0.dark, k_dark.dark);
     assert_eq!(crate::theme::theme_build_count(), 2);
 
-    // 2. Rendered Markdown cache: repeated draws of a complex message hit cache after 1 build.
+    // 2. Rendered Markdown cache: repeated draws of a complex message hit the cache once their
+    // words and their quote are built.
     markdown::reset_render_cache_stats_for_test();
     let sample_md = "## 性能优化总结\n\n这是一段包含 **加粗**、_斜体_、`inline_code` 与 [链接](https://example.com) 的复杂消息。\n\n- 列表项 1：验证 Markdown `El` 缓存命中\n- 列表项 2：避免每帧重复解析 `pulldown-cmark`\n\n> 引用块与多段落内容保持完全一致。\n";
     let md_cold_start = Instant::now();
     let _ = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
     let md_cold_us = md_cold_start.elapsed().as_micros();
-    assert_eq!(markdown::markdown_render_misses(), 1);
+    assert_eq!(markdown::markdown_render_misses(), 2);
 
     let md_iters = 500usize;
     let md_hot_start = Instant::now();
@@ -755,14 +756,14 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     let md_hot_us = md_hot_start.elapsed().as_micros() / md_iters as u128;
     assert_eq!(
         markdown::markdown_render_misses(),
-        1,
+        2,
         "unchanged Markdown reply must hit rendered El cache"
     );
 
     // clear_render_caches() clears both theme and markdown rendered caches.
     clear_render_caches();
     let _ = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
-    assert_eq!(markdown::markdown_render_misses(), 2);
+    assert_eq!(markdown::markdown_render_misses(), 4);
 
     // 3. Lock-free i18n tr() lookup throughput.
     genmubot_client_core::i18n::set_language("zh");

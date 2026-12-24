@@ -47,6 +47,12 @@ fn decoded(raw: &str) -> Value {
     crate::fixtures::gmail_preview(raw)
 }
 
+/// What stands beside the name of the fact keyed `key`.
+fn fact_value(rt: &Runtime<State>, key: &str) -> Option<String> {
+    rt.find(key)?;
+    words(rt, key).into_iter().nth(1)
+}
+
 /// Every piece of text inside the element keyed `key`, top to bottom.
 fn words(rt: &Runtime<State>, key: &str) -> Vec<String> {
     let all = rt.elements();
@@ -304,7 +310,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
         (
             json!({"id":"a","connector":"notion","status":"pending","payload_hash":"h",
                 "request":{"method":"TOOL","path":"/patch_page","body":{"page_id":"fixture"}}}),
-            vec!["使用工具 patch page", "fixture"],
+            vec!["编辑页面", "fixture"],
         ),
         (
             json!({"id":"a","connector":"gmail","status":"pending","payload_hash":"h",
@@ -313,9 +319,14 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
             vec![
                 "发邮件",
                 "合成信件",
-                "发给 to@example.invalid，抄送 cc@example.invalid",
-                "发件人\u{2003}me@example.invalid",
-                "回信地址\u{2003}back@example.invalid",
+                "收件人",
+                "to@example.invalid",
+                "抄送",
+                "cc@example.invalid",
+                "发件人",
+                "me@example.invalid",
+                "回信地址",
+                "back@example.invalid",
                 "正文",
             ],
         ),
@@ -532,11 +543,11 @@ fn nested_fields_read_as_facts_and_every_value_is_said() {
     let (name, said) = &shown[2];
     assert_eq!((*name, said.len()), ("内容", 2));
     assert!(said[0].starts_with("第一段|"), "{said:?}");
-    for part in ["block", "paragraph", "空值"] {
+    for part in ["段落", "空值"] {
         assert!(said[0].contains(part), "{part}: {said:?}");
     }
     assert!(
-        said[1].contains("divider") && said[1].contains("空对象"),
+        said[1].contains("分隔线") && said[1].contains("空对象"),
         "{said:?}"
     );
     assert_eq!(shown[3], ("开始时间", one("19:00")));
@@ -556,7 +567,8 @@ fn a_gmail_send_keeps_the_actual_account_place_and_query() {
     let card = words(&rt, "action-a");
     for said in [
         "发邮件",
-        "账号\u{2003}owner@example.invalid",
+        "账号",
+        "owner@example.invalid",
         "周五聚餐",
         "七点见",
         "位置",
@@ -931,10 +943,7 @@ fn connector_target_and_mail_delete_render_before_decision() {
             .and_then(|item| item.text)
     };
     assert_eq!(shown(&mcp, "approval-title").as_deref(), Some("Notion"));
-    assert_eq!(
-        shown(&mcp, "approval-target").as_deref(),
-        Some("使用工具 patch page")
-    );
+    assert_eq!(shown(&mcp, "approval-target").as_deref(), Some("编辑页面"));
     assert_eq!(words(&mcp, "approval-payload"), ["页面", "fixture"]);
     let delete = runtime(
         json!({"id":"d","connector":"mail","status":"pending","payload_hash":"h",
@@ -951,12 +960,7 @@ fn connector_target_and_mail_delete_render_before_decision() {
 
 #[test]
 fn forwarded_mail_and_primary_files_render_before_decision() {
-    let shown = |rt: &Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|item| item.key.as_deref() == Some(key))
-            .and_then(|item| item.text)
-    };
+    let shown = fact_value;
     let forward = runtime(
         json!({"id":"f","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"POST","path":"/box/send","body":{"to":["to@example.invalid"],
@@ -1025,28 +1029,17 @@ fn outgoing_mail_approval_names_the_sender_and_targets_before_decision() {
                 "subject":"合成信件","text":"正文","draft":"7","reply_to":"19",
                 "in_reply_to":"<unused@example.invalid>"}}}),
     );
-    let shown = |key: &str| {
-        mail.elements()
-            .into_iter()
-            .find(|item| item.key.as_deref() == Some(key))
-            .and_then(|item| item.text)
-            .unwrap_or_else(|| panic!("missing {key}"))
-    };
+    let shown = |key: &str| fact_value(&mail, key).unwrap_or_else(|| panic!("missing {key}"));
     assert_eq!(shown("approval-mail-subject"), "合成信件");
-    assert!(shown("approval-mail-recipients").contains("cc@example.invalid"));
+    assert_eq!(shown("approval-mail-recipients"), "to@example.invalid");
+    assert_eq!(shown("approval-mail-cc"), "cc@example.invalid");
     for (key, expected) in [
-        (
-            "approval-mail-sender",
-            "发件人\u{2003}sender@example.invalid",
-        ),
+        ("approval-mail-sender", "sender@example.invalid"),
         (
             "approval-mail-reply-target",
-            "回复\u{2003}Work\u{2003}#19\u{2003}原信主题",
+            "Work\u{2003}#19\u{2003}原信主题",
         ),
-        (
-            "approval-mail-draft-target",
-            "替换草稿\u{2003}草稿箱\u{2003}#7",
-        ),
+        ("approval-mail-draft-target", "草稿箱\u{2003}#7"),
     ] {
         assert_eq!(shown(key), expected);
     }
@@ -1096,15 +1089,10 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
             Some(MailAction::ReadApproval { scope, ids: None })
                 if scope.session == 7 && scope.island == "unopened" && scope.address.is_none()
         ));
-        let shown = |mail: &Runtime<State>, key: &str| {
-            mail.elements()
-                .into_iter()
-                .find(|item| item.key.as_deref() == Some(key))
-                .and_then(|item| item.text)
-        };
+        let shown = fact_value;
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人\u{2003}正在读取")
+            Some("正在读取")
         );
         mail.update(|state, _| {
             let b = state.mail.boxes.get_mut("unopened").unwrap();
@@ -1117,11 +1105,11 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
         mail.frame(0.0);
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人\u{2003}sender@example.invalid")
+            Some("sender@example.invalid")
         );
         assert_eq!(
             shown(&mail, "approval-mail-reply-target").as_deref(),
-            Some("回复\u{2003}<original@example.invalid>")
+            Some("<original@example.invalid>")
         );
         assert!(mail.find("approval-mail-draft-target").is_none());
         assert!(mail.find("approval-payload").is_none());
