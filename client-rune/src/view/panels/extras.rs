@@ -596,8 +596,8 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
     } else {
         k.c.text_weak
     };
-    // The smallest phones have room for the mark only; the menu names the model.
-    if !narrow || crate::view::island_dock::window_width(s) >= 330.0 {
+    // Beside the other keys a phone has room for the mark only; the menu names the model.
+    if !narrow || crate::view::island_dock::window_width(s) >= 400.0 {
         chip = chip.child(
             text(caption)
                 .font(crate::theme::font(k, 12.0, 600.0))
