@@ -604,7 +604,13 @@ pub(crate) fn trim_for_background(s: &mut State) {
             s.connector_widgets.repo_names[idx].take();
         }
     }
-    for cards in &mut s.connector_widgets.pr_cards {
+    let w = &mut s.connector_widgets;
+    for cards in w
+        .pr_cards
+        .iter_mut()
+        .chain(&mut w.calendar_cards)
+        .chain(&mut w.notion_cards)
+    {
         cards.get_mut().take_if(|c| !keep.contains(&c.path));
     }
 }
@@ -991,11 +997,13 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
 const DEV_OVERVIEW_IDLE_TTL: Duration = Duration::from_secs(60);
 
 fn dev_overview_ttl(cache: &DevOverviewCache) -> Duration {
-    let active = cache.data.as_ref().is_some_and(|d| {
-        d.list("bots")
-            .iter()
-            .any(|b| matches!(b["status"].as_str(), Some("running" | "waiting_approval")))
-    });
+    // Nothing read yet, or a failed read, is not an idle team: try again soon.
+    let active = cache.error.is_some()
+        || cache.data.as_ref().is_none_or(|d| {
+            d.list("bots")
+                .iter()
+                .any(|b| matches!(b["status"].as_str(), Some("running" | "waiting_approval")))
+        });
     if active {
         DEV_OVERVIEW_TTL
     } else {
@@ -2384,6 +2392,7 @@ pub(super) fn project_rows(
             kind,
             item["name"].as_str(),
             read_only(item),
+            super::widget::parts_env(s, id),
             card::memo_env(s, k),
         ),
     );

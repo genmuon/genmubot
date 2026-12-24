@@ -127,11 +127,12 @@ fn kept(s: &mut State, kind: &str, url: Option<&str>) -> Option<Card> {
     })
 }
 
-/// Keeps any valid cached page visible immediately (SWR) while refreshing stale data in place.
+/// Reads the page again: saving replaces all of it, so an edit must not start from an old copy.
 pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
     let Some(kind) = own(s, id).filter(|_| url.starts_with("https://")) else {
         return false;
     };
+    s.panel_cache.remove(&path(kind, url));
     put_away(s);
     s.connector_widgets.notion = kept(s, kind, Some(url)).unwrap_or_else(|| Card {
         kind,
@@ -140,7 +141,6 @@ pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
         ..Card::default()
     });
     crate::view::popout::show(s, CARD);
-    super::reload(s, path(kind, url));
     super::read(s);
     true
 }
@@ -1133,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn open_keeps_cached_page_visible_swr_and_schedules_background_refresh() {
+    fn opening_a_page_again_reads_it_before_it_can_be_edited() {
         let url = "https://www.notion.so/cached-page";
         let page_path = path("notion", url);
         let mut s = State {
@@ -1143,24 +1143,9 @@ mod tests {
         };
         s.panel_cache.insert(
             page_path.clone(),
-            json!({"title": "Cached Spec", "url": url, "editable": true, "content": "Hello"}),
+            json!({"title": "Old", "url": url, "editable": true, "content": "Old"}),
         );
 
-        assert!(open(&mut s, "n1", url));
-        // Cached data stays visible immediately (no spinner) while a background refresh is queued.
-        assert_eq!(s.panel_cache[&page_path]["title"], "Cached Spec");
-        assert!(s.connector_widgets.reading.contains(&page_path));
-        assert!(
-            s.actions
-                .iter()
-                .any(|a| matches!(a, Action::ReadPanel(p) if p == &page_path))
-        );
-
-        // Cached error entries are evicted on re-open so retry works cleanly.
-        s.connector_widgets.reading.clear();
-        s.actions.clear();
-        s.panel_cache
-            .insert(page_path.clone(), json!({"error": "upstream 502"}));
         assert!(open(&mut s, "n1", url));
         assert!(!s.panel_cache.contains_key(&page_path));
         assert!(s.connector_widgets.reading.contains(&page_path));

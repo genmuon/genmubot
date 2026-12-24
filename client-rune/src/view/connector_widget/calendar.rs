@@ -247,9 +247,16 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
         _ => None,
     };
     c.status_notice = Some(tr("已更新回复状态。"));
-    for week_path in
-        std::iter::once(super::calendar_path(s, widget)).chain(super::live_week(s, widget))
-    {
+    let shown: Vec<_> = std::iter::once(super::calendar_path(s, widget))
+        .chain(super::live_week(s, widget))
+        .collect();
+    // The event can also be in a week or calendar that is not on screen: those are read again
+    // when they are next shown.
+    super::discard_paths(s, |path| {
+        let (scope, base) = super::route(path);
+        scope == slot && base.starts_with(super::CALENDAR) && !shown.iter().any(|p| p == path)
+    });
+    for week_path in shown {
         if let (Some(id), Some(status)) = (event_id.as_deref(), next_status.as_deref())
             && s.panel_cache.get(&week_path).is_some_and(|v| {
                 v.list("events")
@@ -1051,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn rsvp_patches_cached_event_in_place_and_preserves_other_cached_weeks() {
+    fn rsvp_patches_the_week_on_screen_and_reads_the_others_again_when_shown() {
         let mut s = State {
             ready: true,
             ..State::default()
@@ -1073,7 +1080,6 @@ mod tests {
             json!({"events": [{"id": "evt-next", "title": "Next Week"}]}),
         );
         let before_rev = s.panel_cache.revision(&this_week);
-        let next_rev = s.panel_cache.revision(&next_week);
 
         open(&mut s, "calendar", &event);
         submit_rsvp(&mut s, "accepted");
@@ -1095,9 +1101,8 @@ mod tests {
             s.panel_cache[&this_week]["events"][0]["attendees"][0]["status"],
             "accepted"
         );
-        // Other cached weeks stay intact and are not reloaded.
-        assert!(s.panel_cache.contains_key(&next_week));
-        assert_eq!(s.panel_cache.revision(&next_week), next_rev);
+        // An event can span two weeks: the other one is read again once it is shown, not now.
+        assert!(!s.panel_cache.contains_key(&next_week));
         assert!(
             s.actions
                 .iter()

@@ -1,6 +1,6 @@
 //! One PR as a 3-tab review workbench card over the window: what a PR's row in the GitHub widget
-//! opens, in place of a browser. Re-opens show cached data immediately (SWR) while refreshing
-//! `/project-updates/pull` in the background; GitHub's own page stays one key away in the header.
+//! opens, in place of a browser. Every opening reads the PR again, since its keys approve and merge
+//! the commit on screen; GitHub's own page stays one key away in the header.
 use super::card;
 use super::*;
 use crate::theme::{self, radius};
@@ -371,12 +371,14 @@ fn show(s: &mut State, mut pull: Pull) {
         };
     }
     pull.return_panel = if again { over } else { s.panel.take() };
+    // Approve and merge name the head commit on screen, so nothing from an earlier opening may
+    // stand beside a newer one: an old diff would be approved as the new commit.
+    let preview = preview_path(pull.kind, &pull.repo, pull.number);
+    let files = pull_route(pull.kind, "/files", &pull.repo, pull.number, "&");
+    s.panel_cache
+        .retain(|key, _| key != &detail_path && key != &preview && !key.starts_with(&files));
     s.connector_widgets.pull = Some(pull);
     crate::view::popout::show(s, CARD);
-    // Keep cached PR data visible immediately (SWR) while refreshing stale entries in place.
-    for route in reading(s) {
-        super::reload(s, route);
-    }
     super::read(s);
 }
 
@@ -669,6 +671,10 @@ const SHOWN_CACHE_CAP: usize = 128;
 thread_local! {
     static SHOWN_CACHE: std::cell::RefCell<crate::view::StrCache<std::sync::Arc<str>>> =
         std::cell::RefCell::new(crate::view::BoundedCache::with_cap(SHOWN_CACHE_CAP));
+}
+
+pub(in crate::view) fn clear_cache() {
+    SHOWN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 fn shown_cached(words: &str) -> std::sync::Arc<str> {
@@ -3044,52 +3050,27 @@ mod tests {
     }
 
     #[test]
-    fn show_keeps_cached_detail_preview_and_files_visible_swr_while_refreshing() {
+    fn opening_a_pr_again_drops_every_part_of_its_last_opening() {
         let mut s = State {
             ready: true,
             ..State::default()
         };
-        let pull = Pull::new("github", "org/app".into(), 42, false, true);
-        let detail = path(&pull);
+        let pull = || Pull::new("github", "org/app".into(), 42, false, true);
+        let detail = path(&pull());
         let preview = preview_path("github", "org/app", 42);
-        let files = files_path("github", "org/app", 42, 1);
-        s.panel_cache.insert(
-            detail.clone(),
-            json!({"number": 42, "subject": "Cached PR", "state": "OPEN"}),
-        );
-        s.panel_cache.insert(
-            preview.clone(),
-            json!({"state": "OPEN", "head_sha": "abc", "preview": {"status": "ready", "url": "https://preview.example.com/"}}),
-        );
-        s.panel_cache.insert(
-            files.clone(),
-            json!({"files": [{"path": "src/lib.rs", "status": "modified"}]}),
-        );
+        let files = files_path("github", "org/app", 42, 2);
+        let other = files_path("github", "org/app", 421, 1);
+        for key in [&detail, &preview, &files, &other] {
+            s.panel_cache
+                .insert(key.clone(), json!({"state": "OPEN", "head_sha": "old"}));
+        }
 
-        show(&mut s, pull);
-        // Existing cached entries remain immediately visible (SWR, zero spinner).
-        assert_eq!(s.panel_cache[&detail]["subject"], "Cached PR");
-        assert!(s.panel_cache.contains_key(&preview));
-        assert!(s.panel_cache.contains_key(&files));
-        // Background refresh is still dispatched for the open PR's detail and preview.
-        assert!(s.connector_widgets.reading.contains(&detail));
-        assert!(s.connector_widgets.reading.contains(&preview));
-        assert!(
-            s.actions
-                .iter()
-                .any(|a| matches!(a, Action::ReadPanel(p) if p == &detail))
-        );
-
-        // Cached error entries are evicted on re-open so retry works cleanly.
-        s.connector_widgets.reading.clear();
-        s.actions.clear();
-        s.panel_cache
-            .insert(detail.clone(), json!({"error": "rate limit"}));
-        show(
-            &mut s,
-            Pull::new("github", "org/app".into(), 42, false, true),
-        );
-        assert!(!s.panel_cache.contains_key(&detail));
+        show(&mut s, pull());
+        // An old diff beside a newer head would be approved or merged as that head.
+        for key in [&detail, &preview, &files] {
+            assert!(!s.panel_cache.contains_key(key), "{key}");
+        }
+        assert!(s.panel_cache.contains_key(&other));
         assert!(s.connector_widgets.reading.contains(&detail));
     }
 }

@@ -610,6 +610,10 @@ pub(super) fn parts(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     nodes::tree(s, k, id, node)
 }
 
+pub(super) fn parts_env(s: &State, id: &str) -> impl std::hash::Hash + Copy {
+    nodes::tree_env(s, id)
+}
+
 pub(super) fn preview_status(s: &State, id: &str) -> (bool, bool) {
     let Some(live) = s.widgets.live.get(id) else {
         return (false, false);
