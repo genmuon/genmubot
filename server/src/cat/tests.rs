@@ -1064,6 +1064,15 @@ mod provider_selection_properties {
     }
 }
 
+fn main_runs_on(a: &App, vendor: &str) {
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bot_metadata SET vendor=?1 WHERE is_main=1",
+            [vendor],
+        )
+        .unwrap();
+}
 fn save_test_vendor(
     a: &App,
     id: &str,
@@ -1156,7 +1165,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
     assert_eq!(cat["model"], "deepseek-reasoner");
     assert_eq!(cat["access"], "workspace");
 
-    // 2. Explicit default_vendor selects that configured API vendor during adopt.
+    // 2. The main Bot's vendor is picked before the others during adopt.
     let (mut a2, _d2) = fixture();
     a2.connectors = Arc::new(connectors::Hub::new(credentials::Store::memory()));
     a2.catalog_override = Some(test_catalog(&["codex"]));
@@ -1178,7 +1187,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
         None,
         &["gpt-5-mini"],
     );
-    settings::set(&a2.db.lock().unwrap(), "default_vendor", "openai").unwrap();
+    main_runs_on(&a2, "openai");
     let cat2 = claimed(&a2).await;
     assert_eq!(cat2["provider"], "codex");
     assert_eq!(cat2["vendor"], "openai");
@@ -1242,7 +1251,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
     }
 
     // Once Cat has an explicit vendor, refresh_vendor_fallback never overwrites it.
-    settings::set(&a3.db.lock().unwrap(), "default_vendor", "openai").unwrap();
+    main_runs_on(&a3, "openai");
     refresh_vendor_fallback(&a3, &a3.db.lock().unwrap(), &cat3_id).unwrap();
     {
         let c = a3.db.lock().unwrap();
@@ -1252,25 +1261,12 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
         assert_eq!(bot["model"], "deepseek-chat");
     }
 
-    // 4. settings::default_vendor honors explicit default_vendor, falls back to main bot's
-    //    vendor when default_provider is unset, and does not inherit main bot's vendor when
-    //    an explicit CLI default_provider overrides it.
+    // 4. settings::default_vendor is the main Bot's vendor until a default provider is chosen.
     {
         let c = a3.db.lock().unwrap();
         assert_eq!(
             settings::default_vendor(&c).unwrap().as_deref(),
             Some("openai")
-        );
-        c.execute("DELETE FROM app_settings WHERE key='default_vendor'", [])
-            .unwrap();
-        c.execute(
-            "UPDATE bot_metadata SET vendor='deepseek' WHERE bot_id='m'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            settings::default_vendor(&c).unwrap().as_deref(),
-            Some("deepseek")
         );
         settings::set(&c, "default_provider", "codex").unwrap();
         assert_eq!(settings::default_vendor(&c).unwrap(), None);

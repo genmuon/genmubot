@@ -221,11 +221,8 @@ pub fn run_cli(bundle: ServerBundle) -> Result<(), Box<dyn std::error::Error>> {
         ["api-bridge", ..] => return block_on_current_thread(api_bridge::run(&args[1..]))?,
         ["codex-bridge", ..] => return block_on_current_thread(codex_bridge::run(&args[1..]))?,
         ["gemini-bridge", ..] => return block_on_current_thread(gemini_bridge::run(&args[1..]))?,
-        [cli_setup::OPENCODE_KEY] => {
-            return block_on_current_thread(cli_setup::opencode_key_command())?;
-        }
-        [cli_setup::OPENCODE_LOGOUT] => {
-            return block_on_current_thread(cli_setup::opencode_logout_command())?;
+        [operation @ (cli_setup::OPENCODE_KEY | cli_setup::OPENCODE_LOGOUT)] => {
+            return block_on_current_thread(cli_setup::opencode_key_command(operation))?;
         }
         #[cfg(target_os = "linux")]
         ["team-usage-opencode", since] => return usage::emit_worker_opencode(since),

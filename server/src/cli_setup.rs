@@ -857,7 +857,7 @@ pub async fn save_opencode_key_for(
     still_allowed()?;
     let saved = timeout(
         Duration::from_secs(45),
-        store_opencode_key(a, key, &still_allowed),
+        change_opencode_key(a, Some(key), &still_allowed),
     )
     .await;
     match saved {
@@ -871,11 +871,12 @@ pub async fn save_opencode_key_for(
     Ok(Json(json!({"saved":true})))
 }
 
-/// Given to the OpenCode server it starts for the purpose, which listens on the loopback where it
-/// runs: in a team that is the person's sandbox, so the whole of it runs there.
-async fn store_opencode_key(
-    a: &crate::App,
-    key: &str,
+/// Saves the key, or signs out on `None`, through an OpenCode server it starts for the purpose,
+/// which listens on the loopback where it runs: in a team that is the person's sandbox, so the
+/// whole of it runs there.
+async fn change_opencode_key(
+    a: &App,
+    key: Option<&str>,
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
     if !a.hooks.policy().in_team(a)
@@ -884,17 +885,26 @@ async fn store_opencode_key(
             .test()
             .is_some_and(|t| t.skip_team_opencode_sandbox())
     {
-        return opencode_auth_to(|| providers::cli(a, "opencode"), Some(key), still_allowed).await;
+        return opencode_auth_to(|| providers::cli(a, "opencode"), key, still_allowed).await;
     }
     still_allowed()?;
     let mut job = providers::cli(a, crate::runner::TEAM_RUN_PROGRAM);
-    let Ok(mut child) = job.arg(OPENCODE_KEY).stdin(Stdio::piped()).spawn() else {
+    let operation = if key.is_some() {
+        OPENCODE_KEY
+    } else {
+        OPENCODE_LOGOUT
+    };
+    let Ok(mut child) = job.arg(operation).stdin(Stdio::piped()).spawn() else {
         return Ok(None);
     };
     let Some(mut stdin) = child.stdin.take() else {
         return Ok(None);
     };
-    if stdin.write_all(key.as_bytes()).await.is_err() {
+    if stdin
+        .write_all(key.unwrap_or_default().as_bytes())
+        .await
+        .is_err()
+    {
         return Ok(None);
     }
     drop(stdin);
@@ -908,16 +918,19 @@ async fn store_opencode_key(
 
 /// `genmubot team-opencode-key`, in a person's sandbox: the key on standard input.
 pub const OPENCODE_KEY: &str = "team-opencode-key";
+/// `genmubot team-opencode-logout`, in a person's sandbox.
+pub const OPENCODE_LOGOUT: &str = "team-opencode-logout";
 
-pub async fn opencode_key_command() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn opencode_key_command(operation: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut key = String::new();
     tokio::io::stdin().read_to_string(&mut key).await?;
+    let key = (operation == OPENCODE_KEY).then(|| key.trim());
     let here = std::env::current_dir()?;
-    opencode_auth_to(|| sandbox_opencode(&here), Some(key.trim()), &|| Ok(()))
+    opencode_auth_to(|| sandbox_opencode(&here), key, &|| Ok(()))
         .await
         .ok()
         .flatten()
-        .ok_or_else(|| "OpenCode did not take the key".into())
+        .ok_or_else(|| "OpenCode did not change its credential".into())
 }
 
 fn sandbox_opencode(here: &std::path::Path) -> Command {
@@ -1020,43 +1033,6 @@ pub fn cancel_now(a: &App, id: &str) -> ApiResult {
 
 pub async fn cancel(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     cancel_now(&a, &id)
-}
-
-/// `genmubot team-opencode-logout`, in a person's sandbox.
-pub const OPENCODE_LOGOUT: &str = "team-opencode-logout";
-
-pub async fn opencode_logout_command() -> Result<(), Box<dyn std::error::Error>> {
-    let here = std::env::current_dir()?;
-    opencode_auth_to(|| sandbox_opencode(&here), None, &|| Ok(()))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| "OpenCode did not clear the credential".into())
-}
-
-async fn clear_opencode_account(
-    a: &App,
-    still_allowed: &impl Fn() -> Result<(), ApiError>,
-) -> Result<Option<()>, ApiError> {
-    if !a.hooks.policy().in_team(a)
-        || cfg!(test)
-        || a.hooks
-            .test()
-            .is_some_and(|t| t.skip_team_opencode_sandbox())
-    {
-        return opencode_auth_to(|| providers::cli(a, "opencode"), None, still_allowed).await;
-    }
-    still_allowed()?;
-    let mut job = providers::cli(a, crate::runner::TEAM_RUN_PROGRAM);
-    let Ok(mut child) = job.arg(OPENCODE_LOGOUT).stdin(Stdio::null()).spawn() else {
-        return Ok(None);
-    };
-    Ok(child
-        .wait()
-        .await
-        .ok()
-        .filter(|status| status.success())
-        .map(|_| ()))
 }
 
 /// Keep the server, its input and its output alive through the native API call.
@@ -1362,7 +1338,7 @@ async fn perform_logout(
         "opencode" => {
             let cleared = timeout(
                 Duration::from_secs(30),
-                clear_opencode_account(a, still_allowed),
+                change_opencode_key(a, None, still_allowed),
             )
             .await;
             match cleared {
