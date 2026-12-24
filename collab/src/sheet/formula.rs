@@ -318,6 +318,50 @@ fn tokens(formula: &str) -> Vec<(Token, usize, usize)> {
     out
 }
 
+/// The functions Excel gained after 2007. Its files name them `_xlfn.XLOOKUP` and a bare name there
+/// is an error (#NAME?); Excel shows and takes them bare.
+// Known limit: not the ones whose files need more than the prefix (LET, LAMBDA, FILTER and what
+// else fills several cells): typed here they stay as typed, and the file's own keep their prefix.
+#[rustfmt::skip]
+const NEWER: &[&str] = &[
+    "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BETA.DIST", "BETA.INV",
+    "BINOM.DIST", "BINOM.DIST.RANGE", "BINOM.INV", "BITAND", "BITLSHIFT", "BITOR", "BITRSHIFT",
+    "BITXOR", "CEILING.MATH", "CEILING.PRECISE", "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV",
+    "CHISQ.INV.RT", "CHISQ.TEST", "COMBINA", "CONCAT", "CONFIDENCE.NORM", "CONFIDENCE.T", "COT",
+    "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "ENCODEURL",
+    "ERF.PRECISE", "ERFC.PRECISE", "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT",
+    "F.TEST", "FILTERXML", "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.ETS", "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR", "FORMULATEXT", "GAMMA",
+    "GAMMA.DIST", "GAMMA.INV", "GAMMALN.PRECISE", "GAUSS", "HYPGEOM.DIST", "IFNA", "IFS",
+    "IMCOSH", "IMCOT", "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH", "IMTAN", "ISFORMULA",
+    "ISOWEEKNUM", "LOGNORM.DIST", "LOGNORM.INV", "MAXIFS", "MINIFS", "MODE.SNGL",
+    "NEGBINOM.DIST", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE",
+    "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTRANK.EXC", "PERCENTRANK.INC",
+    "PERMUTATIONA", "PHI", "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANK.AVG", "RANK.EQ",
+    "RRI", "SEC", "SECH", "SHEET", "SHEETS", "SKEW.P", "STDEV.P", "STDEV.S", "SWITCH", "T.DIST",
+    "T.DIST.2T", "T.DIST.RT", "T.INV", "T.INV.2T", "T.TEST", "TEXTAFTER", "TEXTBEFORE",
+    "TEXTJOIN", "UNICHAR", "UNICODE", "VALUETOTEXT", "VAR.P", "VAR.S", "WEBSERVICE",
+    "WEIBULL.DIST", "XLOOKUP", "XMATCH", "XOR", "Z.TEST",
+];
+
+/// `formula` with `prefix` before each of [`NEWER`], in place of the one it may have: `_xlfn.` as
+/// a file keeps it, nothing as someone types it.
+pub(super) fn prefixed(formula: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let mut at = 0;
+    for (token, from, to) in tokens(formula) {
+        if let Token::Function(name) = token {
+            if NEWER.contains(&name.as_str()) {
+                out.push_str(&formula[at..from]);
+                out.push_str(prefix);
+                at = to - name.len();
+            }
+        }
+    }
+    out.push_str(&formula[at..]);
+    out
+}
+
 /// `formula` with each area `f` answers for put in its place.
 fn replaced(formula: &str, f: impl Fn(Option<&str>, &Area) -> Option<String>) -> String {
     let mut out = String::with_capacity(formula.len());
@@ -740,7 +784,7 @@ fn sheet_at(book: &Book, home: usize, name: Option<&str>) -> Option<usize> {
 type At = (usize, u32, u32);
 
 /// The fifteen digits Excel compares numbers by and writes them with.
-fn fifteen(n: f64) -> f64 {
+pub(super) fn fifteen(n: f64) -> f64 {
     format!("{n:.14e}").parse().unwrap_or(n)
 }
 

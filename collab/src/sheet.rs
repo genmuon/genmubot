@@ -248,7 +248,7 @@ impl Book {
             return (words.to_owned(), false);
         }
         let date = format::is_date(format);
-        match number_of(value).or_else(|| date.then(|| format::typed(value)).flatten()) {
+        match typed_number(value, format).or_else(|| date.then(|| format::typed(value)).flatten()) {
             Some(n) => (format::show(n, format), true),
             None => (value.to_owned(), false),
         }
@@ -323,7 +323,7 @@ impl Book {
             let (text, number) = self.display(&edit.value, style);
             let raw = number
                 .then(|| {
-                    number_of(&edit.value).or_else(|| {
+                    typed_number(&edit.value, format).or_else(|| {
                         let shift = if self.date1904 {
                             format::DAYS_1904
                         } else {
@@ -1209,13 +1209,16 @@ fn parsed(
                     let text = text.into_owned();
                     let formula = formula_text.is_some();
                     let input = match formula_text {
+                        Some(f) if f.contains("_xlfn.") => {
+                            format!("={}", formula::prefixed(&f, ""))
+                        }
                         Some(f) => format!("={f}"),
                         // A date edits as one a save reads back, whatever the format shows.
                         None if number && date => editable_date.unwrap_or_else(|| text.clone()),
                         None if number => value.to_owned(),
                         // Words that would read as something else say they are words.
                         None if format != "@" && !matches!(attr(c, "t"), Some("b" | "e")) => {
-                            worded(&text).into_owned()
+                            worded(&text, format).into_owned()
                         }
                         None => text.clone(),
                     };
@@ -1407,13 +1410,26 @@ pub(crate) fn number_of(value: &str) -> Option<f64> {
     })
 }
 
-/// Words as Excel types them where they would read as a number, a formula or TRUE: `'12`.
-fn worded(text: &str) -> Cow<'_, str> {
+/// A number typed into a cell of `format`: `25%` is 0.25 in one that shows percentages.
+// Known limit: elsewhere it stays text, where Excel would also make the cell a percent one.
+fn typed_number(value: &str, format: &str) -> Option<f64> {
+    number_of(value).or_else(|| {
+        let percent = value.trim().strip_suffix('%')?;
+        let shown = format::bare(format).contains('%');
+        Some(formula::fifteen(
+            number_of(percent).filter(|_| shown)? / 100.0,
+        ))
+    })
+}
+
+/// Words as Excel types them where a cell of `format` would read them as a number, a formula or
+/// TRUE: `'12`.
+fn worded<'a>(text: &'a str, format: &str) -> Cow<'a, str> {
     let reads = text.starts_with('\'')
         || (text.len() > 1 && text.starts_with('='))
         || truth(text).is_some()
         || is_error(text)
-        || number_of(text).is_some();
+        || typed_number(text, format).is_some();
     if reads {
         Cow::Owned(format!("'{text}"))
     } else {
@@ -1465,7 +1481,7 @@ impl Writing {
             if let Some(formula) = value.strip_prefix('=').filter(|f| !f.is_empty()) {
                 return Some(format!(
                     "<{p}c r=\"{r}\"{s}><{p}f>{}</{p}f></{p}c>",
-                    escape(formula)
+                    escape(&formula::prefixed(formula, "_xlfn."))
                 ));
             }
             if let Some(on) = truth(value) {
@@ -1483,7 +1499,7 @@ impl Writing {
         let words = value.strip_prefix('\'').filter(|_| !text_only);
         let number = (!text_only && words.is_none())
             .then(|| {
-                number_of(value).or_else(|| {
+                typed_number(value, format).or_else(|| {
                     format::is_date(format)
                         .then(|| format::typed(value).map(|serial| serial - self.shift))
                         .flatten()
