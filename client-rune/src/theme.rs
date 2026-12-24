@@ -2011,6 +2011,8 @@ pub fn material(id: u32) -> Option<Material> {
         16 => Material::Solid,
         18 => Material::Frosted(Sheet, 14.0),
         19 => Material::Frosted(Pill, 11.0),
+        // The find bar: solid, as the words of the chat run right under what is typed in it.
+        20 => Material::Solid,
         // The onboarding appearance form previews its own glass.
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
@@ -2109,7 +2111,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     // menu: a hairline and a near shadow keep its edge.
     // Glass keeps its lens in its own border field and clay draws no border of its own, so they
     // need the overlay hairline; solid surfaces already draw a 0.5pt border in `solid_face`.
-    if matches!(id, 9 | 10 | 12 | 16 | 17 | 128 | 129 | 132) || id >= MESSAGE_TOOLS {
+    if matches!(id, 9 | 10 | 12 | 16 | 17 | 20 | 128 | 129 | 132) || id >= MESSAGE_TOOLS {
         let face = face.box_shadow(rune::Shadow {
             y: 6.0,
             blur: 18.0,

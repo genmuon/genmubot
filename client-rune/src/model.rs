@@ -438,8 +438,34 @@ pub(crate) enum BotStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindRead {
+    pub scope: crate::composition::Scope,
+    pub words: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct FindHit {
+    pub entry_id: i64,
+    pub from: String,
+    pub task_id: String,
+}
+
+/// The find bar of the open conversation.
+#[derive(Default)]
+pub(crate) struct Find {
+    pub open: bool,
+    pub input: TextEdit,
+    pub read: Option<FindRead>,
+    pub due: Option<f64>,
+    /// Oldest first. None until the answer is in.
+    pub hits: Option<Vec<FindHit>>,
+    pub at: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct SearchState {
+    pub find: Find,
     pub input: TextEdit,
     pub scope: SearchScope,
     pub bot_status: Option<BotStatus>,
@@ -814,6 +840,7 @@ pub enum Action {
     Refresh,
     LoadOlder,
     SearchChats(SearchRead),
+    FindInChat(FindRead),
     ReadLocalChats(crate::view::local_chats::Read),
     UpgradeLocalChats(crate::view::local_chats::Upgrade),
     OpenDocument(String),
@@ -3491,6 +3518,7 @@ impl State {
     fn reset_active_chat(&mut self, clear_threads: bool) {
         self.collaboration_ui = Default::default();
         self.composer_drag_scroll.reset();
+        self.search.find = Find::default();
         self.clear_messages();
         self.reactions.clear();
         self.retry_sources.clear();

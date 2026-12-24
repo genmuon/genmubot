@@ -744,6 +744,18 @@ pub(in crate::view) fn more_menu(
         if has_top {
             list = list.sep();
         }
+        // A phone has no shortcut for it.
+        if super::quota::PHONE {
+            list = panel_action(
+                list,
+                "chat-find-open",
+                tr("查找…"),
+                &icons::SEARCH,
+                |s| {
+                    find::open(s);
+                },
+            );
+        }
         let copy_bot = id.clone();
         list = panel_action(
             list,

@@ -28,6 +28,7 @@ mod lifecycle;
 mod provider_actions;
 pub(crate) use provider_actions::save_vendor;
 mod search;
+pub(crate) use search::jump_to_match;
 mod uploads;
 mod worker;
 
@@ -523,6 +524,12 @@ impl AsyncJob {
                     .and_then(|c| c.get(&format!("/search?q={}&scope=all", encode(&read.words))))
                     .and_then(worker::parse_search_results);
                 UiApply::state(move |s| search::receive(s, read, reply))
+            })),
+            Action::FindInChat(read) => Ok(Self::new(read.scope.session, move |api| {
+                let reply = api.and_then(|c| search::find(&c, &read));
+                UiApply::for_session_tx(read.scope.session, move |s, tx| {
+                    search::found(s, read, reply, tx)
+                })
             })),
             Action::ReadLocalChats(read) => {
                 let fail_read = read.clone();
@@ -4198,16 +4205,19 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         }
         Event::DocumentChanged => true,
         Event::SearchPage { location, reply } => {
-            if state.search.location.as_ref() != Some(&location) {
+            // The page belongs to the conversation, whichever match is wanted by now.
+            if state.composition_scope().as_ref() != Some(&location.scope) {
                 return false;
             }
             state.search.reading_history = false;
+            let wanted = state.search.location.is_some();
             match reply {
                 Ok(Some(prepared)) => {
                     let conv = location.scope.conversation;
                     let tab = (!conv.thread.is_empty()).then_some(conv.thread);
                     apply_prepared_chat(state, state.chat_view, conv.bot, tab, *prepared, tx)
                 }
+                _ if !wanted => false,
                 Ok(None) => search::missing(state),
                 Err(error) => {
                     state.search.location = None;

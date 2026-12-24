@@ -1,14 +1,14 @@
 //! Search requests and history reads are limited to the currently visible scope.
-use crate::model::{Action, SearchRead, SearchResults, State};
+use crate::model::{Action, FindHit, FindRead, SearchLocation, SearchRead, SearchResults, State};
 use crate::presentation::{entry_ids, has_entry};
 use rune::Tx;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = poll_find(state, now, tx);
     if let Some((_, until)) = state.search.highlight {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -98,6 +98,105 @@ pub(super) fn receive(
     true
 }
 
+fn poll_find(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !state.search.find.open {
+        return false;
+    }
+    let scope = state.composition_scope();
+    let find = &mut state.search.find;
+    let words = find.input.text.trim();
+    let read = scope
+        .filter(|_| !words.is_empty() && words.len() <= 200)
+        .map(|scope| FindRead {
+            scope,
+            words: words.to_owned(),
+        });
+    let changed = find.read != read;
+    if changed {
+        find.hits = None;
+        find.due = read.as_ref().map(|_| now + DEBOUNCE.as_secs_f64());
+        find.read = read;
+    }
+    if let Some(due) = find.due.filter(|_| state.ready) {
+        if due > now {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+        } else if let Some(read) = find.read.clone() {
+            find.due = None;
+            state.dispatch(Action::FindInChat(read));
+        }
+    }
+    changed
+}
+
+pub(super) fn find(
+    client: &genmubot_client_core::Api,
+    read: &FindRead,
+) -> Result<Vec<FindHit>, String> {
+    use crate::composition::encode;
+    let chat = &read.scope.conversation;
+    let mut reply = client.get(&format!(
+        "/bots/{}/search?q={}&thread={}",
+        encode(&chat.bot),
+        encode(&read.words),
+        encode(&chat.thread)
+    ))?;
+    serde_json::from_value(reply["hits"].take())
+        .map_err(|_| "搜索结果无法读取，请重试。".to_owned())
+}
+
+/// The bar opens on the newest match, the one nearest to where a conversation is read.
+pub(super) fn found(
+    state: &mut State,
+    read: FindRead,
+    reply: Result<Vec<FindHit>, String>,
+    tx: &mut Tx,
+) -> bool {
+    let find = &mut state.search.find;
+    // Enter can ask again before the first answer: the second one moves nothing.
+    if find.read.as_ref() != Some(&read) || find.hits.is_some() {
+        return false;
+    }
+    match reply {
+        Ok(hits) => {
+            find.at = hits.len().saturating_sub(1);
+            find.hits = Some(hits);
+            jump_to_match(state, tx);
+        }
+        Err(error) => state.error = Some(error),
+    }
+    true
+}
+
+/// Shows the match the find bar stands on, reading older pages for it when it is not loaded.
+pub(crate) fn jump_to_match(state: &mut State, tx: &mut Tx) {
+    let find = &state.search.find;
+    let Some(hit) = find.hits.as_ref().and_then(|hits| hits.get(find.at)) else {
+        return;
+    };
+    let entry = json!({"id": hit.entry_id, "task_id": hit.task_id});
+    let (entry_id, assistant) = (hit.entry_id, hit.from == "bot");
+    state.search.location = state.composition_scope().map(|scope| SearchLocation {
+        scope,
+        entry_id,
+        assistant,
+        card: None,
+    });
+    // One newer than the page is shown by the chat's next read. What a compaction kept stands in
+    // its own row, under the entry that asked for it.
+    if crate::model::max_message_entry_id(&state.messages).is_some_and(|newest| entry_id <= newest)
+        || state
+            .messages
+            .iter()
+            .any(|message| compaction(message, &entry["task_id"]))
+    {
+        after_chat(state, &[entry], tx);
+    }
+}
+
+fn compaction(message: &Value, task: &Value) -> bool {
+    message["origin"] == "compact" && message["task_id"] == *task
+}
+
 pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> bool {
     let Some(location) = state.search.location.as_ref() else {
         return false;
@@ -126,7 +225,10 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| message["task_id"] == task && message["role"] == role)
+            .filter(|(_, message)| {
+                message["task_id"] == task
+                    && (message["role"] == role || compaction(message, &entry["task_id"]))
+            })
             .flat_map(|(index, message)| {
                 entry_ids(message)
                     .chain(message["id"].as_i64())
@@ -171,8 +273,7 @@ mod tests {
     use super::*;
     use crate::controller::{Event, apply, prepared_fixture};
     use crate::model::{MemorySearchHit, SearchHit, SpaceSearchHit, WidgetSearchHit};
-    use rune::{Env, Runtime, TextEdit};
-    use serde_json::json;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
     fn search_ready() -> State {
         let mut state = State {
@@ -637,6 +738,370 @@ mod tests {
             node.fill != rune::Color::TRANSPARENT || !others.is_empty() && own.iter().any(marked),
             "{key} is highlighted"
         );
+    }
+
+    fn find_key(rt: &mut Runtime<State>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    const COMMAND: Mods = Mods {
+        cmd: cfg!(target_os = "macos"),
+        ctrl: !cfg!(target_os = "macos"),
+        shift: false,
+        alt: false,
+        logo: false,
+    };
+
+    fn open_find(rt: &mut Runtime<State>) {
+        rt.on_key = Some(crate::view::window_key);
+        find_key(rt, Key::Command('f'), COMMAND);
+    }
+
+    fn found_in(rt: &mut Runtime<State>, words: &str, ids: &[i64]) -> FindRead {
+        rt.ime(rune::Ime::Commit(words.into()));
+        rt.frame(0.0);
+        rt.update_if(|state, tx| poll(state, 0.0, tx));
+        assert!(rt.state.search.find.hits.is_none());
+        assert!(take_find(&mut rt.state).is_none(), "waits for more typing");
+        rt.update_if(|state, tx| poll(state, 0.25, tx));
+        let read = take_find(&mut rt.state).expect("one debounced read");
+        let hits = ids
+            .iter()
+            .map(|id| FindHit {
+                entry_id: *id,
+                from: "user".into(),
+                task_id: format!("task-{id}"),
+            })
+            .collect();
+        rt.update_if(|state, tx| found(state, read.clone(), Ok(hits), tx));
+        rt.settle_all();
+        rt.frame(0.0);
+        read
+    }
+
+    fn take_find(state: &mut State) -> Option<FindRead> {
+        let at = state.actions.iter().position(|action| {
+            matches!(action, Action::Scoped { action, .. } if matches!(**action, Action::FindInChat(_)))
+        })?;
+        let Action::Scoped { action, .. } = state.actions.remove(at) else {
+            unreachable!()
+        };
+        let Action::FindInChat(read) = *action else {
+            unreachable!()
+        };
+        Some(read)
+    }
+
+    fn older_reads(state: &State) -> Vec<SearchLocation> {
+        state
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Scoped { action, .. } => match &**action {
+                    Action::FindOlder(location) => Some(location.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find_count(rt: &Runtime<State>) -> Option<String> {
+        let count = element(rt, "chat-find-count").path;
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.starts_with(&count) && e.text.is_some())
+            .and_then(|e| e.text)
+    }
+
+    fn find_chat(thread: Option<&str>, size: (f32, f32)) -> Runtime<State> {
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        if let Some(thread) = thread {
+            state.select_thread(Some(thread.into()));
+        }
+        state.composer = TextEdit::new("unfinished");
+        state.composer.focused = true;
+        let mut rt = Runtime::new(state, crate::view::view, size, Env::new(false, 1.0));
+        let entries = (100..165).map(entry).collect::<Vec<_>>();
+        rt.update_if(|state, tx| {
+            apply(
+                state,
+                Event::ChatPrepared {
+                    view: state.chat_view,
+                    bot: "alpha".into(),
+                    thread: thread.map(str::to_owned),
+                    prepared: prepared_fixture(json!({"entries": entries, "older": true})),
+                },
+                tx,
+            )
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.state.actions.clear();
+        rt
+    }
+
+    #[test]
+    fn finding_in_a_chat_steps_round_its_matches_and_leaves_the_draft_alone() {
+        for thread in [None, Some("old-tab")] {
+            let mut rt = find_chat(thread, (1180.0, 800.0));
+            let history = rt.presented("chat-scroll").unwrap().0;
+            let view = rt.state.chat_view;
+            assert!(rt.find("chat-find").is_none());
+            open_find(&mut rt);
+            assert!(rt.find("chat-find").is_some());
+            assert_eq!(rt.presented("chat-scroll").unwrap().0, history);
+            assert_eq!(find_count(&rt), None);
+
+            let read = found_in(&mut rt, "天气", &[110, 130, 164]);
+            assert_eq!(read.words, "天气");
+            assert_eq!(read.scope.conversation.thread, thread.unwrap_or_default());
+            let plain = Mods::default();
+            let shift = Mods {
+                shift: true,
+                ..Mods::default()
+            };
+            let stands = |rt: &Runtime<State>, at: &str, id: i64| {
+                assert_eq!(find_count(rt).as_deref(), Some(at));
+                assert_visible_hit(rt, &format!("message-{id}"));
+                assert!(rt.state.search.highlight.is_some_and(|(on, _)| on == id));
+            };
+            stands(&rt, "3 / 3", 164);
+            for (key, mods, at, id) in [
+                (Key::Enter, plain, "2 / 3", 130),
+                (Key::Down, plain, "3 / 3", 164),
+                (Key::Enter, shift, "1 / 3", 110),
+                (Key::Up, plain, "3 / 3", 164),
+            ] {
+                find_key(&mut rt, key, mods);
+                stands(&rt, at, id);
+            }
+            let (x, y) = rt.find("chat-find-up").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.settle_all();
+            rt.frame(0.0);
+            stands(&rt, "2 / 3", 130);
+            assert!(rt.state.search.find.input.focused, "typing goes on");
+
+            assert_eq!(rt.state.chat_view, view, "nothing is loaded again");
+            assert!(older_reads(&rt.state).is_empty());
+            find_key(&mut rt, Key::Escape, plain);
+            assert!(rt.find("chat-find").is_none());
+            find_key(&mut rt, Key::Text("!".into()), plain);
+            assert_eq!(rt.state.composer.text.replace('!', ""), "unfinished");
+            assert!(rt.state.composer.text.contains('!'));
+            // The answer to a closed bar moves nothing.
+            assert!(!found(&mut rt.state, read, Ok(vec![]), &mut Tx::default()));
+        }
+    }
+
+    #[test]
+    fn a_second_answer_to_the_same_words_keeps_the_place() {
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        open_find(&mut rt);
+        let read = found_in(&mut rt, "天气", &[110, 130, 164]);
+        find_key(&mut rt, Key::Enter, Mods::default());
+        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        assert!(!found(&mut rt.state, read, Ok(vec![]), &mut Tx::default()));
+        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+    }
+
+    #[test]
+    fn a_match_in_what_a_compaction_kept_leads_to_its_row() {
+        // Followed by another turn, and as the last thing in the chat.
+        for later in [true, false] {
+            let mut rt = find_chat(None, (1180.0, 800.0));
+            let mut entries = (100..165).map(entry).collect::<Vec<_>>();
+            entries.push(json!({"id":170,"kind":"user_message","task_id":"c","origin":"compact","content":"压缩上下文"}));
+            entries.push(json!({"id":171,"kind":"event","task_id":"c",
+                "event":{"id":9,"kind":"output","data":{"type":"item.completed","item":{"type":"agent_message","text":"天气的摘要"}}}}));
+            if later {
+                entries.push(entry(180));
+            }
+            rt.update_if(|state, tx| {
+                apply(
+                    state,
+                    Event::ChatPrepared {
+                        view: state.chat_view,
+                        bot: "alpha".into(),
+                        thread: None,
+                        prepared: prepared_fixture(json!({"entries": entries, "older": true,
+                            "tasks": [{"id":"c","status":"completed"}]})),
+                    },
+                    tx,
+                )
+            });
+            let hit = FindHit {
+                entry_id: 171,
+                from: "bot".into(),
+                task_id: "c".into(),
+            };
+            open_find(&mut rt);
+            rt.state.search.find.hits = Some(vec![hit]);
+            rt.update_if(|state, tx| {
+                jump_to_match(state, tx);
+                true
+            });
+            assert!(
+                rt.state.search.highlight.is_some_and(|(on, _)| on == 170),
+                "{later}"
+            );
+            assert!(rt.state.search.location.is_none() && rt.state.error.is_none());
+        }
+    }
+
+    #[test]
+    fn finding_in_a_chat_reaches_a_match_on_a_page_that_is_not_loaded() {
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        open_find(&mut rt);
+        found_in(&mut rt, "天气", &[4, 5, 130]);
+        assert_eq!(find_count(&rt).as_deref(), Some("3 / 3"));
+        find_key(&mut rt, Key::Up, Mods::default());
+        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        // Going on before the page is in asks for no second one.
+        find_key(&mut rt, Key::Up, Mods::default());
+        let reads = older_reads(&rt.state);
+        assert_eq!(reads.iter().map(|l| l.entry_id).collect::<Vec<_>>(), [5]);
+        let mut loaded = vec![entry(4), entry(5)];
+        loaded.extend((100..165).map(entry));
+        let page = |rt: &mut Runtime<State>, location: SearchLocation| {
+            let reply = Ok(Some(prepared_fixture(
+                json!({"entries": &loaded, "older": false}),
+            )));
+            rt.update_if(|state, tx| apply(state, Event::SearchPage { location, reply }, tx));
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        page(&mut rt, reads[0].clone());
+        assert_eq!(find_count(&rt).as_deref(), Some("1 / 3"));
+        assert!(rt.state.search.highlight.is_some_and(|(id, _)| id == 4));
+        assert_visible_hit(&rt, "message-4");
+        assert_eq!(rt.state.composer.text, "unfinished");
+        assert!(rt.state.error.is_none());
+
+        // A page that comes after the bar closed is kept without a jump or an error.
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        open_find(&mut rt);
+        found_in(&mut rt, "天气", &[5]);
+        let reads = older_reads(&rt.state);
+        find_key(&mut rt, Key::Escape, Mods::default());
+        page(&mut rt, reads[0].clone());
+        assert_eq!(rt.state.messages.len(), 67);
+        assert!(rt.state.search.highlight.is_none());
+        rt.update_if(|state, tx| {
+            let (location, reply) = (reads[0].clone(), Err("offline".into()));
+            apply(state, Event::SearchPage { location, reply }, tx)
+        });
+        assert!(rt.state.error.is_none());
+    }
+
+    #[test]
+    fn the_find_bar_belongs_to_the_open_chat_and_fits_a_narrow_window() {
+        let mut rt = find_chat(None, (380.0, 700.0));
+        open_find(&mut rt);
+        found_in(&mut rt, "无", &[]);
+        assert_eq!(find_count(&rt).as_deref(), Some("0 / 0"));
+        let bar = element(&rt, "chat-find");
+        assert!(bar.rect[0] >= 0.0 && bar.rect[0] + bar.rect[2] <= 380.0);
+        for key in ["chat-find-input", "chat-find-count", "chat-find-close"] {
+            let part = element(&rt, key);
+            assert!((part.visible[2] - part.rect[2]).abs() < 0.5, "{key}");
+        }
+        assert!(element(&rt, "chat-find-input").rect[2] >= 120.0);
+        // Nothing to go to, and a failed read says so and can be asked again.
+        find_key(&mut rt, Key::Enter, Mods::default());
+        assert!(rt.state.search.location.is_none());
+        rt.update_if(|state, tx| {
+            state.search.find.hits = None;
+            let read = state.search.find.read.clone().unwrap();
+            found(state, read, Err("offline".into()), tx)
+        });
+        assert_eq!(rt.state.error.take().as_deref(), Some("offline"));
+        find_key(&mut rt, Key::Enter, Mods::default());
+        rt.update_if(|state, tx| poll(state, 1.0, tx));
+        assert!(take_find(&mut rt.state).is_some());
+
+        rt.update(|state, _| state.select_thread(Some("another-tab".into())));
+        assert!(!rt.state.search.find.open);
+        // Without messages, or under a panel, the shortcut opens nothing.
+        open_find(&mut rt);
+        assert!(!rt.state.search.find.open);
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        rt.update(|state, _| state.open_search());
+        open_find(&mut rt);
+        assert!(!rt.state.search.find.open);
+    }
+
+    #[test]
+    fn the_find_bar_moves_no_message_and_covers_no_match() {
+        for size in [(1180.0, 800.0), (380.0, 700.0)] {
+            let mut rt = find_chat(None, size);
+            // `settle_all` takes the history back to its end, so these are frames as they are drawn.
+            let frames = |rt: &mut Runtime<State>| (0..30).for_each(|_| _ = rt.frame(0.02));
+            rt.on_key = Some(crate::view::window_key);
+            let [x, y, _, _] = rt.presented("chat-scroll").unwrap().0;
+            for _ in 0..2 {
+                rt.wheel(x + 40.0, y + 40.0, 600.0);
+                rt.frame(0.1);
+            }
+            frames(&mut rt);
+            assert!(rt.state.chat_away);
+            let (row, before) = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.rect[1] > y + 100.0)
+                .find_map(|e| Some((e.key.filter(|k| k.starts_with("message-1"))?, e.rect[1])))
+                .unwrap();
+            let still = |rt: &Runtime<State>| {
+                let after = element(rt, &row).rect[1];
+                assert!((after - before).abs() < 0.5, "{row}: {before} {after}");
+            };
+            for (key, mods, open) in [
+                (Key::Command('f'), COMMAND, true),
+                (Key::Escape, Mods::default(), false),
+            ] {
+                rt.key(KeyEvent { key, mods });
+                frames(&mut rt);
+                assert_eq!(rt.find("chat-find").is_some(), open);
+                still(&rt);
+            }
+
+            open_find(&mut rt);
+            rt.update(|state, _| state.older = None);
+            found_in(&mut rt, "天气", &[100, 101]);
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            frames(&mut rt);
+            let bar = element(&rt, "chat-find").rect;
+            let first = element(&rt, "message-100").rect;
+            assert!(first[1] >= bar[1] + bar[3], "{bar:?} {first:?}");
+        }
+    }
+
+    #[test]
+    fn finding_in_a_group_goes_from_its_board_to_its_records() {
+        let mut state = State::default();
+        crate::view::coordination::fixture::scene(&mut state, true);
+        assert!(crate::view::coordination::workspace_visible(&state));
+        state.messages = vec![json!({"id": 1, "role": "user", "text": "Quartz"})];
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        open_find(&mut rt);
+        assert!(rt.find("chat-find").is_some());
+        assert!(rt.find("chat-scroll").is_some());
     }
 
     #[test]
