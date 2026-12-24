@@ -596,14 +596,17 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
     } else {
         k.c.text_weak
     };
-    chip = chip.child(
-        text(caption)
-            .font(crate::theme::font(k, 12.0, 600.0))
-            .color(ink)
-            .truncate()
-            .min_w(0.0)
-            .shrink(),
-    );
+    // Beside the other keys a phone has room for the mark only; the menu names the model.
+    if !narrow || crate::view::island_dock::window_width(s) >= 400.0 {
+        chip = chip.child(
+            text(caption)
+                .font(crate::theme::font(k, 12.0, 600.0))
+                .color(ink)
+                .truncate()
+                .min_w(0.0)
+                .shrink(),
+        );
+    }
     if !narrow {
         chip = chip.child(crate::view::menu_chevron(open, 16.0).color(k.c.icon_base));
     }
@@ -965,9 +968,16 @@ fn select_model(s: &mut State, id: &str, body: &Value, ask: Option<&str>) {
 
 /// The model menu hangs over its composer chip. Only the provider list scrolls.
 pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
-    let mut menu = Menu::new(296.0).gap(4.0);
+    // The smallest phones at the largest text have less than its full width.
+    let window = crate::view::island_dock::window_width(s);
+    let wide = if window > 0.0 {
+        (window - 16.0).min(296.0)
+    } else {
+        296.0
+    };
+    let mut menu = Menu::new(wide).gap(4.0);
     let Some(bot) = model_target(s, s.model_menu.target.as_deref()) else {
-        return menu.raw(note("先选择一个 Bot。", k).padding(8.0), 288.0, 36.0);
+        return menu.raw(note("先选择一个 Bot。", k).padding(8.0), wide - 8.0, 36.0);
     };
     let id = bot["id"].as_str().unwrap_or("");
     let data = s.catalogue(Some(id));
@@ -1012,7 +1022,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             )
         };
         let details = tr(details);
-        let height = crate::view::confirm_dialog::height(s, k, &title, &details, 296.0);
+        let height = crate::view::confirm_dialog::height(s, k, &title, &details, wide);
         let id = id.to_owned();
         let dialog = crate::view::confirm_dialog::Confirm::ask(
             k,
@@ -1036,7 +1046,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                 }
             },
         );
-        return menu.raw(dialog, 296.0, height);
+        return menu.raw(dialog, wide, height);
     }
 
     // Personal tabs normally choose within the Bot's source. If that vendor is missing
@@ -1061,7 +1071,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         let failed = matches!(status, ModelChangeStatus::Failed);
         let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
         let failed_message = tr(ModelChangeStatus::Failed.message());
-        let (_, line_height) = rune::text::measure(&failed_message, &[], style, Some(272.0));
+        let (_, line_height) = rune::text::measure(&failed_message, &[], style, Some(wide - 24.0));
         let height = (16.0 + line_height).max(36.0);
         let words = text(tr(status.message()))
             .key("model-picker-status")
@@ -1075,19 +1085,19 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             })
             .wrap_anywhere()
             .padding(8.0);
-        menu = menu.raw(words, 288.0, height);
+        menu = menu.raw(words, wide - 8.0, height);
         fixed += height + 4.0;
     }
     if bot["computer"].is_string() && node_catalogue_needs_api_upgrade(data) {
         let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
-        let (_, words) = rune::text::measure(&tr(NODE_API_UPGRADE), &[], style, Some(272.0));
+        let (_, words) = rune::text::measure(&tr(NODE_API_UPGRADE), &[], style, Some(wide - 24.0));
         let height = (16.0 + words).max(36.0);
         menu = menu.raw(
             note(NODE_API_UPGRADE, k)
                 .key("model-node-api-upgrade")
                 .role("status")
                 .padding(8.0),
-            288.0,
+            wide - 8.0,
             height,
         );
         fixed += height + 4.0;
@@ -1109,7 +1119,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                 k,
             )
             .padding(8.0),
-            288.0,
+            wide - 8.0,
             36.0,
         );
         fixed += 40.0;
@@ -1118,7 +1128,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         && bot["can_change_provider"] == false
         && let Some(reason) = bot["provider_change_blocked_reason"].as_str()
     {
-        menu = menu.raw(note(reason, k).padding(8.0), 288.0, 36.0);
+        menu = menu.raw(note(reason, k).padding(8.0), wide - 8.0, 36.0);
         fixed += 40.0;
     }
     if stale || groups.is_empty() {
@@ -1160,7 +1170,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                     .min_w(0.0),
             );
         }
-        menu = menu.raw(controls.child(retry), 288.0, 44.0);
+        menu = menu.raw(controls.child(retry), wide - 8.0, 44.0);
         fixed += 48.0;
     }
     let target = ModelTarget {
@@ -1248,7 +1258,16 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         && groups
             .iter()
             .any(|group| models::same_source(&bot, group) && group["unavailable"].is_null()))
-    .then(|| effort::control(s, k, &bot, &current, blocked || status.is_some()))
+    .then(|| {
+        effort::control(
+            s,
+            k,
+            &bot,
+            &current,
+            blocked || status.is_some(),
+            wide - 24.0,
+        )
+    })
     .flatten();
     let manage = !s.fixture
         && s.moves_bots()
@@ -1268,15 +1287,15 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                     stick_bottom: false,
                 }),
             ),
-            288.0,
+            wide - 8.0,
             height,
         );
     }
     if let Some((content, h)) = tail {
-        menu = menu.raw(content, 288.0, h);
+        menu = menu.raw(content, wide - 8.0, h);
     }
     if show_scope {
-        menu = menu.raw(picker::scope(k, shared), 288.0, 32.0);
+        menu = menu.raw(picker::scope(k, shared), wide - 8.0, 32.0);
     }
     if manage {
         let computer = bot["computer"].as_str().map(str::to_owned);

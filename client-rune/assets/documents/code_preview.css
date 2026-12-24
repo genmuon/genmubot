@@ -93,17 +93,6 @@ body {
   color: #f2f2f7;
 }
 
-.cp-stage.cp-bg-grid {
-  background-color: var(--cp-grid-bg, #f4f4f8);
-  background-image:
-    linear-gradient(45deg, var(--cp-grid-tile, #dcdce4) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--cp-grid-tile, #dcdce4) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--cp-grid-tile, #dcdce4) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--cp-grid-tile, #dcdce4) 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
-}
-
 .cp-zoom-wrap {
   transform-origin: center top;
   transition: transform 100ms ease-out;

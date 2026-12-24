@@ -1,3 +1,4 @@
+import { groundFor } from "./ground.ts";
 (function () {
   "use strict";
 
@@ -1870,7 +1871,6 @@
   // ---------- Build UI shell (mounted before running renderers so toolbar/Source always work) ----------
   let mode = "preview";
   let zoom = 100;
-  let svgBg = isDark ? "dark" : "light";
 
   const bar = el("div", "cp-bar");
   const modeGroup = el("div", "cp-group");
@@ -1883,7 +1883,6 @@
 
   const rightControls = el("div", "cp-group");
   let zoomLabel = null;
-  let bgBtns = null;
 
   const body = el("div", "cp-body");
   const sourcePre = el("pre", "cp-source cp-hidden", source);
@@ -1998,27 +1997,7 @@
     btnIn.addEventListener("click", () => applyZoom(zoom + 25));
 
     if (kind === "svg") {
-      stageEl.classList.add("cp-svg-host", svgBg === "dark" ? "cp-bg-dark" : "cp-bg-light");
-      // Background selector for SVG
-      const bgGroup = el("div", "cp-group");
-      const bLight = el("button", "cp-btn", labels.bgLight || "浅色背景");
-      const bDark = el("button", "cp-btn", labels.bgDark || "深色背景");
-      const bGrid = el("button", "cp-btn", labels.bgGrid || "透明棋盘");
-      [bLight, bDark, bGrid].forEach((b) => (b.type = "button"));
-      bgBtns = { light: bLight, dark: bDark, grid: bGrid };
-      const applyBg = (nextBg) => {
-        svgBg = nextBg;
-        stageEl.classList.remove("cp-bg-light", "cp-bg-dark", "cp-bg-grid");
-        stageEl.classList.add("cp-bg-" + svgBg);
-        Object.keys(bgBtns).forEach((k) => bgBtns[k].setAttribute("aria-pressed", String(k === svgBg)));
-      };
-      bLight.addEventListener("click", () => applyBg("light"));
-      bDark.addEventListener("click", () => applyBg("dark"));
-      bGrid.addEventListener("click", () => applyBg("grid"));
-      bgGroup.append(bLight, bDark, bGrid);
-      bar.appendChild(bgGroup);
-      applyBg(svgBg);
-
+      stageEl.classList.add("cp-svg-host", "cp-bg-light");
       const showSvgFallback = () => {
         zoomWrap.textContent = "";
         zoomWrap.appendChild(renderFallback(failBanner, sanitizedSvg || source));
@@ -2027,6 +2006,11 @@
         const img = renderSafeSvgImage(sanitizedSvg, showSvgFallback);
         if (img) {
           zoomWrap.appendChild(img);
+          // Light lines on nothing would vanish on the light ground.
+          img.decode().then(() => {
+            if (groundFor(img) !== "dark") return;
+            stageEl.classList.replace("cp-bg-light", "cp-bg-dark");
+          }, () => {});
         } else {
           showSvgFallback();
         }

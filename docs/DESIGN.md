@@ -23,7 +23,11 @@ screens that differ are brought over as they are next changed.
 - A title and its subtitle share one line, the subtitle against the far end (`titled` in
   `view.rs`). A long subtitle is cut before the title is. The Bot list keeps
   two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
-  template card.
+  template card. A subtitle that has to be read whole (a time, a path, a reason) goes under the title
+  where the line has no room for both (`titled_or_under`).
+- Every language fits a phone. A row whose parts do not fit side by side wraps, and its buttons
+  move to the next line together; it never squeezes a word into a column. Prefer the shorter
+  translation. `phone_language_tests.rs` checks every page in every language.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
 - A form is one card, one field to a row with a line between: the label in a column on the left,

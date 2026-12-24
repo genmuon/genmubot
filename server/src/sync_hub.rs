@@ -181,6 +181,11 @@ impl SyncHub {
         self.wait_permits.try_acquire()
     }
 
+    /// Whether anyone is watching this workbench right now.
+    pub fn has_waiters(&self) -> bool {
+        self.wait_permits.available_permits() < MAX_WAITERS
+    }
+
     pub fn bump_all(&self) {
         self.boot.fetch_add(1, Ordering::SeqCst);
         self.bots.fetch_add(1, Ordering::SeqCst);

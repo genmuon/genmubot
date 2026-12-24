@@ -2645,6 +2645,7 @@ pub(super) fn message_quote(
             quote,
             &source.card,
             draft,
+            false,
             i + 1,
             k,
         ));
@@ -2654,7 +2655,7 @@ pub(super) fn message_quote(
 
 fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k: &Kit) -> El {
     if let Some(card) = &quote.card {
-        return source_card::widget_card(s, quote, card, draft, 0, k);
+        return source_card::widget_card(s, quote, card, draft, false, 0, k);
     }
     let name = quote.name.clone().unwrap_or_else(|| match quote.from {
         ReplyFrom::Bot => bot_name.to_owned(),
@@ -2766,7 +2767,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
                         .wrap_anywhere();
-                    super::titled_with(k, title, dir, words)
+                    super::titled_or_under(title, words)
                 }
                 None => title.grow(1.0).min_w(0.0),
             };
@@ -3075,8 +3076,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         body.extend(parts.body);
         if pending {
             body.extend(approvals::rule_preview(s, action, k));
-            footer.extend(approvals::expiry(action, k));
-            footer.extend(approvals::buttons(s, action, &id, &payload_hash, true, k));
+            footer = approvals::foot(s, action, &id, &payload_hash, true, k);
         }
     } else if pending {
         body.push(
@@ -3204,8 +3204,7 @@ pub(super) fn waiting_card(s: &State, action: &Value, from: Option<&str>, k: &Ki
     body.extend(approvals::why(action, k));
     body.extend(parts.body);
     body.extend(approvals::rule_preview(s, action, k));
-    let mut footer: Vec<El> = approvals::expiry(action, k).into_iter().collect();
-    footer.extend(approvals::buttons(s, action, id, hash, false, k));
+    let footer = approvals::foot(s, action, id, hash, false, k);
     super::action_card::ActionCard {
         key: format!("waiting-{id}"),
         app: parts.app,

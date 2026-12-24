@@ -1045,11 +1045,14 @@ impl Hub {
             if let Some(fresh) = candidate.tools.lock().unwrap().remove(c.id) {
                 tools.insert(c.id, fresh);
             }
+            self.clear_calendar_cache();
             return Ok(id);
         }
         self.forget_proof(c)?;
         self.store.update(c.vault, remember)?;
         self.keep_tokens(c.vault, &granted, None)?;
+        // A read that began between the two writes above still saw the previous account.
+        self.clear_calendar_cache();
         for member in self
             .all()
             .into_iter()

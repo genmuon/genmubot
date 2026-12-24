@@ -1649,20 +1649,24 @@ fn a_docked_letter_asks_about_its_link_in_the_same_card() {
 }
 
 #[test]
-fn svg_attachment_never_opens_an_inline_preview() {
+fn svg_attachment_opens_only_in_the_isolated_page() {
     let mut s = state();
     s.messages = vec![
         json!({"id":"file-entry","role":"file","file":{"id":"svg-1","bot_id":"alpha","filename":"untrusted.svg"}}),
     ];
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.tap_key("file-open-svg-1");
-    assert!(rt.state.content.is_none() && rt.state.actions.is_empty());
     rt.tap_key("file-download-svg-1");
     assert!(matches!(
         last_act(&rt),
         Some(Action::Download(crate::model::DownloadTarget::File { bot, id, name }))
             if bot == "alpha" && id == "svg-1" && name == "untrusted.svg"
     ));
+    rt.tap_key("file-open-svg-1");
+    assert!(matches!(
+        &rt.state.content,
+        Some(crate::content_host::Request::File { id, .. }) if id == "svg-1"
+    ));
+    assert!(rt.state.image_region.is_none());
 }
 
 #[test]

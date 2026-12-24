@@ -945,7 +945,15 @@ pub(crate) fn preview(s: &State, k: &Kit) -> Option<El> {
         .into_iter()
         .map(|(id, e)| e.key(format!("selection-preview-{id}")).focusable(false))
         .collect();
-    let bar = crate::theme::surface(strip(items)?.key("selection-preview-bar"), s, k, 16);
+    let bar = crate::theme::surface(
+        strip(items)?
+            .flex_wrap()
+            .justify_center()
+            .key("selection-preview-bar"),
+        s,
+        k,
+        16,
+    );
     let words = rune::el()
         .self_center()
         .px(2.0)
@@ -965,7 +973,12 @@ pub(crate) fn preview(s: &State, k: &Kit) -> Option<El> {
             .px(10.0)
             .py(12.0)
             .child(words)
-            .child(rune::el().self_center().child(bar)),
+            .child(
+                row()
+                    .w_full()
+                    .justify_center()
+                    .child(bar.min_w(0.0).shrink()),
+            ),
     )
 }
 

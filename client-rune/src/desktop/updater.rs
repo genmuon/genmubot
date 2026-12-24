@@ -501,7 +501,9 @@ impl Updater {
                 let reason = match lines.next() {
                     Some("start") => START_FAILED,
                     Some("install:3") => "Genmubot 需要 Microsoft Edge WebView2，装好后再试一次。",
-                    Some("install:5") => "请先在托盘里退出 Genmubot，再重试。",
+                    Some("install:5") => {
+                        "Genmubot 还没完全停下。请打开它，从托盘停止任务并退出，再重试。"
+                    }
                     _ => INSTALL_FAILED,
                 };
                 Some((version, reason.to_owned()))

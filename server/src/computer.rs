@@ -440,6 +440,17 @@ pub async fn call(
     if !bot_config::computer_use(&a.db.lock().unwrap(), bot) {
         return Err("用户已关闭这个 bot 的电脑操作。".into());
     }
+    // Commands and files need nobody at the screen; the pointer and keyboard do.
+    let hands = !matches!(
+        name,
+        "computer_list" | RUN_COMMAND | "computer_read_file" | "computer_write_file"
+    );
+    if hands && crate::outlive::unwatched(a).await {
+        return Err(
+            "用户已退出 Genmubot，现在没人能看到或接手屏幕操作。先做不需要操作屏幕的部分，并告诉用户重新打开 Genmubot 后再继续。"
+                .into(),
+        );
+    }
     if name == "computer_list" {
         let mut computers = a.computers.list(a).await;
         // A Linux computer takes no app's hands, but its commands and files, like the others.

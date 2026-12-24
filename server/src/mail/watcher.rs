@@ -12,7 +12,7 @@ pub fn spawn_watch(a: App) {
                 return;
             }
             prune_idle();
-            if !a.accepting_work() || !a.hooks.policy().connector_allowed(&a, CONNECTOR) {
+            if !a.starting_work() || !a.hooks.policy().connector_allowed(&a, CONNECTOR) {
                 continue;
             }
             for m in accounts(&a.connectors.store) {
