@@ -1462,7 +1462,7 @@ pub fn purge_kept(
     let keep = keep_dir(live)?;
     let meta = keep::discarded(keep, id).ok_or_else(not_found)?;
     check(&meta)?;
-    keep::purge(keep, id);
+    keep::purge(keep, id).map_err(|_| bad("没能删除"))?;
     Ok(Json(json!({"ok": true})))
 }
 

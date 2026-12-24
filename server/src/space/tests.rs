@@ -649,6 +649,15 @@ async fn deleted_things_wait_in_the_trash_and_come_back() {
 
     // Restored into a folder deleted since: refused, so the folder comes back whole.
     tools::write(&a, "草稿/一.md", "一\n", None, "Bot").unwrap();
+    // A folder in it that may not be written to goes for good too, below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("Genmubot/草稿/锁着");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("二.md"), "二").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
     for path in ["mine/草稿/一.md", "mine/草稿"] {
         call(
             &a,
@@ -672,26 +681,38 @@ async fn deleted_things_wait_in_the_trash_and_come_back() {
     assert!(!dir.path().join("Genmubot/草稿").exists());
     for item in trash["items"].as_array().unwrap() {
         let purged = json_body(json!({"id": item["id"]}));
-        call(&a, "POST", "/api/space/trash/purge", purged).await;
+        let (status, said) = call(&a, "POST", "/api/space/trash/purge", purged).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
     }
+    let kept = dir.path().join("keep/trash");
+    assert!(std::fs::read_dir(&kept).unwrap().next().is_none());
 
     let gone = json_body(json!({"path": back["path"]}));
     call(&a, "POST", "/api/space/delete", gone).await;
     let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
     let id = trash["items"][0]["id"].as_str().unwrap().to_owned();
-    call(
-        &a,
-        "POST",
-        "/api/space/trash/purge",
-        json_body(json!({"id": id})),
-    )
-    .await;
+    let purge = || json_body(json!({"id": id}));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = kept.join(&id);
+        let mode =
+            |mode| std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        // Permissions do not stop a privileged process.
+        if std::fs::create_dir(entry.join("probe")).is_err() {
+            let (status, said) = call(&a, "POST", "/api/space/trash/purge", purge()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+            assert!(entry.join("meta.json").exists());
+        }
+        mode(0o755);
+        std::fs::create_dir_all(entry.join("item").join(back["name"].as_str().unwrap())).unwrap();
+    }
+    let (status, said) = call(&a, "POST", "/api/space/trash/purge", purge()).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
     let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
     assert_eq!(trash["items"], json!([]));
-    assert!(std::fs::read_dir(dir.path().join("keep/trash"))
-        .unwrap()
-        .next()
-        .is_none());
+    assert!(std::fs::read_dir(&kept).unwrap().next().is_none());
 }
 
 #[tokio::test]
