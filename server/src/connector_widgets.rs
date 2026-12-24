@@ -355,6 +355,10 @@ pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) 
         ),
     );
     let events_reply = events_reply?;
+    // Google names what it sends. Any other answer is not a week without events.
+    if !events_reply["items"].is_array() && events_reply["kind"] != "calendar#events" {
+        return Err(bad(READ_FAILED));
+    }
     let calendars = list_reply
         .ok()
         .map(|reply| calendar_list(&reply))
@@ -469,6 +473,9 @@ pub struct Search {
     q: String,
     #[serde(default)]
     fresh: bool,
+    /// The last sidebar read is welcome, however old: it comes marked `stale`.
+    #[serde(default)]
+    last: bool,
 }
 
 #[derive(Default)]
@@ -482,12 +489,17 @@ pub fn notion_cache_generation(a: &App) -> u64 {
 }
 
 pub fn cached_notion(a: &App) -> Option<Value> {
+    last_notion(a).filter(|value| value["stale"].is_null())
+}
+
+fn last_notion(a: &App) -> Option<Value> {
     let guard = a.notion_cache.lock().unwrap();
-    guard
-        .entry
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < NOTION_CACHE_TTL)
-        .map(|(_, value)| value.clone())
+    let (at, value) = guard.entry.as_ref()?;
+    let mut value = value.clone();
+    if at.elapsed() >= NOTION_CACHE_TTL {
+        value["stale"] = json!(true);
+    }
+    Some(value)
 }
 
 pub fn store_notion_cache(a: &App, expected_generation: u64, value: Value) -> bool {
@@ -511,14 +523,16 @@ fn notion_linked(a: &App) -> bool {
         .is_ok_and(|status| status["status"] != "disconnected" && status["error"].is_null())
 }
 
-/// A section of Notion's sidebar that lists pages: Notion's id for it, the tool whose name ends
-/// so, and what the widget calls it.
-const SHELVES: [(&str, &str, &str); 4] = [
-    ("favorites", "list-favorite-pages", "收藏"),
-    ("private", "list-private-pages", "私人"),
-    ("shared", "list-shared-pages", "共享"),
-    ("recents", "list-recent-pages", "最近"),
+/// A section of Notion's sidebar that lists pages: Notion's id for it, what [`LIST`] calls it,
+/// the end of the name of the tool that listed only it before, and what the widget calls it.
+const SHELVES: [(&str, &str, &str, &str); 4] = [
+    ("favorites", "favorites", "list-favorite-pages", "收藏"),
+    ("private", "private", "list-private-pages", "私人"),
+    ("shared", "shared", "list-shared-pages", "共享"),
+    ("recents", "recent", "list-recent-pages", "最近"),
 ];
+/// The one tool that lists any of them, by its `source`.
+const LIST: &str = "list-pages";
 /// What Notion's sidebar holds until its owner rearranges it.
 const USUAL: [&str; 4] = ["favorites", "teamspaces", "shared", "private"];
 /// One teamspace as a section: this and its id. `teamspaces` is all the owner has joined.
@@ -533,8 +547,12 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     let words = search.q.trim();
     let grant_id = a.connectors.notion_grant_id();
     if words.is_empty() && !search.fresh && notion_linked(&a) {
-        if let Some(cached) = cached_notion(&a).filter(|value| value["grant_id"] == json!(grant_id))
-        {
+        let cached = if search.last {
+            last_notion(&a)
+        } else {
+            cached_notion(&a)
+        };
+        if let Some(cached) = cached.filter(|value| value["grant_id"] == json!(grant_id)) {
             return Ok(Json(cached));
         }
     }
@@ -543,7 +561,8 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
         .connectors
         .tool_catalog(&a, "notion")
         .await
-        .map_err(connector_error)?;
+        .map_err(connector_error)
+        .inspect_err(failed("notion", "tools/list"))?;
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -557,12 +576,11 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     if !words.is_empty() {
         let tool = search_tool(&names).ok_or_else(|| bad("Notion 没有提供搜索。"))?;
         let reply = call(tool, json!({"query": words})).await?;
+        let found = pages(&reply, PAGES, false).ok_or_else(|| bad(READ_FAILED))?;
         if a.connectors.notion_grant_id() != grant_id {
             return Err(bad("授权会话已经改变。"));
         }
-        return Ok(Json(
-            json!({"pages": pages(&reply, PAGES, false), "grant_id":grant_id}),
-        ));
+        return Ok(Json(json!({"pages": found, "grant_id":grant_id})));
     }
     // The sidebar says which sections, in which order; a Notion that cannot say, or would not
     // this time, has the usual. The teamspaces are asked at the same time, not after it.
@@ -584,12 +602,18 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
         wanted = USUAL.map(str::to_owned).to_vec();
     }
     let reads = queue(&wanted, &teams, &names);
-    // Every call opens a session of its own, so they go out together.
+    // Notion renamed its tools once: a section nothing can list is not an empty one.
+    if reads.is_empty() && wanted.iter().any(|id| SHELVES.iter().any(|s| s.0 == id)) {
+        return Err(bad("Notion 没有提供这项操作。"));
+    }
+    // No section needs another's answer, so they go out together.
     let asked = reads.iter().map(|(_, tool, body)| call(tool, body.clone()));
     let found = futures_util::future::join_all(asked).await;
     let (mut sections, mut failed) = (Vec::new(), None);
     for ((label, ..), reply) in reads.iter().zip(found) {
-        match reply.map(|reply| pages(&reply, SHELF, true)) {
+        let listed =
+            reply.and_then(|reply| pages(&reply, SHELF, true).ok_or_else(|| bad(READ_FAILED)));
+        match listed {
             Ok(pages) if pages.is_empty() => {}
             Ok(pages) => sections.push(json!({"label": label, "pages": pages})),
             Err(error) => failed = Some(error),
@@ -626,8 +650,14 @@ fn queue<'a>(
     let tool = |end: &str| names.iter().find(|name| name.ends_with(end)).copied();
     let mut reads: Vec<(&str, &str, Value)> = Vec::new();
     for section in wanted {
-        if let Some((_, end, label)) = SHELVES.iter().find(|(id, ..)| id == section) {
-            reads.extend(tool(end).map(|tool| (*label, tool, json!({"limit": SHELF}))));
+        if let Some((_, source, end, label)) = SHELVES.iter().find(|(id, ..)| id == section) {
+            let any = tool(LIST).map(|tool| (tool, json!({"source": source, "limit": SHELF})));
+            let own = || tool(end).map(|tool| (tool, json!({"limit": SHELF})));
+            let read = any.or_else(own);
+            if read.is_none() {
+                eprintln!("widget notion: no tool lists the {section} pages");
+            }
+            reads.extend(read.map(|(tool, body)| (*label, tool, body)));
         } else if let Some(search) = search_tool(names) {
             // A teamspace has no list of its own: a search for nothing, kept to what is in it.
             let only = section.strip_prefix(TEAM);
@@ -708,10 +738,15 @@ fn search_tool<'a>(names: &[&'a str]) -> Option<&'a str> {
 }
 
 /// The pages in a tool's reply, `most` at most: its text parts read as JSON `{results: [...]}`.
+/// None when no part holds such a list, which is not the same as an empty one.
 /// A section of the sidebar keeps only what sits at its top, and has no dates to show.
-fn pages(reply: &Value, most: usize, section: bool) -> Vec<Value> {
-    told(reply)
-        .flat_map(|found| found["results"].as_array().cloned().unwrap_or_default())
+fn pages(reply: &Value, most: usize, section: bool) -> Option<Vec<Value>> {
+    let mut lists = told(reply)
+        .filter_map(|found| found["results"].as_array().cloned())
+        .peekable();
+    lists.peek()?;
+    let pages = lists
+        .flatten()
         .filter(|page| !section || page["path"].is_null())
         .filter_map(|page| {
             Some(json!({
@@ -722,7 +757,8 @@ fn pages(reply: &Value, most: usize, section: bool) -> Vec<Value> {
             }))
         })
         .take(most)
-        .collect()
+        .collect();
+    Some(pages)
 }
 
 #[derive(Deserialize)]
@@ -774,7 +810,8 @@ async fn notion_tool(
         .connectors
         .notion_page_tool(a, tool, body, grant_id)
         .await
-        .map_err(connector_error)?;
+        .map_err(connector_error)
+        .inspect_err(failed("notion", tool))?;
     if data["isError"] == true {
         let said = data["content"][0]["text"].as_str().unwrap_or("").trim();
         let said: String = said.chars().take(400).collect();
@@ -953,8 +990,28 @@ fn connector_error(error: String) -> ApiError {
     bad(error)
 }
 
+/// Notes a failed call in the server's log: which app, what was asked and the status the widget
+/// got. Never an address or the vendor's own words, which can hold what the owner keeps there.
+pub(crate) fn failed<'a>(connector: &'a str, asked: &'a str) -> impl FnOnce(&ApiError) + 'a {
+    move |error| eprintln!("widget {connector}: {asked} failed ({})", error.0.as_u16())
+}
+
 /// One read through the owner's connector; anything but a whole 2xx reply is an error.
 async fn read(
+    a: &App,
+    connector: &str,
+    method: &str,
+    path: &str,
+    query: BTreeMap<String, Value>,
+    body: Option<Value>,
+) -> Result<Value, crate::ApiError> {
+    let asked = if method == "TOOL" { path } else { method };
+    whole(a, connector, method, path, query, body)
+        .await
+        .inspect_err(failed(connector, asked))
+}
+
+async fn whole(
     a: &App,
     connector: &str,
     method: &str,
@@ -1312,6 +1369,19 @@ mod tests {
     }
 
     #[test]
+    fn one_tool_lists_every_section_by_its_source() {
+        let wanted = SHELVES.map(|(id, ..)| id.to_owned());
+        // Its own tool is only asked where Notion has no tool for all of them.
+        let names = ["notion-list-private-pages", "notion-list-pages"];
+        let asked = queue(&wanted, &[], &names);
+        assert!(asked.iter().all(|(_, tool, _)| *tool == names[1]));
+        let sources: Vec<_> = asked.iter().map(|(.., body)| &body["source"]).collect();
+        assert_eq!(sources, ["favorites", "private", "shared", "recent"]);
+        let own = queue(&wanted, &[], &names[..1]);
+        assert_eq!(own, [("私人", names[0], json!({"limit": SHELF}))]);
+    }
+
+    #[test]
     fn joined_teamspaces_come_with_their_names() {
         let reply = text(
             json!({"joinedTeams":[{"type":"team","id":"3f00-5e62","name":"HQ","role":"owner"}],
@@ -1329,13 +1399,13 @@ mod tests {
             {"title":"网站重新设计","path":"项目"}
         ],"nextCursor":"offset:1"}));
         assert_eq!(
-            pages(&reply, SHELF, true),
+            pages(&reply, SHELF, true).unwrap(),
             vec![
                 json!({"title":"周报","url":"https://app.notion.com/p/1","edited":null,"icon":"📊"}),
                 json!({"title":"项目","url":null,"edited":null,"icon":null}),
             ]
         );
-        assert_eq!(pages(&reply, 1, true).len(), 1);
+        assert_eq!(pages(&reply, 1, true).unwrap().len(), 1);
     }
 
     #[test]
@@ -1344,13 +1414,28 @@ mod tests {
             {"type":"text","text":"{\"results\":[{\"title\":\"周报\",\"url\":\"https://www.notion.so/a\",\"timestamp\":\"2026-11-09\"},{\"title\":\"\"}]}"},
             {"type":"text","text":"not json"}
         ]});
-        let got = pages(&reply, PAGES, false);
+        let got = pages(&reply, PAGES, false).unwrap();
         assert_eq!(
             got,
             vec![
                 json!({"title":"周报","url":"https://www.notion.so/a","edited":"2026-11-09","icon":null})
             ]
         );
+    }
+
+    #[test]
+    fn a_reply_without_a_list_is_not_an_empty_list() {
+        assert_eq!(
+            pages(&text(json!({"results":[]})), PAGES, false),
+            Some(vec![])
+        );
+        for other in [
+            text(json!({"items":[]})),
+            json!({"content":[{"type":"text","text":"not json"}]}),
+            json!({}),
+        ] {
+            assert_eq!(pages(&other, PAGES, false), None, "{other}");
+        }
     }
 
     #[tokio::test]
@@ -1606,7 +1691,7 @@ mod tests {
                         "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
                             {"name":"notion-get-sidebar-tabs"},
                             {"name":"notion-get-teams"},
-                            {"name":"notion-list-private-pages"},
+                            {"name":"notion-list-pages"},
                             {"name":"notion-search"},
                             {"name":"notion-update-page"},
                             {"name":"notion-create-pages"},
@@ -1619,7 +1704,7 @@ mod tests {
                             let reply_json = match name.as_str() {
                                 "notion-get-sidebar-tabs" => json!({"config":{"tabs":[{"sections":["private"]}]}}),
                                 "notion-get-teams" => json!({"joinedTeams":[{"id":"team-1","name":"Engineering"}]}),
-                                "notion-list-private-pages" => {
+                                "notion-list-pages" => {
                                     list_count.fetch_add(1, Ordering::SeqCst);
                                     json!({"results":[{"title":"Doc","url":"https://app.notion.com/p/0123456789abcdef0123456789abcdef"}]})
                                 }
@@ -1653,6 +1738,7 @@ mod tests {
             Query(Search {
                 q: String::new(),
                 fresh: false,
+                last: false,
             }),
         )
         .await
@@ -1669,6 +1755,7 @@ mod tests {
             Query(Search {
                 q: String::new(),
                 fresh: false,
+                last: false,
             }),
         )
         .await
@@ -1676,12 +1763,33 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(list_count.load(Ordering::SeqCst), 1);
 
+        // Past its minute the list still comes at once to who asks for the last one, marked so.
+        let entry = |a: &App| a.notion_cache.lock().unwrap().entry.take().unwrap();
+        let (_, kept) = entry(&a);
+        let old = std::time::Instant::now().checked_sub(NOTION_CACHE_TTL);
+        a.notion_cache.lock().unwrap().entry = Some((old.unwrap(), kept));
+        let Json(last) = notion(
+            State(a.clone()),
+            Query(Search {
+                q: String::new(),
+                fresh: false,
+                last: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last["stale"], true);
+        assert_eq!(last["sections"], first["sections"]);
+        assert_eq!(list_count.load(Ordering::SeqCst), 1);
+        assert!(cached_notion(&a).is_none());
+
         // `fresh=true` bypasses cache.
         let _ = notion(
             State(a.clone()),
             Query(Search {
                 q: String::new(),
                 fresh: true,
+                last: false,
             }),
         )
         .await
@@ -1714,6 +1822,7 @@ mod tests {
             Query(Search {
                 q: String::new(),
                 fresh: false,
+                last: false,
             }),
         )
         .await
@@ -1838,6 +1947,7 @@ mod tests {
             Query(Search {
                 q: String::new(),
                 fresh: false,
+                last: false,
             }),
         )
         .await

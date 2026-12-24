@@ -69,6 +69,8 @@ const TEAM_FEED: &str = "/team/project-updates";
 const CALENDAR: &str = "/connector-widgets/calendar";
 const NOTION: &str = "/connector-widgets/notion";
 const FRESH_PARAM: &str = "&fresh=true";
+/// The whole of Notion's sidebar, as nothing is searched for.
+const NOTION_LIST: &str = "/connector-widgets/notion?q=";
 const LIMIT: usize = 8;
 /// The most PRs a repository shows: one page of GitHub's.
 const PULLS: u8 = 100;
@@ -296,7 +298,10 @@ pub(crate) fn sync_dev_overview(s: &mut State, kind: &str) -> bool {
 /// Structured HTTP errors (`401`/`403`/`429`/`502`) keep their status code so the UI can offer
 /// targeted recovery actions such as Reconnect.
 pub(crate) fn fetch(client: &genmubot_client_core::Api, path: &str) -> Result<Value, String> {
-    match client.get_slow_coded(path, 30) {
+    // Notion takes several seconds to list: take what the server last had, and `answer` reads
+    // again over it.
+    let last = (route(path).1 == NOTION_LIST).then(|| format!("{path}&last=true"));
+    match client.get_slow_coded(last.as_deref().unwrap_or(path), 30) {
         Err(refusal)
             if refusal.status == 404 && pull::reads(path) && !path.starts_with("/team/") =>
         {
@@ -584,10 +589,11 @@ fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
     kinds
 }
 
-/// Closing the workbench leaves the detached windows drawing from the same cache.
+/// Closing the workbench leaves the detached windows drawing from the same cache, and the open
+/// panes with the rows to show at once when it is back.
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn trim_for_background(s: &mut State) {
-    let keep: Vec<_> = shown_kinds(s, false)
+    let keep: Vec<_> = shown_kinds(s, true)
         .into_iter()
         .flat_map(|kind| paths(s, kind))
         .collect();
@@ -709,6 +715,8 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         s.connector_widgets.read_at[app_i][slot] = Some(Instant::now());
     }
     let is_ok = reply.is_ok();
+    // Rows from an earlier read: shown at once, and never as if they were read now.
+    let stale = matches!(&reply, Ok(value) if value["stale"] == true);
     let value = reply.unwrap_or_else(|error| {
         let mut obj = serde_json::json!({ "error": error });
         if let Some(code) = error_status {
@@ -736,7 +744,7 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
     }
-    if let Some(app_i) = app_i {
+    if let Some(app_i) = app_i.filter(|_| !stale) {
         if is_ok {
             let now_local = chrono::Local::now();
             s.connector_widgets.synced_at[app_i][slot] =
@@ -777,6 +785,14 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
     }
     let is_pull_detail = pull::reads(&cache_path);
     let new_directory = cache_path == REPOS && value.is_array();
+    if stale {
+        // Rows already on screen are no older than these.
+        let shown = s.panel_cache.get(&cache_path);
+        if shown.is_none_or(|old| !old["error"].is_null()) {
+            s.panel_cache.insert(cache_path.clone(), value);
+        }
+        return reload(s, cache_path);
+    }
     s.panel_cache.insert(cache_path, value);
     if new_directory {
         // A selection may have lost access while the previous PR request was in flight.
