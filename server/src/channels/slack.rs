@@ -437,11 +437,15 @@ fn unescape(text: &str) -> String {
         .replace("&gt;", ">")
         .replace("&amp;", "&")
 }
-/// A person's message: not an edit, a join or the bot's own reply.
+/// A person's message: not an edit, a join or the bot's own reply. A reply in a thread that is
+/// also sent to the chat has a subtype of its own.
 fn heard(message: &Value, chat: &str) -> Option<Heard> {
     let person = message["type"] == "message"
         && message["bot_id"].is_null()
-        && matches!(message["subtype"].as_str(), None | Some("file_share"));
+        && matches!(
+            message["subtype"].as_str(),
+            None | Some("file_share" | "thread_broadcast")
+        );
     if !person {
         return None;
     }

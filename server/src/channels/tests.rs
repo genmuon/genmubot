@@ -163,7 +163,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
             "/bots.info" => json!({"ok":true,"bot":{"app_id":"A"}}),
             "/apps.connections.open" => json!({"ok":true,"url":socket}),
             "/conversations.history" => json!({"ok":true,"messages":[
-                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.3"},
+                {"type":"message","subtype":"thread_broadcast","user":"U","text":"也发到聊天",
+                    "ts":"1.3","thread_ts":"1.1"},
+                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.1"},
                 {"type":"message","user":"U","text":"错过的","ts":"1.2"},
                 {"type":"message","subtype":"message_changed","ts":"1.1"},
             ]}),
@@ -198,9 +200,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
         Some("https://slack.com/app_redirect?app=A&team=T")
     );
     let listening = tokio::spawn(slack::listen(a.clone(), "b".into(), "l".into(), slack));
-    until(|| messages(&a).len() == 2 && !acks.lock().unwrap().is_empty()).await;
+    until(|| messages(&a).len() == 3 && !acks.lock().unwrap().is_empty()).await;
     listening.abort();
-    assert_eq!(messages(&a), ["slack:1.2", "slack:1.4"]);
+    assert_eq!(messages(&a), ["slack:1.2", "slack:1.3", "slack:1.4"]);
     assert_eq!(acks.lock().unwrap()[0], r#"{"envelope_id":"e1"}"#);
     let payload: String =
         a.db.lock()
