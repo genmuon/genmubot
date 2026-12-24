@@ -3,8 +3,8 @@ use crate::bridge_extras::progress;
 use crate::bridge_extras::{is_sensitive_env_key, strip_sensitive_env, COMPACT_SUMMARY_PREFIX};
 use crate::bridge_shared::{
     compact_turns_for_budget, extract_upstream_error_message, load_turn_session,
-    resolve_compaction_budget_tokens, save_turn_session, scrub_json_value, scrub_with_secrets,
-    FnEventSink, MAX_SSE_LINE_BYTES,
+    resolve_compaction_budget_tokens, save_turn_session, scrub_with_secrets, FnEventSink,
+    MAX_SSE_LINE_BYTES,
 };
 use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
 use proptest::prelude::*;
@@ -608,7 +608,6 @@ async fn transient_rate_limit_and_rejected_thinking_preserve_the_gemini_turn() {
         resume: None,
         lease: None,
         sessions_dir: workspace.path().join("sessions"),
-        key_file: None,
     };
     let mut emitted = vec![];
     run_bridge(
@@ -653,7 +652,6 @@ async fn a_refused_gemini_connection_is_retried_within_the_same_budget() {
         resume: None,
         lease: None,
         sessions_dir: workspace.path().join("sessions"),
-        key_file: None,
     };
     let mut emitted = vec![];
     let err = run_bridge(
@@ -802,7 +800,6 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
         resume: None,
         lease: Some(lease_file.clone()),
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted1 = Vec::new();
     run_bridge(
@@ -884,7 +881,6 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
         resume: Some(session_id),
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted2 = Vec::new();
     run_bridge(
@@ -964,7 +960,6 @@ proptest! {
                     resume: None,
                     lease: None,
                     sessions_dir: workspace.path().join("sessions"),
-                    key_file: None,
                 };
                 let mut emitted = Vec::new();
                 run_bridge(
@@ -1068,7 +1063,6 @@ async fn http_error_emits_scrubbed_api_error_without_leaking_key() {
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     let err = run_bridge(
@@ -1331,7 +1325,6 @@ async fn offline_commands_disables_run_command_and_safety_block_returns_error() 
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     let err = run_bridge(
@@ -1385,7 +1378,6 @@ async fn a_gemini_answer_cut_at_max_tokens_says_so_on_its_result() {
             resume: None,
             lease: None,
             sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
         };
         let mut emitted = Vec::new();
         run_bridge(
@@ -1484,7 +1476,6 @@ async fn multimodal_attachments_send_inline_data_and_strip_on_session_save() {
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     run_bridge(
@@ -1639,12 +1630,11 @@ async fn sensitive_env_stripping_and_output_scrubbing_cover_web_search_keys() {
         "tvly-leak-test-123".to_owned(),
         "BSA-leak-test-456".to_owned(),
     ];
-    let mut payload = json!({
+    let payload = json!({
         "stdout": "keys: tvly-leak-test-123 and BSA-leak-test-456",
         "nested": ["ok", {"err": "BSA-leak-test-456"}]
     });
-    scrub_json_value(&mut payload, &secrets);
-    let serialized = payload.to_string();
+    let serialized = scrub_with_secrets(&payload.to_string(), "", &secrets);
     assert!(!serialized.contains("tvly-leak-test-123"));
     assert!(!serialized.contains("BSA-leak-test-456"));
     assert!(serialized.contains("[REDACTED]"));
@@ -1719,7 +1709,6 @@ async fn gemini_grep_search_skips_node_modules_and_target_and_in_stream_5xx_repl
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     run_bridge(
@@ -1913,7 +1902,6 @@ async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_u
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     run_bridge(
@@ -2023,9 +2011,8 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
     assert!(!s.contains("xyz-99999"), "lowercase bearer leaked: {s}");
     assert!(s.contains("Bearer [REDACTED]"));
 
-    let mut val = json!({"out": "leaked ya29.secret_json_tok and Bearer json_bearer_tok_1"});
-    scrub_json_value(&mut val, &[]);
-    let dumped = val.to_string();
+    let val = json!({"out": "leaked ya29.secret_json_tok and Bearer json_bearer_tok_1"});
+    let dumped = scrub_with_secrets(&val.to_string(), "", &[]);
     assert!(!dumped.contains("ya29.secret_json_tok"));
     assert!(!dumped.contains("json_bearer_tok_1"));
 
@@ -2159,7 +2146,6 @@ async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     run_bridge(
@@ -2299,7 +2285,6 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     let err = run_bridge(
@@ -2396,7 +2381,6 @@ async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted2 = Vec::new();
     run_bridge(
@@ -2436,9 +2420,6 @@ fn gemini_only_overwrites_a_version_read_by_this_job() {
         max_file_bytes: 64 * 1024,
         max_scan_bytes: 2 * 1024 * 1024,
         max_output_bytes: 64 * 1024,
-        always_numbered: false,
-        strict_plain_cap: false,
-        scan_limit_label: "\n...[truncated]",
     };
     bridge_shared::write_file_sync(ws.path(), Access::Workspace, &request, &files).unwrap();
     let path = ws.path().join("notes.txt");
@@ -2604,7 +2585,6 @@ async fn gemini_user_notes_keep_their_role_and_lazy_tool_packs_activate_on_deman
         resume: None,
         lease: Some(lease_file),
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     run_bridge(
@@ -2787,7 +2767,6 @@ async fn premature_clean_eof_with_intermediate_usage_metadata_returns_interrupte
         resume: None,
         lease: None,
         sessions_dir: sessions.path().to_path_buf(),
-        key_file: None,
     };
     let mut emitted = Vec::new();
     let err = run_bridge(
@@ -2853,7 +2832,6 @@ async fn gemini_resume_requires_a_real_history_and_preserves_the_last_good_check
             resume: Some(bad_id.into()),
             lease: None,
             sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
         };
         let mut emitted = Vec::new();
         let err = run_bridge(

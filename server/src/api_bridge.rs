@@ -97,7 +97,7 @@ impl Protocol {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct BridgeConfig {
+pub(crate) struct Config {
     pub(crate) protocol: Protocol,
     pub(crate) fallback_protocols: Vec<Protocol>,
     pub(crate) gemini_vendor: Option<VendorKind>,
@@ -111,45 +111,6 @@ pub(crate) struct BridgeConfig {
     pub(crate) lease: Option<PathBuf>,
     pub(crate) sessions_dir: Option<PathBuf>,
     pub(crate) blocked_loopback_ports: Vec<u16>,
-}
-
-#[derive(Clone, Debug)]
-struct Config {
-    protocol: Protocol,
-    fallback_protocols: Vec<Protocol>,
-    gemini_vendor: Option<VendorKind>,
-    base_url: String,
-    model: String,
-    access: Access,
-    offline_commands: bool,
-    no_builtin_tools: bool,
-    effort: Option<String>,
-    resume: Option<String>,
-    lease: Option<PathBuf>,
-    sessions_dir: Option<PathBuf>,
-    key_file: Option<PathBuf>,
-    blocked_loopback_ports: Vec<u16>,
-}
-
-impl From<BridgeConfig> for Config {
-    fn from(c: BridgeConfig) -> Self {
-        Self {
-            protocol: c.protocol,
-            fallback_protocols: c.fallback_protocols,
-            gemini_vendor: c.gemini_vendor,
-            base_url: c.base_url,
-            model: c.model,
-            access: c.access,
-            offline_commands: c.offline_commands,
-            no_builtin_tools: c.no_builtin_tools,
-            effort: c.effort,
-            resume: c.resume,
-            lease: c.lease,
-            sessions_dir: c.sessions_dir,
-            key_file: None,
-            blocked_loopback_ports: c.blocked_loopback_ports,
-        }
-    }
 }
 
 pub fn is_localhost_name(host: &str) -> bool {
@@ -256,7 +217,6 @@ impl Config {
         let mut resume = None;
         let mut lease = None;
         let mut sessions_dir = None;
-        let mut key_file = None;
         let mut blocked_loopback_ports = Vec::new();
 
         let mut i = 0;
@@ -308,7 +268,6 @@ impl Config {
                 }
                 "--lease" => lease = Some(PathBuf::from(next(&mut i)?)),
                 "--sessions-dir" => sessions_dir = Some(PathBuf::from(next(&mut i)?)),
-                "--key-file" => key_file = Some(PathBuf::from(next(&mut i)?)),
                 "--blocked-loopback-ports" => {
                     let raw = next(&mut i)?;
                     for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
@@ -355,7 +314,6 @@ impl Config {
             resume,
             lease,
             sessions_dir,
-            key_file,
             blocked_loopback_ports: effective_blocked,
         })
     }
@@ -659,9 +617,6 @@ impl ToolContext {
                 max_file_bytes: MAX_FILE_READ_BYTES,
                 max_scan_bytes: MAX_LINE_SCAN_BYTES,
                 max_output_bytes: MAX_FILE_READ_BYTES,
-                always_numbered: false,
-                strict_plain_cap: false,
-                scan_limit_label: "\n...[truncated at 2 MiB scan limit]",
             },
         )
         .map(|outcome| outcome.content)
@@ -1343,12 +1298,7 @@ fn is_cacheable_anthropic_block(block: &Value) -> bool {
 /// Removes every thinking block from the history.
 fn drop_thinking(turns: &mut [Turn]) {
     for step in turns.iter_mut().flat_map(|turn| &mut turn.steps) {
-        step.assistant.retain(|b| {
-            !matches!(
-                b,
-                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-            )
-        });
+        step.assistant.retain(|b| !b.is_thinking());
     }
 }
 
@@ -2406,7 +2356,6 @@ impl ProviderAdapter for ApiAdapter<'_> {
     fn call_model<'b>(
         &'b mut self,
         iteration: usize,
-        _suppress_stream: bool,
         model_call: &'b mut ModelCall,
         sink: &'b mut dyn EventSink,
     ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
@@ -2550,7 +2499,6 @@ impl ProviderAdapter for ApiAdapter<'_> {
             let step_usage = (outcome.usage != UsageTotals::default()).then_some(outcome.usage);
             Ok(AdapterStep {
                 step_usage,
-                stream_error: None,
                 step_text,
                 assistant_message,
                 history_step: outcome.blocks,
@@ -2730,9 +2678,8 @@ impl ProviderAdapter for ApiAdapter<'_> {
         }
     }
 
-    fn max_turns_error(&self, max_iterations: usize, _scrubbed_final: &str) -> (String, String) {
-        let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
-        (msg.clone(), msg)
+    fn max_turns_error(&self, max_iterations: usize) -> String {
+        format!("Reached maximum tool loop limit ({max_iterations} iterations)")
     }
 }
 
@@ -2783,7 +2730,6 @@ async fn run_spawn_subagent(
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: parent_config.blocked_loopback_ports.clone(),
     };
     let primary_config = match &scout_model {
@@ -2879,7 +2825,7 @@ async fn resolve_http_client(base_url: &str) -> Result<Option<reqwest::Client>, 
 /// process: the runner's OS sandbox around that process is what hides protected paths from the
 /// file tools.
 pub(crate) async fn execute_bridge<W: AsyncWrite + Unpin + Send>(
-    run: BridgeConfig,
+    config: Config,
     workspace: &Path,
     prompt: &str,
     credential: String,
@@ -2887,11 +2833,19 @@ pub(crate) async fn execute_bridge<W: AsyncWrite + Unpin + Send>(
     out: &mut W,
 ) -> Result<(), String> {
     let mut sink = AsyncWriterSink(out);
-    execute_bridge_sink(run, workspace, prompt, credential, lease_config, &mut sink).await
+    execute_bridge_sink(
+        config,
+        workspace,
+        prompt,
+        credential,
+        lease_config,
+        &mut sink,
+    )
+    .await
 }
 
 pub(crate) async fn execute_bridge_sink(
-    run: BridgeConfig,
+    mut config: Config,
     workspace: &Path,
     prompt: &str,
     credential: String,
@@ -2899,7 +2853,6 @@ pub(crate) async fn execute_bridge_sink(
     sink: &mut dyn EventSink,
 ) -> Result<(), String> {
     let cred = bridge_shared::SecretString(credential);
-    let mut config: Config = run.into();
     if config.protocol == Protocol::Gemini {
         config.model = gemini_bridge::normalize_model_id(&config.model);
         if !gemini_bridge::valid_model_id(&config.model) {
@@ -2948,47 +2901,6 @@ pub(crate) async fn execute_bridge_sink(
         client,
         gemini_auth,
         sink,
-        0,
-        MAX_ITERATIONS,
-        true,
-        None,
-    )
-    .await
-    .map(|_| ())
-}
-
-async fn execute_run<W: AsyncWrite + Unpin + Send>(
-    config: &Config,
-    workspace: &Path,
-    prompt: &str,
-    api_key: &str,
-    lease_config: Option<ProxyConfig>,
-    client: &reqwest::Client,
-    out: &mut W,
-) -> Result<(), String> {
-    let mut sink = AsyncWriterSink(out);
-    let gemini_auth = if config.protocol == Protocol::Gemini {
-        Some(Arc::new(tokio::sync::Mutex::new(GeminiAuth::new(
-            config.gemini_vendor.unwrap_or(VendorKind::Google),
-            config.base_url.clone(),
-            api_key.to_owned(),
-        )?)))
-    } else {
-        None
-    };
-    execute_run_inner(
-        config,
-        workspace,
-        prompt,
-        if config.protocol == Protocol::Gemini {
-            ""
-        } else {
-            api_key
-        },
-        lease_config,
-        client,
-        gemini_auth,
-        &mut sink,
         0,
         MAX_ITERATIONS,
         true,
@@ -3123,37 +3035,16 @@ fn execute_run_inner<'a>(
 
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse(args)?;
-    let launch = read_bridge_launch(
-        LAUNCH_ENVELOPE_PREFIX,
-        "API",
-        config.key_file.as_deref(),
-        "Cannot read API key file",
-        None,
-        None,
-    )
-    .await?;
-
-    if config.protocol != Protocol::Gemini {
-        validate_credential_policy(&config.base_url, launch.credential.as_str())?;
-        validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
-    }
-
+    let mut launch = read_bridge_launch(LAUNCH_ENVELOPE_PREFIX, "API", None, None).await?;
+    let credential = std::mem::take(&mut launch.credential.0);
     let workspace = std::env::current_dir()?;
-    let pinned_client = resolve_http_client(&config.base_url).await?;
-    let is_loopback = is_loopback_base_url(&config.base_url);
-    let client = match pinned_client.as_ref() {
-        Some(c) => c,
-        None if is_loopback => crate::http_client::no_proxy_no_redirect(),
-        None => crate::http_client::no_redirect(),
-    };
     let mut stdout = tokio::io::stdout();
-    execute_run(
-        &config,
+    execute_bridge(
+        config,
         &workspace,
         &launch.prompt,
-        launch.credential.as_str(),
+        credential,
         launch.lease_config,
-        client,
         &mut stdout,
     )
     .await
