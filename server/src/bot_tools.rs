@@ -29,15 +29,17 @@ pub struct ToolContext<'a> {
 
 impl ToolContext<'_> {
     pub fn bot_name(&self) -> String {
-        self.app
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT name FROM bots WHERE id=?1", [self.bot], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "Bot".into())
+        bot_name(self.app, self.bot)
     }
+}
+
+/// The name a Bot's change is kept under in a document's versions.
+fn bot_name(app: &App, bot: &str) -> String {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))
+        .unwrap_or_else(|_| "Bot".into())
 }
 
 /// Pluggable provider for additional bot tools (e.g. company ERP tools in enterprise builds).
@@ -702,12 +704,12 @@ impl Scope {
                 let read = self.read.lock().unwrap().get(&key).cloned();
                 (
                     "/space/write",
-                    json!({"path": path, "text": text, "read": read, "bot": self.bot_name()}),
+                    json!({"path": path, "text": text, "read": read, "bot": bot_name(&self.app, &self.bot)}),
                 )
             }
             "table_edit" => (
                 "/space/table",
-                json!({"bot": self.bot_name(), "edit": arguments}),
+                json!({"bot": bot_name(&self.app, &self.bot), "edit": arguments}),
             ),
             "space_delete" => ("/space/delete", json!({"path": path})),
             "space_move" => {
@@ -850,21 +852,10 @@ impl Scope {
     fn author(&self) -> crate::space::live::ChangeAuthor {
         crate::space::live::ChangeAuthor::Bot {
             id: self.bot.clone(),
-            name: self.bot_name(),
+            name: bot_name(&self.app, &self.bot),
         }
     }
 
-    /// The name a Bot's change is kept under in a document's versions.
-    fn bot_name(&self) -> String {
-        self.app
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT name FROM bots WHERE id=?1", [&self.bot], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "Bot".into())
-    }
     fn other_outputs_owners(&self, name: &str, arguments: &Value) -> Vec<String> {
         if !space_tool(name) || name == "space_search" || arguments["scope"] == "company" {
             return Vec::new();

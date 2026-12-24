@@ -3,7 +3,6 @@
 //! there (a check that failed, a conflict, a comment or review by someone else) is sent to the Bot
 //! to act on.
 use super::{installed_pulls, links, query, LIMIT};
-use crate::schema::table_exists;
 use crate::{bot_config, bot_workbench, App};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -293,9 +292,6 @@ fn author_details(
     let Some(user) = author else {
         return Ok((None, false));
     };
-    if !table_exists(c, "bot_messages")? {
-        return Ok((Some(user.to_owned()), false));
-    }
     let found = c
         .query_row(
             "SELECT m.author_name, json_extract(m.payload, '$.team_admin') = 1
@@ -360,46 +356,44 @@ fn candidate_pulls(
             .iter()
             .any(|(r, n, _)| *n == number && r.eq_ignore_ascii_case(repo))
     };
-    if table_exists(c, "bot_tracked_pulls")? {
-        let mut stmt = c.prepare(
-            "SELECT repo, number, thread_id, author
-             FROM bot_tracked_pulls
-             WHERE bot_id = ?1
-             ORDER BY updated_at DESC, rowid DESC",
-        )?;
-        let rows: Vec<(String, u64, String, Option<String>)> = stmt
-            .query_map([bot], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        for (repo, number, thread_id, author) in rows {
-            if number == 0 || !allows(c, bot, &repo) {
-                continue;
-            }
-            pulls.push((
-                repo,
-                number,
-                PullOrigin {
-                    thread_id,
-                    author,
-                    author_name: None,
-                    team_admin: false,
-                },
-            ));
+    let mut stmt = c.prepare(
+        "SELECT repo, number, thread_id, author
+         FROM bot_tracked_pulls
+         WHERE bot_id = ?1
+         ORDER BY updated_at DESC, rowid DESC",
+    )?;
+    let rows: Vec<(String, u64, String, Option<String>)> = stmt
+        .query_map([bot], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (repo, number, thread_id, author) in rows {
+        if number == 0 || !allows(c, bot, &repo) {
+            continue;
         }
-        open_first(marks, &mut pulls);
-        for (_, _, origin) in &mut pulls {
-            (origin.author_name, origin.team_admin) =
-                author_details(c, bot, &origin.thread_id, origin.author.as_deref())?;
-        }
-        if pulls.len() >= LIMIT {
-            return Ok(pulls);
-        }
+        pulls.push((
+            repo,
+            number,
+            PullOrigin {
+                thread_id,
+                author,
+                author_name: None,
+                team_admin: false,
+            },
+        ));
+    }
+    open_first(marks, &mut pulls);
+    for (_, _, origin) in &mut pulls {
+        (origin.author_name, origin.team_admin) =
+            author_details(c, bot, &origin.thread_id, origin.author.as_deref())?;
+    }
+    if pulls.len() >= LIMIT {
+        return Ok(pulls);
     }
     let mut open = pulls
         .iter()

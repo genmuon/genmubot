@@ -28,15 +28,7 @@ pub const BUNDLE_LIMIT: u64 = 256 * 1024 * 1024;
 /// Which repository each clone came from: a push goes back there, whatever the clone's remote
 /// says by then.
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
-    c.execute_batch("CREATE TABLE IF NOT EXISTS github_clones(bot_id TEXT NOT NULL,path TEXT NOT NULL,repo TEXT NOT NULL,base TEXT NOT NULL,repo_id INTEGER,PRIMARY KEY(bot_id,path));")?;
-    if !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('github_clones') WHERE name='repo_id')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        c.execute_batch("ALTER TABLE github_clones ADD COLUMN repo_id INTEGER;")?;
-    }
-    Ok(())
+    c.execute_batch("CREATE TABLE IF NOT EXISTS github_clones(bot_id TEXT NOT NULL,path TEXT NOT NULL,repo TEXT NOT NULL,base TEXT NOT NULL,repo_id INTEGER,PRIMARY KEY(bot_id,path));")
 }
 
 #[cfg(unix)]

@@ -334,9 +334,7 @@ impl TakeoverGuard {
 
 #[derive(Clone, Debug)]
 enum BrowserBackend {
-    System {
-        browser_path: Option<PathBuf>,
-    },
+    System,
     #[cfg(test)]
     RemoteCdp {
         ws_url: String,
@@ -359,7 +357,7 @@ impl VirtualSurfaceConfig {
             idle_timeout: Duration::from_secs(IDLE_BROWSER_SECS),
             takeover_lease: Duration::from_secs(TAKEOVER_LEASE_SECS),
             viewport: Viewport::default(),
-            backend: BrowserBackend::System { browser_path: None },
+            backend: BrowserBackend::System,
         }
     }
 
@@ -775,11 +773,8 @@ impl VirtualSurfaceInner {
                     _profile: None,
                 }
             }
-            BrowserBackend::System { browser_path } => {
-                let binary = browser_path
-                    .clone()
-                    .or_else(detect_system_browser)
-                    .ok_or(SurfaceError::BrowserNotFound)?;
+            BrowserBackend::System => {
+                let binary = detect_system_browser().ok_or(SurfaceError::BrowserNotFound)?;
                 launch_shared_browser(
                     &binary,
                     &self.profiles_dir(),

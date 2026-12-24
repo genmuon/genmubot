@@ -128,7 +128,7 @@ pub(crate) fn tracked_for_pulls(
     repo: &str,
     numbers: &[u64],
 ) -> rusqlite::Result<Vec<TrackedPull>> {
-    if numbers.is_empty() || !crate::schema::table_exists(c, "bot_tracked_pulls")? {
+    if numbers.is_empty() {
         return Ok(Vec::new());
     }
     let mut stmt = c.prepare_cached(&format!(
@@ -153,9 +153,6 @@ pub fn latest_for_thread(
     bot_id: &str,
     thread_id: &str,
 ) -> rusqlite::Result<Option<TrackedPull>> {
-    if !crate::schema::table_exists(c, "bot_tracked_pulls")? {
-        return Ok(None);
-    }
     c.query_row(
         &format!(
             "{TRACKED_PULL_SELECT}
@@ -177,6 +174,7 @@ fn purge_where<P: rusqlite::Params + Copy>(
     predicate: &str,
     params: P,
 ) -> rusqlite::Result<usize> {
+    // Also called on a database file no server of this version has opened yet.
     if !crate::schema::table_exists(c, "bot_tracked_pulls")? {
         return Ok(0);
     }
@@ -259,32 +257,6 @@ pub fn links(text: &str) -> Vec<(String, u64)> {
         }
     }
     found
-}
-
-/// The bot's PRs, newest mention first, without repeats.
-#[cfg(test)]
-fn mentioned(c: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(String, u64)>> {
-    // Known limit: LIKE scan of the bot's events; add a PR table filled at run time if it gets slow.
-    let mut rows = c.prepare(
-        "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task_id
-         WHERE t.bot_id=?1 AND e.data LIKE '%github.com/%/pull/%' ORDER BY e.id DESC",
-    )?;
-    let mut pulls: Vec<(String, u64)> = Vec::new();
-    for data in rows.query_map([bot], |r| r.get::<_, String>(0))? {
-        // A run's own text: last link first, like the rows.
-        for pull in links(&data?).into_iter().rev() {
-            if !pulls
-                .iter()
-                .any(|(repo, n)| *n == pull.1 && repo.eq_ignore_ascii_case(&pull.0))
-            {
-                pulls.push(pull);
-                if pulls.len() == LIMIT {
-                    return Ok(pulls);
-                }
-            }
-        }
-    }
-    Ok(pulls)
 }
 
 /// `head` is asked for once, beside the PRs.
@@ -390,67 +362,39 @@ fn visible_pulls(
     headers: &HeaderMap,
 ) -> rusqlite::Result<Vec<(String, u64)>> {
     let mut pulls: Vec<(String, u64)> = Vec::new();
-    let has_closed = crate::schema::table_exists(c, "closed_bot_threads")?;
-    if crate::schema::table_exists(c, "bot_tracked_pulls")? {
-        let closed_clause = if has_closed {
-            "AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))"
-        } else {
-            ""
-        };
-        let mut stmt = c.prepare(&format!(
-            "SELECT p.repo, p.number, p.thread_id
-             FROM bot_tracked_pulls p
-             WHERE p.bot_id = ?1 {closed_clause}
-             ORDER BY p.updated_at DESC, p.rowid DESC"
-        ))?;
-        for row in stmt.query_map([bot], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (repo, number, thread_id) = row?;
-            if number == 0 || !thread_visible_for_pulls(a, headers, bot, &thread_id) {
-                continue;
-            }
-            if push_unique_pull(&mut pulls, (repo, number)) {
-                return Ok(pulls);
-            }
+    let mut stmt = c.prepare(
+        "SELECT p.repo, p.number, p.thread_id
+         FROM bot_tracked_pulls p
+         WHERE p.bot_id = ?1
+           AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
+         ORDER BY p.updated_at DESC, p.rowid DESC",
+    )?;
+    for row in stmt.query_map([bot], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (repo, number, thread_id) = row?;
+        if number == 0 || !thread_visible_for_pulls(a, headers, bot, &thread_id) {
+            continue;
+        }
+        if push_unique_pull(&mut pulls, (repo, number)) {
+            return Ok(pulls);
         }
     }
-    let has_threads = crate::schema::table_exists(c, "thread_tasks")?;
-    let has_forgotten = crate::schema::table_exists(c, "forgotten_turns")?;
-    let (thread_col, thread_join) = if has_threads {
-        (
-            "COALESCE(tt.thread_id, '')",
-            "LEFT JOIN thread_tasks tt ON tt.task_id = t.id",
-        )
-    } else {
-        ("''", "")
-    };
-    let forgotten_clause = if has_threads && has_closed && has_forgotten {
-        "AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)"
-    } else {
-        ""
-    };
-    let closed_clause = if has_threads && has_closed {
-        "AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT e.data, {thread_col}
+    let mut rows = c.prepare(
+        "SELECT e.data, COALESCE(tt.thread_id, '')
          FROM events e
          JOIN tasks t ON t.id = e.task_id
-         {thread_join}
+         LEFT JOIN thread_tasks tt ON tt.task_id = t.id
          WHERE t.bot_id = ?1
            AND e.data LIKE '%github.com/%/pull/%'
-           {forgotten_clause}
-           {closed_clause}
-         ORDER BY e.id DESC"
-    );
-    let mut rows = c.prepare(&sql)?;
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+           AND NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id)
+         ORDER BY e.id DESC",
+    )?;
     for row in rows.query_map([bot], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })? {
@@ -529,25 +473,6 @@ mod tests {
         assert_eq!(
             links(text),
             vec![("Org/app".into(), 104), ("a/b.c".into(), 7)]
-        );
-    }
-
-    #[test]
-    fn newest_mention_first_without_repeats() {
-        let c = rusqlite::Connection::open_in_memory().unwrap();
-        c.execute_batch(
-            "CREATE TABLE tasks(id TEXT, bot_id TEXT);
-             CREATE TABLE events(id INTEGER PRIMARY KEY, task_id TEXT, data TEXT);
-             INSERT INTO tasks VALUES('t1','bot'),('t2','other');
-             INSERT INTO events(task_id,data) VALUES
-               ('t1','https://github.com/o/r/pull/1 then https://github.com/o/r/pull/2'),
-               ('t2','https://github.com/o/r/pull/9'),
-               ('t1','again https://github.com/O/R/pull/1');",
-        )
-        .unwrap();
-        assert_eq!(
-            mentioned(&c, "bot").unwrap(),
-            vec![("O/R".into(), 1), ("o/r".into(), 2)]
         );
     }
 
