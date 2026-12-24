@@ -2,7 +2,6 @@
 //! drives one turn there and prints what exec would have, with the reply's pieces in between, told
 //! the way Claude streams them.
 use serde_json::{json, Map, Value};
-use std::io::Write;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -484,6 +483,17 @@ impl Bridge {
         std::fs::copy(from, cwd.join(&to)).ok()?;
         Some(to.to_string_lossy().into_owned())
     }
+    fn match_id(&mut self, slot: fn(&mut RequestIds) -> &mut Option<u64>, id: &Value) -> bool {
+        let target = slot(&mut self.ids);
+        if target.is_some_and(|expected| id == expected) {
+            if self.monotonic {
+                *target = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
     fn step(&mut self, m: &Value) -> Step {
         let mut step = Step::default();
         let params = &m["params"];
@@ -508,10 +518,7 @@ impl Bridge {
             (Some(_), id) if !id.is_null() => step.send.push(
                 json!({"id":id,"error":{"code":-32601,"message":"Genmubot cannot answer this"}}),
             ),
-            (None, id) if self.ids.config.is_some_and(|expected| id == expected) => {
-                if self.monotonic {
-                    self.ids.config = None;
-                }
+            (None, id) if self.match_id(|i| &mut i.config, id) => {
                 let result = &m["result"];
                 let local = self.thread["permissions"].is_string();
                 if m.get("error").is_some() {
@@ -532,26 +539,16 @@ impl Bridge {
                 }
             }
             (None, id)
-                if self.managed_mcp
-                    && self.ids.mcp.is_some_and(|expected| id == expected)
-                    && m.get("error").is_some() =>
+                if self.managed_mcp && self.ids.mcp.is_some_and(|expected| id == expected) =>
             {
-                Self::failed(&mut step, &json!(MCP_UNVERIFIED));
-            }
-            (None, id)
-                if self.ids.mcp.is_some_and(|expected| id == expected) && self.managed_mcp =>
-            {
-                if self.check_mcp(&mut step, &m["result"]).is_none() {
+                if m.get("error").is_some() || self.check_mcp(&mut step, &m["result"]).is_none() {
                     Self::failed(&mut step, &json!(MCP_UNVERIFIED));
                 }
             }
             (None, _) if m.get("error").is_some() => {
                 Self::failed(&mut step, &m["error"]["message"]);
             }
-            (None, id) if self.ids.init.is_some_and(|expected| id == expected) => {
-                if self.monotonic {
-                    self.ids.init = None;
-                }
+            (None, id) if self.match_id(|i| &mut i.init, id) => {
                 step.send.push(json!({"method":"initialized"}));
                 let local = self.thread["permissions"].is_string();
                 if self.managed_mcp || local {
@@ -560,10 +557,7 @@ impl Bridge {
                     step.send.push(self.start(self.thread.clone()));
                 }
             }
-            (None, id) if self.ids.thread.is_some_and(|expected| id == expected) => {
-                if self.monotonic {
-                    self.ids.thread = None;
-                }
+            (None, id) if self.match_id(|i| &mut i.thread, id) => {
                 let result = &m["result"];
                 if self.thread["permissions"].is_string()
                     && (result["activePermissionProfile"]["id"] != self.thread["permissions"]
@@ -585,10 +579,7 @@ impl Bridge {
                     self.start_turn(&mut step, thread);
                 }
             }
-            (None, id) if self.ids.turn.is_some_and(|expected| id == expected) => {
-                if self.monotonic {
-                    self.ids.turn = None;
-                }
+            (None, id) if self.match_id(|i| &mut i.turn, id) => {
                 self.turn_acked = true;
                 self.active_turn_id = m["result"]["turn"]["id"]
                     .as_str()
@@ -784,6 +775,282 @@ async fn decide(lease: &std::path::Path, asking: &Asking) -> bool {
     answer.is_ok_and(|answer| answer["behavior"] == "allow")
 }
 
+fn configure_app_server(command: &mut Command, ask: &Ask) {
+    command
+        .args(&ask.globals)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnError {
+    Stopped,
+    PolicyChanged,
+    RunLimit,
+    TurnFailed,
+    Closed(String),
+    Io(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TurnResult {
+    pub thread_id: Option<String>,
+}
+
+const STDERR_MAX_LINE: usize = 1024 * 1024;
+const STDERR_CHANNEL_CAPACITY: usize = 256;
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let (take, consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&available[..pos], pos + 1, true),
+            None => (available, available.len(), false),
+        };
+        if buf.len() < max_len {
+            buf.extend_from_slice(&take[..take.len().min(max_len - buf.len())]);
+        }
+        reader.consume(consume);
+        if done {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+struct TurnCancel<'a, F> {
+    stop: &'a mut tokio::sync::watch::Receiver<bool>,
+    policy_changed: std::pin::Pin<&'a mut F>,
+    run_limit: std::pin::Pin<&'a mut tokio::time::Sleep>,
+}
+
+impl<F: std::future::Future<Output = ()>> TurnCancel<'_, F> {
+    async fn io(
+        &mut self,
+        operation: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> Result<(), TurnError> {
+        tokio::select! {
+            biased;
+            _ = self.stop.changed() => Err(TurnError::Stopped),
+            _ = self.policy_changed.as_mut() => Err(TurnError::PolicyChanged),
+            _ = self.run_limit.as_mut() => Err(TurnError::RunLimit),
+            res = operation => res.map_err(|e| TurnError::Io(e.to_string())),
+        }
+    }
+
+    async fn best_effort(
+        &mut self,
+        operation: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> Result<(), TurnError> {
+        match self.io(operation).await {
+            Ok(()) | Err(TurnError::Io(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn with_stderr<Out: tokio::io::AsyncWrite + Unpin, T>(
+        &mut self,
+        fut: impl std::future::Future<Output = T>,
+        err_rx: &mut tokio::sync::mpsc::Receiver<String>,
+        err: &mut Out,
+    ) -> Result<T, TurnError> {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.changed() => return Err(TurnError::Stopped),
+                _ = self.policy_changed.as_mut() => return Err(TurnError::PolicyChanged),
+                _ = self.run_limit.as_mut() => return Err(TurnError::RunLimit),
+                Some(stderr_line) = err_rx.recv() => {
+                    self.best_effort(err.write_all(format!("{stderr_line}\n").as_bytes())).await?;
+                }
+                res = &mut fut => return Ok(res),
+            }
+        }
+    }
+
+    async fn drain_stderr<Out: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        err_rx: &mut tokio::sync::mpsc::Receiver<String>,
+        err: &mut Out,
+    ) -> Result<(), TurnError> {
+        while let Ok(stderr_line) = err_rx.try_recv() {
+            self.best_effort(err.write_all(format!("{stderr_line}\n").as_bytes()))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+enum StdoutSource<'a> {
+    Cold(tokio::io::Lines<BufReader<tokio::process::ChildStdout>>),
+    Warm(&'a mut tokio::sync::mpsc::Receiver<StdoutItem>),
+}
+
+impl StdoutSource<'_> {
+    async fn next_line(&mut self) -> Result<String, TurnError> {
+        let closed = || TurnError::Closed("Codex app server closed before the turn ended".into());
+        match self {
+            Self::Cold(lines) => match lines.next_line().await {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => Err(closed()),
+                Err(e) => Err(TurnError::Io(e.to_string())),
+            },
+            Self::Warm(rx) => match rx.recv().await {
+                Some(Ok(Some(line))) => Ok(line),
+                Some(Ok(None)) | None => Err(closed()),
+                Some(Err(e)) => Err(TurnError::Io(e)),
+            },
+        }
+    }
+}
+
+/// Shared I/O host for both cold `codex_bridge::run` and in-process `WarmCodex::run_turn`.
+struct TurnHost<'a, F, Out, Err> {
+    stdin: &'a mut tokio::process::ChildStdin,
+    stdout: StdoutSource<'a>,
+    out: &'a mut Out,
+    flush_each_event: bool,
+    stderr: Option<(&'a mut tokio::sync::mpsc::Receiver<String>, &'a mut Err)>,
+    cancel: Option<TurnCancel<'a, F>>,
+    warm_lease: Option<&'a crate::tool_proxy::WarmToolLease>,
+}
+
+impl<
+        F: std::future::Future<Output = ()>,
+        Out: tokio::io::AsyncWrite + Unpin,
+        Err: tokio::io::AsyncWrite + Unpin,
+    > TurnHost<'_, F, Out, Err>
+{
+    async fn io(
+        cancel: Option<&mut TurnCancel<'_, F>>,
+        operation: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> Result<(), TurnError> {
+        match cancel {
+            Some(c) => c.io(operation).await,
+            None => operation.await.map_err(|e| TurnError::Io(e.to_string())),
+        }
+    }
+
+    async fn send_rpc(&mut self, pending: &mut Vec<Value>) -> Result<(), TurnError> {
+        for message in pending.drain(..) {
+            Self::io(
+                self.cancel.as_mut(),
+                self.stdin.write_all(format!("{message}\n").as_bytes()),
+            )
+            .await?;
+        }
+        Self::io(self.cancel.as_mut(), self.stdin.flush()).await
+    }
+
+    async fn emit_events(&mut self, events: &[Value]) -> Result<(), TurnError> {
+        for printed in events {
+            Self::io(
+                self.cancel.as_mut(),
+                self.out.write_all(format!("{printed}\n").as_bytes()),
+            )
+            .await?;
+        }
+        if self.flush_each_event {
+            Self::io(self.cancel.as_mut(), self.out.flush()).await?;
+        }
+        Ok(())
+    }
+
+    async fn await_with_stderr<T>(
+        cancel: Option<&mut TurnCancel<'_, F>>,
+        stderr: Option<&mut (&mut tokio::sync::mpsc::Receiver<String>, &mut Err)>,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, TurnError> {
+        match (cancel, stderr) {
+            (Some(c), Some((err_rx, err))) => c.with_stderr(fut, err_rx, *err).await,
+            _ => Ok(fut.await),
+        }
+    }
+
+    async fn drive_turn(
+        &mut self,
+        bridge: &mut Bridge,
+        inputs: &mut crate::tool_proxy::TurnInput,
+        mut pending: Vec<Value>,
+        mut on_step: impl FnMut(&Bridge, &Step),
+    ) -> Result<bool, TurnError> {
+        loop {
+            self.send_rpc(&mut pending).await?;
+            enum Event {
+                Steer(String),
+                Line(Result<String, TurnError>),
+            }
+            let steering_ready = bridge.steering_ready();
+            let event =
+                Self::await_with_stderr(self.cancel.as_mut(), self.stderr.as_mut(), async {
+                    tokio::select! {
+                        biased;
+                        input = inputs.next(), if steering_ready => Event::Steer(input.text),
+                        line = self.stdout.next_line() => Event::Line(line),
+                    }
+                })
+                .await?;
+            let line = match event {
+                Event::Steer(text) => {
+                    pending.push(bridge.steer(text));
+                    continue;
+                }
+                Event::Line(res) => res?,
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let step = bridge.live_step(&message, inputs).await;
+            on_step(bridge, &step);
+            self.emit_events(&step.print).await?;
+            pending = step.send;
+            if let Some(asking) = &step.asking {
+                let decision = if let Some(lease) = self.warm_lease {
+                    let allowed = if asking.tool == "Network" {
+                        false
+                    } else {
+                        Self::await_with_stderr(
+                            self.cancel.as_mut(),
+                            self.stderr.as_mut(),
+                            lease.ask_permission(asking.tool, asking.input.clone()),
+                        )
+                        .await?
+                    };
+                    Some(allowed)
+                } else if let Some(lease) = &bridge.lease {
+                    Some(decide(lease, asking).await)
+                } else {
+                    None
+                };
+                if let Some(allowed) = decision {
+                    pending.push(reply(asking, allowed));
+                }
+            }
+            if let Some(ok) = step.done {
+                return Ok(ok);
+            }
+        }
+    }
+}
+
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !crate::runner::enabled("codex") {
         return Err(crate::runner::UNAVAILABLE.into());
@@ -820,186 +1087,37 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut command = Command::new(executable);
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    configure_app_server(&mut command, &ask);
     let mut child = command
-        .args(&ask.globals)
-        .arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Cannot launch codex; install and authenticate the official CLI")?;
-    let mut input = child.stdin.take().ok_or("No app server stdin")?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("No app server stdout")?).lines();
-    let mut out = std::io::stdout();
+    let mut stdin = child.stdin.take().ok_or("No app server stdin")?;
+    let lines = BufReader::new(child.stdout.take().ok_or("No app server stdout")?).lines();
+    let mut out = tokio::io::stdout();
     let mut inputs = crate::tool_proxy::TurnInput::new(
         bridge
             .lease
             .as_deref()
             .and_then(|path| crate::tool_proxy::ProxyConfig::from_lease(path).ok()),
     );
-    let mut pending = vec![bridge.hello()];
-    loop {
-        for message in pending.drain(..) {
-            input.write_all(format!("{message}\n").as_bytes()).await?;
-        }
-        input.flush().await?;
-        let next = tokio::select! {
-            line = lines.next_line() => line?,
-            input = inputs.next(), if bridge.steering_ready() => {
-                pending.push(bridge.steer(input.text));
-                continue;
-            }
-        };
-        let Some(line) = next else {
-            return Err("Codex app server closed before the turn ended".into());
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let step = bridge.live_step(&message, &mut inputs).await;
-        for line in &step.print {
-            writeln!(out, "{line}")?;
-        }
-        out.flush()?;
-        pending = step.send;
-        if let (Some(asking), Some(lease)) = (&step.asking, &bridge.lease) {
-            pending.push(reply(asking, decide(lease, asking).await));
-        }
-        match step.done {
-            Some(true) => {
-                bridge.steer_id = None;
-                return Ok(());
-            }
-            Some(false) => {
-                bridge.steer_id = None;
-                return Err("Codex turn failed".into());
-            }
-            None => {}
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum TurnError {
-    Stopped,
-    PolicyChanged,
-    RunLimit,
-    TurnFailed,
-    Closed(String),
-    Io(String),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct TurnResult {
-    pub thread_id: Option<String>,
-}
-
-const STDERR_MAX_LINE: usize = 1024 * 1024;
-const STDERR_CHANNEL_CAPACITY: usize = 256;
-
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_len: usize,
-) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::new();
-    let mut any = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if !any {
-                return Ok(None);
-            }
-            break;
-        }
-        any = true;
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = &available[..pos];
-            if buf.len() < max_len {
-                let remaining = max_len - buf.len();
-                buf.extend_from_slice(&take[..take.len().min(remaining)]);
-            }
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = available.len();
-        if buf.len() < max_len {
-            let remaining = max_len - buf.len();
-            buf.extend_from_slice(&available[..len.min(remaining)]);
-        }
-        reader.consume(len);
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
-async fn cancellable_io<F>(
-    operation: impl std::future::Future<Output = std::io::Result<()>>,
-    stop: &mut tokio::sync::watch::Receiver<bool>,
-    mut policy_changed: std::pin::Pin<&mut F>,
-    mut run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> Result<(), TurnError>
-where
-    F: std::future::Future<Output = ()>,
-{
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Err(TurnError::Stopped),
-        _ = &mut policy_changed => Err(TurnError::PolicyChanged),
-        _ = &mut run_limit => Err(TurnError::RunLimit),
-        res = operation => res.map_err(|e| TurnError::Io(e.to_string())),
-    }
-}
-
-/// Runs `operation` under the turn's cancellation signals, ignoring benign I/O errors (such as a
-/// closed stderr/stdout pipe at teardown) while still propagating Stop/Policy/RunLimit signals.
-async fn cancellable_best_effort<F>(
-    operation: impl std::future::Future<Output = std::io::Result<()>>,
-    stop: &mut tokio::sync::watch::Receiver<bool>,
-    policy_changed: std::pin::Pin<&mut F>,
-    run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> Result<(), TurnError>
-where
-    F: std::future::Future<Output = ()>,
-{
-    match cancellable_io(operation, stop, policy_changed, run_limit).await {
-        Ok(()) | Err(TurnError::Io(_)) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Awaits `fut` while forwarding any stderr lines and honoring Stop/Policy/RunLimit cancellation.
-async fn cancellable_with_stderr<F, Out, T>(
-    fut: impl std::future::Future<Output = T>,
-    err_rx: &mut tokio::sync::mpsc::Receiver<String>,
-    err: &mut Out,
-    stop: &mut tokio::sync::watch::Receiver<bool>,
-    mut policy_changed: std::pin::Pin<&mut F>,
-    mut run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> Result<T, TurnError>
-where
-    F: std::future::Future<Output = ()>,
-    Out: tokio::io::AsyncWrite + Unpin,
-{
-    tokio::pin!(fut);
-    loop {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => return Err(TurnError::Stopped),
-            _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
-            _ = &mut run_limit => return Err(TurnError::RunLimit),
-            Some(stderr_line) = err_rx.recv() => {
-                cancellable_best_effort(
-                    err.write_all(format!("{stderr_line}\n").as_bytes()),
-                    stop,
-                    policy_changed.as_mut(),
-                    run_limit.as_mut(),
-                )
-                .await?;
-            }
-            res = &mut fut => return Ok(res),
-        }
+    let pending = vec![bridge.hello()];
+    let mut host = TurnHost::<std::future::Pending<()>, _, tokio::io::Sink> {
+        stdin: &mut stdin,
+        stdout: StdoutSource::Cold(lines),
+        out: &mut out,
+        flush_each_event: true,
+        stderr: None,
+        cancel: None,
+        warm_lease: None,
+    };
+    let outcome = host
+        .drive_turn(&mut bridge, &mut inputs, pending, |_, _| {})
+        .await;
+    bridge.steer_id = None;
+    match outcome {
+        Ok(true) => Ok(()),
+        Err(TurnError::Closed(msg) | TurnError::Io(msg)) => Err(msg.into()),
+        _ => Err("Codex turn failed".into()),
     }
 }
 
@@ -1009,6 +1127,17 @@ struct StdoutState {
     sink: Option<tokio::sync::mpsc::Sender<StdoutItem>>,
     dirty: bool,
     on_idle_activity: Option<Box<dyn FnOnce() + Send>>,
+}
+
+fn mark_stdout_dirty(state: &std::sync::Mutex<StdoutState>) {
+    let cb = {
+        let mut guard = state.lock().unwrap();
+        guard.dirty = true;
+        guard.on_idle_activity.take()
+    };
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 struct StdoutDetach(std::sync::Arc<std::sync::Mutex<StdoutState>>);
@@ -1075,14 +1204,8 @@ impl WarmCodex {
     ) -> Result<Self, String> {
         let ask = parse(args)?;
         let bridge = Bridge::new_warm(&ask, cwd);
-        command
-            .args(&ask.globals)
-            .arg("app-server")
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        configure_app_server(&mut command, &ask);
+        command.current_dir(cwd).stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1113,30 +1236,15 @@ impl WarmCodex {
                 };
                 let eof_or_err = !matches!(item, Ok(Some(_)));
                 let tx = stdout_state_clone.lock().unwrap().sink.clone();
-                if let Some(tx) = tx {
-                    if tx.send(item).await.is_err() {
-                        let cb = {
-                            let mut guard = stdout_state_clone.lock().unwrap();
-                            guard.dirty = true;
-                            guard.on_idle_activity.take()
-                        };
-                        if let Some(cb) = cb {
-                            cb();
-                        }
-                        break;
-                    }
-                    if eof_or_err {
-                        break;
-                    }
-                } else {
-                    let cb = {
-                        let mut guard = stdout_state_clone.lock().unwrap();
-                        guard.dirty = true;
-                        guard.on_idle_activity.take()
-                    };
-                    if let Some(cb) = cb {
-                        cb();
-                    }
+                let sent = match tx {
+                    Some(tx) => tx.send(item).await.is_ok(),
+                    None => false,
+                };
+                if !sent {
+                    mark_stdout_dirty(&stdout_state_clone);
+                    break;
+                }
+                if eof_or_err {
                     break;
                 }
             }
@@ -1268,23 +1376,18 @@ impl WarmCodex {
         if *stop.borrow() {
             return Err(TurnError::Stopped);
         }
-        let mut stdout_rx = if let Some(rx) = self.initial_stdout_rx.take() {
-            if self.is_dirty() {
-                return Err(TurnError::Closed(
-                    "Warm Codex received unexpected stdout while idle".into(),
-                ));
-            }
-            rx
-        } else {
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut stdout_rx = {
             let mut guard = self.stdout_state.lock().unwrap();
             if guard.dirty {
                 return Err(TurnError::Closed(
                     "Warm Codex received unexpected stdout while idle".into(),
                 ));
             }
-            guard.sink = Some(tx);
-            rx
+            self.initial_stdout_rx.take().unwrap_or_else(|| {
+                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                guard.sink = Some(tx);
+                rx
+            })
         };
         let _stdout_detach = StdoutDetach(self.stdout_state.clone());
 
@@ -1301,7 +1404,21 @@ impl WarmCodex {
         let run_limit = tokio::time::sleep(crate::runner::RUN_LIMIT);
         tokio::pin!(run_limit);
 
-        let mut pending = if self.initialized {
+        let mut host = TurnHost {
+            stdin: &mut self.stdin,
+            stdout: StdoutSource::Warm(&mut stdout_rx),
+            out: &mut out,
+            flush_each_event: false,
+            stderr: Some((&mut err_rx, &mut err)),
+            cancel: Some(TurnCancel {
+                stop,
+                policy_changed,
+                run_limit,
+            }),
+            warm_lease: Some(&self.lease),
+        };
+
+        let pending = if self.initialized {
             let Some(thread_id) = self.active_thread_id.clone() else {
                 return Err(TurnError::Closed(
                     "Warm Codex missing active thread ID".into(),
@@ -1309,202 +1426,75 @@ impl WarmCodex {
             };
             let mut step = Step::default();
             self.bridge.start_turn(&mut step, &json!(thread_id));
-            for printed in &step.print {
-                cancellable_io(
-                    out.write_all(format!("{printed}\n").as_bytes()),
-                    stop,
-                    policy_changed.as_mut(),
-                    run_limit.as_mut(),
-                )
-                .await?;
-            }
+            host.emit_events(&step.print).await?;
             step.send
         } else {
             vec![self.bridge.hello()]
         };
 
-        'send: loop {
-            for message in pending.drain(..) {
-                cancellable_io(
-                    self.stdin.write_all(format!("{message}\n").as_bytes()),
-                    stop,
-                    policy_changed.as_mut(),
-                    run_limit.as_mut(),
-                )
-                .await?;
-            }
-            cancellable_io(
-                self.stdin.flush(),
-                stop,
-                policy_changed.as_mut(),
-                run_limit.as_mut(),
-            )
+        let initialized = &mut self.initialized;
+        let active_thread_id = &mut self.active_thread_id;
+        let ok = host
+            .drive_turn(&mut self.bridge, &mut inputs, pending, |bridge, step| {
+                if !*initialized
+                    && bridge.id.is_some()
+                    && bridge.mcp_check.is_none()
+                    && step.send.iter().any(|m| m["method"] == "turn/start")
+                {
+                    *active_thread_id = bridge.id.clone();
+                    *initialized = true;
+                }
+            })
             .await?;
 
-            enum NextEvent {
-                Steer(String),
-                Stdout(Option<StdoutItem>),
-            }
-            let steering_ready = self.bridge.steering_ready();
-            let event = cancellable_with_stderr(
-                async {
-                    tokio::select! {
-                        biased;
-                        input = inputs.next(), if steering_ready => NextEvent::Steer(input.text),
-                        next = stdout_rx.recv() => NextEvent::Stdout(next),
-                    }
-                },
-                &mut err_rx,
-                &mut err,
-                stop,
-                policy_changed.as_mut(),
-                run_limit.as_mut(),
-            )
-            .await?;
-            let line = match event {
-                NextEvent::Steer(text) => {
-                    pending.push(self.bridge.steer(text));
-                    continue 'send;
-                }
-                NextEvent::Stdout(Some(Ok(Some(line)))) => line,
-                NextEvent::Stdout(Some(Ok(None)) | None) => {
-                    return Err(TurnError::Closed(
-                        "Codex app server closed before the turn ended".into(),
-                    ));
-                }
-                NextEvent::Stdout(Some(Err(e))) => return Err(TurnError::Io(e)),
-            };
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let step = self.bridge.live_step(&message, &mut inputs).await;
-            if !self.initialized
-                && self.bridge.id.is_some()
-                && self.bridge.mcp_check.is_none()
-                && step.send.iter().any(|m| m["method"] == "turn/start")
-            {
-                self.active_thread_id = self.bridge.id.clone();
-                self.initialized = true;
-            }
-            for printed in &step.print {
-                cancellable_io(
-                    out.write_all(format!("{printed}\n").as_bytes()),
-                    stop,
-                    policy_changed.as_mut(),
-                    run_limit.as_mut(),
-                )
-                .await?;
-            }
-            pending = step.send;
-            if let Some(asking) = &step.asking {
-                let allowed = if asking.tool == "Network" {
-                    false
-                } else {
-                    cancellable_with_stderr(
-                        self.lease.ask_permission(asking.tool, asking.input.clone()),
-                        &mut err_rx,
-                        &mut err,
-                        stop,
-                        policy_changed.as_mut(),
-                        run_limit.as_mut(),
-                    )
-                    .await?
+        let mut cancel = host.cancel.unwrap();
+        let (err_rx, err) = host.stderr.unwrap();
+        let StdoutSource::Warm(stdout_rx) = host.stdout else {
+            unreachable!()
+        };
+        if ok {
+            if let Some(steer_id) = self.bridge.steer_id.take() {
+                // Drain the late turn/steer RPC reply briefly so it does not mark the
+                // warm app-server dirty after the turn sink detaches.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+                let drained = tokio::select! {
+                    biased;
+                    _ = cancel.stop.changed() => None,
+                    _ = tokio::time::sleep_until(deadline) => None,
+                    item = stdout_rx.recv() => Some(item),
                 };
-                pending.push(reply(asking, allowed));
-            }
-            match step.done {
-                Some(true) => {
-                    if let Some(steer_id) = self.bridge.steer_id.take() {
-                        // Drain the late turn/steer RPC reply briefly so it does not mark the
-                        // warm app-server dirty after the turn sink detaches.
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-                        let drained = tokio::select! {
-                            biased;
-                            _ = stop.changed() => None,
-                            _ = tokio::time::sleep_until(deadline) => None,
-                            item = stdout_rx.recv() => Some(item),
-                        };
-                        if let Some(next) = drained {
-                            let matched = matches!(
-                                next,
-                                Some(Ok(Some(late)))
-                                    if serde_json::from_str::<Value>(&late).is_ok_and(|msg| {
-                                        msg.get("method").is_none() && msg["id"] == steer_id
-                                    })
-                            );
-                            if !matched {
-                                self.stdout_state.lock().unwrap().dirty = true;
-                            }
-                        }
+                if let Some(next) = drained {
+                    let matched = matches!(
+                        next,
+                        Some(Ok(Some(late)))
+                            if serde_json::from_str::<Value>(&late).is_ok_and(|msg| {
+                                msg.get("method").is_none() && msg["id"] == steer_id
+                            })
+                    );
+                    if !matched {
+                        self.stdout_state.lock().unwrap().dirty = true;
                     }
-                    {
-                        let mut guard = self.stdout_state.lock().unwrap();
-                        guard.sink = None;
-                        if stdout_rx.try_recv().is_ok() {
-                            guard.dirty = true;
-                        }
-                    }
-                    while let Ok(stderr_line) = err_rx.try_recv() {
-                        cancellable_best_effort(
-                            err.write_all(format!("{stderr_line}\n").as_bytes()),
-                            stop,
-                            policy_changed.as_mut(),
-                            run_limit.as_mut(),
-                        )
-                        .await?;
-                    }
-                    cancellable_best_effort(
-                        out.flush(),
-                        stop,
-                        policy_changed.as_mut(),
-                        run_limit.as_mut(),
-                    )
-                    .await?;
-                    cancellable_best_effort(
-                        err.flush(),
-                        stop,
-                        policy_changed.as_mut(),
-                        run_limit.as_mut(),
-                    )
-                    .await?;
-                    return Ok(TurnResult {
-                        thread_id: self.active_thread_id.clone(),
-                    });
                 }
-                Some(false) => {
-                    self.bridge.steer_id = None;
-                    while let Ok(stderr_line) = err_rx.try_recv() {
-                        match cancellable_io(
-                            err.write_all(format!("{stderr_line}\n").as_bytes()),
-                            stop,
-                            policy_changed.as_mut(),
-                            run_limit.as_mut(),
-                        )
-                        .await
-                        {
-                            Ok(()) | Err(TurnError::Io(_)) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    let _ = cancellable_io(
-                        out.flush(),
-                        stop,
-                        policy_changed.as_mut(),
-                        run_limit.as_mut(),
-                    )
-                    .await;
-                    let _ = cancellable_io(
-                        err.flush(),
-                        stop,
-                        policy_changed.as_mut(),
-                        run_limit.as_mut(),
-                    )
-                    .await;
-                    return Err(TurnError::TurnFailed);
-                }
-                None => {}
             }
+            {
+                let mut guard = self.stdout_state.lock().unwrap();
+                guard.sink = None;
+                if stdout_rx.try_recv().is_ok() {
+                    guard.dirty = true;
+                }
+            }
+            cancel.drain_stderr(err_rx, err).await?;
+            cancel.best_effort(host.out.flush()).await?;
+            cancel.best_effort(err.flush()).await?;
+            Ok(TurnResult {
+                thread_id: self.active_thread_id.clone(),
+            })
+        } else {
+            self.bridge.steer_id = None;
+            cancel.drain_stderr(err_rx, err).await?;
+            let _ = cancel.io(host.out.flush()).await;
+            let _ = cancel.io(err.flush()).await;
+            Err(TurnError::TurnFailed)
         }
     }
 }

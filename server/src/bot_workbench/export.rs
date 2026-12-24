@@ -8,14 +8,6 @@ const MAX_EXPORT_ENTRIES: usize = 2000;
 const MAX_EXPORT_BYTES: usize = 2 * 1024 * 1024;
 const TRUNCATION_NOTE: &str = "\n---\n\n> 内容过长，后续记录已截断。\n";
 
-fn single_line_heading(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 #[derive(Default, Deserialize)]
 pub struct ExportQuery {
     #[serde(default)]
@@ -107,14 +99,15 @@ pub fn render_thread_markdown(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Bot");
-    let bot_name = single_line_heading(&crate::upgrade::without_secrets(raw_bot_name));
+    let bot_name = threads::single_line_text(&crate::upgrade::without_secrets(raw_bot_name));
     let bot_name = if bot_name.is_empty() {
         "Bot".to_owned()
     } else {
         bot_name
     };
     let (raw_thread_title, _) = threads::effective_title(c, bot_id, thread)?;
-    let thread_title = single_line_heading(&crate::upgrade::without_secrets(&raw_thread_title));
+    let thread_title =
+        threads::single_line_text(&crate::upgrade::without_secrets(&raw_thread_title));
     let (exported_at, yyyymmdd): (String, String) = c.query_row(
         "SELECT strftime('%Y-%m-%d %H:%M UTC', 'now'), strftime('%Y%m%d', 'now')",
         [],
@@ -137,13 +130,12 @@ pub fn render_thread_markdown(
          LEFT JOIN bots tb ON tb.id = t.bot_id
          WHERE ce.bot_id = ?1
            AND {} = ?2
-           AND (ce.kind <> 'user_message'
-                OR ((COALESCE(bm.origin, 'user') <> 'notice' OR ce.content <> '')
-                    AND (bm.payload IS NULL OR json_extract(bm.payload, '$.hidden') IS NULL)))
+           AND {}
            AND (e.kind IS NOT 'output' OR json_extract(e.data, '$.type') IS NOT 'stream_event')
          ORDER BY ce.id ASC
          LIMIT ?3",
-        threads::entry_shown("ce.task_id", "ce.bot_id")
+        threads::entry_shown("ce.task_id", "ce.bot_id"),
+        execution::VISIBLE_USER_ENTRY_SQL
     );
     let mut stmt = c.prepare(&sql)?;
     let rows = stmt.query_map(
@@ -172,16 +164,7 @@ pub fn render_thread_markdown(
         }
         let (task_id, kind, content, ts, event_kind, event_data, payload, speaker_name) = row?;
         if kind == "user_message" {
-            let display = payload
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| {
-                    v.get("display_content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|s| !s.trim().is_empty());
-            let body = display.or(content).unwrap_or_default();
+            let body = execution::user_message_text(payload.as_deref(), content);
             let body = body.trim();
             if !body.is_empty() {
                 turns.push(ExportTurn::User {
@@ -193,55 +176,32 @@ pub fn render_thread_markdown(
             let Some(data) = event_data.as_deref() else {
                 continue;
             };
+            let Some(extracted) = execution::extract_output_text(data) else {
+                continue;
+            };
             let speaker = speaker_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| single_line_heading(&crate::upgrade::without_secrets(s)))
+                .map(|s| threads::single_line_text(&crate::upgrade::without_secrets(s)))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| bot_name.clone());
-            if let Some(text) = crate::search::spoken(data) {
-                let text = text.trim();
-                if !text.is_empty() {
+            match extracted {
+                execution::OutputText::Spoken(text) => {
                     tasks_with_spoken.insert(task_id);
                     turns.push(ExportTurn::BotSpoken {
                         speaker,
                         ts,
-                        body: crate::upgrade::without_secrets(text),
+                        body: crate::upgrade::without_secrets(text.trim()),
                     });
                 }
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if v["type"] == "assistant" {
-                if let Some(text) = v.pointer("/message/content").and_then(Value::as_str) {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        tasks_with_spoken.insert(task_id);
-                        turns.push(ExportTurn::BotSpoken {
-                            speaker,
-                            ts,
-                            body: crate::upgrade::without_secrets(
-                                &genmubot_widget::reply::readable(text),
-                            ),
-                        });
-                    }
-                }
-            } else if v["type"] == "result" && !super::output_failed(&v) {
-                if let Some(text) = crate::runner::final_reply("claude", &v) {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        turns.push(ExportTurn::BotResultFallback {
-                            task_id,
-                            speaker,
-                            ts,
-                            body: crate::upgrade::without_secrets(
-                                &genmubot_widget::reply::readable(text),
-                            ),
-                        });
-                    }
+                execution::OutputText::ResultFallback(text) => {
+                    turns.push(ExportTurn::BotResultFallback {
+                        task_id,
+                        speaker,
+                        ts,
+                        body: crate::upgrade::without_secrets(text.trim()),
+                    });
                 }
             }
         }
@@ -350,19 +310,15 @@ pub async fn export_to_space(
     let space_root = a.space.root.clone();
     let final_filename = crate::space::on_disk(&a.space.live, move || {
         use std::io::Write;
-        if let Ok(meta) = std::fs::symlink_metadata(&space_root) {
-            if workspace_fs::is_link(&meta) || !meta.is_dir() {
-                return Err(bad("没能保存"));
-            }
-        }
-        workspace_fs::create_dir_no_follow(&space_root).map_err(|_| bad("没能建文件夹"))?;
         let export_dir = space_root.join(EXPORT_DIR);
-        if let Ok(meta) = std::fs::symlink_metadata(&export_dir) {
-            if workspace_fs::is_link(&meta) || !meta.is_dir() {
-                return Err(bad("没能保存"));
+        for dir in [&space_root, &export_dir] {
+            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                if workspace_fs::is_link(&meta) || !meta.is_dir() {
+                    return Err(bad("没能保存"));
+                }
             }
+            workspace_fs::create_dir_no_follow(dir).map_err(|_| bad("没能建文件夹"))?;
         }
-        workspace_fs::create_dir_no_follow(&export_dir).map_err(|_| bad("没能建文件夹"))?;
         let dir_meta = std::fs::symlink_metadata(&export_dir).map_err(|_| bad("没能保存"))?;
         if workspace_fs::is_link(&dir_meta) || !dir_meta.is_dir() {
             return Err(bad("没能保存"));
