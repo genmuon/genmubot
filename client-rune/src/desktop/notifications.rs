@@ -53,9 +53,17 @@ pub struct Notice {
 /// number may be another account's current one.
 pub const ENDED: u32 = u32::MAX;
 
-/// The longest question answered from a notification. Windows shows about three lines of it and a
-/// macOS banner two; the rest would be answered unseen.
+/// The longest question answered from a notification, in Latin letters; the rest of a longer one
+/// would be answered unseen.
 const SHOWN_WHOLE: usize = 80;
+
+/// How much room words take, counting anything beyond ASCII as a wide character.
+fn room(words: &str) -> usize {
+    words
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
+}
 
 /// Words typed into a notification go to its target, on the backend session it came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,16 +136,14 @@ pub fn offer_answer(
         .find(|row| row["id"] == card["id"])
         .and_then(|row| row["request"]["body"]["questions"][0]["question"].as_str())
         .map(str::trim)
-        .filter(|words| {
-            !words.is_empty() && !words.contains('\n') && words.chars().count() <= SHOWN_WHOLE
-        })
+        .filter(|words| !words.is_empty() && !words.contains('\n') && room(words) <= SHOWN_WHOLE)
     else {
         return;
     };
     let (Some(question), Some(tab)) = (card["id"].as_str(), card["thread"].as_str()) else {
         return;
     };
-    notice.body = format!("{}\n{}", notice.body, plain(words, SHOWN_WHOLE));
+    notice.body = plain(words, SHOWN_WHOLE);
     notice.target.tab = Some(tab.to_owned());
     notice.reply = Some(Reply {
         session,
@@ -998,7 +1004,7 @@ mod tests {
             ("a command", with("command", json!("ls")), 1, false),
             (
                 "too long to read here",
-                with("question", json!("长".repeat(81))),
+                with("question", json!("长".repeat(41))),
                 1,
                 false,
             ),
@@ -1059,7 +1065,7 @@ mod tests {
                         "{case}"
                     );
                     assert_eq!(notice.target.tab.as_deref(), Some("tab-1"));
-                    assert_eq!(notice.body, format!("{}\n去哪个城市？", t("需要你", &[])));
+                    assert_eq!(notice.body, "去哪个城市？");
                 } else {
                     assert_eq!(notice.reply, None, "{case}");
                     assert_eq!(notice.target.tab, None, "{case}");

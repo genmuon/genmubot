@@ -183,7 +183,7 @@ fn kept(s: &mut State, at: &crate::composition::Conversation, text: &str, why: &
 /// the conversation with the draft.
 fn unsent(at: &crate::composition::Conversation, name: String, told: &str) {
     use crate::desktop::notifications::{Notice, Target, native};
-    if native::app_focused() {
+    if crate::desktop::chat_focused() {
         return;
     }
     // The window has the message as well, so nothing more is said when this cannot be shown.
