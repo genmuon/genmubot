@@ -1012,17 +1012,32 @@ fn manual_backups(into: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// `remove_dir_all`, through folders their owner may not write to as well: a copy keeps its
-/// source's modes, and Go's module cache for one is read-only.
+/// `remove_dir_all`, through folders their owner may not write to and files locked in Finder as
+/// well: a copy keeps its source's modes and flags, and Go's module cache for one is read-only.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fn clear_flags(path: &Path) {
+        #[cfg(target_os = "macos")]
+        if let Ok(path) =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        {
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            unsafe { libc::lchflags(path.as_ptr(), 0) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
+    }
     #[cfg(unix)]
     fn unlock(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        clear_flags(dir);
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 unlock(&entry.path())?;
+            } else {
+                clear_flags(&entry.path());
             }
         }
         Ok(())

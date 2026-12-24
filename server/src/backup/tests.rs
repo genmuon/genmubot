@@ -2338,7 +2338,26 @@ fn a_copy_with_read_only_folders_can_be_removed() {
     let module = into.path().join(id).join("bot-workspaces/b/module");
     fs::create_dir_all(&module).unwrap();
     fs::write(module.join("go.mod"), "module").unwrap();
-    fs::set_permissions(&module, fs::Permissions::from_mode(0o500)).unwrap();
+    lock_in_finder(&module.join("go.mod"));
+    lock_in_finder(&module);
+    fs::set_permissions(module.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
     delete_backup_in(into.path(), id).unwrap();
     assert!(names(into.path()).is_empty());
+}
+
+/// Finder's Locked box. Copies keep it.
+#[cfg(unix)]
+fn lock_in_finder(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(
+            unsafe { libc::lchflags(path.as_ptr(), libc::UF_IMMUTABLE) },
+            0
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
