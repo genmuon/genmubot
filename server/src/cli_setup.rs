@@ -183,6 +183,16 @@ impl Jobs {
         self.1.fetch_or(idle, Ordering::SeqCst);
         idle
     }
+    /// Whether an install, upgrade or cleanup is changing program files. A sign-in is not one: it
+    /// can be started again.
+    pub(crate) fn replacing(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        !state.cleaning.is_empty()
+            || state
+                .jobs
+                .values()
+                .any(|job| job.active() && job.stage != "signing_in")
+    }
     pub fn upgrading(&self, provider: &str) -> bool {
         let state = self.0.lock().unwrap();
         state
