@@ -534,6 +534,39 @@ fn save_sanitizes_control_chars_and_spaced_dots_into_valid_segments() {
 }
 
 #[test]
+fn a_file_from_a_message_is_copied_to_my_files_and_the_copy_is_edited() {
+    let mut s = State::default();
+    s.space.begin(Some(3));
+    for (name, kind, shown) in [
+        ("报价.xlsx", "file", "file"),
+        ("说明.md", "page", "page"),
+        ("config.json", "file", "text"),
+    ] {
+        assert!(keeps(name));
+        s.panel = Some("content".into());
+        keep_copy(&mut s, "/files/1".into(), name.into());
+        let Some(Action::Space(asked)) = s.actions.pop() else {
+            panic!("nothing asked");
+        };
+        // Said where it was pressed, and pressed again.
+        assert!(receive(&mut s, asked, Err("没能保存".into())));
+        assert!(s.content_status.is_some() && s.space.error.is_none());
+        keep_copy(&mut s, "/files/1".into(), name.into());
+        let Some(Action::Space(asked)) = s.actions.pop() else {
+            panic!("nothing asked");
+        };
+        let path = format!("mine/{name}");
+        let item = json!({"path": path, "name": name, "kind": kind});
+        assert!(receive(&mut s, asked, Ok(Reply::Json(item))));
+        assert_eq!(s.panel.as_deref(), Some(CARD), "{name}");
+        let now = s.space.shown.as_ref().unwrap();
+        assert_eq!((&now["path"], &now["kind"]), (&json!(path), &json!(shown)));
+        assert_eq!(s.space.folder(), "mine");
+    }
+    assert!(!keeps("a.pdf") && !keeps("a.docx"));
+}
+
+#[test]
 fn replies_follow_the_generation_and_company_items_get_their_prefix_back() {
     let mut s = State::default();
     s.space.begin(Some(3));
