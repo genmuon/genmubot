@@ -59,7 +59,7 @@ FunctionEnd
   ExecWait '"$PLUGINSDIR\preview-shortcut-id.exe" --check-idle "$INSTDIR\GenmubotRune.exe" "$INSTDIR\bin\genmubot.exe"' $R2
   ${If} ${Errors}
   ${OrIf} $R2 != 0
-    MessageBox MB_OK|MB_ICONSTOP "Close Genmubot from the tray, then run ${action} again." /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Genmubot has not fully stopped. Open it, stop the tasks and quit from the tray, then run ${action} again." /SD IDOK
     SetErrorLevel 5
     Abort
   ${EndIf}
@@ -77,7 +77,7 @@ Section "Install"
     ExecWait '"$PLUGINSDIR\preview-shortcut-id.exe" --wait-updater "$R1" "$INSTDIR\GenmubotRune.exe"' $R2
     ${If} ${Errors}
     ${OrIf} $R2 != 0
-      MessageBox MB_OK|MB_ICONSTOP "Close Genmubot from the tray, then run the installer again." /SD IDOK
+      MessageBox MB_OK|MB_ICONSTOP "Genmubot has not fully stopped. Open it, stop the tasks and quit from the tray, then run the installer again." /SD IDOK
       SetErrorLevel 5
       Abort
     ${EndIf}
@@ -144,7 +144,7 @@ Section "Install"
   ${If} $R4 == 1
     Delete "$INSTDIR\GenmubotRune.exe.new"
     Delete "$INSTDIR\bin\genmubot.exe.new"
-    MessageBox MB_OK|MB_ICONSTOP "Close Genmubot from the tray, then run the installer again." /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Genmubot has not fully stopped. Open it, stop the tasks and quit from the tray, then run the installer again." /SD IDOK
     SetErrorLevel 4
     Abort
   ${EndIf}
@@ -208,7 +208,7 @@ Section "Uninstall"
   Delete "$INSTDIR\GenmubotRune.exe"
   Delete "$INSTDIR\bin\genmubot.exe"
   ${If} ${Errors}
-    MessageBox MB_OK|MB_ICONSTOP "Close Genmubot from the tray, then run uninstall again." /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Genmubot has not fully stopped. Open it, stop the tasks and quit from the tray, then run uninstall again." /SD IDOK
     SetErrorLevel 4
     Abort
   ${EndIf}

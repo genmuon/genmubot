@@ -60,6 +60,7 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         #[cfg(test)]
         catalog_override: None,
         shutting_down: Default::default(),
+        outlived: Default::default(),
         storage_failed: Default::default(),
         workers_done: Default::default(),
         worker_handles: Default::default(),
@@ -348,6 +349,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     };
+    outlive::forget(&data);
     // Probe sandbox readiness (`bwrap` subprocess) on the blocking pool concurrently with DB init.
     let problem_task = (!desktop).then(|| tokio::task::spawn_blocking(|| setup::problem(true)));
     runner::clear_local_vault_runs(&data)?;
@@ -573,10 +575,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     let result = axum::serve(listener, http)
         .with_graceful_shutdown(async move {
             if desktop {
-                // The parent never writes here; closing the pipe (including a parent crash)
-                // wakes the read. Don't race Tokio's blocking stdin read against another signal.
-                use tokio::io::AsyncReadExt;
-                let _ = tokio::io::stdin().read(&mut [0]).await;
+                outlive::until_done(&shutdown, port()).await;
             } else {
                 shutdown_signal().await;
             }

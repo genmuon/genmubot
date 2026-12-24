@@ -689,7 +689,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         ),
                     ),
                 ),
-                Failure::Running => (t("请先在托盘里退出 Genmubot，再重试。", &[]), None),
+                Failure::Running => (
+                    t(
+                        "Genmubot 还没完全停下。请打开它，从托盘停止任务并退出，再重试。",
+                        &[],
+                    ),
+                    None,
+                ),
                 Failure::Data => (t("本设备上有部分数据没能删除，请再试一次。", &[]), None),
                 Failure::Other(code) if removing => {
                     (t("卸载失败（{0}）", &[&code.to_string()]), None)

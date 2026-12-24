@@ -1217,7 +1217,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             .children(usage::scan_status(s, k, compact))
             .children(usage::page_tabs(s, k, usage_sheet))
     } else {
-        header.child(title)
+        header.child(title.min_w(0.0).max_lines(1).truncate())
     };
     // A window with room past the narrow sheet can widen it; a phone's is the screen already.
     if page == "usage" && !mobile && width / crate::theme::zoom(s) - 40.0 > usage::SHEET + 40.0 {
@@ -1876,20 +1876,15 @@ fn new_bot(s: &State, k: &Kit) -> El {
         }),
         body,
         (!team && crate::capabilities::local_chat_import(s))
-            .then(|| {
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(super::local_chats::picker_toggle(s, k))
-            })
+            .then(|| super::local_chats::picker_toggle(s, k))
             .into_iter()
-            .chain([
-                ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
+            .chain([row()
+                .gap(6.0)
+                .child(ghost_action(k, "new-bot-cancel", "取消", locked, |s| {
                     s.edits.retain(|key, _| !key.starts_with("new-bot-"));
                     close(s);
-                }),
-                create,
-            ])
+                }))
+                .child(create)])
             .collect(),
         Some(close),
     )
@@ -1916,6 +1911,7 @@ pub(in crate::view) fn dialog_sheet(
         .gap(6.0)
         .center_y()
         .justify_end()
+        .flex_wrap()
         .fill(if close.is_some() {
             crate::theme::well_fill(k)
         } else {

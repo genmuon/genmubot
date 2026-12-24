@@ -1501,8 +1501,7 @@ fn limit_list_with(
                         .w_full()
                         .gap(12.0)
                         .center_y()
-                        .child(heading.grow(1.0))
-                        .child(reset)
+                        .child(crate::view::titled_or_under(heading, reset))
                         .child(figure),
                 )
                 .child(bar)
@@ -1578,12 +1577,17 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
         })
         .collect();
     let total: u64 = kinds.iter().map(|kind| kind.3).sum();
-    let mut summary = row().w_full().gap(12.0).justify_between().child(
-        text(size(total))
-            .key("usage-storage-total")
-            .font(tnum(font(k, 32.0, 600.0)))
-            .color(k.c.text_base),
-    );
+    let mut summary = row()
+        .w_full()
+        .gaps(0.0, 12.0)
+        .justify_between()
+        .flex_wrap()
+        .child(
+            text(size(total))
+                .key("usage-storage-total")
+                .font(tnum(font(k, 32.0, 600.0)))
+                .color(k.c.text_base),
+        );
     if let Some(free) = report["free"].as_u64() {
         summary = summary.child(
             text(t("磁盘还剩 {0}", &[&size(free)]))

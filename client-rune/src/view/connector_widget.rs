@@ -68,7 +68,7 @@ pub(crate) const TEAM_SETTINGS: &str = "/team/project-updates/settings";
 const TEAM_FEED: &str = "/team/project-updates";
 const CALENDAR: &str = "/connector-widgets/calendar";
 const NOTION: &str = "/connector-widgets/notion";
-const FRESH_PARAM: &str = "&fresh=true";
+const FRESH_PARAM: &str = "fresh=true";
 /// The whole of Notion's sidebar, as nothing is searched for.
 const NOTION_LIST: &str = "/connector-widgets/notion?q=";
 const LIMIT: usize = 8;
@@ -653,8 +653,11 @@ pub(super) fn read_missing(s: &mut State, wanted: Vec<String>) {
 /// A reply, or a failure kept as one: a widget's read is not retried until the owner asks.
 pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) {
     // Refresh and polling share the same in-flight entry and cache key.
-    let path = match path.strip_suffix(FRESH_PARAM) {
-        Some(base) if route(base).1.starts_with("/connector-widgets/notion?q=") => base.to_owned(),
+    let path = match path
+        .strip_suffix(FRESH_PARAM)
+        .and_then(|p| p.strip_suffix(['?', '&']))
+    {
+        Some(base) if remembered(base) => base.to_owned(),
         _ => path,
     };
     // Not asked for since the backend last changed: a late reply from before.
@@ -1139,6 +1142,21 @@ fn refresh(s: &mut State, kind: &str) {
     read(s);
 }
 
+/// Feeds the server answers from its memory unless a refresh asks past it.
+fn remembered(path: &str) -> bool {
+    let base = route(path).1;
+    base.starts_with("/connector-widgets/notion?q=")
+        || base == CALENDAR
+        || base
+            .strip_prefix(CALENDAR)
+            .is_some_and(|rest| rest.starts_with('?'))
+}
+
+fn past_memory(path: &str) -> String {
+    let join = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{join}{FRESH_PARAM}")
+}
+
 fn reload(s: &mut State, path: String) {
     if s.panel_cache
         .get(&path)
@@ -1147,8 +1165,8 @@ fn reload(s: &mut State, path: String) {
         s.panel_cache.remove(&path);
     }
     if s.ready && s.connector_widgets.reading.insert(path.clone()) {
-        let req = if route(&path).1.starts_with("/connector-widgets/notion?q=") {
-            format!("{path}{FRESH_PARAM}")
+        let req = if remembered(&path) {
+            past_memory(&path)
         } else {
             path
         };

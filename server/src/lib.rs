@@ -46,6 +46,7 @@ pub mod mcp;
 pub mod memory;
 pub mod node;
 pub mod oauth_html;
+pub mod outlive;
 #[allow(dead_code)]
 #[path = "../../shared/packed.rs"]
 pub mod packed;
@@ -248,6 +249,8 @@ pub struct App {
     #[cfg(test)]
     pub catalog_override: Option<Value>,
     pub shutting_down: Arc<AtomicBool>,
+    /// The desktop app that started this backend is gone (`outlive`).
+    pub outlived: Arc<AtomicBool>,
     pub storage_failed: Arc<AtomicBool>,
     pub workers_done: Arc<tokio::sync::Notify>,
     pub worker_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -358,6 +361,12 @@ impl App {
     pub fn accepting_work(&self) -> bool {
         self.hooks.policy().accepting_work(self)
             && self.hooks.execution().export_only_reason(self).is_none()
+    }
+    /// Whether work nobody asked for just now may start: a routine, new mail, a followed pull
+    /// request, a widget's own schedule. Once the app quit it waits for the next one, so the
+    /// backend ends with the work that was under way (`outlive`).
+    pub fn starting_work(&self) -> bool {
+        self.accepting_work() && (!self.outlived.load(Ordering::SeqCst) || self.sync.has_waiters())
     }
     pub fn admit_unqueued(&self) -> Result<(), ApiError> {
         self.hooks.policy().admit_unqueued(self)?;

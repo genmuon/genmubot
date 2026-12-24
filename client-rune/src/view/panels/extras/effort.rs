@@ -7,7 +7,6 @@ use crate::view::parts::{LevelTrack, Slider};
 use rune::{El, col, el, row, text};
 use rune_kit::Kit;
 
-const WIDTH: f32 = 272.0;
 const INSET: f32 = 12.0;
 
 /// The header and the composer chip both reflect the latest released
@@ -39,6 +38,7 @@ pub(super) fn control(
     bot: &Value,
     current: &Value,
     blocked: bool,
+    width: f32,
 ) -> Option<(El, f32)> {
     let levels = current["efforts"].as_array()?;
     if levels.len() < 2 {
@@ -141,7 +141,7 @@ pub(super) fn control(
         min: 0.0,
         max,
         step: 1.0,
-        width: WIDTH,
+        width,
         value_text: accessible,
         ticks: Some(1.0),
         disabled: blocked,
@@ -162,6 +162,6 @@ pub(super) fn control(
         .w_full()
         .gap(6.0)
         .child(el().w_full().h(1.0).fill(theme::separator(k)))
-        .child(col().w(WIDTH).mx(8.0).gap(2.0).child(heading).child(slider));
+        .child(col().w(width).mx(8.0).gap(2.0).child(heading).child(slider));
     Some((block, 61.0))
 }

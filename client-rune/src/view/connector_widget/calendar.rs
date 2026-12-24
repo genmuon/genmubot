@@ -1103,11 +1103,9 @@ mod tests {
         );
         // An event can span two weeks: the other one is read again once it is shown, not now.
         assert!(!s.panel_cache.contains_key(&next_week));
-        assert!(
-            s.actions
-                .iter()
-                .any(|a| matches!(a, Action::ReadPanel(p) if p == &this_week))
-        );
+        assert!(s.actions.iter().any(
+            |a| matches!(a, Action::ReadPanel(p) if p == &super::super::past_memory(&this_week))
+        ));
         assert!(
             !s.actions
                 .iter()

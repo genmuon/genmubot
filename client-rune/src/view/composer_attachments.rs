@@ -443,19 +443,22 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
             .filter(|f| f["mail"].is_object())
             .count();
     let room = super::island_dock::window_width(s) - 40.0;
-    let card_width = if super::island_dock::narrow(s) && count > 1 && room >= 276.0 {
+    let paired = super::island_dock::narrow(s) && count > 1 && room >= 276.0;
+    let card_width = if paired {
         ((room - 6.) / 2.).floor().min(300.)
     } else {
         300.0
     };
     if let Some(quote) = sources {
         if let Some(card) = &quote.card {
-            list =
-                list.child(source_card::widget_card(s, quote, card, true, 0, k).max_w(card_width));
+            list = list.child(
+                source_card::widget_card(s, quote, card, true, paired, 0, k).max_w(card_width),
+            );
         }
         for (i, source) in quote.sources.iter().enumerate() {
             list = list.child(
-                source_card::widget_card(s, quote, &source.card, true, i + 1, k).max_w(card_width),
+                source_card::widget_card(s, quote, &source.card, true, paired, i + 1, k)
+                    .max_w(card_width),
             );
         }
     }

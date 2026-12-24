@@ -793,7 +793,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     ]
 }
 
-fn tasks_running(s: &State) -> bool {
+pub(crate) fn tasks_running(s: &State) -> bool {
     s.running
         || s.bots.iter().any(|bot| {
             bot["can_change_provider"] == false || bot["queued_count"].as_u64().unwrap_or(0) > 0

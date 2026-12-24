@@ -38,66 +38,6 @@
   font-size: 0.9em;
 }
 
-.ui-filecard {
-  display: flex;
-  flex-direction: column;
-  width: 248px;
-  max-width: 100%;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: var(--ui-radius-md);
-  color: inherit;
-  background: var(--gm-well-fill);
-  box-shadow: var(--gm-well);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.ui-filecard-peek {
-  display: block;
-  height: 140px;
-  overflow: hidden;
-  pointer-events: none;
-  -webkit-mask-image: linear-gradient(#000 70%, transparent);
-  mask-image: linear-gradient(#000 70%, transparent);
-}
-/* The whole page at the width of the card, so it reads as the document and not as a crop of it. */
-.ui-filecard-peek > * {
-  zoom: 0.62;
-}
-.ui-filecard-peek > .ui-filepaper {
-  zoom: 1;
-  box-shadow: none;
-}
-.ui-filecard-peek .ui-filepaper .ui-markdown {
-  zoom: 0.62;
-}
-.ui-filecard-peek > .ui-markdown {
-  padding: 12px 16px;
-}
-.ui-filecard-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 10px;
-  font-size: var(--gm-font-size-caption);
-}
-.ui-filecard-name > span {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ui-filecard-name small {
-  flex: none;
-  color: var(--ui-ink-3);
-}
-.ui-filecard-name > svg {
-  flex: none;
-}
 .ui-filepaper {
   position: relative;
   width: 100%;
@@ -117,14 +57,6 @@
 .ui-filepaper .ui-markdown {
   padding: 20px 24px;
 }
-.ui-filepaper[data-label]::after {
-  position: absolute;
-  right: 10px;
-  bottom: 6px;
-  color: var(--ui-ink-3);
-  content: attr(data-label);
-  font-size: var(--gm-font-size-caption);
-}
 .ui-file-image,
 .ui-markdown img {
   display: block;
@@ -132,43 +64,35 @@
   border-radius: var(--ui-radius-sm);
 }
 .ui-file-image {
-  max-height: calc(72dvh / var(--gm-ui-zoom, 1));
+  max-height: calc(100dvh - 48px);
   margin: 0 auto;
 }
-.ui-dialog audio,
-.ui-dialog video {
-  display: block;
-  width: 100%;
+.ui-file-image[data-ground] {
+  min-width: 160px;
+  padding: 24px;
 }
-.ui-dropveil {
-  position: absolute;
-  z-index: var(--ui-z-panel);
-  inset: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px dashed var(--ui-accent);
-  border-radius: var(--ui-radius-lg);
-  background: color-mix(in srgb, var(--ui-accent) 10%, transparent);
-  pointer-events: none;
-  transition: opacity var(--ui-motion-fast) var(--gm-ease-ios-out);
-  @starting-style {
-    opacity: 0;
-  }
+.ui-file-image[data-ground="light"] {
+  background: #fff;
 }
-.ui-dropveil span {
-  padding: 8px 14px;
-  border-radius: var(--ui-radius-md);
-  background: var(--gm-raised-fill);
-  box-shadow: var(--ui-raise);
-  font-size: var(--gm-font-size-control);
-  transition: scale var(--ui-motion-control) var(--gm-ease-ios-spring);
-  @starting-style {
-    scale: 0.8;
-  }
+.ui-file-image[data-ground="dark"] {
+  background: #17171c;
+}
+/* One thing to look at or play sits in the middle of the window. */
+body:is([data-doc-kind="image"], [data-doc-kind="picture"], [data-doc-kind="audio"], [data-doc-kind="video"]) #document {
+  display: grid;
+  min-height: calc(100dvh - 48px);
+  place-items: center;
+}
+#document > audio {
+  width: min(480px, 100%);
+}
+#document > video {
+  max-width: 100%;
+  max-height: calc(100dvh - 48px);
+  border-radius: var(--ui-radius-sm);
 }
 
-/* One raised slab. Each row can carry its share of the total as a faint bar behind the text. */
+/* One raised slab. */
 .ui-tablewrap {
   overflow-x: auto;
   border-radius: var(--ui-radius-md);
@@ -208,232 +132,147 @@
 }
 .ui-table tbody tr {
   border-top: 1px solid var(--gm-separator);
-  background-image: linear-gradient(
-    90deg,
-    color-mix(in oklab, var(--mark, var(--ui-accent)) 13%, transparent) var(--share, 0%),
-    transparent 0
-  );
-  transition: background-color var(--ui-motion-fast) var(--gm-ease-ios-out);
 }
 .ui-table tbody tr:hover {
   background-color: var(--gm-tint);
 }
-.ui-table-mark {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  margin-right: 6px;
-  border-radius: var(--ui-radius-xs);
-  background: var(--mark);
-  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.4);
-  vertical-align: 1px;
-}
-.ui-table tfoot :is(th, td) {
-  border-top: 1px solid var(--gm-separator);
-  background: var(--gm-well-fill);
-  font-weight: 500;
-}
-.ui-bubble .ui-tablewrap {
-  background: var(--gm-well-fill);
-  box-shadow: var(--gm-well);
-}
-
 .ui-code {
   overflow: hidden;
   border-radius: var(--ui-radius-md);
   background: var(--gm-raised-fill);
   box-shadow: var(--ui-raise);
 }
-.ui-code-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 24px;
-  padding: 0 2px 0 10px;
-  border-bottom: 1px solid var(--gm-separator);
-  color: var(--ui-ink-3);
-  background: var(--gm-well-fill);
-  font-size: var(--gm-font-size-caption);
-}
 .ui-code pre {
   margin: 0;
-  padding: 8px 10px;
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--ui-font-mono);
   font-size: var(--gm-font-size-caption);
   line-height: 1.6;
 }
-.ui-code[data-wrap] pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+/* Thin and quiet: a system set to always show scroll bars would draw a white strip here. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+  background: transparent;
 }
-/* Already on a raised surface, so it sinks instead of stacking a second bump. */
-:is(.ui-card, .ui-bubble) .ui-code {
-  background: var(--gm-well-fill);
-  box-shadow: var(--gm-well);
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--ui-radius-pill);
+  background: color-mix(in srgb, var(--ui-ink-3) 45%, transparent) content-box;
 }
-.ui-code-bar .ui-btn {
-  --button-height: 20px;
-  --button-padding: 6px;
-  --button-font: var(--gm-font-size-caption);
-  gap: 4px;
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ui-ink-3);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+[hidden] {
+  display: none !important;
 }
 
-/* =========================================================================
-   Enhanced Full-Document Reader Chrome (never active in peek mode)
-   ========================================================================= */
+/* The foot leaves room for the keys floating over it. */
 body[data-enhanced="1"] {
-  padding: 12px 24px 36px;
+  padding: 16px 24px 64px;
+}
+body:is([data-doc-kind="image"], [data-doc-kind="picture"], [data-doc-kind="audio"], [data-doc-kind="video"]) {
+  padding: 24px;
 }
 
-.ui-doc-toolbar {
-  position: sticky;
-  top: 8px;
+.ui-doc-tools {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
   z-index: 30;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 auto 16px;
-  padding: 4px 8px;
-  border: 1px solid var(--ui-glass-border, var(--gm-separator));
+  gap: 2px;
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  border: 1px solid var(--ui-glass-border);
   border-radius: var(--ui-radius-lg);
-  background: var(--ui-glass, var(--gm-raised-fill));
-  box-shadow: var(--ui-glass-shadow, var(--ui-raise));
+  background: var(--ui-glass);
+  box-shadow: var(--ui-glass-shadow);
   -webkit-backdrop-filter: blur(18px) saturate(1.45);
   backdrop-filter: blur(18px) saturate(1.45);
   font-size: var(--gm-font-size-caption);
-}
-
-.ui-doc-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.ui-doc-sep {
-  display: inline-block;
-  width: 1px;
-  height: 16px;
-  margin: 0 2px;
-  background: var(--gm-separator);
-}
-
-.ui-doc-meta {
-  padding: 0 6px;
-  color: var(--ui-ink-2);
-  font-size: var(--gm-font-size-caption);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  transform: translateX(-50%);
 }
 
 .ui-doc-btn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  width: 28px;
   height: 28px;
-  min-width: 28px;
-  padding: 0 8px;
-  border: 1px solid transparent;
+  padding: 0;
   border-radius: var(--ui-radius-md);
   background: transparent;
-  color: var(--ui-ink);
+  color: var(--ui-ink-2);
   font-size: var(--gm-font-size-caption);
-  font-weight: 500;
   line-height: 1;
-  white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
-
-.ui-doc-btn:hover:not(:disabled) {
+.ui-doc-btn:hover:not(:disabled),
+.ui-doc-btn[aria-expanded="true"] {
   background: var(--gm-well-fill);
+  color: var(--ui-ink);
 }
-
-.ui-doc-btn:active:not(:disabled) {
-  opacity: 0.85;
-}
-
 .ui-doc-btn:disabled {
-  opacity: 0.36;
+  opacity: 0.4;
   cursor: default;
 }
-
-.ui-doc-btn.is-active {
-  background: color-mix(in srgb, var(--ui-accent-ink) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ui-accent-ink) 35%, transparent);
-  color: var(--ui-accent-ink);
+.ui-doc-btn.ui-doc-zoom {
+  width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+/* Already the width of the window: a reading, not a key. */
+.ui-doc-btn.ui-doc-zoom:disabled {
+  opacity: 1;
 }
 
-.ui-doc-btn-trailing {
-  flex-direction: row-reverse;
+.ui-doc-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  color: var(--ui-ink-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-
-.ui-doc-icon-btn {
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  padding: 0;
-  border-radius: var(--ui-radius-sm);
-}
-
-.ui-doc-font-btn {
-  min-width: 28px;
-  padding: 0 6px;
-  font-weight: 600;
-}
-
 .ui-doc-page-input {
-  width: 42px;
   height: 24px;
-  padding: 0 5px;
-  border: 1px solid var(--gm-separator);
+  padding: 0 4px;
+  border: 0;
   border-radius: var(--ui-radius-sm);
   background: var(--gm-well-fill);
+  box-sizing: content-box;
   color: var(--ui-ink);
   font: inherit;
   font-variant-numeric: tabular-nums;
   text-align: center;
   outline: none;
 }
-
 .ui-doc-page-input:focus {
-  border-color: var(--ui-accent-ink);
+  box-shadow: 0 0 0 1px var(--ui-accent-ink);
 }
 
-.ui-doc-page-total,
-.ui-doc-zoom-value {
-  min-width: 38px;
-  color: var(--ui-ink-2);
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-  white-space: nowrap;
-}
-
-.ui-doc-search {
-  display: inline-flex;
+.ui-doc-search-field {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 2px 0 8px;
-  border: 1px solid var(--gm-separator);
-  border-radius: var(--ui-radius-md);
-  background: var(--gm-well-fill);
+  gap: 2px;
+  padding-left: 8px;
   color: var(--ui-ink-3);
 }
-
-.ui-doc-search:focus-within {
-  border-color: var(--ui-accent-ink);
-  color: var(--ui-ink-2);
+.ui-doc-search-field > svg {
+  flex: none;
+  margin-right: 4px;
 }
-
 .ui-doc-search-input {
-  width: 132px;
-  min-width: 72px;
-  height: 24px;
+  flex: 0 1 150px;
+  width: 150px;
+  min-width: 60px;
+  height: 28px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -441,27 +280,23 @@ body[data-enhanced="1"] {
   font: inherit;
   outline: none;
 }
-
 .ui-doc-search-input::placeholder {
   color: var(--ui-ink-3);
 }
-
 .ui-doc-search-count {
   padding: 0 4px;
   color: var(--ui-ink-2);
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-
 .ui-doc-search-count.is-empty {
-  color: var(--ui-error, #c62828);
+  color: var(--ui-error);
 }
 
 .ui-doc-toast {
   position: fixed;
   left: 50%;
-  bottom: 20px;
+  bottom: 62px;
   z-index: 60;
   padding: 6px 14px;
   border: 1px solid var(--ui-glass-border, var(--gm-separator));
@@ -531,7 +366,7 @@ mark.ui-find-hit.is-active {
   border-radius: var(--ui-radius-sm);
   background: #ffffff;
   box-shadow: var(--ui-paper-shadow, var(--ui-raise));
-  scroll-margin-top: 56px;
+  scroll-margin-top: 16px;
 }
 
 .ui-pdf-page.is-loading {
@@ -563,10 +398,6 @@ mark.ui-find-hit.is-active {
 .ui-pdf-status {
   margin: 24px auto;
   text-align: center;
-}
-
-.ui-pdf-rendering[hidden] {
-  display: none;
 }
 
 .ui-pdf-textlayer {
@@ -639,32 +470,36 @@ mark.ui-find-hit.is-active {
   outline: 1.5px solid rgba(234, 88, 12, 0.85);
 }
 
-.ui-pdf-badge {
-  position: absolute;
-  right: 10px;
-  bottom: 8px;
-  z-index: 2;
-  padding: 2px 7px;
-  border-radius: var(--ui-radius-pill);
-  background: rgba(24, 24, 30, 0.62);
-  color: #f4f4f8;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.4;
-  pointer-events: none;
-  user-select: none;
-  opacity: 0.78;
-}
-
 /* =========================================================================
    2. Spreadsheet Upgrade
    ========================================================================= */
-.ui-sheet-toolbar {
-  width: 100%;
-  justify-content: space-between;
-  margin-bottom: 10px;
+/* The table is the window: it alone scrolls, both ways, under its own headings. */
+body[data-doc-kind="sheet"] {
+  padding: 16px 16px 0;
 }
-
+.ui-sheet-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 16px);
+}
+.ui-sheet-shell > div:last-child {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.ui-sheet-shell .ui-note {
+  margin: 8px 0 0;
+}
+.ui-sheet-shell > .ui-tabs {
+  flex: none;
+}
+/* Clear of the filter's key at the foot. */
+.ui-sheet-shell > div:last-child::after {
+  flex: none;
+  height: 60px;
+  content: "";
+}
 body[data-doc-kind="sheet"] .ui-tabs {
   gap: 6px;
   padding: 2px 0 8px;
@@ -680,7 +515,8 @@ body[data-doc-kind="sheet"] .ui-tabs button {
 }
 
 .ui-sheet-wrap {
-  max-height: calc(100vh - 116px);
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
   border: 1px solid var(--gm-separator);
   border-radius: var(--ui-radius-md);
@@ -775,19 +611,14 @@ body[data-doc-kind="sheet"] .ui-tabs button {
   margin: 0 auto;
 }
 
-.ui-prose-toolbar {
-  width: 100%;
-  justify-content: space-between;
-}
-
 .ui-doc-toc-wrap {
   position: relative;
 }
 
 .ui-doc-toc-menu {
   position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
+  bottom: calc(100% + 10px);
+  left: -4px;
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -806,6 +637,7 @@ body[data-doc-kind="sheet"] .ui-tabs button {
 }
 
 .ui-doc-toc-item {
+  flex: none;
   width: 100%;
   padding: 6px 10px;
   border-radius: var(--ui-radius-md);
@@ -844,7 +676,6 @@ body[data-doc-kind="sheet"] .ui-tabs button {
 }
 
 .ui-doc-prose .ui-markdown {
-  font-size: calc(1em * var(--prose-scale, 1));
   line-height: 1.75;
 }
 
@@ -852,7 +683,7 @@ body[data-doc-kind="sheet"] .ui-tabs button {
 .ui-doc-prose .ui-markdown h2,
 .ui-doc-prose .ui-markdown h3,
 .ui-doc-prose .ui-markdown h4 {
-  scroll-margin-top: 64px;
+  scroll-margin-top: 16px;
   letter-spacing: -0.01em;
 }
 
@@ -886,6 +717,9 @@ body[data-doc-kind="sheet"] .ui-tabs button {
   line-height: 1.4;
 }
 
+.ui-doc-prose .ui-markdown > :is(:first-child, section:first-child > :first-child) {
+  margin-top: 0;
+}
 .ui-doc-prose .ui-markdown :where(p, ul, ol, blockquote, .ui-code, .ui-tablewrap) {
   margin: 0 0 0.9em;
 }
@@ -917,122 +751,151 @@ body[data-doc-kind="sheet"] .ui-tabs button {
   box-shadow: var(--ui-raise);
 }
 
-.ui-doc-prose .ui-markdown table {
-  border-collapse: collapse;
-}
-
 .ui-doc-prose .ui-markdown table :is(th, td) {
   padding: 7px 11px;
   border: 1px solid var(--gm-separator);
+}
+/* The wrapper draws the outer edge. */
+.ui-doc-prose .ui-markdown .ui-tablewrap {
+  border: 1px solid var(--gm-separator);
+}
+.ui-doc-prose .ui-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  border-style: hidden;
+}
+.ui-doc-prose .ui-markdown td > :last-child {
+  margin-bottom: 0;
+}
+.ui-doc-prose .ui-markdown pre {
+  margin: 0 0 0.9em;
+  padding: 10px 14px;
+  border-radius: var(--ui-radius-md);
+  background: var(--gm-well-fill);
+  font: 0.88em/1.6 var(--ui-font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ui-doc-prose .ui-markdown pre:is(.ui-cell-output, .ui-cell-error) {
+  padding-block: 0;
+  background: transparent;
+}
+.ui-doc-prose .ui-markdown pre.ui-cell-error {
+  color: var(--ui-error);
+}
+.ui-numbered {
+  display: flex;
+  gap: 0.5em;
+}
+.ui-numbered > .ui-number {
+  flex: none;
+  min-width: 1.4em;
+}
+.ui-archive td:last-child {
+  color: var(--ui-ink-3);
+  text-align: right !important;
+  white-space: nowrap !important;
 }
 
 /* =========================================================================
    4. Slides (.pptx) 16:9 Presentation Deck
    ========================================================================= */
-.ui-slides-shell {
-  width: 100%;
-}
-
-.ui-slides-toolbar {
-  gap: 8px;
-}
-
-.ui-slides-counter {
-  min-width: 56px;
-  text-align: center;
-  font-weight: 600;
-}
-
-.ui-slides-deck {
+.ui-slides {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 20px;
+  gap: 16px;
 }
-
-.ui-slide-card {
+.ui-slides > * {
+  width: min(100%, 1080px);
+  margin: 0;
+  scroll-margin: 16px;
+}
+/* The deck says its own colours, on a light ground as on a dark one. */
+.ui-slide {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--ui-radius-sm);
+  box-shadow: var(--ui-paper-shadow);
+  color: #000;
+  container-type: inline-size;
+}
+.ui-slide-box {
+  position: absolute;
+}
+.ui-slide-box > :is(img, svg) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+/* A picture cut to its shape. */
+.ui-slide-box:has(> img) {
+  overflow: hidden;
+}
+.ui-slide-text {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.ui-slide-text > :is(p, h2) {
+  position: relative;
+  margin: 0;
+  font-weight: 400;
+  white-space: pre-wrap;
+}
+.ui-slide-text a {
+  color: inherit;
+}
+.ui-slide-bullet {
+  position: absolute;
+}
+/* A table taller than its frame scrolls inside it. */
+.ui-slide .ui-tablewrap {
+  max-height: 100%;
+  overflow: auto;
+  border-radius: 0;
+  background: #fff;
+}
+.ui-slide .ui-table {
+  font-size: inherit;
+}
+.ui-slide .ui-note {
+  color: inherit;
+}
+.ui-slide .ui-table td {
+  height: auto;
+  line-height: 1.2;
+  padding: 0.4em 0.6em;
+}
+.ui-slide-plain {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  width: 100%;
-  max-width: 880px;
   aspect-ratio: 16 / 9;
-  margin-top: 0 !important;
-  border: 1px solid var(--gm-separator);
-  border-radius: var(--ui-radius-lg);
-  background: var(--gm-raised-fill);
-  box-shadow: var(--ui-paper-shadow, var(--ui-raise));
-  scroll-margin-top: 64px;
+  /* As tall as its words when they need more. */
+  overflow: visible;
 }
-
-.ui-slide-card .ui-markdown {
-  max-height: 100%;
-  overflow-y: auto;
-  padding: 36px 46px 40px;
+.ui-slides > .ui-slide-plain {
+  margin: 0;
 }
-
-.ui-slide-card .ui-markdown h1 {
+.ui-slide-plain .ui-markdown {
+  padding: 36px 46px;
+  font-size: clamp(14px, 2.2vw, 22px);
+}
+.ui-slide-plain .ui-markdown h2 {
+  margin-top: 0;
   font-size: 1.6em;
-  font-weight: 700;
-}
-
-.ui-slide-card .ui-markdown h2 {
-  font-size: 1.3em;
-  font-weight: 650;
-}
-
-.ui-slide-card[data-label]::after {
-  right: 14px;
-  bottom: 10px;
-  padding: 2px 8px;
-  border-radius: var(--ui-radius-pill);
-  background: var(--gm-well-fill);
-  color: var(--ui-ink-2);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 /* =========================================================================
    5. Code & Plain Text Upgrade
    ========================================================================= */
-.ui-code-enhanced {
-  overflow: visible;
-  border: 1px solid var(--gm-separator);
-  border-radius: var(--ui-radius-lg);
-}
-
-.ui-code-bar-sticky {
-  position: sticky;
-  top: 8px;
-  z-index: 25;
-  flex-wrap: wrap;
-  min-height: 36px;
-  padding: 5px 10px;
-  border-radius: var(--ui-radius-lg) var(--ui-radius-lg) 0 0;
-  border-bottom: 1px solid var(--gm-separator);
-  background: var(--ui-glass, var(--gm-well-fill));
-  -webkit-backdrop-filter: blur(16px) saturate(1.4);
-  backdrop-filter: blur(16px) saturate(1.4);
-}
-
-.ui-code-ext {
-  padding: 2px 7px;
-  border-radius: var(--ui-radius-sm);
-  background: var(--gm-well-fill);
-  color: var(--ui-ink);
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-
-.ui-code-controls {
-  flex-wrap: wrap;
-}
-
 .ui-code-enhanced pre {
   padding: 12px 14px;
-  border-radius: 0 0 var(--ui-radius-lg) var(--ui-radius-lg);
   font-size: 12.5px;
   line-height: 1.65;
   tab-size: 4;
@@ -1069,28 +932,14 @@ body[data-doc-kind="sheet"] .ui-tabs button {
   opacity: 0.72;
 }
 
-.ui-code-enhanced[data-lines="false"] .ui-code-line {
-  padding-left: 0;
-}
-
-.ui-code-enhanced[data-lines="false"] .ui-code-line::before {
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .ui-pdf-page.is-loading {
     animation: none;
     background: var(--ui-shimmer-base, #f6f7fa);
   }
 
-  .ui-dropveil,
-  .ui-dropveil span,
-  .ui-table tbody tr,
-  .ui-doc-btn,
   .ui-doc-toast,
   .ui-table.ui-sheet-table tbody td {
     transition: none;
   }
 }
-
-
