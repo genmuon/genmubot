@@ -63,6 +63,23 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     titles::init(c)?;
     Ok(())
 }
+/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
+/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
+fn deltas(one: bool) -> String {
+    let runs = if one {
+        "SELECT id FROM tasks WHERE id=?1 AND status='completed'"
+    } else {
+        "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
+    };
+    format!(
+        "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
+             SELECT task_id, max(id) AS last FROM events INDEXED BY events_task_cursor
+             WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
+         ) f ON f.task_id=e.task_id
+         WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
+         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
+    )
+}
 /// A completed run's reply is in its final messages, so the deltas that streamed it are only
 /// weight: thousands of rows per run for every later page load. A stopped run and the
 /// attempts before a fallback keep them, because they may contain the only copy of that
@@ -70,26 +87,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
 /// its own events; without one, the last week's runs, for a trim that failed or never came
 /// (the server stopped right after a run) — never all of history again at every start.
 pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
-    // A single finished run must not search the output of every other task.
-    // The weekly sweep can cover most of the database, so leave its plan to SQLite.
-    let (runs, by_task) = match task {
-        Some(_) => (
-            "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
-            "INDEXED BY events_task_cursor",
-        ),
-        None => (
-            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-            "",
-        ),
-    };
-    let deltas = format!(
-        "SELECT e.id FROM events e {by_task} LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events {by_task}
-             WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
-         ) f ON f.task_id=e.task_id
-         WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
-         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
-    );
+    let deltas = deltas(task.is_some());
     let task = || rusqlite::params_from_iter(task);
     let tx = c.unchecked_transaction()?;
     tx.prepare_cached(&format!(

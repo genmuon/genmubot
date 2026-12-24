@@ -2443,6 +2443,20 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     assert_eq!((events("now"), events("other")), (0, 1));
     drop_deltas(&c, None).unwrap();
     assert_eq!((events("other"), events("old")), (0, 1));
+    // It costs by last week's runs, not by everything ever saved.
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::deltas(false)))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=?)")
+            && !plan.contains("events_kind_created"),
+        "{plan}"
+    );
 }
 #[test]
 fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
