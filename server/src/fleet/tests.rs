@@ -432,6 +432,43 @@ fn an_idle_child_does_not_hold_the_parent_and_its_report_waits_for_the_answer() 
         .unwrap();
     assert!(ready(&report));
 }
+#[tokio::test]
+async fn an_unreadable_turn_fails_alone_and_only_an_unwritable_database_pauses_work() {
+    let a = crew();
+    let queued = |to: &str| -> String {
+        let (bot, _) = ask(&a, &mut a.db(), "a", "t", to, "Do your part").unwrap();
+        a.db()
+            .query_row("SELECT id FROM tasks WHERE bot_id=?1", [bot], |r| r.get(0))
+            .unwrap()
+    };
+    let (bob, carol, dave) = (queued("Bob"), queued("Carol"), queued("Dave"));
+    let claim = |task: &str, bot: &str| {
+        let mut meta = crate::load_worker_task_meta(&a, task, bot);
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        crate::claim_and_plan_turn(&a, task, bot, &mut meta, &rx).is_some()
+    };
+    a.db()
+        .execute_batch("CREATE TABLE kept AS SELECT * FROM task_access; DELETE FROM task_access;")
+        .unwrap();
+    assert!(!claim(&bob, "b"));
+    assert_eq!(status(&a, &bob), "failed");
+    assert!(!a.storage_failed.load(Ordering::SeqCst));
+    assert_eq!(reports(&a, "a").len(), 1, "the Bot that asked hears of it");
+
+    a.db()
+        .execute_batch("INSERT INTO task_access SELECT * FROM kept;")
+        .unwrap();
+    assert!(claim(&carol, "c"));
+    assert_eq!(status(&a, &carol), "running");
+
+    a.db()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'disk full'); END;",
+        )
+        .unwrap();
+    assert!(!claim(&dave, "d"));
+    assert!(a.storage_failed.load(Ordering::SeqCst));
+}
 #[test]
 fn a_report_and_task_completion_commit_together() {
     let a = crate::solo_app();

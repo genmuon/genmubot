@@ -1819,6 +1819,28 @@ pub(crate) struct ClaimedTurn {
     pub(crate) language: &'static str,
 }
 
+const UNREADABLE_TURN: &str = "数据库操作失败";
+
+/// Fails a turn that could not be prepared: one unreadable row must not stop every Bot, again at
+/// each start. Work pauses only when the failure itself cannot be saved.
+fn refuse_turn(
+    a: &App,
+    c: std::sync::MutexGuard<'_, Connection>,
+    id: &str,
+    why: &str,
+    error: &rusqlite::Error,
+) {
+    eprintln!("Could not start turn {id}: {error}");
+    let saved = finish_task_with_fallback(a, &c, id, Err(why.into()), false);
+    drop(c);
+    match saved {
+        // The Bot that handed out this work gets the failure as its report.
+        Ok(Some((_, Some(bot)))) => bot_workbench::drain(a, &bot),
+        Ok(_) => {}
+        Err(error) => pause_for_storage_failure(a, &error),
+    }
+}
+
 pub(crate) fn claim_and_plan_turn(
     a: &App,
     id: &str,
@@ -1852,13 +1874,9 @@ pub(crate) fn claim_and_plan_turn(
     // A removed room member can be stopped by brief while its turn is still queued.
     let room = match rooms::brief(a, &c, id) {
         Ok(room) => room,
-        Err(_) => {
+        Err(error) => {
             // Never run the generic prompt if its room context is unavailable.
-            let saved = finish_task(a, &c, id, Err("Could not prepare room context".into()));
-            drop(c);
-            if let Err(error) = saved {
-                pause_for_storage_failure(a, &error);
-            }
+            refuse_turn(a, c, id, "Could not prepare room context", &error);
             return None;
         }
     };
@@ -1877,8 +1895,7 @@ pub(crate) fn claim_and_plan_turn(
     ) {
         Ok(scope) => scope,
         Err(error) => {
-            drop(c);
-            pause_for_storage_failure(a, &error);
+            refuse_turn(a, c, id, UNREADABLE_TURN, &error);
             return None;
         }
     };
@@ -1931,8 +1948,7 @@ pub(crate) fn claim_and_plan_turn(
     let generation = task_context::generation(&c, bot)
         .and_then(|generation| task_context::select_queued_generation(&c, id, generation));
     if let Err(error) = generation {
-        drop(c);
-        pause_for_storage_failure(a, &error);
+        refuse_turn(a, c, id, UNREADABLE_TURN, &error);
         return None;
     }
     let execution = shared.then(|| {
@@ -1976,8 +1992,7 @@ pub(crate) fn claim_and_plan_turn(
                 choice.model = None;
             }
             Err(error) => {
-                drop(c);
-                pause_for_storage_failure(a, &error);
+                refuse_turn(a, c, id, UNREADABLE_TURN, &error);
                 return None;
             }
         }
@@ -2110,8 +2125,7 @@ pub(crate) fn claim_and_plan_turn(
     let (plan, mut prompt) = match saved {
         Ok(started) => started,
         Err(error) => {
-            drop(c);
-            pause_for_storage_failure(a, &error);
+            refuse_turn(a, c, id, UNREADABLE_TURN, &error);
             return None;
         }
     };
@@ -3097,7 +3111,7 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     if meta.provider == "gemini" {
         tokio::select! {
             result = providers::prepare_gemini(a, bot, id) => if let Err(error) = result {
-                pause_for_storage_failure(a, &error);
+                refuse_turn(a, a.db(), id, UNREADABLE_TURN, &error);
                 return;
             },
             _ = stop_rx.changed() => return,
