@@ -1254,6 +1254,93 @@ where
         }
     }
 }
+/// The target of a Markdown link right after its label's `]`, and the bytes it takes. A bare
+/// target holds blanks only where `blanks` says so.
+fn link_target(after_bracket: &str, blanks: bool) -> Option<(&str, usize)> {
+    let inner = after_bracket.strip_prefix('(')?;
+    let trimmed = inner.trim_start_matches([' ', '\t']);
+    let lead_ws = inner.len() - trimmed.len();
+    if let Some(after_lt) = trimmed.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        if after_lt[..gt].contains(['\r', '\n']) {
+            return None;
+        }
+        let target = &after_lt[..gt];
+        let rest = after_lt[gt + 1..].trim_start_matches([' ', '\t']);
+        if !rest.starts_with(')') {
+            return None;
+        }
+        let mid_ws = after_lt[gt + 1..].len() - rest.len();
+        return Some((target, 1 + lead_ws + 1 + gt + 1 + mid_ws + 1));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\r' | b'\n' => return None,
+            b' ' | b'\t' if !blanks => return None,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((
+                        trimmed[..i].trim_end_matches([' ', '\t']),
+                        1 + lead_ws + i + 1,
+                    ));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+/// Where a link's label that begins at `from` closes, on the same line.
+fn label_end(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    let mut bracket_depth = 1usize;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\r' | b'\n' => return None,
+            b'\\' => j += 2,
+            b'`' => {
+                let ticks = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                j += ticks;
+                while j < bytes.len() {
+                    if matches!(bytes[j], b'\r' | b'\n') {
+                        return None;
+                    }
+                    let run = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                    if run == ticks {
+                        j += ticks;
+                        break;
+                    }
+                    j += run.max(1);
+                }
+            }
+            b'[' => {
+                bracket_depth += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some(j);
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Parts of at most `limit` UTF-16 units, the way the chats count.
 pub fn split(text: &str, limit: usize) -> Vec<String> {
     let mut parts = Vec::new();

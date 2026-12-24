@@ -245,46 +245,6 @@ impl ExternalChannel for Slack {
         !newer(id, seen)
     }
 }
-fn parse_slack_link(after_bracket: &str) -> Option<(&str, usize)> {
-    let inner = after_bracket.strip_prefix('(')?;
-    let trimmed = inner.trim_start_matches([' ', '\t']);
-    let lead_ws = inner.len() - trimmed.len();
-    if let Some(after_lt) = trimmed.strip_prefix('<') {
-        let gt = after_lt.find('>')?;
-        if after_lt[..gt].contains(['\r', '\n']) {
-            return None;
-        }
-        let target = &after_lt[..gt];
-        let rest = after_lt[gt + 1..].trim_start_matches([' ', '\t']);
-        if !rest.starts_with(')') {
-            return None;
-        }
-        let mid_ws = after_lt[gt + 1..].len() - rest.len();
-        return Some((target, 1 + lead_ws + 1 + gt + 1 + mid_ws + 1));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    let mut depth = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'\r' | b'\n' | b' ' | b'\t' => return None,
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&trimmed[..i], 1 + lead_ws + i + 1));
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
 
 fn escape_slack_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
@@ -387,45 +347,8 @@ fn mrkdwn_inline(text: &str) -> String {
         let is_bang_link = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
         if bytes[i] == b'[' || is_bang_link {
             let open = i + usize::from(is_bang_link);
-            let mut j = open + 1;
-            let mut bracket_depth = 1usize;
-            let mut close_bracket = None;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'\r' | b'\n' => break,
-                    b'\\' => j += 2,
-                    b'`' => {
-                        let ticks = bytes[j..].iter().take_while(|b| **b == b'`').count();
-                        j += ticks;
-                        while j < bytes.len() {
-                            if matches!(bytes[j], b'\r' | b'\n') {
-                                break;
-                            }
-                            let run = bytes[j..].iter().take_while(|b| **b == b'`').count();
-                            if run == ticks {
-                                j += ticks;
-                                break;
-                            }
-                            j += run.max(1);
-                        }
-                    }
-                    b'[' => {
-                        bracket_depth += 1;
-                        j += 1;
-                    }
-                    b']' => {
-                        bracket_depth -= 1;
-                        if bracket_depth == 0 {
-                            close_bracket = Some(j);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    _ => j += 1,
-                }
-            }
-            if let Some(end_bracket) = close_bracket {
-                if let Some((target, consumed)) = parse_slack_link(&text[end_bracket + 1..]) {
+            if let Some(end_bracket) = label_end(text, open + 1) {
+                if let Some((target, consumed)) = link_target(&text[end_bracket + 1..], false) {
                     let target = target.trim();
                     let lower = target.to_ascii_lowercase();
                     if lower.starts_with("http://") || lower.starts_with("https://") {

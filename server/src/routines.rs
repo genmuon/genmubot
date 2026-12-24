@@ -386,8 +386,30 @@ pub struct CreateRoutine {
     now: bool,
 }
 
-fn non_empty(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
+enum Trigger<'a> {
+    /// A cron rule or `ONCE`, and when it is next due.
+    At(&'a str, i64),
+    Watch(&'a str),
+}
+/// What sets a routine off, of its rule, single time and watched path; `several` refuses more
+/// than one.
+fn trigger<'a>(
+    given: [&'a Option<String>; 3],
+    now: i64,
+    several: &str,
+) -> Result<Option<Trigger<'a>>, ApiError> {
+    Ok(Some(
+        match given.map(|v| v.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+            [None, None, None] => return Ok(None),
+            [Some(rule), None, None] => {
+                let (rule, next) = validate_cron(rule, now)?;
+                Trigger::At(rule, next)
+            }
+            [None, Some(when), None] => Trigger::At(ONCE, validate_once(when, now)?),
+            [None, None, Some(path)] => Trigger::Watch(path),
+            _ => return Err(bad(several)),
+        },
+    ))
 }
 
 pub async fn create_route(
@@ -401,24 +423,9 @@ pub async fn create_route(
     validate_name(&req.name)?;
     validate_prompt(&req.prompt)?;
     let now = crate::time_util::now();
-    enum Trigger<'a> {
-        Schedule(&'a str, i64),
-        Once(i64),
-        Watch(&'a str),
-    }
-    let trigger = match (
-        non_empty(req.schedule.as_deref()),
-        non_empty(req.at.as_deref()),
-        non_empty(req.watch.as_deref()),
-    ) {
-        (Some(expr), None, None) => {
-            let (expr, next) = validate_cron(expr, now)?;
-            Trigger::Schedule(expr, next)
-        }
-        (None, Some(when), None) => Trigger::Once(validate_once(when, now)?),
-        (None, None, Some(path)) => Trigger::Watch(path),
-        _ => return Err(bad("定时规则、单次时间和监听路径必须且只能填写一项")),
-    };
+    const ONE: &str = "定时规则、单次时间和监听路径必须且只能填写一项";
+    let trigger =
+        trigger([&req.schedule, &req.at, &req.watch], now, ONE)?.ok_or_else(|| bad(ONE))?;
     let created = {
         let mut c = a.db.lock().unwrap();
         let tx = c.transaction()?;
@@ -433,52 +440,34 @@ pub async fn create_route(
                 "定时任务无效"
             }));
         }
-        let id = match trigger {
-            Trigger::Schedule(expr, next) => {
-                let made = create_shared(
-                    &tx,
-                    &req.bot_id,
-                    &req.name,
-                    expr,
-                    next,
-                    &req.prompt,
-                    req.quiet,
-                )
-                .map_err(bad)?;
-                made["id"].as_str().unwrap().to_owned()
-            }
-            Trigger::Once(next) => {
-                let made = create_shared(
-                    &tx,
-                    &req.bot_id,
-                    &req.name,
-                    ONCE,
-                    next,
-                    &req.prompt,
-                    req.quiet,
-                )
-                .map_err(bad)?;
-                made["id"].as_str().unwrap().to_owned()
-            }
-            Trigger::Watch(path) => {
-                let made = create_watch_in(
-                    &a,
-                    &tx,
-                    &req.bot_id,
-                    &req.name,
-                    path,
-                    &req.prompt,
-                    req.quiet,
-                )?;
-                made["id"].as_str().unwrap().to_owned()
-            }
+        let made = match trigger {
+            Trigger::At(schedule, next) => create_shared(
+                &tx,
+                &req.bot_id,
+                &req.name,
+                schedule,
+                next,
+                &req.prompt,
+                req.quiet,
+            )
+            .map_err(bad)?,
+            Trigger::Watch(path) => create_watch_in(
+                &a,
+                &tx,
+                &req.bot_id,
+                &req.name,
+                path,
+                &req.prompt,
+                req.quiet,
+            )?,
         };
+        let id = made["id"].as_str().unwrap();
         if req.now {
             a.require_admission()?;
-            let routine = get(&tx, &id)?;
+            let routine = get(&tx, id)?;
             fire_in(&a, &tx, &routine, now, 0)?;
         }
-        let created = get(&tx, &id)?;
+        let created = get(&tx, id)?;
         tx.commit()?;
         created
     };
@@ -550,26 +539,11 @@ pub async fn set_enabled(
         validate_prompt(prompt)?;
     }
     let now = crate::time_util::now();
-    enum TriggerUpdate<'a> {
-        None,
-        Schedule(&'a str, i64),
-        Once(i64),
-        Watch(&'a str),
-    }
-    let trigger = match (
-        non_empty(change.schedule.as_deref()),
-        non_empty(change.at.as_deref()),
-        non_empty(change.watch.as_deref()),
-    ) {
-        (None, None, None) => TriggerUpdate::None,
-        (Some(expr), None, None) => {
-            let (expr, next) = validate_cron(expr, now)?;
-            TriggerUpdate::Schedule(expr, next)
-        }
-        (None, Some(when), None) => TriggerUpdate::Once(validate_once(when, now)?),
-        (None, None, Some(path)) => TriggerUpdate::Watch(path),
-        _ => return Err(bad("定时规则、单次时间和监听路径只能设置一项")),
-    };
+    let trigger = trigger(
+        [&change.schedule, &change.at, &change.watch],
+        now,
+        "定时规则、单次时间和监听路径只能设置一项",
+    )?;
     let c = a.db.lock().unwrap();
     let (routine, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
     if special::is(&c, &bot)? {
@@ -603,22 +577,15 @@ pub async fn set_enabled(
         )?;
     }
     match trigger {
-        TriggerUpdate::None => {}
-        TriggerUpdate::Schedule(trimmed, next) => {
+        None => {}
+        Some(Trigger::At(schedule, next)) => {
             tx.execute("DELETE FROM routine_watch WHERE routine_id=?1", [&id])?;
             tx.execute(
-                "UPDATE routines SET schedule=?2,next_run_at=?3 WHERE id=?1",
-                params![id, trimmed, next],
+                "UPDATE routines SET schedule=?2,next_run_at=?3,last_run_at=CASE WHEN ?4 THEN NULL ELSE last_run_at END WHERE id=?1",
+                params![id, schedule, next, schedule == ONCE],
             )?;
         }
-        TriggerUpdate::Once(next) => {
-            tx.execute("DELETE FROM routine_watch WHERE routine_id=?1", [&id])?;
-            tx.execute(
-                "UPDATE routines SET schedule=?2,next_run_at=?3,last_run_at=NULL WHERE id=?1",
-                params![id, ONCE, next],
-            )?;
-        }
-        TriggerUpdate::Watch(watch) => {
+        Some(Trigger::Watch(watch)) => {
             let path = check_watch_target(&a, &tx, &bot, watch)?;
             let same_watch = routine["watch"].as_str() == Some(path.as_str());
             if !same_watch {
