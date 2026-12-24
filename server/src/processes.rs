@@ -88,7 +88,15 @@ fn left_behind(all: Vec<Process>, workspace: &FsPath) -> Vec<Process> {
 fn command_line(p: Process) -> Process {
     let said = std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &p.pid.to_string()])
-        .env("LC_ALL", "en_US.UTF-8")
+        // Many Linux systems have no locale but this one, and macOS may not have it.
+        .env(
+            "LC_ALL",
+            if cfg!(target_os = "macos") {
+                "en_US.UTF-8"
+            } else {
+                "C.UTF-8"
+            },
+        )
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default();
