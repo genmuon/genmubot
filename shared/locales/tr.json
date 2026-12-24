@@ -1717,6 +1717,7 @@
     "挂件已不存在，内容未清空。": "Widget artık yok, bu yüzden hiçbir şey temizlenmedi.",
     "挂件已经移除，请重新读取列表。": "Widget kaldırıldı. Listeyi yeniden yükleyin.",
     "挂件布局": "Widget düzenleri",
+    "挂件数据同步失败：{0}": "Widget'ın verileri eşitlenemedi: {0}",
     "挂件菜单": "Widget menüsü",
     "挂件要替你操作：": "Widget sizin adınıza şunu yapmak istiyor:",
     "挂件速览": "Widget önizlemesi",

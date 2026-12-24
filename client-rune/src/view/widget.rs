@@ -1,15 +1,19 @@
 //! Widgets as the bot's script (docs/widgets.md): QuickJS runs it on the UI thread, each call
 //! capped at 50ms by `genmubot-widget`, and what it returns is drawn with the app's own parts.
-//! Every request leaves the UI thread as a `Job`; `pump` runs them on short-lived threads.
+//! Every request leaves the UI thread as a `Job`; `pump` runs them on a bounded worker pool.
 use super::*;
+use super::{connector_widget as cw, island_dock};
 use crate::composition::{MessageReply, ReplyFrom, trim_js};
 use crate::model::segment;
+use crate::theme::{self as T, radius as R};
+use genmubot_client_core::i18n;
 use genmubot_widget::{Widget, reply};
+use rune_kit::ButtonVariant as BV;
 use serde_json::{Map, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -25,24 +29,31 @@ pub(crate) use genmubot_widget::reply::REPLY_CARD;
 use genmubot_widget::reply::{REPLY_DEPTH, REPLY_PARTS, display_only};
 
 const REPLY_CARD_CACHE_CAP: usize = 128;
+const RESOLVED_CACHE_CAP: usize = 64;
 
 // Share the original with the default view when no projection was needed. Local edits
-// never enter a thread-wide cache, even for two identical replies.
+// are cached per card ID with the revision and the parsed card they came from, so steady-state frames
+// never re-clone or re-project an edited reply card.
 type CachedReplyCard = Option<(Arc<Value>, Arc<Value>)>;
+type ResolvedEntry = (u64, Arc<Value>, Arc<Value>);
 
 thread_local! {
     static REPLY_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
         RefCell::new(super::BoundedCache::new(REPLY_CARD_CACHE_CAP, 4 * 1024 * 1024));
     static STREAM_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
-        RefCell::new(super::BoundedCache::new(4,1024*1024));
+        RefCell::new(super::BoundedCache::new(4, 1024 * 1024));
+    static RESOLVED_CARD_CACHE: RefCell<HashMap<String, ResolvedEntry>> =
+        RefCell::new(HashMap::new());
 }
 
 pub(super) fn clear_cache() {
     REPLY_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
     STREAM_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
+    RESOLVED_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
+    nodes::clear_draw_cache();
 }
 
-fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Value>> {
+fn parsed_base(source: &str, streaming: bool) -> CachedReplyCard {
     if source.len() > reply::MAX_BYTES {
         return None;
     }
@@ -51,36 +62,59 @@ fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Va
     } else {
         &REPLY_CARD_CACHE
     };
-    let (root, initial) = cache.with(|cache| {
-        cache.borrow_mut().get_or_insert_str(
+    cache.with(|c| {
+        c.borrow_mut().get_or_insert_str(
             source,
             |v| {
-                if v.as_ref()
-                    .is_some_and(|(raw, view)| !Arc::ptr_eq(raw, view))
-                {
-                    source.len() * 2
-                } else {
-                    source.len()
-                }
+                source.len()
+                    * (usize::from(v.as_ref().is_some_and(|(a, b)| !Arc::ptr_eq(a, b))) + 1)
             },
             |_| {
                 let mut root = reply::parse(source)?;
                 answers::offer_reset(&mut root);
                 let root = Arc::new(root);
                 let initial = match reply::resolve(&root, None, false) {
-                    std::borrow::Cow::Borrowed(_) => root.clone(),
+                    std::borrow::Cow::Borrowed(_) => Arc::clone(&root),
                     std::borrow::Cow::Owned(tree) => Arc::new(tree),
                 };
                 Some((root, initial))
             },
         )
-    })?;
-    if let Some(edits) = edits
-        && let std::borrow::Cow::Owned(tree) = reply::resolve(&root, Some(edits), false)
-    {
-        return Some(Arc::new(tree));
-    }
-    Some(initial)
+    })
+}
+
+pub(super) fn parsed(source: &str, streaming: bool) -> Option<Arc<Value>> {
+    parsed_base(source, streaming).map(|(_, initial)| initial)
+}
+
+pub(super) fn parsed_for(s: &State, source: &str, streaming: bool, id: &str) -> Option<Arc<Value>> {
+    let (root, initial) = parsed_base(source, streaming)?;
+    let Some(edits) = s.replies.values(id) else {
+        return Some(initial);
+    };
+    let rev = s.replies.revision;
+    RESOLVED_CARD_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((r, of, tree)) = cache.get(id)
+            && *r == rev
+            && Arc::ptr_eq(of, &root)
+        {
+            return Some(Arc::clone(tree));
+        }
+        let resolved = match reply::resolve(&root, Some(edits), false) {
+            std::borrow::Cow::Borrowed(_) => Arc::clone(&initial),
+            std::borrow::Cow::Owned(tree) => Arc::new(tree),
+        };
+        if cache.len() >= RESOLVED_CACHE_CAP && !cache.contains_key(id) {
+            cache.clear();
+        }
+        cache.insert(id.to_owned(), (rev, root, Arc::clone(&resolved)));
+        Some(resolved)
+    })
+}
+
+fn pane_txt(k: &Kit, sz: f32, w: f32, c: Color, s: impl rune::el::IntoTextStr) -> El {
+    text(s).font(font(k, sz, w)).color(c).wrap_anywhere()
 }
 
 #[cfg(test)]
@@ -104,44 +138,39 @@ pub(crate) fn reply_card_highlighted(
     from: Option<&str>,
     highlighted: bool,
 ) -> Option<El> {
-    let node = parsed(source, streaming, s.replies.values(id))?;
+    let node = parsed_for(s, source, streaming, id)?;
     let owner = s
         .selected
         .as_deref()
-        .and_then(|chat| answers::author(&s.bots, chat, from))
+        .and_then(|c| answers::author(&s.bots, c, from))
         .unwrap_or_default();
-    // Keep the same row and control keys across the last token. Reserving the handle
-    // also prevents the last line from wrapping underneath a newly inserted button.
     let handle = (s.ready && !owner.is_empty()).then(|| {
         if streaming {
             answers::titled(&node).map_or_else(
                 || el().w(28.).h(28.),
-                |title| answers::title_chip(k, title, &crate::view::icons::PIN, false),
+                |title| answers::title_chip(k, title, &icons::PIN, false),
             )
         } else {
             answers::handle(s, k, id, source, &node, owner)
         }
     });
-    // One width whatever the sentence above it: the card does not reflow as the reply
-    // grows, and what is laid out by the card's width (a drawing's labels, a slider's
-    // track) is laid out by the width it really has.
     let room = s.widgets.reply_room.get().clamp(120., 520.);
     let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).w(room);
-    // A reply that was stopped or cut mid-card keeps what arrived, and says it is not all.
-    // The same shape while it arrives: a field being typed in keeps its place and focus.
     let note = (!streaming && node["p"]["partial"] == true).then(|| {
-        text(tr("卡片没有写完，只显示已收到的部分"))
-            .font(font(k, 12., 400.))
-            .color(k.c.text_muted)
-            .wrap_anywhere()
+        pane_txt(
+            k,
+            12.,
+            400.,
+            k.c.text_muted,
+            tr("卡片没有写完，只显示已收到的部分"),
+        )
     });
-    let mut block = col().gap(6.).child(card).children(note);
-    if highlighted {
-        block = block
-            .radius(crate::theme::radius::MD)
-            .fill(k.c.bg_accent.alpha(0.16));
-    }
-    Some(block)
+    let block = col().gap(6.).child(card).children(note);
+    Some(if highlighted {
+        block.radius(R::MD).fill(k.c.bg_accent.alpha(0.16))
+    } else {
+        block
+    })
 }
 
 /// A source without `every` is read once per opening.
@@ -165,6 +194,8 @@ pub(crate) struct Widgets {
     pub(crate) cards: HashMap<String, [f32; 4]>,
     /// Hovered bar or data point per chart (`"{island}\n{key}"` -> index).
     pub(super) chart_hover: HashMap<String, usize>,
+    /// Last measured pane width per widget so reopening renders at the right width immediately.
+    pane_widths: HashMap<String, f32>,
 }
 
 impl Widgets {
@@ -176,6 +207,15 @@ impl Widgets {
         let prefix = format!("{id}\n");
         self.chart_hover.retain(|k, _| !k.starts_with(&prefix));
     }
+
+    fn drop_live(&mut self, id: &str) {
+        self.live.remove(id);
+        self.clear_hover(id);
+    }
+}
+
+fn live_mut<'a>(s: &'a mut State, id: &str) -> Option<&'a mut Live> {
+    s.widgets.live.get_mut(id)
 }
 
 thread_local! {
@@ -186,7 +226,7 @@ thread_local! {
 
 /// The existing backend session plus one opening of one code version. Only that run may
 /// consume a reply; request IDs and source names are reused by later openings.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Run {
     session: Option<u32>,
     serial: u64,
@@ -244,6 +284,66 @@ pub(crate) enum Job {
     },
 }
 
+/// Single-map image/fetch LRU keyed by URL with generation ordering.
+#[derive(Default)]
+struct ImageStore {
+    entries: HashMap<String, (bool, u64, Option<rune::Image>)>,
+    seq: u64,
+}
+
+impl ImageStore {
+    pub(super) fn get(&self, url: &str) -> Option<&rune::Image> {
+        self.entries.get(url)?.2.as_ref()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, url: &str) -> bool {
+        self.entries.get(url).is_some_and(|e| e.2.is_some())
+    }
+
+    fn put(
+        &mut self,
+        url: String,
+        img: Option<rune::Image>,
+        cap: usize,
+        active: &HashSet<String>,
+    ) -> bool {
+        if img.is_none() && self.entries.contains_key(&url) {
+            return false;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(url, (img.is_some(), self.seq, img));
+        self.prune(cap, active);
+        true
+    }
+
+    fn prune(&mut self, cap: usize, active: &HashSet<String>) {
+        while self.entries.len() > cap {
+            let Some(old) = self
+                .entries
+                .iter()
+                .filter(|(u, _)| !active.contains(*u))
+                .min_by_key(|(_, (done, seq, _))| (!done, *seq))
+                .map(|(u, _)| u.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&old);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.values().filter(|e| e.2.is_some()).count()
+    }
+
+    #[cfg(test)]
+    fn fetched_len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Default)]
 struct Live {
     run: Run,
     /// The backend list and code response, never the guest VM's derived manifest or seen.
@@ -256,6 +356,7 @@ struct Live {
     code: String,
     widget: Option<Widget>,
     tree: Value,
+    tree_rev: u64,
     /// The one sentence to show instead of the parts: a load, render or handler error.
     error: Option<String>,
     /// A line under the parts that does not replace them (a save that failed).
@@ -276,11 +377,7 @@ struct Live {
     blocked: Option<String>,
     width: f32,
     dark: bool,
-    /// https pictures of this run: an address is fetched once, true once answered.
-    fetched: HashMap<String, bool>,
-    fetched_order: VecDeque<String>,
-    images: HashMap<String, rune::Image>,
-    image_order: VecDeque<String>,
+    images: ImageStore,
     /// https image URLs referenced by the current rendered tree; protected from eviction.
     active_images: HashSet<String>,
 }
@@ -298,13 +395,11 @@ impl Live {
             || self.reloading_data.is_some()
             || !self.fetching.is_empty()
             || (self.widget.is_none() && self.error.is_none())
-            || self.fetched.values().any(|done| !done)
+            || self.images.entries.values().any(|e| !e.0)
     }
 
-    // A temporary collapse pauses idle panes. In-flight replies still require a visible run,
-    // so a pane waiting for one must be reopened instead of resuming a stale loading state.
     fn can_pause(&self, s: &State, id: &str) -> bool {
-        super::island_dock::parked(s, id)
+        island_dock::parked(s, id)
             && !self.busy()
             && self.run.session == s.widgets.session
             && island(s, id).is_some_and(|item| {
@@ -322,115 +417,51 @@ impl Live {
             manifest: item["manifest"].clone(),
             bot_id: item["bot_id"].as_str().map(str::to_owned),
             data_version: item["data_version"].as_str().unwrap_or_default().to_owned(),
-            reloading_data: None,
-            data_gen: 0,
-            data_retry_after: None,
-            code: String::new(),
-            widget: None,
-            tree: Value::Null,
-            error: None,
-            note: None,
-            loading: false,
-            data: Map::new(),
-            kept: Value::Null,
-            data_text: RefCell::new(None),
-            errors: Map::new(),
-            due: HashMap::new(),
-            fetching: HashSet::new(),
-            timers: Vec::new(),
-            asks: VecDeque::new(),
-            sending: false,
-            blocked: None,
             width: 270.0,
-            dark: false,
-            fetched: HashMap::new(),
-            fetched_order: VecDeque::new(),
-            images: HashMap::new(),
-            image_order: VecDeque::new(),
-            active_images: HashSet::new(),
+            ..Self::default()
         }
     }
 
-    fn image_cap(&self) -> usize {
-        MAX_WIDGET_IMAGES.max(self.active_images.len())
+    fn bump_data(&mut self) {
+        self.reloading_data = None;
+        self.data_retry_after = None;
+        self.data_gen = self.data_gen.wrapping_add(1);
     }
 
-    fn prune_fetched(&mut self) {
-        let cap = self.image_cap();
-        while self.fetched.len() > cap {
-            let evict_pos = self
-                .fetched_order
-                .iter()
-                .position(|u| !self.active_images.contains(u) && self.fetched.get(u) == Some(&true))
-                .or_else(|| {
-                    self.fetched_order
-                        .iter()
-                        .position(|u| !self.active_images.contains(u))
-                });
-            let Some(evict_pos) = evict_pos else {
-                break;
-            };
-            let Some(old) = self.fetched_order.remove(evict_pos) else {
-                break;
-            };
-            self.fetched.remove(&old);
-            self.images.remove(&old);
-            self.image_order.retain(|u| u != &old);
-        }
-    }
-
-    fn prune_images(&mut self) {
-        let cap = self.image_cap();
-        while self.images.len() > cap {
-            let Some(pos) = self
-                .image_order
-                .iter()
-                .position(|u| !self.active_images.contains(u))
-            else {
-                break;
-            };
-            let Some(old) = self.image_order.remove(pos) else {
-                break;
-            };
-            self.images.remove(&old);
-            self.fetched.remove(&old);
-            self.fetched_order.retain(|u| u != &old);
-        }
-        self.prune_fetched();
+    fn update(&mut self, patch: Value) {
+        self.set(patch);
+        self.render();
     }
 
     fn record_fetch(&mut self, url: String) -> bool {
-        if self.fetched.contains_key(&url) {
-            return false;
-        }
-        self.fetched.insert(url.clone(), false);
-        self.fetched_order.push_back(url);
-        self.prune_fetched();
-        true
+        self.images.put(
+            url,
+            None,
+            MAX_WIDGET_IMAGES.max(self.active_images.len()),
+            &self.active_images,
+        )
     }
 
     fn insert_image(&mut self, url: String, image: rune::Image) {
-        if let Some(pos) = self.image_order.iter().position(|u| u == &url) {
-            self.image_order.remove(pos);
-        }
-        self.image_order.push_back(url.clone());
-        self.images.insert(url, image);
-        self.prune_images();
+        self.images.put(
+            url,
+            Some(image),
+            MAX_WIDGET_IMAGES.max(self.active_images.len()),
+            &self.active_images,
+        );
     }
 
     fn with_data_text<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         let mut slot = self.data_text.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(serde_json::to_string(&self.data).unwrap_or_default());
-        }
-        f(slot.as_deref().unwrap_or_default())
+        f(slot.get_or_insert_with(|| serde_json::to_string(&self.data).unwrap_or_default()))
     }
 
     fn render(&mut self) {
-        let Some(widget) = &self.widget else { return };
-        match widget.render() {
-            Ok(tree) => self.accept_tree(tree),
-            Err(error) => self.error = Some(error),
+        if let Some(widget) = &self.widget {
+            match widget.render() {
+                Ok(tree) => self.accept_tree(tree),
+                Err(error) => self.error = Some(error),
+            }
         }
     }
 
@@ -438,89 +469,71 @@ impl Live {
         self.manifest["sources"]
             .as_object()
             .into_iter()
-            .flat_map(|sources| sources.values())
-            .any(|source| {
-                source["connector"].is_string()
-                    || source["headers"]
+            .flat_map(Map::values)
+            .any(|s| {
+                s["connector"].is_string()
+                    || s["headers"]
                         .as_object()
                         .into_iter()
-                        .flat_map(|headers| headers.values())
-                        .any(|header| {
-                            header
-                                .as_str()
-                                .is_some_and(|text| text.contains("{secret:"))
-                        })
+                        .flat_map(Map::values)
+                        .any(|h| h.as_str().is_some_and(|t| t.contains("{secret:")))
             })
     }
 
     fn allows_url(&self, address: &str) -> bool {
-        let private = self.private_sources();
-        if !private {
-            return allowed_url(false, &self.code, "", address);
+        if self.private_sources() {
+            self.with_data_text(|data| allowed_url(true, &self.code, data, address))
+        } else {
+            allowed_url(false, &self.code, "", address)
         }
-        self.with_data_text(|data| allowed_url(true, &self.code, data, address))
     }
 
+    /// Validate all URLs and collect active `https://` image URLs in a single tree pass.
     fn accept_tree(&mut self, tree: Value) {
-        let private = self.private_sources();
-        fn checked(tree: &Value, private: bool, code: &str, data: &str) -> bool {
-            let props = &tree["p"];
-            for key in ["logo", "cover", "image", "open"] {
-                if props[key]
-                    .as_str()
-                    .is_some_and(|url| !allowed_url(private, code, data, url))
-                {
-                    return false;
-                }
-            }
-            let address = match tree["t"].as_str() {
-                Some("image") => props["src"].as_str(),
-                Some("link") => props["url"].as_str(),
-                _ => None,
+        fn inspect(
+            tree: &Value,
+            private: bool,
+            code: &str,
+            data: &str,
+            imgs: &mut HashSet<String>,
+        ) -> bool {
+            let p = &tree["p"];
+            let keys: &[&str] = match tree["t"].as_str() {
+                Some("image") => &["logo", "cover", "image", "open", "src"],
+                Some("link") => &["logo", "cover", "image", "open", "url"],
+                _ => &["logo", "cover", "image", "open"],
             };
-            if address.is_some_and(|url| !allowed_url(private, code, data, url)) {
-                return false;
+            for &k in keys {
+                if let Some(url) = p[k].as_str() {
+                    if !allowed_url(private, code, data, url) {
+                        return false;
+                    }
+                    if !matches!(k, "open" | "url") && url.starts_with("https://") {
+                        imgs.insert(url.to_owned());
+                    }
+                }
             }
             tree["c"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .all(|child| checked(child, private, code, data))
+                .all(|c| inspect(c, private, code, data, imgs))
         }
+        let (private, mut found) = (self.private_sources(), HashSet::new());
         let ok = if private {
-            let slot = self.data_text.get_mut();
-            if slot.is_none() {
-                *slot = Some(serde_json::to_string(&self.data).unwrap_or_default());
-            }
-            checked(&tree, true, &self.code, slot.as_deref().unwrap_or_default())
+            self.with_data_text(|data| inspect(&tree, true, &self.code, data, &mut found))
         } else {
-            checked(&tree, false, &self.code, "")
+            inspect(&tree, false, &self.code, "", &mut found)
         };
         if ok {
-            fn collect_tree_images(tree: &Value, out: &mut HashSet<String>) {
-                let props = &tree["p"];
-                for key in ["logo", "cover", "image"] {
-                    if let Some(url) = props[key].as_str()
-                        && url.starts_with("https://")
-                    {
-                        out.insert(url.to_owned());
-                    }
-                }
-                if tree["t"].as_str() == Some("image")
-                    && let Some(url) = props["src"].as_str()
-                    && url.starts_with("https://")
-                {
-                    out.insert(url.to_owned());
-                }
-                for child in tree["c"].as_array().into_iter().flatten() {
-                    collect_tree_images(child, out);
-                }
-            }
-            self.active_images.clear();
-            collect_tree_images(&tree, &mut self.active_images);
+            self.active_images = found;
             self.tree = tree;
+            self.tree_rev = self.tree_rev.wrapping_add(1);
             self.error = None;
-            self.prune_images();
+            self.images.prune(
+                MAX_WIDGET_IMAGES.max(self.active_images.len()),
+                &self.active_images,
+            );
         } else {
             self.error = Some(tr("挂件链接不在其代码或数据源允许的范围内"));
         }
@@ -534,25 +547,20 @@ impl Live {
         }
     }
 
-    fn sources(&self) -> Vec<(String, u64)> {
+    fn source_iter(&self) -> impl Iterator<Item = (&str, u64)> {
         self.manifest["sources"]
             .as_object()
-            .map(|sources| {
-                sources
-                    .iter()
-                    .map(|(name, s)| (name.clone(), s["every"].as_u64().unwrap_or(0)))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(Map::iter)
+            .map(|(n, s)| (n.as_str(), s["every"].as_u64().unwrap_or(0)))
     }
 
-    fn secrets(&self) -> Vec<String> {
+    fn secret_iter(&self) -> impl Iterator<Item = &str> {
         self.manifest["needs"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|need| need.as_str()?.strip_prefix("secret:").map(str::to_owned))
-            .collect()
+            .filter_map(|n| n.as_str()?.strip_prefix("secret:"))
     }
 }
 
@@ -566,7 +574,7 @@ fn allowed_url(private: bool, code: &str, data: &str, address: &str) -> bool {
         && !bytes.is_empty()
         && bytes
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
     {
         return true;
     }
@@ -580,12 +588,7 @@ fn allowed_url(private: bool, code: &str, data: &str, address: &str) -> bool {
 /// The URL held by a drawn link/row is checked again when its actual click is consumed.
 pub(super) fn open_url(s: &mut State, id: &str, address: String) {
     let Some(live) = s.widgets.live.get_mut(id) else {
-        // An app's own widget has no program; its links come from the app, https only.
-        if address.starts_with("https://")
-            && island(s, id)
-                .and_then(super::connector_widget::kind)
-                .is_some()
-        {
+        if address.starts_with("https://") && island(s, id).and_then(cw::kind).is_some() {
             s.dispatch(Action::OpenUrl(address));
         }
         return;
@@ -622,8 +625,10 @@ pub(super) fn preview_status(s: &State, id: &str) -> (bool, bool) {
     let Some(live) = s.widgets.live.get(id) else {
         return (false, false);
     };
-    let reading = live.loading || live.reloading_data.is_some() || !live.fetching.is_empty();
-    (reading, live.error.is_some())
+    (
+        live.loading || live.reloading_data.is_some() || !live.fetching.is_empty(),
+        live.error.is_some(),
+    )
 }
 
 /// A card as the chat quotes it.
@@ -637,7 +642,7 @@ pub(super) fn displayed<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
 
 pub(super) fn reply_tree(s: &State, id: &str) -> Option<Arc<Value>> {
     let source = s.replies.pin(id).and_then(|p| p["source"].as_str())?;
-    parsed(source, false, s.replies.values(id))
+    parsed_for(s, source, false, id)
 }
 
 pub(super) fn markdown(card: &Value) -> String {
@@ -650,63 +655,49 @@ pub(super) fn is_widget(item: &Value) -> bool {
 }
 
 impl Job {
-    fn run_scope(&self) -> &Run {
+    fn header(&self) -> (&str, &Run) {
         match self {
-            Self::Code { run, .. }
-            | Self::Data { run, .. }
-            | Self::Source { run, .. }
-            | Self::Keep { run, .. }
-            | Self::Approve { run, .. }
-            | Self::Secret { run, .. }
-            | Self::Request { run, .. }
-            | Self::Image { run, .. } => run,
+            Self::Code { island, run }
+            | Self::Data { island, run, .. }
+            | Self::Source { island, run, .. }
+            | Self::Keep { island, run, .. }
+            | Self::Approve { island, run, .. }
+            | Self::Secret { island, run, .. }
+            | Self::Request { island, run, .. }
+            | Self::Image { island, run, .. } => (island, run),
         }
     }
 
-    fn island(&self) -> &str {
-        match self {
-            Self::Code { island, .. }
-            | Self::Data { island, .. }
-            | Self::Source { island, .. }
-            | Self::Keep { island, .. }
-            | Self::Approve { island, .. }
-            | Self::Secret { island, .. }
-            | Self::Request { island, .. }
-            | Self::Image { island, .. } => island,
-        }
+    #[cfg(test)]
+    fn run_scope(&self) -> &Run {
+        self.header().1
     }
 
     fn run(&self, api: &genmubot_client_core::Api) -> Result<Value, String> {
-        let at = |island: &str, rest: &str| format!("/islands/{}{rest}", segment(island));
-        if self.run_scope().session != api.session() {
+        let (island, run) = self.header();
+        if run.session != api.session() {
             return Err(tr("后台连接已断开，请重试"));
         }
+        let at = |rest: &str| format!("/islands/{}{rest}", segment(island));
         match self {
-            Self::Code { island, .. } => api.get(&at(island, "/code")),
-            Self::Data { island, .. } => api.get(&at(island, "/data")),
-            Self::Source { island, run, name } => api.post_slow(
-                &at(island, &format!("/sources/{}", segment(name))),
+            Self::Code { .. } => api.get(&at("/code")),
+            Self::Data { .. } => api.get(&at("/data")),
+            Self::Source { name, .. } => api.post_slow(
+                &at(&format!("/sources/{}", segment(name))),
                 json!({ "version": run.version }),
                 30,
             ),
-            Self::Keep { island, value, .. } => api.post(&at(island, "/data"), value.clone()),
-            Self::Approve {
-                island, version, ..
-            } => api.post(&at(island, "/approve"), json!({ "version": version })),
-            Self::Secret {
-                island,
-                name,
-                value,
-                ..
-            } => api.put(
-                &at(island, &format!("/secrets/{}", segment(name))),
+            Self::Keep { value, .. } => api.post(&at("/data"), value.clone()),
+            Self::Approve { version, .. } => {
+                api.post(&at("/approve"), json!({ "version": version }))
+            }
+            Self::Secret { name, value, .. } => api.put(
+                &at(&format!("/secrets/{}", segment(name))),
                 json!({ "value": value }),
             ),
-            Self::Request { island, body, .. } => {
-                api.post_slow(&at(island, "/request"), body.clone(), 30)
-            }
-            Self::Image { island, run, url } => api.post_slow(
-                &at(island, "/image"),
+            Self::Request { body, .. } => api.post_slow(&at("/request"), body.clone(), 30),
+            Self::Image { url, .. } => api.post_slow(
+                &at("/image"),
                 json!({ "url": url, "version": run.version }),
                 30,
             ),
@@ -714,72 +705,64 @@ impl Job {
     }
 }
 
-fn ctx(s: &State, id: &str, item: Option<&Value>) -> Value {
+fn initial_width(s: &State, id: &str) -> f32 {
+    if let Some(&w) = s.widgets.pane_widths.get(id)
+        && w >= 40.0
+    {
+        return w;
+    }
+    let pane = if island_dock::narrow(s) {
+        island_dock::window_width(s)
+    } else {
+        island_dock::width(s)
+    };
+    if (64.0..=520.0).contains(&pane) {
+        (pane - 24.0).max(40.0)
+    } else {
+        270.0
+    }
+}
+
+fn ctx(s: &State, id: &str, item: Option<&Value>, width: f32, dark: bool) -> Value {
     let currency = s.boot["currency"]
         .as_str()
-        .filter(|code| matches!(*code, "USD" | "JPY" | "CNY"))
+        .filter(|c| matches!(*c, "USD" | "JPY" | "CNY"))
         .unwrap_or("USD");
     json!({
-        "locale": genmubot_client_core::i18n::current(),
-        "currency": currency,
-        "island_id": id,
-        "bot_id": item.and_then(|item| item["bot_id"].as_str()),
+        "locale": i18n::current(), "currency": currency, "island_id": id,
+        "bot_id": item.and_then(|i| i["bot_id"].as_str()), "width": width.round(), "dark": dark,
     })
-}
-
-fn extract_kept(reply: &Value) -> Value {
-    if let Some(obj) = reply.as_object() {
-        if let Some(kept) = obj.get("kept") {
-            return kept.clone();
-        }
-        if let Some(data) = obj.get("data") {
-            return data.clone();
-        }
-    }
-    reply.clone()
-}
-
-/// Shown widget panes, in dock order.
-fn shown(s: &State) -> Vec<String> {
-    super::island_dock::shown_ids(s)
-        .into_iter()
-        .filter(|id| island(s, id).is_some_and(is_widget))
-        .collect()
 }
 
 /// Returns the next wake and whether a widget changed without waiting for a reply.
 pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<Duration>, bool) {
-    let shown = shown(s);
+    let shown: Vec<String> = island_dock::shown_ids(s)
+        .into_iter()
+        .filter(|id| island(s, id).is_some_and(is_widget))
+        .collect();
     let gone: Vec<_> = s
         .widgets
         .live
         .iter()
         .filter(|(id, live)| {
             if shown.contains(id) {
-                island(s, id).is_none_or(|item| item["version"] != live.run.version)
+                island(s, id).is_none_or(|i| i["version"] != live.run.version)
             } else {
                 !live.can_pause(s, id)
             }
         })
         .map(|(id, _)| id.clone())
         .collect();
-    for id in gone {
-        // Saving lives outside Live, so closing neither loses B nor sends it alongside A.
-        s.widgets.live.remove(&id);
-        s.widgets.clear_hover(&id);
-    }
-    let mut wake: Option<Instant> = None;
-    let mut changed = false;
+    gone.iter().for_each(|id| s.widgets.drop_live(id));
+    let (mut wake, mut changed) = (None::<Instant>, false);
     let mut soon = |at: Instant| wake = Some(wake.map_or(at, |w| w.min(at)));
     for id in shown {
-        if !super::island_dock::showing_body(s, &id, main_visible) {
-            // Keep the VM, but skip missed ticks and defer new code reads until visible.
-            if let Some(live) = s.widgets.live.get_mut(&id) {
-                for (_, every, at) in &mut live.timers {
-                    if *at <= now {
-                        *at = now + *every;
-                    }
-                }
+        if !island_dock::showing_body(s, &id, main_visible) {
+            if let Some(live) = live_mut(s, &id) {
+                live.timers
+                    .iter_mut()
+                    .filter(|(.., at)| *at <= now)
+                    .for_each(|(_, every, at)| *at = now + *every);
             }
             continue;
         }
@@ -787,91 +770,88 @@ pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<D
             continue;
         };
         if !s.widgets.live.contains_key(&id) {
-            let serial = RUNS.with(|runs| runs.replace(runs.get() + 1) + 1);
             let run = Run {
                 session: s.widgets.session,
-                serial,
+                serial: RUNS.with(|r| r.replace(r.get() + 1) + 1),
                 version: item["version"].as_str().unwrap_or_default().to_owned(),
             };
+            let mut live = Live::new(run, &item);
+            (live.width, live.dark) = (initial_width(s, &id), T::with_system(s, s.dark).dark);
             s.widgets.clear_hover(&id);
-            s.widgets.live.insert(id.clone(), Live::new(run, &item));
+            s.widgets.live.insert(id.clone(), live);
         }
         let live = s.widgets.live.get_mut(&id).expect("shown run");
-        if live.widget.is_none()
-            && !live.loading
-            && live.error.is_none()
-            && !s.widgets.saves.contains_key(&id)
-        {
-            live.loading = true;
-            s.widgets.jobs.push(Job::Code {
-                island: id.clone(),
-                run: live.run.clone(),
-            });
-            continue;
-        }
         if live.widget.is_none() {
+            if !live.loading && live.error.is_none() && !s.widgets.saves.contains_key(&id) {
+                live.loading = true;
+                s.widgets.jobs.push(Job::Code {
+                    island: id.clone(),
+                    run: live.run.clone(),
+                });
+            }
             continue;
         }
-        let item_bot_id = item["bot_id"].as_str().map(str::to_owned);
-        if live.bot_id != item_bot_id {
-            live.bot_id = item_bot_id;
-            live.set(json!({ "bot_id": live.bot_id }));
-            live.render();
+        let item_bot = item["bot_id"].as_str().map(str::to_owned);
+        if live.bot_id != item_bot {
+            live.bot_id = item_bot;
+            live.update(json!({ "bot_id": live.bot_id }));
             changed = true;
         }
-        if let Some(server_dv) = item.get("data_version").and_then(Value::as_str) {
-            if server_dv == live.data_version {
+        if let Some(dv) = item["data_version"].as_str() {
+            if dv == live.data_version {
                 live.data_retry_after = None;
-            } else if live.reloading_data.as_deref() != Some(server_dv)
+            } else if live.reloading_data.as_deref() != Some(dv)
                 && !s.widgets.saves.contains_key(&id)
             {
-                match live.data_retry_after {
-                    Some(retry_at) if retry_at > now => soon(retry_at),
-                    _ => {
-                        live.data_retry_after = None;
-                        live.data_gen = live.data_gen.wrapping_add(1);
-                        let data_gen = live.data_gen;
-                        live.reloading_data = Some(server_dv.to_owned());
-                        s.widgets.jobs.push(Job::Data {
-                            island: id.clone(),
-                            run: live.run.clone(),
-                            data_version: server_dv.to_owned(),
-                            data_gen,
-                        });
-                    }
+                if let Some(at) = live.data_retry_after.filter(|at| *at > now) {
+                    soon(at);
+                } else {
+                    live.bump_data();
+                    live.reloading_data = Some(dv.to_owned());
+                    let (run, data_gen) = (live.run.clone(), live.data_gen);
+                    s.widgets.jobs.push(Job::Data {
+                        island: id.clone(),
+                        run,
+                        data_version: dv.to_owned(),
+                        data_gen,
+                    });
                 }
             }
         }
         if readable(&item, live) {
-            for (name, every) in live.sources() {
-                if live.fetching.contains(&name) {
+            let mut due_now = Vec::new();
+            for (name, every) in live.source_iter() {
+                if live.fetching.contains(name) {
                     continue;
                 }
-                let due = *live.due.entry(name.clone()).or_insert(now);
+                let due = live.due.get(name).copied().unwrap_or(now);
                 if due <= now {
-                    live.fetching.insert(name.clone());
-                    live.due.insert(
-                        name.clone(),
-                        now + if every == 0 {
-                            NEVER
-                        } else {
-                            Duration::from_secs(every)
-                        },
-                    );
-                    s.widgets.jobs.push(Job::Source {
-                        island: id.clone(),
-                        run: live.run.clone(),
-                        name,
-                    });
+                    due_now.push((name.to_owned(), every));
                 } else if due - now < NEVER / 2 {
                     soon(due);
                 }
+            }
+            for (name, every) in due_now {
+                live.fetching.insert(name.clone());
+                live.due.insert(
+                    name.clone(),
+                    now + if every == 0 {
+                        NEVER
+                    } else {
+                        Duration::from_secs(every)
+                    },
+                );
+                s.widgets.jobs.push(Job::Source {
+                    island: id.clone(),
+                    run: live.run.clone(),
+                    name,
+                });
             }
         }
         let fired: Vec<u64> = live
             .timers
             .iter_mut()
-            .filter(|(_, _, at)| *at <= now)
+            .filter(|(.., at)| *at <= now)
             .map(|(timer, every, at)| {
                 *at = now + *every;
                 *timer
@@ -882,22 +862,20 @@ pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<D
                 .widgets
                 .live
                 .get(&id)
-                .and_then(|live| live.widget.as_ref())
+                .and_then(|l| l.widget.as_ref())
                 .map(|w| w.tick(timer));
             apply(s, &id, effects, now, false);
             changed = true;
         }
         if let Some(live) = s.widgets.live.get(&id) {
-            for (_, _, at) in &live.timers {
-                soon(*at);
-            }
+            live.timers.iter().for_each(|(.., at)| soon(*at));
         }
     }
     let wanted: Vec<_> = s.widgets.wanted.borrow_mut().drain().collect();
     for (id, run, url) in wanted {
-        if super::island_dock::showing_body(s, &id, main_visible)
+        if island_dock::showing_body(s, &id, main_visible)
             && current(s, &id, &run)
-            && let Some(live) = s.widgets.live.get_mut(&id)
+            && let Some(live) = live_mut(s, &id)
             && live.allows_url(&url)
             && live.record_fetch(url.clone())
         {
@@ -912,21 +890,30 @@ pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<D
 }
 
 fn approved(item: &Value) -> bool {
-    let approval = &item["approval"];
-    approval["needed"] != true || approval["granted"] == true
+    item["approval"]["needed"] != true || item["approval"]["granted"] == true
 }
 
-/// Whether this run may read its sources: allowed, not refused since, every secret filled.
 fn readable(item: &Value, live: &Live) -> bool {
     approved(item)
         && live.blocked.is_none()
-        && live
-            .secrets()
-            .iter()
-            .all(|name| item["secrets"][name] == true)
+        && live.secret_iter().all(|name| item["secrets"][name] == true)
 }
 
-/// Applies what a handler, timer or reply asked for, then draws again.
+fn queue_keep(s: &mut State, island: String, run: Run, value: Value) {
+    if let Some(save) = s.widgets.saves.get_mut(&island) {
+        save.pending = Some((run, value));
+    } else {
+        s.widgets.saves.insert(
+            island.clone(),
+            Save {
+                run: run.clone(),
+                pending: None,
+            },
+        );
+        s.widgets.jobs.push(Job::Keep { island, run, value });
+    }
+}
+
 fn apply(
     s: &mut State,
     id: &str,
@@ -934,12 +921,11 @@ fn apply(
     now: Instant,
     direct: bool,
 ) {
-    let Some(effects) = effects else { return };
-    let Some(live) = s.widgets.live.get_mut(id) else {
+    let (Some(effects), Some(live)) = (effects, live_mut(s, id)) else {
         return;
     };
     let effects = match effects {
-        Ok(effects) => effects,
+        Ok(e) => e,
         Err(error) => {
             live.error = Some(error);
             return;
@@ -947,28 +933,11 @@ fn apply(
     };
     if let Some(value) = effects.get("keep") {
         live.kept = value.clone();
-        live.data_gen = live.data_gen.wrapping_add(1);
-        live.reloading_data = None;
-        live.data_retry_after = None;
+        live.bump_data();
         let run = live.run.clone();
-        if let Some(save) = s.widgets.saves.get_mut(id) {
-            save.pending = Some((run, value.clone()));
-        } else {
-            s.widgets.saves.insert(
-                id.into(),
-                Save {
-                    run: run.clone(),
-                    pending: None,
-                },
-            );
-            s.widgets.jobs.push(Job::Keep {
-                island: id.into(),
-                run,
-                value: value.clone(),
-            });
-        }
+        queue_keep(s, id.into(), run, value.clone());
     }
-    let live = s.widgets.live.get_mut(id).expect("still live");
+    let live = live_mut(s, id).expect("still live");
     live.asks.extend(
         effects["requests"]
             .as_array()
@@ -981,8 +950,8 @@ fn apply(
     );
     for name in effects["refresh"].as_array().into_iter().flatten() {
         match name.as_str() {
-            Some(name) => {
-                live.due.insert(name.into(), now);
+            Some(n) => {
+                live.due.insert(n.into(), now);
             }
             None => live.due.values_mut().for_each(|at| *at = now),
         }
@@ -991,31 +960,31 @@ fn apply(
         let old = std::mem::take(&mut live.timers);
         live.timers = timers
             .iter()
-            .filter_map(|pair| {
-                let timer = pair[0].as_u64()?;
-                let every = Duration::from_millis(pair[1].as_u64()?.max(16));
+            .filter_map(|p| {
+                let (t, every) = (
+                    p[0].as_u64()?,
+                    Duration::from_millis(p[1].as_u64()?.max(16)),
+                );
                 let at = old
                     .iter()
-                    .find(|(t, ..)| *t == timer)
+                    .find(|(id, ..)| *id == t)
                     .map_or(now + every, |(.., at)| *at);
-                Some((timer, every, at))
+                Some((t, every, at))
             })
             .collect();
     }
     live.render();
-    let opened: Vec<String> = effects["open"]
+    let opened: Vec<_> = effects["open"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|url| url.as_str().map(str::to_owned))
+        .filter_map(|u| u.as_str().map(str::to_owned))
         .collect();
-    for url in opened {
-        open_url(s, id, url);
-    }
+    opened.into_iter().for_each(|url| open_url(s, id, url));
     if s.widgets
         .live
         .get(id)
-        .is_some_and(|live| live.asks.front().is_some_and(|ask| ask.immediate))
+        .is_some_and(|l| l.asks.front().is_some_and(|a| a.immediate))
     {
         accept(s, id);
     }
@@ -1027,12 +996,10 @@ fn appearance(ask: &Value) -> bool {
         && ask["path"] == genmubot_widget::LOOK
 }
 
-/// A keep() still on its way to the server.
 pub(super) fn saving(s: &State, id: &str) -> bool {
     s.widgets.saves.contains_key(id)
 }
 
-/// A press, change or submit on part handler `handler`.
 pub(super) fn fire(s: &mut State, run: Option<&Run>, id: &str, handler: u64, value: Value) {
     let Some(run) = run else { return };
     if !s.ready || (!s.fixture && s.backend_session != run.session) || !current(s, id, run) {
@@ -1042,90 +1009,87 @@ pub(super) fn fire(s: &mut State, run: Option<&Run>, id: &str, handler: u64, val
         .widgets
         .live
         .get(id)
-        .and_then(|live| live.widget.as_ref())
+        .and_then(|l| l.widget.as_ref())
         .map(|w| w.event(handler, &value));
     apply(s, id, effects, Instant::now(), true);
 }
 
-/// The pane's content width, as `width` in the widget's ctx.
 pub(super) fn measured(s: &mut State, id: &str, width: f32) {
-    let Some(live) = s.widgets.live.get_mut(id) else {
-        return;
-    };
-    if live.widget.is_some() && (live.width - width).abs() >= 1.0 {
+    if width >= 40.0 {
+        s.widgets.pane_widths.insert(id.to_owned(), width);
+    }
+    if let Some(live) = live_mut(s, id)
+        && live.widget.is_some()
+        && (live.width - width).abs() >= 1.0
+    {
         live.width = width;
-        live.set(json!({ "width": width.round() }));
-        live.render();
+        live.update(json!({ "width": width.round() }));
     }
 }
 
-/// Whether the pane is drawn dark, as `dark` in the widget's ctx.
 fn themed(s: &mut State, id: &str, dark: bool) {
-    let Some(live) = s.widgets.live.get_mut(id) else {
-        return;
-    };
-    if live.widget.is_some() && live.dark != dark {
+    if let Some(live) = live_mut(s, id)
+        && live.widget.is_some()
+        && live.dark != dark
+    {
         live.dark = dark;
-        live.set(json!({ "dark": dark }));
-        live.render();
+        live.update(json!({ "dark": dark }));
     }
 }
 
 pub(crate) fn run_scope(s: &State, id: &str) -> Option<Run> {
-    s.widgets.live.get(id).map(|live| live.run.clone())
+    s.widgets.live.get(id).map(|l| l.run.clone())
 }
 
 fn current(s: &State, id: &str, run: &Run) -> bool {
     run.session == s.widgets.session
-        && s.widgets.live.get(id).is_some_and(|live| &live.run == run)
-        && island(s, id).is_some_and(|item| item["version"].as_str() == Some(run.version.as_str()))
-        && super::island_dock::is_shown(s, id)
+        && s.widgets.live.get(id).is_some_and(|l| &l.run == run)
+        && island(s, id).is_some_and(|i| i["version"].as_str() == Some(run.version.as_str()))
+        && island_dock::is_shown(s, id)
 }
 
 /// The answer to a job, from `pump` or a test.
 pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
-    let run = job.run_scope();
+    let (id_ref, run) = job.header();
     if run.session != s.widgets.session || (!s.fixture && s.backend_session != run.session) {
         return;
     }
     if let Job::Image { island, run, url } = &job
-        && let Some(live) = s.widgets.live.get_mut(island)
+        && let Some(live) = live_mut(s, island)
         && &live.run == run
-        && let Some(done) = live.fetched.get_mut(url)
+        && let Some(entry) = live.images.entries.get_mut(url)
     {
-        *done = true;
+        entry.0 = true;
     }
-    // Keep acknowledgements must drain even after closing. All other replies belong only
-    // to the still-shown run, including the exact version the owner allowed.
-    if !matches!(job, Job::Keep { .. }) && !current(s, job.island(), run) {
+    if !matches!(job, Job::Keep { .. }) && !current(s, id_ref, run) {
         return;
     }
     let now = Instant::now();
     match job {
         Job::Image { island, url, .. } => {
-            let Ok(Value::String(encoded)) = result else {
-                return;
-            };
             use base64::Engine;
-            if let (Some(cache), Ok(bytes)) = (
-                &s.images,
-                base64::engine::general_purpose::STANDARD.decode(encoded),
-            ) {
-                let image = cache.load(bytes);
-                if let Some(live) = s.widgets.live.get_mut(&island) {
-                    live.insert_image(url, image);
+            if let Ok(Value::String(enc)) = result
+                && let (Some(cache), Ok(bytes)) = (
+                    &s.images,
+                    base64::engine::general_purpose::STANDARD.decode(enc),
+                )
+            {
+                let img = cache.load(bytes);
+                if let Some(live) = live_mut(s, &island) {
+                    live.insert_image(url, img);
                 }
             }
         }
         Job::Code { island, run } => {
             let item = self::island(s, &island).cloned();
-            let base = ctx(s, &island, item.as_ref());
-            let Some(live) = s.widgets.live.get_mut(&island) else {
+            let (width, dark) = (initial_width(s, &island), T::with_system(s, s.dark).dark);
+            let base = ctx(s, &island, item.as_ref(), width, dark);
+            let Some(live) = live_mut(s, &island) else {
                 return;
             };
-            live.loading = false;
+            (live.loading, live.width, live.dark) = (false, width, dark);
             let reply = match result {
-                Ok(reply) => reply,
+                Ok(r) => r,
                 Err(error) => {
                     live.error = Some(error);
                     return;
@@ -1135,21 +1099,17 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
                 return;
             }
             live.code = reply["code"].as_str().unwrap_or_default().to_owned();
-            if let Some(dv) = reply.get("data_version").and_then(Value::as_str) {
+            if let Some(dv) = reply["data_version"].as_str() {
                 live.data_version = dv.to_owned();
             }
-            live.reloading_data = None;
-            live.data_retry_after = None;
-            live.data_gen = live.data_gen.wrapping_add(1);
+            live.bump_data();
             match Widget::load(&live.code) {
                 Ok(widget) => {
-                    // Top-level every() and the like: handled once, before the first render.
                     let initial = widget.initial_effects().clone();
                     live.widget = Some(widget);
                     live.kept = reply["kept"].clone();
                     let mut patch = base;
                     patch["kept"] = reply["kept"].clone();
-                    patch["width"] = json!(live.width.round());
                     live.set(patch);
                     apply(s, &island, Some(Ok(initial)), now, false);
                 }
@@ -1163,7 +1123,7 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
             ..
         } => {
             let saving = s.widgets.saves.contains_key(&island);
-            let Some(live) = s.widgets.live.get_mut(&island) else {
+            let Some(live) = live_mut(s, &island) else {
                 return;
             };
             if live.data_gen != data_gen
@@ -1177,36 +1137,31 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
             }
             match result {
                 Ok(reply) => {
-                    let fresh = extract_kept(&reply);
-                    let reply_dv = reply
-                        .get("data_version")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&data_version);
-                    live.data_version = reply_dv.to_owned();
-                    live.data_retry_after = None;
-                    live.note = None;
-                    live.kept = fresh.clone();
+                    let fresh = reply
+                        .as_object()
+                        .and_then(|o| o.get("kept").or_else(|| o.get("data")))
+                        .unwrap_or(&reply)
+                        .clone();
+                    live.data_version = reply["data_version"]
+                        .as_str()
+                        .unwrap_or(&data_version)
+                        .to_owned();
+                    (live.data_retry_after, live.note, live.kept) = (None, None, fresh.clone());
                     if live.widget.is_some() {
-                        live.set(json!({ "kept": fresh }));
-                        live.render();
+                        live.update(json!({ "kept": fresh }));
                     }
                 }
                 Err(error) => {
                     live.data_retry_after = Some(now + DATA_RETRY_BACKOFF);
-                    live.note = Some(genmubot_client_core::i18n::t(
-                        "挂件数据同步失败：{0}",
-                        &[&error],
-                    ));
+                    live.note = Some(i18n::t("挂件数据同步失败：{0}", &[&error]));
                 }
             }
         }
         Job::Source { island, name, .. } => {
-            // Access can change while a connector read is in flight. Drain the request
-            // but never hand its data to a widget that can no longer read this source.
             let allowed = self::island(s, &island)
                 .zip(s.widgets.live.get(&island))
-                .is_some_and(|(item, live)| readable(item, live));
-            let Some(live) = s.widgets.live.get_mut(&island) else {
+                .is_some_and(|(i, l)| readable(i, l));
+            let Some(live) = live_mut(s, &island) else {
                 return;
             };
             live.fetching.remove(&name);
@@ -1224,12 +1179,10 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
                     if error == "needs_approval" || error.starts_with("needs_secret:") {
                         live.blocked = Some(error.clone());
                     }
-                    live.errors.insert(name.clone(), Value::String(error));
+                    live.errors.insert(name, Value::String(error));
                 }
             }
-            let patch = json!({ "data": live.data, "errors": live.errors });
-            live.set(patch);
-            live.render();
+            live.update(json!({ "data": live.data, "errors": live.errors }));
         }
         Job::Keep { island, run, .. } => {
             if !s
@@ -1242,31 +1195,19 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
             }
             let save = s.widgets.saves.remove(&island).expect("active save");
             if current(s, &island, &run) {
-                let live = s.widgets.live.get_mut(&island).expect("current run");
+                let live = live_mut(s, &island).expect("current run");
                 match result {
                     Ok(reply) => {
                         live.note = None;
-                        if let Some(dv) = reply.get("data_version").and_then(Value::as_str) {
+                        if let Some(dv) = reply["data_version"].as_str() {
                             live.data_version = dv.to_owned();
                         }
                     }
-                    Err(error) => {
-                        live.note = Some(genmubot_client_core::i18n::t(
-                            "挂件内容没保存：{0}",
-                            &[&error],
-                        ));
-                    }
+                    Err(error) => live.note = Some(i18n::t("挂件内容没保存：{0}", &[&error])),
                 }
             }
             if let Some((run, value)) = save.pending {
-                s.widgets.saves.insert(
-                    island.clone(),
-                    Save {
-                        run: run.clone(),
-                        pending: None,
-                    },
-                );
-                s.widgets.jobs.push(Job::Keep { island, run, value });
+                queue_keep(s, island, run, value);
             }
         }
         Job::Approve {
@@ -1281,7 +1222,11 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
                 unblock(s, &island, now);
             }
             Ok(_) => {}
-            Err(error) => note(s, &island, error),
+            Err(error) => {
+                if let Some(l) = live_mut(s, &island) {
+                    l.note = Some(error);
+                }
+            }
         },
         Job::Secret { island, name, .. } => match result {
             Ok(_) => {
@@ -1294,16 +1239,19 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
                 s.edits.remove(&secret_key(&island, &name));
                 unblock(s, &island, now);
             }
-            Err(error) => note(s, &island, error),
+            Err(error) => {
+                if let Some(l) = live_mut(s, &island) {
+                    l.note = Some(error);
+                }
+            }
         },
         Job::Request {
             island, call, body, ..
         } => {
-            // Shown at once, as a click on the settings page is; the sync finds nothing to do.
             if result.is_ok() && appearance(&body) {
                 crate::controller::apply_shared_preferences(s, &body["body"]);
             }
-            let Some(live) = s.widgets.live.get_mut(&island) else {
+            let Some(live) = live_mut(s, &island) else {
                 return;
             };
             live.sending = false;
@@ -1316,16 +1264,9 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
     }
 }
 
-fn note(s: &mut State, id: &str, error: String) {
-    if let Some(live) = s.widgets.live.get_mut(id) {
-        live.note = Some(error);
-    }
-}
-
 fn unblock(s: &mut State, id: &str, now: Instant) {
-    if let Some(live) = s.widgets.live.get_mut(id) {
-        live.blocked = None;
-        live.note = None;
+    if let Some(live) = live_mut(s, id) {
+        (live.blocked, live.note) = (None, None);
         live.due.values_mut().for_each(|at| *at = now);
     }
 }
@@ -1335,15 +1276,11 @@ fn secret_key(id: &str, name: &str) -> String {
 }
 
 type Done = (Job, Result<Value, String>);
-
 thread_local! {
-    static DONE: (std::sync::mpsc::Sender<Done>, RefCell<std::sync::mpsc::Receiver<Done>>) = {
-        let (send, receive) = std::sync::mpsc::channel();
+    static DONE: (mpsc::Sender<Done>, RefCell<mpsc::Receiver<Done>>) = {
+        let (send, receive) = mpsc::channel();
         (send, RefCell::new(receive))
     };
-}
-
-thread_local! {
     static API: RefCell<Option<genmubot_client_core::Api>> = const { RefCell::new(None) };
 }
 
@@ -1356,42 +1293,52 @@ pub(crate) fn connected(api: genmubot_client_core::Api) {
 /// take the answers back.
 pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
     let api = API.with(|slot| slot.borrow().clone());
-    let session = api.as_ref().and_then(|api| api.session());
+    let session = api.as_ref().and_then(|a| a.session());
     if s.widgets.session != session {
         s.widgets = Widgets {
             session,
             ..Widgets::default()
         };
     }
-    let Some(api) = api.filter(|api| api.is_current() && s.ready) else {
-        // The session reset above discards foreign work. Preserve accepted saves while
-        // this same session is still loading its bootstrap snapshot.
+    let Some(api) = api.filter(|a| a.is_current() && s.ready) else {
         return false;
     };
-    // A phone draws only while it is in front.
     let visible = cfg!(any(target_os = "ios", target_os = "android")) || crate::desktop::visible();
     let now = Instant::now();
     let (wake, mut changed) = poll(s, now, visible);
-    let wake = match (wake, super::connector_widget::poll(s, now, visible)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+    let min_dur = |a: Option<Duration>, b: Option<Duration>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
     };
+    let wake = min_dur(wake, cw::poll(s, now, visible));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let window_wake = crate::desktop::main_window();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let window_wake: Option<()> = None;
+    let has_instant_wake = window_wake.is_some();
     DONE.with(|(send, receive)| {
         for job in std::mem::take(&mut s.widgets.jobs) {
-            if !matches!(job, Job::Keep { .. }) && !current(s, job.island(), job.run_scope()) {
+            let (jid, jrun) = job.header();
+            if !matches!(job, Job::Keep { .. }) && !current(s, jid, jrun) {
                 if let Job::Image { island, run, url } = job
-                    && let Some(live) = s.widgets.live.get_mut(&island)
+                    && let Some(live) = live_mut(s, &island)
                     && live.run == run
                 {
-                    live.fetched.remove(&url);
-                    live.fetched_order.retain(|u| u != &url);
+                    live.images.entries.remove(&url);
                 }
                 continue;
             }
             let (send, api) = (send.clone(), api.clone());
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let wake_handle = window_wake.clone();
+            // A thread each: a slow image must not hold up a save, an approval or another widget.
             std::thread::spawn(move || {
                 let result = job.run(&api);
                 let _ = send.send((job, result));
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                if let Some(w) = wake_handle {
+                    w.wake_app();
+                }
             });
         }
         let answers: Vec<_> = receive.borrow().try_iter().collect();
@@ -1404,16 +1351,16 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
         .widgets
         .live
         .iter()
-        .any(|(id, live)| live.busy() && super::island_dock::showing_body(s, id, visible))
-        || !s.widgets.saves.is_empty()
-        || !s.widgets.jobs.is_empty();
-    let wake = match (wake, busy) {
-        (Some(wake), true) => Some(wake.min(Duration::from_millis(100))),
-        (None, true) => Some(Duration::from_millis(100)),
-        (wake, false) => wake,
+        .any(|(id, l)| l.busy() && island_dock::showing_body(s, id, visible))
+        || !s.widgets.saves.is_empty();
+    // A job sent before there was a window has nothing to wake, so look now and then anyway.
+    let fallback = if !s.widgets.jobs.is_empty() || (busy && !has_instant_wake) {
+        Some(Duration::from_millis(100))
+    } else {
+        busy.then_some(Duration::from_secs(1))
     };
-    if let Some(wake) = wake {
-        tx.wake_after(wake.max(Duration::from_millis(16)));
+    if let Some(w) = min_dur(wake, fallback) {
+        tx.wake_after(w.max(Duration::from_millis(16)));
     }
     changed
 }
@@ -1421,45 +1368,41 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
 /// Headless scenes load a widget's code and sources without a server.
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) fn fixture_load(s: &mut State, id: &str, code: &str, data: Value) {
-    // Scenes have no server list; explicitly supply the same saved declaration snapshot.
     if let Some(item) = island_mut(s, id) {
         item["manifest"] = Widget::load(code)
-            .map(|widget| widget.manifest().clone())
+            .map(|w| w.manifest().clone())
             .unwrap_or(Value::Null);
     }
-    super::island_dock::fixture_show(s, id);
+    island_dock::fixture_show(s, id);
     let version = island(s, id)
-        .and_then(|item| item["version"].as_str())
+        .and_then(|i| i["version"].as_str())
         .unwrap_or("v1")
         .to_owned();
-    s.widgets.live.remove(id);
-    s.widgets.clear_hover(id);
+    s.widgets.drop_live(id);
     poll(s, Instant::now(), true);
-    let job = s
+    let pos = s
         .widgets
         .jobs
         .iter()
-        .position(|job| matches!(job, Job::Code { island, .. } if island == id))
-        .map(|at| s.widgets.jobs.remove(at))
+        .position(|j| matches!(j, Job::Code { island, .. } if island == id))
         .expect("fixture code read");
+    let job = s.widgets.jobs.remove(pos);
     finish(
         s,
         job,
         Ok(json!({ "code": code, "version": version, "kept": null })),
     );
-    if let Some(sources) = data.as_object() {
-        for (name, value) in sources {
-            let run = run_scope(s, id).expect("fixture run");
-            finish(
-                s,
-                Job::Source {
-                    island: id.into(),
-                    run,
-                    name: name.clone(),
-                },
-                Ok(json!({ "data": value })),
-            );
-        }
+    for (name, value) in data.as_object().into_iter().flatten() {
+        let run = run_scope(s, id).expect("fixture run");
+        finish(
+            s,
+            Job::Source {
+                island: id.into(),
+                run,
+                name: name.clone(),
+            },
+            Ok(json!({ "data": value })),
+        );
     }
 }
 
@@ -1472,7 +1415,7 @@ pub(crate) fn fixture_press_first(s: &mut State, id: &str) {
         }
         node["c"].as_array()?.iter().find_map(first)
     }
-    if let Some(h) = s.widgets.live.get(id).and_then(|live| first(&live.tree)) {
+    if let Some(h) = s.widgets.live.get(id).and_then(|l| first(&l.tree)) {
         let run = run_scope(s, id);
         fire(s, run.as_ref(), id, h, Value::Null);
     }
@@ -1496,8 +1439,8 @@ pub(super) fn stage_card(
         && let Some(main) = s
             .bots
             .iter()
-            .find(|bot| bot["main"] == true)
-            .and_then(|bot| bot["id"].as_str())
+            .find(|b| b["main"] == true)
+            .and_then(|b| b["id"].as_str())
     {
         s.select_bot(main.to_owned());
     }
@@ -1538,17 +1481,12 @@ pub(super) fn stage_card(
 
 /// After the server clears a widget's stored data, reset an open runtime's `kept` cleanly.
 pub(super) fn cleared(s: &mut State, id: &str) {
-    let Some(live) = s.widgets.live.get_mut(id) else {
-        return;
-    };
+    let Some(live) = live_mut(s, id) else { return };
     live.kept = Value::Null;
     live.data_version.clear();
-    live.reloading_data = None;
-    live.data_retry_after = None;
-    live.data_gen = live.data_gen.wrapping_add(1);
+    live.bump_data();
     if live.widget.is_some() {
-        live.set(json!({ "kept": Value::Null }));
-        live.render();
+        live.update(json!({ "kept": Value::Null }));
     }
 }
 
@@ -1557,15 +1495,17 @@ pub(super) fn diagnostic_keys(s: &State, id: &str) -> (Vec<String>, Vec<String>)
     let Some(live) = s.widgets.live.get(id) else {
         return (Vec::new(), Vec::new());
     };
-    let mut data_keys: Vec<String> = live.data.keys().cloned().collect();
-    data_keys.sort();
-    let mut kept_keys: Vec<String> = live
-        .kept
-        .as_object()
-        .map(|obj| obj.keys().cloned().collect())
-        .unwrap_or_default();
-    kept_keys.sort();
-    (data_keys, kept_keys)
+    let sorted = |iter: serde_json::map::Keys<'_>| {
+        let mut keys: Vec<String> = iter.cloned().collect();
+        keys.sort();
+        keys
+    };
+    (
+        sorted(live.data.keys()),
+        live.kept
+            .as_object()
+            .map_or_else(Vec::new, |o| sorted(o.keys())),
+    )
 }
 
 /// The pane body: the checks the server asks for, then the parts or the error.
@@ -1575,37 +1515,24 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
     };
     let live = s.widgets.live.get(id);
     let mut page = col().key(format!("widget-{id}")).w_full().gap(10.0);
-    if let Some(schedule_error) = item["schedule_error"]
+    if let Some(err) = item["schedule_error"]
         .as_str()
         .map(str::trim)
         .filter(|e| !e.is_empty())
     {
-        page = page.child(schedule_warning(s, k, id, schedule_error));
+        page = page.child(schedule_warning(s, k, id, err));
     }
-    let blocked = live.and_then(|l| l.blocked.as_deref());
-    let needs_approval = !approved(item) || blocked == Some("needs_approval");
-    let busy = !s.ready;
-    if needs_approval {
+    let (blocked, busy) = (live.and_then(|l| l.blocked.as_deref()), !s.ready);
+    if !approved(item) || blocked == Some("needs_approval") {
         page = page.child(approval(s, k, id, item, busy));
-    }
-    let missing: Vec<String> = live
-        .map(Live::secrets)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| {
-            item["secrets"][name] != true
-                || blocked.is_some_and(|b| b.strip_prefix("needs_secret:") == Some(name))
-        })
-        .collect();
-    if !needs_approval {
-        for name in &missing {
-            page = page.child(secret(s, k, id, name, busy));
+    } else if let Some(live) = live {
+        for name in live.secret_iter() {
+            if item["secrets"][name] != true || blocked == Some(&format!("needs_secret:{name}")) {
+                page = page.child(secret(s, k, id, name, busy));
+            }
         }
     }
-    if let Some(ask) = live
-        .and_then(|l| l.asks.front())
-        .filter(|ask| !ask.immediate)
-    {
+    if let Some(ask) = live.and_then(|l| l.asks.front()).filter(|a| !a.immediate) {
         page = page.child(confirm(
             s,
             k,
@@ -1614,43 +1541,28 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
             live.is_some_and(|l| l.sending),
         ));
     }
-    match live {
+    page = page.child(match live {
         Some(Live {
-            error: Some(error), ..
-        }) => page = page.child(failure(s, k, id, error)),
-        Some(live) if !live.tree.is_null() => {
-            page = page.child(nodes::tree(s, k, id, &live.tree));
-        }
-        _ => {
-            page = page.child(
-                row()
-                    .key("widget-loading")
-                    .w_full()
-                    .h(80.0)
-                    .center()
-                    .child(super::parts::spinner(k, 16.0)),
-            )
-        }
-    }
+            error: Some(err), ..
+        }) => failure(s, k, id, err),
+        Some(live) if !live.tree.is_null() => nodes::tree(s, k, id, &live.tree),
+        _ => row()
+            .key("widget-loading")
+            .w_full()
+            .h(80.0)
+            .center()
+            .child(super::parts::spinner(k, 16.0)),
+    });
     if let Some(note) = live.and_then(|l| l.note.as_deref()) {
-        page = page.child(
-            text(note)
-                .key("widget-note")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
+        page = page.child(pane_txt(k, 12.0, 400.0, k.c.text_muted, note).key("widget-note"));
     }
-    // Mounted anew when the theme turns or a program arrives, so `ctx.dark` follows both.
-    let (dark, themed_id) = (k.dark, id.to_owned());
+    let (dark, themed_id, measured_id) = (k.dark, id.to_owned(), id.to_owned());
     let loaded = live.filter(|l| l.widget.is_some()).map(|l| l.run.serial);
     page = page.child(
         el().key(format!("widget-theme-{dark}-{loaded:?}"))
             .absolute(0.0, 0.0)
             .on_layout(move |s: &mut State, _| themed(s, &themed_id, dark)),
     );
-    use crate::theme::RING;
-    let measured_id = id.to_owned();
     let scroll = col()
         .key("widget-scroll")
         .grow(1.0)
@@ -1659,37 +1571,66 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
             stick_bottom: false,
         })
         .child(page)
-        .on_layout(move |s: &mut State, rect| measured(s, &measured_id, rect[2] - RING));
-    // Reaches out by a focused field's ring and pads it back; the scrollbar's own room is
-    // enough on the right.
-    super::parts::scrollbar(k, scroll.pl(RING).pt(RING))
-        .ml(-RING)
-        .mt(-RING)
+        .on_layout(move |s: &mut State, rect| measured(s, &measured_id, rect[2] - T::RING));
+    super::parts::scrollbar(k, scroll.pl(T::RING).pt(T::RING))
+        .ml(-T::RING)
+        .mt(-T::RING)
 }
 
-/// A boxed notice in the pane: a title, lines, and its own controls under them.
-fn notice(k: &Kit, key: &str, title: String, lines: Vec<String>, controls: El) -> El {
-    let mut card = crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
+#[derive(Clone, Copy)]
+enum Btn {
+    Plain,
+    Submit,
+    Ghost,
+    BusySubmit,
+}
+
+fn btn(
+    k: &Kit,
+    key: impl Into<String>,
+    lbl: &str,
+    kind: Btn,
+    off: bool,
+    on: impl Fn(&mut State) + 'static,
+) -> El {
+    let b = T::Button::new(tr(lbl))
+        .control_size(rune_kit::ControlSize::Small)
+        .disabled(off)
+        .loading(matches!(kind, Btn::BusySubmit) && off)
+        .on_press(on);
+    match kind {
+        Btn::Submit | Btn::BusySubmit => b.variant(BV::Submit),
+        Btn::Ghost => b.variant(BV::Ghost),
+        Btn::Plain => b,
+    }
+    .build_keeps_typing(k)
+    .key(key.into())
+}
+
+fn btn_row(btns: impl IntoIterator<Item = El>) -> El {
+    row().w_full().gap(6.0).justify_end().children(btns)
+}
+
+fn notice(
+    k: &Kit,
+    key: &str,
+    title: String,
+    lines: impl IntoIterator<Item = String>,
+    controls: El,
+) -> El {
+    T::raise_on(k, col(), T::face_fill(k))
         .key(key)
         .w_full()
         .gap(6.0)
         .padding(12.0)
-        .radius(crate::theme::radius::MD)
-        .child(
-            text(title)
-                .font(font(k, 13.0, 600.0))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
-        );
-    for line in lines {
-        card = card.child(
-            text(line)
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
-    }
-    card.child(controls.mt(4.0))
+        .radius(R::MD)
+        .child(pane_txt(k, 13.0, 600.0, k.c.text_base, title))
+        .children(
+            lines
+                .into_iter()
+                .map(|l| pane_txt(k, 12.0, 400.0, k.c.text_muted, l)),
+        )
+        .child(controls.mt(4.0))
 }
 
 fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
@@ -1697,45 +1638,35 @@ fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
         .as_array()
         .into_iter()
         .flatten()
-        // The server writes these lines in Chinese with the names filled in.
-        .filter_map(|ask| ask.as_str())
-        .map(|ask| format!("• {}", genmubot_client_core::i18n::t_server(ask)))
-        .collect();
+        .filter_map(Value::as_str)
+        .map(|ask| format!("• {}", i18n::t_server(ask)));
     let version = s
         .widgets
         .live
         .get(id)
-        .map(|live| live.run.version.clone())
+        .map(|l| l.run.version.clone())
         .filter(|v| !v.is_empty())
         .or_else(|| item["version"].as_str().map(str::to_owned))
         .unwrap_or_default();
     let island = id.to_owned();
+    let ok = btn(k, "widget-approve", "允许", Btn::Submit, busy, move |s| {
+        if let Some(run) = run_scope(s, &island)
+            && run.version == version
+            && current(s, &island, &run)
+        {
+            s.widgets.jobs.push(Job::Approve {
+                island: island.clone(),
+                run,
+                version: version.clone(),
+            });
+        }
+    });
     notice(
         k,
         "widget-approval",
         tr("这个挂件要你允许："),
         asks,
-        row().justify_end().w_full().child(
-            crate::theme::Button::new(tr("允许"))
-                .variant(rune_kit::ButtonVariant::Submit)
-                .control_size(rune_kit::ControlSize::Small)
-                .disabled(busy)
-                .on_press(move |s: &mut State| {
-                    let Some(run) = run_scope(s, &island) else {
-                        return;
-                    };
-                    if run.version != version || !current(s, &island, &run) {
-                        return;
-                    }
-                    s.widgets.jobs.push(Job::Approve {
-                        island: island.clone(),
-                        run,
-                        version: version.clone(),
-                    });
-                })
-                .build_keeps_typing(k)
-                .key("widget-approve"),
-        ),
+        btn_row([ok]),
     )
 }
 
@@ -1743,72 +1674,70 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
     let key = secret_key(id, name);
     let edit = s.edits.get(&key).cloned().unwrap_or_default();
     let ready = !busy && !trim_js(&edit.text).is_empty();
-    let (edit_key, save_key) = (key.clone(), key.clone());
-    let (island, secret) = (id.to_owned(), name.to_owned());
+    let (ek, sk, island, sec) = (key.clone(), key, id.to_owned(), name.to_owned());
     let save = move |s: &mut State| {
         let value = s
             .edits
-            .get(&save_key)
+            .get(&sk)
             .map(|e| trim_js(&e.text).to_owned())
             .unwrap_or_default();
-        if !value.is_empty() {
-            let Some(run) = run_scope(s, &island) else {
-                return;
-            };
+        if !value.is_empty()
+            && let Some(run) = run_scope(s, &island)
+        {
             s.widgets.jobs.push(Job::Secret {
                 island: island.clone(),
                 run,
-                name: secret.clone(),
+                name: sec.clone(),
                 value,
             });
         }
     };
-    let save_again = save.clone();
+    let save2 = save.clone();
     let field = TextInput::new(&edit)
         .secure()
         .label(name.to_owned())
         .placeholder(tr("密钥"))
         .width(None)
         .disabled(busy)
-        .on_edit(move |s: &mut State| s.edits.entry(edit_key.clone()).or_default())
-        .on_submit(move |s: &mut State, _| save_again(s))
+        .on_edit(move |s: &mut State| s.edits.entry(ek.clone()).or_default())
+        .on_submit(move |s: &mut State, _| save2(s))
         .build(k)
         .key(format!("widget-secret-{name}"))
         .grow(1.0)
         .min_w(0.0);
+    let b = btn(
+        k,
+        format!("widget-secret-save-{name}"),
+        "保存",
+        Btn::Submit,
+        !ready,
+        save,
+    );
     notice(
         k,
         &format!("widget-secret-card-{name}"),
-        genmubot_client_core::i18n::t("填写密钥「{0}」", &[name]),
-        vec![tr("只存在你的服务器上，挂件读不到。")],
-        row().w_full().gap(6.0).center_y().child(field).child(
-            crate::theme::Button::new(tr("保存"))
-                .variant(rune_kit::ButtonVariant::Submit)
-                .control_size(rune_kit::ControlSize::Small)
-                .disabled(!ready)
-                .on_press(save)
-                .build_keeps_typing(k)
-                .key(format!("widget-secret-save-{name}")),
-        ),
+        i18n::t("填写密钥「{0}」", &[name]),
+        [tr("只存在你的服务器上，挂件读不到。")],
+        row().w_full().gap(6.0).center_y().child(field).child(b),
     )
 }
 
-/// Like an approval in the chat, in words and never in code: the service, a verb, and what the
-/// request carries as rows.
 fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
     use super::timeline::approvals;
-    // The queue keeps the original operation; only the displayed copy is redacted.
     let mut shown = crate::presentation::redacted_approval_display(ask);
-    let method = shown["method"].as_str().unwrap_or("POST").to_owned();
-    let path = shown["path"].as_str().unwrap_or_default().to_owned();
-    let own = shown["connector"] == genmubot_widget::OWN;
-    let (service, doing) = if own {
-        // Which Bot, by the name the owner knows it by.
+    let (method, path) = (
+        shown["method"].as_str().unwrap_or("POST").to_owned(),
+        shown["path"].as_str().unwrap_or_default().to_owned(),
+    );
+    let (service, doing) = if shown["connector"] == genmubot_widget::OWN {
         let place: Vec<&str> = path
             .split('/')
-            .map(|part| {
-                let bot = s.bots.iter().find(|bot| bot["id"] == part);
-                bot.and_then(|bot| bot["name"].as_str()).unwrap_or(part)
+            .map(|p| {
+                s.bots
+                    .iter()
+                    .find(|b| b["id"] == p)
+                    .and_then(|b| b["name"].as_str())
+                    .unwrap_or(p)
             })
             .collect();
         shown["path"] = place.join("/").into();
@@ -1823,40 +1752,34 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
             approvals::doing(&method, &path),
         )
     };
-    let ask = &shown;
-    let (cancel_id, accept_id) = (id.to_owned(), id.to_owned());
-    let controls = row()
-        .w_full()
-        .gap(6.0)
-        .justify_end()
-        .child(
-            crate::theme::Button::new(tr("取消"))
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Small)
-                .disabled(sending)
-                .on_press(move |s: &mut State| decline(s, &cancel_id))
-                .build_keeps_typing(k)
-                .key("widget-request-cancel"),
-        )
-        .child(
-            crate::theme::Button::new(tr("批准"))
-                .variant(rune_kit::ButtonVariant::Submit)
-                .control_size(rune_kit::ControlSize::Small)
-                .loading(sending)
-                .disabled(sending)
-                .on_press(move |s: &mut State| accept(s, &accept_id))
-                .build_keeps_typing(k)
-                .key("widget-request-confirm"),
-        );
+    let (cid, aid) = (id.to_owned(), id.to_owned());
+    let controls = btn_row([
+        btn(
+            k,
+            "widget-request-cancel",
+            "取消",
+            Btn::Ghost,
+            sending,
+            move |s| decline(s, &cid),
+        ),
+        btn(
+            k,
+            "widget-request-confirm",
+            "批准",
+            Btn::BusySubmit,
+            sending,
+            move |s| accept(s, &aid),
+        ),
+    ]);
     notice(
         k,
         "widget-request",
         tr("挂件要替你操作："),
-        vec![format!("{service}\u{2003}{doing}")],
+        [format!("{service}\u{2003}{doing}")],
         col()
             .w_full()
             .gap(10.0)
-            .children(approvals::asked(ask, true, &[], k))
+            .children(approvals::asked(&shown, true, &[], k))
             .child(controls),
     )
 }
@@ -1865,47 +1788,52 @@ fn accept(s: &mut State, id: &str) {
     if !run_scope(s, id).is_some_and(|run| current(s, id, &run)) {
         return;
     }
-    let Some(live) = s.widgets.live.get_mut(id) else {
+    let Some(live) = live_mut(s, id).filter(|l| !l.sending) else {
         return;
     };
-    if live.sending {
-        return;
-    }
-    let Some(ask) = live.asks.pop_front() else {
+    let Some(mut ask) = live.asks.pop_front() else {
         return;
     };
     live.sending = true;
     let call = ask.body["id"].as_u64().unwrap_or_default();
-    let mut body = ask.body;
-    if let Some(fields) = body.as_object_mut() {
+    if let Some(fields) = ask.body.as_object_mut() {
         fields.remove("id");
     }
+    let run = live.run.clone();
     s.widgets.jobs.push(Job::Request {
         island: id.into(),
-        run: live.run.clone(),
+        run,
         call,
-        body,
+        body: ask.body,
     });
 }
 
 fn decline(s: &mut State, id: &str) {
-    let Some(live) = s.widgets.live.get_mut(id) else {
-        return;
-    };
-    let Some(ask) = live.asks.pop_front() else {
+    let Some(ask) = live_mut(s, id).and_then(|l| l.asks.pop_front()) else {
         return;
     };
     let call = ask.body["id"].as_u64().unwrap_or_default();
-    let effects = live
-        .widget
-        .as_ref()
+    let effects = s
+        .widgets
+        .live
+        .get(id)
+        .and_then(|l| l.widget.as_ref())
         .map(|w| w.done(call, &Value::Null, Some("The owner declined")));
     apply(s, id, effects, Instant::now(), false);
 }
 
 fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
-    let ink = k.c.warning.fg;
-    let (island, said) = (id.to_owned(), error.to_owned());
+    let (ink, island, said) = (k.c.warning.fg, id.to_owned(), error.to_owned());
+    let fix = btn(
+        k,
+        "widget-schedule-fix",
+        "让 AI 修",
+        Btn::Ghost,
+        !s.ready || s.busy,
+        move |s| {
+            island_dock::ask_fix(s, &island, &said, "schedule");
+        },
+    );
     row()
         .key("widget-schedule-error")
         .role("alert")
@@ -1914,76 +1842,60 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
         .px(10.0)
         .py(6.0)
         .center_y()
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
+        .radius(R::MD)
+        .fill(T::tint(k))
         .child(
             rune::icon(&icons::TRIANGLE_ALERT, 16.0)
                 .color(ink)
                 .a11y_hidden(),
         )
         .child(
-            text(error.to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(ink)
+            pane_txt(k, 12.0, 400.0, ink, error.to_owned())
                 .max_lines(2)
-                .wrap_anywhere()
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            crate::theme::Button::new(tr("让 AI 修"))
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Small)
-                .disabled(!s.ready || s.busy)
-                .on_press(move |s: &mut State| {
-                    super::island_dock::ask_fix(s, &island, &said, "schedule")
-                })
-                .build_keeps_typing(k)
-                .key("widget-schedule-fix"),
-        )
+        .child(fix)
 }
 
 fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
     let (again, island, said) = (id.to_owned(), id.to_owned(), error.to_owned());
+    let controls = btn_row([
+        btn(
+            k,
+            "widget-retry",
+            "重试",
+            Btn::Plain,
+            !s.ready,
+            move |s| s.widgets.drop_live(&again),
+        ),
+        btn(
+            k,
+            "widget-fix",
+            "让 AI 修",
+            Btn::Plain,
+            !s.ready || s.busy,
+            move |s| {
+                island_dock::ask_fix(s, &island, &said, "runtime");
+            },
+        ),
+    ]);
     notice(
         k,
         "widget-error",
         tr("挂件出错了"),
-        vec![error.to_owned()],
-        row()
-            .w_full()
-            .gap(6.0)
-            .justify_end()
-            .child(
-                crate::theme::Button::new(tr("重试"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .disabled(!s.ready)
-                    // A new run loads the code again, as closing and opening the pane does.
-                    .on_press(move |s: &mut State| {
-                        s.widgets.live.remove(&again);
-                        s.widgets.clear_hover(&again);
-                    })
-                    .build_keeps_typing(k)
-                    .key("widget-retry"),
-            )
-            .child(
-                crate::theme::Button::new(tr("让 AI 修"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .disabled(!s.ready || s.busy)
-                    .on_press(move |s: &mut State| {
-                        super::island_dock::ask_fix(s, &island, &said, "runtime")
-                    })
-                    .build_keeps_typing(k)
-                    .key("widget-fix"),
-            ),
+        [error.to_owned()],
+        controls,
     )
 }
 
 /// A source can be refreshed only while its current widget can read it.
 pub(super) fn refresh_enabled(s: &State, id: &str) -> Option<bool> {
     let live = s.widgets.live.get(id)?;
-    (!live.sources().is_empty() && readable(island(s, id)?, live))
-        .then_some(s.ready && live.fetching.is_empty())
+    let has = live.manifest["sources"]
+        .as_object()
+        .is_some_and(|m| !m.is_empty());
+    (has && readable(island(s, id)?, live)).then_some(s.ready && live.fetching.is_empty())
 }
 
 pub(super) fn refresh_sources(s: &mut State, id: &str) {
@@ -2002,7 +1914,7 @@ pub(super) fn refresh_key(s: &State, k: &Kit, id: &str) -> Option<El> {
         format!("island-refresh-{id}"),
         tr("刷新"),
         &icons::REFRESH,
-        super::island_dock::key_size(s, &id),
+        island_dock::key_size(s, &id),
         k,
         !enabled,
         move |s| refresh_sources(s, &id),
@@ -2039,15 +1951,13 @@ mod cache_tests {
         for i in 0..(MAX_WIDGET_IMAGES + 8) {
             let url = format!("https://example.test/img/{i}.png");
             assert!(live.record_fetch(url.clone()));
-            *live.fetched.get_mut(&url).unwrap() = true;
             live.insert_image(url, images.load(pixel.clone()));
             assert!(live.images.len() <= MAX_WIDGET_IMAGES);
-            assert!(live.fetched.len() <= MAX_WIDGET_IMAGES);
+            assert!(live.images.fetched_len() <= MAX_WIDGET_IMAGES);
         }
         assert_eq!(live.images.len(), MAX_WIDGET_IMAGES);
-        assert_eq!(live.fetched.len(), MAX_WIDGET_IMAGES);
+        assert_eq!(live.images.fetched_len(), MAX_WIDGET_IMAGES);
         assert!(!live.images.contains_key("https://example.test/img/0.png"));
-        assert!(!live.fetched.contains_key("https://example.test/img/0.png"));
         assert!(live.images.contains_key("https://example.test/img/8.png"));
 
         // Private source URL check computes data_text lazily once and invalidates when data changes.
@@ -2096,12 +2006,11 @@ mod cache_tests {
 
         for url in &urls {
             assert!(live.record_fetch(url.clone()));
-            *live.fetched.get_mut(url).unwrap() = true;
             live.insert_image(url.clone(), images.load(pixel.clone()));
         }
         // All 32 visible images stay cached and never trigger re-fetch thrashing.
         assert_eq!(live.images.len(), count);
-        assert_eq!(live.fetched.len(), count);
+        assert_eq!(live.images.fetched_len(), count);
         for url in &urls {
             assert!(live.images.contains_key(url));
             assert!(!live.record_fetch(url.clone()));
@@ -2118,8 +2027,62 @@ mod cache_tests {
             ]
         }));
         assert_eq!(live.images.len(), MAX_WIDGET_IMAGES);
-        assert_eq!(live.fetched.len(), MAX_WIDGET_IMAGES);
+        assert_eq!(live.images.fetched_len(), MAX_WIDGET_IMAGES);
         assert!(live.images.contains_key(&urls[0]));
         assert!(live.images.contains_key(&urls[1]));
+    }
+
+    #[test]
+    fn edited_reply_card_resolution_cache_hits_and_invalidates_on_edit() {
+        clear_cache();
+        let mut s = State::default();
+        let source = r#"[{"t":"slider","p":{"key":"n","min":0,"max":10,"value":2}},{"t":"stat","p":{"label":"Total","value":{"field":"n","mul":5}}}]"#;
+        s.replies.set("reply-cache-test", "n", json!(4));
+        let first = parsed_for(&s, source, false, "reply-cache-test").unwrap();
+        assert_eq!(first["c"][1]["p"]["value"], "20");
+
+        // Same revision returns the exact same cached Arc without re-projecting.
+        let second = parsed_for(&s, source, false, "reply-cache-test").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Updating the edit bumps revision and invalidates the cache entry.
+        s.replies.set("reply-cache-test", "n", json!(7));
+        let third = parsed_for(&s, source, false, "reply-cache-test").unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third["c"][1]["p"]["value"], "35");
+    }
+
+    #[test]
+    fn initial_code_load_receives_theme_and_known_width_in_single_render() {
+        let code = r#"
+            let renders = 0;
+            widget({
+                view: ({ dark, width }) => {
+                    renders++;
+                    return text(`r=${renders};dark=${dark};w=${width}`);
+                }
+            });
+        "#;
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            dark: true,
+            theme_mode: "dark".into(),
+            islands: vec![json!({"id":"w", "name":"Init", "version":"v1"})],
+            ..State::default()
+        };
+        s.widgets.pane_widths.insert("w".into(), 312.0);
+        fixture_load(&mut s, "w", code, json!({}));
+        assert_eq!(
+            s.widgets.live["w"].tree["p"]["value"],
+            "r=1;dark=true;w=312"
+        );
+        // Subsequent layout callbacks with matching theme and width must NOT re-render.
+        themed(&mut s, "w", true);
+        measured(&mut s, "w", 312.0);
+        assert_eq!(
+            s.widgets.live["w"].tree["p"]["value"],
+            "r=1;dark=true;w=312"
+        );
     }
 }
