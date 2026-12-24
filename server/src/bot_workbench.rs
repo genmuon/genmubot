@@ -1078,6 +1078,10 @@ pub struct BotMessage {
     /// A non-interrupting follow-up is scoped to the turn visible at send time.
     #[serde(default)]
     expected_task: Option<String>,
+    /// The one open question these words were typed for, away from the chat (a notification).
+    /// They answer that question or are refused, never whatever is open by the time they arrive.
+    #[serde(default)]
+    expected_question: Option<String>,
     /// Per-turn execution mode: `"execute"` (default) or `"plan"` (read-only planning).
     #[serde(default)]
     pub mode: Option<String>,

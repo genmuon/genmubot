@@ -1119,6 +1119,51 @@ fn selection_action_sends_only_its_quote_even_while_the_target_chat_loads() {
     );
 }
 #[test]
+fn a_notification_reply_names_its_question_or_waits_its_turn() {
+    for question in [None, Some("ask-1")] {
+        let (mut state, receive, events) = connected();
+        state.bots = vec![
+            json!({"id": "alpha", "name": "Alpha"}),
+            json!({"id": "beta", "name": "Beta"}),
+        ];
+        let session = state.backend_session.unwrap();
+        let selected = state.selected.clone();
+        state.drafts.insert("beta".into(), "unfinished".into());
+        crate::view::quick_action::reply(
+            &mut state,
+            "notice",
+            composition::Scope::new(session, "beta", None),
+            question.map(str::to_owned),
+            "yes",
+        );
+        poll(&mut state, 0.0, &mut Tx::default());
+        let sends = || {
+            receive
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Send { body, .. } => Some(body),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let sent = sends();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["request_id"], "quick-notice");
+        assert_eq!(sent[0]["content"], "yes");
+        // Queued words cannot answer, steer or stop anything; an answer says what it answers.
+        assert_eq!(sent[0]["queue"] == true, question.is_none());
+        assert_eq!(sent[0]["expected_question"].as_str(), question);
+        events.send(Event::SessionReset).unwrap();
+        poll(&mut state, 0.0, &mut Tx::default());
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert!(sends().is_empty(), "never sent again");
+        assert_eq!(state.drafts["beta"], "unfinished\n\nyes");
+        assert_eq!(state.selected, selected);
+        assert!(state.error.as_deref().unwrap().contains("Beta"));
+    }
+}
+
+#[test]
 fn a_long_message_upload_lost_with_its_session_unlocks_the_composer() {
     let (mut state, _, _) = connected();
     state.long_send.insert(
