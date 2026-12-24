@@ -478,5 +478,9 @@ pub(super) async fn forget_draft(a: &Account, id: &str) -> Result<(), String> {
     let list = listing(&mut s).await?;
     park(a, s, None);
     let drafts = find(&list, "drafts").ok_or("这个邮箱没有草稿箱")?;
-    remove(a, drafts, &id).await.map(drop)
+    match remove(a, drafts, &id).await {
+        // Already deleted elsewhere, which is all that was wanted.
+        Err(e) if e == GONE => Ok(()),
+        done => done.map(drop),
+    }
 }

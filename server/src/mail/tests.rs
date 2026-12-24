@@ -919,7 +919,9 @@ async fn an_imap_mailbox_lists_reads_marks_moves_and_deletes() {
     assert!(!heard.contains("1,2"), "{heard}");
     // Replaced, then sent: each old draft is moved to the trash, never expunged.
     for id in [4, 9] {
-        let moved = format!("SELECT \"Drafts\"\nCAPABILITY\nUID MOVE {id} \"&XfJSIJZk-\"");
+        let moved = format!(
+            "SELECT \"Drafts\"\nUID SEARCH UID {id}\nCAPABILITY\nUID MOVE {id} \"&XfJSIJZk-\""
+        );
         assert!(heard.contains(&moved), "{moved} in {heard}");
     }
     for said in [
@@ -1179,6 +1181,8 @@ fn move_commands(heard: &Mutex<Vec<String>>) -> Vec<String> {
         .unwrap()
         .iter()
         .filter(|command| command.starts_with("UID ") || *command == "EXPUNGE")
+        // Each of these begins by looking whether the letters are there.
+        .filter(|command| !command.starts_with("UID SEARCH UID "))
         .cloned()
         .collect()
 }
@@ -1662,6 +1666,131 @@ async fn new_letters_run_even_when_saving_the_cursor_fails() {
     }
 }
 #[tokio::test]
+async fn a_letter_the_server_refuses_is_never_taken_as_none() {
+    let solo = crate::solo_app();
+    let inbox = Arc::new(Mutex::new(ImapInbox {
+        validity: 11,
+        uids: vec![7, 8],
+    }));
+    let port = imap_server_with(
+        Arc::default(),
+        "IMAP4rev1",
+        Some("damaged 8"),
+        None,
+        Some(inbox.clone()),
+    )
+    .await;
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute_batch("INSERT INTO bots(id,name,provider,project) VALUES('m','m','codex','/'),('w','w','codex','/'); INSERT INTO bot_metadata(bot_id,is_main) VALUES('m',1);").unwrap();
+    let island = islands::add(&solo, &c, "m", "邮箱", Some("mail")).unwrap();
+    let a = app(c);
+    let store = &a.connectors.store;
+    store
+        .update(&key(&island), |e| {
+            e.fields = fields("imap", port, 1);
+            e.fields.insert("bot".into(), "w".into());
+            e.fields.insert("watched".into(), "11:7".into());
+        })
+        .unwrap();
+    let watched = || store.get(&key(&island)).unwrap().fields["watched"].clone();
+    // Alone it could be a server too busy to answer: the letter stays new for the next look.
+    let error = watch(&a, &island).await.unwrap_err();
+    assert!(error.contains("Operation denied"), "{error}");
+    assert_eq!(watched(), "11:7");
+    // Beside a letter that does come it holds up neither that one nor the ones after it, and it
+    // is still named.
+    inbox.lock().unwrap().uids.push(9);
+    watch(&a, &island).await.unwrap();
+    wait_workers(&a).await;
+    assert_eq!(watched(), "11:9");
+    let told: String =
+        a.db()
+            .query_row(
+                "SELECT p.prompt FROM bot_messages m JOIN task_execution_prompts p ON p.task_id=m.task_id WHERE m.bot_id='w'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert!(told.contains("周报（id 9）"), "{told}");
+    assert!(told.contains("（id 8）"), "{told}");
+    // A list shows it by its id among the others.
+    let unread = Request {
+        connector: CONNECTOR.into(),
+        method: "GET".into(),
+        path: format!("/{island}/messages"),
+        query: [("unseen".to_owned(), json!("1"))].into_iter().collect(),
+        body: None,
+    };
+    let listed = request(&a, &a.connectors, &unread).await.unwrap();
+    let rows: Vec<_> = listed["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["id"].as_str().unwrap(), m["subject"].as_str()))
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2], ("8", None));
+}
+#[tokio::test]
+async fn a_refused_read_is_an_error_and_not_an_empty_folder() {
+    let a = crate::solo_app();
+    for (refuse, path, unseen) in [
+        ("LIST", "/i/folders", false),
+        ("UID SEARCH", "/i/messages", true),
+        ("UID FETCH", "/i/messages", true),
+        ("UID FETCH", "/i/messages/7", false),
+    ] {
+        let port = imap_server_with(Arc::default(), "IMAP4rev1", Some(refuse), None, None).await;
+        let hub = Hub::new(Store::memory());
+        let out = smtp_server(Arc::default()).await;
+        sign_in(&a, &hub, "i", fields("imap", port, out))
+            .await
+            .unwrap();
+        let mut call = Request {
+            connector: CONNECTOR.into(),
+            method: "GET".into(),
+            path: path.into(),
+            query: BTreeMap::new(),
+            body: None,
+        };
+        if unseen {
+            call.query.insert("unseen".into(), json!("1"));
+        }
+        let error = request(&a, &hub, &call).await.unwrap_err();
+        assert!(
+            error.contains("Operation denied"),
+            "{refuse} {path}: {error}"
+        );
+    }
+    // A page asked for by position goes on by UID.
+    let port = imap_server_with(Arc::default(), "IMAP4rev1", Some("FETCH"), None, None).await;
+    let account = from_fields(&fields("imap", port, 1)).unwrap();
+    let page = list(&a, &account, "INBOX", None, None, 0).await.unwrap();
+    assert_eq!(page["messages"][0]["subject"], "周报");
+}
+#[tokio::test]
+async fn a_letter_that_is_not_in_the_folder_is_not_marked_moved_or_deleted() {
+    let a = crate::solo_app();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let inbox = Arc::new(Mutex::new(ImapInbox {
+        validity: 1,
+        uids: vec![7],
+    }));
+    let port = imap_server_with(heard.clone(), "IMAP4rev1 MOVE", None, None, Some(inbox)).await;
+    let account = from_fields(&fields("imap", port, 1)).unwrap();
+    for ids in ["8", "7,8"] {
+        for body in [json!({"seen": true}), json!({"move_to": "Archive"})] {
+            let answer = change(&a, &account, "INBOX", ids, &body).await;
+            assert_eq!(answer, Err(GONE.into()), "{ids} {body}");
+        }
+        assert_eq!(remove(&account, "INBOX", ids).await, Err(GONE.into()));
+    }
+    assert_eq!(move_commands(&heard), [""; 0]);
+    // A draft already deleted elsewhere is what replacing it wants.
+    assert_eq!(compose::forget_draft(&account, "8").await, Ok(()));
+}
+#[tokio::test]
 async fn a_letter_opened_from_its_list_is_fetched_once_with_nothing_selected() {
     let a = crate::solo_app();
     let heard = Arc::new(Mutex::new(Vec::new()));
@@ -1718,8 +1847,8 @@ async fn a_letter_opened_from_its_list_is_fetched_once_with_nothing_selected() {
             &get(&format!("/i/messages/{id}"), Some("Archive")),
         )
         .await;
-        // Hung up on, it is that or the broken connection, as the race falls.
-        assert!(gone.is_err_and(|e| id == "500" || e == "没有这封邮件"));
+        // Hung up on, nobody has said that the letter is not there.
+        assert!(gone.is_err_and(|e| (e == GONE) == (id == "404")));
         let fetch = format!("UID FETCH {id} (UID BODY[] FLAGS)");
         let said = since(from);
         assert_eq!(said[..2], ["NOOP".to_owned(), fetch.clone()], "{said:?}");
@@ -2188,7 +2317,12 @@ async fn a_refused_mark_or_deletion_is_an_error_and_spares_other_letters() {
     let read = "UID STORE 7 +FLAGS (\\Seen)";
     let trash = "&XfJSIJZk-";
     let (old, new) = ("IMAP4rev1", "IMAP4rev1 UIDPLUS");
-    let cases: [(_, _, _, &[_]); 7] = [
+    let cases: [(_, _, _, &[_]); 10] = [
+        // Without its folders there is no telling a trash from none.
+        ("DELETE", new, Some("LIST"), &[]),
+        ("DELETE", new, Some("UID SEARCH UID "), &[]),
+        // Nor, unasked, which other letters EXPUNGE would take along.
+        ("DELETE", old, Some(search), &[search]),
         ("PATCH", old, Some("UID STORE "), &[read]),
         (
             "DELETE",

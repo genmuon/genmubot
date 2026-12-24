@@ -1,5 +1,6 @@
 //! MIME header/body parsing, HTML letter rendering, and POP3 local read tracking.
 use super::*;
+use async_imap::imap_proto::AttributeValue;
 
 /// Header words without the marks that turn text around (U+202E and kin): a forged sender
 /// uses them to show one address while being another.
@@ -65,17 +66,31 @@ pub(super) fn summarize(
 pub(super) const IMAP_SUMMARY_QUERY: &str =
     "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
 
-pub(super) fn summarize_fetched(f: &async_imap::types::Fetch) -> (Value, Option<String>) {
+/// One answer to that query: the letter's UID, its line and its only sender. An answer without a
+/// UID is about flags changed elsewhere.
+pub(super) fn summarize_fetched(
+    fetched: &[AttributeValue<'_>],
+) -> Option<(u32, Value, Option<String>)> {
+    let mut uid = None;
+    let mut header: &[u8] = &[];
     let mut seen = false;
     let mut flagged = false;
-    for flag in f.flags() {
-        match flag {
-            async_imap::types::Flag::Seen => seen = true,
-            async_imap::types::Flag::Flagged => flagged = true,
+    for value in fetched {
+        match value {
+            AttributeValue::Uid(n) => uid = Some(*n),
+            AttributeValue::BodySection {
+                data: Some(data), ..
+            }
+            | AttributeValue::Rfc822Header(Some(data)) => header = data,
+            AttributeValue::Flags(flags) => {
+                seen |= flags.iter().any(|flag| flag == "\\Seen");
+                flagged |= flags.iter().any(|flag| flag == "\\Flagged");
+            }
             _ => {}
         }
     }
-    let header = MessageParser::default().parse_headers(f.header().unwrap_or_default());
+    let uid = uid?;
+    let header = MessageParser::default().parse_headers(header);
     let single_sender = header.as_ref().and_then(|message| {
         let mut addresses = message.from()?.iter();
         let address = addresses.next().and_then(|from| from.address());
@@ -84,13 +99,8 @@ pub(super) fn summarize_fetched(f: &async_imap::types::Fetch) -> (Value, Option<
             _ => None,
         }
     });
-    let item = summarize(
-        f.uid.unwrap_or_default().to_string(),
-        header.as_ref(),
-        Some(seen),
-        Some(flagged),
-    );
-    (item, single_sender)
+    let item = summarize(uid.to_string(), header.as_ref(), Some(seen), Some(flagged));
+    Some((uid, item, single_sender))
 }
 /// Only the display fields of a letter exported by the mailbox belong in the timeline.
 /// Reading a conversation never opens the mailbox or reads a file from a Bot's workspace.
