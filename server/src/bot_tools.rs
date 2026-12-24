@@ -1626,14 +1626,11 @@ impl Scope {
                 )
             }
             "chat_search" => {
-                let c = self.app.db.lock().unwrap();
-                crate::search::recall(
-                    &self.app,
-                    &c,
-                    &self.bot,
-                    &self.task,
-                    arguments["query"].as_str().unwrap_or(""),
-                )
+                let (a, bot, task) = (self.app.clone(), self.bot.clone(), self.task.clone());
+                let query = arguments["query"].as_str().unwrap_or("").to_owned();
+                tokio::task::spawn_blocking(move || crate::search::recall(&a, &bot, &task, &query))
+                    .await
+                    .map_err(|_| "Could not search chats")?
             }
             "shared_skill_read" => {
                 let name = arguments["name"]
