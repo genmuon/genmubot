@@ -274,8 +274,7 @@ fn chat_tools(
         let beside = key_size + 2.0 + 4.0 * STRIP_INSET + STRIP_GAP;
         let left = spare - beside - span(&keys);
         let whole = !room || super::coordination::viewing_history(s);
-        let named = bot.filter(|_| !room);
-        let (tabs, out) = side_keys(s, k, (bot_id, named), whole, left, settings_width);
+        let (tabs, out) = side_keys(s, k, (bot_id, bot), (room, whole), left, settings_width);
         keys.extend(tabs);
         links = out;
     }
@@ -487,7 +486,7 @@ fn side_keys(
     s: &State,
     k: &Kit,
     (bot_id, bot): (&str, Option<&Value>),
-    whole: bool,
+    (room, whole): (bool, bool),
     left: f32,
     settings_width: f32,
 ) -> (Vec<El>, Vec<El>) {
@@ -508,6 +507,8 @@ fn side_keys(
     };
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, _, pending) = heading(s, bot_id, bot, name);
+    // A room has a name and members to say, but no face, context or conversations.
+    let bot = bot.filter(|_| !room);
     let ctx = dev_context(s, bot_id, bot, false);
     let repo = ctx.as_ref().filter(|_| s.developer).and_then(repository);
     let mut keys = Vec::new();

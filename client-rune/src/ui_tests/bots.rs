@@ -2716,6 +2716,18 @@ fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
 #[test]
 fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
     let mut rt = open_rt((1280., 800.), fixtures::working_room);
+    // Its key says which room it is and how many Bots are in it, as a Bot's says its conversation.
+    let id = rt.state.selected.clone().unwrap();
+    let room = rt.state.bots.iter().find(|b| b["id"] == id).unwrap();
+    let (name, members) = (room["name"].as_str().unwrap(), room["members"].as_array());
+    let count = members.unwrap().len().to_string();
+    let count = genmubot_client_core::i18n::t("{0} 个 Bot", &[&count]);
+    let says = format!("{}, {count}, {name}", tr("这段对话"));
+    let shown = rt.elements();
+    let key = shown
+        .iter()
+        .find(|e| e.key.as_deref() == Some("chat-side-toggle"));
+    assert_eq!(key.unwrap().help.as_deref(), Some(says.as_str()));
     rt.clicks(&["chat-side-toggle", "chat-side-toggle", "chat-side-toggle"]);
     only_in_chat_side(&rt, "chat-side-plan");
     rt.hidden(&[
