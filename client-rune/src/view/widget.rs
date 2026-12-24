@@ -610,6 +610,14 @@ pub(super) fn parts(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     nodes::tree(s, k, id, node)
 }
 
+/// What [`parts`] reads beyond its node, for whoever keeps the result between draws.
+pub(super) fn parts_env(s: &State, id: &str) -> impl std::hash::Hash + use<> {
+    (
+        s.widgets.live.get(id).map(|live| live.width.to_bits()),
+        super::conversation::typing(s, super::quota::PHONE),
+    )
+}
+
 pub(super) fn preview_status(s: &State, id: &str) -> (bool, bool) {
     let Some(live) = s.widgets.live.get(id) else {
         return (false, false);

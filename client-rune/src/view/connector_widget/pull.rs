@@ -1,10 +1,14 @@
 //! One PR as a 3-tab review workbench card over the window: what a PR's row in the GitHub widget
-//! opens, in place of a browser. Read afresh from `/project-updates/pull` each time it opens;
-//! GitHub's own page stays one key away in the header.
+//! opens, in place of a browser. Every opening reads the PR again, since its keys approve and merge
+//! the commit on screen; GitHub's own page stays one key away in the header.
+use super::card;
 use super::*;
+use crate::theme::{self, radius};
 use crate::view::badge::{Tone, badge};
+use crate::view::panels::{icons as picons, quiet_action, small_action, small_primary};
+use crate::view::tabs::{choices, named};
 use crate::view::timeline::approvals::label as muted;
-use crate::view::{diff, reader};
+use crate::view::{changes, code_block, diff, link_capsule, loading, markdown, menu::Menu, reader};
 use genmubot_client_core::i18n::t;
 use std::collections::{HashMap, HashSet};
 
@@ -25,31 +29,11 @@ pub(crate) enum PullTab {
     Checks,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MergeMethod {
-    #[default]
-    Squash,
-    Merge,
-    Rebase,
-}
-
-impl MergeMethod {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Squash => "squash",
-            Self::Merge => "merge",
-            Self::Rebase => "rebase",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Squash => "Squash",
-            Self::Merge => "Merge",
-            Self::Rebase => "Rebase",
-        }
-    }
-}
+const MERGE_METHODS: [(&str, &str); 3] = [
+    ("squash", "Squash"),
+    ("merge", "Merge"),
+    ("rebase", "Rebase"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteKind {
@@ -68,14 +52,8 @@ struct InlineTarget {
     excerpt: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingPreviewOpen {
-    head_sha: String,
-    wait_for_fresh: bool,
-}
-
+#[derive(Default)]
 pub(crate) struct Pull {
-    /// The widget it came from, `github` or `team-github`, whose connector reads it.
     pub(super) kind: &'static str,
     pub(super) repo: String,
     number: u64,
@@ -83,29 +61,19 @@ pub(crate) struct Pull {
     external_fallback: bool,
     return_panel: Option<String>,
     tab: PullTab,
-    /// Number of `/pull/files` pages requested so far (0 until user opens the Files tab).
     files_pages: u32,
-    /// File paths collapsed by the user on the Files tab.
     collapsed_files: HashSet<String>,
-    /// Active inline-comment target when the user clicks a diff line.
     inline_target: Option<InlineTarget>,
-    /// Active review thread reply target: `(thread_id, root_comment_id)`.
     replying_thread: Option<(String, u64)>,
-    /// Inline confirmation state for merging this PR.
     confirm_merge: bool,
-    merge_method: MergeMethod,
-    /// Pending write dispatched from this card instance, if any.
+    merge_method: usize,
     pending_write: Option<WriteKind>,
-    /// Confirmation message from the latest successful write.
     write_status: Option<String>,
-    /// Server refusal from the latest failed write.
     write_error: Option<String>,
-    /// Automatic background polls sent while this PR's preview is `pending`.
     preview_polls: u8,
-    /// When the next automatic preview poll is due while `pending`.
     preview_next_due: Option<std::time::Instant>,
-    /// Click-time `head_sha` revalidation waiting on a fresh `/pull/preview` reply.
-    pending_preview_open: Option<PendingPreviewOpen>,
+    /// `(head_sha, wait_for_fresh)` for click-time preview revalidation.
+    pending_preview_open: Option<(String, bool)>,
     handing: Option<(&'static str, bool)>,
 }
 
@@ -123,52 +91,36 @@ impl Pull {
             number,
             private,
             external_fallback,
-            return_panel: None,
-            tab: PullTab::Discussion,
-            files_pages: 0,
-            collapsed_files: HashSet::new(),
-            inline_target: None,
-            replying_thread: None,
-            confirm_merge: false,
-            merge_method: MergeMethod::Squash,
-            pending_write: None,
-            write_status: None,
-            write_error: None,
-            preview_polls: 0,
-            preview_next_due: None,
-            pending_preview_open: None,
-            handing: None,
+            ..Self::default()
         }
     }
 
     pub(crate) fn reset_preview(&mut self) {
         self.pending_preview_open = None;
-        self.preview_next_due = None;
         self.preview_polls = 0;
+        self.preview_next_due = None;
     }
 }
 
-/// A path that reads a PR's card detail. Kept distinct from `/pull/files?` and `/pull/preview?`
-/// so a 404 on sub-routes never triggers the legacy `no_card` fallback in `connector_widget::fetch`.
+fn with_pull(s: &mut State, f: impl FnOnce(&mut Pull)) {
+    if let Some(p) = s.connector_widgets.pull.as_mut() {
+        f(p);
+    }
+}
+
 pub(super) fn reads(path: &str) -> bool {
     super::route(path).1.starts_with("/project-updates/pull?")
 }
-
-/// A path that reads a PR's changed files / diffs.
 pub(super) fn files_reads(path: &str) -> bool {
     super::route(path)
         .1
         .starts_with("/project-updates/pull/files?")
 }
-
-/// A path that reads a PR's live web preview status.
 pub(super) fn preview_reads(path: &str) -> bool {
     super::route(path)
         .1
         .starts_with("/project-updates/pull/preview?")
 }
-
-/// A PR write route (review, comment, merge) answered via `connector_widget::answer`.
 pub(super) fn writes(path: &str) -> bool {
     matches!(
         super::route(path).1,
@@ -177,9 +129,8 @@ pub(super) fn writes(path: &str) -> bool {
             | "/project-updates/pull/merge"
     )
 }
-
 fn writing(s: &State) -> bool {
-    s.connector_widgets.reading.iter().any(|path| writes(path))
+    card::writing(s, writes)
 }
 
 fn is_read_only_team(s: &State, pull: &Pull) -> bool {
@@ -190,38 +141,30 @@ fn is_read_only_team(s: &State, pull: &Pull) -> bool {
             .is_some_and(super::read_only)
 }
 
-/// Whether the current user can perform GitHub write operations (comment, review, merge) on `pull`.
-/// Requires developer mode; true for personal `github`, true for `team-github` admins, and strictly
-/// false for non-admin (`read_only`) `team-github` members.
 pub(crate) fn can_write(s: &State, pull: &Pull) -> bool {
-    if !s.developer {
-        return false;
-    }
-    if !super::team(pull.kind) {
-        return true;
-    }
-    s.hooks.session().is_team_admin(s) && !is_read_only_team(s, pull)
+    s.developer
+        && (!super::team(pull.kind)
+            || (s.hooks.session().is_team_admin(s) && !is_read_only_team(s, pull)))
 }
 
 fn page(pull: &Pull, private: bool) -> String {
     github_page(&format!("/{}/pull/{}", pull.repo, pull.number), private)
 }
 
-/// The open PR's page on GitHub.
 pub(crate) fn link(s: &State) -> Option<String> {
-    let pull = s.connector_widgets.pull.as_ref()?;
-    Some(page(pull, pull.private))
+    s.connector_widgets
+        .pull
+        .as_ref()
+        .map(|p| page(p, p.private))
 }
 
-/// A main server without the card route keeps the widget's legacy fallback. A clicked PR link
-/// stays in the card and can report the failure there.
 pub(super) fn missing(s: &mut State, asked: &str) {
     s.connector_widgets.no_card[super::route(asked).0] = true;
     let Some(pull) = s
         .connector_widgets
         .pull
         .as_ref()
-        .filter(|pull| path(pull) == asked)
+        .filter(|p| path(p) == asked)
     else {
         return;
     };
@@ -239,28 +182,24 @@ pub(super) fn missing(s: &mut State, asked: &str) {
     s.dispatch(Action::OpenUrl(url));
 }
 
-pub(super) fn path(pull: &Pull) -> String {
-    let repo: String = url::form_urlencoded::byte_serialize(pull.repo.as_bytes()).collect();
+fn pull_route(kind: &str, sub: &str, repo: &str, number: u64, tail: &str) -> String {
+    let repo: String = url::form_urlencoded::byte_serialize(repo.as_bytes()).collect();
     super::at(
-        pull.kind,
-        &format!("/project-updates/pull?repo={repo}&number={}", pull.number),
+        kind,
+        &format!("/project-updates/pull{sub}?repo={repo}&number={number}{tail}"),
     )
+}
+
+pub(super) fn path(pull: &Pull) -> String {
+    pull_route(pull.kind, "", &pull.repo, pull.number, "")
 }
 
 pub(super) fn files_path(kind: &str, repo: &str, number: u64, page: u32) -> String {
-    let repo: String = url::form_urlencoded::byte_serialize(repo.as_bytes()).collect();
-    super::at(
-        kind,
-        &format!("/project-updates/pull/files?repo={repo}&number={number}&page={page}"),
-    )
+    pull_route(kind, "/files", repo, number, &format!("&page={page}"))
 }
 
 pub(super) fn preview_path(kind: &str, repo: &str, number: u64) -> String {
-    let repo: String = url::form_urlencoded::byte_serialize(repo.as_bytes()).collect();
-    super::at(
-        kind,
-        &format!("/project-updates/pull/preview?repo={repo}&number={number}"),
-    )
+    pull_route(kind, "/preview", repo, number, "")
 }
 
 pub(super) fn write_path(kind: &str, action: &str) -> String {
@@ -288,23 +227,22 @@ pub(super) fn reading(s: &State) -> Vec<String> {
 /// cannot ask for this, and any other row answers false. So does every row on a main server
 /// without the card: the row then opens its address on GitHub.
 pub(crate) fn open(s: &mut State, id: &str, pull: &Value) -> bool {
-    let item = s.islands.iter().find(|item| item["id"] == id);
-    let own = item
+    let item = s.islands.iter().find(|i| i["id"] == id);
+    let Some(kind) = item
         .and_then(super::kind)
-        .filter(|kind| super::app(kind) == "github");
-    let (Some(repo), Some(number)) = (pull["repo"].as_str(), pull["number"].as_u64()) else {
+        .filter(|k| super::app(k) == "github")
+    else {
         return false;
     };
-    let Some(kind) = own else {
+    let (Some(repo), Some(number)) = (pull["repo"].as_str(), pull["number"].as_u64()) else {
         return false;
     };
     if item.is_some_and(super::read_only)
         && !s
             .panel_cache
             .get(super::TEAM_FEED)
-            .is_some_and(|feed| super::team_project_visible(feed, repo))
+            .is_some_and(|f| super::team_project_visible(f, repo))
     {
-        // Swallow a stale widget row after its repository disappeared instead of following its URL.
         return true;
     }
     if s.connector_widgets.no_card[super::slot(kind)]
@@ -415,13 +353,10 @@ fn show(s: &mut State, mut pull: Pull) {
     let again = s.panel.as_deref() == Some(CARD);
     let over = put_away(s);
     let detail_path = path(&pull);
-    let drafts = &mut s.connector_widgets.pull_drafts;
-    if let Some(i) = drafts
-        .iter()
-        .position(|(kept, _)| path(kept) == detail_path)
-    {
+    if let Some((kept, words)) = card::take_draft(&mut s.connector_widgets.pull_drafts, |(k, _)| {
+        path(k) == detail_path
+    }) {
         // Back to the tab, line or thread the words belong to.
-        let (kept, words) = drafts.remove(i);
         s.edits
             .extend(words.into_iter().map(|(key, words)| (key.into(), words)));
         pull = Pull {
@@ -436,19 +371,12 @@ fn show(s: &mut State, mut pull: Pull) {
         };
     }
     pull.return_panel = if again { over } else { s.panel.take() };
+    // Approve and merge name the head commit on screen, so nothing from an earlier opening may
+    // stand beside a newer one: an old diff would be approved as the new commit.
     let preview = preview_path(pull.kind, &pull.repo, pull.number);
-    let files_prefix = {
-        let repo: String = url::form_urlencoded::byte_serialize(pull.repo.as_bytes()).collect();
-        super::at(
-            pull.kind,
-            &format!(
-                "/project-updates/pull/files?repo={repo}&number={}&",
-                pull.number
-            ),
-        )
-    };
+    let files = pull_route(pull.kind, "/files", &pull.repo, pull.number, "&");
     s.panel_cache
-        .retain(|key, _| key != &detail_path && key != &preview && !key.starts_with(&files_prefix));
+        .retain(|key, _| key != &detail_path && key != &preview && !key.starts_with(&files));
     s.connector_widgets.pull = Some(pull);
     crate::view::popout::show(s, CARD);
     super::read(s);
@@ -477,18 +405,18 @@ fn close_to_chat(s: &mut State) {
     s.panel = None;
 }
 
-fn send_write(s: &mut State, write_kind: WriteKind, action: &str, body: Value) {
-    if !s.ready || writing(s) {
-        return;
-    }
-    let Some(pull) = s.connector_widgets.pull.as_ref() else {
+fn send_write(s: &mut State, write_kind: WriteKind, action: &str, mut body: Value) {
+    let Some(pull) = s
+        .connector_widgets
+        .pull
+        .as_ref()
+        .filter(|p| s.ready && !writing(s) && can_write(s, p))
+    else {
         return;
     };
-    if !can_write(s, pull) {
-        return;
-    }
+    body["repo"] = json!(pull.repo);
+    body["number"] = json!(pull.number);
     let path = write_path(pull.kind, action);
-    // Only one is out at a time: an answer that never came is not this one's.
     for (kept, _) in &mut s.connector_widgets.pull_drafts {
         kept.pending_write = None;
     }
@@ -497,11 +425,27 @@ fn send_write(s: &mut State, write_kind: WriteKind, action: &str, body: Value) {
         pull.write_error = None;
         pull.write_status = None;
     }
-    s.connector_widgets.reading.insert(path.clone());
-    s.dispatch(Action::ConnectorWrite(path, body));
+    card::send_write(s, path, body);
 }
 
-/// Handles replies from `POST .../project-updates/pull/{review,comment,merge}`.
+fn submit_edit(
+    s: &mut State,
+    edit_key: &'static str,
+    write_kind: WriteKind,
+    action: &str,
+    require_body: bool,
+    mut payload: Value,
+) {
+    let body = s.edit(edit_key).text.trim().to_owned();
+    if require_body && body.is_empty() {
+        return;
+    }
+    if !body.is_empty() {
+        payload["body"] = json!(body);
+    }
+    send_write(s, write_kind, action, payload);
+}
+
 pub(super) fn wrote(s: &mut State, route_path: &str, reply: Result<Value, String>) {
     let (slot, _) = super::route(route_path);
     let kind = ["github", "team-github"][slot];
@@ -509,179 +453,133 @@ pub(super) fn wrote(s: &mut State, route_path: &str, reply: Result<Value, String
         .connector_widgets
         .pull
         .as_mut()
-        .filter(|pull| super::slot(pull.kind) == slot)
-        .and_then(|pull| pull.pending_write.take());
+        .filter(|p| super::slot(p.kind) == slot)
+        .and_then(|p| p.pending_write.take());
     let Some(write_kind) = pending else {
         let drafts = &mut s.connector_widgets.pull_drafts;
         if let Some(i) = drafts
             .iter()
-            .position(|(kept, _)| kept.pending_write.is_some() && super::slot(kept.kind) == slot)
+            .position(|(k, _)| k.pending_write.is_some() && super::slot(k.kind) == slot)
         {
-            // Its card was put away since: answered as if it were open, then put away again with
-            // the words that are left.
             let (kept, words) = drafts.remove(i);
             let open = s.connector_widgets.pull.replace(kept);
             let edits = std::mem::take(&mut s.edits);
             s.edits
-                .extend(words.into_iter().map(|(key, words)| (key.into(), words)));
+                .extend(words.into_iter().map(|(k, w)| (k.into(), w)));
             wrote(s, route_path, reply);
             put_away(s);
             s.connector_widgets.pull = open;
             s.edits = edits;
-        } else if reply.as_ref().is_ok_and(|value| value["ok"] == true) {
+        } else if reply.as_ref().is_ok_and(|v| v["ok"] == true) {
             super::refresh_feed(s, kind);
         }
         return;
     };
-    let value = match reply {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.write_error = Some(error);
-                pull.write_status = None;
-            }
-            return;
-        }
+    let err = match reply {
+        Ok(v) if v["ok"] == true => None,
+        Ok(v) => Some(card::non_empty_or(v["error"].as_str(), "操作失败。")),
+        Err(e) => Some(e),
     };
-    if value["ok"] != true {
-        let error = value["error"]
-            .as_str()
-            .filter(|msg| !msg.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr("操作失败。"));
+    if let Some(error) = err {
         if let Some(pull) = s.connector_widgets.pull.as_mut() {
             pull.write_error = Some(error);
             pull.write_status = None;
         }
         return;
     }
-    match write_kind {
-        WriteKind::Comment | WriteKind::Review => {
-            s.edits.remove(REVIEW_BODY_KEY);
-        }
-        WriteKind::ThreadReply => {
-            s.edits.remove(THREAD_REPLY_KEY);
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.replying_thread = None;
-            }
-        }
-        WriteKind::InlineComment => {
-            s.edits.remove(INLINE_BODY_KEY);
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.inline_target = None;
-            }
-        }
-        WriteKind::Merge => {
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.confirm_merge = false;
-            }
-        }
-    }
-    let status = match write_kind {
-        WriteKind::Comment | WriteKind::ThreadReply | WriteKind::InlineComment => {
-            tr("评论已发布。")
-        }
-        WriteKind::Review => tr("审阅已提交。"),
-        WriteKind::Merge => tr("PR 已合并。"),
+    let (edit_key, status) = match write_kind {
+        WriteKind::Comment => (Some(REVIEW_BODY_KEY), "评论已发布。"),
+        WriteKind::Review => (Some(REVIEW_BODY_KEY), "审阅已提交。"),
+        WriteKind::ThreadReply => (Some(THREAD_REPLY_KEY), "评论已发布。"),
+        WriteKind::InlineComment => (Some(INLINE_BODY_KEY), "评论已发布。"),
+        WriteKind::Merge => (None, "PR 已合并。"),
     };
-    let paths = s.connector_widgets.pull.as_mut().map(|pull| {
+    if let Some(key) = edit_key {
+        s.edits.remove(key);
+    }
+    if let Some(pull) = s.connector_widgets.pull.as_mut() {
+        match write_kind {
+            WriteKind::ThreadReply => pull.replying_thread = None,
+            WriteKind::InlineComment => pull.inline_target = None,
+            WriteKind::Merge => pull.confirm_merge = false,
+            _ => {}
+        }
         pull.write_error = None;
-        pull.write_status = Some(status);
-        pull.preview_polls = 0;
-        pull.preview_next_due = None;
-        pull.pending_preview_open = None;
-        (path(pull), preview_path(pull.kind, &pull.repo, pull.number))
-    });
-    if let Some((detail_path, preview)) = paths {
-        s.panel_cache.remove(&detail_path);
-        s.panel_cache.remove(&preview);
+        pull.write_status = Some(tr(status));
+        pull.reset_preview();
+        s.panel_cache.remove(&path(pull));
+        s.panel_cache
+            .remove(&preview_path(pull.kind, &pull.repo, pull.number));
     }
     super::refresh_feed(s, kind);
 }
 
-fn preview_is_open(preview_data: &Value) -> bool {
-    preview_data["state"]
-        .as_str()
-        .is_none_or(|state| state.eq_ignore_ascii_case("OPEN"))
-}
-
-fn preview_is_pending(preview_data: &Value) -> bool {
-    preview_data["preview"]["status"] == "pending" && preview_is_open(preview_data)
+fn dispatch_read(s: &mut State, path: String) {
+    if s.ready && s.connector_widgets.reading.insert(path.clone()) {
+        s.dispatch(Action::ReadPanel(path));
+    }
 }
 
 fn request_preview_open(s: &mut State, expected_sha: String) {
     if !s.ready || s.panel.as_deref() != Some(CARD) {
         return;
     }
-    let Some(preview) = s.connector_widgets.pull.as_ref().and_then(|pull| {
-        pull.pending_preview_open
+    let Some(preview) = s.connector_widgets.pull.as_ref().and_then(|p| {
+        p.pending_preview_open
             .is_none()
-            .then(|| preview_path(pull.kind, &pull.repo, pull.number))
+            .then(|| preview_path(p.kind, &p.repo, p.number))
     }) else {
         return;
     };
     if s.panel_cache
         .get(&preview)
-        .and_then(|value| value["head_sha"].as_str())
+        .and_then(|v| v["head_sha"].as_str())
         != Some(expected_sha.as_str())
     {
-        if let Some(pull) = s.connector_widgets.pull.as_mut() {
-            pull.write_error = Some(tr("PR 有新的提交，预览已更新，请重新打开预览。"));
-        }
-        return;
-    }
-    let wait_for_fresh = s.connector_widgets.reading.contains(&preview);
-    if let Some(pull) = s.connector_widgets.pull.as_mut() {
-        pull.write_error = None;
-        pull.pending_preview_open = Some(PendingPreviewOpen {
-            head_sha: expected_sha,
-            wait_for_fresh,
+        return with_pull(s, |p| {
+            p.write_error = Some(tr("PR 有新的提交，预览已更新，请重新打开预览。"))
         });
     }
+    let wait_for_fresh = s.connector_widgets.reading.contains(&preview);
+    with_pull(s, |p| {
+        p.write_error = None;
+        p.pending_preview_open = Some((expected_sha, wait_for_fresh));
+    });
     if !wait_for_fresh {
-        s.connector_widgets.reading.insert(preview.clone());
-        s.dispatch(Action::ReadPanel(preview));
+        dispatch_read(s, preview);
     }
 }
 
-/// Handles replies from `GET .../project-updates/pull/preview`.
 pub(super) fn preview_answered(s: &mut State, route_path: String, reply: Result<Value, String>) {
     let matches_open = s
         .connector_widgets
         .pull
         .as_ref()
-        .is_some_and(|pull| preview_path(pull.kind, &pull.repo, pull.number) == route_path);
+        .is_some_and(|p| preview_path(p.kind, &p.repo, p.number) == route_path);
     if matches_open
-        && s.connector_widgets
-            .pull
-            .as_ref()
-            .and_then(|pull| pull.pending_preview_open.as_ref())
-            .is_some_and(|pending| pending.wait_for_fresh)
+        && let Some(p) = s.connector_widgets.pull.as_mut()
+        && let Some((_, wait)) = p.pending_preview_open.as_mut()
+        && *wait
     {
-        if let Some(pull) = s.connector_widgets.pull.as_mut()
-            && let Some(pending) = pull.pending_preview_open.as_mut()
-        {
-            pending.wait_for_fresh = false;
-        }
+        *wait = false;
         if s.ready && s.panel.as_deref() == Some(CARD) {
-            s.connector_widgets.reading.insert(route_path.clone());
-            s.dispatch(Action::ReadPanel(route_path));
-        } else if let Some(pull) = s.connector_widgets.pull.as_mut() {
-            pull.pending_preview_open = None;
+            dispatch_read(s, route_path);
+        } else {
+            p.pending_preview_open = None;
         }
         return;
     }
-    let pending_open = if matches_open {
-        s.connector_widgets
-            .pull
-            .as_mut()
-            .and_then(|pull| pull.pending_preview_open.take())
-    } else {
-        None
-    };
+    let pending_open = matches_open
+        .then(|| {
+            s.connector_widgets
+                .pull
+                .as_mut()
+                .and_then(|p| p.pending_preview_open.take())
+        })
+        .flatten();
     match &reply {
-        Ok(value) => {
-            s.panel_cache.insert(route_path.clone(), value.clone());
+        Ok(v) => {
+            s.panel_cache.insert(route_path.clone(), v.clone());
         }
         Err(error) => {
             if pending_open.is_some() {
@@ -698,94 +596,61 @@ pub(super) fn preview_answered(s: &mut State, route_path: String, reply: Result<
             }
         }
     }
-    if matches_open && let Some(pull) = s.connector_widgets.pull.as_mut() {
-        if let Ok(value) = &reply
-            && preview_is_pending(value)
-            && pull.preview_polls < crate::view::changes::MAX_PENDING_POLLS
-        {
-            pull.preview_next_due = Some(
-                std::time::Instant::now()
-                    + crate::view::changes::pending_backoff(pull.preview_polls),
-            );
-        } else {
-            pull.preview_next_due = None;
-        }
+    if matches_open {
+        with_pull(s, |p| {
+            p.preview_next_due = (reply.as_ref().is_ok_and(changes::preview_is_pending)
+                && p.preview_polls < changes::MAX_PENDING_POLLS)
+                .then(|| std::time::Instant::now() + changes::pending_backoff(p.preview_polls));
+        });
     }
-    if let Some(pending) = pending_open
+    if let Some((expected_sha, _)) = pending_open
         && s.panel.as_deref() == Some(CARD)
         && s.ready
-        && let Ok(value) = reply
+        && let Ok(v) = reply
     {
-        let is_open = value["state"]
-            .as_str()
-            .is_some_and(|state| state.eq_ignore_ascii_case("OPEN"));
-        let sha_matches = value["head_sha"].as_str() == Some(pending.head_sha.as_str());
-        if !is_open {
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.write_error = Some(tr("此 PR 已关闭或合并，预览不可用。"));
-            }
-        } else if !sha_matches {
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.write_error = Some(tr("PR 有新的提交，预览已更新，请重新打开预览。"));
-            }
-        } else if let Some(url) = crate::view::changes::preview_url(&value["preview"]) {
-            if let Some(pull) = s.connector_widgets.pull.as_mut() {
-                pull.write_error = None;
-            }
+        let msg = if !changes::preview_is_open(&v) {
+            Some(tr("此 PR 已关闭或合并，预览不可用。"))
+        } else if v["head_sha"].as_str() != Some(expected_sha.as_str()) {
+            Some(tr("PR 有新的提交，预览已更新，请重新打开预览。"))
+        } else if let Some(url) = changes::preview_url(&v["preview"]) {
             s.dispatch(Action::OpenUrl(url));
-        } else if let Some(pull) = s.connector_widgets.pull.as_mut() {
-            pull.write_error = Some(tr("当前没有可用的预览链接。"));
-        }
+            None
+        } else {
+            Some(tr("当前没有可用的预览链接。"))
+        };
+        with_pull(s, |p| p.write_error = msg);
     }
 }
 
-/// Auto-fetches and gently polls `/pull/preview` while an open PR card is showing and `pending`.
 pub(crate) fn poll_preview(s: &mut State, now: std::time::Instant, tx: &mut rune::Tx) {
     if !s.ready || s.fixture || s.panel.as_deref() != Some(CARD) {
         return;
     }
-    let Some((kind, repo, number, detail_path)) = s
+    let Some((detail, preview)) = s
         .connector_widgets
         .pull
         .as_ref()
-        .map(|pull| (pull.kind, pull.repo.clone(), pull.number, path(pull)))
+        .map(|p| (path(p), preview_path(p.kind, &p.repo, p.number)))
     else {
         return;
     };
-    if !s.panel_cache.get(&detail_path).is_some_and(is_open) {
-        return;
-    }
-    let preview = preview_path(kind, &repo, number);
-    if s.connector_widgets.reading.contains(&preview) {
-        return;
-    }
-    if !s.panel_cache.contains_key(&preview) {
-        s.connector_widgets.reading.insert(preview.clone());
-        s.dispatch(Action::ReadPanel(preview));
+    if !s.panel_cache.get(&detail).is_some_and(is_open)
+        || s.connector_widgets.reading.contains(&preview)
+    {
         return;
     }
     let Some(cached) = s.panel_cache.get(&preview) else {
-        return;
+        return dispatch_read(s, preview);
     };
-    if !preview_is_pending(cached) {
-        return;
-    }
-    let Some(pull) = s.connector_widgets.pull.as_mut() else {
-        return;
-    };
-    if pull.preview_polls >= crate::view::changes::MAX_PENDING_POLLS {
-        return;
-    }
-    let due = *pull
-        .preview_next_due
-        .get_or_insert_with(|| now + crate::view::changes::pending_backoff(pull.preview_polls));
-    if now >= due {
-        pull.preview_polls += 1;
-        pull.preview_next_due = None;
-        s.connector_widgets.reading.insert(preview.clone());
-        s.dispatch(Action::ReadPanel(preview));
-    } else {
-        tx.wake_after(due - now);
+    if changes::preview_is_pending(cached) {
+        let step = s.connector_widgets.pull.as_mut().and_then(|p| {
+            changes::step_preview_poll(&mut p.preview_polls, &mut p.preview_next_due, now)
+        });
+        match step {
+            Some(None) => dispatch_read(s, preview),
+            Some(Some(wait)) => tx.wake_after(wait),
+            None => {}
+        }
     }
 }
 
@@ -801,19 +666,31 @@ fn shown(words: &str) -> String {
     out.trim().to_owned()
 }
 
-fn sheet(k: &Kit) -> El {
-    crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .radius(crate::theme::radius::MD)
+const SHOWN_CACHE_CAP: usize = 128;
+
+thread_local! {
+    static SHOWN_CACHE: std::cell::RefCell<crate::view::StrCache<std::sync::Arc<str>>> =
+        std::cell::RefCell::new(crate::view::BoundedCache::with_cap(SHOWN_CACHE_CAP));
 }
 
-fn section_heading(k: &Kit, label: &str) -> El {
-    text(tr(label))
-        .font(font(k, 12.0, 600.0))
-        .color(k.c.text_muted)
-        .pt(2.0)
+pub(in crate::view) fn clear_cache() {
+    SHOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn shown_cached(words: &str) -> std::sync::Arc<str> {
+    SHOWN_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_str(words, |_| 0, |_| shown(words).into())
+    })
+}
+
+fn cache_rev(s: &State, key: &str) -> u64 {
+    if s.panel_cache.contains_key(key) {
+        s.panel_cache.revision(key)
+    } else {
+        0
+    }
 }
 
 fn at(value: &Value) -> String {
@@ -826,16 +703,11 @@ fn at(value: &Value) -> String {
 
 /// A person's GitHub face, round: the picture the server fetched, or their initial.
 fn portrait(s: &State, k: &Kit, pull: &Value, login: &str, size: f32) -> El {
-    let round = crate::theme::radius::PILL;
     let base = el()
         .size(size, size)
-        .radius(round)
-        .clip_rounded(round)
-        .fill(crate::theme::mix_oklab(
-            crate::theme::lifted_fill(k),
-            k.c.bg_accent,
-            0.14,
-        ))
+        .radius(radius::PILL)
+        .clip_rounded(radius::PILL)
+        .fill(theme::mix_oklab(theme::lifted_fill(k), k.c.bg_accent, 0.14))
         .a11y_hidden();
     let key = format!("github-face:{login}");
     let mut images = s.artwork.borrow_mut();
@@ -848,11 +720,13 @@ fn portrait(s: &State, k: &Kit, pull: &Value, login: &str, size: f32) -> El {
     }
     match images.get(&key) {
         Some(image) => base.pixels_fit(image.pixels(), rune::SurfaceFit::Fill),
-        None => base.center().child(
-            text(login.chars().take(1).collect::<String>().to_uppercase())
-                .font(font(k, 12.0, 500.0))
-                .color(k.c.text_accent),
-        ),
+        None => base.center().child(card::label(
+            k,
+            login.chars().take(1).collect::<String>().to_uppercase(),
+            12.0,
+            500.0,
+            k.c.text_accent,
+        )),
     }
 }
 
@@ -868,17 +742,9 @@ fn picture(encoded: &str) -> Option<Vec<u8>> {
 
 /// Who said it, with their face, and when.
 fn byline(s: &State, k: &Kit, pull: &Value, login: &str, when: String) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
+    card::h(8.0)
         .child(portrait(s, k, pull, login, 24.0))
-        .child(
-            text(login.to_owned())
-                .font(font(k, 13.0, 600.0))
-                .color(k.c.text_base)
-                .max_lines(1),
-        )
+        .child(card::label(k, login, 13.0, 600.0, k.c.text_base).max_lines(1))
         .child(muted(when, k))
 }
 
@@ -893,116 +759,74 @@ fn failed_check_names(pull_data: &Value) -> Vec<String> {
         .collect()
 }
 
-fn target_bot(s: &State, pull_data: &Value) -> Option<(String, Option<String>)> {
-    let is_help = |id: &str| {
-        s.bots
-            .iter()
-            .any(|b| b["id"] == id && b["special"] == "cat")
-    };
-    if let Some(tracker) = super::tracked_bot(pull_data)
-        && let Some(bot_id) = tracker.str_nonempty("bot_id")
-        && !is_help(bot_id)
-    {
-        let thread_id = tracker.str_nonempty("thread_id").map(str::to_owned);
-        return Some((bot_id.to_owned(), thread_id));
-    }
-    if let Some(selected) = s
-        .selected
-        .as_deref()
-        .filter(|id| !id.is_empty() && !is_help(id))
-    {
-        return Some((selected.to_owned(), s.thread.clone()));
-    }
-    s.work_bots()
-        .find(|bot| bot["main"] == true)
-        .or_else(|| s.work_bots().next())
-        .and_then(|bot| bot["id"].as_str())
-        .filter(|id| !id.is_empty())
-        .map(|id| (id.to_owned(), None))
-}
-
 fn target_handoff_bot(
     s: &State,
     pull: &Pull,
     pull_data: &Value,
 ) -> Option<(String, Option<String>)> {
-    if !is_read_only_team(s, pull) {
-        return target_bot(s, pull_data);
+    if is_read_only_team(s, pull) {
+        return super::preferred_bot(s, "github");
     }
-    let allowed = handoff_bots(s, pull);
-    if allowed.is_empty() {
-        return None;
-    }
-    if let Some(selected) = s.selected.as_deref()
-        && allowed.iter().any(|(id, _)| *id == selected)
+    let is_help = |id: &str| {
+        s.bots
+            .iter()
+            .any(|b| b["id"] == id && b["special"] == "cat")
+    };
+    if let Some(t) = super::tracked_bot(pull_data)
+        && let Some(id) = t.str_nonempty("bot_id").filter(|id| !is_help(id))
     {
-        return Some((selected.to_owned(), s.thread.clone()));
+        return Some((
+            id.to_owned(),
+            t.str_nonempty("thread_id").map(str::to_owned),
+        ));
+    }
+    if let Some(sel) = s
+        .selected
+        .as_deref()
+        .filter(|id| !id.is_empty() && !is_help(id))
+    {
+        return Some((sel.to_owned(), s.thread.clone()));
     }
     s.work_bots()
-        .find(|bot| bot["main"] == true && !bot["team"].is_object() && !bot["members"].is_array())
-        .and_then(|bot| bot["id"].as_str())
-        .filter(|id| !id.is_empty())
-        .or_else(|| allowed.first().map(|(id, _)| *id))
+        .find(|b| b["main"] == true)
+        .or_else(|| s.work_bots().next())
+        .and_then(|b| b.str_nonempty("id"))
         .map(|id| (id.to_owned(), None))
 }
 
-fn can_handoff(s: &State, pull: &Pull, pull_data: &Value) -> bool {
-    target_handoff_bot(s, pull, pull_data).is_some()
+fn handoff_bots<'a>(s: &'a State, pull: &Pull) -> Vec<(&'a str, &'a str)> {
+    let team_scope = super::team(pull.kind) && !is_read_only_team(s, pull);
+    s.work_bots()
+        .filter(|b| b["team"].is_object() == team_scope && !b["members"].is_array())
+        .filter_map(|b| {
+            Some((
+                b.str_nonempty("id")?,
+                b.str_nonempty("name")
+                    .unwrap_or_else(|| b["id"].as_str().unwrap_or("")),
+            ))
+        })
+        .collect()
 }
 
 fn build_pr_summary(pull: &Pull, pull_data: &Value, private: bool, failed: &[String]) -> String {
-    let subject = pull_data["subject"].as_str().unwrap_or("");
-    let url = page(pull, private);
-    let head = pull_data["head"].as_str().unwrap_or("");
-    let base = pull_data["base"].as_str().unwrap_or("");
-    let mut lines = vec![format!("PR #{} {subject}", pull.number), url];
-    if !head.is_empty() && !base.is_empty() {
-        lines.push(format!("{head} → {base}"));
+    let mut lines = vec![
+        format!(
+            "PR #{} {}",
+            pull.number,
+            pull_data["subject"].as_str().unwrap_or("")
+        ),
+        page(pull, private),
+    ];
+    if let (Some(h), Some(b)) = (
+        pull_data.str_nonempty("head"),
+        pull_data.str_nonempty("base"),
+    ) {
+        lines.push(format!("{h} → {b}"));
     }
     if !failed.is_empty() {
         lines.push(format!("{}: {}", tr("失败检查"), failed.join(", ")));
     }
     lines.join("\n")
-}
-
-fn handoff_to_bot(
-    s: &mut State,
-    bot_id: &str,
-    thread_id: Option<&str>,
-    quote_name: String,
-    quote_text: String,
-    prompt: String,
-) {
-    if !s.allow_chat_texts(&[&quote_text, &quote_name, &prompt]) {
-        return;
-    }
-    close_to_chat(s);
-    s.select_bot_and_thread(bot_id, thread_id);
-    if s.selected.as_deref() != Some(bot_id) {
-        return;
-    }
-    s.handoff_selection_note(
-        quote_name,
-        &quote_text,
-        MAX_HANDOFF_QUOTE_BYTES,
-        &prompt,
-        true,
-    );
-}
-
-/// The Bots this card's PR can go to: the team's from the team widget (except read-only team
-/// members, who hand off to their own personal Bots), the owner's own from theirs, so a private
-/// repository never lands in a team chat; never a room.
-fn handoff_bots<'a>(s: &'a State, pull: &Pull) -> Vec<(&'a str, &'a str)> {
-    let team = super::team(pull.kind) && !is_read_only_team(s, pull);
-    s.work_bots()
-        .filter(|bot| bot["team"].is_object() == team && !bot["members"].is_array())
-        .filter_map(|bot| {
-            let id = bot.str_nonempty("id")?;
-            let name = bot.str_nonempty("name");
-            Some((id, name.unwrap_or(id)))
-        })
-        .collect()
 }
 
 fn handoff_button(
@@ -1023,7 +847,7 @@ fn handoff_button(
         s.panel.as_deref() == Some(BOT_MENU) && pull.handing.is_some_and(|(at, _)| at == key);
     s.motion.mark_mounted_anchor(key);
     Some(
-        super::super::panels::small_primary(k, key, label, !s.ready, move |s| {
+        small_primary(k, key, label, !s.ready, move |s| {
             open_bot_menu(s, key, fix_checks)
         })
         .role("button")
@@ -1036,23 +860,20 @@ fn handoff_button(
 }
 
 pub(crate) fn open_bot_menu(s: &mut State, key: &'static str, fix_checks: bool) {
-    let Some(card) = s.connector_widgets.pull.as_mut() else {
+    let Some(c) = s.connector_widgets.pull.as_mut() else {
         return;
     };
-    card.handing = Some((key, fix_checks));
+    c.handing = Some((key, fix_checks));
     s.menu_at = None;
-    s.menu_over = s.panel.take().filter(|panel| panel == CARD);
+    s.menu_over = s.panel.take().filter(|p| p == CARD);
     s.panel = Some(BOT_MENU.into());
 }
 
-/// The key the Bots menu hangs from.
 pub(crate) fn bot_menu_anchor(s: &State) -> Option<String> {
-    let (key, _) = s.connector_widgets.pull.as_ref()?.handing?;
-    Some(key.to_owned())
+    Some(s.connector_widgets.pull.as_ref()?.handing?.0.to_owned())
 }
 
-/// The Bots a PR can be handed to; choosing one takes the PR to its chat.
-pub(crate) fn bot_menu(s: &State) -> Option<super::super::menu::Menu> {
+pub(crate) fn bot_menu(s: &State) -> Option<Menu> {
     let pull = s.connector_widgets.pull.as_ref()?;
     let (_, fix_checks) = pull.handing?;
     let pull_data = s.panel_cache.get(&path(pull))?;
@@ -1064,18 +885,17 @@ pub(crate) fn bot_menu(s: &State) -> Option<super::super::menu::Menu> {
     };
     let quote_name = format!("{} #{}", pull.repo, pull.number);
     let quote_text = build_pr_summary(pull, pull_data, private, &failed);
-    let prompt = if fix_checks {
-        tr("请排查并修复这个 PR 失败的检查项。")
+    let prompt = tr(if fix_checks {
+        "请排查并修复这个 PR 失败的检查项。"
     } else {
-        tr("请检查并处理这个 PR。")
-    };
+        "请检查并处理这个 PR。"
+    });
     let (usual, usual_thread) = target_handoff_bot(s, pull, pull_data).unzip();
-    let mut list = super::super::menu::Menu::new(240.0);
+    let mut list = Menu::new(240.0);
     for (id, name) in handoff_bots(s, pull) {
-        let usual = usual.as_deref() == Some(id);
-        // The usual Bot goes on in the chat it was in; another starts in its main chat.
-        let thread = usual.then(|| usual_thread.clone().flatten()).flatten();
-        let (bot, quote_name, quote_text, prompt) = (
+        let is_usual = usual.as_deref() == Some(id);
+        let thread = is_usual.then(|| usual_thread.clone().flatten()).flatten();
+        let (bot, qn, qt, pr) = (
             id.to_owned(),
             quote_name.clone(),
             quote_text.clone(),
@@ -1087,148 +907,100 @@ pub(crate) fn bot_menu(s: &State) -> Option<super::super::menu::Menu> {
                 name,
                 move |s: &mut State| {
                     close_bot_menu(s);
-                    handoff_to_bot(
+                    card::handoff_note(
                         s,
-                        &bot,
-                        thread.as_deref(),
-                        quote_name.clone(),
-                        quote_text.clone(),
-                        prompt.clone(),
+                        (&bot, thread.as_deref()),
+                        (qn.clone(), &qt, MAX_HANDOFF_QUOTE_BYTES),
+                        &pr,
+                        close_to_chat,
                     );
                 },
             )
-            .checked(usual);
+            .checked(is_usual);
     }
     Some(list)
 }
 
-/// The Bots menu closes back to the card under it.
 pub(crate) fn close_bot_menu(s: &mut State) {
     s.menu_at = None;
     s.panel = s.menu_over.take();
-    if let Some(card) = s.connector_widgets.pull.as_mut() {
-        card.handing = None;
-    }
+    with_pull(s, |c| c.handing = None);
 }
 
-fn multiline_editor(
-    k: &Kit,
-    (edit_key, element_key): (&'static str, &'static str),
-    (label, placeholder): (&str, &str),
-    max_lines: usize,
-    draft: &rune::TextEdit,
-    disabled: bool,
-) -> El {
-    rune_kit::TextArea::new(draft)
-        .label(tr(label))
-        .placeholder(tr(placeholder))
-        .width(None)
-        .auto_grow(2, max_lines)
-        .disabled(disabled)
-        .on_edit(move |s: &mut State| s.edit_mut(edit_key))
-        .on_key(move |s: &mut State, event, _| {
-            if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                return false;
-            }
-            s.edit_mut(edit_key).insert("\n");
-            true
-        })
-        .build(k)
-        .key(element_key)
-        .w_full()
+fn first_label_mark(pull_data: &Value) -> Option<Mark> {
+    pull_data
+        .list("labels")
+        .first()
+        .and_then(|i| i["label"].as_str())
+        .map(mark)
 }
 
 fn is_open(pull_data: &Value) -> bool {
-    if let Some(state) = pull_data["state"].as_str() {
-        return state.eq_ignore_ascii_case("OPEN");
-    }
-    pull_data["labels"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|item| item["label"].as_str())
-        .is_some_and(|label| matches!(mark(label), Mark::Open | Mark::Draft))
+    pull_data["state"].as_str().map_or_else(
+        || matches!(first_label_mark(pull_data), Some(Mark::Open | Mark::Draft)),
+        |s| s.eq_ignore_ascii_case("OPEN"),
+    )
 }
 
-fn is_open_non_draft(pull_data: &Value) -> bool {
-    pull_data["labels"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|item| item["label"].as_str())
-        .is_some_and(|label| mark(label) == Mark::Open)
-}
-
-/// Which Bot follows this PR, and the key to its chat. Handing the PR to a Bot is the key at the
-/// end of the tab row ([`tabs_bar`]).
 fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
     let tracker = super::tracked_bot(pull_data)?;
-    let mut bar = row()
-        .key("pull-tracking-bar")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap();
     let bot_id = tracker["bot_id"].as_str().unwrap_or("").to_owned();
-    let bot_name = tracker["bot_name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Bot");
+    let bot_name = tracker.str_nonempty("bot_name").unwrap_or("Bot");
     let thread_id = tracker.str_nonempty("thread_id").map(str::to_owned);
-    let active = tracker["following"] == true || tracker["working"] == true;
-    let caption = if active {
+    let caption = if tracker["following"] == true || tracker["working"] == true {
         t("由 {0} 自动跟进中", &[bot_name])
     } else {
         t("由 {0} 负责", &[bot_name])
     };
-    bar = bar.child(
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .child(rune::icon(&super::super::panels::icons::BOT, 14.0).color(k.c.icon_base))
-            .child(
-                text(caption)
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-            ),
-    );
-    if !bot_id.is_empty() {
-        let jump = crate::theme::Button::new(tr("跳到对话"))
-            .variant(rune_kit::ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Small)
-            .on_press_tx(move |s, tx| {
-                close_to_chat(s);
-                s.select_bot_and_thread(&bot_id, thread_id.as_deref());
-                conversation::type_next(s, tx);
-            });
-        bar = bar.child(row().child(jump.build(k).key("pull-jump-thread")));
-    }
-    Some(sheet(k).child(bar))
+    let bar = card::wrap_row(8.0)
+        .key("pull-tracking-bar")
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(&picons::BOT, 14.0).color(k.c.icon_base))
+                .child(card::label(k, caption, 12.0, 500.0, k.c.text_base).wrap_anywhere()),
+        )
+        .children((!bot_id.is_empty()).then(|| {
+            row().child(
+                theme::Button::new(tr("跳到对话"))
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .on_press_tx(move |s, tx| {
+                        close_to_chat(s);
+                        s.select_bot_and_thread(&bot_id, thread_id.as_deref());
+                        conversation::type_next(s, tx);
+                    })
+                    .build(k)
+                    .key("pull-jump-thread"),
+            )
+        }));
+    Some(card::sheet(k).child(bar))
 }
 
 fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
-    let files_count = pull_data["files"].as_u64().unwrap_or(0);
-    let checks_count = pull_data.list("checks").len();
-    let files_label = if files_count > 0 {
-        format!("{} ({files_count})", tr("改动文件"))
-    } else {
-        tr("改动文件")
+    let counted = |name: &str, n: usize| {
+        if n > 0 {
+            format!("{} ({n})", tr(name))
+        } else {
+            tr(name)
+        }
     };
-    let checks_label = if checks_count > 0 {
-        format!("{} ({checks_count})", tr("检查"))
-    } else {
-        tr("检查")
-    };
+    let files_label = counted(
+        "改动文件",
+        pull_data["files"].as_u64().unwrap_or(0) as usize,
+    );
+    let checks_label = counted("检查", pull_data.list("checks").len());
     const STRIP: &str = "pull-card-tabs";
     let win_w = crate::view::island_dock::window_width(s);
     let pane_w = s.popouts.width.get().unwrap_or_else(|| {
-        crate::view::card_window::frame(s, CARD, [win_w, 760.0], crate::theme::zoom(s))
+        crate::view::card_window::frame(s, CARD, [win_w, 760.0], theme::zoom(s))
             .map_or(win_w, |[_, _, w, _]| w)
     });
     let iconic = pane_w < 300.0 + (s.font_size - 14.0).max(0.0) * 10.0;
-    let mut strip = super::super::tabs::choices(k, STRIP, "PR 视图");
+    let mut strip = choices(k, STRIP, "PR 视图");
     for (tab, key, label, glyph) in [
         (
             PullTab::Discussion,
@@ -1240,16 +1012,16 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
             PullTab::Files,
             "pull-tab-files",
             files_label,
-            &super::super::panels::icons::FILE_TEXT,
+            &picons::FILE_TEXT,
         ),
         (
             PullTab::Checks,
             "pull-tab-checks",
             checks_label,
-            &super::super::panels::icons::SHIELD_CHECK,
+            &picons::SHIELD_CHECK,
         ),
     ] {
-        strip = strip.child(super::super::tabs::named(
+        strip = strip.child(named(
             s,
             k,
             STRIP,
@@ -1259,13 +1031,13 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
             iconic,
             pull.tab == tab,
             false,
-            move |s: &mut State| {
-                if let Some(card) = s.connector_widgets.pull.as_mut() {
-                    card.tab = tab;
-                    if tab == PullTab::Files && card.files_pages == 0 {
-                        card.files_pages = 1;
+            move |s| {
+                with_pull(s, |c| {
+                    c.tab = tab;
+                    if tab == PullTab::Files && c.files_pages == 0 {
+                        c.files_pages = 1;
                     }
-                }
+                });
                 if tab == PullTab::Files {
                     super::read(s);
                 }
@@ -1273,13 +1045,10 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         ));
     }
     let fix_checks = pull.tab == PullTab::Checks && !failed_check_names(pull_data).is_empty();
-    row()
-        .w_full()
+    card::h(8.0)
         .pl(20.0)
         .pr(16.0)
         .py(6.0)
-        .gap(8.0)
-        .center_y()
         .child(strip.shrink())
         .child(el().grow(1.0))
         .children(handoff_button(s, k, pull, ("pull-handoff-bot", fix_checks)))
@@ -1296,6 +1065,62 @@ fn review_state_badge(k: &Kit, state: &str) -> El {
     badge(label, tone, k)
 }
 
+fn thread_id_and_root(thread: &Value) -> Option<(String, u64)> {
+    let root_id = thread
+        .list("comments")
+        .first()
+        .and_then(|c| c["id"].as_u64())?;
+    let thread_id = thread
+        .str_nonempty("id")
+        .map(str::to_owned)
+        .unwrap_or_else(|| root_id.to_string());
+    Some((thread_id, root_id))
+}
+
+fn composer(
+    k: &Kit,
+    (edit_key, el_key): (&'static str, &'static str),
+    (label, placeholder): (&str, &str),
+    max_lines: usize,
+    draft: &rune::TextEdit,
+    disabled: bool,
+    actions: impl IntoIterator<Item = El>,
+) -> (El, El) {
+    let editor = rune_kit::TextArea::new(draft)
+        .label(tr(label))
+        .placeholder(tr(placeholder))
+        .width(None)
+        .auto_grow(2, max_lines)
+        .disabled(disabled)
+        .on_edit(move |s: &mut State| s.edit_mut(edit_key))
+        .on_key(move |s: &mut State, event, _| {
+            if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
+                return false;
+            }
+            s.edit_mut(edit_key).insert("\n");
+            true
+        })
+        .build(k)
+        .key(el_key)
+        .w_full();
+    (editor, card::wrap_row(8.0).children(actions))
+}
+
+fn send_review(s: &mut State, event: &str, require_body: bool, sha: Option<&str>) {
+    let mut payload = json!({"event": event});
+    if let Some(sha) = sha {
+        payload["commit_id"] = json!(sha);
+    }
+    submit_edit(
+        s,
+        REVIEW_BODY_KEY,
+        WriteKind::Review,
+        "review",
+        require_body,
+        payload,
+    );
+}
+
 fn thread_card(
     s: &State,
     k: &Kit,
@@ -1304,311 +1129,202 @@ fn thread_card(
     thread: &Value,
     show_path: bool,
 ) -> El {
-    let mut card = sheet(k).gap(6.0);
     let path = thread["path"].as_str().unwrap_or("");
-    let line = thread["line"].as_u64();
-    let resolved = thread["resolved"] == true;
-    let outdated = thread["outdated"] == true;
-    let root_id = thread["comments"]
-        .as_array()
-        .and_then(|c| c.first())
-        .and_then(|c| c["id"].as_u64());
-    let thread_id = thread
-        .str_nonempty("id")
-        .map(str::to_owned)
-        .or_else(|| root_id.map(|id| id.to_string()));
-    let mut head = row().w_full().gap(6.0).center_y().flex_wrap();
-    if show_path && !path.is_empty() {
-        let loc = match line {
-            Some(n) => format!("{path}:{n}"),
-            None => path.to_owned(),
-        };
-        head = head.child(
-            text(loc)
-                .font(super::super::code_block::mono(k))
-                .color(k.c.text_base)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    head = head.child(if resolved {
-        badge(tr("已解决"), Tone::Success, k)
-    } else {
-        badge(tr("待解决"), Tone::Warning, k)
+    let loc = (show_path && !path.is_empty()).then(|| match thread["line"].as_u64() {
+        Some(n) => format!("{path}:{n}"),
+        None => path.to_owned(),
     });
-    if outdated {
-        head = head.child(badge(tr("已过时"), Tone::Plain, k));
-    }
-    let writable_root = can_write(s, pull).then(|| thread_id.zip(root_id)).flatten();
-    if let Some((tid, rid)) = &writable_root {
-        let tid_toggle = tid.clone();
-        let rid_val = *rid;
-        head = head.child(super::super::panels::small_action(
-            k,
-            &format!("pull-thread-reply-toggle-{rid_val}"),
-            "回复",
-            !s.ready || writing(s),
-            move |s| {
-                let Some(card) = s.connector_widgets.pull.as_mut() else {
-                    return;
-                };
-                let same = card
-                    .replying_thread
-                    .as_ref()
-                    .is_some_and(|(t, id)| t == &tid_toggle && *id == rid_val);
-                card.replying_thread = (!same).then(|| (tid_toggle.clone(), rid_val));
-            },
-        ));
-    }
-    card = card.child(head);
+    let writable_root = can_write(s, pull)
+        .then(|| thread_id_and_root(thread))
+        .flatten();
+    let (st_label, st_tone) = if thread["resolved"] == true {
+        ("已解决", Tone::Success)
+    } else {
+        ("待解决", Tone::Warning)
+    };
+    let head = card::wrap_row(6.0)
+        .children(loc.map(|l| card::wrap_text(l, code_block::mono(k), k.c.text_base)))
+        .child(badge(tr(st_label), st_tone, k))
+        .children((thread["outdated"] == true).then(|| badge(tr("已过时"), Tone::Plain, k)))
+        .children(writable_root.as_ref().map(|(tid, rid)| {
+            let (tid_toggle, rid_val) = (tid.clone(), *rid);
+            small_action(
+                k,
+                &format!("pull-thread-reply-toggle-{rid_val}"),
+                "回复",
+                !s.ready || writing(s),
+                move |s| {
+                    with_pull(s, |c| {
+                        let target = (tid_toggle.clone(), rid_val);
+                        c.replying_thread =
+                            (c.replying_thread.as_ref() != Some(&target)).then_some(target);
+                    });
+                },
+            )
+        }));
+    let mut c = card::sheet(k).gap(6.0).child(head);
     for comment in thread.list("comments") {
-        let body = shown(comment["body"].as_str().unwrap_or(""));
-        if body.is_empty() {
-            continue;
+        let body = shown_cached(comment["body"].as_str().unwrap_or(""));
+        if !body.is_empty() {
+            c = c.child(
+                card::v(4.0)
+                    .pt(4.0)
+                    .child(byline(
+                        s,
+                        k,
+                        pull_data,
+                        comment["author"].as_str().unwrap_or(""),
+                        at(&comment["at"]),
+                    ))
+                    .child(markdown::render(s, &body, false, 13.0, k)),
+            );
         }
-        let author = comment["author"].as_str().unwrap_or("");
-        card = card.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .pt(4.0)
-                .child(byline(s, k, pull_data, author, at(&comment["at"])))
-                .child(super::super::markdown::render(s, &body, false, 13.0, k)),
-        );
     }
     if let Some((tid, rid)) = writable_root
-        && pull
-            .replying_thread
-            .as_ref()
-            .is_some_and(|(t, id)| t == &tid && *id == rid)
+        && pull.replying_thread.as_ref() == Some(&(tid, rid))
     {
         let blocked = !s.ready || writing(s);
         let draft = s.edit(THREAD_REPLY_KEY);
-        let has_text = !draft.text.trim().is_empty();
-        let repo = pull.repo.clone();
-        let number = pull.number;
-        let editor = multiline_editor(
+        let (editor, buttons) = composer(
             k,
             (THREAD_REPLY_KEY, "pull-thread-reply-input"),
             ("回复讨论", "写下回复内容…"),
             4,
             &draft,
             writing(s),
-        );
-        let buttons = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(super::super::panels::small_primary(
-                k,
-                "pull-thread-reply-send",
-                "发送回复",
-                blocked || !has_text,
-                move |s| {
-                    let body = s.edit(THREAD_REPLY_KEY).text.trim().to_owned();
-                    if body.is_empty() {
-                        return;
-                    }
-                    send_write(
-                        s,
-                        WriteKind::ThreadReply,
-                        "comment",
-                        json!({
-                            "repo": repo,
-                            "number": number,
-                            "body": body,
-                            "in_reply_to": rid,
-                        }),
-                    );
-                },
-            ))
-            .child(super::super::panels::quiet_action(
-                k,
-                "pull-thread-reply-cancel",
-                "取消",
-                false,
-                |s| {
+            [
+                small_primary(
+                    k,
+                    "pull-thread-reply-send",
+                    "发送回复",
+                    blocked || draft.text.trim().is_empty(),
+                    move |s| {
+                        submit_edit(
+                            s,
+                            THREAD_REPLY_KEY,
+                            WriteKind::ThreadReply,
+                            "comment",
+                            true,
+                            json!({"in_reply_to": rid}),
+                        );
+                    },
+                ),
+                quiet_action(k, "pull-thread-reply-cancel", "取消", false, |s| {
                     s.edits.remove(THREAD_REPLY_KEY);
-                    if let Some(card) = s.connector_widgets.pull.as_mut() {
-                        card.replying_thread = None;
-                    }
-                },
-            ));
-        card = card.child(
-            col()
+                    with_pull(s, |c| c.replying_thread = None);
+                }),
+            ],
+        );
+        c = c.child(
+            card::v(8.0)
                 .key("pull-thread-reply-box")
-                .w_full()
-                .gap(8.0)
                 .pt(6.0)
-                .child(crate::theme::hairline(k))
+                .child(theme::hairline(k))
                 .child(editor)
                 .child(buttons),
         );
     }
-    card
+    c
 }
 
 fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let blocked = !s.ready || writing(s);
     let draft = s.edit(REVIEW_BODY_KEY);
     let has_text = !draft.text.trim().is_empty();
-    let repo = pull.repo.clone();
-    let number = pull.number;
     let head_sha = pull_data.str_nonempty("head_sha").map(str::to_owned);
-    let can_merge = is_open_non_draft(pull_data) && head_sha.is_some();
-
-    let editor = multiline_editor(
+    let can_merge = first_label_mark(pull_data) == Some(Mark::Open) && head_sha.is_some();
+    let (s1, s2) = (head_sha.clone(), head_sha.clone());
+    let mut req_changes = theme::Button::new(tr("要求修改"))
+        .control_size(rune_kit::ControlSize::Small)
+        .variant(rune_kit::ButtonVariant::Danger)
+        .disabled(blocked || !has_text)
+        .on_press(move |s| send_review(s, "REQUEST_CHANGES", true, s2.as_deref()))
+        .build(k)
+        .key("pull-action-request-changes");
+    if !has_text {
+        req_changes = req_changes.help(tr("请先填写修改意见"));
+    }
+    let mut action_els = vec![
+        small_action(
+            k,
+            "pull-action-comment",
+            "留言",
+            blocked || !has_text,
+            |s| {
+                submit_edit(
+                    s,
+                    REVIEW_BODY_KEY,
+                    WriteKind::Comment,
+                    "comment",
+                    true,
+                    json!({}),
+                );
+            },
+        ),
+        small_primary(k, "pull-action-approve", "批准", blocked, move |s| {
+            send_review(s, "APPROVE", false, s1.as_deref())
+        }),
+        req_changes,
+    ];
+    if can_merge && !pull.confirm_merge {
+        action_els.push(small_action(
+            k,
+            "pull-action-merge",
+            "合并 PR",
+            blocked,
+            |s| with_pull(s, |c| c.confirm_merge = true),
+        ));
+    }
+    let (editor, buttons) = composer(
         k,
         (REVIEW_BODY_KEY, "pull-review-input"),
         ("审阅意见", "写下评论或审阅意见…"),
         6,
         &draft,
         writing(s),
+        action_els,
     );
-
-    let comment_repo = repo.clone();
-    let approve_repo = repo.clone();
-    let approve_sha = head_sha.clone();
-    let changes_repo = repo.clone();
-    let changes_sha = head_sha.clone();
-
-    let mut buttons = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(super::super::panels::small_action(
-            k,
-            "pull-action-comment",
-            "留言",
-            blocked || !has_text,
-            move |s| {
-                let body = s.edit(REVIEW_BODY_KEY).text.trim().to_owned();
-                if body.is_empty() {
-                    return;
-                }
-                send_write(
-                    s,
-                    WriteKind::Comment,
-                    "comment",
-                    json!({ "repo": comment_repo, "number": number, "body": body }),
-                );
-            },
-        ))
-        .child(super::super::panels::small_primary(
-            k,
-            "pull-action-approve",
-            "批准",
-            blocked,
-            move |s| {
-                let body = s.edit(REVIEW_BODY_KEY).text.trim().to_owned();
-                let mut payload = json!({
-                    "repo": approve_repo,
-                    "number": number,
-                    "event": "APPROVE",
-                });
-                if !body.is_empty() {
-                    payload["body"] = json!(body);
-                }
-                if let Some(sha) = &approve_sha {
-                    payload["commit_id"] = json!(sha);
-                }
-                send_write(s, WriteKind::Review, "review", payload);
-            },
-        ))
-        .child({
-            let btn = crate::theme::Button::new(tr("要求修改"))
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(rune_kit::ButtonVariant::Danger)
-                .disabled(blocked || !has_text)
-                .on_press(move |s: &mut State| {
-                    let body = s.edit(REVIEW_BODY_KEY).text.trim().to_owned();
-                    if body.is_empty() {
-                        return;
-                    }
-                    let mut payload = json!({
-                        "repo": changes_repo,
-                        "number": number,
-                        "event": "REQUEST_CHANGES",
-                        "body": body,
-                    });
-                    if let Some(sha) = &changes_sha {
-                        payload["commit_id"] = json!(sha);
-                    }
-                    send_write(s, WriteKind::Review, "review", payload);
-                })
-                .build(k)
-                .key("pull-action-request-changes");
-            if !has_text {
-                btn.help(tr("请先填写修改意见"))
-            } else {
-                btn
-            }
-        });
-
-    if can_merge && !pull.confirm_merge {
-        buttons = buttons.child(super::super::panels::small_action(
-            k,
-            "pull-action-merge",
-            "合并 PR",
-            blocked,
-            |s| {
-                if let Some(card) = s.connector_widgets.pull.as_mut() {
-                    card.confirm_merge = true;
-                }
-            },
-        ));
-    }
-
-    let mut box_el = sheet(k)
+    let mut box_el = card::sheet(k)
         .key("pull-actions-bar")
         .gap(10.0)
         .child(editor)
         .child(buttons);
-
     if can_merge && pull.confirm_merge {
-        let mut methods = super::super::tabs::choices(k, "pull-merge-methods", "合并方式");
-        for method in [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase] {
-            methods = methods.child(super::super::tabs::choice_on(
-                k,
-                "pull-merge-methods",
-                &format!("pull-merge-method-{}", method.as_str()),
-                method.label(),
-                pull.merge_method == method,
-                blocked,
-                move |s: &mut State| {
-                    if let Some(card) = s.connector_widgets.pull.as_mut() {
-                        card.merge_method = method;
-                    }
-                },
-            ));
-        }
-        let merge_repo = repo;
-        let merge_sha = head_sha.unwrap_or_default();
-        let method = pull.merge_method;
+        let (merge_sha, method) = (
+            head_sha.unwrap_or_default(),
+            MERGE_METHODS[pull.merge_method].0,
+        );
+        let methods = card::choice_strip(
+            k,
+            "pull-merge-methods",
+            "合并方式",
+            None,
+            MERGE_METHODS
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (slug, label))| {
+                    (
+                        format!("pull-merge-method-{slug}"),
+                        label.to_owned(),
+                        pull.merge_method == idx,
+                        blocked,
+                        move |s: &mut State| with_pull(s, |c| c.merge_method = idx),
+                    )
+                }),
+        );
         box_el = box_el.child(
-            col()
+            card::v(8.0)
                 .key("pull-merge-confirm-box")
-                .w_full()
-                .gap(8.0)
                 .pt(6.0)
-                .child(crate::theme::hairline(k))
+                .child(theme::hairline(k))
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
+                    card::wrap_row(8.0)
                         .child(muted(tr("合并方式"), k))
                         .child(methods),
                 )
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(super::super::panels::small_primary(
+                    card::h(8.0)
+                        .child(small_primary(
                             k,
                             "pull-action-merge-confirm",
                             "确认合并",
@@ -1618,153 +1334,175 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                                     s,
                                     WriteKind::Merge,
                                     "merge",
-                                    json!({
-                                        "repo": merge_repo,
-                                        "number": number,
-                                        "head_sha": merge_sha,
-                                        "method": method.as_str(),
-                                    }),
+                                    json!({"head_sha": merge_sha, "method": method}),
                                 );
                             },
                         ))
-                        .child(super::super::panels::quiet_action(
+                        .child(quiet_action(
                             k,
                             "pull-action-merge-cancel",
                             "取消",
                             blocked,
-                            |s| {
-                                if let Some(card) = s.connector_widgets.pull.as_mut() {
-                                    card.confirm_merge = false;
-                                }
-                            },
+                            |s| with_pull(s, |c| c.confirm_merge = false),
                         )),
                 ),
         );
     }
-
     if writing(s) {
         box_el = box_el.child(muted(tr("正在提交…"), k));
     }
-
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(section_heading(k, "审阅与操作"))
+    card::v(6.0)
+        .child(card::heading(k, tr("审阅与操作")).pt(2.0))
         .child(box_el)
 }
 
-fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
-    let said = |key: &str| pull_data[key].as_str().unwrap_or("").to_owned();
-    let count = |key: &str| pull_data[key].as_u64().unwrap_or(0).to_string();
-    let mut labels = row().w_full().gaps(6.0, 6.0).flex_wrap();
-    for label in pull_data.list("labels") {
-        let label = label["label"].as_str().unwrap_or("");
-        let tone = match mark(label) {
-            Mark::Unreported => continue,
-            Mark::Open => Tone::Success,
-            Mark::Wrong => Tone::Danger,
-            _ => Tone::Plain,
-        };
-        labels = labels.child(badge(t_server(label), tone, k));
+fn author_sheet(
+    s: &State,
+    k: &Kit,
+    pull_data: &Value,
+    entry: &Value,
+    trailing: Option<El>,
+) -> Option<El> {
+    let body = shown_cached(entry["body"].as_str().unwrap_or(""));
+    if trailing.is_none() && body.is_empty() {
+        return None;
     }
-    let branch = match (said("head"), said("base")) {
-        (head, base) if !head.is_empty() && !base.is_empty() => format!("{head} → {base}"),
-        _ => String::new(),
-    };
-    let change = format!(
-        "{}\u{2003}+{} −{}",
-        t("{0} 个文件", &[&count("files")]),
-        count("additions"),
-        count("deletions")
+    let line = byline(
+        s,
+        k,
+        pull_data,
+        entry["author"].as_str().unwrap_or(""),
+        at(&entry["at"]),
     );
-    let mut rows = Vec::new();
-    let author = said("author");
-    if !author.is_empty() {
-        let who = row()
-            .gap(6.0)
-            .center_y()
-            .child(portrait(s, k, pull_data, &author, 20.0))
-            .child(reader::value(k, author).min_w(0.0).grow(1.0));
-        rows.push(reader::fact(k, "作者", who));
-    }
-    for (name, value) in [
-        ("分支", branch),
-        ("改动", change),
-        ("更新时间", at(&pull_data["updated_at"])),
-    ] {
-        if !value.trim().is_empty() {
-            rows.push(reader::fact(k, name, reader::value(k, value)));
-        }
-    }
-    let mut page = col()
-        .key("pull-card-body")
-        .w_full()
-        .gap(12.0)
-        .child(labels)
-        .child(super::super::grouped(k, rows).key("pull-facts"));
-    let body = shown(&said("body"));
+    let head = match trailing {
+        Some(badge_el) => card::h(8.0)
+            .child(line.grow(1.0).min_w(0.0))
+            .child(badge_el),
+        None => line,
+    };
+    let mut c = card::sheet(k).gap(8.0).child(head);
     if !body.is_empty() {
-        page = page.child(sheet(k).child(super::super::markdown::render(s, &body, false, 13.0, k)));
+        c = c.child(markdown::render(s, &body, false, 13.0, k));
     }
+    Some(c)
+}
 
-    let reviews = pull_data.list("reviews");
-    if !reviews.is_empty() {
-        page = page.child(section_heading(k, "审阅记录"));
-        for review in reviews {
-            let author = review["author"].as_str().unwrap_or("");
-            let state = review["state"].as_str().unwrap_or("");
-            let body = shown(review["body"].as_str().unwrap_or(""));
-            let mut card = sheet(k).gap(8.0).child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        byline(s, k, pull_data, author, at(&review["at"]))
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(review_state_badge(k, state)),
-            );
-            if !body.is_empty() {
-                card = card.child(super::super::markdown::render(s, &body, false, 13.0, k));
-            }
-            page = page.child(card);
-        }
-    }
-
-    let threads = pull_data["review_threads"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if !threads.is_empty() {
-        page = page.child(section_heading(k, "行内讨论"));
-        for thread in threads {
-            page = page.child(thread_card(s, k, pull, pull_data, thread, true));
-        }
-    }
-
-    for comment in pull_data.list("comments") {
-        let told = shown(comment["body"].as_str().unwrap_or(""));
-        if told.is_empty() {
-            continue;
-        }
-        let who = comment["author"].as_str().unwrap_or("");
-        page = page.child(
-            sheet(k)
-                .gap(8.0)
-                .child(byline(s, k, pull_data, who, at(&comment["at"])))
-                .child(super::super::markdown::render(s, &told, false, 13.0, k)),
+fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
+    let base_ver = (
+        cache_rev(s, &path(pull)),
+        s.images.is_some(),
+        card::memo_env(s, k),
+    );
+    let top = rune::memo("pull-discussion-top", base_ver, || {
+        let said = |key: &str| pull_data[key].as_str().unwrap_or("").to_owned();
+        let count = |key: &str| pull_data[key].as_u64().unwrap_or(0).to_string();
+        let labels = row().w_full().gaps(6.0, 6.0).flex_wrap().children(
+            pull_data.list("labels").iter().filter_map(|l| {
+                let label = l["label"].as_str().unwrap_or("");
+                let tone = match mark(label) {
+                    Mark::Unreported => return None,
+                    Mark::Open => Tone::Success,
+                    Mark::Wrong => Tone::Danger,
+                    _ => Tone::Plain,
+                };
+                Some(badge(t_server(label), tone, k))
+            }),
         );
+        let branch = match (said("head"), said("base")) {
+            (h, b) if !h.is_empty() && !b.is_empty() => format!("{h} → {b}"),
+            _ => String::new(),
+        };
+        let change = format!(
+            "{}\u{2003}+{} −{}",
+            t("{0} 个文件", &[&count("files")]),
+            count("additions"),
+            count("deletions")
+        );
+        let mut rows = Vec::new();
+        let author = said("author");
+        if !author.is_empty() {
+            rows.push(reader::fact(
+                k,
+                "作者",
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(portrait(s, k, pull_data, &author, 20.0))
+                    .child(reader::value(k, author).min_w(0.0).grow(1.0)),
+            ));
+        }
+        for (name, val) in [
+            ("分支", branch),
+            ("改动", change),
+            ("更新时间", at(&pull_data["updated_at"])),
+        ] {
+            if !val.trim().is_empty() {
+                rows.push(reader::fact(k, name, reader::value(k, val)));
+            }
+        }
+        let mut section = card::v(12.0)
+            .child(labels)
+            .child(super::super::grouped(k, rows).key("pull-facts"));
+        let body = shown_cached(pull_data["body"].as_str().unwrap_or(""));
+        if !body.is_empty() {
+            section =
+                section.child(card::sheet(k).child(markdown::render(s, &body, false, 13.0, k)));
+        }
+        let reviews = pull_data.list("reviews");
+        if !reviews.is_empty() {
+            section = section
+                .child(card::heading(k, tr("审阅记录")).pt(2.0))
+                .children(reviews.iter().filter_map(|r| {
+                    author_sheet(
+                        s,
+                        k,
+                        pull_data,
+                        r,
+                        Some(review_state_badge(k, r["state"].as_str().unwrap_or(""))),
+                    )
+                }));
+        }
+        section
+    });
+    let mut page = card::v(12.0).key("pull-card-body").child(top);
+    let can_reply = can_write(s, pull);
+    let reply_off = can_reply && (!s.ready || writing(s));
+    let threads = pull_data.list("review_threads");
+    if !threads.is_empty() {
+        page = page.child(card::heading(k, tr("行内讨论")).pt(2.0));
+        for (ti, thread) in threads.iter().enumerate() {
+            let replying = can_reply
+                && pull.replying_thread.is_some()
+                && thread_id_and_root(thread) == pull.replying_thread;
+            page = page.child(if replying {
+                thread_card(s, k, pull, pull_data, thread, true)
+            } else {
+                rune::memo(
+                    format!("pull-discussion-thread-{ti}"),
+                    (base_ver, ti, can_reply, reply_off),
+                    || thread_card(s, k, pull, pull_data, thread, true),
+                )
+            });
+        }
     }
-    if pull_data["more_comments"] == true {
-        page = page.child(muted(tr("更早的评论在 GitHub 上。"), k));
+    let comments = pull_data.list("comments");
+    if !comments.is_empty() || pull_data["more_comments"] == true {
+        page = page.child(rune::memo("pull-discussion-comments", base_ver, || {
+            card::v(12.0)
+                .children(
+                    comments
+                        .iter()
+                        .filter_map(|c| author_sheet(s, k, pull_data, c, None)),
+                )
+                .children(
+                    (pull_data["more_comments"] == true)
+                        .then(|| muted(tr("更早的评论在 GitHub 上。"), k)),
+                )
+        }));
     }
-
-    if can_write(s, pull) {
+    if can_reply {
         page = page.child(actions_bar(s, k, pull, pull_data));
     }
-
     page
 }
 
@@ -1774,50 +1512,37 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
     let has_text = !draft.text.trim().is_empty();
     let head_sha = pull_data.str_nonempty("head_sha").map(str::to_owned);
     let writable = can_write(s, pull) && head_sha.is_some();
-    let handoff = can_handoff(s, pull, pull_data);
-
     let placeholder = if writable {
         "写下对这一行的批注或评论…"
     } else {
         "写下想让 Bot 处理的说明（可选）…"
     };
-    let editor = multiline_editor(
-        k,
-        (INLINE_BODY_KEY, "pull-inline-input"),
-        ("行内批注", placeholder),
-        5,
-        &draft,
-        writing(s),
-    );
-
-    let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
-    if handoff && let Some((bot_id, thread_id)) = target_handoff_bot(s, pull, pull_data) {
+    let mut action_els = Vec::new();
+    if let Some((bot_id, thread_id)) = target_handoff_bot(s, pull, pull_data) {
         let quote_name = format!("{} #{}", pull.repo, pull.number);
         let quote_text = format!(
             "{}#{} {}:{}\n\n```diff\n{}\n```",
             pull.repo, pull.number, target.path, target.line, target.excerpt
         );
-        actions = actions.child(super::super::panels::small_primary(
+        action_els.push(small_primary(
             k,
             "pull-inline-send-bot",
             "批注发给 Bot",
             !s.ready,
             move |s| {
-                // The note goes to the chat with the lines.
                 let note = s.edits.remove(INLINE_BODY_KEY);
-                let prompt = match &note {
-                    Some(note) if !note.text.trim().is_empty() => note.text.trim().to_owned(),
-                    _ => tr("请查看这段改动并给出建议或修改。"),
-                };
-                handoff_to_bot(
+                let prompt = note
+                    .as_ref()
+                    .map(|n| n.text.trim())
+                    .filter(|t| !t.is_empty())
+                    .map_or_else(|| tr("请查看这段改动并给出建议或修改。"), str::to_owned);
+                card::handoff_note(
                     s,
-                    &bot_id,
-                    thread_id.as_deref(),
-                    quote_name.clone(),
-                    quote_text.clone(),
-                    prompt,
+                    (&bot_id, thread_id.as_deref()),
+                    (quote_name.clone(), &quote_text, MAX_HANDOFF_QUOTE_BYTES),
+                    &prompt,
+                    close_to_chat,
                 );
-                // Too long for the chat: the card is still open with it.
                 if let Some(note) = note.filter(|_| s.connector_widgets.pull.is_some()) {
                     s.edits.insert(INLINE_BODY_KEY.into(), note);
                 }
@@ -1825,67 +1550,57 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         ));
     }
     if writable && let Some(sha) = head_sha {
-        let repo = pull.repo.clone();
-        let number = pull.number;
-        let path = target.path.clone();
-        let line = target.line;
-        let side = target.side;
-        actions = actions.child(super::super::panels::small_action(
+        let (path, line, side) = (target.path.clone(), target.line, target.side);
+        action_els.push(small_action(
             k,
             "pull-inline-submit",
             "提交行内评论",
             blocked || !has_text,
             move |s| {
-                let body = s.edit(INLINE_BODY_KEY).text.trim().to_owned();
-                if body.is_empty() {
-                    return;
-                }
-                send_write(
+                submit_edit(
                     s,
+                    INLINE_BODY_KEY,
                     WriteKind::InlineComment,
                     "comment",
-                    json!({
-                        "repo": repo,
-                        "number": number,
-                        "body": body,
-                        "commit_id": sha,
-                        "path": path,
-                        "line": line,
-                        "side": side,
-                    }),
+                    true,
+                    json!({"commit_id": sha, "path": path, "line": line, "side": side}),
                 );
             },
         ));
     }
-    actions = actions.child(super::super::panels::quiet_action(
+    action_els.push(quiet_action(
         k,
         "pull-inline-cancel",
         "取消",
         false,
         |s| {
             s.edits.remove(INLINE_BODY_KEY);
-            if let Some(card) = s.connector_widgets.pull.as_mut() {
-                card.inline_target = None;
-            }
+            with_pull(s, |c| c.inline_target = None);
         },
     ));
-
+    let (editor, actions) = composer(
+        k,
+        (INLINE_BODY_KEY, "pull-inline-input"),
+        ("行内批注", placeholder),
+        5,
+        &draft,
+        writing(s),
+        action_els,
+    );
     let side_label = match target.side {
         "LEFT" => tr("旧版"),
         "RIGHT" => tr("新版"),
         other => other.to_owned(),
     };
-    crate::theme::raise_on(k, col(), crate::theme::lifted_fill(k))
+    theme::raise_on(k, card::v(8.0), theme::lifted_fill(k))
         .key("pull-inline-editor")
-        .w_full()
         .px(10.0)
         .py(8.0)
-        .gap(8.0)
-        .radius(crate::theme::radius::MD)
+        .radius(radius::MD)
         .border(1.0, k.c.border_base)
         .child(
             text(format!("{}:{} ({side_label})", target.path, target.line))
-                .font(super::super::code_block::mono(k))
+                .font(code_block::mono(k))
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         )
@@ -1895,13 +1610,13 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
 
 fn file_status_badge(k: &Kit, status: &str) -> El {
     let (label, tone) = match status {
-        "added" => (tr("新增"), Tone::Success),
-        "removed" => (tr("已删除"), Tone::Danger),
-        "renamed" => (tr("重命名"), Tone::Iris),
-        "copied" => (tr("复制"), Tone::Iris),
-        _ => (tr("修改"), Tone::Plain),
+        "added" => ("新增", Tone::Success),
+        "removed" => ("已删除", Tone::Danger),
+        "renamed" => ("重命名", Tone::Iris),
+        "copied" => ("复制", Tone::Iris),
+        _ => ("修改", Tone::Plain),
     };
-    badge(label, tone, k)
+    badge(tr(label), tone, k)
 }
 
 fn diff_block(
@@ -1914,9 +1629,9 @@ fn diff_block(
     file_threads: &[&Value],
 ) -> El {
     let mut threads_by_target: HashMap<(&'static str, u32), Vec<usize>> = HashMap::new();
-    for (ti, thread) in file_threads.iter().enumerate() {
-        if let Some(n) = thread["line"].as_u64().and_then(|n| u32::try_from(n).ok()) {
-            let side = if thread["side"].as_str() == Some("LEFT") {
+    for (ti, th) in file_threads.iter().enumerate() {
+        if let Some(n) = th["line"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+            let side = if th["side"].as_str() == Some("LEFT") {
                 "LEFT"
             } else {
                 "RIGHT"
@@ -1924,9 +1639,10 @@ fn diff_block(
             threads_by_target.entry((side, n)).or_default().push(ti);
         }
     }
-    let head_sha = pull_data.str_nonempty("head_sha");
-    let can_comment = (can_write(s, pull) && head_sha.is_some()) || can_handoff(s, pull, pull_data);
-    let mut matched_threads: HashSet<usize> = HashSet::new();
+    let can_comment = (can_write(s, pull) && pull_data.str_nonempty("head_sha").is_some())
+        || target_handoff_bot(s, pull, pull_data).is_some();
+    let inset = |child: El| col().w_full().px(10.0).py(6.0).child(child);
+    let mut matched = HashSet::new();
     let mut rows = diff::render_body(k, patch, true, |parsed, idx, line, mut shown_row| {
         let active = can_comment
             && line.comment_target.is_some_and(|(ln, side)| {
@@ -1938,23 +1654,23 @@ fn diff_block(
             shown_row = shown_row.fill(k.c.bg_accent.alpha(0.14));
         }
         if can_comment && let Some((ln, side)) = line.comment_target {
-            let target_path = file_path.to_owned();
-            let lines_arc = std::sync::Arc::clone(&parsed.lines);
+            let (target_path, lines_arc) =
+                (file_path.to_owned(), std::sync::Arc::clone(&parsed.lines));
             shown_row = shown_row
                 .key(format!("pull-diff-{file_path}-{side}-{ln}-{idx}"))
                 .role("button")
                 .label(t("在第 {0} 行添加批注", &[&ln.to_string()]))
                 .cursor(rune::Cursor::Pointer)
-                .hover(crate::theme::hover_fill(k))
+                .hover(theme::hover_fill(k))
                 .on_press(move |s: &mut State| {
-                    let Some(card) = s.connector_widgets.pull.as_mut() else {
+                    let Some(c) = s.connector_widgets.pull.as_mut() else {
                         return;
                     };
-                    let same = card
+                    let same = c
                         .inline_target
                         .as_ref()
                         .is_some_and(|t| t.path == target_path && t.line == ln && t.side == side);
-                    card.inline_target = (!same).then(|| InlineTarget {
+                    c.inline_target = (!same).then(|| InlineTarget {
                         path: target_path.clone(),
                         line: ln,
                         side,
@@ -1963,305 +1679,223 @@ fn diff_block(
                 });
         }
         let mut after = Vec::new();
-        // Render matching inline review threads right beneath this diff line.
         if !threads_by_target.is_empty() {
-            let left_hits = line
-                .old_num
-                .and_then(|n| threads_by_target.get(&("LEFT", n)));
-            let right_hits = line
-                .new_num
-                .and_then(|n| threads_by_target.get(&("RIGHT", n)));
-            match (left_hits, right_hits) {
-                (Some(left), Some(right)) => {
-                    let mut combined = Vec::with_capacity(left.len() + right.len());
-                    combined.extend_from_slice(left);
-                    combined.extend_from_slice(right);
-                    combined.sort_unstable();
-                    for ti in combined {
-                        if matched_threads.insert(ti) {
-                            after.push(col().w_full().px(10.0).py(6.0).child(thread_card(
-                                s,
-                                k,
-                                pull,
-                                pull_data,
-                                file_threads[ti],
-                                false,
-                            )));
-                        }
-                    }
+            let mut hits: Vec<usize> = [("LEFT", line.old_num), ("RIGHT", line.new_num)]
+                .into_iter()
+                .filter_map(|(side, n)| threads_by_target.get(&(side, n?)))
+                .flatten()
+                .copied()
+                .collect();
+            if hits.len() > 1 {
+                hits.sort_unstable();
+            }
+            for ti in hits {
+                if matched.insert(ti) {
+                    after.push(inset(thread_card(
+                        s,
+                        k,
+                        pull,
+                        pull_data,
+                        file_threads[ti],
+                        false,
+                    )));
                 }
-                (Some(hits), None) | (None, Some(hits)) => {
-                    for &ti in hits {
-                        if matched_threads.insert(ti) {
-                            after.push(col().w_full().px(10.0).py(6.0).child(thread_card(
-                                s,
-                                k,
-                                pull,
-                                pull_data,
-                                file_threads[ti],
-                                false,
-                            )));
-                        }
-                    }
-                }
-                (None, None) => {}
             }
         }
-        // Render inline annotation editor right under the clicked line.
         if active && let Some(target) = pull.inline_target.as_ref() {
-            after.push(
-                col()
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .child(inline_editor(s, k, pull, pull_data, target)),
-            );
+            after.push(inset(inline_editor(s, k, pull, pull_data, target)));
         }
         (shown_row, after)
     });
-
-    // Any threads for this file that didn't match a visible line (e.g. outdated) still appear below.
-    for (ti, thread) in file_threads.iter().enumerate() {
-        if !matched_threads.contains(&ti) {
-            rows = rows.child(
-                col()
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .child(thread_card(s, k, pull, pull_data, thread, true)),
-            );
+    for (ti, th) in file_threads.iter().enumerate() {
+        if !matched.contains(&ti) {
+            rows = rows.child(inset(thread_card(s, k, pull, pull_data, th, true)));
         }
     }
-
     diff::wrap_card(k, rows, true)
 }
 
 fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) -> El {
-    let pages = pull.files_pages.max(1);
-    let first_path = files_path(pull.kind, &pull.repo, pull.number, 1);
-    let first = match s.panel_cache.get(&first_path) {
-        None => {
-            return col()
-                .key("pull-files-body")
-                .w_full()
-                .gap(10.0)
-                .child(if s.ready {
-                    super::super::loading(k).key("connector-reading")
+    let files_err = |retry_path: String, retry_key, err: &str, val: Option<&Value>| {
+        let retry = small_action(k, retry_key, "重试", !s.ready, move |s| {
+            s.panel_cache.remove(&retry_path);
+            dispatch_read(s, retry_path.clone());
+        });
+        super::error_retry(
+            k,
+            err,
+            retry,
+            val.and_then(|v| super::reconnect_button(s, k, v, pull.kind)),
+        )
+    };
+    let mut body = card::v(10.0).key("pull-files-body");
+    let (mut all_files, mut has_more, mut truncated, mut next_loading, mut page_error) =
+        (Vec::new(), false, false, false, None);
+    for p in 1..=pull.files_pages.max(1) {
+        let p_path = files_path(pull.kind, &pull.repo, pull.number, p);
+        let Some(v) = s.panel_cache.get(&p_path) else {
+            if p == 1 {
+                return body.child(if s.ready {
+                    loading(k).key("connector-reading")
                 } else {
                     notice::caution(k, tr("后台尚未连接。"))
                 });
-        }
-        Some(value) => match value["error"].as_str() {
-            Some(error) => {
-                let retry_path = first_path.clone();
-                let kind = pull.kind;
-                let mut actions = row().w_full().gap(6.0).center_y().flex_wrap().child(
-                    super::super::panels::small_action(
-                        k,
-                        "pull-files-retry",
-                        "重试",
-                        !s.ready,
-                        move |s| {
-                            s.panel_cache.remove(&retry_path);
-                            if s.ready && s.connector_widgets.reading.insert(retry_path.clone()) {
-                                s.dispatch(Action::ReadPanel(retry_path.clone()));
-                            }
-                        },
-                    ),
-                );
-                if let Some(action) = super::reconnect_button(s, k, value, kind) {
-                    actions = actions.child(action);
-                }
-                return col()
-                    .key("pull-files-body")
-                    .w_full()
-                    .gap(10.0)
-                    .child(notice::danger(k, error))
-                    .child(actions);
             }
-            None => value,
-        },
-    };
-
-    let mut all_files: Vec<&Value> = Vec::new();
-    let mut has_more = false;
-    let mut truncated = false;
-    let mut next_loading = false;
-    let mut page_error: Option<String> = None;
-    let mut failed_page: Option<u32> = None;
-
-    for p in 1..=pages {
-        let p_path = files_path(pull.kind, &pull.repo, pull.number, p);
-        let value = if p == 1 {
-            Some(first)
-        } else {
-            s.panel_cache.get(&p_path)
-        };
-        let Some(value) = value else {
             next_loading = true;
             break;
         };
-        if let Some(error) = value["error"].as_str() {
-            page_error = Some(error.to_owned());
-            failed_page = Some(p);
+        if let Some(error) = v["error"].as_str() {
+            if p == 1 {
+                return body.child(files_err(p_path, "pull-files-retry", error, Some(v)));
+            }
+            page_error = Some((p, error.to_owned()));
             break;
         }
-        if let Some(items) = value["files"].as_array() {
-            all_files.extend(items.iter());
-        }
-        has_more = value["has_more"] == true;
-        if value["truncated"] == true {
-            truncated = true;
-        }
+        let rev = cache_rev(s, &p_path);
+        all_files.extend(v.list("files").iter().map(|item| (rev, item)));
+        has_more = v["has_more"] == true;
+        truncated |= v["truncated"] == true;
     }
-
-    let threads = pull_data["review_threads"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-
-    let mut body = col().key("pull-files-body").w_full().gap(10.0);
-
     if all_files.is_empty() {
         return body.child(muted(tr("没有改动文件。"), k));
     }
-
-    for (idx, file) in all_files.iter().enumerate() {
+    let mut threads_by_file: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for th in pull_data.list("review_threads") {
+        if let Some(fp) = th["path"].as_str() {
+            threads_by_file.entry(fp).or_default().push(th);
+        }
+    }
+    let detail_rev = cache_rev(s, &path(pull));
+    let can_reply = can_write(s, pull);
+    let can_comment = (can_reply && pull_data.str_nonempty("head_sha").is_some())
+        || target_handoff_bot(s, pull, pull_data).is_some();
+    let env = (s.images.is_some(), card::memo_env(s, k));
+    for (idx, (page_rev, file)) in all_files.iter().enumerate() {
         let file_path = file["path"].as_str().unwrap_or("");
-        let prev_path = file.str_nonempty("previous_path");
-        let status = file["status"].as_str().unwrap_or("modified");
-        let additions = file["additions"].as_u64().unwrap_or(0);
-        let deletions = file["deletions"].as_u64().unwrap_or(0);
-        let binary = file["binary"] == true;
-        let patch = file.str_nonempty("patch");
-        let expanded = !pull.collapsed_files.contains(file_path);
-
-        let file_threads: Vec<&Value> = threads
-            .iter()
-            .filter(|thread| thread["path"].as_str() == Some(file_path))
-            .collect();
-
-        let display_path = match prev_path {
+        let display_path = match file.str_nonempty("previous_path") {
             Some(prev) => format!("{prev} → {file_path}"),
             None => file_path.to_owned(),
         };
+        let expanded = !pull.collapsed_files.contains(file_path);
+        let file_threads = threads_by_file
+            .get(file_path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let toggle_path = file_path.to_owned();
-
-        let mut head = row()
-            .key(format!("pull-file-head-{idx}"))
-            .w_full()
-            .min_h(32.0)
-            .px(8.0)
-            .py(4.0)
-            .gap(8.0)
-            .center_y()
-            .role("button")
-            .label(display_path.clone())
-            .expanded(expanded)
-            .focusable(true)
-            .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::MD)
-            .child(disclosure_chevron(k, expanded))
-            .child(
-                text(display_path)
-                    .font(super::super::code_block::mono(k))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(file_status_badge(k, status))
-            .child(diff::counts(k, additions as i64, deletions as i64))
-            .on_press(move |s: &mut State| {
-                if let Some(card) = s.connector_widgets.pull.as_mut()
-                    && !card.collapsed_files.remove(&toggle_path)
-                {
-                    card.collapsed_files.insert(toggle_path.clone());
-                }
-            });
-
-        if !file_threads.is_empty() {
-            head = head.child(badge(
+        let head = card::interactive(
+            card::h(8.0)
+                .key(format!("pull-file-head-{idx}"))
+                .min_h(32.0)
+                .px(8.0)
+                .py(4.0),
+            k,
+            "button",
+            display_path.clone(),
+            true,
+            radius::MD,
+        )
+        .expanded(expanded)
+        .child(disclosure_chevron(k, expanded))
+        .child(card::wrap_text(
+            display_path,
+            code_block::mono(k),
+            k.c.text_base,
+        ))
+        .child(file_status_badge(
+            k,
+            file["status"].as_str().unwrap_or("modified"),
+        ))
+        .child(diff::counts(
+            k,
+            file["additions"].as_u64().unwrap_or(0) as i64,
+            file["deletions"].as_u64().unwrap_or(0) as i64,
+        ))
+        .children((!file_threads.is_empty()).then(|| {
+            badge(
                 t("{0} 条讨论", &[&file_threads.len().to_string()]),
                 Tone::Iris,
                 k,
-            ));
-        }
-
-        let mut item = col().w_full().min_w(0.0).gap(4.0).child(head);
-        if expanded {
-            if binary {
-                item = item.child(sheet(k).child(muted(tr("二进制文件，无法显示差异。"), k)));
-            } else if let Some(patch) = patch {
-                item = item.child(diff_block(
-                    s,
-                    k,
-                    pull,
-                    pull_data,
-                    file_path,
-                    patch,
-                    &file_threads,
-                ));
+            )
+        }))
+        .on_press(move |s: &mut State| {
+            with_pull(s, |c| {
+                if !c.collapsed_files.remove(&toggle_path) {
+                    c.collapsed_files.insert(toggle_path.clone());
+                }
+            });
+        });
+        let detail = expanded.then(|| {
+            if file["binary"] == true {
+                card::sheet(k).child(muted(tr("二进制文件，无法显示差异。"), k))
+            } else if let Some(patch) = file.str_nonempty("patch") {
+                let active = pull
+                    .inline_target
+                    .as_ref()
+                    .is_some_and(|t| t.path == file_path)
+                    || (can_reply
+                        && pull.replying_thread.is_some()
+                        && file_threads
+                            .iter()
+                            .any(|th| thread_id_and_root(th) == pull.replying_thread));
+                if active {
+                    diff_block(s, k, pull, pull_data, file_path, patch, file_threads)
+                } else {
+                    let reply_off =
+                        can_reply && !file_threads.is_empty() && (!s.ready || writing(s));
+                    rune::memo(
+                        format!("pull-file-diff-{idx}"),
+                        (
+                            *page_rev,
+                            detail_rev,
+                            idx,
+                            can_comment,
+                            can_reply,
+                            reply_off,
+                            env,
+                        ),
+                        || diff_block(s, k, pull, pull_data, file_path, patch, file_threads),
+                    )
+                }
             } else {
-                item = item.child(
-                    sheet(k).child(muted(tr("此文件差异过大或暂无补丁，请在 GitHub 查看。"), k)),
-                );
+                card::sheet(k).child(muted(tr("此文件差异过大或暂无补丁，请在 GitHub 查看。"), k))
             }
-        }
-        body = body.child(item);
+        });
+        body = body.child(card::v(4.0).min_w(0.0).child(head).children(detail));
     }
-
-    if let Some(error) = page_error {
-        let mut block = col().w_full().gap(6.0).child(notice::danger(k, &error));
-        if let Some(page_num) = failed_page {
-            let retry_path = files_path(pull.kind, &pull.repo, pull.number, page_num);
-            block = block.child(row().w_full().child(super::super::panels::small_action(
-                k,
-                "pull-files-retry-page",
-                "重试",
-                !s.ready,
-                move |s| {
-                    s.panel_cache.remove(&retry_path);
-                    if s.ready && s.connector_widgets.reading.insert(retry_path.clone()) {
-                        s.dispatch(Action::ReadPanel(retry_path.clone()));
-                    }
-                },
-            )));
-        }
-        body = body.child(block);
+    if let Some((page_num, error)) = page_error {
+        body = body.child(files_err(
+            files_path(pull.kind, &pull.repo, pull.number, page_num),
+            "pull-files-retry-page",
+            &error,
+            None,
+        ));
     }
-
     if next_loading {
-        body = body.child(super::super::loading(k));
+        body = body.child(loading(k));
     } else if has_more {
-        body = body.child(row().w_full().child(super::super::panels::small_action(
+        body = body.child(row().w_full().child(small_action(
             k,
             "pull-files-more",
             "加载更多文件",
             !s.ready,
             |s| {
-                if let Some(card) = s.connector_widgets.pull.as_mut() {
-                    card.files_pages = card.files_pages.saturating_add(1).min(100);
-                }
+                with_pull(s, |c| {
+                    c.files_pages = c.files_pages.saturating_add(1).min(100)
+                });
                 super::read(s);
             },
         )));
     }
-
     if truncated {
         let files_url = github_page(
             &format!("/{}/pull/{}/files", pull.repo, pull.number),
             private,
         );
         body = body.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
+            card::wrap_row(8.0)
                 .child(muted(tr("部分文件差异已截断。"), k))
                 .child(
-                    super::super::link_capsule(
+                    link_capsule(
                         k,
                         "pull-files-github-full",
                         &tr("在 GitHub 查看完整改动"),
@@ -2269,131 +1903,75 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
                         None,
                     )
                     .role("link")
-                    .on_press(move |s: &mut State| {
-                        s.dispatch(Action::OpenUrl(files_url.clone()));
-                    }),
+                    .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(files_url.clone()))),
                 ),
         );
     }
-
     body
 }
 
 fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
-    let checks = pull_data["checks"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let checks = pull_data.list("checks");
     let failed = failed_check_names(pull_data);
-    let mut body = col().key("pull-checks-body").w_full().gap(10.0);
-
+    let mut body = card::v(10.0).key("pull-checks-body");
     if !failed.is_empty() {
         body = body.child(
-            sheet(k).child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
+            card::sheet(k).child(
+                card::wrap_row(8.0)
                     .child(rune::icon(&icons::CIRCLE_ALERT, 15.0).color(k.c.danger.fg))
-                    .child(
-                        text(t("{0} 项检查未通过", &[&failed.len().to_string()]))
-                            .font(font(k, 13.0, 500.0))
-                            .color(k.c.danger.fg)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
+                    .child(card::wrap_text(
+                        t("{0} 项检查未通过", &[&failed.len().to_string()]),
+                        font(k, 13.0, 500.0),
+                        k.c.danger.fg,
+                    )),
             ),
         );
     }
-
     if checks.is_empty() {
-        return body.child(sheet(k).child(muted(tr("暂无检查记录。"), k)));
+        return body.child(card::sheet(k).child(muted(tr("暂无检查记录。"), k)));
     }
-
-    let warning_color = crate::theme::status(k.dark, crate::theme::Kind::Warning).ink;
-    let mut list = sheet(k).gap(2.0);
-    for (idx, check) in checks.iter().enumerate() {
-        if idx > 0 {
-            list = list.child(crate::theme::hairline(k));
-        }
+    let warn = theme::status(k.dark, theme::Kind::Warning).ink;
+    let items = checks.iter().enumerate().map(|(idx, check)| {
         let name = check["name"].as_str().unwrap_or("Check");
-        let status = check["status"].as_str().unwrap_or("unavailable");
-        let url = check["url"]
-            .as_str()
-            .filter(|u| u.starts_with("https://"))
-            .map(str::to_owned);
-        let (glyph, color, status_label, tone) = match status {
-            "passed" => (&icons::CHECK, k.c.success.fg, tr("通过"), Tone::Success),
-            "failed" => (
-                &icons::CIRCLE_ALERT,
-                k.c.danger.fg,
-                tr("失败"),
-                Tone::Danger,
-            ),
-            "running" => (&icons::REPEAT, warning_color, tr("运行中"), Tone::Warning),
-            "skipped" => (&icons::MINUS, k.c.text_muted, tr("跳过"), Tone::Plain),
-            _ => (
-                &icons::CIRCLE_ALERT,
-                k.c.text_muted,
-                tr("不可用"),
-                Tone::Plain,
-            ),
+        let (glyph, color, label, tone) = match check["status"].as_str().unwrap_or("unavailable") {
+            "passed" => (&icons::CHECK, k.c.success.fg, "通过", Tone::Success),
+            "failed" => (&icons::CIRCLE_ALERT, k.c.danger.fg, "失败", Tone::Danger),
+            "running" => (&icons::REPEAT, warn, "运行中", Tone::Warning),
+            "skipped" => (&icons::MINUS, k.c.text_muted, "跳过", Tone::Plain),
+            _ => (&icons::CIRCLE_ALERT, k.c.text_muted, "不可用", Tone::Plain),
         };
-        let mut line = row()
+        let line = card::h(8.0)
             .key(format!("pull-check-{idx}"))
-            .w_full()
             .min_h(32.0)
             .px(4.0)
             .py(4.0)
-            .gap(8.0)
-            .center_y()
-            .radius(crate::theme::radius::MD)
+            .radius(radius::MD)
             .child(rune::icon(glyph, 14.0).color(color))
-            .child(
-                text(name.to_owned())
-                    .font(font(k, 13.0, 500.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(badge(status_label, tone, k));
-
-        if let Some(url) = url {
-            line = line
-                .role("link")
-                .label(name.to_owned())
-                .focusable(true)
-                .cursor(rune::Cursor::Pointer)
-                .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::MD)
+            .child(card::wrap_text(name, font(k, 13.0, 500.0), k.c.text_base))
+            .child(badge(tr(label), tone, k));
+        match card::https_url(check, "url").map(str::to_owned) {
+            Some(url) => card::interactive(line, k, "link", name.to_owned(), true, radius::MD)
                 .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.icon_base))
-                .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())));
+                .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone()))),
+            None => line,
         }
-        list = list.child(line);
-    }
-
-    body.child(list)
+    });
+    body.child(card::hairlined(k, card::sheet(k).gap(2.0), items))
 }
 
 fn header_preview(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> Option<El> {
     if !is_open(pull_data) {
         return None;
     }
-    let preview = preview_path(pull.kind, &pull.repo, pull.number);
     let data = s
         .panel_cache
-        .get(&preview)
-        .filter(|value| value.is_object() && value.get("error").is_none())?;
-    if !preview_is_open(data) {
-        return None;
-    }
+        .get(&preview_path(pull.kind, &pull.repo, pull.number))
+        .filter(|v| v.is_object() && v.get("error").is_none() && changes::preview_is_open(v))?;
     match data["preview"]["status"].as_str()? {
         "ready" => {
             let head_sha = data.str_nonempty("head_sha")?.to_owned();
-            crate::view::changes::preview_url(&data["preview"])?;
-            Some(super::super::panels::small_primary(
+            changes::preview_url(&data["preview"])?;
+            Some(small_primary(
                 k,
                 "pull-card-preview-open",
                 "打开预览",
@@ -2419,7 +1997,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     } else if let Some(cached) = s
         .panel_cache
         .get(&detail_path)
-        .filter(|value| value["error"].is_null())
+        .filter(|v| v["error"].is_null())
     {
         Ok(cached)
     } else {
@@ -2428,89 +2006,75 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let private = read
         .as_ref()
         .ok()
-        .and_then(|value| value["private"].as_bool())
+        .and_then(|v| v["private"].as_bool())
         .unwrap_or(pull.private);
-    let page_url = page(pull, private);
     let title = match &read {
-        Ok(value) => format!(
-            "#{} {}",
-            pull.number,
-            value["subject"].as_str().unwrap_or("")
-        ),
+        Ok(v) => format!("#{} {}", pull.number, v["subject"].as_str().unwrap_or("")),
         Err(_) => format!("{} #{}", pull.repo, pull.number),
     };
-    let preview_action = read
+    let actions = read
         .as_ref()
         .ok()
-        .and_then(|value| header_preview(s, k, pull, value));
-    // The subject is not repeated in the body, so a long one gets a second line; the padding
-    // only shows then, a one-line title keeps the bar's 48.
-    let header = super::super::reader::bar("pull-card-header")
-        .py(8.0)
-        .child(super::super::reader::title(s, k, "pull-card-title", title).max_lines(2))
-        .children(preview_action)
-        .child(icon_button(
+        .and_then(|v| header_preview(s, k, pull, v))
+        .into_iter()
+        .chain(std::iter::once(card::open_url_btn(
+            k,
             "pull-card-github",
-            tr("在 GitHub 打开"),
+            "在 GitHub 打开",
             &icons::GITHUB,
-            28.0,
-            k,
-            move |s| s.dispatch(Action::OpenUrl(page_url.clone())),
-        ))
-        .child(icon_button(
-            "pull-card-close",
-            tr("关闭面板"),
-            &icons::X,
-            28.0,
-            k,
-            close,
-        ));
-
-    let tabs = read.as_ref().ok().map(|value| tabs_bar(s, k, pull, value));
-
+            page(pull, private),
+        )));
+    let tabs = read.as_ref().ok().map(|v| tabs_bar(s, k, pull, v));
     let body = match read {
-        Ok(value) => {
-            let mut content = col().w_full().gap(12.0).instant_changes();
-            if !s.ready {
-                content = content.child(notice::caution(k, tr("后台尚未连接，当前显示缓存内容。")));
-            }
-            if let Some(banner) = tracking_bar(k, value) {
-                content = content.child(banner);
-            }
-            if let Some(error) = pull.write_error.as_deref() {
-                content = content.child(notice::danger(k, error));
-            } else if let Some(status) = pull.write_status.as_deref() {
-                content = content.child(sheet(k).child(super::super::badge::state(
-                    status,
-                    Tone::Success,
-                    k,
-                )));
-            }
-            let tab_view = match pull.tab {
-                PullTab::Discussion => discussion_tab(s, k, pull, value),
-                PullTab::Files => files_tab(s, k, pull, value, private),
-                PullTab::Checks => checks_tab(s, k, pull, value),
-            };
-            content.child(tab_view)
-        }
+        Ok(v) => card::v(12.0)
+            .instant_changes()
+            .children(
+                (!s.ready).then(|| notice::caution(k, tr("后台尚未连接，当前显示缓存内容。"))),
+            )
+            .children(tracking_bar(k, v))
+            .children(
+                pull.write_error
+                    .as_deref()
+                    .map(|e| notice::danger(k, e))
+                    .or_else(|| {
+                        pull.write_status.as_deref().map(|m| {
+                            card::sheet(k).child(super::super::badge::state(m, Tone::Success, k))
+                        })
+                    }),
+            )
+            .child(match pull.tab {
+                PullTab::Discussion => discussion_tab(s, k, pull, v),
+                PullTab::Files => files_tab(s, k, pull, v, private),
+                PullTab::Checks => checks_tab(s, k, pull, v),
+            }),
         Err(status) => *status,
     };
-
-    super::super::reader::card_shell(
+    card::shell(
+        s,
         k,
-        "pull-card",
-        match tabs {
-            Some(tabs) => col().w_full().child(header).child(tabs),
-            None => super::super::reader::head(k, header),
-        },
+        ("pull-card", title, true),
+        actions,
+        (false, close),
+        tabs,
         body,
-        true,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target_bot(s: &State, pull_data: &Value) -> Option<(String, Option<String>)> {
+        target_handoff_bot(
+            s,
+            &Pull::new("github", String::new(), 1, false, false),
+            pull_data,
+        )
+    }
+
+    fn can_handoff(s: &State, pull: &Pull, pull_data: &Value) -> bool {
+        target_handoff_bot(s, pull, pull_data).is_some()
+    }
 
     #[test]
     fn pull_drafts_follow_their_repository_scope_and_number() {
@@ -3483,5 +3047,30 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some("src/lib.rs:10 (新版)"))
         );
+    }
+
+    #[test]
+    fn opening_a_pr_again_drops_every_part_of_its_last_opening() {
+        let mut s = State {
+            ready: true,
+            ..State::default()
+        };
+        let pull = || Pull::new("github", "org/app".into(), 42, false, true);
+        let detail = path(&pull());
+        let preview = preview_path("github", "org/app", 42);
+        let files = files_path("github", "org/app", 42, 2);
+        let other = files_path("github", "org/app", 421, 1);
+        for key in [&detail, &preview, &files, &other] {
+            s.panel_cache
+                .insert(key.clone(), json!({"state": "OPEN", "head_sha": "old"}));
+        }
+
+        show(&mut s, pull());
+        // An old diff beside a newer head would be approved or merged as that head.
+        for key in [&detail, &preview, &files] {
+            assert!(!s.panel_cache.contains_key(key), "{key}");
+        }
+        assert!(s.panel_cache.contains_key(&other));
+        assert!(s.connector_widgets.reading.contains(&detail));
     }
 }
