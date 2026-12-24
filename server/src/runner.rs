@@ -436,14 +436,96 @@ fn allowed_project(project: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 0 and 1 would signal the server's own group and every process of this user.
 #[cfg(unix)]
-fn kill_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // Each runner is spawned as its own process group. Never signal the server's group.
-        // SAFETY: kill takes no pointers; `pid` is a runner we spawned as its own group leader.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+fn may_signal(group: i32) -> bool {
+    // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
+    group > 1 && group != unsafe { libc::getpgrp() }
+}
+#[cfg(unix)]
+fn signal_group(group: i32, signal: i32) {
+    if may_signal(group) {
+        // SAFETY: kill takes no pointers, and the group was checked above.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+/// Every process this user may look at, as pid -> (parent, group).
+#[cfg(target_os = "macos")]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    // SAFETY: a null buffer of size 0 only asks for the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+    let mut pids = vec![0i32; count + 64];
+    let size = std::mem::size_of_val(pids.as_slice()) as i32;
+    // SAFETY: the pointer and size describe `pids`, which outlives the call.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) }.max(0) as usize;
+    pids.truncate(count);
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: proc_bsdinfo is a plain C struct for which all-zero bytes are valid.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info) as i32;
+            // SAFETY: the pointer and size describe `info`, the struct PROC_PIDTBSDINFO fills.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size,
+                )
+            };
+            (got == size).then_some((pid, (info.pbi_ppid as i32, info.pbi_pgid as i32)))
+        })
+        .collect()
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    let Ok(proc) = std::fs::read_dir("/proc") else {
+        return Default::default();
+    };
+    proc.flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            // The name in brackets may hold brackets and spaces; state, parent and group follow.
+            let mut after = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+            Some((
+                pid,
+                (after.next()?.parse().ok()?, after.next()?.parse().ok()?),
+            ))
+        })
+        .collect()
+}
+/// Kills the group and every group its descendants moved to: the built-in runners and some CLIs
+/// give each command a group of its own. If the leader is gone, what is left of its group still
+/// leads to theirs.
+// Known limit: a process whose parent already exited belongs to nobody here and lives on, as does
+// everything outside the group when a sandbox hides the process list.
+#[cfg(unix)]
+fn kill_tree(leader: i32) {
+    if !may_signal(leader) {
+        return;
+    }
+    let mut groups = vec![leader];
+    let mut stopped = 0;
+    // Stopped first, they cannot start another command between the look and the kill.
+    while stopped < groups.len() {
+        for group in &groups[stopped..] {
+            signal_group(*group, libc::SIGSTOP);
         }
+        stopped = groups.len();
+        let table = process_table();
+        while let Some((_, group)) = table.values().find(|(parent, group)| {
+            !groups.contains(group)
+                && may_signal(*group)
+                && table.get(parent).is_some_and(|(_, of)| groups.contains(of))
+        }) {
+            groups.push(*group);
+        }
+    }
+    for group in groups {
+        signal_group(group, libc::SIGKILL);
     }
 }
 // If the worker unwinds or its future is cancelled, do not leave ordinary
@@ -452,8 +534,18 @@ fn kill_group(pid: Option<u32>) {
 pub struct ProcessGroupGuard(pub Option<u32>);
 #[cfg(unix)]
 impl ProcessGroupGuard {
+    fn leader(&mut self) -> i32 {
+        self.0
+            .take()
+            .and_then(|pid| pid.try_into().ok())
+            .unwrap_or(0)
+    }
     pub fn terminate(&mut self) {
-        kill_group(self.0.take());
+        signal_group(self.leader(), libc::SIGKILL);
+    }
+    /// Also what its descendants run in groups of their own.
+    pub(crate) fn terminate_tree(&mut self) {
+        kill_tree(self.leader());
     }
     pub fn disarm(&mut self) {
         self.0 = None;
@@ -463,6 +555,15 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+/// Takes the whole tree down however its owner ends.
+#[cfg(unix)]
+pub(crate) struct ProcessTreeGuard(pub ProcessGroupGuard);
+#[cfg(unix)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.0.terminate_tree();
     }
 }
 
@@ -2479,9 +2580,9 @@ async fn run_cold(
         .ok_or(crate::hooks::TEAM_POLICY_CHANGED)?
         .map_err(|error| launch_error(binary, &error))?;
     #[cfg(unix)]
-    let mut process_group = ProcessGroupGuard(child.id());
+    let process_tree = ProcessTreeGuard(ProcessGroupGuard(child.id()));
     #[cfg(windows)]
-    let process_job = if live_claude.is_some() {
+    let process_tree = if live_claude.is_some() {
         let (job, stdin) = windows::start_setup(&mut child)
             .await
             .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?;
@@ -2558,13 +2659,8 @@ async fn run_cold(
             .hooks
             .policy()
             .policy_changed(launch.app, team_policy),
-        move || {
-            // Kill any descendants retaining pipes even if the direct CLI has already exited.
-            #[cfg(unix)]
-            process_group.terminate();
-            #[cfg(windows)]
-            drop(process_job);
-        },
+        // Kill any descendants retaining pipes even if the direct CLI has already exited.
+        move || drop(process_tree),
     )
     .await;
     #[cfg(unix)]

@@ -1189,7 +1189,7 @@ impl Drop for WarmCodex {
         }
         *self.stderr_sink.lock().unwrap() = None;
         #[cfg(unix)]
-        self.process_group.terminate();
+        self.process_group.terminate_tree();
         let _ = self.child.start_kill();
     }
 }
@@ -1320,7 +1320,7 @@ impl WarmCodex {
         {
             if let Some(pid) = self.child.id() {
                 // Probe without reaping (`WNOWAIT`) so the PID/PGID cannot be reused
-                // before `process_group.terminate()` kills any remaining descendants.
+                // before `process_group.terminate_tree()` kills any remaining descendants.
                 // SAFETY: siginfo_t is a plain C struct for which all-zero bytes are valid.
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
                 let rc = loop {
@@ -1345,7 +1345,7 @@ impl WarmCodex {
                     if info.si_signo == 0 {
                         return true;
                     }
-                    self.process_group.terminate();
+                    self.process_group.terminate_tree();
                     let _ = self.child.try_wait();
                     return false;
                 }
