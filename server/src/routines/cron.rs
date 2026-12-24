@@ -12,6 +12,7 @@ pub(super) struct Cron {
     weekday: u64,
     any_day: bool,
     any_weekday: bool,
+    any_hour: bool,
 }
 fn field(text: &str, low: u32, high: u32) -> Result<u64, String> {
     let invalid = || format!("Invalid schedule field: {text}");
@@ -59,6 +60,7 @@ pub(super) fn parse(schedule: &str) -> Result<Cron, String> {
         // As in crontab(5): a field starting with * doesn't restrict the other one.
         any_day: day.starts_with('*'),
         any_weekday: weekday.starts_with('*'),
+        any_hour: hour.starts_with('*'),
     })
 }
 fn local(epoch: i64) -> libc::tm {
@@ -71,6 +73,18 @@ fn local(epoch: i64) -> libc::tm {
         libc::localtime_r(&time, &mut tm);
         #[cfg(windows)]
         libc::localtime_s(&mut tm, &time);
+        tm
+    }
+}
+pub(super) fn utc(epoch: i64) -> libc::tm {
+    // SAFETY: as in `local`.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let time = epoch as libc::time_t;
+        #[cfg(unix)]
+        libc::gmtime_r(&time, &mut tm);
+        #[cfg(windows)]
+        libc::gmtime_s(&mut tm, &time);
         tm
     }
 }
@@ -173,7 +187,7 @@ impl Cron {
     }
     /// Skips non-matching months, days, and hours with DST-safe margins and probes so even
     /// impossible schedules like `0 0 31 2 *` fail in a fraction of a millisecond.
-    fn next_after(&self, epoch: i64) -> Option<i64> {
+    fn walk(&self, epoch: i64, local: impl Fn(i64) -> libc::tm) -> Option<i64> {
         let has = |bits: u64, value: i32| bits & (1 << value) != 0;
         let start = epoch - epoch.rem_euclid(60) + 60;
         let limit = start + 1500 * 24 * 60 * 60;
@@ -234,9 +248,39 @@ impl Cron {
         }
         None
     }
+    /// A schedule that names its hours runs once for each slot on the wall clock: at the jump for
+    /// a time the clock skips, and the first time for one it repeats. `*` hours follow real time.
+    pub(super) fn next_after(&self, epoch: i64, local: impl Fn(i64) -> libc::tm) -> Option<i64> {
+        if self.any_hour {
+            return self.walk(epoch, local);
+        }
+        // The wall clock as an epoch of its own, on which no hour is skipped or repeated.
+        let wall = |epoch| {
+            let t = local(epoch);
+            let day = crate::time_util::days(
+                t.tm_year as i64 + 1900,
+                t.tm_mon as i64 + 1,
+                t.tm_mday as i64,
+            );
+            day * 86400 + t.tm_hour as i64 * 3600 + t.tm_min as i64 * 60
+        };
+        let mut slot = wall(epoch);
+        loop {
+            slot = self.walk(slot, utc)?;
+            // The slot under the zone's offset a day before and a day after: apart only near a
+            // clock change, and then the first moment that has reached the slot lies between.
+            let [a, b] = [slot - 86400, slot + 86400].map(|near| slot - (wall(near) - near));
+            let at = (a.min(b)..=a.max(b))
+                .step_by(60)
+                .find(|&t| wall(t) >= slot)?;
+            if at > epoch {
+                return Some(at);
+            }
+        }
+    }
 }
 pub fn next_after(schedule: &str, epoch: i64) -> Result<i64, String> {
     parse(schedule)?
-        .next_after(epoch)
+        .next_after(epoch, local)
         .ok_or_else(|| "This schedule never fires".into())
 }

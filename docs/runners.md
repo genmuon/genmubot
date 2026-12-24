@@ -205,7 +205,7 @@ The desktop app and its backend are two processes. When the app quits or crashes
 
 Delegated jobs keep their source task. Stop also cancels queued/running descendants and their pending approvals, even when the source's own turn has finished. A late result from an already approved external operation is recorded but cannot restart a stopped chain. A child's terminal state and its report commit together; a failed job reports its reason, and waiting for approval is not reported as success.
 
-A delegated run uses the lower access tier, connector intersection and computer-use intersection of its target settings and source run's saved scope. Approval continuations keep that ceiling. Cards remain visible in the source conversation and name the actual bot that will receive the answer or operation result. A target's broader standing app grant cannot silently widen delegation: missing source grants require an approval limited to that job and its continuations.
+A delegated run uses the lower access tier, connector intersection and computer-use intersection of its target settings and source run's saved scope. Approval continuations keep that ceiling. Cards remain visible in the source conversation and name the actual bot that will receive the answer or operation result. A target's broader standing app grant cannot silently widen delegation: missing source grants require an approval limited to that job and its continuations. A routine runs with only its own Bot's settings, so `routine_create` is refused in a delegated run while any Bot in the chain has less access, fewer connectors, repositories or lasting grants, or stricter approvals than the Bot that would own it.
 
 ## What has been run for real
 

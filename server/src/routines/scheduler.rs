@@ -255,9 +255,11 @@ fn fire_with_request_id(
         "UPDATE routine_watch SET pending=NULL WHERE routine_id=?1",
         [id],
     )?;
+    // This run was told what changed, so a watcher waits for the next change, whoever started it.
     c.execute(
-        "UPDATE routines SET last_run_at=?2,enabled=CASE WHEN schedule=?3 THEN 0 ELSE enabled END WHERE id=?1",
-        params![id, at, ONCE],
+        "UPDATE routines SET last_run_at=?2,enabled=CASE WHEN schedule=?3 THEN 0 ELSE enabled END,
+                next_run_at=CASE WHEN ?4 THEN ?5 ELSE next_run_at END WHERE id=?1",
+        params![id, at, ONCE, routine["watch"].is_string(), IDLE],
     )?;
     Ok(())
 }

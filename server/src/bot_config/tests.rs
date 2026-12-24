@@ -1499,6 +1499,18 @@ async fn a_renamed_bots_folder_waits_for_its_open_files() {
     assert_eq!(rename("Bea").await.unwrap()["project"], bot["project"]);
     assert!(file.exists());
     a.space.live.delete(&key, || Ok(())).unwrap();
+    // A stopped run whose process is still ending keeps the folder too.
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('ending',?1,'','stopped','ending')",
+            [&id],
+        )
+        .unwrap();
+    let (stop, _) = tokio::sync::watch::channel(true);
+    a.stops.lock().unwrap().insert("ending".into(), stop);
+    assert_eq!(rename("Bee").await.unwrap()["project"], bot["project"]);
+    a.stops.lock().unwrap().clear();
     let moved = rename("Cleo").await.unwrap();
     assert_ne!(moved["project"], bot["project"]);
     assert!(!folder.exists());

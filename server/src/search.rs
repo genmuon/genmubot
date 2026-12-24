@@ -521,7 +521,8 @@ fn first_line_preview(text: &str) -> String {
 
 #[cfg(test)]
 fn find(c: &Connection, q: &str) -> rusqlite::Result<Vec<Value>> {
-    scan(c, q, &Scope::default(), &LISTED)
+    let fts_ready = sync_index_step(c, SYNC_BATCH_SIZE)?;
+    scan_with_sync(c, q, &Scope::default(), &LISTED, fts_ready)
 }
 
 /// Which chats a search reads: one Bot's only, without one run, and without the special Bots'.
@@ -538,19 +539,16 @@ struct Scope<'a> {
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
 /// session, so a new chat finds what another Bot did. A special Bot reads only its own, and no
 /// other Bot reads a special Bot's. The run that asks is left out, or its own question would be
-/// the first hit.
-pub fn recall(
-    a: &crate::App,
-    c: &Connection,
-    bot: &str,
-    task: &str,
-    q: &str,
-) -> Result<Value, String> {
+/// the first hit. It locks for itself, so the caller must not hold the database: a scan of a long
+/// history must not keep every other run from writing.
+pub fn recall(a: &crate::App, bot: &str, task: &str, q: &str) -> Result<Value, String> {
     let q = q.trim();
     if q.is_empty() || q.len() > 200 {
         return Err("Give one word or short phrase to search for".into());
     }
     let failed = |_| "Could not search chats".to_string();
+    let fts_ready = sync_index_chunked(a).map_err(failed)?;
+    let c = &a.read_db();
     // The team Bots' workbench holds Bots shared with different scopes and members' private chats.
     let shared = a.hooks.policy().shared(a);
     let alone = shared || crate::special::is(c, bot).map_err(failed)?;
@@ -563,7 +561,7 @@ pub fn recall(
         thread: thread.as_deref(),
         ..Scope::default()
     };
-    let hits = scan(c, q, &scope, &RECALLED).map_err(failed)?;
+    let hits = scan_with_sync(c, q, &scope, &RECALLED, fts_ready).map_err(failed)?;
     let hits: Vec<Value> = hits
         .iter()
         .map(|hit| {
@@ -754,11 +752,6 @@ fn scan_with_sync(
         hits.sort_by(|a, b| b["entry_id"].as_i64().cmp(&a["entry_id"].as_i64()));
     }
     Ok(hits)
-}
-
-fn scan(c: &Connection, q: &str, scope: &Scope, window: &Window) -> rusqlite::Result<Vec<Value>> {
-    let fts_ready = sync_index_step(c, SYNC_BATCH_SIZE)?;
-    scan_with_sync(c, q, scope, window, fts_ready)
 }
 
 fn is_searchable_text_file(name: &str) -> bool {
@@ -1306,6 +1299,29 @@ mod tests {
         .unwrap();
         bot_workbench::record(&c, "g", 4).unwrap();
         c
+    }
+
+    #[test]
+    fn a_bots_search_reads_while_another_run_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.sqlite3");
+        fixture()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let c = Connection::open(&path).unwrap();
+        init_db(&c).unwrap();
+        let a = crate::app(c);
+        // Too few indexed matches for a Latin word, so this also scans every entry.
+        let find = |a: &App| recall(a, "b", "asking", "ello").unwrap()["hits"].take();
+        assert_eq!(find(&a).as_array().unwrap().len(), 1);
+
+        let writing = a.db.lock().unwrap();
+        let (found, waits) = std::sync::mpsc::channel();
+        let reader = a.clone();
+        std::thread::spawn(move || found.send(find(&reader)));
+        let hits = waits.recv_timeout(std::time::Duration::from_secs(20));
+        drop(writing);
+        assert_eq!(hits.unwrap().as_array().unwrap().len(), 1);
     }
 
     #[test]
