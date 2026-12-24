@@ -531,24 +531,36 @@ fn validate_single_pull(repo: &str, number: u32) -> Result<&str, ApiError> {
         .ok_or_else(|| bad("请选择一个仓库里的 PR。"))
 }
 
+/// The connection's directory, then the repository's full name, owner and name.
+type AuthorizedPull = (
+    std::sync::Arc<connectors::GitHubDirectory>,
+    String,
+    String,
+    String,
+);
+
+/// For reads: reads sent together share one directory.
 async fn authorize_single_pull(
     a: &App,
     repo: &str,
     number: u32,
-) -> Result<
-    (
-        std::sync::Arc<connectors::GitHubDirectory>,
-        String,
-        String,
-        String,
-    ),
-    ApiError,
-> {
+) -> Result<AuthorizedPull, ApiError> {
     let selected = validate_single_pull(repo, number)?;
-    let directory = a
-        .connectors
-        .github_widget_directory(a)
-        .await
+    authorized_pull(a.connectors.github_widget_directory(a).await, selected)
+}
+
+/// For writes and for the check after a preview: access as it is now, not as an earlier read
+/// that is still going found it.
+async fn authorize_pull_now(a: &App, repo: &str, number: u32) -> Result<AuthorizedPull, ApiError> {
+    let selected = validate_single_pull(repo, number)?;
+    authorized_pull(a.connectors.github_current_directory(a).await, selected)
+}
+
+fn authorized_pull(
+    directory: Result<std::sync::Arc<connectors::GitHubDirectory>, String>,
+    selected: &str,
+) -> Result<AuthorizedPull, ApiError> {
+    let directory = directory
         .map_err(|_| directory_error())
         .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     let authorized = directory
@@ -1060,7 +1072,7 @@ pub async fn pull_preview(
         .unwrap_or((crate::bot_pulls::preview::Preview::Unavailable, None));
         if preview != crate::bot_pulls::preview::Preview::Disabled {
             let (rechecked_dir, rechecked_repo, rechecked_owner, rechecked_name) =
-                authorize_single_pull(&a, &one.repo, one.number).await?;
+                authorize_pull_now(&a, &one.repo, one.number).await?;
             let rechecked = fetch_pull_head(
                 &a,
                 &rechecked_dir,
@@ -1147,7 +1159,7 @@ pub async fn pull_review(
 ) -> ApiResult {
     require_team_admin(&a, &headers)?;
     let (_, payload) = validate_review(&body)?;
-    let (_, _, owner, name) = authorize_single_pull(&a, &body.repo, body.number).await?;
+    let (_, _, owner, name) = authorize_pull_now(&a, &body.repo, body.number).await?;
     let reply = github_rest(
         &a,
         "POST",
@@ -1172,7 +1184,7 @@ pub async fn pull_comment(
 ) -> ApiResult {
     require_team_admin(&a, &headers)?;
     let (_, target) = validate_comment(&body)?;
-    let (_, _, owner, name) = authorize_single_pull(&a, &body.repo, body.number).await?;
+    let (_, _, owner, name) = authorize_pull_now(&a, &body.repo, body.number).await?;
     let (path, payload) = match target {
         CommentTarget::Reply {
             reply_id,
@@ -1216,7 +1228,7 @@ pub async fn pull_merge(
 ) -> ApiResult {
     require_team_admin(&a, &headers)?;
     let (_, payload) = validate_merge(&body)?;
-    let (_, _, owner, name) = authorize_single_pull(&a, &body.repo, body.number).await?;
+    let (_, _, owner, name) = authorize_pull_now(&a, &body.repo, body.number).await?;
     let reply = github_rest(
         &a,
         "PUT",
@@ -2475,6 +2487,84 @@ mod tests {
         assert_eq!(files.unwrap().0["files"].as_array().unwrap().len(), 1);
         assert_eq!(dir_calls.load(Ordering::SeqCst), 1);
 
+        server.abort();
+    }
+
+    /// Access taken away while a read is still listing the repositories: a merge asked for
+    /// after that looks for itself.
+    #[tokio::test]
+    async fn a_merge_is_not_allowed_by_a_directory_read_that_began_earlier() {
+        use axum::{extract::Request, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listed = Arc::new(AtomicUsize::new(0));
+        let merged = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new().fallback({
+            let (listed, merged) = (listed.clone(), merged.clone());
+            move |req: Request| {
+                let (listed, merged) = (listed.clone(), merged.clone());
+                async move {
+                    match req.uri().path() {
+                        "/user/installations" => {
+                            Json(json!({"total_count": 1, "installations": [{"id": 7}]}))
+                        }
+                        "/user/installations/7/repositories" => {
+                            if listed.fetch_add(1, Ordering::SeqCst) > 0 {
+                                return Json(json!({"total_count": 0, "repositories": []}));
+                            }
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            Json(json!({
+                                "total_count": 1,
+                                "repositories": [{"full_name": "org/demo"}]
+                            }))
+                        }
+                        "/repos/org/demo/pulls/5/merge" => {
+                            merged.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"merged": true}))
+                        }
+                        _ => Json(json!([])),
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = crate::solo_app();
+        a.connectors
+            .store
+            .update("github", |entry| {
+                entry.fields.insert("access_token".into(), "fixture".into());
+                entry.fields.insert("expires_at".into(), "0".into());
+            })
+            .unwrap();
+        *a.connectors.test_base.lock().unwrap() =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let reading = tokio::spawn(pull_files(
+            State(a.clone()),
+            Query(PullFilesQuery {
+                repo: "org/demo".into(),
+                number: 5,
+                page: Some(1),
+            }),
+        ));
+        while listed.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let body = serde_json::from_value(json!({
+            "repo": "org/demo",
+            "number": 5,
+            "head_sha": "a1b2c3d4554fc1fa21bcbc4efae3c782a70d2b9d",
+            "method": "squash"
+        }))
+        .unwrap();
+        let refused = pull_merge(State(a.clone()), HeaderMap::new(), Json(body)).await;
+        assert!(refused.is_err());
+        assert_eq!(merged.load(Ordering::SeqCst), 0);
+        assert!(reading.await.unwrap().is_ok());
         server.abort();
     }
 }

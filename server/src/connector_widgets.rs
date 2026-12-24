@@ -323,27 +323,25 @@ fn update_self_attendee(event: &Value, status: &str) -> Option<Vec<Value>> {
 pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) -> ApiResult {
     let week_offset = query.week_offset.clamp(MIN_WEEK_OFFSET, MAX_WEEK_OFFSET);
     let cal_id = valid_calendar_id(query.calendar_id.as_deref())?;
+    if query.fresh {
+        // Clearing first also keeps a slower read from before this one out of the cache.
+        a.connectors.clear_calendar_cache();
+    }
     let cache_key = a.connectors.calendar_cache_key();
-    let cached_list = if query.fresh {
-        None
-    } else {
-        cache_key.and_then(|(_, tok)| a.connectors.cached_calendar_list(tok))
-    };
-    if !query.fresh {
-        if let (Some(calendars), Some(events)) = (
-            cached_list.as_ref(),
-            cache_key.and_then(|(_, tok)| {
-                a.connectors
-                    .cached_calendar_events(tok, cal_id, week_offset)
-            }),
-        ) {
-            return Ok(Json(json!({
-                "events": events,
-                "calendars": calendars,
-                "calendar_id": cal_id,
-                "week_offset": week_offset,
-            })));
-        }
+    let cached_list = cache_key.and_then(|(_, tok)| a.connectors.cached_calendar_list(tok));
+    if let (Some(calendars), Some(events)) = (
+        cached_list.as_ref(),
+        cache_key.and_then(|(_, tok)| {
+            a.connectors
+                .cached_calendar_events(tok, cal_id, week_offset)
+        }),
+    ) {
+        return Ok(Json(json!({
+            "events": events,
+            "calendars": calendars,
+            "calendar_id": cal_id,
+            "week_offset": week_offset,
+        })));
     }
     let now = crate::time_util::now();
     let (start, end) = calendar_window(now, week_offset);
@@ -456,7 +454,6 @@ pub async fn calendar_create(State(a): State<App>, Json(body): Json<CalendarCrea
         Some(payload),
     )
     .await?;
-    a.connectors.clear_calendar_events();
     let event = event_item(&created, cal_id).unwrap_or(created);
     Ok(Json(json!({"event": event})))
 }
@@ -488,7 +485,6 @@ pub async fn calendar_rsvp(State(a): State<App>, Json(body): Json<CalendarRsvp>)
         Some(json!({"attendees": updated})),
     )
     .await?;
-    a.connectors.clear_calendar_events();
     Ok(Json(json!({"ok": true, "status": body.status})))
 }
 
@@ -2151,6 +2147,113 @@ mod tests {
         assert_eq!(list_calls.load(Ordering::SeqCst), 3);
         assert_eq!(event_calls.load(Ordering::SeqCst), 5);
 
+        server.abort();
+    }
+
+    /// A Bot's own request, a write whose answer was lost and a read that began before a
+    /// refresh: none of them may leave an older week behind.
+    #[tokio::test]
+    async fn no_calendar_write_or_slow_read_leaves_an_older_week_cached() {
+        use axum::{extract::Request, response::IntoResponse, Router};
+        use std::sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let wait = Arc::new(AtomicU64::new(0));
+        let upstream = Router::new().fallback({
+            let (asked, wait) = (asked.clone(), wait.clone());
+            move |req: Request| {
+                let (asked, wait) = (asked.clone(), wait.clone());
+                async move {
+                    match (req.method().as_str(), req.uri().path()) {
+                        ("GET", "/users/me/calendarList") => {
+                            Json(json!({"items": [{"id": "primary", "primary": true}]}))
+                                .into_response()
+                        }
+                        ("GET", _) => {
+                            let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                            let wait = wait.swap(0, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(wait)).await;
+                            Json(json!({"kind": "calendar#events", "items": [{
+                                "id": format!("e{n}"),
+                                "start": {"date": "2026-11-11"},
+                                "end": {"date": "2026-11-12"}
+                            }]}))
+                            .into_response()
+                        }
+                        _ => StatusCode::GATEWAY_TIMEOUT.into_response(),
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = crate::solo_app();
+        a.connectors
+            .store
+            .update("google", |e| {
+                e.fields.insert("access_token".into(), "tok-1".into());
+                e.fields.insert("expires_at".into(), "0".into());
+            })
+            .unwrap();
+        a.connectors
+            .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let week = |fresh: bool| {
+            let a = a.clone();
+            async move {
+                let query = CalendarQuery {
+                    week_offset: 0,
+                    calendar_id: None,
+                    fresh,
+                };
+                let reply = calendar(State(a), Query(query)).await.unwrap().0;
+                reply["events"][0]["id"].as_str().unwrap().to_owned()
+            }
+        };
+
+        assert_eq!(week(false).await, "e1");
+        assert_eq!(week(false).await, "e1");
+        // The widget's own write, unanswered.
+        let lost = calendar_create(
+            State(a.clone()),
+            Json(CalendarCreate {
+                calendar_id: None,
+                title: "New".into(),
+                start: "2026-11-12".into(),
+                end: "2026-11-13".into(),
+                all_day: true,
+                place: None,
+                description: None,
+            }),
+        )
+        .await;
+        assert!(lost.is_err());
+        assert_eq!(week(false).await, "e2");
+        // A Bot's request past the widget.
+        let request = serde_json::from_value(json!({
+            "connector": "calendar",
+            "method": "POST",
+            "path": "/calendars/primary/events",
+            "body": {"summary": "New"}
+        }))
+        .unwrap();
+        let lost = a.connectors.request(&a, &request).await;
+        assert_eq!(lost.unwrap()["status"], 504);
+        assert_eq!(week(false).await, "e3");
+
+        // A refresh overtakes a slow read: what the slow one brings is not kept.
+        a.connectors.clear_calendar_cache();
+        wait.store(300, Ordering::SeqCst);
+        let slow = tokio::spawn(week(false));
+        while asked.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(week(true).await, "e5");
+        assert_eq!(slow.await.unwrap(), "e4");
+        assert_eq!(week(false).await, "e5");
         server.abort();
     }
 }

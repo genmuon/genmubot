@@ -516,6 +516,16 @@ impl CalendarCache {
     }
 }
 
+/// Forgets the cached weeks when a write to Google Calendar ends, however it ends: a write that
+/// timed out or was dropped may still have reached Google.
+struct CalendarWrite<'a>(&'a Hub);
+
+impl Drop for CalendarWrite<'_> {
+    fn drop(&mut self) {
+        self.0.clear_calendar_events();
+    }
+}
+
 pub struct Hub {
     pub store: Store,
     // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
@@ -985,7 +995,7 @@ impl Hub {
         cache.events.clear();
     }
 
-    pub(crate) fn clear_calendar_events(&self) {
+    fn clear_calendar_events(&self) {
         let mut cache = self.calendar_cache.lock().unwrap();
         cache.generation = cache.generation.wrapping_add(1);
         cache.events.clear();
