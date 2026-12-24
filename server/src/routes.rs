@@ -609,6 +609,18 @@ async fn oauth_callback(
     let language = settings::browser_language(&headers);
     let is_forwarded = forwarded.is_some();
     let scope = hooks::OAuthScope::resolve(&a, forwarded, target);
+    // The code works once, so a closed tab must not stop what it began.
+    tokio::spawn(finish_sign_in(a, back, language, is_forwarded, scope))
+        .await
+        .unwrap_or_else(|_| oauth_html::oauth_receipt(language, false))
+}
+async fn finish_sign_in(
+    a: App,
+    back: OAuthReturn,
+    language: &'static str,
+    is_forwarded: bool,
+    scope: Result<Option<hooks::OAuthScope>, ApiError>,
+) -> Response {
     // A mailbox's Microsoft sign-in comes back here too, under a state of its own.
     let code = back.code.as_deref().filter(|code| {
         !code.is_empty() && code.len() <= 8192 && !code.chars().any(char::is_control)
