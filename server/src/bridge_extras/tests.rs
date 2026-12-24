@@ -1016,6 +1016,17 @@ fn extract_docx_xlsx_pptx_and_pdf_fixtures() {
         .unwrap()
         .unwrap();
     assert!(!docx_doc.truncated);
+    // A document nested far past the stack says it was cut instead of ending the process.
+    let deep = format!(
+        "<d><p><t>Before</t></p>{}{}</d>",
+        "<a>".repeat(100_000),
+        "</a>".repeat(100_000)
+    );
+    let deep = build_test_zip(&[("word/document.xml", deep.as_bytes(), true)]);
+    let deep = extract_office_or_pdf_text(Path::new("deep.docx"), &deep, 64 * 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!((deep.text.as_str(), deep.truncated), ("Before", true));
     let docx_text = docx_doc.text;
     assert!(
         docx_text.contains("Hello & Welcome\tQ1 <2026>"),
