@@ -401,89 +401,14 @@ fn with_plain_math(source: String) -> String {
     out
 }
 
-fn is_figure_cell(words: &str) -> bool {
-    let number = words.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', '~', ' ']);
-    let rest = number.trim_start_matches(|c: char| c.is_ascii_digit() || ",. ".contains(c));
-    number.starts_with(|c: char| c.is_ascii_digit())
-        && (rest.is_empty() || matches!(rest, "%" | "％" | "K" | "M" | "B" | "k" | "x"))
-}
-
-struct TableFigures {
-    columns: Vec<Option<usize>>,
-    column: usize,
-    words: String,
-    body: bool,
-}
-
-impl TableFigures {
-    fn new(sides: &[pulldown_cmark::Alignment]) -> Self {
-        let open = |side: &pulldown_cmark::Alignment| {
-            (*side == pulldown_cmark::Alignment::None).then_some(0)
-        };
-        Self {
-            columns: sides.iter().map(open).collect(),
-            column: 0,
-            words: String::new(),
-            body: false,
-        }
-    }
-
-    fn start_row(&mut self) {
-        self.column = 0;
-        self.body = true;
-    }
-
-    fn start_cell(&mut self) {
-        self.words.clear();
-    }
-
-    fn push_text(&mut self, part: &str) {
-        self.words.push_str(part);
-    }
-
-    fn end_cell(&mut self) {
-        if self.body {
-            if let Some(seen) = self.columns.get_mut(self.column) {
-                *seen = seen.and_then(|n| match self.words.trim() {
-                    "" | "-" | "–" | "—" => Some(n),
-                    words => is_figure_cell(words).then_some(n + 1),
-                });
-            }
-            self.column += 1;
-        }
-    }
-}
-
-fn apply_figure_alignment(table: &str, columns: &[Option<usize>]) -> String {
-    let right = |i: usize| matches!(columns.get(i), Some(Some(1..)));
-    if !(0..columns.len()).any(right) {
-        return table.to_owned();
-    }
+/// Every cell starts at the left, whatever side the source asks for: a table reads the same way
+/// in words as it does on a card.
+fn from_the_left(table: &str) -> String {
     let mut lines: Vec<String> = table.split_inclusive('\n').map(str::to_owned).collect();
-    if let Some(rule) = lines.get_mut(1) {
-        // Dashes stand one run to a column.
-        let (mut out, mut column, mut last) = (String::new(), 0, ' ');
-        for c in rule.chars() {
-            if last == '-' && c != '-' {
-                out.extend((c != ':' && right(column)).then_some(':'));
-                column += 1;
-            }
-            out.push(c);
-            last = c;
-        }
-        out.extend((last == '-' && right(column)).then_some(':'));
-        *rule = out;
+    if let Some(rule) = lines.get_mut(1).filter(|rule| rule.contains('|')) {
+        *rule = rule.replace(':', "");
     }
     lines.concat()
-}
-
-/// Test wrapper verifying numeric table-column alignment through the production prose pass.
-#[cfg(test)]
-fn figures_right(table: &str) -> String {
-    parse_prose_parts(table.to_owned())
-        .into_iter()
-        .map(|part| part.text.to_string())
-        .collect()
 }
 
 /// A footnote as the page would print it: its number raised where it is called, and before the
@@ -576,7 +501,7 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Parses one prose chunk in a single pulldown-cmark pass (plus optional inline-math expansion):
-/// splits top-level tables, right-aligns numeric table columns, and inserts zero-width breaks
+/// splits top-level tables, starts their cells at the left, and inserts zero-width breaks
 /// around inline code spans.
 fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -600,8 +525,8 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     let mut depth = 0usize;
     let mut labels: Vec<bool> = Vec::new();
     let mut code_cuts: Vec<usize> = Vec::new();
-    let mut top_tables: Vec<(std::ops::Range<usize>, Vec<Option<usize>>)> = Vec::new();
-    let mut active_table: Option<(std::ops::Range<usize>, TableFigures)> = None;
+    let mut top_tables: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut active_table: Option<std::ops::Range<usize>> = None;
     let mut nested_table_starts: Vec<usize> = Vec::new();
 
     for (event, range) in Parser::new_ext(&prose, options).into_offset_iter() {
@@ -617,47 +542,22 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 labels.pop();
             }
-            Event::Start(Tag::Table(sides)) => {
+            Event::Start(Tag::Table(_)) => {
                 if depth == 0 {
-                    active_table = Some((range, TableFigures::new(&sides)));
+                    active_table = Some(range);
                 } else {
                     nested_table_starts.push(range.start);
                 }
             }
             Event::End(TagEnd::Table) => {
                 if depth == 0
-                    && let Some((table_range, figs)) = active_table.take()
+                    && let Some(table_range) = active_table.take()
                 {
-                    top_tables.push((table_range, figs.columns));
+                    top_tables.push(table_range);
                 }
             }
-            Event::Start(Tag::TableRow) => {
-                if let Some((_, figs)) = active_table.as_mut() {
-                    figs.start_row();
-                }
-            }
-            Event::Start(Tag::TableCell) => {
-                if let Some((_, figs)) = active_table.as_mut() {
-                    figs.start_cell();
-                }
-            }
-            Event::End(TagEnd::TableCell) => {
-                if let Some((_, figs)) = active_table.as_mut() {
-                    figs.end_cell();
-                }
-            }
-            Event::Text(part) => {
-                if let Some((_, figs)) = active_table.as_mut() {
-                    figs.push_text(&part);
-                }
-            }
-            Event::Code(part) => {
-                if let Some((_, figs)) = active_table.as_mut() {
-                    figs.push_text(&part);
-                }
-                if !labels.contains(&true) {
-                    push_code_cuts(&mut code_cuts, &prose, range);
-                }
+            Event::Code(_) if !labels.contains(&true) => {
+                push_code_cuts(&mut code_cuts, &prose, range);
             }
             _ => {}
         }
@@ -666,7 +566,7 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     let mut out = Vec::with_capacity(top_tables.len() * 2 + 1);
     let mut cursor = 0usize;
     let mut cut_idx = 0usize;
-    let mut emit = |start: usize, end: usize, table_cols: Option<&[Option<usize>]>| {
+    let mut emit = |start: usize, end: usize, table: bool| {
         let part = &prose[start..end];
         if part.trim().is_empty() {
             return;
@@ -680,15 +580,15 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
         }
         let local_cuts = &code_cuts[cuts_start..cut_idx];
         let with_zwsp = insert_zwsp(part, local_cuts, start);
-        let (final_text, has_table) = match table_cols {
-            Some(cols) => (apply_figure_alignment(&with_zwsp, cols), true),
-            None => (
-                with_zwsp,
-                nested_table_starts
-                    .iter()
-                    .any(|&pos| pos >= start && pos < end),
-            ),
+        let final_text = if table {
+            from_the_left(&with_zwsp)
+        } else {
+            with_zwsp
         };
+        let has_table = table
+            || nested_table_starts
+                .iter()
+                .any(|&pos| pos >= start && pos < end);
         let text: Arc<str> = Arc::from(final_text);
         let hash = hash_str(&text);
         out.push(ProsePart {
@@ -698,12 +598,12 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
         });
     };
 
-    for (range, cols) in &top_tables {
-        emit(cursor, range.start, None);
-        emit(range.start, range.end, Some(cols));
+    for range in &top_tables {
+        emit(cursor, range.start, false);
+        emit(range.start, range.end, true);
         cursor = range.end;
     }
-    emit(cursor, prose.len(), None);
+    emit(cursor, prose.len(), false);
     out
 }
 
@@ -2078,26 +1978,18 @@ mod tests {
     }
 
     #[test]
-    fn a_column_of_figures_the_bot_left_open_ends_at_the_right() {
-        let table = |rule: &str| {
-            format!(
-                "| Name | Spend | Rate | Note |\n{rule}\n| a | $1,204.50 | +2% | 3 of 4 |\n| b | 80 | - | 7 |"
-            )
+    fn every_cell_starts_at_the_left_whatever_the_source_asks_for() {
+        let shown = |table: &str| -> String {
+            parse_prose_parts(table.to_owned())
+                .iter()
+                .map(|part| part.text.to_string())
+                .collect()
         };
-        assert_eq!(
-            figures_right(&table("|---|---|:--|---|")),
-            table("|---|---:|:--|---|")
-        );
-        assert_eq!(
-            figures_right(&table("| --- | :-: | --- | --- |")),
-            table("| --- | :-: | ---: | --- |")
-        );
-        assert_eq!(
-            figures_right("Name | n\n--- | ---\na | 1"),
-            "Name | n\n--- | ---:\na | 1"
-        );
-        let words = "| Name |\n|---|\n| a |";
-        assert_eq!(figures_right(words), words);
+        let table = |rule: &str| format!("| At | Spend |\n{rule}\n| 9:30 | 80 |");
+        for rule in ["|---:|:---:|", "|:---|---|"] {
+            assert_eq!(shown(&table(rule)), table("|---|---|"));
+        }
+        assert_eq!(shown("At | n\n--- | --:\na | 1"), "At | n\n--- | --\na | 1");
     }
 
     #[test]
@@ -2184,7 +2076,7 @@ mod tests {
         };
         assert_eq!(
             kinds("a\n\n| x |\n|---|\n| 1 |\n\nb"),
-            ["a", "| x |\n|---:|\n| 1 |", "b"]
+            ["a", "| x |\n|---|\n| 1 |", "b"]
         );
         assert_eq!(kinds("- a\n\n  | x |\n  |---|\n  | 1 |").len(), 1);
         assert_eq!(

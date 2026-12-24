@@ -132,7 +132,15 @@ fn sanitize(
             }
         }
     }
-    for name in ["pairs", "items", "labels"] {
+    // The names of a table's columns: a list for `pairs`, by field for `rows`.
+    match props.get_mut("heads") {
+        Some(Value::Object(names)) => names.values_mut().for_each(clean_val),
+        Some(Value::Array(_)) | None => {}
+        Some(_) => {
+            props.remove("heads");
+        }
+    }
+    for name in ["pairs", "items", "labels", "heads"] {
         if let Some(items) = props.get_mut(name).and_then(Value::as_array_mut) {
             items.truncate(128);
             for item in items {
@@ -1405,6 +1413,17 @@ pub fn resolve<'a>(root: &'a Value, edits: Option<&Value>, history: bool) -> Cow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_of_a_tables_columns_are_kept_as_plain_words() {
+        let heads = |raw: &str| parse(raw).unwrap()["p"]["heads"].clone();
+        let pairs = r#"{"t":"pairs","p":{"heads":["Item","[Cost](tone:danger)",2026],"items":[["a","1"]]}}"#;
+        assert_eq!(heads(pairs), json!(["Item", "Cost", "2026"]));
+        let rows = r#"{"t":"rows","p":{"heads":{"title":"[Task](tone:info)","meta":"Due"}},"c":[{"t":"row","p":{"title":"a"}}]}"#;
+        assert_eq!(heads(rows), json!({"title": "Task", "meta": "Due"}));
+        let odd = r#"{"t":"pairs","p":{"heads":"Item","items":[["a","1"]]}}"#;
+        assert_eq!(heads(odd), Value::Null);
+    }
 
     #[test]
     fn named_pairs_keep_their_name_in_words() {

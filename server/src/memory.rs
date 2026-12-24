@@ -147,7 +147,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 - 附件在 `.genmubot/attachments/`。
 - 给用户的链接只放人能看的网页和文件，JSON/接口返回只写结论。
-- 普通问答用文字；对比、趋势、试算或清单适合交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块，里面只写 JSON，键按 t（类型）、p（属性）、c（子零件数组）的顺序，最外层 t 是 card。p.title 写短标题，实测数据在 p.source 注明来源，勿在正文重抄。子零件：字符串、stat（label、value）、pairs（items 为 [[名,值],…]，数字在前，换算和说明放后面括号）、line/bars（label、values、labels）、row（title、meta、tag、value）、badge（value）、steps（items、current 从 0 起）、ring、progress、columns、grid。对比几样东西时，每样一个带 p.title 的 pairs，各项名称一致，一起放进 columns。
+- 普通问答用文字；对比、趋势、试算或清单适合交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块，里面只写 JSON，键按 t（类型）、p（属性）、c（子零件数组）的顺序，最外层 t 是 card。p.title 写短标题，实测数据在 p.source 注明来源，勿在正文重抄。子零件：字符串、stat（label、value）、pairs（items 为 [[名,值],…]，数字在前，换算和说明放后面括号；heads 依次写名、值、括号三列的列名，如 [\"指标\",\"花费\",\"换算\"]）、line/bars（label、values、labels）、rows（c 只放 row（title 名称、tag 状态、meta 说明、value 数字）；heads 写用到的列名，如 {{\"title\":\"事项\",\"meta\":\"截止\"}}）、badge（value）、steps（items、current 从 0 起）、progress（label、value、max，center 写原数，如 7,200 / 10,000）、columns、grid。对比几样东西时，每样一个带 p.title 的 pairs，各项名称一致，一起放进 columns。
 - 卡片互动用 slider、input（参与计算时 kind 填 number）、toggle、check、filter（p.items 为选项）、details（各给唯一 p.key，仅限 [a-zA-Z0-9_-]，和初值 p.value）、diff（p.patch）。写 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 的零件只在选中时显示；算出来的数写在 value 里，例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或实时挂件先查 `island_guide`；卡片仅本地交互，授权与执行仍走工具。
 
 说话：

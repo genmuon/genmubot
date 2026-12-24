@@ -2760,9 +2760,9 @@ fn reply_row_keeps_notes_dates_and_totals_separate() {
         let entries: Vec<_> = rt
             .elements()
             .into_iter()
-            .filter(|e| e.path.contains("/widget-row-") && e.text.is_some())
+            .filter(|e| e.path.contains("/reply-table-") && e.text.is_some())
             .collect();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 4);
         for (i, first) in entries.iter().enumerate() {
             let [x, y, w, h] = first.rect;
             assert!(!first.text_cut);
@@ -2842,7 +2842,7 @@ fn reply_card_long_labels_and_sources_remain_readable() {
 }
 
 #[test]
-fn reply_card_summary_rows_follow_the_settings_list() {
+fn reply_card_summaries_start_every_cell_at_the_left_of_its_column() {
     let card = json!({"t":"card","p":{"title":"Overview"},"c":[
         {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}},
         {"t":"grid","c":[
@@ -2854,20 +2854,21 @@ fn reply_card_summary_rows_follow_the_settings_list() {
         s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
         let rt = runtime(s, (width, 950.));
         let [x, _, w, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
-        let mut last = 0.;
-        for (label, value) in [
-            ("Count", "2"),
-            ("Range", "Two weeks"),
-            ("Current", "240"),
-            ("Target", "300"),
-        ] {
+        let [name, content] = ["名称", "内容"].map(|n| words_rect(&rt, n));
+        assert!((name[0] - x - 14.).abs() < 0.5, "{name:?} {x}");
+        let mut last = name[1];
+        for (label, value) in [("Count", "2"), ("Range", "Two weeks")] {
             let a = words_rect(&rt, label);
             let b = words_rect(&rt, value);
-            assert!((a[0] - x - 10.).abs() < 0.5, "{label} {a:?} {x}");
+            assert!((a[0] - name[0]).abs() < 0.5, "{label} {a:?}");
+            assert!((b[0] - content[0]).abs() < 0.5, "{value} {b:?}");
+            assert!(b[0] + b[2] <= x + w - 13.5, "{value} {b:?}");
             assert!(a[1] >= last + 31.5, "{label} {a:?}");
-            assert!((b[0] + b[2] - x - w + 10.).abs() < 0.5, "{value} {b:?}");
             assert!((a[1] + a[3] * 0.5 - b[1] - b[3] * 0.5).abs() < 0.5);
             last = a[1];
+        }
+        for word in ["Current", "240", "Target", "300"] {
+            assert!(words_rect(&rt, word)[1] > last, "{word}");
         }
     }
 }
@@ -3412,15 +3413,21 @@ fn reply_card_tracks_fit_the_bubble_with_and_without_an_open_dock() {
         assert_eq!((group[0], group[2]), (x, width));
         let week = words_rect(&rt, "3,500 USD");
         let month = words_rect(&rt, "15,000 USD");
-        assert!((month[1] - week[1] - 33.).abs() < 0.5, "{week:?} {month:?}");
+        // Side by side as two big figures, or one under the other in a column.
+        let glance = (month[1] - week[1]).abs() < 0.5;
+        assert!(
+            glance || (month[0] - week[0]).abs() < 0.5,
+            "{week:?} {month:?}"
+        );
         for (label, value) in [("7 天", week), ("30 天", month)] {
             let [left, top, _, height] = words_rect(&rt, label);
-            assert!((left - x - 10.).abs() < 0.5);
-            assert!(
-                (value[0] + value[2] - x - width + 10.).abs() < 0.5,
-                "{w}: {value:?}"
-            );
-            assert!((top + height / 2. - value[1] - value[3] / 2.).abs() < 0.5);
+            assert!(value[0] + value[2] <= x + width - 13.5, "{w}: {value:?}");
+            if glance {
+                assert!((left - value[0]).abs() < 0.5 && top + height <= value[1] + 0.5);
+            } else {
+                assert!((left - x - 14.).abs() < 0.5);
+                assert!((top + height / 2. - value[1] - value[3] / 2.).abs() < 0.5);
+            }
         }
         let slider = answer_key(&rt, "widget-slider-");
         let key = format!("{}-control", slider.trim_end_matches("-control"));

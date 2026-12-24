@@ -190,11 +190,22 @@ list (All, Keys and so on) are not page tabs: they stay above the list they filt
 
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
-and side by side, or one table with a column for each thing compared. A table of figures has a
-rule between its columns that runs unbroken from the names to the last line. The note in a
-figure's brackets is a column beside it (`Columns`); where the things compared have no room for
-their notes, each is a table of its own, with its columns in line with the others. Figures that open a
-card stand large; further down they are lines of its list. A row's subtitle stands beside its
-title, never under it, and a chart carries its own name. A Bot's question gives each answer a
+and side by side, or a table. Every table names all its columns. The names come from the Bot
+(`heads`), and without them they are general but always true (Name, Amount, Value, Content,
+Description). A table with one line, and the large figures, need no head. Every cell and every
+name starts at the left of its column, figures too, in cards, Markdown tables and the usage page
+alike; the last column takes the room that is left. A rule between columns runs unbroken from
+the names to the last line, and one kind of content is one table, in one size of type:
+
+- Figures (`Columns`): name, figure, and the note from the figure's brackets. Without room for
+  the note's column it follows the figure, and the head names both.
+- A comparison (`compare`): a first head line names the things compared, a second one the figure
+  and note columns of each. Without room, each thing is a table of its own, in line with the others.
+- A list (`roster`): name, state, description, amount. The state is a coloured word, not a pill.
+  On a phone each name takes a line and the other columns stand under it, their heads too.
+- Shares (`meters`): name, bar, figure. A ring in a reply is drawn as such a bar, so rings and
+  bars never mix; desktop widgets keep their rings.
+
+A row with a control of its own is a setting, not a line of a table. A chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track.

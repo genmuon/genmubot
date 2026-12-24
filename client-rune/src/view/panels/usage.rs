@@ -1859,9 +1859,8 @@ fn table_row(
                     .role(role)
                     .grow(1.0)
                     .min_w(0.0)
-                    .justify_end()
                     .center_y()
-                    .child(words.w_full().align(rune::Align::End)),
+                    .child(words.w_full()),
             );
             continue;
         }
