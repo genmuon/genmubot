@@ -516,7 +516,8 @@ async fn authorize_single_pull(
         .connectors
         .github_project_repositories(a)
         .await
-        .map_err(|_| directory_error())?;
+        .map_err(|_| directory_error())
+        .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     let authorized = repos
         .into_iter()
         .find(|repo| repo.eq_ignore_ascii_case(selected))
@@ -1221,6 +1222,9 @@ async fn project(
             Some(directory),
         )
         .await;
+    let status = reply
+        .as_ref()
+        .map_or(0, |r| r["status"].as_u64().unwrap_or(0));
     if let Ok(reply) = reply {
         if reply["status"] == 200 && reply["truncated"] == false {
             let data = &reply["data"];
@@ -1255,6 +1259,7 @@ async fn project(
             }
         }
     }
+    eprintln!("widget github: pull requests failed ({status})");
     json!({"repo": repo, "url": url, "updates": [], "more": false, "status": "unavailable"})
 }
 
@@ -1267,7 +1272,8 @@ pub async fn repositories(State(a): State<App>) -> ApiResult {
         .connectors
         .github_widget_directory(&a)
         .await
-        .map_err(|_| directory_error())?;
+        .map_err(|_| directory_error())
+        .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     if directory.incomplete && directory.names.is_empty() {
         return Err(directory_error());
     }
@@ -1293,7 +1299,8 @@ pub async fn get(
         .connectors
         .github_widget_directory(&a)
         .await
-        .map_err(|_| directory_error())?;
+        .map_err(|_| directory_error())
+        .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     let missing = if directory.incomplete {
         "unavailable"
     } else {
