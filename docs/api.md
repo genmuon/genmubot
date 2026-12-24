@@ -33,6 +33,7 @@ Same-origin JSON. Every non-GET needs `x-csrf-token` from `GET /api/bootstrap`; 
 | POST | `/api/bots/:id/telegram/create` | Returns `{link}`, Telegram's create-a-bot window. The bot connects by itself once the owner taps Create, with the owner already paired |
 | GET | `/api/memory` | Memory every bot shares, same shape, 8 KB at most. Bought and rented bots don't get it |
 | GET | `/api/search?q=` | `{hits:[{entry_id,bot_id,from,text,created_at}]}`, the newest 30 messages holding the words, across every bot and group. `text` is a snippet |
+| GET | `/api/bots/:id/search?q=&thread=` | `{hits:[{entry_id,task_id,from,…}]}`, every message of one conversation holding the words, oldest first. `thread` is as in `/chat`; none is the first conversation |
 | GET | `/api/tasks/:id/events?after=N` | Raw events for one run |
 | POST | `/api/tasks/:id/stop` | Stops the task and its delegated descendants, including when the source task has already finished; pending questions/approvals are closed |
 | DELETE | `/api/bots/:id/computer-grants` | `{computer,app}`, returns `{grants}` |

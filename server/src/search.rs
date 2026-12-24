@@ -2,7 +2,7 @@
 use crate::attachments::workspace_files as workspace_fs;
 use crate::{bot_config, runner, space, ApiError, ApiResult, App, StatusCode};
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     Json,
 };
@@ -31,6 +31,13 @@ const RECALLED: Window = Window {
     shown: 600,
 };
 
+/// Finding inside one conversation steps through every match, so only where each one is counts.
+const FOUND: Window = Window {
+    hits: usize::MAX,
+    before: 0,
+    shown: 0,
+};
+
 const INDEX_TOKEN_CAP: usize = 64_000;
 const ASCII_WORD_CAP: usize = 256;
 const QUERY_TOKEN_CAP: usize = 32;
@@ -51,6 +58,17 @@ pub struct Search {
     scope: Option<String>,
     #[serde(default)]
     bot_id: Option<String>,
+    /// Set by [`in_chat`] only.
+    #[serde(skip)]
+    thread: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct InChat {
+    q: String,
+    /// The conversation as its reader names it; none is the Bot's first.
+    #[serde(default)]
+    thread: String,
 }
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
@@ -513,6 +531,8 @@ struct Scope<'a> {
     task: Option<&'a str>,
     thread: Option<&'a str>,
     viewer: Option<(&'a App, &'a HeaderMap)>,
+    /// Only the conversation the reader sees under this name.
+    shown: Option<&'a str>,
 }
 
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
@@ -541,7 +561,7 @@ pub fn recall(
         bot: alone.then_some(bot),
         task: Some(task),
         thread: thread.as_deref(),
-        viewer: None,
+        ..Scope::default()
     };
     let hits = scan(c, q, &scope, &RECALLED).map_err(failed)?;
     let hits: Vec<Value> = hits
@@ -561,7 +581,7 @@ fn collect_hits(
     mut rows: rusqlite::Rows<'_>,
     q: &str,
     window: &Window,
-    viewer: Option<(&App, &HeaderMap)>,
+    scope: &Scope,
     main_cache: &mut HashMap<String, String>,
     hits: &mut Vec<Value>,
     seen: &mut HashSet<i64>,
@@ -569,7 +589,9 @@ fn collect_hits(
     if hits.len() >= window.hits {
         return Ok(());
     }
-    let shared_viewer = viewer.filter(|(a, _)| a.hooks.policy().shared(a));
+    let shared_viewer = scope.viewer.filter(|(a, _)| a.hooks.policy().shared(a));
+    // A reply can be stored again as it grows, and the chat shows the last one only.
+    let mut replies = HashSet::new();
     while let Some(r) = rows.next()? {
         let entry_id: i64 = r.get(0)?;
         if seen.contains(&entry_id) {
@@ -594,9 +616,13 @@ fn collect_hits(
         } else {
             raw_thread
         };
+        if scope.shown.is_some_and(|shown| shown != shown_thread) {
+            continue;
+        }
         let event: Option<String> = r.get(5)?;
-        let text = match (&event, r.get::<_, Option<String>>(6)?) {
-            (Some(kind), Some(data)) if kind == "output" => spoken(&data),
+        let data: Option<String> = r.get(6)?;
+        let text = match (&event, &data) {
+            (Some(kind), Some(data)) if kind == "output" => spoken(data),
             (Some(_), _) => None,
             (None, _) => r.get(3)?,
         };
@@ -605,7 +631,7 @@ fn collect_hits(
         };
         let user = r.get::<_, String>(2)? == "user_message";
         seen.insert(entry_id);
-        hits.push(json!({
+        let mut hit = json!({
             "entry_id": entry_id,
             "bot_id": bot,
             "bot": r.get::<_, String>(8)?,
@@ -613,7 +639,19 @@ fn collect_hits(
             "text": text,
             "created_at": r.get::<_, String>(4)?,
             "thread": shown_thread,
-        }));
+        });
+        if scope.shown.is_some() {
+            let task: String = r.get(9)?;
+            let reply = data
+                .filter(|_| !user)
+                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+                .and_then(|event| event["message"]["id"].as_str().map(str::to_owned));
+            if reply.is_some_and(|id| !replies.insert((task.clone(), id))) {
+                continue;
+            }
+            hit["task_id"] = task.into();
+        }
+        hits.push(hit);
         if hits.len() >= window.hits {
             break;
         }
@@ -674,7 +712,7 @@ fn scan_with_sync(
         // A room shows a member's reply in its only tab, even when the task ran in another.
         let mut query = c.prepare_cached(&format!(
             "SELECT ce.id,ce.bot_id,ce.kind,{content},ce.created_at,e.kind,e.data,
-                    CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name
+                    CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id
              FROM {source}
              JOIN bots b ON b.id=ce.bot_id
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
@@ -696,15 +734,7 @@ fn scan_with_sync(
             scope.thread,
             crate::rooms::PROVIDER,
         ])?;
-        collect_hits(
-            rows,
-            q,
-            window,
-            scope.viewer,
-            &mut main_cache,
-            hits,
-            &mut seen,
-        )
+        collect_hits(rows, q, window, scope, &mut main_cache, hits, &mut seen)
     };
     if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
         search(Some(expr), &mut hits)?;
@@ -1110,6 +1140,26 @@ fn search_widgets(c: &Connection, q: &str, bot_id: Option<&str>) -> rusqlite::Re
     Ok(widgets)
 }
 
+/// Every message of one conversation that holds the words, oldest first.
+pub async fn in_chat(
+    app: State<App>,
+    Path(bot): Path<String>,
+    headers: HeaderMap,
+    Query(find): Query<InChat>,
+) -> ApiResult {
+    let find = Search {
+        q: find.q,
+        scope: Some("chat".into()),
+        bot_id: Some(bot),
+        thread: Some(find.thread),
+    };
+    let Json(mut found) = search(app, headers, Query(find)).await?;
+    if let Some(hits) = found["hits"].as_array_mut() {
+        hits.reverse();
+    }
+    Ok(Json(json!({ "hits": found["hits"].take() })))
+}
+
 pub async fn search(
     State(a): State<App>,
     headers: HeaderMap,
@@ -1165,9 +1215,11 @@ pub async fn search(
                     let scope = Scope {
                         bot: bot_id.as_deref(),
                         viewer: Some((&app_bg, &headers)),
+                        shown: s.thread.as_deref(),
                         ..Default::default()
                     };
-                    scan_with_sync(&c, &q, &scope, &LISTED, fts_ready)?
+                    let window = if s.thread.is_some() { &FOUND } else { &LISTED };
+                    scan_with_sync(&c, &q, &scope, window, fts_ready)?
                 } else {
                     Vec::new()
                 };
@@ -1760,6 +1812,7 @@ mod tests {
                 q: "topaz".into(),
                 scope: None,
                 bot_id: Some("a".into()),
+                thread: None,
             }),
         )
         .await
@@ -1837,6 +1890,166 @@ mod tests {
             assert_eq!(visible.len(), 1, "fts={fts}");
             assert_eq!(visible[0]["text"], "喵，到设置页修改。");
         }
+    }
+
+    #[tokio::test]
+    async fn finding_in_a_chat_lists_every_visible_match_of_that_chat_oldest_first() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp'),('other','bot','codex','/tmp');",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('room','group',?1,'/tmp')",
+            [crate::rooms::PROVIDER],
+        )
+        .unwrap();
+        let mut event = 0;
+        let mut turn = |bot: &str,
+                        task: &str,
+                        thread: &str,
+                        payload: Value,
+                        asked: &str,
+                        said: &[Value]| {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?3,'completed',?1)",
+                [task, bot, asked],
+            )
+            .unwrap();
+            if !thread.is_empty() {
+                c.execute(
+                    "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                    [task, thread],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                 VALUES(?1,?2,?1,?1,?3,'fresh','')",
+                [task, bot, &payload.to_string()],
+            )
+            .unwrap();
+            for data in said {
+                event += 1;
+                c.execute(
+                    "INSERT INTO events(id,task_id,kind,data) VALUES(?1,?2,'output',?3)",
+                    rusqlite::params![event, task, data.to_string()],
+                )
+                .unwrap();
+                bot_workbench::record(&c, task, event).unwrap();
+            }
+        };
+        let item = |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        let grown = |text: &str| json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":text}]}});
+        let none = || json!({});
+        // More than the global list ever shows, and long before the newest page.
+        for i in 0..40 {
+            turn(
+                "b",
+                &format!("m{i}"),
+                "",
+                none(),
+                "Quartz question",
+                &[item("nothing")],
+            );
+        }
+        turn(
+            "b",
+            "grown",
+            "",
+            none(),
+            "plain",
+            &[grown("Quartz"), grown("Quartz, longer")],
+        );
+        turn(
+            "b",
+            "hidden",
+            "",
+            json!({"hidden":true}),
+            "Quartz hidden",
+            &[item("plain")],
+        );
+        turn(
+            "b",
+            "bg",
+            "bg:run",
+            none(),
+            "Quartz background",
+            &[item("Quartz")],
+        );
+        turn("b", "gone", "", none(), "Quartz deleted", &[item("Quartz")]);
+        turn(
+            "b",
+            "tab",
+            "t-2",
+            none(),
+            "Quartz in a tab",
+            &[item("石英 weather")],
+        );
+        turn(
+            "other",
+            "else",
+            "",
+            none(),
+            "Quartz elsewhere",
+            &[item("Quartz")],
+        );
+        turn(
+            "room",
+            "member",
+            "t-9",
+            none(),
+            "plain",
+            &[item("Quartz from a member")],
+        );
+
+        let app = crate::app(c);
+        let find = |bot: &str, thread: &str, q: &str| {
+            in_chat(
+                State(app.clone()),
+                Path(bot.into()),
+                HeaderMap::new(),
+                Query(InChat {
+                    q: q.into(),
+                    thread: thread.into(),
+                }),
+            )
+        };
+        let _ = bot_workbench::forget(
+            State(app.clone()),
+            Path(("b".into(), "gone".into())),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let tasks = |found: &Value| -> Vec<String> {
+            let hits = found["hits"].as_array().unwrap();
+            assert!(hits
+                .windows(2)
+                .all(|pair| pair[0]["entry_id"].as_i64() < pair[1]["entry_id"].as_i64()));
+            hits.iter()
+                .map(|hit| hit["task_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // A prefix comes from the index, the middle of a word from the scan beside it.
+        for q in ["quartz", "uartz"] {
+            let Json(main) = find("b", "", q).await.unwrap();
+            let mut expected: Vec<_> = (0..40).map(|i| format!("m{i}")).collect();
+            expected.push("grown".into());
+            assert_eq!(tasks(&main), expected, "{q}");
+            let Json(tab) = find("b", "t-2", q).await.unwrap();
+            assert_eq!(tasks(&tab), ["tab"], "{q}");
+            assert_eq!(tab["hits"][0]["from"], "user");
+            let Json(room) = find("room", "", q).await.unwrap();
+            assert_eq!(tasks(&room), ["member"], "{q}");
+            let Json(background) = find("b", "bg:run", q).await.unwrap();
+            assert_eq!(background["hits"], json!([]), "{q}");
+        }
+        let Json(han) = find("b", "t-2", "石英").await.unwrap();
+        assert_eq!(han["hits"][0]["from"], "bot");
+        assert!(find("b", "", "  ").await.is_err());
     }
 
     #[tokio::test]
@@ -2015,11 +2228,12 @@ mod tests {
 
         let Json(alice_res) = search(
             State(app.clone()),
-            alice_headers,
+            alice_headers.clone(),
             Query(Search {
                 q: "Quartz".into(),
                 scope: Some("all".into()),
                 bot_id: None,
+                thread: None,
             }),
         )
         .await
@@ -2037,6 +2251,41 @@ mod tests {
         assert_eq!(alice_hits[1]["thread"], "");
         assert_eq!(alice_hits[2]["thread"], crate::hooks::CENTRAL_SHARED_THREAD);
 
+        // Finding inside a chat takes the names Alice sees and never one that is not hers.
+        for (thread, bot, expected) in [
+            ("", "b", Some(vec!["t-alice-own"])),
+            (
+                crate::hooks::CENTRAL_SHARED_THREAD,
+                "b",
+                Some(vec!["t-shared"]),
+            ),
+            ("u-alice-b-2", "b", Some(vec!["t-alice-tab"])),
+            ("u-bob-b", "b", Some(vec![])),
+            ("", "another", None),
+        ] {
+            let found = in_chat(
+                State(app.clone()),
+                Path(bot.into()),
+                alice_headers.clone(),
+                Query(InChat {
+                    q: "Quartz".into(),
+                    thread: thread.into(),
+                }),
+            )
+            .await;
+            let tasks = found.ok().map(|Json(found)| {
+                let hits = found["hits"].as_array().unwrap().clone();
+                hits.iter()
+                    .map(|hit| hit["task_id"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                tasks,
+                expected.map(|tasks| tasks.into_iter().map(str::to_owned).collect()),
+                "{bot} {thread}"
+            );
+        }
+
         // Admin sees memory, space outputs, and Bob's private thread hits, with `main-1` mapped to `""`.
         let mut admin_headers = HeaderMap::new();
         admin_headers.insert("x-test-admin", "1".parse().unwrap());
@@ -2050,6 +2299,7 @@ mod tests {
                 q: "Quartz".into(),
                 scope: Some("all".into()),
                 bot_id: None,
+                thread: None,
             }),
         )
         .await

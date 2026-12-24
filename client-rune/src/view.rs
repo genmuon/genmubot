@@ -371,6 +371,7 @@ fn zoom_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 fn has_active_preedit(s: &State) -> bool {
     s.composer.preedit().is_some()
         || s.search.input.preedit().is_some()
+        || s.search.find.input.preedit().is_some()
         || s.queue_editor
             .as_ref()
             .is_some_and(|edit| edit.text.preedit().is_some())
@@ -471,6 +472,11 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
                     return true;
                 }
             }
+            Some('f') if s.panel.is_none() && !has_blocking_overlay(s) => {
+                if conversation::find::open(s) {
+                    return true;
+                }
+            }
             Some('n') if s.panel.is_none() && !has_blocking_overlay(s) && s.ready => {
                 if conversation::start_new_thread_shortcut(s) {
                     return true;
@@ -529,7 +535,10 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if update::close_news(s) {
         return true;
     }
-    if s.panel.is_none() && s.stage.open.is_none() && island_dock::glance::escape(s) {
+    if s.panel.is_none()
+        && s.stage.open.is_none()
+        && (conversation::find::close(s) || island_dock::glance::escape(s))
+    {
         return true;
     }
     // A card over the workbench with nothing over it.

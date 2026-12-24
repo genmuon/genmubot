@@ -210,6 +210,24 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
                     std::time::Instant::now() + std::time::Duration::from_secs(3600),
                 ));
             }),
+            ("chat-find", |s| {
+                fixtures::reply_data(s);
+                let at = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+                s.search.highlight = Some((12, at));
+                let hit = |entry_id| crate::model::FindHit {
+                    entry_id,
+                    from: "bot".into(),
+                    task_id: String::new(),
+                };
+                s.search.find = crate::model::Find {
+                    open: true,
+                    input: rune::TextEdit::new("450"),
+                    hits: Some((1..=12).map(hit).collect()),
+                    at: 2,
+                    ..Default::default()
+                };
+                s.search.find.input.focused = true;
+            }),
             ("reply-cards", fixtures::reply_cards),
             ("reply-form", fixtures::reply_form),
             ("reply-links", fixtures::reply_links),

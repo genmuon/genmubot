@@ -20,6 +20,7 @@ pub(super) const COMPUTER_GRANTS_TITLE: &str = "我的电脑授权";
 
 mod composer;
 mod dev_context;
+pub(super) mod find;
 mod thread_menus;
 
 pub(crate) use composer::{can_start_thread, close_queue_editor, goes_on_typing, typing};
@@ -959,7 +960,7 @@ pub(super) fn chat(
                 .w_full()
                 .max_w(chat_column(s))
                 .self_center()
-                .pt(6.0)
+                .pt(if find::at_the_top(s) { 52.0 } else { 6.0 })
                 .pl(pad_left)
                 .pr(pad_right)
                 .pb(20.0)
@@ -1056,7 +1057,8 @@ pub(super) fn chat(
         .min_h(0.0)
         .transition(enter)
         .enter_in_instant()
-        .child(super::motion::chat_viewport(s, viewport));
+        .child(super::motion::chat_viewport(s, viewport))
+        .children(find::bar(s, k, content_width - 2.0 * pad_right, pad_right));
     let mut page = col()
         .key(format!("chat-page-{key}"))
         .grow(1.0)

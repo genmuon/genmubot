@@ -280,7 +280,8 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
 pub(in crate::view) fn close_over_chat(s: &mut State) -> bool {
     !super::quota::PHONE
         && !super::popout::covers_main(s)
-        && (super::island_dock::glance::escape(s)
+        && (find::close(s)
+            || super::island_dock::glance::escape(s)
             || !super::island_dock::narrow(s)
                 && !super::coordination::workspace_visible(s)
                 && super::chat_side::escape_overlay(s))
