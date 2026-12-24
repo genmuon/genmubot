@@ -1402,20 +1402,8 @@ impl CdpSession {
     }
 
     async fn dispatch_key_down(&self, spec: &KeySpec) -> Result<(), CdpError> {
-        // Only "keyDown" goes on to the key press that types the text or submits the form.
-        let mut down = json!({
-            "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "key": spec.key,
-            "code": spec.code,
-            "modifiers": spec.modifiers,
-            "windowsVirtualKeyCode": spec.vk_code,
-            "nativeVirtualKeyCode": spec.vk_code,
-        });
-        if let Some(ref text) = spec.text {
-            down["text"] = json!(text);
-            down["unmodifiedText"] = json!(text);
-        }
-        self.send("Input.dispatchKeyEvent", down).await?;
+        self.send("Input.dispatchKeyEvent", key_down_event(spec))
+            .await?;
         Ok(())
     }
 
@@ -1572,6 +1560,27 @@ pub struct KeySpec {
     pub vk_code: u32,
     pub modifiers: u32,
     pub text: Option<String>,
+}
+
+fn key_down_event(spec: &KeySpec) -> Value {
+    // Only "keyDown" goes on to the key press that types the text or submits the form.
+    let mut down = json!({
+        "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
+        "key": spec.key,
+        "code": spec.code,
+        "modifiers": spec.modifiers,
+        "windowsVirtualKeyCode": spec.vk_code,
+        "nativeVirtualKeyCode": spec.vk_code,
+    });
+    if let Some(ref text) = spec.text {
+        down["text"] = json!(text);
+        down["unmodifiedText"] = json!(text);
+    }
+    // The system, not the page, turns a real cmd+a into this; a sent key has to name it.
+    if spec.modifiers == 4 && spec.key.eq_ignore_ascii_case("a") {
+        down["commands"] = json!(["selectAll"]);
+    }
+    down
 }
 
 pub fn parse_key_spec(raw: &str) -> KeySpec {
@@ -2083,6 +2092,13 @@ mod tests {
         // Modifiers with chords suppress text insertion.
         for raw in ["cmd+a", "ctrl+enter", "alt+space"] {
             assert_eq!(parse_key_spec(raw).text, None, "{raw}");
+        }
+        let commands = |raw: &str| key_down_event(&parse_key_spec(raw))["commands"].clone();
+        for raw in ["cmd+a", "meta+A"] {
+            assert_eq!(commands(raw), json!(["selectAll"]), "{raw}");
+        }
+        for raw in ["a", "ctrl+a", "cmd+shift+a", "cmd+c"] {
+            assert!(commands(raw).is_null(), "{raw}");
         }
         let chord = parse_key_spec("cmd+shift+leftbracket");
         assert_eq!(chord.code, "BracketLeft");
