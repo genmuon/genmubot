@@ -335,7 +335,7 @@ impl Hub {
         if let Some(token) = saved_token() {
             return Ok(token);
         }
-        let _turn = self.refreshing.lock().await;
+        let turn = self.refreshing.clone().lock_owned().await;
         if let Some(token) = saved_token() {
             return Ok(token);
         }
@@ -351,19 +351,24 @@ impl Hub {
             ("refresh_token", refresh.as_str()),
             ("scope", MICROSOFT_SCOPE),
         ];
-        let granted = self
-            .post_token(&self.token_url(MICROSOFT_TOKEN_URL), &form)
-            .await
-            .map_err(|_| MICROSOFT_AGAIN)?;
-        let fields = microsoft_fields(&granted).ok_or(MICROSOFT_AGAIN)?;
-        let token = fields["access_token"].clone();
-        self.store.update(vault, |e| {
-            // Signed out, or signed in again, while Microsoft was answering: not this entry's.
-            if e.fields.get("refresh_token") == Some(&refresh) {
-                e.fields.extend(fields);
-            }
-        })?;
-        Ok(token)
+        let request = self.token_request(&self.token_url(MICROSOFT_TOKEN_URL), &form);
+        let (store, vault) = (self.store.clone(), vault.to_owned());
+        refresh_and_keep(request, turn, move |granted| {
+            let fields = granted
+                .ok()
+                .as_ref()
+                .and_then(microsoft_fields)
+                .ok_or(MICROSOFT_AGAIN)?;
+            let token = fields["access_token"].clone();
+            store.update(&vault, |e| {
+                // Signed out, or signed in again, while Microsoft was answering: not this entry's.
+                if e.fields.get("refresh_token") == Some(&refresh) {
+                    e.fields.extend(fields);
+                }
+            })?;
+            Ok(token)
+        })
+        .await
     }
     pub(super) async fn field(
         &self,
@@ -432,7 +437,7 @@ impl Hub {
         if let Some(token) = Self::saved_token(&load()?) {
             return Ok(token);
         }
-        let _turn = self.refreshing.lock().await;
+        let turn = self.refreshing.clone().lock_owned().await;
         let saved = load()?;
         if let Some(token) = Self::saved_token(&saved) {
             return Ok(token);
@@ -472,16 +477,18 @@ impl Hub {
         if c.auth == Auth::Mcp && c.id != "x_ads" {
             form.push(("resource", &resource));
         }
-        let granted = self
-            .post_token(&endpoint, &form)
-            .await
-            .inspect_err(|error| {
-                // A refused refresh won't heal by itself, so stop showing the connector as fine.
-                if error.contains("refused") {
-                    self.lost(c, error, Some(&saved.fields));
-                }
-            })?;
-        let token = self.keep_tokens(c.vault, &granted, Some(&saved.fields))?;
+        let request = self.token_request(&endpoint, &form);
+        let (store, vault, sent) = (self.store.clone(), c.vault, saved.fields.clone());
+        let token = refresh_and_keep(request, turn, move |granted| {
+            store_tokens(&store, vault, &granted?, Some(&sent))
+        })
+        .await
+        .inspect_err(|error| {
+            // A refused refresh won't heal by itself, so stop showing the connector as fine.
+            if error.contains("refused") {
+                self.lost(c, error, Some(&saved.fields));
+            }
+        })?;
         if isolated_google(c) {
             let current = self
                 .store
@@ -493,62 +500,21 @@ impl Hub {
         }
         Ok(token)
     }
-    /// Refresh replies belong only to the stored configuration that sent the request.
     pub(super) fn keep_tokens(
         &self,
         vault: &str,
         granted: &Value,
         expected: Option<&BTreeMap<String, String>>,
     ) -> Result<String, String> {
-        let token = granted["access_token"]
-            .as_str()
-            .ok_or("Token response has no access token")?;
-        let kept = self.store.update_existing(vault, |e| {
-            if expected.is_some_and(|fields| e.fields != *fields) {
-                return Ok(false);
-            }
-            token_fields(&mut e.fields, granted, token);
-            // A new Notion grant can represent another workspace with the same tools.
-            if vault == "notion" && expected.is_none() {
-                e.fields
-                    .insert("grant_id".into(), uuid::Uuid::new_v4().to_string());
-            }
-            Ok(true)
-        })?;
-        if !kept {
-            return Err(format!("{vault} is not connected"));
-        }
-        Ok(token.to_owned())
+        store_tokens(&self.store, vault, granted, expected)
     }
-    async fn answer(&self, builder: reqwest::RequestBuilder, from: &str) -> Result<Value, String> {
-        let response = builder
-            .send()
-            .await
-            .map_err(|_| format!("Could not reach {from}"))?;
-        let status = response.status();
-        // Busy or down is no refusal: the same request may work later.
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(format!("{from} answered HTTP {}", status.as_u16()));
-        }
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_| format!("{from} returned an unreadable answer"))?;
-        // GitHub reports refusals as HTTP 200 with an `error` field.
-        if !status.is_success() || body["error"].is_string() {
-            return Err(format!(
-                "{from} refused the request ({})",
-                body["error"].as_str().unwrap_or(status.as_str())
-            ));
-        }
-        Ok(body)
+    fn token_request(&self, url: &str, form: &[(&str, &str)]) -> reqwest::RequestBuilder {
+        self.http_post(url)
+            .header("Accept", "application/json")
+            .form(form)
     }
     async fn post_token(&self, url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
-        let request = self
-            .http_post(url)
-            .header("Accept", "application/json")
-            .form(form);
-        self.answer(request, "the token endpoint").await
+        answer(self.token_request(url, form), TOKEN_ENDPOINT).await
     }
     async fn apple_token(&self, a: &crate::App) -> Result<String, String> {
         let saved = self.store.get("apple").unwrap_or_default();
@@ -622,11 +588,9 @@ impl Hub {
         let site = url.origin().ascii_serialization();
         let path = url.path().trim_end_matches('/');
         let described = format!("{site}/.well-known/oauth-protected-resource");
-        let mut about = self
-            .answer(self.http_get(format!("{described}{path}")), c.name)
-            .await;
+        let mut about = answer(self.http_get(format!("{described}{path}")), c.name).await;
         if about.is_err() && !path.is_empty() {
-            about = self.answer(self.http_get(&described), c.name).await;
+            about = answer(self.http_get(&described), c.name).await;
         }
         let about = about.unwrap_or_default();
         let issuer = about["authorization_servers"][0]
@@ -655,7 +619,7 @@ impl Hub {
             format!("{origin}/.well-known/openid-configuration{path}"),
             format!("{issuer}/.well-known/openid-configuration"),
         ] {
-            if let Ok(server) = self.answer(self.http_get(address), c.name).await {
+            if let Ok(server) = answer(self.http_get(address), c.name).await {
                 return Ok((server, resource, scopes));
             }
         }
@@ -702,18 +666,17 @@ impl Hub {
                 let client = if registered {
                     (self.field(a, c.vault, "client_id").await?, None)
                 } else {
-                    let registration = self
-                        .answer(
-                            self.http_post(text("registration_endpoint")?).json(&json!({
-                                "client_name": "Genmubot",
-                                "redirect_uris": [redirect],
-                                "grant_types": ["authorization_code", "refresh_token"],
-                                "response_types": ["code"],
-                                "token_endpoint_auth_method": "none"
-                            })),
-                            c.name,
-                        )
-                        .await?;
+                    let registration = answer(
+                        self.http_post(text("registration_endpoint")?).json(&json!({
+                            "client_name": "Genmubot",
+                            "redirect_uris": [redirect],
+                            "grant_types": ["authorization_code", "refresh_token"],
+                            "response_types": ["code"],
+                            "token_endpoint_auth_method": "none"
+                        })),
+                        c.name,
+                    )
+                    .await?;
                     let id = registration["client_id"]
                         .as_str()
                         .ok_or_else(|| format!("{} did not register this app", c.name))?;
@@ -1198,6 +1161,82 @@ impl Hub {
         self.verify(a, c.id).await?;
         Ok(json!({"connector": self.entry(a, c)}))
     }
+}
+
+const TOKEN_ENDPOINT: &str = "the token endpoint";
+
+async fn answer(builder: reqwest::RequestBuilder, from: &str) -> Result<Value, String> {
+    let response = builder
+        .send()
+        .await
+        .map_err(|_| format!("Could not reach {from}"))?;
+    let status = response.status();
+    // Busy or down is no refusal: the same request may work later.
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(format!("{from} answered HTTP {}", status.as_u16()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| format!("{from} returned an unreadable answer"))?;
+    // GitHub reports refusals as HTTP 200 with an `error` field.
+    if !status.is_success() || body["error"].is_string() {
+        return Err(format!(
+            "{from} refused the request ({})",
+            body["error"].as_str().unwrap_or(status.as_str())
+        ));
+    }
+    Ok(body)
+}
+
+/// Sends a refresh and stores what comes back even if its caller is dropped meanwhile: the
+/// service may already have replaced the refresh token. `turn` is held until it is stored, so
+/// nobody spends the old one again.
+async fn refresh_and_keep(
+    request: reqwest::RequestBuilder,
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    keep: impl FnOnce(Result<Value, String>) -> Result<String, String> + Send + 'static,
+) -> Result<String, String> {
+    tokio::spawn(async move {
+        let _turn = turn;
+        keep(answer(request, TOKEN_ENDPOINT).await)
+    })
+    .await
+    .map_err(|_| "The token refresh was interrupted".to_owned())?
+}
+
+/// Refresh replies belong only to the stored configuration that sent the request. A 401 may
+/// expire the old token meanwhile, which changes no configuration.
+fn store_tokens(
+    store: &Store,
+    vault: &str,
+    granted: &Value,
+    expected: Option<&BTreeMap<String, String>>,
+) -> Result<String, String> {
+    let token = granted["access_token"]
+        .as_str()
+        .ok_or("Token response has no access token")?;
+    let kept = store.update_existing(vault, |e| {
+        let configuration = |fields: &BTreeMap<String, String>| {
+            let mut fields = fields.clone();
+            fields.remove("expires_at");
+            fields
+        };
+        if expected.is_some_and(|fields| configuration(&e.fields) != configuration(fields)) {
+            return Ok(false);
+        }
+        token_fields(&mut e.fields, granted, token);
+        // A new Notion grant can represent another workspace with the same tools.
+        if vault == "notion" && expected.is_none() {
+            e.fields
+                .insert("grant_id".into(), uuid::Uuid::new_v4().to_string());
+        }
+        Ok(true)
+    })?;
+    if !kept {
+        return Err(format!("{vault} is not connected"));
+    }
+    Ok(token.to_owned())
 }
 
 fn token_fields(fields: &mut BTreeMap<String, String>, granted: &Value, token: &str) {

@@ -1944,6 +1944,110 @@ async fn rotated_refresh_tokens_are_kept_and_spent_once() {
     );
 }
 #[tokio::test]
+async fn a_refresh_is_kept_when_its_caller_stops_or_the_old_token_is_refused_meanwhile() {
+    let a = crate::solo_app();
+    let hub = Arc::new(hub());
+    let c = builtin("notion").unwrap();
+    for stopped in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let soon = (now() + 30).to_string();
+        hub.store
+            .update("notion", |e| {
+                for (key, value) in [
+                    ("access_token", "a1"),
+                    ("expires_at", &soon),
+                    ("refresh_token", "r1"),
+                    ("client_id", "dynamic"),
+                    ("token_endpoint", &endpoint),
+                ] {
+                    e.fields.insert(key.into(), value.into());
+                }
+            })
+            .unwrap();
+        let asking = tokio::spawn({
+            let (a, hub) = (a.clone(), hub.clone());
+            async move { hub.token(&a, c).await }
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Nobody is there for a second refresh.
+        drop(listener);
+        assert!(stream.read(&mut [0; 8192]).await.unwrap() > 0);
+        if stopped {
+            asking.abort();
+            assert!(asking.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(hub.expire(c, Some("a1")));
+        }
+        let body = r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        assert_eq!(hub.token(&a, c).await.unwrap(), "a2", "{stopped}");
+        let saved = hub.store.get("notion").unwrap();
+        assert_eq!(saved.fields["refresh_token"], "r2", "{stopped}");
+    }
+}
+#[tokio::test]
+async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
+    let a = crate::solo_app();
+    for id in ["github", "notion"] {
+        let hub = hub();
+        let keep = |token: &str| {
+            hub.store
+                .update(id, |e| {
+                    e.fields.insert("access_token".into(), token.into());
+                    e.fields.insert("expires_at".into(), "0".into());
+                    e.fields.insert("refresh_token".into(), "renew".into());
+                    e.verified_at = Some("2026-11-01T00:00:00Z".into());
+                })
+                .unwrap()
+        };
+        keep("old");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let mut answers = vec![("401 Unauthorized", String::new())];
+        if id == "github" {
+            answers.push(("200 OK", r#"{"login":"owner"}"#.into()));
+        } else {
+            answers.extend(listing(json!([{"name":"search"}])));
+        }
+        let served = async {
+            for (n, (status, body)) in answers.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 8192];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let token = if n == 0 { "Bearer old" } else { "Bearer new" };
+                assert!(request.contains(token), "{id}: {request}");
+                if n == 0 {
+                    keep("new");
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        };
+        let asked = async {
+            if id == "github" {
+                let user = req("github", "GET", "/user", None);
+                assert_eq!(hub.request(&a, &user).await.unwrap()["status"], 200);
+            } else {
+                assert_eq!(hub.tools(&a, id).await.unwrap().len(), 1);
+            }
+        };
+        tokio::join!(asked, served);
+        let saved = hub.store.get(id).unwrap();
+        assert_eq!(saved.fields["access_token"], "new");
+        assert_eq!(saved.fields["expires_at"], "0");
+        assert!(saved.verified_at.is_some() && saved.error.is_none());
+    }
+}
+#[tokio::test]
 async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
     let a = crate::solo_app();
     let hub = hub();
