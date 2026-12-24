@@ -1748,7 +1748,7 @@ fn changes_body(s: &State, k: &Kit) -> El {
                 col()
                     .w_full()
                     .child(crate::theme::hairline(k))
-                    .child(super::action_card::shelf(k).child(keys))
+                    .child(super::action_card::shelf().child(keys))
             })),
         );
     }

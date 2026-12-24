@@ -106,69 +106,250 @@ pub(super) struct Parts {
     pub body: Vec<El>,
 }
 
-/// A request's fields as rows of name and value, what is nested set in under its name.
-fn rows(name: &str, value: &Value, depth: usize, out: &mut Vec<(usize, String, String)>) {
-    // A service's own field names stay, read as words.
-    let name = &name.replace('_', " ");
-    let said = match value {
+/// One value a request carries under its name; a list's items stay apart.
+#[derive(Debug, PartialEq)]
+struct Fact {
+    name: String,
+    said: Vec<Said>,
+}
+
+/// What one item says, and in small type under it what else it carries (a paragraph's kind).
+#[derive(Debug, Default, PartialEq)]
+struct Said {
+    words: String,
+    more: String,
+}
+
+impl Fact {
+    fn new(name: impl Into<String>, words: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            said: vec![Said {
+                words: words.into(),
+                more: String::new(),
+            }],
+        }
+    }
+}
+
+/// A field's name in words: the ones most services share in the reader's language, any other as
+/// the service writes it.
+fn field_name(key: &str) -> String {
+    tr(match key {
+        "parent" => "上级",
+        "page" | "page_id" => "页面",
+        "database" | "database_id" => "数据库",
+        "title" | "summary" => "标题",
+        "name" => "名称",
+        "children" | "content" | "text" | "markdown" => "内容",
+        "body" => "正文",
+        "description" => "说明",
+        "tags" | "labels" => "标签",
+        "public" => "公开",
+        "status" => "状态",
+        "date" => "日期",
+        "start" | "start_time" => "开始时间",
+        "end" | "end_time" => "结束时间",
+        "timeZone" | "time_zone" | "timezone" => "时区",
+        "location" => "地点",
+        "attendees" => "参与者",
+        "url" | "link" => "链接",
+        "branch" => "分支",
+        "notes" => "备注",
+        _ => return key.replace('_', " "),
+    })
+}
+
+/// Names that only say "the value is here": inside a named field they add nothing.
+fn is_plain_name(key: &str) -> bool {
+    matches!(key, "content" | "text" | "dateTime" | "date_time")
+}
+
+/// A nested field's name after the one it is in.
+fn name_in(name: &str, key: &str) -> String {
+    // What holds a record's own fields is not a field.
+    if name.is_empty() || name == "properties" {
+        return field_name(key);
+    }
+    let inner = field_name(key);
+    if is_plain_name(key) || name.ends_with(&inner) {
+        return name.to_owned();
+    }
+    // Chinese and Japanese words need no space between them.
+    let wide = |c: Option<char>| c.is_some_and(|c| ('\u{3040}'..='\u{9fff}').contains(&c));
+    let gap = if wide(name.chars().last()) && wide(inner.chars().next()) {
+        ""
+    } else {
+        " "
+    };
+    format!("{name}{gap}{inner}")
+}
+
+/// `{"type": "text", "text": …}`: a kind that only repeats the name of the field beside it.
+fn repeats(fields: &serde_json::Map<String, Value>, key: &str, value: &Value) -> bool {
+    key == "type"
+        && value.as_str().is_some_and(|kind| {
+            fields.contains_key(kind) && field_name(kind) != kind.replace('_', " ")
+        })
+}
+
+/// A value that holds nothing further, in words.
+fn plain(value: &Value) -> String {
+    match value {
         Value::String(said) if said.is_empty() => tr("空文字"),
         Value::String(said) => said.clone(),
         Value::Bool(yes) => tr(if *yes { "是" } else { "否" }),
         Value::Number(n) => n.to_string(),
         Value::Null => tr("空值"),
-        Value::Array(items) => tr(if items.is_empty() {
-            "空列表"
-        } else {
-            "列表"
-        }),
-        Value::Object(fields) => tr(if fields.is_empty() {
-            "空对象"
-        } else {
-            "对象"
-        }),
-    };
-    out.push((depth, name.clone(), said));
-    for (index, item) in value.as_list().iter().enumerate() {
-        rows(&(index + 1).to_string(), item, depth + 1, out);
-    }
-    for (name, item) in value.as_object().into_iter().flatten() {
-        rows(name, item, depth + 1, out);
+        Value::Array(_) => tr("空列表"),
+        Value::Object(_) => tr("空对象"),
     }
 }
 
-fn fact(k: &Kit, depth: usize, name: String, said: String) -> El {
+/// A request's fields as facts. What only holds others (an object, a list) gets no line of its
+/// own, and every value it holds is still said.
+fn read(name: &str, value: &Value, out: &mut Vec<Fact>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, item) in ordered(fields) {
+                if !repeats(fields, key, item) {
+                    read(&name_in(name, key), item, out);
+                }
+            }
+        }
+        Value::Array(items) if !items.is_empty() => out.push(Fact {
+            name: name.to_owned(),
+            said: items.iter().map(item).collect(),
+        }),
+        value => out.push(Fact::new(name, plain(value))),
+    }
+}
+
+/// One item of a list: its text first, the rest as names and values.
+fn item(value: &Value) -> Said {
+    fn walk(
+        name: &str,
+        says: bool,
+        value: &Value,
+        words: &mut Vec<String>,
+        more: &mut Vec<String>,
+    ) {
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                for (key, item) in ordered(fields) {
+                    if repeats(fields, key, item) {
+                        continue;
+                    }
+                    let says =
+                        is_plain_name(key) || matches!(key.as_str(), "title" | "name" | "email");
+                    let key = field_name(key);
+                    let name = format!("{name} {key}");
+                    walk(name.trim(), says, item, words, more);
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                for item in items {
+                    walk(name, says, item, words, more);
+                }
+            }
+            value if name.is_empty() || says && value.is_string() => words.push(plain(value)),
+            value => more.push(format!("{name}\u{2002}{}", plain(value))),
+        }
+    }
+    let (mut words, mut more) = (Vec::new(), Vec::new());
+    walk("", false, value, &mut words, &mut more);
+    if words.is_empty() {
+        std::mem::swap(&mut words, &mut more);
+    }
+    Said {
+        words: words.join("\n"),
+        more: more.join("\u{2003}"),
+    }
+}
+
+/// The names' column, as wide as the longest of them asks, within reason.
+fn names_width<'a>(k: &Kit, names: impl Iterator<Item = &'a str>) -> f32 {
+    let face = panels::general::label_font(k);
+    names
+        .map(|name| rune::text::measure(name, &[], face, None).0.ceil())
+        .fold(32., f32::max)
+        .min(112.)
+}
+
+/// A name in its column, level with the first `high` points of what stands beside it.
+fn named(k: &Kit, width: f32, high: f32, name: String, beside: El) -> El {
+    let name = text(name)
+        .font(panels::general::label_font(k))
+        .color(k.c.text_muted)
+        .wrap_anywhere();
     panels::settings_line()
+        .items_start()
         .py(4.)
-        .pl(10. + depth.min(4) as f32 * 12.)
-        .gaps(2., 8.)
-        .flex_wrap()
+        .gap(16.)
         .child(
-            text(name)
-                .font(panels::general::label_font(k))
-                .color(k.c.text_base)
-                .wrap_anywhere()
-                .shrink(),
+            row()
+                .w(width)
+                .min_h(high)
+                .center_y()
+                .child(name.min_w(0.).shrink()),
         )
-        .child(
-            copy(said, k)
-                .selectable(true)
-                .grow(1.)
-                .shrink()
-                .align(rune::Align::End),
-        )
+        .child(beside.grow(1.).shrink().min_w(0.))
 }
 
-/// Reuse the settings rows and keep the whole redacted payload scrollable.
-fn facts(rows: Vec<(usize, String, String)>, k: &Kit) -> El {
-    let lines = rows
-        .into_iter()
-        .map(|(depth, name, said)| fact(k, depth, name, said))
-        .collect();
+fn fact(k: &Kit, width: f32, fact: Fact) -> El {
+    let face = rune::TextStyle {
+        weight: 400.,
+        ..panels::general::label_font(k)
+    };
+    let words = |words: String| {
+        text(words)
+            .font(face)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .selectable(true)
+    };
+    // Short items of a list (tags, names) stand side by side, each on its own chip, so where one
+    // ends is plain; longer ones each take a line.
+    let chips = fact.said.len() > 1
+        && fact
+            .said
+            .iter()
+            .all(|one| one.more.is_empty() && one.words.chars().count() <= 24);
+    let beside = if chips {
+        row()
+            .gap(6.)
+            .flex_wrap()
+            .children(fact.said.into_iter().map(|one| {
+                row()
+                    .my(-1.)
+                    .px(6.)
+                    .py(1.)
+                    .radius(crate::theme::radius::SM)
+                    .fill(crate::theme::raised_fill(k).alpha(1.))
+                    .child(words(one.words))
+            }))
+    } else {
+        col().gap(6.).children(fact.said.into_iter().map(|one| {
+            col()
+                .w_full()
+                .min_w(0.)
+                .gap(1.)
+                .child(words(one.words))
+                .children((!one.more.is_empty()).then(|| label(one.more, k).selectable(true)))
+        }))
+    };
+    named(k, width, 24., fact.name, beside.py(2.9))
+}
+
+/// The whole redacted payload, names in one column and values in the next, scrollable.
+fn facts(rows: Vec<Fact>, k: &Kit) -> El {
+    let width = names_width(k, rows.iter().map(|row| row.name.as_str()));
+    let lines = rows.into_iter().map(|row| fact(k, width, row)).collect();
     let list = panels::inset_list(k, lines)
         .key("approval-payload")
         .w_full()
         .min_w(0.)
-        .max_h(260.)
+        .max_h(400.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -237,8 +418,8 @@ pub(in crate::view) fn doing(method: &str, path: &str) -> String {
 
 /// Where a write goes comes before what it says: fields named so lead, in this order, wherever a
 /// service puts them (mail's recipients, a Slack channel, a calendar and its event, a repository
-/// and its branch or number).
-const DESTINATION: [&str; 18] = [
+/// and its branch or number, the page a new one goes under), then its title and its words.
+const LEADING: [&str; 32] = [
     "to",
     "cc",
     "bcc",
@@ -257,43 +438,57 @@ const DESTINATION: [&str; 18] = [
     "base",
     "issue_number",
     "pull_number",
+    "parent",
+    "properties",
+    "title",
+    "subject",
+    "summary",
+    "name",
+    "body",
+    "content",
+    "text",
+    "children",
+    "start",
+    "start_time",
+    "end",
+    "end_time",
 ];
 
-/// An object's fields, those saying where first.
+/// An object's fields: where, then what, then the rest.
 fn ordered(fields: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut all: Vec<_> = fields.iter().collect();
     all.sort_by_key(|(name, _)| {
-        DESTINATION
+        LEADING
             .iter()
             .position(|first| first == name)
-            .unwrap_or(DESTINATION.len())
+            .unwrap_or(LEADING.len())
     });
     all
 }
 
 /// Where in the service a path lands, read in words: a GitHub repository with its PR, issue or
 /// branch, a calendar with its event.
-fn place(request: &Value) -> Vec<(usize, String, String)> {
+fn place(request: &Value) -> Vec<Fact> {
     let parts: Vec<&str> = value(request, "path")
         .trim_matches('/')
         .split('/')
         .collect();
     let mut shown = Vec::new();
     if let ["repos", owner, repo, rest @ ..] = parts.as_slice() {
-        shown.push((0, tr("仓库"), format!("{owner}/{repo}")));
+        shown.push(Fact::new(tr("仓库"), format!("{owner}/{repo}")));
         match rest {
-            ["pulls", number, ..] => shown.push((0, "PR".into(), format!("#{number}"))),
-            ["issues", number, ..] => shown.push((0, "Issue".into(), format!("#{number}"))),
+            ["pulls", number, ..] => shown.push(Fact::new("PR", format!("#{number}"))),
+            ["issues", number, ..] => shown.push(Fact::new("Issue", format!("#{number}"))),
             ["git", "refs", "heads", branch @ ..] if !branch.is_empty() => {
-                shown.push((0, tr("分支"), branch.join("/")))
+                shown.push(Fact::new(tr("分支"), branch.join("/")))
             }
             _ => {}
         }
     }
     for pair in parts.windows(2) {
         match pair {
-            ["calendars", calendar] => shown.push((0, tr("日历"), (*calendar).to_owned())),
-            ["events", event] => shown.push((0, tr("日程"), (*event).to_owned())),
+            ["calendars", calendar] => shown.push(Fact::new(tr("日历"), (*calendar).to_owned())),
+            ["events", event] => shown.push(Fact::new(tr("日程"), (*event).to_owned())),
             _ => {}
         }
     }
@@ -306,18 +501,21 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
     let mut shown = Vec::new();
     if whole {
         shown.extend(place(request));
-        // A tool's own name is in the verb.
-        let place = value(request, "path").trim_matches('/').replace('/', " › ");
-        if value(request, "method") != "TOOL" && !place.is_empty() {
-            shown.push((0, tr("位置"), place));
+        // A tool's own name is in the verb, and "send mail" already says the owner's own outbox.
+        let path = value(request, "path").trim_matches('/');
+        if value(request, "method") != "TOOL"
+            && !path.is_empty()
+            && path != "users/me/messages/send"
+        {
+            shown.push(Fact::new(tr("位置"), path.replace('/', " › ")));
         }
         if let Some(query) = request.get("query") {
             if let Some(fields) = query.as_object().filter(|fields| !fields.is_empty()) {
                 for (name, value) in ordered(fields) {
-                    rows(name, value, 0, &mut shown);
+                    read(&field_name(name), value, &mut shown);
                 }
             } else {
-                rows(&tr("查询参数"), query, 0, &mut shown);
+                read(&tr("查询参数"), query, &mut shown);
             }
         }
     }
@@ -329,14 +527,14 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
             if !omit.contains(&name.as_str()) {
                 // Keep the signed invitation payload unchanged.
                 if request["connector"] == "room_invite" && name == "群聊" {
-                    rows(&tr("协作"), value, 0, &mut shown);
+                    read(&tr("协作"), value, &mut shown);
                 } else {
-                    rows(name, value, 0, &mut shown);
+                    read(&field_name(name), value, &mut shown);
                 }
             }
         }
     } else if let Some(body) = request.get("body") {
-        rows(&tr("内容"), body, 0, &mut shown);
+        read(&tr("内容"), body, &mut shown);
     }
     (!shown.is_empty()).then(|| facts(shown, k))
 }
@@ -359,29 +557,22 @@ pub(super) fn editing(s: &State, id: &str) -> bool {
 fn leaves(action: &Value) -> Vec<(String, String, Value)> {
     let request = &action["request"];
     fn walk(at: String, name: String, value: &Value, out: &mut Vec<(String, String, Value)>) {
-        let inner = |key: &str| {
-            let key = key.replace('_', " ");
-            if name.is_empty() {
-                key
-            } else {
-                format!("{name}\u{2003}{key}")
-            }
-        };
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, item) in ordered(fields) {
                     let pointer = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
-                    walk(pointer, inner(key), item, out);
+                    walk(pointer, name_in(&name, key), item, out);
                 }
             }
             Value::Array(items) if !items.is_empty() => {
                 for (index, item) in items.iter().enumerate() {
-                    walk(
-                        format!("{at}/{index}"),
-                        inner(&(index + 1).to_string()),
-                        item,
-                        out,
-                    );
+                    // An only item needs no number.
+                    let name = if items.len() == 1 {
+                        name.clone()
+                    } else {
+                        format!("{name} {}", index + 1).trim().to_owned()
+                    };
+                    walk(format!("{at}/{index}"), name, item, out);
                 }
             }
             _ => out.push((at, name, value.clone())),
@@ -477,12 +668,12 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
     let disabled = !s.ready || s.busy;
     let mut fields = Vec::new();
     let shown = place(&action["request"]);
-    for (at, name, was) in leaves(action) {
+    let values = leaves(action);
+    let width = names_width(k, values.iter().map(|(_, name, _)| name.as_str()));
+    for (at, name, was) in values {
         let key = format!("{}{at}", editing_key(&id));
         let field = if !editable(action, &at, &was) {
-            let mut said = Vec::new();
-            rows(&name, &was, 0, &mut said);
-            let said = said.first().map(|row| row.2.clone()).unwrap_or_default();
+            let said = plain(&was);
             let said = if said.chars().count() > EDITABLE {
                 t(
                     "{0} 字，太长，不能在这里改",
@@ -491,7 +682,7 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
             } else {
                 said
             };
-            fact(k, 0, name, said).key(format!("approval-fixed-{at}"))
+            fact(k, width, Fact::new(name, said)).key(format!("approval-fixed-{at}"))
         } else if was.is_boolean() {
             let yes = s.edit(&key).text == "true";
             let flip = key.clone();
@@ -510,37 +701,30 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
                 .key(format!("approval-field-{at}"))
         } else {
             let (bind, line) = (key.clone(), key.clone());
-            col()
-                .w_full()
-                .min_w(0.)
-                .px(10.)
-                .py(4.)
-                .gap(4.)
-                .child(
-                    text(name.clone())
-                        .font(panels::general::label_font(k))
-                        .color(k.c.text_base)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    rune_kit::TextArea::new(&s.edit(&key))
-                        .label(name)
-                        .width(None)
-                        .auto_grow(1, 8)
-                        .disabled(disabled)
-                        .on_edit(move |s: &mut State| s.edit_mut(&bind))
-                        // Return is a new line here, as in any text a letter or a page carries.
-                        .on_key(move |s: &mut State, event, _| {
-                            if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                                return false;
-                            }
-                            s.edit_mut(&line).insert("\n");
-                            true
-                        })
-                        .build(k)
-                        .w_full(),
-                )
-                .key(format!("approval-field-{at}"))
+            let edit = s.edit(&key);
+            let area = rune_kit::TextArea::new(&edit)
+                .label(name.clone())
+                .width(None)
+                .auto_grow(1, 8)
+                .plain()
+                .disabled(disabled)
+                .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                // Return is a new line here, as in any text a letter or a page carries.
+                .on_key(move |s: &mut State, event, _| {
+                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
+                        return false;
+                    }
+                    s.edit_mut(&line).insert("\n");
+                    true
+                })
+                .build(k)
+                .w_full();
+            let mut well = crate::theme::well(k, area, edit.focused).px(8.);
+            if !edit.focused {
+                // Paper on the tint, as a form in a reply.
+                well = well.fill(crate::theme::raised_fill(k).alpha(1.));
+            }
+            named(k, width, 32., name, well).key(format!("approval-field-{at}"))
         };
         fields.push(field);
     }
@@ -572,12 +756,11 @@ fn render_detail_lines(k: &Kit, lines: impl IntoIterator<Item = DetailLine>) -> 
         if !line.danger
             && let Some(name) = line.label
         {
-            let row = fact(k, 0, name, line.text);
-            fields.push(line.key.map_or(row.clone(), |key| row.key(key)));
+            fields.push((line.key, Fact::new(name, line.text)));
             continue;
         }
         if !fields.is_empty() {
-            out.push(panels::inset_list(k, std::mem::take(&mut fields)));
+            out.push(keyed_facts(k, std::mem::take(&mut fields)));
         }
         let el = if line.danger {
             super::super::notice::danger(k, line.text)
@@ -593,9 +776,21 @@ fn render_detail_lines(k: &Kit, lines: impl IntoIterator<Item = DetailLine>) -> 
         out.push(line.key.map_or(el.clone(), |key| el.key(key)));
     }
     if !fields.is_empty() {
-        out.push(panels::inset_list(k, fields));
+        out.push(keyed_facts(k, fields));
     }
     out
+}
+
+fn keyed_facts(k: &Kit, fields: Vec<(Option<String>, Fact)>) -> El {
+    let width = names_width(k, fields.iter().map(|(_, row)| row.name.as_str()));
+    let line = |(key, row): (Option<String>, Fact)| {
+        let line = fact(k, width, row);
+        match key {
+            Some(key) => line.key(key),
+            None => line,
+        }
+    };
+    panels::inset_list(k, fields.into_iter().map(line).collect())
 }
 
 enum CardItem {
@@ -1570,11 +1765,17 @@ fn report(body: &Value, k: &Kit) -> El {
         };
         // Like everything on an approval, in words: nested fields a line each.
         let mut lines = Vec::new();
-        super::approvals::rows("", field, 0, &mut lines);
+        read("", field, &mut lines);
         let shown = lines
             .into_iter()
-            .map(|(depth, name, said)| {
-                format!("{}{}", "　".repeat(depth), format!("{name} {said}").trim())
+            .flat_map(|Fact { name, said }| {
+                said.into_iter().map(move |one| {
+                    [name.as_str(), &one.words, &one.more]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
             })
             .collect::<Vec<_>>()
             .join("\n");

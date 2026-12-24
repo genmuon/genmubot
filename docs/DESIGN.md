@@ -164,11 +164,15 @@ reply's words, however short the sentence above it. A chart gains height with th
 drawing stops at 360pt tall and stands in the middle. Each of them, the answers to a question
 and the lists on an approval card stand on `theme::inset`: a flat block with a little of the
 theme's accent in it, so it parts from the bubble. A table's or code block's head wears a
-second coat, and a field on it is filled with paper. A table keeps short cells on one line and
-scrolls by itself when it cannot fit. Rows of a list on a card are parted by a hairline
-(`panels::list_rows`). A formula is a `latex` block with its preview. A dismiss key (Cancel,
-Skip, Later) beside a primary or destructive one wears the Ghost look, as `confirm_dialog`
-does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones built by hand.
+second coat, and a field on it is filled with paper. An approval card lists what will be
+written as names in one column and values right beside them (`approvals::facts`): where it
+goes, then its title and words, then the rest. An object or a list gets no line of its own, but
+every value in it is said, and its keys stand on the card without a grey strip. A table keeps
+short cells on one line and scrolls by itself when it cannot fit. Rows of a list on a card are
+parted by a hairline (`panels::list_rows`). A formula is a `latex` block with its preview. A
+dismiss key (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
+`confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
+built by hand.
 
 A page's own tabs (such as Market's Personal and Team)
 stand at the right end of its title row; below 500pt they move to a row under the title, at its

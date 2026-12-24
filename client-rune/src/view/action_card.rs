@@ -1,5 +1,5 @@
 //! The action card: an app mark and what it will do on top, the facts in the
-//! middle, and a narrow grey shelf for the decision or what became of it. Still waiting, it
+//! middle, and a narrow row at its foot for the decision or what became of it. Still waiting, it
 //! wears a 1.5pt ring of the theme's light and the shelf's words take the accent.
 use super::*;
 use rune::Icon;
@@ -137,8 +137,7 @@ impl ActionCard {
                     .children(self.body),
             );
         }
-        card.child(crate::theme::hairline(k))
-            .child(shelf(k).children(self.footer))
+        card.child(shelf().children(self.footer))
     }
 }
 
@@ -153,8 +152,8 @@ pub(crate) fn awaiting(k: &Kit, card: El) -> El {
     card.outline(1.5, 0.0, crate::theme::accent_line(k, ring))
 }
 
-/// The grey strip at a card's foot that holds its keys, under a hairline.
-pub(crate) fn shelf(k: &Kit) -> El {
+/// The row at a card's foot that holds its keys, on the card's own paper.
+pub(crate) fn shelf() -> El {
     row()
         .w_full()
         .min_h(32.0)
@@ -165,9 +164,6 @@ pub(crate) fn shelf(k: &Kit) -> El {
         .center_y()
         .justify_end()
         .flex_wrap()
-        // The shelf's grey follows the card's rounded bottom corners.
-        .corners([0.0, 0.0, crate::theme::radius::MD, crate::theme::radius::MD])
-        .fill(crate::theme::well_fill(k))
 }
 
 /// The ending's mark, then its words, filling the shelf from the left.

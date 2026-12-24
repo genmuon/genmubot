@@ -305,7 +305,7 @@ fn a_widget_request_waits_for_the_owner_and_its_reply_reaches_done() {
     // In words, with what it carries: no method, no path as written in code.
     assert_shows(
         &rt,
-        &["github\u{2003}提交", "repos › o › r › issues", "title"],
+        &["github\u{2003}提交", "repos › o › r › issues", "标题"],
     );
     assert!(!rt.shows("POST"));
     assert!(

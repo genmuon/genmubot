@@ -295,7 +295,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
                 "v1 › pages",
                 "notify",
                 "是",
-                "page id",
+                "上级页面",
                 "甲",
                 "乙",
                 "第一段",
@@ -460,33 +460,31 @@ fn decorator_approval_card_formats_gates_readiness_and_binds_payload_hash() {
 
 #[test]
 fn approval_rows_distinguish_empty_values_and_list_boundaries() {
-    let mut shown = Vec::new();
-    for value in [json!(null), json!(""), json!([]), json!({})] {
-        rows("value", &value, 0, &mut shown);
-    }
-    assert_eq!(
+    let facts = |name: &str, value: Value| {
+        let mut shown = Vec::new();
+        read(name, &value, &mut shown);
         shown
-            .iter()
-            .map(|(_, _, said)| said.as_str())
-            .collect::<Vec<_>>(),
-        ["空值", "空文字", "空列表", "空对象"]
-    );
-    let mut listed = Vec::new();
-    rows("tags", &json!(["甲、乙", "丙"]), 0, &mut listed);
+    };
+    for (value, said) in [
+        (json!(null), "空值"),
+        (json!(""), "空文字"),
+        (json!([]), "空列表"),
+        (json!({}), "空对象"),
+    ] {
+        assert_eq!(facts("value", value), [Fact::new("value", said)]);
+    }
+    let listed = facts("tags", json!(["甲、乙", "丙"]));
+    assert_eq!(listed.len(), 1);
     assert_eq!(
-        listed,
-        vec![
-            (0, "tags".into(), "列表".into()),
-            (1, "1".into(), "甲、乙".into()),
-            (1, "2".into(), "丙".into()),
-        ]
+        listed[0]
+            .said
+            .iter()
+            .map(|one| one.words.as_str())
+            .collect::<Vec<_>>(),
+        ["甲、乙", "丙"]
     );
-    let mut one = Vec::new();
-    rows("tags", &json!(["甲", "乙、丙"]), 0, &mut one);
-    assert_ne!(listed, one);
-    let mut object = Vec::new();
-    rows("tags", &json!({"1":"甲、乙","2":"丙"}), 0, &mut object);
-    assert_ne!(listed, object);
+    assert_ne!(listed, facts("tags", json!(["甲", "乙、丙"])));
+    assert_ne!(listed, facts("tags", json!({"1":"甲、乙","2":"丙"})));
     // A present empty body/query is not silently treated as an absent one.
     for (value, expected) in [
         (json!(null), "空值"),
@@ -500,6 +498,50 @@ fn approval_rows_distinguish_empty_values_and_list_boundaries() {
         let card = words(&rt, "approval-payload");
         assert_eq!(card.iter().filter(|line| *line == expected).count(), 2);
     }
+}
+
+#[test]
+fn nested_fields_read_as_facts_and_every_value_is_said() {
+    let body = json!({
+        "parent": {"type": "page_id", "page_id": "p-1"},
+        "properties": {"title": {"title": [{"text": {"content": "订位记录"}}]}},
+        "children": [
+            {"object": "block", "type": "paragraph", "paragraph":
+                {"rich_text": [{"type": "text", "text": {"content": "第一段", "link": null}}]}},
+            {"object": "block", "type": "divider", "divider": {}},
+        ],
+        "start": {"dateTime": "19:00", "timeZone": "Asia/Tokyo"},
+        "archived": false,
+    });
+    let mut shown = Vec::new();
+    read("", &body, &mut shown);
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|fact| {
+            let said = fact
+                .said
+                .iter()
+                .map(|one| format!("{}|{}", one.words, one.more));
+            (fact.name.as_str(), said.collect::<Vec<_>>())
+        })
+        .collect();
+    let one = |said: &str| vec![format!("{said}|")];
+    assert_eq!(shown[0], ("上级页面", one("p-1")));
+    assert_eq!(shown[1], ("标题", one("订位记录")));
+    // A paragraph leads with its text; its kind and what else it carries follow.
+    let (name, said) = &shown[2];
+    assert_eq!((*name, said.len()), ("内容", 2));
+    assert!(said[0].starts_with("第一段|"), "{said:?}");
+    for part in ["block", "paragraph", "空值"] {
+        assert!(said[0].contains(part), "{part}: {said:?}");
+    }
+    assert!(
+        said[1].contains("divider") && said[1].contains("空对象"),
+        "{said:?}"
+    );
+    assert_eq!(shown[3], ("开始时间", one("19:00")));
+    assert_eq!(shown[4], ("开始时间时区", one("Asia/Tokyo")));
+    assert_eq!(shown[5], ("archived", one("否")));
 }
 
 #[test]
@@ -893,7 +935,7 @@ fn connector_target_and_mail_delete_render_before_decision() {
         shown(&mcp, "approval-target").as_deref(),
         Some("使用工具 patch page")
     );
-    assert_eq!(words(&mcp, "approval-payload"), ["page id", "fixture"]);
+    assert_eq!(words(&mcp, "approval-payload"), ["页面", "fixture"]);
     let delete = runtime(
         json!({"id":"d","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"DELETE","path":"/a42c77a1-5963/messages/44","query":{"folder":"INBOX"}}}),
@@ -1110,7 +1152,7 @@ fn a_write_changes_in_place_and_runs_as_changed() {
             .unwrap_or_else(|| panic!("{word} in {said:?}"))
     };
     assert!(
-        at("head") < at("title") && at("base") < at("title"),
+        at("head") < at("标题") && at("base") < at("标题"),
         "{said:?}"
     );
     edit(&mut rt, "p");
