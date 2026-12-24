@@ -762,7 +762,8 @@ pub fn read_csv(text: &str) -> Vec<Vec<String>> {
 }
 
 /// A table from a CSV file whose first line names the fields. A column of numbers only is a
-/// `number` field, of `2026-11-21` dates a `date`, of `✓` a `check`; the rest are text.
+/// `number` field, of `2026-11-21` dates a `date`, of `✓` a `check`; the rest, codes like `007`
+/// among them, are text.
 pub fn from_csv(text: &str) -> Result<Table, String> {
     let mut records = read_csv(text).into_iter();
     let Some(head) = records.next() else {
@@ -792,6 +793,12 @@ pub fn from_csv(text: &str) -> Result<Table, String> {
                 }
             })
     };
+    // Not a phone number, a postal code or a long ID, which would lose digits.
+    let number = |s: &str| {
+        let s = s.replace([',', '，'], "");
+        let whole = s.split(['.', 'e', 'E']).next().unwrap_or_default();
+        crate::sheet::number_of(&s).is_some() && whole.trim_start_matches(['-', '0']).len() <= 15
+    };
     let fields: Vec<Field> = (0..width)
         .map(|c| {
             let said: Vec<String> = body
@@ -801,13 +808,7 @@ pub fn from_csv(text: &str) -> Result<Table, String> {
                 .collect();
             let all =
                 |test: &dyn Fn(&str) -> bool| !said.is_empty() && said.iter().all(|s| test(s));
-            let probe = Field {
-                id: String::new(),
-                name: String::new(),
-                kind: "number".into(),
-                options: Vec::new(),
-            };
-            let kind = if all(&|s| cell(&probe, Value::from(s)).is_some()) {
+            let kind = if all(&number) {
                 "number"
             } else if all(&date) {
                 "date"

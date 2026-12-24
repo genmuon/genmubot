@@ -1398,7 +1398,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A number as typed, not a code or a phone number: `+1` and `007` stay text.
-fn number_of(value: &str) -> Option<f64> {
+pub(crate) fn number_of(value: &str) -> Option<f64> {
     let trimmed = value.trim();
     trimmed.parse::<f64>().ok().filter(|n| {
         n.is_finite()
