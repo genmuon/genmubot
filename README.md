@@ -194,7 +194,7 @@ The format, lint and test commands CI runs are listed in [CONTRIBUTING.md](CONTR
 - [Widgets](docs/widgets.md) · [Widget Examples](examples/widgets/README.md) · [MCP Bridge](docs/mcp.md) · [API](docs/api.md)
 
 **Contributing to Genmubot**
-- [Open-Core Architecture](docs/open-core-architecture.md) · [Product Terms (UI wording)](docs/product-terms.md) · [Motion](docs/motion.md) · [Invariants of Fixed Bugs](docs/properties.md)
+- [Product](docs/PRODUCT.md) · [Design](docs/DESIGN.md) · [Open-Core Architecture](docs/open-core-architecture.md) · [Product Terms (UI wording)](docs/product-terms.md) · [Motion](docs/motion.md) · [Invariants of Fixed Bugs](docs/properties.md)
 
 ## Contributing, Security & License
 
