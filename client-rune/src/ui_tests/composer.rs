@@ -367,6 +367,18 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         if id == "team" && members == &["beta", "alpha"])
     );
 
+    // A plan whose commander was deleted takes a new one, even with the same members.
+    let mut s = commander_room();
+    s.bots[2]["coordination"] = json!({"commander":"deleted","phase":"proposed"});
+    let mut rt = runtime(s, (1180., 800.));
+    rt.tap_key("room-members-btn");
+    assert!(rt.has("room-choose-lead"));
+    rt.tap_key("room-save");
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { members, reseat: true, upgrade: false, .. })
+        if members == &["alpha", "beta"])
+    );
+
     let mut s = commander_room();
     s.selected = None;
     let mut rt = runtime(s, (390., 844.));

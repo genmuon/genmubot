@@ -1747,11 +1747,14 @@ pub async fn delete(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     }
     check_delete(&a, &c, &id)?;
     let tx = c.transaction()?;
-    mark_deleted(&tx, &id)?;
+    let rooms = mark_deleted(&tx, &id)?;
     tx.commit()?;
     a.warm_pool.evict_bot(&id);
     computer::close_bot_shell(&id);
     a.sync.remove_chat(&id);
+    for room in rooms {
+        a.sync.bump_chat(&room);
+    }
     a.sync.bump_bots();
     a.sync.bump_waiting();
     Ok(Json(json!({"deleted":true,"id":id})))
@@ -1771,7 +1774,8 @@ fn check_delete(a: &App, c: &Connection, id: &str) -> Result<Value, ApiError> {
     Ok(bot)
 }
 
-fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<()> {
+/// Returns the rooms whose plan a card of this Bot was holding up, to refresh after the commit.
+fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
     tx.execute(
         "INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES(?1)",
         [id],
@@ -1786,11 +1790,15 @@ fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<()> {
         "UPDATE islands SET bot_id=COALESCE((SELECT bot_id FROM bot_metadata WHERE is_main=1 AND deleted_at IS NULL),bot_id) WHERE bot_id=?1",
         [id],
     )?;
-    tx.execute(
-        "UPDATE connector_actions SET status='expired' WHERE bot_id=?1 AND status='pending'",
-        [id],
-    )?;
-    Ok(())
+    let cards = tx
+        .prepare("SELECT task_id,id FROM connector_actions WHERE bot_id=?1 AND status='pending'")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let mut rooms = Vec::new();
+    for (task, card) in cards {
+        rooms.extend(approvals::cancel_action_settling(tx, &task, &card)?);
+    }
+    Ok(rooms)
 }
 
 fn workspace_to_delete(
@@ -2138,9 +2146,9 @@ async fn purge_files(a: App, id: String) -> ApiResult {
         let saved = serde_json::to_string(&aside)
             .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?;
         settings::set(&c, &aside_key(&id), &saved)?;
-        let deleted = (|| -> Result<(), ApiError> {
+        let deleted = (|| -> Result<Vec<String>, ApiError> {
             let tx = c.transaction()?;
-            mark_deleted(&tx, &id)?;
+            let rooms = mark_deleted(&tx, &id)?;
             tx.execute("DELETE FROM managed_bot_workspaces WHERE bot_id=?1", [&id])?;
             a.hooks.execution().delete_bot_records(&tx, &id)?;
             crate::memory::forget_bot(&tx, &id)?;
@@ -2155,14 +2163,18 @@ async fn purge_files(a: App, id: String) -> ApiResult {
                 .execution()
                 .remove_previous_workspace(&project, &id)
                 .map_err(|error| conflict(&error))?;
-            Ok(tx.commit()?)
+            tx.commit()?;
+            Ok(rooms)
         })();
-        if let Err(error) = deleted {
-            if settle_aside(&aside, false) {
-                forget_aside(&c, &id)?;
+        let rooms = match deleted {
+            Ok(rooms) => rooms,
+            Err(error) => {
+                if settle_aside(&aside, false) {
+                    forget_aside(&c, &id)?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         drop(c);
         if let Some(keep) = &a.space.live.keep {
             crate::space::keep::forget(keep, &format!("bots/{id}"));
@@ -2172,6 +2184,9 @@ async fn purge_files(a: App, id: String) -> ApiResult {
         }
         a.warm_pool.evict_bot(&id);
         a.sync.remove_chat(&id);
+        for room in rooms {
+            a.sync.bump_chat(&room);
+        }
         a.sync.bump_bots();
         a.sync.bump_waiting();
         Ok(success(&id))
