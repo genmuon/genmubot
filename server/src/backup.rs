@@ -2889,9 +2889,10 @@ fn import_staged_into_live_app(
 /// not go back behind it.
 #[derive(Default)]
 struct Passed {
-    /// The last message heard in each linked chat, by Bot, service and chat: a reconnect fetches
-    /// and runs all after it.
-    heard: Vec<(String, String, String, String)>,
+    /// The last message heard in each linked chat, by Bot, service, account and chat: a reconnect
+    /// fetches and runs all after it. Telegram numbers them per account, and people keep their
+    /// chat ID with every bot there.
+    heard: Vec<[String; 5]>,
     /// The last ID given out: other open devices only ask for entries after theirs.
     ids: Vec<(String, i64)>,
 }
@@ -2902,10 +2903,12 @@ impl Passed {
         if crate::schema::table_exists(c, "channel_links")? {
             passed.heard = c
                 .prepare(
-                    "SELECT bot_id,kind,chat,seen FROM channel_links
+                    "SELECT bot_id,kind,account,chat,seen FROM channel_links
                      WHERE chat IS NOT NULL AND seen IS NOT NULL",
                 )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .query_map([], |r| {
+                    Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
+                })?
                 .collect::<Result<_, _>>()?;
         }
         if crate::schema::table_exists(c, "sqlite_sequence")? {
@@ -2921,12 +2924,13 @@ impl Passed {
     }
 
     fn keep(&self, c: &Connection) -> rusqlite::Result<()> {
-        for (bot, kind, chat, seen) in &self.heard {
+        for link in &self.heard {
             // Message IDs order by length first (`channels::newer`).
             c.execute(
-                "UPDATE channel_links SET seen=?4 WHERE bot_id=?1 AND kind=?2 AND chat=?3
-                 AND (seen IS NULL OR (length(seen),seen)<(length(?4),?4))",
-                [bot, kind, chat, seen],
+                "UPDATE channel_links SET seen=?5
+                 WHERE bot_id=?1 AND kind=?2 AND account=?3 AND chat=?4
+                 AND (seen IS NULL OR (length(seen),seen)<(length(?5),?5))",
+                rusqlite::params_from_iter(link),
             )?;
         }
         for (table, id) in &self.ids {

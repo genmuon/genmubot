@@ -2625,8 +2625,8 @@ fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
     let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
     crate::init_db(&incoming).unwrap();
     fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
-    let fill = |c: &Connection, links: [(&str, &str, &str); 3], ids: &str| {
-        for (bot, chat, seen) in links {
+    let fill = |c: &Connection, links: [(&str, &str, &str, &str); 4], ids: &str| {
+        for (bot, account, chat, seen) in links {
             c.execute(
                 "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex','')",
                 [bot],
@@ -2634,8 +2634,8 @@ fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
             .unwrap();
             c.execute(
                 "INSERT INTO channel_links(bot_id,kind,id,account,name,chat,seen)
-                 VALUES(?1,'discord',?1||?2,?1,?1,?2,?3)",
-                [bot, chat, seen],
+                 VALUES(?1,'telegram',?1||?3,?2,?1,?3,?4)",
+                [bot, account, chat, seen],
             )
             .unwrap();
         }
@@ -2644,18 +2644,20 @@ fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
     fill(
         &a.db(),
         [
-            ("behind", "c", "1000"),
-            ("ahead", "c", "99"),
-            ("other", "old", "9"),
+            ("behind", "1", "c", "1000"),
+            ("ahead", "2", "c", "99"),
+            ("other", "3", "old", "9"),
+            ("relinked", "4", "c", "9"),
         ],
         "INSERT INTO sqlite_sequence VALUES('bot_chat_entries',50),('events',7);",
     );
     fill(
         &incoming,
         [
-            ("behind", "c", "999"),
-            ("ahead", "c", "100"),
-            ("other", "new", "5"),
+            ("behind", "1", "c", "999"),
+            ("ahead", "2", "c", "100"),
+            ("other", "3", "new", "5"),
+            ("relinked", "5", "c", "5"),
         ],
         "INSERT INTO sqlite_sequence VALUES('events',9);",
     );
@@ -2665,7 +2667,7 @@ fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
     let got = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
     assert_eq!(
         got("SELECT group_concat(bot_id||seen) FROM (SELECT * FROM channel_links ORDER BY bot_id)"),
-        "ahead100,behind1000,other5"
+        "ahead100,behind1000,other5,relinked5"
     );
     assert_eq!(
         got(
