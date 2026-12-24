@@ -672,7 +672,9 @@ async fn a_delegated_run_between_equal_bots_can_make_a_routine() {
              INSERT INTO task_access(task_id,access,connectors,computer_use)
                  VALUES('source','full',NULL,0);
              INSERT INTO delegations(task_id,parent_task,from_bot,hops)
-                 VALUES('t','source','root',1);",
+                 VALUES('t','source','root',1);
+             -- A yes for one hour, long over, is no wider limit.
+             INSERT INTO computer_grants VALUES('b','mac','app','App',1);",
         )
         .unwrap();
     run(

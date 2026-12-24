@@ -233,11 +233,12 @@ fn held_to_less(a: &App, c: &Connection, task: &str, bot: &str) -> Result<bool, 
         let theirs = approvals::team_modes(c, &other);
         let standing: bool = c
             .query_row(
-                "SELECT EXISTS(SELECT computer,app FROM computer_grants WHERE bot_id=?1
+                "SELECT EXISTS(SELECT computer,app FROM computer_grants
+                               WHERE bot_id=?1 AND (expires_at IS NULL OR expires_at>?3)
                                EXCEPT SELECT computer,app FROM computer_grants WHERE bot_id=?2 AND expires_at IS NULL)
                      OR EXISTS(SELECT connector,tool,mark FROM connector_grants WHERE bot_id=?1
                                EXCEPT SELECT connector,tool,mark FROM connector_grants WHERE bot_id=?2)",
-                [bot, &other],
+                params![bot, other, crate::time_util::now()],
                 |r| r.get(0),
             )
             .map_err(error)?;
