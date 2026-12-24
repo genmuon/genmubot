@@ -169,9 +169,34 @@ fn parallel_read_prefix_never_crosses_an_ordered_call() {
             .iter()
             .position(|name| !names[..3].contains(name))
             .unwrap_or(6)
-            .min(4);
+            .min(crate::bridge_extras::PARALLEL_READ_BATCH_LIMIT);
         assert_eq!(batch.len(), expected);
     }
+
+    // Web reads and read-only MCP lookups batch up to 6 concurrent calls, stopping at any write.
+    let mixed = [
+        Some("web_search"),
+        Some("fetch_url"),
+        Some("space_read"),
+        Some("chat_search"),
+        Some("read_file"),
+        Some("island_list"),
+        Some("list_files"),
+    ];
+    assert_eq!(
+        crate::bridge_extras::independent_reads(&mixed, |name| *name).len(),
+        6
+    );
+    let with_write = [
+        Some("web_search"),
+        Some("space_read"),
+        Some("space_write"),
+        Some("read_file"),
+    ];
+    assert_eq!(
+        crate::bridge_extras::independent_reads(&with_write, |name| *name).len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -328,6 +353,7 @@ async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
     let mut cfg = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "fixture".into(),
         access: Access::Workspace,
@@ -593,6 +619,7 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: base_url.clone(),
         model: "claude-sonnet-test".into(),
         access: Access::Workspace,
@@ -818,6 +845,7 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -1036,6 +1064,7 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
         let config = Config {
             protocol: Protocol::OpenAi,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -1109,6 +1138,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
                     (Protocol::Anthropic, 1) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
                     (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
                     (Protocol::Anthropic, _) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                    (Protocol::Gemini, _) => unreachable!(),
                 };
                 let sse = if n == 2 { format!("{sse}{cut}") } else { sse.to_owned() };
                 ([("content-type", "text/event-stream")], sse)
@@ -1121,6 +1151,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
         let config = Config {
             protocol,
             fallback_protocols: Vec::new(),
+        gemini_vendor: None,
             base_url,
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -1196,6 +1227,7 @@ fn saved_turn(user: String, thinking: bool) -> Turn {
     }
     assistant.push(ContentBlock::Text {
         text: format!("Reply to {user}"),
+        thought_signature: None,
     });
     Turn {
         user,
@@ -1289,6 +1321,7 @@ proptest! {
                 turns.last_mut().unwrap().steps.push(Step {
                     assistant: vec![ContentBlock::Text {
                         text: format!("{COMPACT_STEP_SUMMARY_PREFIX}- Step: [tools: read_file]"),
+                        thought_signature: None,
                     }],
                     tool_results: Vec::new(),
                 });
@@ -1434,6 +1467,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "llama3.2:latest".into(),
         access: Access::ReadOnly,
@@ -1682,6 +1716,7 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -1842,6 +1877,7 @@ async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
                 "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
                 "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             ),
+            Protocol::Gemini => unreachable!(),
         };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
@@ -1865,6 +1901,7 @@ async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
         let config = Config {
             protocol,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url,
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -2045,6 +2082,7 @@ proptest! {
                 events.push(json!({"type": "message_stop"}));
                 (sse_data(&events), text, calls_tool)
             }
+            Protocol::Gemini => unreachable!(),
         };
         // The call after the tool results answers "ok".
         let last = match protocol {
@@ -2062,6 +2100,7 @@ proptest! {
                     "delta": {"type": "text_delta", "text": "ok"}}),
                 json!({"type": "message_stop"}),
             ],
+            Protocol::Gemini => unreachable!(),
         };
         let replies = Arc::new(Mutex::new(vec![sse_data(&last), first]));
         let app = Router::new().fallback(post(move || {
@@ -2078,6 +2117,7 @@ proptest! {
             let config = Config {
                 protocol,
                 fallback_protocols: Vec::new(),
+        gemini_vendor: None,
                 base_url,
                 model: "fixture".into(),
                 access: Access::ReadOnly,
@@ -2149,6 +2189,7 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
         let config = Config {
             protocol,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url,
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -2220,6 +2261,7 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
         let config = Config {
             protocol,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url,
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -2320,6 +2362,7 @@ async fn transient_rate_limit_replays_only_the_rejected_request() {
     let body = json!({"model":"test", "messages":[{"role":"user","content":"one"}]});
     let result = send_sse(
         "k",
+        &[],
         &mut (),
         &mut call,
         |_| (client.post(&url).json(&body), ()),
@@ -2379,6 +2422,7 @@ async fn transient_5xx_and_529_replay_only_the_rejected_request() {
         let body = json!({"model":"test", "messages":[{"role":"user","content":status}]});
         let result = send_sse(
             "k",
+            &[],
             &mut (),
             &mut call,
             |_| (client.post(format!("{url}/{status}")).json(&body), ()),
@@ -2402,6 +2446,7 @@ async fn transient_5xx_and_529_replay_only_the_rejected_request() {
     let mut call = ModelCall::start();
     let err = send_sse(
         "k",
+        &[],
         &mut (),
         &mut call,
         |_| (client.post(format!("{url}/capped")), ()),
@@ -2431,6 +2476,7 @@ async fn client_errors_and_other_5xx_are_sent_once() {
         let mut call = ModelCall::start();
         let err = send_sse(
             "k",
+            &[],
             &mut (),
             &mut call,
             |_| (client.post(format!("{url}/{status}")), ()),
@@ -2451,6 +2497,7 @@ async fn a_refused_connection_is_retried_within_the_same_budget() {
     // Nothing listens on port 1, so every connection is refused.
     let err = send_sse(
         "k",
+        &[],
         &mut (),
         &mut call,
         |_| (client.post("http://127.0.0.1:1/"), ()),
@@ -2588,6 +2635,7 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
         let mut retries = 0;
         let err = send_sse(
             "test-token",
+            &[],
             &mut retries,
             &mut ModelCall::start(),
             |_| (client.post(format!("{url}/{path}")), ()),
@@ -2667,6 +2715,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
     let mut config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -2784,6 +2833,7 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -2866,6 +2916,7 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
     let remote_cfg = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4o".into(),
         access: Access::ReadOnly,
@@ -3119,6 +3170,7 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -3240,6 +3292,7 @@ async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf(
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -3414,11 +3467,13 @@ fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system()
                     id: "tu_1".into(),
                     name: "read_file".into(),
                     input: json!({"path": "a.py"}),
+                    thought_signature: None,
                 },
                 ContentBlock::ToolUse {
                     id: "tu_2".into(),
                     name: "read_file".into(),
                     input: json!({"path": "__init__.py"}),
+                    thought_signature: None,
                 },
             ],
             tool_results: vec![
@@ -3465,6 +3520,7 @@ fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system()
                 id: "tu_empty".into(),
                 name: "read_file".into(),
                 input: json!({"path": "__init__.py"}),
+                thought_signature: None,
             }],
             tool_results: vec![ToolResultBlock {
                 tool_use_id: "tu_empty".into(),
@@ -3637,6 +3693,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::Workspace,
@@ -3739,7 +3796,10 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
             user: "Old turn".into(),
             attachments: vec![".genmubot/attachments/turn1.png".to_owned()],
             steps: vec![Step {
-                assistant: vec![ContentBlock::Text { text: "Ok".into() }],
+                assistant: vec![ContentBlock::Text {
+                    text: "Ok".into(),
+                    thought_signature: None,
+                }],
                 tool_results: Vec::new(),
             }],
             has_inline_attachments: false,
@@ -3841,6 +3901,7 @@ proptest! {
                             .collect();
                         vec![json!({"type":"response.completed","response":{"status":"completed","output":output}})]
                     }
+                    (Protocol::Gemini, _) => unreachable!(),
                 };
                 let mut sse: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
                 if protocol == Protocol::OpenAi {
@@ -3861,6 +3922,7 @@ proptest! {
                 let config = Config {
                     protocol,
                     fallback_protocols: Vec::new(),
+        gemini_vendor: None,
                     base_url,
                     model: "fixture".into(),
                     access: Access::ReadOnly,
@@ -3899,6 +3961,7 @@ proptest! {
                 Protocol::Anthropic => body["system"].clone(),
                 Protocol::OpenAi => body["messages"][0].clone(),
                 Protocol::Responses => body["instructions"].clone(),
+                Protocol::Gemini => unreachable!(),
             };
             let history = |body: &Value| {
                 let key = if protocol == Protocol::Responses { "input" } else { "messages" };
@@ -3947,6 +4010,7 @@ proptest! {
                     .filter(|item| item["type"] == "function_call_output")
                     .map(|item| (&item["call_id"], item["output"].as_str().unwrap()))
                     .collect(),
+                Protocol::Gemini => unreachable!(),
             };
             let expected: Vec<(Value, bool)> = rounds
                 .iter()
@@ -4033,6 +4097,7 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -4109,6 +4174,7 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
         let config = Config {
             protocol: Protocol::Anthropic,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url,
             model: "claude-opus-5-5".into(),
             access: Access::ReadOnly,
@@ -4180,6 +4246,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
     for message in [
         "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens",
         "Requested maximum tokens exceed this model's limit of 32000",
+        "input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000",
     ] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
@@ -4207,6 +4274,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
         let config = Config {
             protocol: Protocol::Anthropic,
             fallback_protocols: Vec::new(),
+            gemini_vendor: None,
             base_url,
             model: "claude-opus-5-5".into(),
             access: Access::ReadOnly,
@@ -4239,6 +4307,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             "{message}"
         );
         // Only the limit changed: thinking and effort stay for the rest of the run.
+        assert_eq!(calls[1]["messages"], calls[0]["messages"], "{message}");
         for call in &calls[1..] {
             assert_eq!(call["thinking"]["type"], "adaptive");
             assert_eq!(call["output_config"]["effort"], "max");
@@ -4386,6 +4455,7 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -4449,6 +4519,7 @@ fn folded_summaries_preserve_step_and_turn_formats() {
         folded.steps[0].assistant,
         [ContentBlock::Text {
             text: format!("- Turn 1 assistant: [tools: read, edit] {long}"),
+            thought_signature: None,
         }]
     );
     let large = "a".repeat(8000);
@@ -4464,6 +4535,7 @@ fn successive_compactions_retain_only_the_current_plan_and_keep_original_constra
             id: "step".into(),
             name: name.into(),
             input,
+            thought_signature: None,
         }],
         tool_results: vec![],
     };
@@ -4499,7 +4571,7 @@ fn successive_compactions_retain_only_the_current_plan_and_keep_original_constra
     let folded = summarize_folded_turns(&[turn]);
     assert!(folded.user.contains("keep originals"));
     assert!(
-        matches!(&folded.steps[0].assistant[0], ContentBlock::Text { text } if text.contains("check remaining items"))
+        matches!(&folded.steps[0].assistant[0], ContentBlock::Text { text, .. } if text.contains("check remaining items"))
     );
 }
 
@@ -4510,6 +4582,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
             id: id.to_owned(),
             name: "run_command".to_owned(),
             input: json!({"command": "cargo test"}),
+            thought_signature: None,
         }],
         tool_results: vec![ToolResultBlock {
             tool_use_id: id.to_owned(),
@@ -4525,15 +4598,15 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         Turn {
             user: "Earlier turn".into(),
             attachments: Vec::new(),
-            steps: vec![make_step("tu_old", "OLD-".repeat(400), true)],
+            steps: vec![make_step("tu_old", "OLD-".repeat(1200), true)],
             has_inline_attachments: false,
         },
         Turn {
             user: "Active turn".into(),
             attachments: Vec::new(),
             steps: vec![
-                make_step("tu_cur_0", "STEP0-".repeat(400), false),
-                make_step("tu_cur_1", "STEP1-".repeat(400), true),
+                make_step("tu_cur_0", "STEP0-".repeat(800), false),
+                make_step("tu_cur_1", "STEP1-".repeat(800), true),
                 make_step("tu_cur_2", "STEP2-".repeat(400), false),
                 make_step("tu_cur_3", "STEP3-".repeat(400), false),
             ],
@@ -4547,8 +4620,8 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         .content
         .starts_with("OLD-OLD-"));
 
-    // Tight budget (2_000 tokens -> 75% = 1_500 tokens = ~4_500 bytes; current payload ~12 KiB).
-    assert!(compact_turns_for_budget(&mut turns, 100, &[], 2_000));
+    // Tight budget triggers Pass 1 on > 4096 B results while leaving latest 2 steps verbatim.
+    assert!(compact_turns_for_budget(&mut turns, 100, &[], 3_500));
     assert_eq!(turns.len(), 2, "Pass 2 must not fold when turns.len() <= 2");
 
     // Older turn & first 2 steps of current turn compacted; tool_use_id & is_error preserved!
@@ -4588,6 +4661,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: format!("Reply {i}: {}", "A".repeat(1200)),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -4821,6 +4895,7 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -4913,6 +4988,7 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         None,
         None,
         1,
+        None,
     )
     .await;
     let (sub_err_msg, sub_is_err) = sub_ctx
@@ -4946,6 +5022,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: format!("- Turn 1 assistant: summary {}", "S".repeat(500)),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -4957,6 +5034,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: format!("Reply 2: {}", "A".repeat(2000)),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -4968,6 +5046,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: format!("Reply 3: {}", "B".repeat(2000)),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -4989,6 +5068,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         steps: vec![Step {
             assistant: vec![ContentBlock::Text {
                 text: format!("Reply 4: {}", "C".repeat(2000)),
+                thought_signature: None,
             }],
             tool_results: Vec::new(),
         }],
@@ -5042,6 +5122,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
                     "path": format!("src/file_{idx}.rs"),
                     "content": format!("// step {idx}\n{}", "X".repeat(2000)),
                 }),
+                thought_signature: None,
             },
         ],
         tool_results: vec![ToolResultBlock {
@@ -5154,6 +5235,7 @@ fn a_large_screenshot_does_not_fold_a_short_conversation() {
                         id: "tu_log".into(),
                         name: "read_file".into(),
                         input: json!({"path": "app.log"}),
+                        thought_signature: None,
                     }],
                     tool_results: vec![ToolResultBlock {
                         tool_use_id: "tu_log".into(),
@@ -5164,6 +5246,7 @@ fn a_large_screenshot_does_not_fold_a_short_conversation() {
                 Step {
                     assistant: vec![ContentBlock::Text {
                         text: "The log is clean.".into(),
+                        thought_signature: None,
                     }],
                     tool_results: Vec::new(),
                 },
@@ -5324,6 +5407,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -5440,6 +5524,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
     let config2 = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: base_url2,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -5653,9 +5738,9 @@ fn named_effort_reaches_the_anthropic_wire_without_becoming_a_shared_budget() {
 
 #[test]
 fn resolve_compaction_budget_caps_large_windows_and_epoch_compaction_preserves_cache_prefix() {
-    assert_eq!(resolve_compaction_budget_tokens(1_000_000), 64_000);
-    assert_eq!(resolve_compaction_budget_tokens(200_000), 64_000);
-    assert_eq!(resolve_compaction_budget_tokens(128_000), 64_000);
+    assert_eq!(resolve_compaction_budget_tokens(1_000_000), 200_000);
+    assert_eq!(resolve_compaction_budget_tokens(200_000), 200_000);
+    assert_eq!(resolve_compaction_budget_tokens(128_000), 128_000);
     assert_eq!(resolve_compaction_budget_tokens(32_000), 32_000);
 
     let make_step = |id: usize, bytes: usize| Step {
@@ -5663,6 +5748,7 @@ fn resolve_compaction_budget_caps_large_windows_and_epoch_compaction_preserves_c
             id: format!("tu_{id}"),
             name: "read_file".into(),
             input: json!({"path": format!("src/mod_{id}.rs")}),
+            thought_signature: None,
         }],
         tool_results: vec![ToolResultBlock {
             tool_use_id: format!("tu_{id}"),
@@ -5734,6 +5820,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: "Turn 1 answer".into(),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -5745,6 +5832,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: "Turn 2 answer".into(),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -5758,6 +5846,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
                     id: "tu_active".into(),
                     name: "read_file".into(),
                     input: json!({"path": "lib.rs"}),
+                    thought_signature: None,
                 }],
                 tool_results: vec![ToolResultBlock {
                     tool_use_id: "tu_active".into(),
@@ -5842,6 +5931,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
                     },
                     ContentBlock::Text {
                         text: "Historical reply".into(),
+                        thought_signature: None,
                     },
                 ],
                 tool_results: Vec::new(),
@@ -5861,6 +5951,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
                         id: "call_live".into(),
                         name: "read_file".into(),
                         input: json!({"path": "a.txt"}),
+                        thought_signature: None,
                     },
                 ],
                 tool_results: vec![ToolResultBlock {
@@ -5901,6 +5992,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
             id: "call_old".into(),
             name: "read_file".into(),
             input: json!({"path": "old.txt"}),
+            thought_signature: None,
         });
     resp_turns[0].steps[0].tool_results.push(ToolResultBlock {
         tool_use_id: "call_old".into(),
@@ -5945,6 +6037,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
     let cfg = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -5985,7 +6078,7 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
     let sessions = tempfile::tempdir().unwrap();
     let lease_path = ws.path().join("lease.json");
 
-    // Build 15 MCP tools: 3 core + 1 custom ("deliver") + 11 across heavy domain packs.
+    // Expose all 15 authorized MCP tools stably from step 0 without synthetic activate_tools gating.
     let mcp_tools = json!([
         {"name": "ask_user", "description": "Ask user"},
         {"name": "task_plan", "description": "Track steps"},
@@ -6015,36 +6108,20 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         "/v1/messages",
         post(move |Json(body): Json<Value>| {
             let mut guard = seen_clone.lock().unwrap();
-            let idx = guard.len();
             guard.push(body);
             async move {
-                let sse = match idx {
-                    // Step 0 of Turn 1: activate "widgets" pack dynamically.
-                    0 => concat!(
-                        "event: message_start\n",
-                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                        "event: content_block_start\n",
-                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_act\",\"name\":\"activate_tools\",\"input\":{\"groups\":[\"widgets\"]}}}\n\n",
-                        "event: content_block_stop\n",
-                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                        "event: message_delta\n",
-                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
-                        "event: message_stop\n",
-                        "data: {\"type\":\"message_stop\"}\n\n"
-                    ),
-                    _ => concat!(
-                        "event: message_start\n",
-                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                        "event: content_block_start\n",
-                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Done\"}}\n\n",
-                        "event: content_block_stop\n",
-                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                        "event: message_delta\n",
-                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
-                        "event: message_stop\n",
-                        "data: {\"type\":\"message_stop\"}\n\n"
-                    ),
-                };
+                let sse = concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Done\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
                 (
                     StatusCode::OK,
                     [("content-type", "text/event-stream")],
@@ -6058,6 +6135,7 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
     let mut cfg = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -6111,7 +6189,7 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
     handle.abort();
 
     let reqs = seen.lock().unwrap();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 2);
 
     for req in reqs.iter() {
         let system = &req["system"][0];
@@ -6127,33 +6205,18 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         );
     }
     assert_eq!(reqs[0]["output_config"]["effort"], "low");
+    // Tools array is identical across turns (cache-warm) and exposes all authorized MCP tools.
+    assert_eq!(reqs[0]["tools"], reqs[1]["tools"]);
     let tools0: Vec<&str> = reqs[0]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
+    assert!(!tools0.contains(&"activate_tools"));
     assert!(tools0.contains(&"deliver") && tools0.contains(&"ask_user"));
-    assert!(tools0.contains(&"activate_tools"));
-    assert!(!tools0.contains(&"island_save") && !tools0.contains(&"computer_click"));
-
-    // Request 1 (Turn 1 Step 2, right after activate_tools({"groups":["widgets"]})):
-    let tools1: Vec<&str> = reqs[1]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert!(tools1.contains(&"island_save") && tools1.contains(&"island_delete"));
-    assert!(!tools1.contains(&"browser_navigate"));
-
-    let tools2: Vec<&str> = reqs[2]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert!(tools2.contains(&"browser_navigate") && tools2.contains(&"browser_click"));
+    assert!(tools0.contains(&"island_save") && tools0.contains(&"browser_navigate"));
+    assert!(tools0.contains(&"computer_click") && tools0.contains(&"space_write"));
 }
 
 #[test]
@@ -6237,9 +6300,11 @@ fn subagent_scout_mapping_adaptive_effort_and_structured_turn_folding_ledger() {
                         } else {
                             json!({"command": "cargo test --lib"})
                         },
+                        thought_signature: None,
                     },
                     ContentBlock::Text {
                         text: format!("Conclusion {i}: {}", "ok ".repeat(180)),
+                        thought_signature: None,
                     },
                 ],
                 tool_results: vec![ToolResultBlock {
@@ -6259,7 +6324,7 @@ fn subagent_scout_mapping_adaptive_effort_and_structured_turn_folding_ledger() {
         folded.user
     );
     assert!(folded.user.contains("Requirement-23"));
-    let ContentBlock::Text { text } = &folded.steps[0].assistant[0] else {
+    let ContentBlock::Text { text, .. } = &folded.steps[0].assistant[0] else {
         panic!("expected summary text");
     };
     assert!(text.contains("Touched files & tool outcomes:"));
@@ -6303,6 +6368,7 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
     let config = Config {
         protocol: Protocol::Anthropic,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-sonnet-4-5".into(),
         access: Access::ReadOnly,
@@ -6356,7 +6422,10 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
                     thinking: "thought".into(),
                     signature: Some("sig".into()),
                 },
-                ContentBlock::Text { text: "ok".into() },
+                ContentBlock::Text {
+                    text: "ok".into(),
+                    thought_signature: None,
+                },
             ],
             tool_results: Vec::new(),
         }],
@@ -6375,7 +6444,10 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
                         thinking: "thought".into(),
                         signature: Some("sig".into()),
                     },
-                    ContentBlock::Text { text: "ok".into() },
+                    ContentBlock::Text {
+                        text: "ok".into(),
+                        thought_signature: None,
+                    },
                 ],
                 tool_results: Vec::new(),
             }],
@@ -6387,6 +6459,7 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: "latest step".into(),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -6396,12 +6469,18 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
     drop_thinking(&mut turns);
     assert_eq!(
         turns[0].steps[0].assistant,
-        vec![ContentBlock::Text { text: "ok".into() }]
+        vec![ContentBlock::Text {
+            text: "ok".into(),
+            thought_signature: None
+        }]
     );
     assert!(compact_turns_for_budget(&mut compact_turns, 0, &[], 1500));
     assert_eq!(
         compact_turns[0].steps[0].assistant,
-        vec![ContentBlock::Text { text: "ok".into() }]
+        vec![ContentBlock::Text {
+            text: "ok".into(),
+            thought_signature: None
+        }]
     );
 }
 
@@ -6415,6 +6494,7 @@ fn inline_attachments_stay_pinned_to_initial_turn_across_follow_ups_and_pass2_fo
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: COMPACT_STEP_SUMMARY_PREFIX.to_owned() + "folded",
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -6426,6 +6506,7 @@ fn inline_attachments_stay_pinned_to_initial_turn_across_follow_ups_and_pass2_fo
             steps: vec![Step {
                 assistant: vec![ContentBlock::Text {
                     text: "Still working".into(),
+                    thought_signature: None,
                 }],
                 tool_results: Vec::new(),
             }],
@@ -6498,6 +6579,7 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
     let cfg = |base_url: String| Config {
         protocol: Protocol::Responses,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -6644,6 +6726,7 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
     let config = Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -6690,6 +6773,7 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
     let make_cfg = |base_url: String| Config {
         protocol: Protocol::OpenAi,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -6763,6 +6847,7 @@ fn fixture_config(protocol: Protocol, base_url: String) -> Config {
     Config {
         protocol,
         fallback_protocols: Vec::new(),
+        gemini_vendor: None,
         base_url,
         model: "claude-opus-5-5".into(),
         access: Access::ReadOnly,
@@ -6924,6 +7009,7 @@ async fn a_tool_call_cut_before_its_arguments_never_runs() {
                         "type":"text_delta","text":"ok"}}),
                     json!({"type":"message_stop"}),
                 ],
+                (Protocol::Gemini, _) => unreachable!(),
             };
             async move { ([("content-type", "text/event-stream")], sse_data(&events)) }
         }));

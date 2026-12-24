@@ -557,9 +557,10 @@ pub fn estimate_tokens_from_bytes(bytes: usize) -> u64 {
     ((bytes as u64).saturating_add(2)) / 3
 }
 
-/// Looks up the model's context window budget in tokens, falling back conservatively to 128k.
+/// Looks up the model's context window budget in tokens, falling back to 64k: an unlisted model
+/// is often a small local one, and some servers cut an oversized prompt without an error.
 pub fn model_context_budget_tokens(model: &str) -> u64 {
-    crate::usage::context_window_for_model(model).unwrap_or(128_000)
+    crate::usage::context_window_for_model(model).unwrap_or(64_000)
 }
 
 /// Detects provider HTTP 400 error bodies indicating the request exceeded the model's context window.
@@ -576,6 +577,7 @@ pub fn is_context_length_error(err_body: &str) -> bool {
         "token count exceeds",
         "exceeds the context window",
         "context window exceeded",
+        "exceed context limit",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -725,20 +727,25 @@ pub fn format_subagent_report(outcomes: &[(String, Result<String, String>)]) -> 
     (sections.join("\n\n"), ok_count == 0)
 }
 
-/// Only a contiguous prefix of known local reads may run together. The caller
-/// resolves tool aliases first so a connector with the same name stays ordered.
+pub(crate) const PARALLEL_READ_BATCH_LIMIT: usize = 6;
+
+/// Only a contiguous prefix of independent read-only calls (local fs reads, web reads,
+/// or read-only MCP lookups) may run concurrently. The caller resolves tool aliases first
+/// so a mutating connector with the same name stays ordered.
 pub(crate) fn independent_reads<'a, T>(
     calls: &'a [T],
-    local_name: impl Fn(&'a T) -> Option<&'a str>,
+    read_name: impl Fn(&'a T) -> Option<&'a str>,
 ) -> &'a [T] {
     let count = calls
         .iter()
-        .take(4)
+        .take(PARALLEL_READ_BATCH_LIMIT)
         .take_while(|call| {
-            matches!(
-                local_name(call),
-                Some("read_file" | "list_files" | "grep_search")
-            )
+            read_name(call).is_some_and(|name| {
+                matches!(
+                    name,
+                    "read_file" | "list_files" | "grep_search" | "fetch_url" | "web_search"
+                ) || crate::tool_proxy::is_read_only_mcp_tool(name)
+            })
         })
         .count();
     &calls[..count]

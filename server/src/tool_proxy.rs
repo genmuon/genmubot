@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CALL_LIMIT: usize = 500;
 const CALL_SECONDS: u64 = 120;
@@ -326,13 +326,46 @@ impl Drop for ToolLease {
     }
 }
 
+/// Strictly read-only Genmubot MCP tools that never mutate state, write files, or block on
+/// human approvals/questions, so multiple calls may run concurrently under a shared read lock.
+pub(crate) fn is_read_only_mcp_tool(name: &str) -> bool {
+    let bare = name.strip_prefix("mcp__genmubot__").unwrap_or(name);
+    matches!(
+        bare,
+        "connector_list"
+            | "connector_tools"
+            | "chat_search"
+            | "shared_skill_read"
+            | "routine_list"
+            | "island_guide"
+            | "island_list"
+            | "island_read"
+            | "space_list"
+            | "space_search"
+            | "space_read"
+            | "browser_snapshot"
+            | "browser_screenshot"
+            | "computer_list"
+            | "computer_screenshot"
+            | "ssh_deployment_list"
+    )
+}
+
+enum TurnPermit<'a> {
+    None,
+    #[allow(dead_code)]
+    Read(RwLockReadGuard<'a, ()>),
+    #[allow(dead_code)]
+    Write(RwLockWriteGuard<'a, ()>),
+}
+
 struct ActiveTurn {
     tools: Value,
     execute: Executor,
     revoked: watch::Receiver<bool>,
     expires: Instant,
     calls: AtomicUsize,
-    busy: Semaphore,
+    busy: RwLock<()>,
     /// A sandboxed run's `calls/`.
     kept: Option<PathBuf>,
 }
@@ -352,7 +385,7 @@ impl ActiveTurn {
             // A run may spend hours waiting for a permission card.
             expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
             calls: AtomicUsize::new(0),
-            busy: Semaphore::new(1),
+            busy: RwLock::new(()),
         })
     }
 
@@ -366,15 +399,16 @@ impl ActiveTurn {
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
     }
 
-    // A card waiting on a person holds up none of the run's other calls.
-    async fn permit(
-        &self,
-        name: &str,
-    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::AcquireError> {
+    // A permission card waiting on a person holds up none of the run's other calls.
+    // Strictly read-only MCP lookups share a read lock and run concurrently; mutating,
+    // approval, or question tools acquire the exclusive write lock.
+    async fn permit(&self, name: &str) -> TurnPermit<'_> {
         if name == crate::approvals::permission::TOOL {
-            Ok(None)
+            TurnPermit::None
+        } else if is_read_only_mcp_tool(name) {
+            TurnPermit::Read(self.busy.read().await)
         } else {
-            self.busy.acquire().await.map(Some)
+            TurnPermit::Write(self.busy.write().await)
         }
     }
 
@@ -528,10 +562,7 @@ impl WarmToolLease {
         };
         let shutdown = self.shutdown.subscribe();
         let fut = async move {
-            let _permit = turn
-                .permit(name)
-                .await
-                .map_err(|_| "Tool capability unavailable")?;
+            let _permit = turn.permit(name).await;
             if !turn.is_active() || *shutdown.borrow() {
                 return Err("Tool capability denied".into());
             }
@@ -686,9 +717,7 @@ async fn call_within(
     if !turn.is_active() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(_permit) = turn.permit(&request.name).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
+    let _permit = turn.permit(&request.name).await;
     if !state
         .active_turn()
         .is_some_and(|live| Arc::ptr_eq(&live, &turn))
@@ -1353,5 +1382,66 @@ pub(crate) mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("calls").join(call_id)).unwrap())
                 .unwrap();
         assert_eq!(cached, first);
+    }
+
+    #[tokio::test]
+    async fn read_only_mcp_tools_run_concurrently_while_writes_are_serialized() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_read_concurrency = Arc::new(AtomicUsize::new(0));
+        let write_overlap = Arc::new(AtomicUsize::new(0));
+        let f_in = in_flight.clone();
+        let f_max = max_read_concurrency.clone();
+        let f_wo = write_overlap.clone();
+        let execute: Executor = Arc::new(move |name, _args| {
+            let f_in = f_in.clone();
+            let f_max = f_max.clone();
+            let f_wo = f_wo.clone();
+            Box::pin(async move {
+                let now = f_in.fetch_add(1, Ordering::SeqCst) + 1;
+                if is_read_only_mcp_tool(&name) {
+                    f_max.fetch_max(now, Ordering::SeqCst);
+                } else if now > 1 {
+                    f_wo.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                f_in.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!({"tool": name}))
+            })
+        });
+        let lease = ToolLease::start(
+            json!([
+                {"name": "space_read"},
+                {"name": "chat_search"},
+                {"name": "island_list"},
+                {"name": "space_write"}
+            ]),
+            execute,
+            None,
+        )
+        .await
+        .unwrap();
+        let cfg = lease.config().clone();
+        let (r1, r2, r3) = tokio::join!(
+            cfg.call("space_read", json!({})),
+            cfg.call("chat_search", json!({})),
+            cfg.call("island_list", json!({})),
+        );
+        assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
+        assert!(
+            max_read_concurrency.load(Ordering::SeqCst) >= 2,
+            "read-only MCP calls should execute concurrently"
+        );
+
+        let (w1, w2, r4) = tokio::join!(
+            cfg.call("space_write", json!({})),
+            cfg.call("space_write", json!({})),
+            cfg.call("space_read", json!({})),
+        );
+        assert!(w1.is_ok() && w2.is_ok() && r4.is_ok());
+        assert_eq!(
+            write_overlap.load(Ordering::SeqCst),
+            0,
+            "mutating MCP calls must never overlap with any other call"
+        );
     }
 }

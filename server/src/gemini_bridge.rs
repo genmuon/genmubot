@@ -1,46 +1,33 @@
-//! Built-in native Gemini runtime (`genmubot gemini-bridge`).
-//! Talks directly to Google AI Studio and Google Vertex AI (Express API Key & GCP Service Account
-//! RS256 JWT OAuth2) over SSE streaming, runs the local workspace + Genmubot MCP agentic tool loop,
-//! persists multi-turn sessions, and emits Claude-compatible `stream-json` events on stdout.
+//! Gemini wire protocol adapter (`Protocol::Gemini`) and `genmubot gemini-bridge` CLI entrypoint.
+//!
+//! Handles Google AI Studio and Vertex AI (Express API Key & GCP Service Account RS256 JWT OAuth2)
+//! authentication, Gemini JSON Schema sanitization, `Turn`/`Step` <-> `contents` translation with
+//! verbatim `thoughtSignature` round-tripping, alternating-role normalization, and SSE streaming
+//! over the shared `api_bridge` engine (`BridgeToolset`, `Turn`/`Step` compaction, `send_sse`,
+//! and unified subagent runner).
 
-use crate::bridge_extras::progress::{self, ModelCall};
+use crate::api_bridge::{self, Protocol};
+use crate::bridge_extras::progress::ModelCall;
+use crate::bridge_extras::{
+    classify_reqwest_error, read_response_capped, zeroize_bytes, zeroize_string, InlineAttachment,
+    NO_HISTORY,
+};
 pub(crate) use crate::bridge_shared::invalid_gemini_api_key as invalid_api_key;
 use crate::bridge_shared::{
-    self, compact_gemini_contents_emergency, compact_gemini_contents_inner, decode_pkcs8_pem_bytes,
-    extract_upstream_error_message, is_real_gemini_user_turn as is_real_user_turn,
-    read_bridge_launch, run_agent_turn_loop, scrub_json_value, scrub_single_line_error,
-    scrub_with_secrets, AdapterStep, AdapterToolCall, AdapterToolReply, BridgeToolset,
-    BuiltinOutput, BuiltinSchemaStyle, CallError, EventSink, FnEventSink, LocalBoxFuture, LoopOpts,
-    NoopEventSink, ProviderAdapter, SecretString, SseLineBuffer, StreamBlockEmitter, UsageTotals,
+    self, decode_pkcs8_pem_bytes, read_bridge_launch, scrub_single_line_error, BridgeToolset,
+    CallError, ContentBlock, EventSink, SecretString, SseLineBuffer, Step, StepOutcome,
+    StreamBlockEmitter, ToolResultBlock, Turn, UsageTotals,
 };
-#[cfg(test)]
-use crate::bridge_shared::{
-    compact_gemini_contents_for_budget, gemini_entry_first_text as entry_first_text,
-    is_gemini_compacted_summary_entry as is_compacted_summary_entry,
-    is_gemini_tool_steps_continue_entry as is_tool_steps_continue_entry,
-    is_gemini_tool_steps_summary_entry as is_tool_steps_summary_entry, summarize_gemini_prefix,
-    summarize_gemini_tool_steps, ReadFileOpts, MAX_SSE_LINE_BYTES,
-};
+use crate::runner::Access;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ring::{rand::SystemRandom, signature};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-use crate::bridge_extras::{
-    classify_reqwest_error, read_response_capped, zeroize_bytes, zeroize_string,
-};
-#[cfg(test)]
-use crate::bridge_extras::{
-    is_sensitive_env_key, strip_sensitive_env, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX,
-    COMPACT_SUMMARY_PREFIX,
-};
-use crate::runner::Access;
 
 pub const CREDENTIAL_ENV: &str = "GENMUBOT_GEMINI_CREDENTIAL";
 pub const LAUNCH_ENVELOPE_PREFIX: &str = "GENMUBOT_GEMINI_LAUNCH_V1\n";
@@ -52,55 +39,53 @@ const ALLOWED_TOKEN_URIS: &[&str] = &[
     "https://accounts.google.com/o/oauth2/token",
 ];
 const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-
-const MAX_ITERATIONS: usize = 40;
-const MAX_HISTORY_TURNS: usize = 80;
-const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
-const SUBAGENT_MAX_OUTPUT_TOKENS: u64 = 8_192;
-
-fn resolve_compaction_budget_tokens(model_context_window: u64) -> u64 {
-    bridge_shared::resolve_compaction_budget_tokens(model_context_window)
-}
-#[cfg(test)]
-const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) const SYNTHETIC_MODEL_BRIDGE: &str =
+    "(Acknowledged tool results; continuing with the user's update.)";
 
 pub use crate::bridge_extras::LaunchEnvelope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VendorKind {
+pub(crate) enum VendorKind {
     Google,
     Vertex,
 }
 
 impl VendorKind {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "google" => Ok(Self::Google),
             "vertex" => Ok(Self::Vertex),
             other => Err(format!("Unsupported Gemini vendor: {other}")),
         }
     }
+
+    pub(crate) fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Google => DEFAULT_GOOGLE_BASE_URL,
+            Self::Vertex => DEFAULT_VERTEX_BASE_URL,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-struct CliArgs {
-    model: String,
-    vendor: VendorKind,
-    base_url: String,
-    access: Access,
-    offline_commands: bool,
-    effort: Option<String>,
-    resume: Option<String>,
-    lease: Option<PathBuf>,
-    sessions_dir: PathBuf,
-    key_file: Option<PathBuf>,
+pub(crate) struct CliArgs {
+    pub(crate) model: String,
+    pub(crate) vendor: VendorKind,
+    pub(crate) base_url: String,
+    pub(crate) access: Access,
+    pub(crate) offline_commands: bool,
+    pub(crate) effort: Option<String>,
+    pub(crate) resume: Option<String>,
+    pub(crate) lease: Option<PathBuf>,
+    pub(crate) sessions_dir: PathBuf,
+    pub(crate) key_file: Option<PathBuf>,
 }
 
-/// Strips any leading `google/` or `models/` prefix cleanly.
+/// Strips any leading `google/`, `models/`, or `publishers/google/models/` prefix cleanly.
 pub fn normalize_model_id(model: &str) -> String {
     let mut current = model.trim();
     loop {
@@ -128,7 +113,7 @@ pub fn valid_model_id(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Maps a model’s supported effort to Gemini `generationConfig.thinkingConfig`.
+/// Maps a model's supported effort to Gemini `generationConfig.thinkingConfig`.
 /// Gemini 2.5 uses `thinkingBudget`; Gemini 3+ and newer models use `thinkingLevel`.
 pub fn thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
     let effort = effort?.trim().to_ascii_lowercase();
@@ -215,14 +200,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if !valid_model_id(&model) {
         return Err("Invalid Gemini model ID".into());
     }
-    let default_base = match vendor {
-        VendorKind::Google => DEFAULT_GOOGLE_BASE_URL,
-        VendorKind::Vertex => DEFAULT_VERTEX_BASE_URL,
-    };
     let base_url = base_url
         .map(|u| u.trim().trim_end_matches('/').to_owned())
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| default_base.to_owned());
+        .unwrap_or_else(|| vendor.default_base_url().to_owned());
     let sessions_dir =
         sessions_dir.unwrap_or_else(|| std::env::temp_dir().join(".genmubot-gemini-sessions"));
 
@@ -288,7 +269,7 @@ fn valid_gcp_project_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
 }
 
-/// Validates a Vertex AI location as a strict lowercase DNS label (`[a-z0-9][a-z0-9-]{0,61}[a-z0-9]` or single `[a-z0-9]`).
+/// Validates a Vertex AI location as a strict lowercase DNS label.
 fn valid_gcp_location(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -525,14 +506,18 @@ impl Drop for AuthMode {
     }
 }
 
-struct AuthState {
+pub(crate) struct AuthState {
     vendor: VendorKind,
     base_url: String,
     mode: AuthMode,
 }
 
 impl AuthState {
-    fn new(vendor: VendorKind, base_url: String, credential: String) -> Result<Self, String> {
+    pub(crate) fn new(
+        vendor: VendorKind,
+        base_url: String,
+        credential: String,
+    ) -> Result<Self, String> {
         let cred = SecretString(credential);
         let trimmed = cred.0.trim();
         if trimmed.is_empty() {
@@ -554,7 +539,7 @@ impl AuthState {
         })
     }
 
-    fn secrets_to_scrub(&self) -> Vec<String> {
+    pub(crate) fn secrets_to_scrub(&self) -> Vec<String> {
         let mut secrets = match &self.mode {
             AuthMode::ApiKey(key) if !key.is_empty() => vec![key.clone()],
             AuthMode::ServiceAccount {
@@ -588,7 +573,7 @@ impl AuthState {
         secrets
     }
 
-    fn stream_endpoint(&self, model: &str) -> Result<String, String> {
+    pub(crate) fn stream_endpoint(&self, model: &str) -> Result<String, String> {
         let model = normalize_model_id(model);
         if !valid_model_id(&model) {
             return Err("Invalid Gemini model ID".into());
@@ -608,7 +593,7 @@ impl AuthState {
         })
     }
 
-    async fn auth_header(
+    pub(crate) async fn auth_header(
         &mut self,
         client: &reqwest::Client,
     ) -> Result<(&'static str, String), (u16, String)> {
@@ -668,7 +653,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
     };
     let mut out = Map::new();
 
-    // Handle JSON Schema `type` (string or union array like ["string", "null"]).
     let mut nullable = obj
         .get("nullable")
         .and_then(Value::as_bool)
@@ -706,7 +690,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         }
     }
 
-    // Handle `const` by converting string constants to single-element `enum`.
     if let Some(const_val) = obj.get("const").and_then(Value::as_str) {
         if resolved_type.is_none() {
             resolved_type = Some("string".into());
@@ -734,7 +717,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         out.insert("nullable".into(), json!(true));
     }
 
-    // Gemini only allows string enum values on string schemas.
     if !out.contains_key("enum") {
         if let Some(values) = obj.get("enum").and_then(Value::as_array) {
             let strings: Vec<Value> = values
@@ -752,7 +734,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         }
     }
 
-    // Numeric bounds
     for key in ["minimum", "maximum"] {
         if let Some(num) = obj.get(key).filter(|v| v.is_number()) {
             if matches!(resolved_type.as_deref(), Some("number" | "integer")) {
@@ -761,7 +742,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         }
     }
 
-    // Array bounds & items
     if let Some(items) = obj.get("items") {
         if resolved_type.is_none() {
             resolved_type = Some("array".into());
@@ -786,7 +766,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         }
     }
 
-    // Object properties & required
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         if resolved_type.is_none() {
             resolved_type = Some("object".into());
@@ -811,7 +790,6 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
         }
     }
 
-    // anyOf support (sanitized recursively, skipping empty/null-only branches)
     if resolved_type.is_none() {
         if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
             let clean_branches: Vec<Value> = branches
@@ -841,39 +819,10 @@ fn sanitize_schema_inner(schema: &Value, depth: usize) -> Value {
     Value::Object(out)
 }
 
-#[cfg(test)]
-fn builtin_tool_declarations(access: Access, offline_commands: bool) -> Vec<Value> {
-    builtin_tool_declarations_with_options(access, offline_commands, 0)
-}
-
-#[cfg(test)]
-fn builtin_tool_declarations_with_options(
-    access: Access,
-    offline_commands: bool,
-    subagent_depth: u8,
-) -> Vec<Value> {
-    BridgeToolset::builtin_defs(
-        access,
-        offline_commands,
-        false,
-        subagent_depth,
-        BuiltinSchemaStyle::Gemini,
-    )
-    .into_iter()
-    .map(|t| {
-        json!({
-            "name": t.name,
-            "description": t.description,
-            "parameters": t.parameters,
-        })
-    })
-    .collect()
-}
-
-fn gemini_declarations(toolset: &BridgeToolset) -> Vec<Value> {
+pub(crate) fn gemini_declarations(toolset: &BridgeToolset) -> Vec<Value> {
     toolset
-        .active_tools()
-        .into_iter()
+        .tools
+        .iter()
         .map(|t| {
             if t.mcp_name.is_none() {
                 return json!({
@@ -904,7 +853,6 @@ fn gemini_declarations(toolset: &BridgeToolset) -> Vec<Value> {
 }
 
 /// Resolves a tool path strictly within `root` when `access != Access::Full`.
-/// Prevents escaping `root` via `..`, absolute paths, Windows drive/UNC prefixes, `\`, or symlinks.
 pub fn resolve_tool_path(
     root: &Path,
     raw: &str,
@@ -914,335 +862,9 @@ pub fn resolve_tool_path(
     bridge_shared::resolve_tool_path(root, raw, access, allow_missing_leaf)
 }
 
-fn format_gemini_builtin_output(out: BuiltinOutput, secrets: &[String]) -> Value {
-    use crate::bridge_extras::CommandReply;
-    match out {
-        BuiltinOutput::ReadFile(outcome) => json!({
-            "path": outcome.raw_path,
-            "total_lines": outcome.total_lines,
-            "content": outcome.content,
-        }),
-        BuiltinOutput::ListFiles { entries, truncated } => json!({
-            "entries": entries,
-            "truncated": truncated,
-        }),
-        BuiltinOutput::Grep { matches, truncated } => {
-            let matches: Vec<Value> = matches
-                .into_iter()
-                .map(|m| json!({ "file": m.file, "line": m.line, "text": m.text }))
-                .collect();
-            json!({
-                "matches": matches,
-                "truncated": truncated,
-            })
-        }
-        BuiltinOutput::Web(content) => json!({ "content": content }),
-        BuiltinOutput::WriteFile { path, bytes } => json!({
-            "path": path,
-            "bytes_written": bytes,
-        }),
-        BuiltinOutput::EditFile { path, replacements } => json!({
-            "path": path,
-            "replacements": replacements,
-        }),
-        BuiltinOutput::ActivateTools(activated) => json!({
-            "activated": activated,
-        }),
-        BuiltinOutput::Command(CommandReply::State(info)) => info,
-        BuiltinOutput::Command(CommandReply::Finished(output)) => {
-            let stdout_raw = scrub_multiline(&String::from_utf8_lossy(&output.stdout), secrets);
-            let stderr_raw = scrub_multiline(&String::from_utf8_lossy(&output.stderr), secrets);
-            let stdout =
-                crate::bridge_extras::compact_tool_output(&stdout_raw, MAX_TOOL_OUTPUT_BYTES);
-            let stderr =
-                crate::bridge_extras::compact_tool_output(&stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2);
-            json!({
-                "exit_code": output.exit_code,
-                "truncated": output.truncated
-                    || stdout_raw.len() > MAX_TOOL_OUTPUT_BYTES
-                    || stderr_raw.len() > MAX_TOOL_OUTPUT_BYTES / 2,
-                "stdout": stdout,
-                "stderr": stderr,
-            })
-        }
-    }
-}
-
-#[cfg(test)]
-fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
-    read_versioned(root, args, access, &Default::default())
-}
-
-#[cfg(test)]
-fn read_versioned(
-    root: &Path,
-    args: &Value,
-    access: Access,
-    files: &crate::bridge_extras::FileVersions,
-) -> Result<Value, String> {
-    let outcome = bridge_shared::read_file_sync(
-        root,
-        access,
-        args,
-        files,
-        ReadFileOpts {
-            max_file_bytes: MAX_READ_FILE_BYTES as usize,
-            max_scan_bytes: MAX_READ_FILE_BYTES as usize,
-            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
-            always_numbered: true,
-            strict_plain_cap: true,
-            scan_limit_label: "...[truncated at 4 MiB]",
-        },
-    )?;
-    Ok(format_gemini_builtin_output(
-        BuiltinOutput::ReadFile(outcome),
-        &[],
-    ))
-}
-
-#[cfg(test)]
-fn tool_write_file(
-    root: &Path,
-    args: &Value,
-    access: Access,
-    files: &crate::bridge_extras::FileVersions,
-) -> Result<Value, String> {
-    let (path, bytes) = bridge_shared::write_file_sync(root, access, args, files)?;
-    Ok(format_gemini_builtin_output(
-        BuiltinOutput::WriteFile { path, bytes },
-        &[],
-    ))
-}
-
-#[cfg(test)]
-async fn tool_run_command(
-    root: &Path,
-    args: &Value,
-    access: Access,
-    offline_commands: bool,
-) -> Result<Value, String> {
-    execute_builtin_tool(root, "run_command", args, access, offline_commands).await
-}
-
-#[cfg(test)]
-async fn execute_builtin_tool(
-    workspace_root: &Path,
-    name: &str,
-    args: &Value,
-    access: Access,
-    offline_commands: bool,
-) -> Result<Value, String> {
-    let toolset = BridgeToolset::init(
-        workspace_root.to_path_buf(),
-        access,
-        offline_commands,
-        false,
-        0,
-        BuiltinSchemaStyle::Gemini,
-        None,
-        None,
-        None,
-    )
-    .await;
-    toolset
-        .run_builtin(name, args, BuiltinSchemaStyle::Gemini)
-        .await
-        .map(|out| format_gemini_builtin_output(out, &[]))
-}
-
-#[derive(Debug, Clone)]
-struct FunctionCall {
-    id: String,
-    name: String,
-    args: Value,
-}
-
-#[derive(Default)]
-struct SseAssembler {
-    lines: SseLineBuffer,
-    emitter: StreamBlockEmitter,
-    thinking_text: String,
-    answer_text: String,
-    model_parts: Vec<Value>,
-    function_calls: Vec<FunctionCall>,
-    last_usage: Option<Value>,
-    stream_error: Option<String>,
-    block_reason: Option<String>,
-    finish_reason: Option<String>,
-    msg_id: String,
-    done_marker: bool,
-}
-
-impl SseAssembler {
-    fn new(msg_id: String) -> Self {
-        Self {
-            emitter: StreamBlockEmitter::with_message_id(msg_id.clone()),
-            msg_id,
-            ..Default::default()
-        }
-    }
-
-    fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
-        let mut lines = std::mem::take(&mut self.lines);
-        let res = lines.feed_bytes(chunk, "SSE event line exceeded 4 MiB limit", |line| {
-            self.process_line(line, out);
-            Ok(())
-        });
-        self.lines = lines;
-        res
-    }
-
-    fn finish_stream(&mut self, out: &mut Vec<Value>) {
-        let mut lines = std::mem::take(&mut self.lines);
-        let _ = lines.flush_remaining(|line| {
-            self.process_line(line, out);
-            Ok(())
-        });
-        self.lines = lines;
-        self.emitter.push_finish(out);
-    }
-
-    fn emit_delta(&mut self, kind: &'static str, text: &str, out: &mut Vec<Value>) {
-        self.emitter.push_delta(kind, text, true, out);
-    }
-
-    fn process_line(&mut self, text: &str, out: &mut Vec<Value>) {
-        let Some(payload) = text.strip_prefix("data:") else {
-            return;
-        };
-        let payload = payload.trim();
-        if payload == "[DONE]" {
-            self.done_marker = true;
-            return;
-        }
-        if payload.is_empty() {
-            return;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
-            return;
-        };
-        self.process_chunk(&chunk, out);
-    }
-
-    fn process_chunk(&mut self, chunk: &Value, out: &mut Vec<Value>) {
-        if let Some(err_obj) = chunk.get("error").filter(|v| v.is_object()) {
-            // Known limit: an in-stream 5xx is not replayed like a dropped stream. Its status
-            // still lets the turn fail over to a backup.
-            let code = err_obj["code"].as_i64();
-            let msg = if invalid_api_key(err_obj) {
-                "invalid_api_key"
-            } else {
-                err_obj["message"]
-                    .as_str()
-                    .or_else(|| err_obj["status"].as_str())
-                    .unwrap_or("Upstream stream error")
-            };
-            self.stream_error = Some(match code {
-                Some(c) => format!("API Error: {c} {msg}"),
-                None => format!("API Error: 502 {msg}"),
-            });
-        }
-        if let Some(reason) = chunk
-            .pointer("/promptFeedback/blockReason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && *s != "BLOCK_REASON_UNSPECIFIED")
-        {
-            self.block_reason = Some(reason.to_owned());
-        }
-        if let Some(reason) = chunk
-            .pointer("/candidates/0/finishReason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.finish_reason = Some(reason.to_owned());
-        }
-        if chunk["usageMetadata"].is_object() {
-            self.last_usage = Some(chunk["usageMetadata"].clone());
-        }
-        let Some(parts) = chunk
-            .pointer("/candidates/0/content/parts")
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        for part in parts {
-            let sig = ["thoughtSignature", "thought_signature"]
-                .into_iter()
-                .find(|key| part.get(*key).is_some());
-
-            if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
-                let name = fc
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if name.is_empty() {
-                    continue;
-                }
-                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                let id = format!("{}-call-{}", self.msg_id, self.function_calls.len() + 1);
-                self.function_calls.push(FunctionCall { id, name, args });
-                // Preserve exact part verbatim (including thoughtSignature / thought_signature!).
-                self.model_parts.push(part.clone());
-                continue;
-            }
-
-            let is_thought = part["thought"] == true;
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if is_thought {
-                    self.thinking_text.push_str(text);
-                    self.emit_delta("thinking", text, out);
-                } else {
-                    self.answer_text.push_str(text);
-                    self.emit_delta("text", text, out);
-                }
-                // A signature closes a part. Append in place so a long stream never
-                // copies its entire accumulated answer for each incoming delta.
-                if let Some(last) = self.model_parts.last_mut().filter(|last| {
-                    last.get("functionCall").is_none()
-                        && (last["thought"] == true) == is_thought
-                        && last.get("thoughtSignature").is_none()
-                        && last.get("thought_signature").is_none()
-                }) {
-                    if let Some(Value::String(existing)) = last.get_mut("text") {
-                        existing.push_str(text);
-                        if let Some(key) = sig {
-                            last[key] = part[key].clone();
-                        }
-                        continue;
-                    }
-                }
-                self.model_parts.push(part.clone());
-            } else if sig.is_some() {
-                // Standalone thoughtSignature part: preserve verbatim in model history!
-                self.model_parts.push(part.clone());
-            }
-        }
-    }
-}
-
-fn emit_json(value: &Value) -> std::io::Result<()> {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{value}")?;
-    out.flush()
-}
-
-fn scrub_multiline(text: &str, secrets: &[String]) -> String {
-    scrub_with_secrets(text, "", secrets)
-}
-
-fn scrub_error(text: &str, secrets: &[String]) -> String {
-    scrub_single_line_error(text, secrets, 300)
-}
-
-fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
-    extract_upstream_error_message(body, "", secrets, 300, true, None)
-}
-
-const SYNTHETIC_MODEL_BRIDGE: &str =
-    "(Acknowledged tool results; continuing with the user's update.)";
-
-fn normalize_alternating_contents(contents: &[Value]) -> Vec<Value> {
+/// Ensures adjacent `user` entries (e.g. after checkpoint follow-up or resume) are separated by a
+/// synthetic model bridge so Gemini's strict alternating-role requirement is always satisfied.
+pub(crate) fn normalize_alternating_contents(contents: &[Value]) -> Vec<Value> {
     let mut normalized = Vec::with_capacity(contents.len());
     for entry in contents {
         if normalized
@@ -1260,76 +882,267 @@ fn normalize_alternating_contents(contents: &[Value]) -> Vec<Value> {
     normalized
 }
 
-fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
-    let contents: Vec<Value> = crate::bridge_extras::read_session(dir, id)?;
+/// Renders unified `Turn`/`Step` history into Gemini `contents`, preserving `thoughtSignature`
+/// verbatim on thinking, text, standalone signature, and `functionCall` parts.
+pub(crate) fn build_gemini_contents(
+    turns: &[Turn],
+    active_attachments: &[InlineAttachment],
+) -> Vec<Value> {
+    let mut contents = Vec::new();
+    for turn in turns {
+        let mut user_parts = Vec::new();
+        if !turn.user.is_empty() {
+            user_parts.push(json!({"text": turn.user}));
+        }
+        if turn.has_inline_attachments && !active_attachments.is_empty() {
+            user_parts.extend(crate::bridge_extras::gemini_attachment_parts(
+                active_attachments,
+            ));
+        } else {
+            for path in &turn.attachments {
+                user_parts.push(json!({"text": format!("[Attachment: {path}]")}));
+            }
+        }
+        if user_parts.is_empty() {
+            user_parts.push(json!({"text": ""}));
+        }
+        contents.push(json!({"role": "user", "parts": user_parts}));
+
+        for step in &turn.steps {
+            let mut model_parts = Vec::new();
+            for block in &step.assistant {
+                match block {
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => {
+                        if !thinking.is_empty() {
+                            let mut part = json!({"thought": true, "text": thinking});
+                            if let Some(sig) = signature {
+                                part["thoughtSignature"] = json!(sig);
+                            }
+                            model_parts.push(part);
+                        } else if let Some(sig) = signature {
+                            model_parts.push(json!({"thoughtSignature": sig}));
+                        }
+                    }
+                    ContentBlock::RedactedThinking { .. } => {}
+                    ContentBlock::Text {
+                        text,
+                        thought_signature,
+                    } => {
+                        if !text.is_empty() || thought_signature.is_some() {
+                            let mut part = json!({"text": text});
+                            if let Some(sig) = thought_signature {
+                                part["thoughtSignature"] = json!(sig);
+                            }
+                            model_parts.push(part);
+                        }
+                    }
+                    ContentBlock::ToolUse {
+                        name,
+                        input,
+                        thought_signature,
+                        ..
+                    } => {
+                        let mut part = json!({
+                            "functionCall": {
+                                "name": name,
+                                "args": input,
+                            }
+                        });
+                        if let Some(sig) = thought_signature {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        model_parts.push(part);
+                    }
+                }
+            }
+            if !model_parts.is_empty() {
+                contents.push(json!({"role": "model", "parts": model_parts}));
+            }
+            if !step.tool_results.is_empty() {
+                let fr_parts: Vec<Value> = step
+                    .tool_results
+                    .iter()
+                    .map(|r| {
+                        let name = step
+                            .assistant
+                            .iter()
+                            .find_map(|b| match b {
+                                ContentBlock::ToolUse { id, name, .. } if id == &r.tool_use_id => {
+                                    Some(name.as_str())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or("tool");
+                        let response = if r.is_error {
+                            json!({"error": r.content})
+                        } else {
+                            // Always text: parsing a JSON file's contents would lose its
+                            // formatting, key order and large numbers.
+                            json!({"result": r.content})
+                        };
+                        json!({
+                            "functionResponse": {
+                                "name": name,
+                                "response": response,
+                            }
+                        })
+                    })
+                    .collect();
+                contents.push(json!({"role": "user", "parts": fr_parts}));
+            }
+        }
+    }
+    normalize_alternating_contents(&contents)
+}
+
+/// Converts a legacy raw Gemini `contents` JSON array saved by older builds into unified `Turn`s.
+pub(crate) fn legacy_contents_to_turns(contents: &[Value]) -> Result<Vec<Turn>, String> {
     if contents.is_empty()
-        || contents.iter().any(|turn| {
-            !matches!(turn["role"].as_str(), Some("user" | "model"))
-                || !turn["parts"]
+        || contents.iter().any(|entry| {
+            !matches!(entry["role"].as_str(), Some("user" | "model"))
+                || !entry["parts"]
                     .as_array()
                     .is_some_and(|parts| !parts.is_empty())
         })
     {
-        return Err(crate::bridge_extras::NO_HISTORY.into());
+        return Err(NO_HISTORY.into());
     }
-    Ok(normalize_alternating_contents(&contents))
-}
-
-fn strip_inline_data_for_persistence(contents: &mut [Value]) {
-    for turn in contents.iter_mut() {
-        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in parts.iter_mut() {
-            let mime = part
-                .get("inlineData")
-                .or_else(|| part.get("inline_data"))
-                .and_then(|inline| {
-                    inline
-                        .get("mimeType")
-                        .or_else(|| inline.get("mime_type"))
-                        .and_then(Value::as_str)
-                        .or(Some("application/octet-stream"))
-                })
-                .map(str::to_owned);
-            if let Some(mime) = mime {
-                *part = json!({"text": format!("[attached file: {mime}]")});
+    let normalized = normalize_alternating_contents(contents);
+    let mut turns: Vec<Turn> = Vec::new();
+    for entry in &normalized {
+        let role = entry["role"].as_str().unwrap_or_default();
+        let parts = entry["parts"].as_array().ok_or(NO_HISTORY)?;
+        if role == "user" {
+            let has_fr = parts.iter().any(|p| p.get("functionResponse").is_some());
+            if has_fr {
+                let Some(step) = turns.last_mut().and_then(|t| t.steps.last_mut()) else {
+                    return Err(NO_HISTORY.into());
+                };
+                let tool_ids: Vec<(String, String)> = step
+                    .assistant
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, name, .. } => Some((id.clone(), name.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                for (ord, fr) in parts
+                    .iter()
+                    .filter_map(|p| p.get("functionResponse"))
+                    .enumerate()
+                {
+                    let name = fr["name"].as_str().unwrap_or("tool");
+                    let tool_use_id = tool_ids
+                        .get(ord)
+                        .map(|(id, _)| id.clone())
+                        .or_else(|| {
+                            tool_ids
+                                .iter()
+                                .find(|(_, n)| n == name)
+                                .map(|(id, _)| id.clone())
+                        })
+                        .unwrap_or_else(|| format!("legacy-fr-{ord}"));
+                    let resp = &fr["response"];
+                    let (content, is_error) = if let Some(err) = resp.get("error") {
+                        let msg = err
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| err.to_string());
+                        (msg, true)
+                    } else if let Some(text) = resp.get("result").and_then(Value::as_str) {
+                        (text.to_owned(), false)
+                    } else {
+                        (resp.to_string(), false)
+                    };
+                    step.tool_results.push(ToolResultBlock {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    });
+                }
+            } else {
+                let mut texts = Vec::new();
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        texts.push(t.to_owned());
+                    } else if let Some(inline) =
+                        part.get("inlineData").or_else(|| part.get("inline_data"))
+                    {
+                        let mime = inline
+                            .get("mimeType")
+                            .or_else(|| inline.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream");
+                        texts.push(format!("[attached file: {mime}]"));
+                    }
+                }
+                turns.push(Turn {
+                    user: texts.join("\n"),
+                    attachments: Vec::new(),
+                    steps: Vec::new(),
+                    has_inline_attachments: false,
+                });
             }
+        } else if role == "model" {
+            let turn_idx = turns.len();
+            let Some(turn) = turns.last_mut() else {
+                return Err(NO_HISTORY.into());
+            };
+            let step_idx = turn.steps.len() + 1;
+            let mut blocks = Vec::new();
+            for (p_idx, part) in parts.iter().enumerate() {
+                let sig = part
+                    .get("thoughtSignature")
+                    .or_else(|| part.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
+                    let name = fc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let input = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                    blocks.push(ContentBlock::ToolUse {
+                        id: format!("legacy-{turn_idx}-{step_idx}-{p_idx}"),
+                        name,
+                        input,
+                        thought_signature: sig,
+                    });
+                } else if part["thought"] == true {
+                    let thinking = part["text"].as_str().unwrap_or_default().to_owned();
+                    blocks.push(ContentBlock::Thinking {
+                        thinking,
+                        signature: sig,
+                    });
+                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    blocks.push(ContentBlock::Text {
+                        text: text.to_owned(),
+                        thought_signature: sig,
+                    });
+                } else if let Some(sig) = sig {
+                    blocks.push(ContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: Some(sig),
+                    });
+                }
+            }
+            turn.steps.push(Step {
+                assistant: blocks,
+                tool_results: Vec::new(),
+            });
         }
     }
+    Ok(turns)
 }
 
-fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
-    let (user, _, loaded) = crate::bridge_extras::prepare_attachments(workspace_root, prompt);
-    let mut parts = vec![json!({"text": user})];
-    parts.extend(crate::bridge_extras::gemini_attachment_parts(&loaded));
-    json!({
-        "role": "user",
-        "parts": parts,
-    })
-}
-
-fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
-    use std::borrow::Cow;
-    let mut history = Cow::Borrowed(contents);
-    // Count user turns, not entries: every tool step adds two entries.
-    let turns = contents.iter().filter(|e| is_real_user_turn(e)).count();
-    if turns > MAX_HISTORY_TURNS {
-        bridge_shared::fold_saved_gemini_contents(history.to_mut(), MAX_HISTORY_TURNS / 2);
-    }
-    if history.iter().any(|turn| {
-        turn["parts"].as_array().is_some_and(|parts| {
-            parts
-                .iter()
-                .any(|p| p.get("inlineData").is_some() || p.get("inline_data").is_some())
-        })
-    }) {
-        strip_inline_data_for_persistence(history.to_mut());
-    }
-    crate::bridge_extras::persist_session(dir, session_id, &history)
-}
-
-fn build_request_body(
+pub(crate) fn build_request_body(
     base_system: &str,
     contents: &[Value],
     declarations: &[Value],
@@ -1364,7 +1177,7 @@ fn build_request_body(
     body
 }
 
-fn resolve_effective_gemini_effort(
+pub(crate) fn resolve_effective_gemini_effort(
     model: &str,
     configured: Option<&str>,
     active_prompt: &str,
@@ -1390,7 +1203,7 @@ fn resolve_effective_gemini_effort(
     }
 }
 
-fn subagent_scout_model_gemini(
+pub(crate) fn subagent_scout_model_gemini(
     vendor: VendorKind,
     base_url: &str,
     parent_model: &str,
@@ -1415,19 +1228,7 @@ fn subagent_scout_model_gemini(
     candidate.filter(|c| !c.eq_ignore_ascii_case(&clean))
 }
 
-fn should_fallback_gemini_subagent(err: &str, usage: &UsageTotals) -> bool {
-    if *usage != UsageTotals::default() {
-        return false;
-    }
-    let lower = err.to_ascii_lowercase();
-    lower.contains("404")
-        || lower.contains("400")
-        || lower.contains("not_found")
-        || lower.contains("not found")
-        || lower.contains("model")
-}
-
-fn rejected_thinking(body: &str) -> bool {
+pub(crate) fn rejected_thinking(body: &str) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(body) else {
         return false;
     };
@@ -1451,800 +1252,431 @@ fn rejected_thinking(body: &str) -> bool {
     .any(|field| message.contains(field))
 }
 
-async fn run_spawn_subagent(
-    parent_cli: &CliArgs,
-    workspace_root: &Path,
-    auth: Arc<tokio::sync::Mutex<AuthState>>,
-    client: Arc<reqwest::Client>,
-    tasks: Vec<crate::bridge_extras::SubagentTask>,
-) -> (Result<Value, String>, UsageTotals) {
-    let scout_model =
-        subagent_scout_model_gemini(parent_cli.vendor, &parent_cli.base_url, &parent_cli.model);
-    let fallback_cli = CliArgs {
-        model: parent_cli.model.clone(),
-        vendor: parent_cli.vendor,
-        base_url: parent_cli.base_url.clone(),
-        access: Access::ReadOnly,
-        offline_commands: parent_cli.offline_commands,
-        effort: Some("low".into()),
-        resume: None,
-        lease: None,
-        sessions_dir: parent_cli.sessions_dir.clone(),
-        key_file: None,
-    };
-    let primary_cli = match &scout_model {
-        Some(fast) => {
-            let mut cli = fallback_cli.clone();
-            cli.model = fast.clone();
-            cli
-        }
-        None => fallback_cli.clone(),
-    };
-    let has_scout = scout_model.is_some();
-    let secrets = auth.lock().await.secrets_to_scrub();
-    let (report, all_failed, rolled_usage) = bridge_shared::fan_out_subagents(
-        tasks,
-        |prompt, usage_acc| {
-            let primary_clone = primary_cli.clone();
-            let fallback_clone = fallback_cli.clone();
-            let ws = workspace_root.to_path_buf();
-            let auth_clone = auth.clone();
-            let client_clone = client.clone();
-            async move {
-                let mut noop = NoopEventSink;
-                let first = run_bridge_inner(
-                    primary_clone,
-                    prompt.clone(),
-                    ws.clone(),
-                    auth_clone.clone(),
-                    client_clone.clone(),
-                    None,
-                    &mut noop,
-                    1,
-                    crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
-                    false,
-                    Some(usage_acc.clone()),
-                )
-                .await;
-                match first {
-                    Err(err) if has_scout => {
-                        let used = *usage_acc.lock().unwrap();
-                        if should_fallback_gemini_subagent(&err, &used) {
-                            let mut noop_retry = NoopEventSink;
-                            return run_bridge_inner(
-                                fallback_clone,
-                                prompt,
-                                ws,
-                                auth_clone,
-                                client_clone,
-                                None,
-                                &mut noop_retry,
-                                1,
-                                crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
-                                false,
-                                Some(usage_acc),
-                            )
-                            .await;
-                        }
-                        Err(err)
-                    }
-                    other => other,
-                }
-            }
-        },
-        |total: &mut UsageTotals, sub| total.add_from(&sub),
-        |text| scrub_multiline(text, &secrets),
-    )
-    .await;
-    if all_failed {
-        (Err(report), rolled_usage)
-    } else {
-        (Ok(json!({ "report": report })), rolled_usage)
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GeminiCompat {
+    pub(crate) thinking: bool,
+}
+
+impl Default for GeminiCompat {
+    fn default() -> Self {
+        Self { thinking: true }
     }
 }
 
-struct GeminiHistoryStep {
-    model_parts: Vec<Value>,
-    thinking_empty: bool,
-    block_reason: Option<String>,
-    finish_reason: Option<String>,
+#[derive(Default)]
+pub(crate) struct SseAssembler {
+    lines: SseLineBuffer,
+    emitter: StreamBlockEmitter,
+    pub(crate) thinking_text: String,
+    pub(crate) answer_text: String,
+    pub(crate) blocks: Vec<ContentBlock>,
+    pub(crate) malformed_tools: std::collections::BTreeMap<String, String>,
+    call_count: usize,
+    pub(crate) last_usage: Option<Value>,
+    pub(crate) stream_error: Option<(bool, String)>,
+    pub(crate) block_reason: Option<String>,
+    pub(crate) finish_reason: Option<String>,
+    msg_id: String,
+    pub(crate) done_marker: bool,
 }
 
-struct GeminiAdapter {
-    cli: CliArgs,
-    auth: Arc<tokio::sync::Mutex<AuthState>>,
-    secrets: Vec<String>,
-    client: Arc<reqwest::Client>,
-    toolset: BridgeToolset,
-    base_system: String,
-    declarations: Vec<Value>,
-    tools_revision: usize,
-    declaration_bytes: usize,
-    subagent_depth: u8,
-    contents: Vec<Value>,
-    effort: Option<String>,
-}
-
-impl GeminiAdapter {
-    fn sync_active_declarations(&mut self) {
-        let rev = self.toolset.active_group_revision();
-        if rev != self.tools_revision {
-            self.tools_revision = rev;
-            self.declarations = gemini_declarations(&self.toolset);
-            self.declaration_bytes = self
-                .base_system
-                .len()
-                .saturating_add(crate::bridge_extras::json_entries_bytes(&self.declarations));
+impl SseAssembler {
+    pub(crate) fn new(msg_id: String) -> Self {
+        Self {
+            emitter: StreamBlockEmitter::with_message_id(msg_id.clone()),
+            msg_id,
+            ..Default::default()
         }
     }
 
-    fn format_outcome(
-        &self,
-        call_name: &str,
-        mut outcome: Result<Value, String>,
-        secrets: &[String],
-        is_subagent: bool,
-    ) -> AdapterToolReply<Value> {
-        let (is_error, response_obj, display_content) = match &mut outcome {
-            Ok(val) => {
-                scrub_json_value(val, secrets);
-                let serialized = val.to_string();
-                let display =
-                    crate::bridge_extras::compact_tool_output(&serialized, MAX_TOOL_OUTPUT_BYTES);
-                let obj = if serialized.len() > MAX_TOOL_OUTPUT_BYTES {
-                    json!({
-                        "result": display,
-                        "truncated": true,
-                    })
-                } else if val.is_object() {
-                    val.take()
-                } else {
-                    json!({"result": val.take()})
-                };
-                (false, obj, display)
-            }
-            Err(err) => {
-                let clean = if is_subagent {
-                    crate::bridge_extras::compact_tool_output(
-                        &scrub_multiline(err, secrets),
-                        MAX_TOOL_OUTPUT_BYTES,
-                    )
-                } else {
-                    scrub_error(err, secrets)
-                };
-                (true, json!({"error": clean}), clean)
-            }
+    pub(crate) fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.feed_bytes(chunk, "SSE event line exceeded 4 MiB limit", |line| {
+            self.process_line(line, out);
+            Ok(())
+        });
+        self.lines = lines;
+        res
+    }
+
+    pub(crate) fn finish_stream(&mut self, out: &mut Vec<Value>) {
+        let mut lines = std::mem::take(&mut self.lines);
+        let _ = lines.flush_remaining(|line| {
+            self.process_line(line, out);
+            Ok(())
+        });
+        self.lines = lines;
+        self.emitter.push_finish(out);
+    }
+
+    fn emit_delta(&mut self, kind: &'static str, text: &str, out: &mut Vec<Value>) {
+        self.emitter.push_delta(kind, text, true, out);
+    }
+
+    fn process_line(&mut self, text: &str, out: &mut Vec<Value>) {
+        let Some(payload) = text.strip_prefix("data:") else {
+            return;
         };
-        AdapterToolReply {
-            display_content,
-            is_error,
-            record: json!({
-                "functionResponse": {
-                    "name": call_name,
-                    "response": response_obj,
-                }
-            }),
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            self.done_marker = true;
+            return;
         }
-    }
-}
-
-impl ProviderAdapter for GeminiAdapter {
-    type HistoryStep = GeminiHistoryStep;
-    type ToolRecord = Value;
-    type BatchReadOutput = Result<Value, String>;
-
-    fn compact_for_budget(&mut self, budget_tokens: u64) {
-        self.sync_active_declarations();
-        let effective_budget = resolve_compaction_budget_tokens(budget_tokens);
-        compact_gemini_contents_inner(
-            &mut self.contents,
-            effective_budget,
-            self.declaration_bytes,
-            false,
-        );
+        if payload.is_empty() {
+            return;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        self.process_chunk(&chunk, out);
     }
 
-    fn compact_emergency(&mut self) -> bool {
-        compact_gemini_contents_emergency(&mut self.contents)
-    }
+    pub(crate) fn process_chunk(&mut self, chunk: &Value, out: &mut Vec<Value>) {
+        if let Some(err_obj) = chunk.get("error").filter(|v| v.is_object()) {
+            let code = err_obj["code"].as_i64();
+            let status_str = err_obj["status"].as_str().unwrap_or_default();
+            let is_invalid_key = invalid_api_key(err_obj);
+            let msg = if is_invalid_key {
+                "invalid_api_key"
+            } else {
+                err_obj["message"]
+                    .as_str()
+                    .or_else(|| err_obj["status"].as_str())
+                    .unwrap_or("Upstream stream error")
+            };
+            let formatted = match code {
+                Some(c) => format!("API Error: {c} {msg}"),
+                None => format!("API Error: 502 {msg}"),
+            };
+            // Replay transient in-stream 5xx / overload errors once, matching Anthropic/OpenAI.
+            let transient = !is_invalid_key
+                && (code.is_some_and(|c| c >= 500)
+                    || matches!(status_str, "UNAVAILABLE" | "INTERNAL"));
+            self.stream_error = Some((transient, formatted));
+        }
+        if let Some(reason) = chunk
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "BLOCK_REASON_UNSPECIFIED")
+        {
+            self.block_reason = Some(reason.to_owned());
+        }
+        if let Some(reason) = chunk
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        if chunk["usageMetadata"].is_object() {
+            self.last_usage = Some(chunk["usageMetadata"].clone());
+        }
+        let Some(parts) = chunk
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for part in parts {
+            let sig = part
+                .get("thoughtSignature")
+                .or_else(|| part.get("thought_signature"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
 
-    fn call_model<'a>(
-        &'a mut self,
-        iteration: usize,
-        suppress_stream: bool,
-        model_call: &'a mut ModelCall,
-        sink: &'a mut dyn EventSink,
-    ) -> bridge_shared::ModelStepFuture<'a, Self::HistoryStep> {
-        let msg_id = format!("gemini-{}", iteration + 1);
-        Box::pin(async move {
-            self.sync_active_declarations();
-            let max_out = (self.subagent_depth > 0).then_some(SUBAGENT_MAX_OUTPUT_TOKENS);
-            let assembler = loop {
-                let (endpoint, auth_res) = {
-                    let mut guard = self.auth.lock().await;
-                    let ep = guard
-                        .stream_endpoint(&self.cli.model)
-                        .map_err(CallError::Other)?;
-                    let hdr = guard.auth_header(&self.client).await;
-                    self.secrets = guard.secrets_to_scrub();
-                    (ep, hdr)
+            if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
+                let name = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if name.is_empty() {
+                    continue;
+                }
+                self.call_count += 1;
+                let id = format!("{}-call-{}", self.msg_id, self.call_count);
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let input = if args.is_object() {
+                    args
+                } else {
+                    self.malformed_tools.insert(
+                        id.clone(),
+                        format!("Arguments for tool '{name}' must be a JSON object"),
+                    );
+                    json!({})
                 };
-                let (hdr_name, hdr_val) = match auth_res {
-                    Ok(pair) => pair,
-                    Err((status, msg)) => {
-                        return Err(CallError::Other(format!(
-                            "API Error: {status} {}",
-                            scrub_error(&msg, &self.secrets)
-                        )));
-                    }
-                };
+                self.blocks.push(ContentBlock::ToolUse {
+                    id,
+                    name,
+                    input,
+                    thought_signature: sig,
+                });
+                continue;
+            }
 
-                let body = build_request_body(
-                    &self.base_system,
-                    &self.contents,
-                    &self.declarations,
-                    &self.cli.model,
-                    self.effort.as_deref(),
-                    max_out,
-                );
-                model_call.requests += 1;
-                let sent = self
-                    .client
-                    .post(&endpoint)
-                    .header(hdr_name, hdr_val)
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .json(&body)
-                    .send()
-                    .await;
-                let mut resp = match sent {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        // A connection that never opened sent nothing. A timeout waited enough.
-                        if err.is_connect()
-                            && !err.is_timeout()
-                            && model_call.retry_rate_limit(None, "").await
-                        {
+            let is_thought = part["thought"] == true;
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if is_thought {
+                    self.thinking_text.push_str(text);
+                    self.emit_delta("thinking", text, out);
+                    if let Some(ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    }) = self.blocks.last_mut()
+                    {
+                        if signature.is_none() && !thinking.is_empty() {
+                            thinking.push_str(text);
+                            if sig.is_some() {
+                                *signature = sig;
+                            }
                             continue;
                         }
-                        return Err(CallError::Other(format!(
-                            "API Error: 502 {}",
-                            classify_reqwest_error(&err)
-                        )));
                     }
-                };
-
-                let status = resp.status();
-                if !status.is_success() {
-                    let status_code = status.as_u16();
-                    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).cloned();
-                    let err_bytes = read_response_capped(resp, MAX_HTTP_ERROR_BODY_BYTES)
-                        .await
-                        .unwrap_or_default();
-                    let err_body = String::from_utf8_lossy(&err_bytes);
-                    if progress::transient_status(status_code)
-                        && model_call
-                            .retry_rate_limit(retry_after.as_ref(), &err_body)
-                            .await
-                    {
-                        continue;
-                    }
-                    if status_code == 400
-                        && body["generationConfig"]["thinkingConfig"].is_object()
-                        && rejected_thinking(&err_body)
-                    {
-                        self.effort = None;
-                        continue;
-                    }
-                    let short = extract_api_error_message(&err_body, &self.secrets);
-                    let err_text = if short.is_empty() {
-                        format!("API Error: {status_code}")
-                    } else {
-                        format!("API Error: {status_code} {short}")
-                    };
-                    if status_code == 400
-                        && crate::bridge_extras::is_context_length_error(&err_body)
-                    {
-                        return Err(CallError::ContextLength(err_text));
-                    }
-                    return Err(CallError::Other(err_text));
-                }
-
-                let mut assembler = SseAssembler::new(msg_id.clone());
-                let mut events = Vec::new();
-                let mut interrupted = false;
-                loop {
-                    events.clear();
-                    let eof = match resp.chunk().await {
-                        Ok(Some(bytes)) => {
-                            if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
-                                assembler.stream_error = Some(format!("API Error: 502 {error}"));
-                            }
-                            false
-                        }
-                        Ok(None) => {
-                            assembler.finish_stream(&mut events);
-                            true
-                        }
-                        Err(_) => {
-                            interrupted = true;
-                            break;
-                        }
-                    };
-                    for event in &events {
-                        sink.emit(event).await.map_err(CallError::Other)?;
-                    }
-                    if eof || assembler.done_marker || assembler.stream_error.is_some() {
-                        break;
-                    }
-                }
-                if let Some(reason) = assembler
-                    .finish_reason
-                    .as_deref()
-                    .filter(|r| crate::bridge_extras::provider_aborted(r))
-                {
-                    assembler.stream_error = Some(format!(
-                        "Gemini response stopped by upstream (finishReason: {reason})"
-                    ));
-                }
-                if assembler.stream_error.is_none()
-                    && assembler.block_reason.is_none()
-                    && (interrupted
-                        || (!assembler.done_marker && assembler.finish_reason.is_none()))
-                {
-                    if !suppress_stream {
-                        return Err(CallError::Interrupted(
-                            "API Error: incomplete model stream".into(),
-                        ));
-                    }
-                    assembler.stream_error = Some("API Error: incomplete model stream".into());
-                }
-                break assembler;
-            };
-
-            let step_usage = assembler.last_usage.as_ref().map(|meta| {
-                let mut one = UsageTotals::default();
-                one.add_metadata(meta);
-                one
-            });
-
-            if assembler.stream_error.is_some() {
-                return Ok(AdapterStep {
-                    step_usage,
-                    stream_error: assembler.stream_error,
-                    step_text: String::new(),
-                    assistant_message: None,
-                    history_step: GeminiHistoryStep {
-                        model_parts: Vec::new(),
-                        thinking_empty: true,
-                        block_reason: None,
-                        finish_reason: None,
-                    },
-                    tool_calls: Vec::new(),
-                    truncated: false,
-                });
-            }
-
-            let mut content_blocks = Vec::new();
-            if !assembler.thinking_text.is_empty() {
-                content_blocks.push(json!({
-                    "type": "thinking",
-                    "thinking": assembler.thinking_text,
-                }));
-            }
-            if !assembler.answer_text.is_empty() {
-                content_blocks.push(json!({
-                    "type": "text",
-                    "text": assembler.answer_text,
-                }));
-            }
-            let mut tool_calls = Vec::with_capacity(assembler.function_calls.len());
-            for call in assembler.function_calls {
-                let display_name = if self.toolset.is_mcp(&call.name) {
-                    format!("mcp__genmubot__{}", call.name)
+                    self.blocks.push(ContentBlock::Thinking {
+                        thinking: text.to_owned(),
+                        signature: sig,
+                    });
                 } else {
-                    call.name.clone()
-                };
-                content_blocks.push(json!({
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": display_name,
-                    "input": call.args,
-                }));
-                let malformed_error = (!call.args.is_object())
-                    .then(|| format!("Arguments for tool '{}' must be a JSON object", call.name));
-                tool_calls.push(AdapterToolCall {
-                    id: call.id,
-                    name: call.name,
-                    input: call.args,
-                    malformed_error,
+                    self.answer_text.push_str(text);
+                    self.emit_delta("text", text, out);
+                    if let Some(ContentBlock::Text {
+                        text: existing,
+                        thought_signature,
+                    }) = self.blocks.last_mut()
+                    {
+                        if thought_signature.is_none() {
+                            existing.push_str(text);
+                            if sig.is_some() {
+                                *thought_signature = sig;
+                            }
+                            continue;
+                        }
+                    }
+                    self.blocks.push(ContentBlock::Text {
+                        text: text.to_owned(),
+                        thought_signature: sig,
+                    });
+                }
+            } else if let Some(sig) = sig {
+                // Standalone thoughtSignature part: preserve verbatim in model history.
+                self.blocks.push(ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: Some(sig),
                 });
             }
-            let assistant_message = (!content_blocks.is_empty()).then(|| {
-                json!({
-                    "id": msg_id,
-                    "role": "assistant",
-                    "content": content_blocks,
-                })
-            });
-
-            let truncated = assembler.finish_reason.as_deref() == Some("MAX_TOKENS");
-            Ok(AdapterStep {
-                step_usage,
-                stream_error: None,
-                step_text: assembler.answer_text,
-                assistant_message,
-                history_step: GeminiHistoryStep {
-                    model_parts: assembler.model_parts,
-                    thinking_empty: assembler.thinking_text.is_empty(),
-                    block_reason: assembler.block_reason,
-                    finish_reason: assembler.finish_reason,
-                },
-                tool_calls,
-                truncated,
-            })
-        })
-    }
-
-    fn format_call_error(&self, raw_err: &str) -> String {
-        scrub_error(raw_err, &self.secrets)
-    }
-
-    fn check_final_turn(
-        &self,
-        step: &AdapterStep<Self::HistoryStep>,
-        final_text: &str,
-    ) -> Result<(), (String, bool)> {
-        if step.step_text.is_empty() && final_text.is_empty() {
-            let reason_msg = if let Some(reason) = &step.history_step.block_reason {
-                Some(format!("Response blocked by Gemini ({reason})"))
-            } else if let Some(reason) = step
-                .history_step
-                .finish_reason
-                .as_deref()
-                .filter(|r| *r != "STOP")
-            {
-                Some(format!(
-                    "Gemini stopped without a reply (finishReason: {reason})"
-                ))
-            } else if step.history_step.model_parts.is_empty() && step.history_step.thinking_empty {
-                Some("Gemini returned an empty response".to_owned())
-            } else {
-                None
-            };
-            if let Some(err_text) = reason_msg {
-                return Err((err_text, step.assistant_message.is_none()));
-            }
-        }
-        Ok(())
-    }
-
-    fn record_final_step(&mut self, history_step: Self::HistoryStep) {
-        if !history_step.model_parts.is_empty() {
-            self.contents.push(json!({
-                "role": "model",
-                "parts": history_step.model_parts,
-            }));
         }
     }
-
-    fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
-        self.toolset.can_batch_builtin_read(call)
-    }
-
-    fn run_batch_builtin_read<'a>(
-        &'a self,
-        name: String,
-        input: Value,
-    ) -> LocalBoxFuture<'a, Self::BatchReadOutput> {
-        Box::pin(async move {
-            self.toolset
-                .run_builtin(&name, &input, BuiltinSchemaStyle::Gemini)
-                .await
-                .map(|out| format_gemini_builtin_output(out, &[]))
-        })
-    }
-
-    fn finish_batch_read(
-        &self,
-        call: &AdapterToolCall,
-        raw: Self::BatchReadOutput,
-    ) -> AdapterToolReply<Self::ToolRecord> {
-        self.format_outcome(&call.name, raw, &self.secrets, false)
-    }
-
-    fn is_builtin_subagent(&self, name: &str) -> bool {
-        self.toolset.is_builtin_subagent(name)
-    }
-
-    fn format_malformed_or_quota_error(
-        &self,
-        call: &AdapterToolCall,
-        err: String,
-        is_subagent: bool,
-    ) -> AdapterToolReply<Self::ToolRecord> {
-        self.format_outcome(&call.name, Err(err), &self.secrets, is_subagent)
-    }
-
-    fn run_subagents<'a>(
-        &'a mut self,
-        call: &'a AdapterToolCall,
-        tasks: Vec<crate::bridge_extras::SubagentTask>,
-    ) -> LocalBoxFuture<'a, (AdapterToolReply<Self::ToolRecord>, UsageTotals)> {
-        Box::pin(async move {
-            let (res, sub_usage) = run_spawn_subagent(
-                &self.cli,
-                &self.toolset.workspace,
-                self.auth.clone(),
-                self.client.clone(),
-                tasks,
-            )
-            .await;
-            self.secrets = self.auth.lock().await.secrets_to_scrub();
-            (
-                self.format_outcome(&call.name, res, &self.secrets, true),
-                sub_usage,
-            )
-        })
-    }
-
-    fn execute_tool<'a>(
-        &'a self,
-        call: &'a AdapterToolCall,
-    ) -> LocalBoxFuture<'a, AdapterToolReply<Self::ToolRecord>> {
-        Box::pin(async move {
-            let outcome = if let Some(mcp_target) = self.toolset.resolve_mcp_name(&call.name) {
-                self.toolset
-                    .call_mcp(&mcp_target, &call.name, &call.input)
-                    .await
-            } else {
-                self.toolset
-                    .run_builtin(&call.name, &call.input, BuiltinSchemaStyle::Gemini)
-                    .await
-                    .map(|out| format_gemini_builtin_output(out, &self.secrets))
-            };
-            self.format_outcome(&call.name, outcome, &self.secrets, false)
-        })
-    }
-
-    fn is_builtin_for_progress(&self, name: &str) -> bool {
-        !self.toolset.is_mcp(name)
-    }
-
-    fn record_tool_step(
-        &mut self,
-        history_step: Self::HistoryStep,
-        mut records: Vec<Self::ToolRecord>,
-        hint: Option<&'static str>,
-    ) {
-        let response = records
-            .last_mut()
-            .and_then(|record| record.pointer_mut("/functionResponse/response"));
-        if let (Some(hint), Some(Value::Object(response))) = (hint, response) {
-            // Known limit: a tool's own `hint` field wins, and this round's hint is dropped.
-            response.entry("hint").or_insert(hint.into());
-        }
-        if !history_step.model_parts.is_empty() {
-            self.contents.push(json!({
-                "role": "model",
-                "parts": history_step.model_parts,
-            }));
-        }
-        self.contents.push(json!({
-            "role": "user",
-            "parts": records,
-        }));
-    }
-
-    fn user_tool_results_message(&self, result_blocks: Vec<Value>) -> Value {
-        json!({
-            "role": "user",
-            "content": result_blocks,
-        })
-    }
-
-    fn save_session_opt(&self, session_id: &str) -> Option<Result<(), String>> {
-        Some(save_session(
-            &self.cli.sessions_dir,
-            session_id,
-            &self.contents,
-        ))
-    }
-
-    fn try_follow_up<'a>(
-        &'a mut self,
-        session_id: &'a str,
-    ) -> LocalBoxFuture<'a, Result<bool, String>> {
-        let sessions_dir = self.cli.sessions_dir.clone();
-        Box::pin(async move {
-            let added = progress::follow_up(
-                self.toolset.proxy.as_ref(),
-                &mut self.contents,
-                |text| json!({"role":"user","parts":[{"text":text}]}),
-                |history| save_session(&sessions_dir, session_id, history),
-            )
-            .await?;
-            if added {
-                if let Some(text) = self
-                    .contents
-                    .last()
-                    .and_then(|e| e.pointer("/parts/0/text"))
-                    .and_then(Value::as_str)
-                {
-                    self.toolset.auto_activate_from_texts(std::iter::once(text));
-                    self.sync_active_declarations();
-                }
-            }
-            Ok(added)
-        })
-    }
-
-    fn scrub_final_text(&self, text: &str) -> String {
-        scrub_multiline(text, &self.secrets)
-    }
-
-    fn max_turns_error(&self, max_iterations: usize, scrubbed_final: &str) -> (String, String) {
-        let err = format!("Reached maximum tool-call iterations ({max_iterations})");
-        let event_result = if scrubbed_final.is_empty() {
-            err.clone()
-        } else {
-            scrubbed_final.to_owned()
-        };
-        (event_result, err)
-    }
-}
-
-async fn run_bridge(
-    cli: CliArgs,
-    prompt: String,
-    workspace_root: PathBuf,
-    credential: String,
-    lease_config: Option<crate::tool_proxy::ProxyConfig>,
-    emit: &mut dyn FnMut(&Value) -> std::io::Result<()>,
-) -> Result<(), String> {
-    let mut cred = SecretString(credential);
-    if !valid_model_id(&cli.model) {
-        return Err("Invalid Gemini model ID".into());
-    }
-    let auth = Arc::new(tokio::sync::Mutex::new(AuthState::new(
-        cli.vendor,
-        cli.base_url.clone(),
-        std::mem::take(&mut cred.0),
-    )?));
-    let client = Arc::new(
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|_| "Failed to create HTTP client".to_owned())?,
-    );
-    let mut sink = FnEventSink(emit);
-    run_bridge_inner(
-        cli,
-        prompt,
-        workspace_root,
-        auth,
-        client,
-        lease_config,
-        &mut sink,
-        0,
-        MAX_ITERATIONS,
-        true,
-        None,
-    )
-    .await
-    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bridge_inner<'a>(
-    cli: CliArgs,
-    prompt: String,
-    workspace_root: PathBuf,
-    auth: Arc<tokio::sync::Mutex<AuthState>>,
-    client: Arc<reqwest::Client>,
-    lease_config: Option<crate::tool_proxy::ProxyConfig>,
-    sink: &'a mut dyn EventSink,
-    subagent_depth: u8,
-    max_iterations: usize,
-    persist_session: bool,
-    usage_acc: Option<Arc<Mutex<UsageTotals>>>,
-) -> LocalBoxFuture<'a, Result<String, String>> {
-    Box::pin(async move {
-        if !valid_model_id(&cli.model) {
-            return Err("Invalid Gemini model ID".into());
+pub(crate) async fn call_gemini(
+    client: &reqwest::Client,
+    auth: &Arc<tokio::sync::Mutex<AuthState>>,
+    model: &str,
+    system: &str,
+    turns: &[Turn],
+    active_attachments: &[InlineAttachment],
+    declarations: &[Value],
+    effort: Option<&str>,
+    max_output_tokens: Option<u64>,
+    compat: &mut GeminiCompat,
+    call: &mut ModelCall,
+    msg_id: &str,
+    toolset: &BridgeToolset,
+    out: &mut dyn EventSink,
+) -> Result<(StepOutcome<UsageTotals>, Vec<Value>, Vec<String>), CallError> {
+    let (endpoint, hdr_name, hdr_val, secrets) = {
+        let mut guard = auth.lock().await;
+        let ep = guard.stream_endpoint(model).map_err(CallError::Other)?;
+        let hdr = guard.auth_header(client).await;
+        let secrets = guard.secrets_to_scrub();
+        match hdr {
+            Ok((name, val)) => (ep, name, val, secrets),
+            Err((status, msg)) => {
+                return Err(CallError::Other(format!(
+                    "API Error: {status} {}",
+                    scrub_single_line_error(&msg, &secrets, 300)
+                )));
+            }
         }
+    };
 
-        let session_id = cli
-            .resume
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut contents = if persist_session && cli.resume.is_some() {
-            load_session(&cli.sessions_dir, &session_id)?
-        } else {
-            Vec::new()
-        };
-
-        let active_entry = build_user_content(&workspace_root, &prompt);
-        let has_attachments = active_entry["parts"]
-            .as_array()
-            .is_some_and(|p| p.len() > 1);
-        contents.push(active_entry);
-        let toolset = BridgeToolset::init(
-            workspace_root,
-            cli.access,
-            cli.offline_commands,
-            false,
-            subagent_depth,
-            BuiltinSchemaStyle::Gemini,
-            lease_config,
-            cli.lease.as_deref(),
-            Some("gemini-bridge"),
-        )
-        .await;
-        toolset.auto_activate_from_texts(
-            contents
-                .iter()
-                .filter(|e| is_real_user_turn(e))
-                .filter_map(|e| e.pointer("/parts/0/text").and_then(Value::as_str)),
-        );
-        let can_follow_up = toolset.can_follow_up;
-        let base_system = bridge_shared::bridge_system_prompt(
-            cli.access,
-            cli.offline_commands,
-            false,
-            !toolset.mcp_names.is_empty(),
-            toolset.allow_web,
-            subagent_depth,
-        );
-        let tools_revision = toolset.active_group_revision();
-        let declarations = gemini_declarations(&toolset);
-        let declaration_bytes = base_system
-            .len()
-            .saturating_add(crate::bridge_extras::json_entries_bytes(&declarations));
-        let effort = if subagent_depth > 0 {
-            Some("low".into())
-        } else {
-            resolve_effective_gemini_effort(
-                &cli.model,
-                cli.effort.as_deref(),
-                &prompt,
-                has_attachments,
-            )
-        };
-        let model = cli.model.clone();
-
-        let secrets = auth.lock().await.secrets_to_scrub();
-        let mut adapter = GeminiAdapter {
-            cli,
-            auth,
-            secrets,
-            client,
-            toolset,
-            base_system,
-            declarations,
-            tools_revision,
-            declaration_bytes,
-            subagent_depth,
-            contents,
-            effort,
-        };
-        run_agent_turn_loop(
-            &mut adapter,
-            LoopOpts {
+    let contents = build_gemini_contents(turns, active_attachments);
+    let mut response = api_bridge::send_sse(
+        "",
+        &secrets,
+        compat,
+        call,
+        |compat| {
+            let eff = effort.filter(|_| compat.thinking);
+            let body = build_request_body(
+                system,
+                &contents,
+                declarations,
                 model,
-                session_id,
-                subagent_depth,
-                max_iterations,
-                persist_session,
-                no_builtin_tools: false,
-                can_follow_up,
-                api_bridge_init_flag: false,
-                usage_acc,
-            },
-            sink,
-        )
-        .await
-    })
+                eff,
+                max_output_tokens,
+            );
+            let had_thinking = body["generationConfig"]["thinkingConfig"].is_object();
+            let req = client
+                .post(&endpoint)
+                .header(hdr_name, &hdr_val)
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .json(&body);
+            (req, had_thinking)
+        },
+        |compat, had_thinking, text| {
+            if compat.thinking && had_thinking && rejected_thinking(text) {
+                compat.thinking = false;
+                true
+            } else {
+                false
+            }
+        },
+    )
+    .await?;
+
+    let mut assembler = SseAssembler::new(msg_id.to_owned());
+    let mut events = Vec::new();
+    let mut interrupted = false;
+    loop {
+        events.clear();
+        let chunk_res = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk()).await;
+        let eof = match chunk_res {
+            Err(_) => {
+                return Err(CallError::Interrupted("API Error: stream timed out".into()));
+            }
+            Ok(Ok(Some(bytes))) => {
+                if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
+                    assembler.stream_error = Some((false, format!("API Error: 502 {error}")));
+                }
+                false
+            }
+            Ok(Ok(None)) => {
+                assembler.finish_stream(&mut events);
+                true
+            }
+            Ok(Err(_)) => {
+                interrupted = true;
+                break;
+            }
+        };
+        for event in &events {
+            out.emit(event).await.map_err(CallError::Other)?;
+        }
+        if eof || assembler.done_marker || assembler.stream_error.is_some() {
+            break;
+        }
+    }
+
+    if let Some((transient, err_msg)) = assembler.stream_error {
+        return Err(if transient {
+            CallError::Interrupted(err_msg)
+        } else {
+            CallError::Other(err_msg)
+        });
+    }
+    if let Some(reason) = assembler
+        .finish_reason
+        .as_deref()
+        .filter(|r| crate::bridge_extras::provider_aborted(r))
+    {
+        return Err(CallError::Other(format!(
+            "Gemini response stopped by upstream (finishReason: {reason})"
+        )));
+    }
+    if assembler.block_reason.is_none()
+        && (interrupted || (!assembler.done_marker && assembler.finish_reason.is_none()))
+    {
+        return Err(CallError::Interrupted(
+            "API Error: incomplete model stream".into(),
+        ));
+    }
+
+    let mut usage = UsageTotals::default();
+    if let Some(meta) = &assembler.last_usage {
+        usage.add_metadata(meta);
+    }
+
+    let has_tool_calls = assembler
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+    if assembler.answer_text.is_empty() && !has_tool_calls {
+        if let Some(reason) = assembler.block_reason {
+            return Err(CallError::Other(format!(
+                "Response blocked by Gemini ({reason})"
+            )));
+        }
+        if let Some(reason) = assembler
+            .finish_reason
+            .as_deref()
+            .filter(|r| !matches!(*r, "STOP" | "MAX_TOKENS"))
+        {
+            return Err(CallError::Other(format!(
+                "Gemini stopped without a reply (finishReason: {reason})"
+            )));
+        }
+    }
+
+    let mut content = Vec::new();
+    if !assembler.thinking_text.is_empty() {
+        content.push(json!({
+            "type": "thinking",
+            "thinking": assembler.thinking_text,
+        }));
+    }
+    if !assembler.answer_text.is_empty() {
+        content.push(json!({
+            "type": "text",
+            "text": assembler.answer_text,
+        }));
+    }
+    for block in &assembler.blocks {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+        {
+            let display_name = if toolset.is_mcp(name) && !name.starts_with("mcp__genmubot__") {
+                format!("mcp__genmubot__{name}")
+            } else {
+                name.clone()
+            };
+            content.push(json!({
+                "type": "tool_use",
+                "id": id,
+                "name": display_name,
+                "input": input,
+            }));
+        }
+    }
+
+    let outcome = StepOutcome {
+        blocks: assembler.blocks,
+        usage,
+        malformed_tools: assembler.malformed_tools,
+        truncated: assembler.finish_reason.as_deref() == Some("MAX_TOKENS"),
+    }
+    .checked()?;
+    Ok((outcome, content, secrets))
+}
+
+pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::BridgeConfig {
+    api_bridge::BridgeConfig {
+        protocol: Protocol::Gemini,
+        fallback_protocols: Vec::new(),
+        gemini_vendor: Some(cli.vendor),
+        base_url: cli.base_url,
+        model: cli.model,
+        access: cli.access,
+        offline_commands: cli.offline_commands,
+        no_builtin_tools: false,
+        effort: cli.effort,
+        resume: cli.resume,
+        lease: cli.lease,
+        sessions_dir: Some(cli.sessions_dir),
+        blocked_loopback_ports: Vec::new(),
+    }
 }
 
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -2260,17 +1692,18 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     let credential = std::mem::take(&mut launch.credential.0);
     let cwd = std::env::current_dir()?;
-    let mut emit = |v: &Value| emit_json(v);
-    run_bridge(
-        cli,
-        launch.prompt,
-        cwd,
+    let config = cli_args_to_run_config(cli);
+    let mut stdout = tokio::io::stdout();
+    api_bridge::execute_bridge(
+        config,
+        &cwd,
+        &launch.prompt,
         credential,
         launch.lease_config,
-        &mut emit,
+        &mut stdout,
     )
-    .await?;
-    Ok(())
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
 }
 
 #[cfg(test)]

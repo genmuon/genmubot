@@ -775,10 +775,7 @@ fn context_budget_and_subagent_task_parsing_cover_edges() {
 
     assert_eq!(model_context_budget_tokens("claude-sonnet-4-6"), 200_000);
     assert_eq!(model_context_budget_tokens("gemini-2.5-pro"), 1_000_000);
-    assert_eq!(
-        model_context_budget_tokens("unknown-model-xyz-999"),
-        128_000
-    );
+    assert_eq!(model_context_budget_tokens("unknown-model-xyz-999"), 64_000);
 
     // Single-task convenience format.
     let single = parse_subagent_tasks(&json!({"prompt": "Inspect auth.rs"})).unwrap();
