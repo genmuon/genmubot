@@ -349,21 +349,60 @@ pub fn attachment_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The same display-only filename classification as web/src/fileKinds.ts. In particular,
-/// SVG is never an inline image and unknown formats offer an explicit download only.
+/// How a file opens, by its name alone. An "image" may stand in a message as its own thumbnail; a
+/// "picture" opens only in the isolated preview page. Unknown formats offer a download only.
 pub fn file_kind(name: &str) -> Option<&'static str> {
-    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    Some(match extension.as_str() {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        // Files that go by one name everywhere.
+        return matches!(
+            name.to_ascii_lowercase().as_str(),
+            "readme"
+                | "license"
+                | "licence"
+                | "copying"
+                | "notice"
+                | "changelog"
+                | "authors"
+                | "contributing"
+                | "makefile"
+                | "dockerfile"
+                | "containerfile"
+                | "justfile"
+                | "procfile"
+                | "gemfile"
+                | "rakefile"
+                | "jenkinsfile"
+        )
+        .then_some("text");
+    };
+    Some(match extension.to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" => "image",
+        "svg" | "bmp" | "ico" | "avif" => "picture",
+        // Windows' web view cannot decode these.
+        "heic" | "heif" | "tif" | "tiff" if cfg!(target_os = "macos") => "picture",
         "pdf" => "pdf",
-        "docx" => "word",
-        "xlsx" | "csv" | "tsv" => "sheet",
-        "pptx" => "slides",
-        "mp3" | "wav" | "m4a" | "ogg" | "flac" => "audio",
-        "mp4" | "webm" | "mov" => "video",
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott" | "rtf" => "word",
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "ods" | "csv" | "tsv" => "sheet",
+        "pptx" | "pptm" | "ppsx" | "potx" | "ppt" | "pps" | "odp" => "slides",
+        "epub" => "book",
+        "ipynb" => "notebook",
+        "zip" => "archive",
+        "mp3" | "wav" | "m4a" | "ogg" | "oga" | "opus" | "flac" | "aac" => "audio",
+        "aif" | "aiff" if cfg!(target_os = "macos") => "audio",
+        "mp4" | "m4v" | "webm" | "mov" => "video",
         "txt" | "md" | "markdown" | "log" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "ini"
         | "xml" | "htm" | "html" | "css" | "js" | "jsx" | "ts" | "tsx" | "py" | "rs" | "go"
         | "java" | "c" | "h" | "cpp" | "sh" | "sql" => "text",
+        // More code, settings, subtitles, calendars and address cards.
+        "text" | "rst" | "tex" | "bib" | "nfo" | "diff" | "patch" | "mjs" | "cjs" | "mts"
+        | "cts" | "vue" | "svelte" | "astro" | "scss" | "sass" | "less" | "swift" | "kt"
+        | "kts" | "m" | "mm" | "cs" | "cc" | "cxx" | "hpp" | "hh" | "rb" | "php" | "pl" | "lua"
+        | "r" | "jl" | "dart" | "scala" | "groovy" | "gradle" | "ex" | "exs" | "erl" | "hs"
+        | "clj" | "zig" | "nim" | "vb" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd"
+        | "json5" | "jsonc" | "ndjson" | "geojson" | "conf" | "cfg" | "config" | "env"
+        | "properties" | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore"
+        | "npmrc" | "plist" | "tf" | "hcl" | "proto" | "graphql" | "gql" | "cmake" | "mk"
+        | "dockerfile" | "lock" | "srt" | "vtt" | "ass" | "lrc" | "ics" | "vcf" => "text",
         _ => return None,
     })
 }
@@ -539,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn the_web_file_kind_table_is_preserved_and_svg_is_never_an_inline_picture() {
+    fn a_name_tells_how_a_file_opens_and_only_a_plain_image_stands_in_a_message() {
         for (name, kind) in [
             ("A.JPEG", "image"),
             ("a.pdf", "pdf"),
@@ -551,10 +590,20 @@ mod tests {
             ("a.tsx", "text"),
             ("a.htm", "text"),
             ("a.yml", "text"),
+            ("a.SVG", "picture"),
+            ("a.doc", "word"),
+            ("a.xlsm", "sheet"),
+            ("a.ppt", "slides"),
+            ("a.epub", "book"),
+            ("a.ipynb", "notebook"),
+            ("a.zip", "archive"),
+            (".gitignore", "text"),
+            ("README", "text"),
+            ("Dockerfile", "text"),
         ] {
             assert_eq!(file_kind(name), Some(kind));
         }
-        for name in ["image.svg", "unknown.exe", "README", "x.png.exe"] {
+        for name in ["unknown.exe", "unknown", "x.png.exe", "a.rar"] {
             assert_eq!(file_kind(name), None);
         }
     }

@@ -1222,8 +1222,8 @@ pub(super) fn file_mark(name: &str) -> &'static rune::Icon {
         Some("sheet") => &icons::TABLE,
         Some("audio") => &icons::VOLUME,
         Some("video") => &icons::PLAY,
+        Some("archive") | None => &icons::FILE,
         Some(_) => &panel::FILE_TEXT,
-        None => &icons::FILE,
     }
 }
 

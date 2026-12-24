@@ -66,8 +66,6 @@
   }
 
   const ICONS = {
-    prev: ["M10 3.5L5.5 8 10 12.5"],
-    next: ["M6 3.5L10.5 8 6 12.5"],
     up: ["M3.5 10L8 5.5 12.5 10"],
     down: ["M3.5 6L8 10.5 12.5 6"],
     minus: ["M3.5 8h9"],
@@ -75,19 +73,27 @@
     search: ["M7 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Z", "M10.5 10.5L13.5 13.5"],
     close: ["M4.5 4.5l7 7", "M11.5 4.5l-7 7"],
     toc: ["M3 4h10", "M3 8h7", "M3 12h9"],
+    copy: ["M6 6h7v7H6Z", "M10 6V3H3v7h3"],
   };
 
-  function toolButton({ label, text, icon, className = "", onClick }) {
-    const btn = el("button", `ui-doc-btn${className ? ` ${className}` : ""}`);
+  function toolButton({ label, text, icon, onClick }) {
+    const btn = el("button", "ui-doc-btn");
     btn.type = "button";
-    if (label) {
-      btn.title = label;
-      btn.setAttribute("aria-label", label);
-    }
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
     if (icon) btn.append(iconSvg(icon));
     if (text !== undefined) btn.append(el("span", "", text));
-    if (onClick) btn.addEventListener("click", onClick);
+    btn.addEventListener("click", onClick);
     return btn;
+  }
+
+  // The one place for a reader's keys: a small bar floating over the foot of the page.
+  function floatTools(...parts) {
+    const bar = el("div", "ui-doc-tools");
+    bar.setAttribute("role", "toolbar");
+    bar.append(...parts);
+    document.body.append(bar);
+    return bar;
   }
 
   function isTypingTarget(target) {
@@ -150,20 +156,20 @@
     }
   }
 
-  function createSearchBox({ placeholder, onQuery, onStep, showSteppers = true }) {
+  // A magnifier that opens into a field. The arrows, the count and the filter's count show only
+  // once something is typed.
+  function createSearchBox({ placeholder, onQuery, onStep }) {
     const box = el("div", "ui-doc-search");
-    box.append(iconSvg(ICONS.search));
+    const openBtn = toolButton({ label: placeholder, icon: ICONS.search, onClick: () => open() });
+    const field = el("div", "ui-doc-search-field");
+    field.hidden = true;
     const input = el("input", "ui-doc-search-input");
     input.type = "text";
     input.spellcheck = false;
     input.autocomplete = "off";
     input.placeholder = placeholder;
     input.setAttribute("aria-label", placeholder);
-    box.append(input);
-
     const countEl = el("span", "ui-doc-search-count");
-    countEl.hidden = true;
-    box.append(countEl);
 
     let debounce = 0;
     const flushPendingQuery = () => {
@@ -173,88 +179,80 @@
       onQuery(input.value);
       return true;
     };
-
-    let prevBtn = null;
-    let nextBtn = null;
-    if (showSteppers) {
-      prevBtn = toolButton({
-        label: L("prevMatch", "上一个"),
-        icon: ICONS.up,
-        className: "ui-doc-icon-btn",
-        onClick: () => {
-          flushPendingQuery();
-          if (onStep) onStep(-1);
-        },
-      });
-      nextBtn = toolButton({
-        label: L("nextMatch", "下一个"),
-        icon: ICONS.down,
-        className: "ui-doc-icon-btn",
-        onClick: () => {
-          const flushed = flushPendingQuery();
-          if (!flushed && onStep) onStep(1);
-        },
-      });
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
-      box.append(prevBtn, nextBtn);
-    }
-
-    const clearBtn = toolButton({
+    const steppers = onStep
+      ? [
+          toolButton({
+            label: L("prevMatch", "上一个"),
+            icon: ICONS.up,
+            onClick: () => {
+              flushPendingQuery();
+              onStep(-1);
+            },
+          }),
+          toolButton({
+            label: L("nextMatch", "下一个"),
+            icon: ICONS.down,
+            onClick: () => {
+              if (!flushPendingQuery()) onStep(1);
+            },
+          }),
+        ]
+      : [];
+    const closeBtn = toolButton({
       label: L("closeSearch", "关闭搜索"),
       icon: ICONS.close,
-      className: "ui-doc-icon-btn",
-      onClick: () => {
-        window.clearTimeout(debounce);
-        debounce = 0;
-        input.value = "";
-        clearBtn.hidden = true;
-        onQuery("");
-        input.focus();
-      },
+      onClick: () => close(),
     });
-    clearBtn.hidden = true;
-    box.append(clearBtn);
+    field.append(iconSvg(ICONS.search), input, countEl, ...steppers, closeBtn);
+    box.append(openBtn, field);
+
+    function show(count, matched) {
+      countEl.hidden = !count;
+      countEl.textContent = count;
+      countEl.classList.toggle("is-empty", !matched);
+      for (const button of steppers) button.hidden = !matched;
+    }
+    show("", 0);
+
+    function open() {
+      openBtn.hidden = true;
+      field.hidden = false;
+      input.focus();
+      input.select();
+    }
+    function close() {
+      window.clearTimeout(debounce);
+      debounce = 0;
+      input.value = "";
+      onQuery("");
+      field.hidden = true;
+      openBtn.hidden = false;
+      openBtn.focus({ preventScroll: true });
+    }
 
     input.addEventListener("input", () => {
-      const value = input.value;
-      clearBtn.hidden = !value;
       window.clearTimeout(debounce);
-      debounce = window.setTimeout(() => {
-        debounce = 0;
-        onQuery(value);
-      }, 100);
+      debounce = window.setTimeout(flushPendingQuery, 100);
     });
     input.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         const flushed = flushPendingQuery();
-        if (showSteppers && onStep) {
+        if (onStep) {
           event.preventDefault();
           // Flushing a pending query already activates match 0; step immediately on Shift+Enter or once settled.
-          if (!flushed || event.shiftKey) {
-            onStep(event.shiftKey ? -1 : 1);
-          }
+          if (!flushed || event.shiftKey) onStep(event.shiftKey ? -1 : 1);
         }
       } else if (event.key === "Escape") {
         event.preventDefault();
-        window.clearTimeout(debounce);
-        debounce = 0;
-        if (input.value) {
-          input.value = "";
-          clearBtn.hidden = true;
-          onQuery("");
-        } else {
-          input.blur();
-        }
+        close();
       }
     });
 
     const onKey = (event) => {
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
-        input.focus();
-        input.select();
+        open();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -263,47 +261,28 @@
       window.removeEventListener("keydown", onKey);
     });
 
+    const said = (count, total) => (total ? count : L("noMatches", "无匹配"));
     return {
       el: box,
-      input,
       setStatus(activeIndex, total, hasQuery) {
-        if (!hasQuery) {
-          countEl.hidden = true;
-          countEl.classList.remove("is-empty");
-          if (prevBtn) prevBtn.disabled = true;
-          if (nextBtn) nextBtn.disabled = true;
-          return;
-        }
-        countEl.hidden = false;
-        if (total === 0) {
-          countEl.textContent = L("noMatches", "无匹配");
-          countEl.classList.add("is-empty");
-          if (prevBtn) prevBtn.disabled = true;
-          if (nextBtn) nextBtn.disabled = true;
-        } else {
-          countEl.textContent =
-            activeIndex >= 0 ? `${activeIndex + 1} / ${total}` : `${total}`;
-          countEl.classList.remove("is-empty");
-          if (prevBtn) prevBtn.disabled = false;
-          if (nextBtn) nextBtn.disabled = false;
-        }
+        show(hasQuery ? said(activeIndex >= 0 ? `${activeIndex + 1} / ${total}` : `${total}`, total) : "", total);
       },
       setFilterStatus(matched, total, hasQuery) {
-        if (!hasQuery) {
-          countEl.hidden = true;
-          countEl.classList.remove("is-empty");
-          return;
-        }
-        countEl.hidden = false;
-        if (matched === 0) {
-          countEl.textContent = L("noMatches", "无匹配");
-          countEl.classList.add("is-empty");
-        } else {
-          countEl.textContent = `${matched} / ${total}`;
-          countEl.classList.remove("is-empty");
-        }
+        show(hasQuery ? said(`${matched} / ${total}`, matched) : "", matched);
       },
     };
+  }
+
+  /** The search box of a reader whose words are all on the page. */
+  function pageSearch(container) {
+    const finder = createDomFinder(container);
+    const shown = (res) => searchBox.setStatus(res.active, res.total, res.hasQuery);
+    const searchBox = createSearchBox({
+      placeholder: L("findPlaceholder", "查找…"),
+      onQuery: (query) => shown(finder.find(query)),
+      onStep: (delta) => shown(finder.step(delta)),
+    });
+    return searchBox.el;
   }
 
   // Reusable DOM text-node highlighter for Word, Markdown, and Code views.
@@ -347,7 +326,7 @@
           if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
           const parent = node.parentElement;
           if (!parent) return NodeFilter.FILTER_REJECT;
-          if (parent.closest(".ui-doc-toolbar, .ui-code-bar, script, style")) {
+          if (parent.closest(".ui-slide-bullet, script, style")) {
             return NodeFilter.FILTER_REJECT;
           }
           return NodeFilter.FILTER_ACCEPT;
@@ -389,7 +368,7 @@
       return { active, total: marks.length, hasQuery: true };
     }
 
-    return { find, step, clear };
+    return { find, step };
   }
 
   // =========================================================================
@@ -470,49 +449,30 @@
     let fitMode = true;
     let zoomFactor = 1.0;
 
-    // Toolbar
-    const toolbar = el("div", "ui-doc-toolbar ui-pdf-toolbar");
-    toolbar.setAttribute("role", "toolbar");
-
-    const navGroup = el("div", "ui-doc-group");
-    const prevPageBtn = toolButton({
-      label: L("prevPage", "上一页"),
-      icon: ICONS.prev,
-      onClick: () => jumpToPage(currentPage - 1),
-    });
     const pageInput = el("input", "ui-doc-page-input");
     pageInput.type = "text";
     pageInput.inputMode = "numeric";
-    pageInput.value = "1";
-    pageInput.setAttribute("aria-label", fmt(L("pageIndicator", "第 {0} / {1} 页"), 1, totalPages));
-    const pageTotal = el("span", "ui-doc-page-total", `/ ${totalPages}`);
-    const nextPageBtn = toolButton({
-      label: L("nextPage", "下一页"),
-      icon: ICONS.next,
-      onClick: () => jumpToPage(currentPage + 1),
-    });
-    navGroup.append(prevPageBtn, pageInput, pageTotal, nextPageBtn);
+    pageInput.style.width = `${String(totalPages).length + 2}ch`;
+    const pages = el("label", "ui-doc-pages");
+    pages.append(pageInput, el("span", "", `/ ${totalPages}`));
+    pages.hidden = totalPages < 2;
 
-    const zoomGroup = el("div", "ui-doc-group");
     const zoomOutBtn = toolButton({
       label: L("zoomOut", "缩小视图"),
       icon: ICONS.minus,
       onClick: () => stepZoom(-1),
     });
-    const zoomReadout = el("span", "ui-doc-zoom-value", "100%");
+    const zoomReadout = toolButton({
+      label: L("fitWidth", "适应宽度"),
+      text: "100%",
+      onClick: () => setFitMode(),
+    });
+    zoomReadout.classList.add("ui-doc-zoom");
     const zoomInBtn = toolButton({
       label: L("zoomIn", "放大视图"),
       icon: ICONS.plus,
       onClick: () => stepZoom(1),
     });
-    const fitBtn = toolButton({
-      label: L("fitWidth", "适应宽度"),
-      text: L("fitWidth", "适应宽度"),
-      className: "ui-doc-pill is-active",
-      onClick: () => setFitMode(),
-    });
-    fitBtn.setAttribute("aria-pressed", "true");
-    zoomGroup.append(zoomOutBtn, zoomReadout, zoomInBtn, fitBtn);
 
     const searchBox = createSearchBox({
       placeholder: L("findPlaceholder", "查找…"),
@@ -520,45 +480,30 @@
       onStep: (delta) => stepPdfMatch(delta),
     });
 
-    const renderingBadge = el("span", "ui-doc-meta ui-pdf-rendering", L("rendering", "正在渲染…"));
-    renderingBadge.hidden = true;
-
-    toolbar.append(
-      navGroup,
-      el("span", "ui-doc-sep"),
-      zoomGroup,
-      el("span", "ui-doc-sep"),
-      searchBox.el,
-      renderingBadge
-    );
-
     const scroller = el("div", "ui-pdf-scroller");
     const stage = el("div", "ui-pdf-stage");
     scroller.append(stage);
 
     const shell = el("div", "ui-pdf-shell");
-    shell.append(toolbar, scroller);
+    shell.append(scroller);
 
     // Offscreen canvas for fast text-layer scaleX calibration (zero DOM reflow).
     const measureCanvas = document.createElement("canvas");
     const measureCtx = measureCanvas.getContext("2d");
 
     // Selection follows the letters on the page and copies as paragraphs. The window scrolls the
-    // pages under the sticky toolbar; only a zoomed page scrolls sideways, inside `scroller`.
+    // pages; only a zoomed page scrolls sideways, inside `scroller`.
     const windowScroll = document.scrollingElement || document.documentElement;
     const viewport = {
       ownerDocument: document,
       addEventListener: (type, listener, options) =>
         document.addEventListener(type, listener, { ...options, capture: true }),
-      getBoundingClientRect: () => {
-        const top = Math.max(0, toolbar.getBoundingClientRect().bottom);
-        return new DOMRect(0, top, window.innerWidth, Math.max(0, window.innerHeight - top));
-      },
+      getBoundingClientRect: () => new DOMRect(0, 0, window.innerWidth, window.innerHeight),
       get clientWidth() {
         return window.innerWidth;
       },
       get clientHeight() {
-        return this.getBoundingClientRect().height;
+        return window.innerHeight;
       },
       get scrollHeight() {
         return windowScroll.scrollHeight;
@@ -622,10 +567,7 @@
 
       const canvas = el("canvas");
       const textLayer = el("div", "ui-pdf-textlayer");
-      const badge = el("span", "ui-pdf-badge", `${num} / ${totalPages}`);
-      badge.setAttribute("aria-hidden", "true");
-
-      pageEl.append(canvas, textLayer, badge);
+      pageEl.append(canvas, textLayer);
       stage.append(pageEl);
       slots.push({
         num,
@@ -650,12 +592,9 @@
       });
     }
 
-    function updateRenderingIndicator() {
-      renderingBadge.hidden = !slots.some((slot) => slot.rendering);
-    }
-
     root.replaceChildren(shell);
     root.dataset.state = "ready";
+    floatTools(pages, zoomOutBtn, zoomReadout, zoomInBtn, searchBox.el).classList.add("ui-pdf-toolbar");
 
     function updateNavUi() {
       if (document.activeElement !== pageInput) {
@@ -665,16 +604,13 @@
         "aria-label",
         fmt(L("pageIndicator", "第 {0} / {1} 页"), currentPage, totalPages)
       );
-      prevPageBtn.disabled = currentPage <= 1;
-      nextPageBtn.disabled = currentPage >= totalPages;
     }
 
     function updateZoomUi() {
-      zoomReadout.textContent = `${Math.round(zoomFactor * 100)}%`;
+      zoomReadout.firstChild.textContent = `${Math.round(zoomFactor * 100)}%`;
       zoomOutBtn.disabled = !fitMode && zoomFactor <= ZOOM_STEPS[0] + 0.001;
       zoomInBtn.disabled = zoomFactor >= ZOOM_STEPS[ZOOM_STEPS.length - 1] - 0.001;
-      fitBtn.classList.toggle("is-active", fitMode);
-      fitBtn.setAttribute("aria-pressed", String(fitMode));
+      zoomReadout.disabled = fitMode;
       stage.classList.toggle("is-zoomed", !fitMode);
     }
 
@@ -960,7 +896,6 @@
         slot.textContent = null;
       }
       slot.pageEl.classList.add("is-loading");
-      updateRenderingIndicator();
     }
 
     function renderSlot(slot, force = false) {
@@ -1056,8 +991,7 @@
           slot.renderKey = key;
           slot.renderedKey = "";
           delete slot.canvas.dataset.painted;
-          updateRenderingIndicator();
-
+    
           const run = (async () => {
             slot.canvas.width = canvasW;
             slot.canvas.height = canvasH;
@@ -1109,8 +1043,7 @@
             if (slot.renderPromise === run) {
               slot.renderPromise = null;
               slot.rendering = false;
-              updateRenderingIndicator();
-            }
+                    }
           }
         } finally {
           if (slot.queuedPromise === queuedRun) {
@@ -1445,7 +1378,7 @@
   }
 
   // =========================================================================
-  // 2. SPREADSHEET UPGRADE (.xlsx / .csv / .tsv)
+  // 2. SPREADSHEETS
   // =========================================================================
   function enhanceSheet() {
     const outer = root.firstElementChild;
@@ -1455,23 +1388,20 @@
     const content = tabs ? tabs.nextElementSibling : outer.firstElementChild;
     if (!content) return;
 
-    const toolbar = el("div", "ui-doc-toolbar ui-sheet-toolbar");
-    const dimBadge = el("span", "ui-doc-meta");
     let currentFilter = "";
     let activeRows = [];
     let activeRowTexts = [];
 
     const searchBox = createSearchBox({
       placeholder: L("filterRows", "筛选行…"),
-      showSteppers: false,
       onQuery: (query) => {
         currentFilter = query.trim().toLowerCase();
         applySheetFilter();
       },
     });
 
-    toolbar.append(dimBadge, searchBox.el);
-    outer.prepend(toolbar);
+    outer.classList.add("ui-sheet-shell");
+    floatTools(searchBox.el);
 
     function applySheetFilter() {
       const total = activeRows.length;
@@ -1504,7 +1434,6 @@
       for (const tr of allRows) {
         if (tr.children.length > colCount) colCount = tr.children.length;
       }
-      dimBadge.textContent = fmt(L("sheetDimensions", "{0} 行 × {1} 列"), rowCount, colCount);
 
       if (rowCount >= 1) {
         const headerRow = allRows[0];
@@ -1537,6 +1466,7 @@
         const rn = el("th", "ui-sheet-rn", String(i + 1));
         rn.setAttribute("scope", "row");
         tr.prepend(rn);
+        while (tr.children.length < colCount + 1) tr.append(el("td"));
       }
 
       table.addEventListener("click", async (event) => {
@@ -1566,20 +1496,8 @@
   }
 
   // =========================================================================
-  // 3. WORD (.docx) & MARKDOWN (.md/.markdown) READING POLISH
+  // 3. WORD, BOOKS, NOTEBOOKS & MARKDOWN
   // =========================================================================
-  function countReadableUnits(text) {
-    const cleaned = text.replace(/\s+/g, " ").trim();
-    if (!cleaned) return 0;
-    const cjk = cleaned.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g);
-    const cjkCount = cjk ? cjk.length : 0;
-    const withoutCjk = cleaned
-      .replace(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g, " ")
-      .trim();
-    const words = withoutCjk ? withoutCjk.split(/\s+/).filter(Boolean).length : 0;
-    return cjkCount + words;
-  }
-
   function enhanceProse() {
     const bodyEl = root.firstElementChild;
     if (!bodyEl) return;
@@ -1591,7 +1509,7 @@
     const proseWrap = el("div", "ui-doc-prose");
     bodyEl.classList.add("ui-doc-prose-body");
 
-    const toolbar = el("div", "ui-doc-toolbar ui-prose-toolbar");
+    const tools = [];
 
     // Collapsible TOC when >= 2 headings (h1, h2, h3)
     const headings = Array.from(markdownEl.querySelectorAll("h1, h2, h3")).filter(
@@ -1605,9 +1523,7 @@
 
       const tocBtn = toolButton({
         label: L("toc", "目录"),
-        text: L("toc", "目录"),
         icon: ICONS.toc,
-        className: "ui-doc-pill",
         onClick: (event) => {
           event.stopPropagation();
           const open = tocMenu.hidden;
@@ -1656,101 +1572,32 @@
       });
 
       tocWrap.append(tocBtn, tocMenu);
-      toolbar.append(tocWrap, el("span", "ui-doc-sep"));
+      tools.push(tocWrap);
     }
 
-    // Character / word count
-    const count = countReadableUnits(markdownEl.textContent || "");
-    const countBadge = el("span", "ui-doc-meta", fmt(L("charCount", "{0} 字"), count));
-
-    // Font size A- / A+
-    let scale = 1.0;
-    const applyScale = () => {
-      markdownEl.style.setProperty("--prose-scale", scale.toFixed(2));
-      decBtn.disabled = scale <= 0.851;
-      incBtn.disabled = scale >= 1.399;
-    };
-    const fontGroup = el("div", "ui-doc-group");
-    const decBtn = toolButton({
-      label: L("fontDecrease", "减小字号"),
-      text: "A-",
-      className: "ui-doc-font-btn",
-      onClick: () => {
-        scale = Math.max(0.85, Math.round((scale - 0.1) * 100) / 100);
-        applyScale();
-      },
-    });
-    const incBtn = toolButton({
-      label: L("fontIncrease", "增大字号"),
-      text: "A+",
-      className: "ui-doc-font-btn",
-      onClick: () => {
-        scale = Math.min(1.4, Math.round((scale + 0.1) * 100) / 100);
-        applyScale();
-      },
-    });
-    fontGroup.append(decBtn, incBtn);
-    applyScale();
-
-    // Inline document find
-    const finder = createDomFinder(markdownEl);
-    const searchBox = createSearchBox({
-      placeholder: L("findPlaceholder", "查找…"),
-      onQuery: (q) => {
-        const res = finder.find(q);
-        searchBox.setStatus(res.active, res.total, res.hasQuery);
-      },
-      onStep: (delta) => {
-        const res = finder.step(delta);
-        searchBox.setStatus(res.active, res.total, res.hasQuery);
-      },
-    });
-
-    toolbar.append(countBadge, el("span", "ui-doc-sep"), fontGroup, el("span", "ui-doc-sep"), searchBox.el);
-
-    proseWrap.append(toolbar, bodyEl);
+    proseWrap.append(bodyEl);
     root.replaceChildren(proseWrap);
+    floatTools(...tools, pageSearch(markdownEl));
   }
 
   // =========================================================================
-  // 4. SLIDES (.pptx) UPGRADE
+  // 4. SLIDES
   // =========================================================================
   function enhanceSlides() {
     const deck = root.firstElementChild;
     if (!deck) return;
-    const cards = Array.from(deck.querySelectorAll(":scope > .ui-filepaper"));
-    if (!cards.length) return;
-
-    deck.classList.add("ui-slides-deck");
+    const cards = Array.from(deck.children);
     const total = cards.length;
     cards.forEach((card, index) => {
-      card.classList.add("ui-slide-card");
       card.dataset.slide = String(index + 1);
-      card.dataset.label = `${index + 1} / ${total}`;
     });
 
     let currentSlide = 1;
-    const toolbar = el("div", "ui-doc-toolbar ui-slides-toolbar");
-    const prevBtn = toolButton({
-      label: L("prevPage", "上一页"),
-      text: L("prevPage", "上一页"),
-      icon: ICONS.prev,
-      onClick: () => goToSlide(currentSlide - 1),
-    });
-    const indicator = el("span", "ui-doc-meta ui-slides-counter", `1 / ${total}`);
-    const nextBtn = toolButton({
-      label: L("nextPage", "下一页"),
-      text: L("nextPage", "下一页"),
-      icon: ICONS.next,
-      className: "ui-doc-btn-trailing",
-      onClick: () => goToSlide(currentSlide + 1),
-    });
-    toolbar.append(prevBtn, indicator, nextBtn);
+    const indicator = el("span", "ui-doc-pages");
+    indicator.hidden = total < 2;
 
     function updateUi() {
       indicator.textContent = `${currentSlide} / ${total}`;
-      prevBtn.disabled = currentSlide <= 1;
-      nextBtn.disabled = currentSlide >= total;
     }
 
     function goToSlide(num) {
@@ -1800,17 +1647,16 @@
     });
 
     updateUi();
-    const wrap = el("div", "ui-slides-shell");
-    wrap.append(toolbar, deck);
-    root.replaceChildren(wrap);
+    floatTools(indicator, pageSearch(deck));
   }
 
   // =========================================================================
-  // 5. CODE & PLAIN TEXT UPGRADE
+  // 5. CODE & PLAIN TEXT
   // =========================================================================
-  const MAX_PRETTY_JSON_BYTES = 2 * 1024 * 1024;
   const MAX_LINE_WRAP_BYTES = 2 * 1024 * 1024;
   const MAX_LINE_WRAP_LINES = 20_000;
+  // Words more than lines: numbers beside them mean nothing.
+  const UNNUMBERED = /(^[^.]+|\.(txt|text|log|srt|vtt|ass|lrc|ics|vcf|rst|tex|nfo))$/i;
 
   function countLines(str) {
     let count = 1;
@@ -1822,189 +1668,62 @@
     return count;
   }
 
+  /** JSON saved on one line, laid out. Only the space between its parts changes, never a number. */
+  function laidOut(text) {
+    const parts = text.match(/"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s"{}\[\],:]+/g) || [];
+    let depth = 0;
+    let out = "";
+    const line = () => `\n${"  ".repeat(depth)}`;
+    parts.forEach((part, at) => {
+      const empty = /^[}\]]$/.test(parts[at + 1] || "");
+      if (part === "{" || part === "[") {
+        depth++;
+        out += part + (empty ? "" : line());
+      } else if (part === "}" || part === "]") {
+        depth = Math.max(0, depth - 1);
+        out += (/^[{[]$/.test(parts[at - 1] || "") ? "" : line()) + part;
+      } else out += part === "," ? part + line() : part === ":" ? ": " : part;
+    });
+    return out;
+  }
+
   function enhanceCode() {
     const wrap = root.querySelector(":scope > .ui-code");
-    const bar = wrap?.querySelector(":scope > .ui-code-bar");
-    const pre = wrap?.querySelector(":scope > pre");
-    const codeEl = pre?.querySelector("code");
-    if (!wrap || !bar || !pre || !codeEl) return;
+    const codeEl = wrap?.querySelector("pre code");
+    if (!wrap || !codeEl) return;
 
     const rawText = codeEl.textContent || "";
-    const ext = (payload.name.split(".").pop() || "").toLowerCase();
-    const canOfferPrettyJson =
-      ext === "json" && rawText.length > 0 && rawText.length <= MAX_PRETTY_JSON_BYTES;
+    let text = rawText.includes("\r") ? rawText.replace(/\r\n?/g, "\n") : rawText;
+    text = text.replace(/\n$/, "");
+    // A line to show was counted in the file as it is.
+    if (/\.json$/i.test(payload.name) && !payload.targetLine && !text.includes("\n") && text.length <= MAX_LINE_WRAP_BYTES)
+      text = laidOut(text);
 
-    let prettyText = null;
-    let prettyChecked = false;
-    let showingPretty = false;
-    let showLines = true;
-    let wordWrap = false;
-    let currentQuery = "";
-
-    const extLabel = bar.querySelector("span") || el("span", "", ext);
-    extLabel.classList.add("ui-code-ext");
-    const lineCountEl = el("span", "ui-doc-meta");
-    const leftGroup = el("div", "ui-doc-group");
-    leftGroup.append(extLabel, lineCountEl);
-
-    const finder = createDomFinder(codeEl);
-
-    function activeText() {
-      return showingPretty && prettyText !== null ? prettyText : rawText;
-    }
-
-    const linesBtn = toolButton({
-      label: L("lineNumbers", "行号"),
-      text: L("lineNumbers", "行号"),
-      className: "ui-doc-pill is-active",
-      onClick: () => {
-        showLines = !showLines;
-        wrap.dataset.lines = showLines ? "true" : "false";
-        linesBtn.classList.toggle("is-active", showLines);
-        linesBtn.setAttribute("aria-pressed", String(showLines));
-      },
-    });
-    linesBtn.setAttribute("aria-pressed", "true");
-
-    function renderLines() {
-      finder.clear();
-      const text = activeText();
-      const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
-      const lineCount = countLines(normalized);
-      lineCountEl.textContent = fmt(L("lineCount", "{0} 行"), lineCount);
-
-      if (wordWrap) wrap.setAttribute("data-wrap", "");
-      else wrap.removeAttribute("data-wrap");
-
-      const canWrapLines =
-        normalized.length <= MAX_LINE_WRAP_BYTES && lineCount <= MAX_LINE_WRAP_LINES;
-      if (!canWrapLines) {
-        wrap.dataset.lines = "false";
-        linesBtn.disabled = true;
-        linesBtn.classList.remove("is-active");
-        linesBtn.setAttribute("aria-pressed", "false");
-        codeEl.textContent = normalized;
-      } else {
-        const lines = normalized.split("\n");
-        const digits = Math.max(2, String(lines.length).length);
-        wrap.style.setProperty("--code-gutter", `${digits + 2.2}ch`);
-        wrap.dataset.lines = showLines ? "true" : "false";
-        linesBtn.disabled = false;
-        linesBtn.classList.toggle("is-active", showLines);
-        linesBtn.setAttribute("aria-pressed", String(showLines));
-
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < lines.length; i++) {
-          const span = el("span", "ui-code-line");
-          if (lines[i].length > 0) {
-            span.textContent = lines[i];
-          } else {
-            span.append(document.createElement("br"));
-          }
-          frag.append(span);
-        }
-        codeEl.replaceChildren(frag);
+    const lineCount = countLines(text);
+    wrap.dataset.lines = String(!UNNUMBERED.test(payload.name));
+    if (text.length > MAX_LINE_WRAP_BYTES || lineCount > MAX_LINE_WRAP_LINES) {
+      wrap.dataset.lines = "false";
+      codeEl.textContent = text;
+    } else {
+      wrap.style.setProperty("--code-gutter", `${Math.max(2, String(lineCount).length) + 2.2}ch`);
+      const frag = document.createDocumentFragment();
+      for (const line of text.split("\n")) {
+        const span = el("span", "ui-code-line");
+        span.append(line || document.createElement("br"));
+        frag.append(span);
       }
-
-      if (currentQuery) {
-        const res = finder.find(currentQuery);
-        searchBox.setStatus(res.active, res.total, res.hasQuery);
-      }
+      codeEl.replaceChildren(frag);
     }
-
-    const wrapBtn = toolButton({
-      label: L("wrap", "换行"),
-      text: L("wrap", "换行"),
-      className: "ui-doc-pill",
-      onClick: () => {
-        wordWrap = !wordWrap;
-        if (wordWrap) wrap.setAttribute("data-wrap", "");
-        else wrap.removeAttribute("data-wrap");
-        wrapBtn.classList.toggle("is-active", wordWrap);
-        wrapBtn.setAttribute("aria-pressed", String(wordWrap));
-      },
-    });
-    wrapBtn.setAttribute("aria-pressed", "false");
-
-    let jsonBtn = null;
-    if (canOfferPrettyJson) {
-      jsonBtn = toolButton({
-        label: L("prettyJson", "格式化"),
-        text: L("prettyJson", "格式化"),
-        className: "ui-doc-pill",
-        onClick: () => {
-          if (!showingPretty) {
-            if (!prettyChecked) {
-              prettyChecked = true;
-              try {
-                const parsed = JSON.parse(rawText);
-                const formatted = JSON.stringify(parsed, null, 2);
-                const normalizedRaw = rawText.includes("\r")
-                  ? rawText.replace(/\r\n?/g, "\n")
-                  : rawText;
-                if (formatted && formatted !== normalizedRaw) {
-                  prettyText = formatted;
-                }
-              } catch {
-                // Invalid JSON stays raw.
-              }
-            }
-            if (prettyText === null) {
-              jsonBtn.disabled = true;
-              return;
-            }
-            showingPretty = true;
-          } else {
-            showingPretty = false;
-          }
-          const nextLabel = showingPretty ? L("rawJson", "原始") : L("prettyJson", "格式化");
-          jsonBtn.textContent = nextLabel;
-          jsonBtn.title = nextLabel;
-          jsonBtn.setAttribute("aria-label", nextLabel);
-          jsonBtn.classList.toggle("is-active", showingPretty);
-          jsonBtn.setAttribute("aria-pressed", String(showingPretty));
-          renderLines();
-        },
-      });
-      jsonBtn.setAttribute("aria-pressed", "false");
-    }
-
-    const searchBox = createSearchBox({
-      placeholder: L("findPlaceholder", "查找…"),
-      onQuery: (q) => {
-        currentQuery = q;
-        const res = finder.find(q);
-        searchBox.setStatus(res.active, res.total, res.hasQuery);
-      },
-      onStep: (delta) => {
-        const res = finder.step(delta);
-        searchBox.setStatus(res.active, res.total, res.hasQuery);
-      },
-    });
 
     const copyBtn = toolButton({
       label: L("copy", "复制"),
-      text: L("copy", "复制"),
-      className: "ui-doc-pill",
+      icon: ICONS.copy,
       onClick: async () => {
-        const ok = await copyText(activeText());
-        copyBtn.textContent = ok ? L("copied", "已复制") : L("copyFailed", "复制失败");
-        showToast(ok ? L("copied", "已复制") : L("copyFailed", "复制失败"));
-        window.setTimeout(() => {
-          copyBtn.textContent = L("copy", "复制");
-        }, 1600);
+        showToast((await copyText(rawText)) ? L("copied", "已复制") : L("copyFailed", "复制失败"));
       },
     });
-
-    const controls = el("div", "ui-doc-group ui-code-controls");
-    controls.append(linesBtn, wrapBtn);
-    if (jsonBtn) controls.append(jsonBtn);
-    controls.append(searchBox.el, copyBtn);
-
-    bar.classList.add("ui-code-bar-sticky");
-    bar.replaceChildren(leftGroup, controls);
     wrap.classList.add("ui-code-enhanced");
-    renderLines();
+    floatTools(copyBtn, pageSearch(codeEl));
   }
 
   // =========================================================================
@@ -2021,8 +1740,9 @@
     enhanced = true;
     try {
       if (payload.kind === "sheet") enhanceSheet();
-      else if (payload.kind === "word" || isMarkdown) enhanceProse();
+      else if (["word", "book", "notebook"].includes(payload.kind) || isMarkdown) enhanceProse();
       else if (payload.kind === "slides") enhanceSlides();
+      else if (payload.kind === "archive") floatTools(pageSearch(root));
       else if (payload.kind === "text") enhanceCode();
     } catch {
       // Never break the rendered fallback document if an enhancement fails.

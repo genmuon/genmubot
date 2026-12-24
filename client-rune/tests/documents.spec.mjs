@@ -61,7 +61,7 @@ async function open(name,heard){
   return page;
 }
 test('actual Word, Excel and slides match the source document readers',async()=>{
-  for(const name of ['word.docx','sheet.xlsx','slides.pptx']){
+  for(const name of ['word.docx','sheet.xlsx','slides.pptx','old.doc','old.xls','old.ppt','open.odt','notes.ipynb','files.zip']){
     const page=await open(name);
     assert.equal(await page.locator('#document').getAttribute('data-state'),'ready',name);
     assert((await page.locator('#document').innerText()).trim().length>0,name);
@@ -160,13 +160,19 @@ test('selected PDF text is one outline that keeps to its column and copies as a 
   await page.keyboard.press('Control+=');
   await page.waitForFunction(width=>document.querySelector('.ui-pdf-textlayer span').getBoundingClientRect().width>width*1.1,lines[0].right-lines[0].left);
   assert.equal(await copied(page),sentence);
-  const find=page.locator('.ui-pdf-toolbar input').last();
+  // The search field opens on its key and leaves the bar on Escape.
+  const find=page.locator('.ui-doc-search-field input');
+  assert.equal(await find.isVisible(),false);
+  await page.keyboard.press('Control+f');
   await find.fill('column');
   await page.locator('mark.ui-pdf-hit').first().waitFor();
   assert.equal(await outlines(),1);
   // The search box copies its own words.
   await find.selectText();
   assert.equal(await copied(page),null);
+  await page.keyboard.press('Escape');
+  assert.equal(await find.isVisible(),false);
+  assert.equal(await page.locator('mark.ui-pdf-hit').count(),0);
   // Everything, including a page further down.
   await page.locator('.ui-pdf-textlayer span').first().click();
   await page.keyboard.press('Control+a');
@@ -209,6 +215,32 @@ test('text files in Shift_JIS, Big5 and UTF-16 read as written',async()=>{
   const unicode=await open('bom.txt');
   assert.equal(await unicode.locator('code').innerText(),'名前\t値');
   await unicode.close();
+});
+test('an SVG shows as a picture whose script never runs, on a ground its ink reads on',async()=>{
+  const page=await open('dark.svg');
+  assert.equal(await page.locator('#document').getAttribute('data-state'),'ready');
+  assert.equal(await page.locator('#document img').count(),1);
+  assert.equal(await page.locator('#document svg:has(script)').count(),0);
+  assert.equal(await page.evaluate(()=>window.documentPwned),undefined);
+  await page.close();
+  assert.deepEqual(attempts,[]);
+});
+test('no reader scrolls sideways or keeps a bar above the file',async()=>{
+  for(const name of ['word.docx','links.md','slides.pptx','page.pdf','table.csv','bom.txt']){
+    const page=await open(name);
+    const seen=await page.evaluate(()=>{
+      const bar=document.querySelector('.ui-doc-tools')?.getBoundingClientRect();
+      return {wide:document.documentElement.scrollWidth>innerWidth,bar:bar&&bar.top>innerHeight/2&&bar.bottom<=innerHeight};
+    });
+    assert.deepEqual(seen,{wide:false,bar:true},name);
+    await page.close();
+  }
+});
+test('a long table of contents scrolls instead of squeezing its lines',async()=>{
+  const page=await open('long.md');
+  await page.locator('.ui-doc-tools button').first().click();
+  assert(await page.locator('.ui-doc-toc-item').evaluateAll(items=>items.length===40&&items.every(item=>item.scrollHeight<=item.clientHeight)));
+  await page.close();
 });
 test('malformed document shows an error without executing fallback content',async()=>{
   const page=await open('invalid.docx');
