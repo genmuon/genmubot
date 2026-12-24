@@ -1572,18 +1572,23 @@ pub(crate) async fn call_gemini(
             CallError::Other(err_msg)
         });
     }
-    if let Some(reason) = assembler
-        .finish_reason
-        .as_deref()
-        .filter(|r| crate::bridge_extras::provider_aborted(r))
-    {
+    // Any end but a normal or a length-limited one broke the answer off, whatever came before it.
+    if let Some(reason) = assembler.finish_reason.as_deref().filter(|r| {
+        !matches!(
+            r.to_ascii_uppercase().as_str(),
+            "STOP" | "MAX_TOKENS" | "CONTINUATION" | "FINISH_REASON_UNSPECIFIED"
+        )
+    }) {
         return Err(CallError::Other(format!(
             "Gemini response stopped by upstream (finishReason: {reason})"
         )));
     }
-    if assembler.block_reason.is_none()
-        && (interrupted || (!assembler.done_marker && assembler.finish_reason.is_none()))
-    {
+    if let Some(reason) = assembler.block_reason {
+        return Err(CallError::Other(format!(
+            "Response blocked by Gemini ({reason})"
+        )));
+    }
+    if interrupted || (!assembler.done_marker && assembler.finish_reason.is_none()) {
         return Err(CallError::Interrupted(
             "API Error: incomplete model stream".into(),
         ));
@@ -1592,27 +1597,6 @@ pub(crate) async fn call_gemini(
     let mut usage = UsageTotals::default();
     if let Some(meta) = &assembler.last_usage {
         usage.add_metadata(meta);
-    }
-
-    let has_tool_calls = assembler
-        .blocks
-        .iter()
-        .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
-    if assembler.answer_text.is_empty() && !has_tool_calls {
-        if let Some(reason) = assembler.block_reason {
-            return Err(CallError::Other(format!(
-                "Response blocked by Gemini ({reason})"
-            )));
-        }
-        if let Some(reason) = assembler
-            .finish_reason
-            .as_deref()
-            .filter(|r| !matches!(*r, "STOP" | "MAX_TOKENS"))
-        {
-            return Err(CallError::Other(format!(
-                "Gemini stopped without a reply (finishReason: {reason})"
-            )));
-        }
     }
 
     let mut content = Vec::new();
@@ -1651,7 +1635,10 @@ pub(crate) async fn call_gemini(
         blocks: assembler.blocks,
         usage,
         malformed_tools: assembler.malformed_tools,
-        truncated: assembler.finish_reason.as_deref() == Some("MAX_TOKENS"),
+        truncated: matches!(
+            assembler.finish_reason.as_deref(),
+            Some("MAX_TOKENS" | "CONTINUATION")
+        ),
     }
     .checked()?;
     Ok((outcome, content, secrets))

@@ -2670,12 +2670,13 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
-                        3..=5 => (
+                        3..=5 | 9 => (
                             StatusCode::OK,
                             [("content-type", "text/event-stream")],
                             Body::from(match m {
                                 3 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
                                 4 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream abort\"}}\n\n",
+                                9 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"insufficient_system_resource\"}]}\n\ndata: [DONE]\n\n",
                                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
                             }),
                         ).into_response(),
@@ -2727,11 +2728,12 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (3, "incomplete"),
         (4, "upstream abort"),
         (5, "cancelled"),
+        (9, "insufficient_system_resource"),
         (6, "upstream refused"),
         (7, "max_output_tokens"),
         (8, "duplicate tool call"),
     ] {
-        if case >= 6 {
+        if (6..=8).contains(&case) {
             config.protocol = Protocol::Responses;
         }
         *mode.lock().unwrap() = case;

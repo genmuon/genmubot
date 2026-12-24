@@ -792,6 +792,7 @@ pub(crate) fn provider_aborted(reason: &str) -> bool {
             | "canceled"
             | "error"
             | "failed"
+            | "insufficient_system_resource"
             | "refusal"
             | "content_filter"
             | "safety"
