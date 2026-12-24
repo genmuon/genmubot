@@ -1312,6 +1312,8 @@ fn a_result_is_excels_or_there_is_none() {
         ("B6 t=\"str\"", "<v>1月</v>"),
         ("B7 t=\"str\"", "<v>2月</v>"),
         ("B8 t=\"str\"", "<v>13/1</v>"),
+        ("B9 t=\"str\"", "<v>$1.10</v>"),
+        ("B10 t=\"str\"", "<v>0:00 AM</v>"),
     ];
     // `None`: this module cannot be sure, so the file says nothing.
     let cases: &[(&str, Option<(&str, &str)>)] = &[
@@ -1328,6 +1330,8 @@ fn a_result_is_excels_or_there_is_none() {
         ("COUNTIF(B6:B7,\"1月\")", Some(("n", "1"))),
         ("COUNTIF(B5:B6,\"1月\")", None),
         ("COUNTIF(B7:B8,\"1/13\")", None),
+        ("COUNTIF(B9,\"$1.1\")", None),
+        ("COUNTIF(B10,\"12:00 AM\")", None),
         ("\"2024-01-15\"+1", None),
         ("\"$5\"+1", None),
         ("\"abc\"+1", Some(("e", "#VALUE!"))),
@@ -1717,6 +1721,11 @@ fn rules_and_page_breaks_follow_the_rows_and_what_cannot_is_refused() {
     let ahead = "<conditionalFormatting sqref=\"A2:A10\"><cfRule type=\"expression\" priority=\"1\"><formula>A2&gt;A5</formula></cfRule></conditionalFormatting>";
     let ahead = sheets(&[("S", &sheet(ahead))], "", &[]);
     refused(&ahead, &moving("S", true, 4, 1, false));
+    // A rule whose cells all go loses nothing.
+    let gone = "<conditionalFormatting sqref=\"A5:B5\"><cfRule type=\"expression\" priority=\"1\"><formula>A5&gt;A4</formula></cfRule></conditionalFormatting>";
+    let gone = sheets(&[("S", &sheet(gone))], "", &[]);
+    let saved = change("x.xlsx", &gone, &moving("S", true, 4, 1, false)).unwrap();
+    assert!(!part(&saved, "xl/worksheets/sheet1.xml").contains("conditionalFormatting"));
     // A pivot table and a check box on other sheets read this one.
     let source = format!("<pivotCacheDefinition {NS}><cacheSource type=\"worksheet\"><worksheetSource ref=\"A1:B8\" sheet=\"S\"/></cacheSource></pivotCacheDefinition>");
     let control = format!("<formControlPr {NS} objectType=\"CheckBox\" fmlaLink=\"S!$B$8\"/>");

@@ -1450,9 +1450,11 @@ fn moved_formulas(
         }
         let new = to.formula(&new, home, sheet);
         // One formula stands for every cell of a rule: what only its corner has lost would be lost
-        // to them all.
+        // to them all. A rule whose cells all go leaves with them.
+        let stays = blocks.is_none_or(|blocks| moved_list(blocks, to).is_some());
         let lost = |formula: &str| formula.matches("#REF!").count();
         if rule.is_some()
+            && stays
             && lost(&new) > lost(&to.formula(&formula::fixed(words, to.rows), home, sheet))
         {
             return Err(ELSEWHERE.into());

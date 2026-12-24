@@ -1213,7 +1213,8 @@ impl Wanted {
 }
 
 /// Whether two texts that may be dates (a month's label, `2024/1/5`) surely say different ones: alike
-/// but for a number. `24` may be `2024`, and `1/13` may be `13/1`.
+/// but for a number. `24` may be `2024`, `1/13` may be `13/1`, `12:00 AM` is `0:00 AM`, and `$1.1` is
+/// `$1.10` (with a comma in some countries).
 fn other_date(a: &str, b: &str) -> bool {
     let digit = |c: char| c.is_ascii_digit();
     let apart = |text: &str| -> Option<(Vec<u32>, String)> {
@@ -1233,10 +1234,14 @@ fn other_date(a: &str, b: &str) -> bool {
     let years = |n: u32| (1900..=9999).contains(&n);
     let mut other = x.iter().zip(&y).filter(|(x, y)| x != y);
     words == others
+        && !words.contains(['.', ','])
         && x.len() == y.len()
         && other
             .clone()
             .all(|(x, y)| (*x < 32 && *y < 32) || (years(*x) && years(*y)))
+        && !other
+            .clone()
+            .any(|(x, y)| (*x.min(y), *x.max(y)) == (0, 12))
         && match other.by_ref().count() {
             0 => false,
             1 => true,
