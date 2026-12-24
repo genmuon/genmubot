@@ -982,9 +982,13 @@ fn detached_connectors_share_a_feed_while_docked_feeds_sleep() {
     let team = at("team-calendar", CALENDAR);
     s.panel_cache.insert(CALENDAR.into(), json!({"events":[]}));
     s.panel_cache.insert(team.clone(), json!({"events":[]}));
+    s.panel_cache
+        .insert("/project-updates?repos=a%2Fb".into(), json!({}));
     trim_for_background(s);
+    // An open pane keeps its rows for when the workbench is back; nothing else is kept.
     assert!(s.panel_cache.contains_key(CALENDAR));
-    assert!(!s.panel_cache.contains_key(&team));
+    assert!(s.panel_cache.contains_key(&team));
+    assert_eq!(s.panel_cache.len(), 2);
     let start = Instant::now();
     s.connector_widgets.read_at[APP_CALENDAR] = [Some(start); 2];
     s.connector_widgets.reading.clear();
@@ -1071,6 +1075,53 @@ fn manual_calendar_refresh_keeps_the_visible_week_and_expires_other_weeks_in_sco
             .count(),
         1
     );
+}
+
+#[test]
+fn opening_notion_shows_the_last_list_at_once_and_reads_again_over_it() {
+    let mut s = State {
+        ready: true,
+        islands: vec![json!({"id": "no", "kind": "notion"})],
+        ..State::default()
+    };
+    super::island_dock::fixture_show(&mut s, "no");
+    let path = NOTION_LIST;
+    let asked = |s: &mut State| -> Vec<String> {
+        let sent = std::mem::take(&mut s.actions);
+        sent.into_iter()
+            .filter_map(|a| match a {
+                Action::ReadPanel(p) if p.starts_with(path) => Some(p),
+                _ => None,
+            })
+            .collect()
+    };
+    s.connector_widgets.reading.clear();
+    s.actions.clear();
+    read_missing(&mut s, vec![path.into()]);
+    assert_eq!(asked(&mut s), [path]);
+    let rows = |title: &str| json!([{"label": "Private", "pages": [{"title": title}]}]);
+    answer(
+        &mut s,
+        path.into(),
+        Ok(json!({"sections": rows("Old"), "stale": true})),
+    );
+    assert_eq!(s.panel_cache[path]["sections"], rows("Old"));
+    assert!(s.connector_widgets.synced_at[APP_NOTION][0].is_none());
+    let fresh = format!("{path}{FRESH_PARAM}");
+    assert_eq!(asked(&mut s), [fresh.as_str()]);
+    answer(&mut s, fresh.clone(), Ok(json!({"sections": rows("New")})));
+    assert_eq!(s.panel_cache[path]["sections"], rows("New"));
+    assert!(s.connector_widgets.synced_at[APP_NOTION][0].is_some());
+    assert!(asked(&mut s).is_empty());
+    // A later read answered from the server's memory does not put older rows back.
+    s.connector_widgets.reading.insert(path.into());
+    answer(
+        &mut s,
+        path.into(),
+        Ok(json!({"sections": rows("Old"), "stale": true})),
+    );
+    assert_eq!(s.panel_cache[path]["sections"], rows("New"));
+    assert_eq!(asked(&mut s), [fresh]);
 }
 
 #[test]

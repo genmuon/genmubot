@@ -1256,7 +1256,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
                 .modal(panel != panels::screen::PAGE, dismiss_sheet),
         );
-    } else if s.popouts.shades_main() && (!cx.window_focused() || update::news_visible(s)) {
+    } else if s.popouts.shades_main()
+        && (update::news_visible(s) || !cx.window_focused() && !s.popouts.main_in_front)
+    {
         window = window.child(panels::modal_shade(
             s,
             &k,

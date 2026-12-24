@@ -1496,68 +1496,81 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         fixtures::old_data,
         fixtures::chat_dev_corner,
     ];
-    let mut pressed = std::collections::BTreeSet::new();
-    for scene in scenes {
-        let open = || {
-            let mut s = State {
-                fixture: true,
-                ..State::default()
+    let press_all = |scenes: &[fn(&mut State)]| {
+        let mut pressed = std::collections::BTreeSet::new();
+        for scene in scenes {
+            let open = || {
+                let mut s = State {
+                    fixture: true,
+                    ..State::default()
+                };
+                scene(&mut s);
+                s.panel = None;
+                let mut rt = runtime(s, (1440.0, 900.0));
+                settle_rt(&mut rt);
+                rt
             };
-            scene(&mut s);
-            s.panel = None;
-            let mut rt = runtime(s, (1440.0, 900.0));
-            settle_rt(&mut rt);
-            rt
-        };
-        let live = |rt: &Runtime<State>| -> Vec<String> {
-            let all = rt.elements().into_iter();
-            // A slider takes the arrow keys.
-            all.filter(|e| e.focusable && !e.disabled && e.role != "slider")
-                .filter_map(|e| e.key)
-                .collect()
-        };
-        let mut rt = open();
-        let keys = live(&rt);
-        for key in keys {
-            if !pressed.insert(key.clone()) {
-                continue;
-            }
-            if !live(&rt).contains(&key) {
+            let live = |rt: &Runtime<State>| -> Vec<String> {
+                let all = rt.elements().into_iter();
+                // A slider takes the arrow keys.
+                all.filter(|e| e.focusable && !e.disabled && e.role != "slider")
+                    .filter_map(|e| e.key)
+                    .collect()
+            };
+            let mut rt = open();
+            let keys = live(&rt);
+            for key in keys {
+                if !pressed.insert(key.clone()) {
+                    continue;
+                }
+                if !live(&rt).contains(&key) {
+                    rt = open();
+                }
+                rt.tap_key(MESSAGE_BOX);
+                settle_rt(&mut rt);
+                let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
+                // Something else is drawn over it.
+                if rt
+                    .elements_at(x, y)
+                    .iter()
+                    .all(|e| e.key.as_deref() != Some(key.as_str()))
+                {
+                    pressed.remove(&key);
+                    continue;
+                }
+                // A message shows its actions under the pointer.
+                rt.pointer_move(x, y);
+                rt.frame(0.0);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                settle_rt(&mut rt);
+                if rt.state.composer.focused {
+                    continue;
+                }
+                // Only what opened a menu, a window or another field has the keyboard now.
+                let opened = rt.panel().is_some()
+                    || rt.state.stage.open.is_some()
+                    || ["island-popup", "bot-avatar-dialog", "space-delete"]
+                        .iter()
+                        .any(|key| rt.has(key));
+                let now = focused(&rt);
+                let field = matches!(now.as_deref(), Some("input" | "terminal-keyboard"));
+                assert!(opened || field, "{key} {now:?}");
                 rt = open();
             }
-            rt.tap_key(MESSAGE_BOX);
-            settle_rt(&mut rt);
-            let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
-            // Something else is drawn over it.
-            if rt
-                .elements_at(x, y)
-                .iter()
-                .all(|e| e.key.as_deref() != Some(key.as_str()))
-            {
-                pressed.remove(&key);
-                continue;
-            }
-            // A message shows its actions under the pointer.
-            rt.pointer_move(x, y);
-            rt.frame(0.0);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            settle_rt(&mut rt);
-            if rt.state.composer.focused {
-                continue;
-            }
-            // Only what opened a menu, a window or another field has the keyboard now.
-            let opened = rt.panel().is_some()
-                || rt.state.stage.open.is_some()
-                || ["island-popup", "bot-avatar-dialog", "space-delete"]
-                    .iter()
-                    .any(|key| rt.has(key));
-            let now = focused(&rt);
-            let field = matches!(now.as_deref(), Some("input" | "terminal-keyboard"));
-            assert!(opened || field, "{key} {now:?}");
-            rt = open();
         }
-    }
+        pressed
+    };
+    // Four windows at once. Each remembers only its own presses, so a key is still pressed in the
+    // first scene that shows it.
+    let pressed: std::collections::BTreeSet<String> = std::thread::scope(|threads| {
+        let parts: Vec<_> = scenes
+            .chunks(scenes.len().div_ceil(4))
+            .map(|scenes| threads.spawn(move || press_all(scenes)))
+            .collect();
+        let parts = parts.into_iter();
+        parts.flat_map(|part| part.join().unwrap()).collect()
+    });
     for key in [
         "question-skip-q-pick",
         "chat-side-recent",

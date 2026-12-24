@@ -132,6 +132,8 @@ pub(crate) struct Cards {
     widget_menu: Option<(String, String)>,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
+    /// The workbench had the keyboard after every card did, so it lies in front of them.
+    pub(super) main_in_front: bool,
     pub(crate) width: std::cell::Cell<Option<f32>>,
 }
 
@@ -244,6 +246,7 @@ fn focused(s: &mut State, active: bool, tx: &mut Tx) {
         && host.owner.is_none()
     {
         host.over_main = overlaps_main(host.window.placement(), crate::desktop::main_placement());
+        s.popouts.main_in_front = false;
     }
     if !active {
         dismiss_window_menu(s, tx.window_key());
@@ -261,7 +264,8 @@ fn focused(s: &mut State, active: bool, tx: &mut Tx) {
 }
 
 /// The release notes keep the workbench waiting, so a click on it brings them back in front.
-pub(crate) fn main_focused(s: &State) {
+pub(crate) fn main_focused(s: &mut State) {
+    s.popouts.main_in_front = true;
     if update::news_visible(s)
         && let Some(host) = &s.popouts.panel
         && host.owner.is_none()
@@ -1368,6 +1372,26 @@ mod tests {
         rt.window_focus(true);
         rt.frame(0.);
         assert!(rt.find("popout-shade").is_none());
+        // A click on the desktop or in another app leaves the card behind the workbench.
+        // The app, not the scene, passes the workbench's own focus on.
+        rt.update(|s, _| main_focused(s));
+        rt.window_focus(false);
+        rt.frame(0.);
+        assert!(rt.find("popout-shade").is_none());
+        let card_focus = |rt: &mut rune::Runtime<State>, on| {
+            rt.with_window(&key, |w| {
+                w.window_focus(on);
+                w.frame(0.);
+            })
+            .unwrap();
+            rt.frame(0.);
+        };
+        card_focus(&mut rt, false);
+        card_focus(&mut rt, true);
+        assert!(rt.find("popout-shade").is_some());
+        // The card still lies over the workbench when the keyboard goes to another app.
+        card_focus(&mut rt, false);
+        assert!(rt.find("popout-shade").is_some());
         rt.with_window(&key, escape).unwrap();
         rt.frame(0.);
         assert!(rt.shared_window_keys().is_empty());
