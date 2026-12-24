@@ -22,7 +22,7 @@ pub async fn files(
     headers: HeaderMap,
     Query(query): Query<FileQuery>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     tokio::task::spawn_blocking(move || -> ApiResult {
         let project = workspace(&a, &a.read_db(), &bot)?;
         let dir = inside(&a, &project, &query.path)?;
@@ -88,7 +88,7 @@ pub async fn file_download(
     headers: HeaderMap,
     Query(query): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     tokio::task::spawn_blocking(move || {
         let project = workspace(&a, &a.read_db(), &bot)?;
         let root = inside(&a, &project, "")?;
@@ -123,7 +123,7 @@ pub async fn draft_from_workspace(
     headers: HeaderMap,
     Query(query): Query<WorkspaceAttachment>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     check_central_draft_write(&a, &headers, &query.thread)?;
     tokio::task::spawn_blocking(move || {
         let project = workspace(&a, &a.read_db(), &bot)?;

@@ -226,11 +226,15 @@ pub fn version_bytes(keep: &FsPath, key: &str, id: &str) -> Option<Vec<u8>> {
     std::fs::read(dir.join(id)).ok()
 }
 
-/// `bytes` in place of `path`, all at once: a reader sees the old file or the new one.
+/// `bytes` in place of `path`, all at once: a reader sees the old file or the new one. Who may
+/// read it stays the same.
 pub fn save_bytes(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut saved = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(FsPath::new(".")))?;
     saved.write_all(bytes)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        let _ = saved.as_file().set_permissions(metadata.permissions());
+    }
     saved.persist(path)?;
     Ok(())
 }

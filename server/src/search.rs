@@ -964,30 +964,14 @@ struct MemoryBot {
 fn collect_memory_targets(
     c: &Connection,
     bot_id: Option<&str>,
-) -> rusqlite::Result<(Option<String>, Vec<MemoryBot>)> {
+) -> Result<(Option<String>, Vec<MemoryBot>), ApiError> {
     let shared = if bot_id.is_none() {
         Some(crate::memory::shared_text(c)?)
     } else {
         None
     };
-    let mut stmt = c.prepare(
-        "SELECT b.id, b.name
-         FROM bots b
-         JOIN managed_bot_workspaces w ON w.bot_id=b.id
-         LEFT JOIN bot_metadata m ON m.bot_id=b.id
-         WHERE m.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1)
-         ORDER BY b.created_at, b.id",
-    )?;
-    let rows = stmt
-        .query_map([bot_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut bots = Vec::new();
-    for (id, name) in rows {
-        if crate::special::is(c, &id)? {
-            continue;
-        }
+    for (id, name) in space::visible_bots(c, bot_id)? {
         let memory_path = crate::memory::hidden(c, &id, false).ok();
         let persona_path = crate::memory::hidden(c, &id, true).ok();
         let skills_dir = crate::memory::file(c, &id, "skills").ok();
@@ -1208,7 +1192,7 @@ pub async fn search(
 
     let app_bg = a.clone();
     let (hits, space_hits, memory_hits, widgets) =
-        tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let fts_ready = if want_chat {
                 sync_index_chunked(&app_bg)?
             } else {
