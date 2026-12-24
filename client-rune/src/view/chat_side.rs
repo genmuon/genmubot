@@ -105,14 +105,6 @@ pub(super) fn close(s: &mut State) {
     }
 }
 
-pub(super) fn toggle(s: &mut State) {
-    if s.chat_side {
-        close(s);
-    } else {
-        open(s);
-    }
-}
-
 /// Keep a docked panel visible, but get a floating panel out of the way of the result.
 pub(super) fn close_overlay(s: &mut State) {
     close_drawer(s);
@@ -158,6 +150,31 @@ pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
     window - dock - side - 30. >= super::island_dock::CHAT_WIDTH
 }
 
+/// The tabs the open chat has, as the toolbar's keys show them.
+pub(super) fn tabs(s: &State) -> impl Iterator<Item = crate::model::ChatSideTab> + '_ {
+    use crate::model::ChatSideTab;
+    [
+        ChatSideTab::Overview,
+        ChatSideTab::Context,
+        ChatSideTab::Changes,
+        ChatSideTab::Terminal,
+        ChatSideTab::Browser,
+    ]
+    .into_iter()
+    .filter(move |tab| has_tab(s, *tab))
+}
+
+fn has_tab(s: &State, tab: crate::model::ChatSideTab) -> bool {
+    use crate::model::ChatSideTab;
+    match tab {
+        ChatSideTab::Overview => true,
+        ChatSideTab::Context => super::conversation::context_meter(s, selected_bot(s)).is_some(),
+        ChatSideTab::Changes => can_show_changes(s),
+        ChatSideTab::Terminal => can_show_terminal(s),
+        ChatSideTab::Browser => s.virtual_browser_active(),
+    }
+}
+
 /// The tab in sight: the one chosen last or, where the open chat does not have it, Overview.
 fn shown_tab(s: &State) -> crate::model::ChatSideTab {
     use crate::model::ChatSideTab;
@@ -168,18 +185,16 @@ fn shown_tab(s: &State) -> crate::model::ChatSideTab {
     {
         return ChatSideTab::Overview;
     }
-    let has = match s.chat_side_tab {
-        ChatSideTab::Overview => true,
-        ChatSideTab::Context => super::conversation::context_meter(s, selected_bot(s)).is_some(),
-        ChatSideTab::Changes => can_show_changes(s),
-        ChatSideTab::Terminal => can_show_terminal(s),
-        ChatSideTab::Browser => s.virtual_browser_active(),
-    };
-    if has {
+    if has_tab(s, s.chat_side_tab) {
         s.chat_side_tab
     } else {
         ChatSideTab::Overview
     }
+}
+
+/// The panel would open on `tab`, whether or not another one was chosen that this chat lacks.
+pub(super) fn in_sight(s: &State, tab: crate::model::ChatSideTab) -> bool {
+    !s.chat_side && shown_tab(s) == tab
 }
 
 pub(super) fn shows(s: &State, tab: crate::model::ChatSideTab) -> bool {
@@ -1730,74 +1745,6 @@ fn changes_body(s: &State, k: &Kit) -> El {
     body
 }
 
-fn tab_keys(
-    k: &Kit,
-    typing: bool,
-    active: crate::model::ChatSideTab,
-    can_context: bool,
-    show_dev_tabs: bool,
-    can_terminal: bool,
-    can_browser: bool,
-) -> El {
-    use crate::model::ChatSideTab;
-    const STRIP: &str = "chat-side-tabs";
-    let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
-        super::tabs::scope(
-            k,
-            STRIP,
-            key,
-            (name, name),
-            glyph,
-            true,
-            active == tab,
-            false,
-            move |s| open_tab(s, tab),
-        )
-        // Only the message box keeps the keyboard: a tab's own field leaves with its tab.
-        .preserve_focus_on_press(typing)
-    };
-    super::tabs::choices(k, STRIP, "工作台")
-        .mr(BODY_PAD)
-        .child(tab(
-            ChatSideTab::Overview,
-            "chat-side-tab-overview",
-            "概览",
-            &icons::LAYOUT_DASHBOARD,
-        ))
-        .children(can_context.then(|| {
-            tab(
-                ChatSideTab::Context,
-                "chat-side-tab-context",
-                "上下文",
-                &icons::PIE_CHART,
-            )
-        }))
-        .children(show_dev_tabs.then(|| {
-            tab(
-                ChatSideTab::Changes,
-                "chat-side-tab-changes",
-                "代码",
-                &icons::CODE,
-            )
-        }))
-        .children(can_terminal.then(|| {
-            tab(
-                ChatSideTab::Terminal,
-                "chat-side-tab-terminal",
-                "终端",
-                &icons::TERMINAL,
-            )
-        }))
-        .children(can_browser.then(|| {
-            tab(
-                ChatSideTab::Browser,
-                "chat-side-tab-browser",
-                "浏览器",
-                &icons::GLOBE,
-            )
-        }))
-}
-
 /// The height the owner pulled the panel to, inside the `room` the window leaves it; `None`
 /// leaves it to the tab: as tall as the overview holds, the whole room for a shell or a page.
 pub(super) fn height(s: &State, room: f32) -> Option<f32> {
@@ -2000,11 +1947,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     use crate::model::ChatSideTab;
     let bot = selected_bot(s);
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
-    let show_dev_tabs = changes_eligible(s, bot);
-    let can_terminal = bot.is_some_and(|bot| crate::capabilities::terminal_for_bot(s, bot));
-    let can_browser = s.virtual_browser_active();
     let meter = super::conversation::context_meter(s, bot);
-    let show_tabs = show_dev_tabs || can_browser || meter.is_some();
     let active_tab = shown_tab(s);
     let title = match active_tab {
         ChatSideTab::Context => tr("上下文"),
@@ -2012,20 +1955,16 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         ChatSideTab::Terminal => tr("终端"),
         ChatSideTab::Browser => tr("浏览器"),
         ChatSideTab::Overview => {
-            // When tabs are visible, label the Overview tab; otherwise the name stands beside its face.
+            // The Bot's name stands beside its face.
             if settings.is_some() {
-                if show_tabs {
-                    tr("概览")
-                } else {
-                    String::new()
-                }
+                String::new()
             } else {
                 bot.and_then(|bot| bot["name"].as_str())
                     .map_or_else(|| tr("这段对话"), str::to_owned)
             }
         }
     };
-    let headed = show_tabs || !title.is_empty();
+    let headed = !title.is_empty();
     let title_el = text(title)
         .key("chat-side-title")
         .role("heading")
@@ -2035,25 +1974,14 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .truncate()
         .min_w(0.0)
         .grow(1.0);
-    // The highlighted top-right toggle directly above the panel owns collapsing it on desktop.
+    // The raised key in the toolbar right above closes the panel, and its neighbours change what
+    // it shows.
     let header = row()
         .instant_changes()
         .min_h(28.0)
-        .gap(8.0)
         .center_y()
         .pl(6.0)
-        .child(title_el)
-        .children(show_tabs.then(|| {
-            tab_keys(
-                k,
-                super::conversation::typing(s, super::quota::PHONE),
-                active_tab,
-                meter.is_some(),
-                show_dev_tabs,
-                can_terminal,
-                can_browser,
-            )
-        }));
+        .child(title_el);
     let side_w = width(s);
     let room = room.max(0.);
     let zoom = crate::theme::zoom(s);
@@ -2436,73 +2364,6 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_tabs_slide_on_one_track_and_commit_on_release() {
-        use rune::{Env, Runtime};
-        let s = State {
-            ready: true,
-            developer: true,
-            backend_session: Some(1),
-            bots: vec![json!({"id": "b1", "name": "Coder"})],
-            selected: Some("b1".into()),
-            chat_side: true,
-            ..State::default()
-        };
-        let mut rt = Runtime::new(
-            s,
-            |s, cx| {
-                crate::view::lens::begin(s, cx.window_key());
-                let k = crate::theme::kit(false);
-                row()
-                    .w_full()
-                    .justify_end()
-                    .child(panel(s, &k, 800.0))
-                    .children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
-            },
-            (500.0, 800.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        let selection = "selection-chat-side-tabs";
-        let start = rt.presented(selection).unwrap().0[0];
-        let target = rt.presented("chat-side-tab-changes").unwrap().0[0];
-        let (cx, cy) = rt.find("chat-side-tab-changes").unwrap();
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
-        // Single frame after click: changes content must already be at full opacity (instant).
-        rt.frame(0.0);
-        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
-        let (entering, opacity) = rt
-            .presented("chat-side-changes-empty")
-            .expect("changes empty state rendered on first frame");
-        assert_eq!(opacity, 1.0);
-        rt.frame(0.05);
-        let during = rt.presented(selection).unwrap().0[0];
-        assert!(start < during && during < target);
-        rt.settle_all();
-        rt.frame(0.0);
-        assert_eq!(rt.presented(selection).unwrap().0[0], target);
-        assert!(entering[0] > rt.presented("chat-side-changes-empty").unwrap().0[0]);
-        // Sliding the same icons back previews the move, committing only on release.
-        let (ox, oy) = rt.find("chat-side-tab-overview").unwrap();
-        rt.pointer_down(cx, cy);
-        rt.frame(0.);
-        assert!(rt.presented("tab-lens").is_some());
-        rt.pointer_move(ox, oy);
-        rt.frame(0.);
-        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
-        rt.pointer_up(ox, oy);
-        rt.frame(0.);
-        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Overview);
-        assert!(
-            !rt.elements()
-                .iter()
-                .any(|el| el.key.as_deref() == Some("tab-lens"))
-        );
-    }
-
-    #[test]
     fn large_russian_context_totals_fit_without_cutting_the_count() {
         use rune::{Env, Runtime};
         for width in [252.0, 460.0] {
@@ -2597,12 +2458,7 @@ mod tests {
             .find(|e| e.path.ends_with("chat-side-title"))
             .expect("chat-side-title rendered");
         assert_eq!(title_el.text.as_deref(), Some(tr("上下文").as_str()));
-        let [left, _, width, _] = rt.presented("chat-side-tabs").unwrap().0;
-        assert!(title_el.rect[0] + title_el.rect[2] <= left);
-        assert!(rt.find("chat-side-tab-browser").is_some());
-        assert!(rt.find("chat-side-tab-terminal").is_some());
-        assert!(rt.find("chat-side-tab-changes").is_some());
-        assert_eq!(width, 162.0, "five tabs on the compact track");
+        assert_eq!(tabs(&rt.state).count(), 5);
 
         // Multi-segment bar, breakdown rows, and compacted note render.
         assert!(rt.find("chat-side-context-bar").is_some());

@@ -74,7 +74,7 @@ pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
 }
 
 /// The chosen tab's face: the key face made opaque, raised off the track.
-fn chosen(k: &Kit, tab: El) -> El {
+pub(super) fn chosen(k: &Kit, tab: El) -> El {
     let face = crate::theme::face_fill(k).alpha(1.0);
     crate::theme::raise(k, tab.fill(face).hover(face))
 }

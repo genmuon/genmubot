@@ -2263,13 +2263,13 @@ fn side_tab() -> crate::model::ChatSideTab {
     }
 }
 
-/// A developer's toolbar in the window's corner: the repository, PR and context ring, then
-/// the side-panel and ⋯ keys. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
+/// A developer's toolbar in the window's corner: the PR, then the side panel's tabs
+/// and the ⋯ key. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
 pub fn chat_dev_corner(s: &mut State) {
     chat(s);
     // GENMUBOT_SCENE_FULL: the context nearly full and the run location offline.
     let full = std::env::var_os("GENMUBOT_SCENE_FULL").is_some();
-    // GENMUBOT_SCENE_PLAIN: someone outside developer mode, who sees only the context ring.
+    // GENMUBOT_SCENE_PLAIN: someone outside developer mode, who has no code, terminal or PR.
     s.developer = std::env::var_os("GENMUBOT_SCENE_PLAIN").is_none();
     let bot = s.selected.clone().unwrap_or_default();
     let used = if full { 176_000 } else { 126_400 };
@@ -4740,9 +4740,17 @@ mod localization_tests {
                 let toggle = bounds(&rt, "chat-side-toggle");
                 let more = bounds(&rt, "chat-more");
                 let badge = bounds(&rt, "thread-pending-badge");
-                assert!(
+                // A wide window's key holds the face and the count; a phone has them apart.
+                let apart = if toggle[2] > 40.0 {
+                    toggle[0] <= avatar[0]
+                        && avatar[0] + avatar[2] <= badge[0] + 0.5
+                        && badge[0] + badge[2] <= toggle[0] + toggle[2]
+                } else {
                     badge[0] + badge[2] <= avatar[0] + 0.5
                         && avatar[0] + avatar[2] <= toggle[0] + 0.5
+                };
+                assert!(
+                    apart
                         && toggle[0] + toggle[2] <= more[0] + 0.5
                         && more[0] + more[2] <= width + 0.5,
                     "{lang} {width}: {badge:?} {avatar:?} {toggle:?} {more:?}"
@@ -4756,7 +4764,7 @@ mod localization_tests {
                 if width > 320.0 {
                     let picker = bounds(&rt, "chat-thread-picker");
                     let title = bounds(&rt, "chat-heading");
-                    let badge = bounds(&rt, "thread-pending-badge");
+                    let badge = bounds(&rt, "thread-picker-badge");
                     let name = bounds(&rt, "bot-name-edit");
                     assert!(
                         picker[0] >= side[0]

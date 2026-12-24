@@ -2286,7 +2286,7 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     ]);
     let tabs = |rt: &Runtime<State>| {
         [
-            "chat-side-tab-overview",
+            "chat-side-toggle",
             "chat-side-tab-changes",
             "chat-side-tab-terminal",
         ]
@@ -2301,25 +2301,25 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     let header = |rt: &Runtime<State>| {
         assert!(rt.no("chat-side-close"));
         let keys = [
-            "chat-side-tab-overview",
+            "chat-side-toggle",
             "chat-side-tab-changes",
             "chat-side-tab-terminal",
+            "chat-more",
         ]
         .map(|key| rect(rt, key));
         let [left, _, width, _] = rect(rt, "chat-side");
-        let [x, y, w, h] = rect(rt, "chat-side-tabs");
-        assert_eq!(h, 28.0);
-        assert_eq!(left + width - (x + w), 12.0);
+        let [x, y, w, h] = rect(rt, "chat-tools");
+        assert_eq!(h, 32.0);
+        assert_eq!(left + width, x + w, "the keys end where the panel does");
         let [gear, _, size, _] = rect(rt, "bot-side-settings");
         let [card, _, card_w, _] = rect(rt, "bot-side-home");
-        assert_eq!(card + card_w, x + w, "card aligned with the switch track");
         assert_eq!(card + card_w - (gear + size), 6.0, "gear inside its card");
         for pair in keys.windows(2) {
             assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 2.0);
         }
         for [tx, ty, tw, th] in keys {
             assert!(tx > x && tx + tw < x + w);
-            assert_eq!([ty - y, tw, th], [2.0, 30.0, 24.0]);
+            assert_eq!([ty - y, tw, th], [2.0, 28.0, 28.0]);
         }
     };
     header(&rt);
@@ -2331,34 +2331,34 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
             .unwrap();
         (
             e.role,
-            e.item_selected,
+            e.expanded,
             e.label.unwrap_or_default(),
             e.help.unwrap_or_default(),
         )
     };
     assert_eq!(
-        tab(&rt, "chat-side-tab-overview"),
-        ("tab", true, tr("概览"), tr("概览"))
+        tab(&rt, "chat-side-toggle"),
+        ("button", Some(true), tr("这段对话"), String::new())
     );
     assert_eq!(
         tab(&rt, "chat-side-tab-changes"),
-        ("tab", false, tr("代码"), tr("代码"))
+        ("button", Some(false), tr("代码"), tr("代码"))
     );
     assert_eq!(
         tab(&rt, "chat-side-tab-terminal"),
-        ("tab", false, tr("终端"), tr("终端"))
+        ("button", Some(false), tr("终端"), tr("终端"))
     );
     rt.tap_key("chat-side-tab-changes");
     assert_eq!(
         tab(&rt, "chat-side-tab-changes"),
-        ("tab", true, tr("代码"), tr("代码"))
+        ("button", Some(true), tr("代码"), String::new())
     );
     assert_eq!(
         rect(&rt, "chat-side")[2],
         w,
         "code keeps the overview width"
     );
-    rt.tap_key("chat-side-tab-overview");
+    rt.tap_key("chat-side-toggle");
     let drag = |rt: &mut Runtime<State>, grip: &str, dx: f32, dy: f32| {
         let (x, y) = rt.find(grip).unwrap();
         rt.pointer_down(x, y);
@@ -2411,7 +2411,7 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     assert_eq!(rect(&rt, "chat-side")[2..], [520.0, 280.0]);
     rt.tap_key("chat-side-tab-changes");
     assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
-    rt.tap_key("chat-side-tab-overview");
+    rt.tap_key("chat-side-toggle");
     assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
     rt.tap_key("chat-side-tab-terminal");
     assert_eq!(tabs(&rt), before);
@@ -2472,7 +2472,7 @@ fn cancelling_a_chat_side_corner_drag_preserves_auto_sizing() {
     let baseline_overview = rect(&rt, "chat-side");
     rt.tap_key("chat-side-tab-terminal");
     let baseline_terminal = rect(&rt, "chat-side");
-    rt.tap_key("chat-side-tab-overview");
+    rt.tap_key("chat-side-toggle");
     rt.tap_key("chat-side-resize-bottom");
     assert_eq!(rt.state.chat_side_width, 0.0);
     assert_eq!(rt.state.chat_side_height, 0.0);

@@ -268,7 +268,7 @@ fn choice_key(prefix: &str, index: usize, target: Option<&str>) -> String {
     }
 }
 
-fn team_label(title: &str, has_hint: bool) -> String {
+pub(super) fn team_label(title: &str, has_hint: bool) -> String {
     if has_hint {
         format!("{title}, {}", tr("团队可见"))
     } else {
@@ -863,7 +863,7 @@ pub(super) fn heading(
 
 /// Says beside the open conversation's name that the team reads it: the one a shared Bot has for
 /// everybody, not a member's own nor an admin's extra one.
-fn team_hint(s: &State, k: &Kit, bot: &Value) -> Option<El> {
+pub(super) fn team_hint(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     let team = &bot["team"];
     let member = crate::model::chat_only(bot);
     // Until a team Bot is shared, only admins have it.
@@ -881,54 +881,6 @@ fn team_hint(s: &State, k: &Kit, bot: &Value) -> Option<El> {
             .color(k.c.text_muted)
             .max_lines(1)
     })
-}
-
-/// Which of the Bot's conversations is open, beside the context ring. Its name takes what the
-/// `chips` leave of `left` and goes where that is too little. That the team reads it is never
-/// cut, so the chips make way for it. Overview's picker says both itself.
-pub(super) fn open_conversation(
-    s: &State,
-    k: &Kit,
-    bot: &Value,
-    title: &str,
-    chips: &mut Vec<El>,
-    left: f32,
-) -> Option<El> {
-    if super::chat_side::on_overview(s) || conversation_choices(s, bot["id"].as_str()?).len() < 2 {
-        return None;
-    }
-    let hint = team_hint(s, k, bot);
-    // Less the button's own padding and gap.
-    let left = left - 23.0 - span(hint.as_slice());
-    if hint.is_some() {
-        fit(chips, left);
-    }
-    let left = (left - span(chips)).min(160.0);
-    let face = font(k, 12.0, 500.0);
-    // A letter or two would say nothing.
-    let named = left >= rune::text::measure(title, &[], face, None).0.min(48.0);
-    if !named && hint.is_none() {
-        return None;
-    }
-    let label = team_label(title, hint.is_some());
-    Some(
-        capsule_chip(k, "chat-conversation", Some(label.clone()))
-            .help(format!("{label}\n{}", tr("切换对话")))
-            // The picker takes its place, so whoever is typing keeps the keyboard.
-            .preserve_focus_on_press(!super::quota::PHONE)
-            .children(named.then(|| {
-                text(title.to_owned())
-                    .font(face)
-                    .color(k.c.text_base)
-                    .max_lines(1)
-                    .max_w(left)
-                    .truncate()
-            }))
-            .children(hint)
-            .on_press(|s: &mut State| {
-                super::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
-            }),
-    )
 }
 
 /// The selector belongs to the selected Bot's overview, a row of its card below its identity.
@@ -958,7 +910,7 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
         .children(hint)
         .children(
             super::sidebar::approval_badge(pending, k)
-                .map(|badge| badge.key("thread-pending-badge")),
+                .map(|badge| badge.key("thread-picker-badge")),
         );
     let label = tr("切换对话");
     let field = row()

@@ -9,14 +9,14 @@ fn the_chat_side_hides_its_terminal_where_the_bot_cannot_open_one() {
     });
     rt.tap_key("chat-side-toggle");
     rt.shown(&[
-        "chat-side-tab-overview",
+        "chat-side-toggle",
         "chat-side-tab-changes",
         "chat-side-tab-terminal",
     ]);
     rt.tap_key("chat-side-tab-terminal");
     // A backend that can't open a Bot's folder in a shell (Windows, a team) says so at start.
     rt.upd(|s| s.boot["node_capabilities"] = json!({"terminal": false}));
-    rt.shown(&["chat-side-tab-overview", "chat-side-tab-changes"]);
+    rt.shown(&["chat-side-toggle", "chat-side-tab-changes"]);
     assert!(rt.no("chat-side-tab-terminal"));
     assert!(
         rt.has("chat-side-body"),
@@ -1596,8 +1596,14 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
 }
 
 #[test]
-fn chat_header_avatar_opens_the_current_bot_directly_on_desktop_and_phone() {
-    for size in [(320., 700.), (390., 844.), (1180., 800.)] {
+fn chat_header_avatar_leads_to_the_current_bot_on_desktop_and_phone() {
+    // A wide window has Overview to show the Bot in, and its settings are one key on from there.
+    let mut wide = open_rt((1180., 800.), |s| s.avatars_bot = false);
+    wide.tap_key("chat-bot-avatar");
+    assert!(wide.state.chat_side && wide.panel().is_none());
+    wide.tap_key("bot-side-settings");
+    assert_eq!(wide.panel(), Some("bot-settings"));
+    for size in [(320., 700.), (390., 844.)] {
         let mut rt = open_rt(size, |s| s.avatars_bot = false);
         let [x, y, w, h] = rect(&rt, "chat-bot-avatar");
         let [sx, sy, sw, sh] = rect(&rt, "chat-side-toggle");
@@ -1629,11 +1635,11 @@ fn chat_header_avatar_tracks_the_model_and_respects_team_access() {
         s.bots[0]["model"] = json!("claude-opus-4");
     });
     assert!(portrait(&rt, "ai-portrait-claude"));
-    rt.clicks(&["chat-side-toggle", "bot-beta", "chat-bot-avatar"]);
-    assert!(rt.panel().is_none() && rt.state.bot_details.bot.is_none());
+    rt.clicks(&["bot-beta", "chat-bot-avatar"]);
+    assert!(rt.state.chat_side && rt.no("bot-side-settings"));
     assert!(!portrait(&rt, "ai-portrait-claude"));
     rt.upd(|s| s.bots[1]["team"]["role"] = json!("admin"));
-    rt.tap_key("chat-bot-avatar");
+    rt.tap_key("bot-side-settings");
     assert_eq!(rt.panel(), Some("bot-settings"));
     assert_eq!(rt.state.bot_details.bot.as_deref(), Some("beta"));
 }
@@ -1675,38 +1681,28 @@ fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
 }
 
+/// The toolbar never runs over the Bot list, and has every key in the narrowest wide window.
 #[test]
-fn the_chat_header_keeps_the_repository_shortcut_when_the_name_will_not_fit() {
-    let mut rt = open_rt((1280., 860.), fixtures::chat_dev_corner);
-    rt.shown(&["dev-repo-name", "dev-capsule-repo", "chat-bot-avatar"]);
-    rt.tap_key("dev-capsule-repo");
-    rt.shown(&["dev-capsule-repo", "dev-capsule-pull", "chat-bot-avatar"]);
-    assert!(rt.no("dev-repo-name"));
-    let [left, _, width, _] = rect(&rt, "chat-tools");
-    let side = rect(&rt, "chat-side");
-    assert!((left - side[0]).abs() < 1. && (width - side[2]).abs() < 1.);
-    rt.tap_key("chat-side-toggle");
-    assert!(rt.has("dev-repo-name"));
-}
-
-/// A wide window shows the developer's pills in the corner; one with too little room beside the
-/// Bot list keeps only the keys there, so the strip never runs over the list.
-#[test]
-fn the_corner_keeps_only_its_keys_when_the_pills_would_reach_the_bot_list() {
-    let wide = open_rt((1440.0, 900.0), fixtures::chat_dev_corner);
-    assert!(wide.has("dev-capsule-repo") && wide.has("chat-side-toggle"));
-    let mut wide = wide;
-    wide.tap_key(conversation::CONTEXT_MENU);
-    assert!(wide.state.chat_side);
-    assert_eq!(wide.state.chat_side_tab, crate::model::ChatSideTab::Context);
-    assert!(wide.has("chat-side-tab-context") && wide.has("chat-side-context-handoff"));
-    let tight = open_rt((800.0, 700.0), fixtures::chat_dev_corner);
-    // The small context ring stays.
-    assert!(tight.no("dev-capsule-repo") && tight.has("chat-side-toggle"));
-    assert!(tight.has(conversation::CONTEXT_MENU));
-    let tools = rect(&tight, "chat-tools");
-    let list = rect(&tight, "sidebar");
-    assert!(tools[0] > list[0] + list[2], "{tools:?} right of {list:?}");
+fn the_toolbar_stands_right_of_the_bot_list_with_every_key() {
+    for width in [800.0, 1000.0, 1440.0] {
+        let rt = open_rt((width, 800.0), |s| {
+            fixtures::chat_dev_corner(s);
+            s.backend_session = Some(1);
+            s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":3})];
+        });
+        rt.shown(&[
+            "chat-side-toggle",
+            conversation::CONTEXT_MENU,
+            "chat-side-tab-changes",
+            "chat-side-tab-terminal",
+            conversation::MORE_MENU,
+        ]);
+        let (tools, list) = (rect(&rt, "chat-tools"), rect(&rt, "sidebar"));
+        assert!(
+            tools[0] >= list[0] + list[2] && tools[0] + tools[2] <= width - 9.0,
+            "{width}: {tools:?} right of {list:?}"
+        );
+    }
 }
 
 #[test]
@@ -1716,7 +1712,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         s.developer = false;
     });
     assert!(plain.has(conversation::CONTEXT_MENU) && plain.has("chat-side-toggle"));
-    assert!(plain.no("dev-capsule-repo") && plain.no("dev-capsule-pull"));
+    assert!(plain.no("chat-side-tab-changes") && plain.no("dev-capsule-pull"));
     plain.tap_key(conversation::CONTEXT_MENU);
     assert_eq!(
         plain.state.chat_side_tab,
@@ -1734,7 +1730,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         Action::Scoped { action, .. } => matches!(action.as_ref(), Action::HandoffThread { .. }),
         other => matches!(other, Action::HandoffThread { .. }),
     }));
-    // No usage yet, no ring.
+    // No usage yet, no key.
     let fresh = open_rt((1440.0, 900.0), |s| {
         fixtures::chat_dev_corner(s);
         s.developer = false;
@@ -1857,7 +1853,7 @@ fn a_control_that_opens_the_side_panel_has_no_tooltip_while_it_shows() {
     for key in [
         "chat-side-toggle",
         conversation::CONTEXT_MENU,
-        "dev-capsule-repo",
+        "chat-side-tab-changes",
     ] {
         let control = |rt: &Runtime<State>| {
             let shown = rt.elements();
@@ -1869,63 +1865,65 @@ fn a_control_that_opens_the_side_panel_has_no_tooltip_while_it_shows() {
         rt.tap_key(key);
         assert!(rt.state.chat_side);
         assert_eq!(control(&rt), (name.clone(), None), "{key}");
-        rt.tap_key("chat-side-toggle");
+        rt.tap_key(key);
         assert!(!rt.state.chat_side);
         assert_eq!(control(&rt), (name, help), "{key}");
     }
 }
 
-/// The first row of the side panel holds its title and tabs. With neither, the Bot comes first.
+/// The first row of the side panel holds its title. Without one, the Bot comes first.
 #[test]
 fn the_side_panel_draws_no_empty_row_above_the_bot() {
-    let top = |rt: &Runtime<State>| rect(rt, "bot-side-home")[1] - rect(rt, "chat-side")[1];
-    let mut plain = runtime(state(), (1180.0, 800.0));
-    plain.tap_key("chat-side-toggle");
-    plain.hidden(&["chat-side-title", "chat-side-tabs"]);
-    let mut tabbed = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
-    tabbed.tap_key("chat-side-toggle");
-    tabbed.shown(&["chat-side-title", "chat-side-tabs"]);
-    assert!(top(&plain) + 28.0 <= top(&tabbed));
+    let mut rt = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+    rt.tap_key("chat-side-toggle");
+    rt.hidden(&["chat-side-title"]);
+    let top = rect(&rt, "bot-side-home")[1] - rect(&rt, "chat-side")[1];
+    assert!(top < 20.0, "{top}");
+    rt.tap_key(conversation::CONTEXT_MENU);
+    rt.shown(&["chat-side-title"]);
 }
 
-/// With the side panel open, the corner island is as wide as the panel and
-/// their edges line up.
+/// Opening the side panel, on any tab and however wide, moves nothing in the toolbar.
 #[test]
-fn the_toolbar_aligns_with_the_open_side_panel() {
+fn the_toolbar_stays_as_it_is_when_the_side_panel_opens() {
+    let every = [
+        "chat-tools",
+        "dev-capsule-pull",
+        "chat-side-toggle",
+        "chat-conversation",
+        "thread-pending-badge",
+        conversation::CONTEXT_MENU,
+        "chat-side-tab-changes",
+        "dev-repo-name",
+        "chat-side-tab-terminal",
+        conversation::MORE_MENU,
+    ];
     for width in [0.0, 520.0] {
-        let rt = open_rt((1440.0, 900.0), |s| {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
             fixtures::chat_dev_corner(s);
-            s.chat_side = true;
+            s.backend_session = Some(1);
             s.chat_side_width = width;
+            s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":2})];
         });
-        let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
-        assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
-        assert!((tools[2] - side[2]).abs() < 1.0, "{tools:?} over {side:?}");
+        let places = |rt: &Runtime<State>| every.map(|key| rect(rt, key));
+        let before = places(&rt);
+        for key in [
+            "chat-side-toggle",
+            conversation::CONTEXT_MENU,
+            "chat-side-tab-changes",
+            "chat-side-tab-terminal",
+        ] {
+            rt.tap_key(key);
+            assert!(rt.state.chat_side, "{key}");
+            assert_eq!(places(&rt), before, "{key} open");
+        }
+        rt.tap_key("chat-side-tab-terminal");
+        assert!(!rt.state.chat_side);
+        assert_eq!(places(&rt), before, "closed");
     }
 }
 
-/// Whatever the ring, the badge and the keys leave no room for goes, the repository first.
-#[test]
-fn the_toolbar_never_reaches_past_the_open_side_panel() {
-    let mut rt = open_rt((1440.0, 900.0), |s| {
-        fixtures::chat_dev_corner(s);
-        let path = crate::view::dev_context_path(s.selected.as_deref().unwrap(), None);
-        let mut context = s.panel_cache[&path].clone();
-        context["repo"] = json!("team/a-repository-with-a-long-name");
-        context["context"]["used_tokens"] = json!(199_999);
-        s.put(path, context);
-        s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":3})];
-    });
-    rt.shown(&["dev-capsule-repo", "dev-capsule-pull"]);
-    rt.tap_key(conversation::CONTEXT_MENU);
-    let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
-    assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
-    rt.shown(&["dev-capsule-pull", "thread-pending-badge"]);
-    rt.hidden(&["dev-capsule-repo"]);
-}
-
-/// On a computer the toolbar says which of a Bot's conversations is open, as a phone's header does,
-/// unless the picker right below it already says so.
+/// On a computer the toolbar says which of a Bot's conversations is open, as a phone's header does.
 #[test]
 fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
     const NAME: &str = "chat-conversation";
@@ -1942,18 +1940,13 @@ fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
     assert!(open(1280.0, 1, json!(["fixture-work"])).no(NAME));
     assert!(open(390.0, 1, Value::Null).no(NAME));
     let mut rt = open(1280.0, 1, Value::Null);
-    let ring = rect(&rt, conversation::CONTEXT_MENU);
-    let name = rect(&rt, NAME);
-    assert!(rt.has_text("主对话") && name[0] + name[2] <= ring[0]);
-    for tab in ["chat-side-tab-context", "chat-side-toggle"] {
-        rt.tap_key(NAME);
-        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Overview);
-        assert!(rt.state.chat_side && rt.has(conversation::THREAD_MENU) && rt.no(NAME));
-        assert_eq!(rect(&rt, conversation::CONTEXT_MENU), ring);
-        rt.tap_key(tab);
-        assert!(rt.no(conversation::THREAD_MENU) && rt.has(NAME));
-    }
-    // Who is typing goes on: a space does not press what took the name's place.
+    let (key, name) = (rect(&rt, "chat-side-toggle"), rect(&rt, NAME));
+    assert!(rt.has_text("主对话") && name[0] > key[0] && name[0] + name[2] < key[0] + key[2]);
+    rt.tap_key(NAME);
+    assert!(rt.state.chat_side && rt.has(conversation::THREAD_MENU));
+    rt.tap_key(NAME);
+    assert!(!rt.state.chat_side);
+    // Who is typing goes on: a space does not press the key again.
     rt.tap_key("composer-input");
     rt.tap_key(NAME);
     key_press(&mut rt, Key::Text(" ".into()));
@@ -2002,9 +1995,8 @@ fn only_a_conversation_the_team_reads_says_so_beside_its_name() {
             s.private_thread = own.map(str::to_owned);
         });
         assert_eq!(rt.has_text("团队可见"), read, "{team} {thread:?}");
-        // The picker takes over from the toolbar.
         rt.tap_key("chat-conversation");
-        assert!(rt.no("chat-conversation") && rt.has(conversation::THREAD_MENU));
+        assert!(rt.has("chat-conversation") && rt.has(conversation::THREAD_MENU));
         assert_eq!(rt.has_text("团队可见"), read, "{team} {thread:?}");
     }
 }
@@ -2016,9 +2008,9 @@ fn a_conversation_the_team_reads_is_named_once_to_a_screen_reader() {
         s.bots[0]["team"] = json!({"role":"admin","department":""});
         s.threads = vec![json!({"id":"extra","title":"本周计划"})];
     });
-    for control in ["chat-conversation", conversation::THREAD_MENU] {
+    for control in ["chat-side-toggle", conversation::THREAD_MENU] {
         if control == conversation::THREAD_MENU {
-            rt.tap_key("chat-conversation");
+            rt.tap_key("chat-side-toggle");
         }
         let nodes = rt.accessibility_tree().nodes;
         let (_, key) = nodes
@@ -2031,57 +2023,6 @@ fn a_conversation_the_team_reads_is_named_once_to_a_screen_reader() {
             assert_eq!(heard.matches(word).count(), 1, "{control}: {heard}");
         }
     }
-}
-
-/// The name takes the room the rest of the toolbar leaves it, then goes; the ring, the keys and
-/// the panel's edges stay where they are. That the team reads it is never cut: the chips go first.
-#[test]
-fn the_conversation_s_name_gives_way_before_anything_else_in_the_toolbar() {
-    const NAME: &str = "chat-conversation";
-    let open = |thread: Option<&str>, threads: usize, team: Value, side: f32| {
-        open_rt((1600.0, 900.0), |s| {
-            fixtures::chat_dev_corner(s);
-            let bot = s.selected.clone().unwrap();
-            s.bots.iter_mut().find(|b| b["id"] == bot).unwrap()["team"] = team;
-            let context = s.panel_cache[&crate::view::dev_context_path(&bot, None)].clone();
-            s.put(crate::view::dev_context_path(&bot, thread), context);
-            s.thread = thread.map(str::to_owned);
-            s.threads = vec![json!({"id":"saved","title":"本周计划".repeat(40)}); threads];
-            s.chat_side = side > 0.0;
-            s.chat_side_tab = crate::model::ChatSideTab::Context;
-            s.chat_side_width = side;
-        })
-    };
-    let plain = open(None, 0, Value::Null, 0.0);
-    let ring = rect(&plain, conversation::CONTEXT_MENU);
-    let rest = rect(&plain, "chat-tools")[2];
-    let beside = |thread: Option<&str>, team: Value, room: f32| {
-        let rt = open(thread, 1, team, rest + room);
-        let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
-        assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
-        assert!((tools[2] - side[2]).abs() < 1.0, "{tools:?} over {side:?}");
-        assert_eq!(rect(&rt, conversation::CONTEXT_MENU), ring);
-        rt
-    };
-    let named = |room: f32| {
-        let rt = beside(Some("saved"), Value::Null, room);
-        assert!(rt.has("dev-capsule-repo") && rt.has("dev-capsule-pull"));
-        rt.has(NAME).then(|| rect(&rt, NAME)[2])
-    };
-    assert_eq!(named(30.0), None);
-    let (cut, whole) = (named(120.0).unwrap(), named(320.0).unwrap());
-    assert!(cut > 60.0 && cut < 120.0, "{cut}");
-    assert_eq!(whole, 160.0 + 16.0);
-
-    let shared = json!({"role":"admin","department":""});
-    let (tight, wide) = (
-        beside(None, shared.clone(), 30.0),
-        beside(None, shared, 320.0),
-    );
-    tight.hidden(&["dev-capsule-repo"]);
-    wide.shown(&["dev-capsule-repo", "dev-capsule-pull"]);
-    let hint = |rt: &Runtime<State>| el_text_rect(&rt.elements(), "团队可见")[2];
-    assert_eq!(hint(&tight), hint(&wide));
 }
 
 /// On Windows the toolbar sits under the caption keys, right-aligned as on
@@ -2474,7 +2415,7 @@ fn a_member_s_side_panel_has_the_chat_s_contents_and_none_of_the_bot_s_settings(
             "chat-side-recent",
             "chat-side-bookmark-2",
             "chat-side-file-a",
-            "chat-side-tab-context",
+            "dev-capsule-context",
         ]);
         rt.hidden(&[
             "bot-side-home",
@@ -2487,12 +2428,12 @@ fn a_member_s_side_panel_has_the_chat_s_contents_and_none_of_the_bot_s_settings(
         rt.tap_key(conversation::THREAD_MENU);
         rt.shown(&["thread-main", "thread-private", "thread-menu-new"]);
         rt.tap_key("thread-private");
-        rt.tap_key("chat-side-tab-context");
+        rt.tap_key("dev-capsule-context");
         rt.shown(&["chat-side-context-handoff"]);
         if developer {
             rt.tap_key("chat-side-tab-changes");
         }
-        rt.tap_key("chat-side-tab-overview");
+        rt.tap_key("chat-side-toggle");
         // Nothing the server would refuse a member was asked for.
         let mut asked = reads(&rt);
         assert_eq!(asked.len(), rt.state.actions.len());
@@ -2730,12 +2671,12 @@ fn sidebar_settings_are_reachable_from_every_workbench_tab() {
         assert_eq!(rt.panel(), Some("bot-settings"));
         assert!(rt.has("bot-name-input"), "rename from {tab:?}");
         assert_eq!(rt.state.chat_side_tab, tab);
-        assert!(rt.has("chat-side-tabs"));
+        assert!(rt.has("chat-tools"));
         rt.tap_key("bot-tab-library");
-        rt.shown(&["bot-details-nav", "bot-details-page", "chat-side-tabs"]);
+        rt.shown(&["bot-details-nav", "bot-details-page", "chat-tools"]);
         rt.tap_key("bot-details-close");
         assert!(rt.panel().is_none());
-        rt.shown(&["chat-side-tabs", "chat-side-tab-changes"]);
+        rt.shown(&["chat-tools", "chat-side-tab-changes"]);
     }
 }
 
@@ -2935,7 +2876,7 @@ fn the_sidebar_shows_its_tab_again_after_a_visit_to_a_chat_without_it() {
     };
     rt.tap_key("chat-side-toggle");
     for (tab, body) in [
-        ("chat-side-tab-context", "chat-side-context"),
+        ("dev-capsule-context", "chat-side-context"),
         ("chat-side-tab-changes", "chat-side-changes-empty"),
         ("chat-side-tab-terminal", "chat-side-terminal-body"),
         ("chat-side-tab-browser", "chat-side-browser-scroll"),
@@ -2975,7 +2916,7 @@ fn a_tab_that_comes_into_being_waits_for_what_was_begun_on_overview() {
         (
             ChatSideTab::Browser,
             "chat-side-browser-scroll",
-            "chat-virtual-browser-pill",
+            "chat-side-tab-browser",
         ),
     ] {
         for (begin, begun) in [

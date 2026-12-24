@@ -12,7 +12,7 @@ pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
-/// The context ring in the toolbar.
+/// The context pie in the toolbar.
 pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const READINESS_PANEL: &str = "chat-development-readiness";
 pub(super) const COMPUTER_GRANTS_PANEL: &str = "chat-computer-grants";
@@ -39,36 +39,48 @@ use composer::*;
 use dev_context::*;
 use thread_menus::*;
 
-/// Keep the actions in the window toolbar, without a separate glass surface. What is about the
-/// open conversation, `thread`, stands beside the keys.
-fn toolbar(pills: Vec<El>, thread: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
-    let chips = !pills.is_empty() || !thread.is_empty();
-    if !chips && keys.is_empty() {
+/// The window toolbar: two strips on one quiet ground. `links` lead out of the conversation;
+/// `keys` are the side panel's tabs, each opening its own and closing it again, and More.
+/// Opening the panel changes neither, so a second press at the same spot closes it.
+fn toolbar(links: Vec<El>, keys: Vec<El>, inset: f32, k: &Kit) -> Option<El> {
+    if links.is_empty() && keys.is_empty() {
         return None;
     }
-    let split = chips && !keys.is_empty();
-    let strip = row()
-        .key("chat-tools")
-        .min_w(0.0)
-        .min_h(32.0)
-        .px(2.0)
-        .gap(2.0)
-        .center_y()
-        .children(pills)
-        // Takes up whatever width the corner gives it (the side panel's), keeping the rest right:
-        // the context ring and the keys stay under the pointer that opens the panel.
-        .child(el().grow(1.0))
-        .children(thread)
-        .children(split.then(|| {
-            el().w(1.0)
-                .h(16.0)
-                .mx(4.0)
-                .fill(k.c.border_muted)
-                .a11y_hidden()
-        }))
-        .children(keys);
-    Some(strip)
+    // Clay's sunken fill is the page's own colour.
+    let ground = if crate::theme::is_clay(k) {
+        crate::theme::clay_tint(k)
+    } else {
+        crate::theme::well_fill(k)
+    };
+    let strip = |key: &str, tools: Vec<El>| {
+        (!tools.is_empty()).then(|| {
+            row()
+                .key(key)
+                .min_w(0.0)
+                .padding(inset)
+                .gap(2.0)
+                .center_y()
+                .radius(crate::theme::radius::PILL)
+                .fill(ground)
+                .children(tools)
+        })
+    };
+    Some(
+        row()
+            .key("chat-tools")
+            .min_w(0.0)
+            .min_h(32.0)
+            .gap(STRIP_GAP)
+            .center_y()
+            .children(strip("chat-links", links))
+            .children(strip("chat-keys", keys)),
+    )
 }
+
+/// The room between the toolbar's two strips.
+const STRIP_GAP: f32 = 8.0;
+/// The ground a strip shows around its 28-point tools.
+const STRIP_INSET: f32 = 2.0;
 
 /// The width these take in the toolbar, each with the gap beside it.
 fn span(tools: &[El]) -> f32 {
@@ -87,22 +99,13 @@ fn fit(chips: &mut Vec<El>, left: f32) {
     }
 }
 
-fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Option<El> {
+/// A phone's way to the virtual browser; a wide window has it among the toolbar's keys.
+fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str) -> Option<El> {
     if !s.virtual_browser_active() {
         return None;
     }
-    let vb = s.virtual_browser.as_ref()?;
-    let url = vb["url"].as_str().unwrap_or("");
-    let title = vb["title"].as_str().unwrap_or("");
-    let held = vb["held"] == true;
-    let host = super::panels::screen::display_host(url);
-    let caption = if !host.is_empty() {
-        host.to_owned()
-    } else if !title.is_empty() {
-        title.to_owned()
-    } else {
-        tr("虚拟浏览器")
-    };
+    let (at, held) = browser_page(s);
+    let caption = at.unwrap_or_else(|| tr("虚拟浏览器"));
     let dot_color = crate::theme::status(
         k.dark,
         if held {
@@ -112,13 +115,11 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
         },
     )
     .fill;
-    let open = !narrow && super::chat_side::shows(s, crate::model::ChatSideTab::Browser);
     let bot_id = bot_id.to_owned();
     let mut pill = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key("chat-virtual-browser-pill")
         .role("button")
         .label(format!("{}, {caption}", tr("虚拟浏览器")))
-        .expanded(open)
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
         .h(24.0)
@@ -155,15 +156,8 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
         ));
     }
     let pill = pill.on_press(move |s: &mut State| {
-        if narrow {
-            let target =
-                super::chat_side::virtual_browser_bot_id(s).unwrap_or_else(|| bot_id.clone());
-            super::panels::screen::open_virtual_browser_page(s, &target);
-        } else if super::chat_side::shows(s, crate::model::ChatSideTab::Browser) {
-            super::chat_side::toggle(s);
-        } else {
-            super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
-        }
+        let target = super::chat_side::virtual_browser_bot_id(s).unwrap_or_else(|| bot_id.clone());
+        super::panels::screen::open_virtual_browser_page(s, &target);
     });
     Some(crate::theme::surface(pill, s, k, 3))
 }
@@ -191,7 +185,7 @@ fn navigation_header(
         header = header.children(chat_tools(s, k, bot_id, bot, narrow, settings_width, spare));
     }
     header
-        .children(virtual_browser_pill(s, k, bot_id, narrow))
+        .children(narrow.then(|| virtual_browser_pill(s, k, bot_id)).flatten())
         .on_drawn_layout_tx(|s: &mut State, _, tx| {
             if !sync_side_reads(s) {
                 tx.live_only();
@@ -230,127 +224,61 @@ fn chat_tools(
     let help = bot.is_some_and(|b| b["special"] == "cat");
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
-    let (mut pills, ring) = if help || room {
-        if help && !narrow {
-            keys.push(help_back(k, key_size));
-        }
-        (Vec::new(), None)
-    } else {
-        dev_context_pills(
-            s,
-            k,
-            bot_id,
-            bot,
-            narrow,
-            settings_width,
-            spare >= PILLS_ROOM,
-        )
-    };
-    let mut thread = Vec::from_iter(ring);
+    if help && !narrow {
+        keys.push(help_back(k, key_size));
+    }
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let drawer_content =
-        narrow && !can_switch && super::chat_side::has_activity_or_bookmarks(s, bot_id);
-    let show_side = (!room || super::coordination::viewing_history(s))
-        && (!narrow
-            || can_switch
-            || drawer_content
-            || (!room && super::chat_side::recent::has_cards(s, bot_id)));
-    let side_toggle = if show_side {
-        let open = if narrow {
-            s.panel.as_deref() == Some(THREAD_MENU)
-        } else {
-            s.chat_side
-        };
-        if narrow {
+    let mut links = Vec::new();
+    if narrow {
+        let drawer_content = !can_switch && super::chat_side::has_activity_or_bookmarks(s, bot_id);
+        let show_side = (!room || super::coordination::viewing_history(s))
+            && (can_switch
+                || drawer_content
+                || (!room && super::chat_side::recent::has_cards(s, bot_id)));
+        let open = s.panel.as_deref() == Some(THREAD_MENU);
+        // The drawer shows it itself.
+        if show_side && !open {
+            keys.extend(
+                super::sidebar::approval_badge(pending, k)
+                    .map(|badge| badge.key("thread-pending-badge")),
+            );
+        }
+        if !room && let Some(bot) = bot {
+            keys.push(phone_face(s, k, bot, bot_id, name, settings_width));
+        }
+        if show_side {
             s.motion.mark_mounted_anchor("chat-side-toggle");
-        }
-        // The drawer and Overview's picker show it themselves.
-        let picker = if narrow {
-            open
-        } else {
-            super::chat_side::on_overview(s)
-        };
-        if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
-            let badge = badge.key("thread-pending-badge");
-            if narrow || thread.is_empty() {
-                keys.push(badge);
+            let label = tr(if drawer_content {
+                "这段对话"
+            } else if can_switch {
+                "切换对话"
             } else {
-                // The ring stays under the pointer when a press on it brings the count back.
-                thread.insert(0, badge);
-            }
-        }
-        let label = tr(if !narrow || drawer_content {
-            "这段对话"
-        } else if can_switch {
-            "切换对话"
-        } else {
-            "近期交互"
-        });
-        // Under the pointer that opened it, a tooltip would cover the panel's title.
-        let tooltip = if open {
-            String::new()
-        } else {
-            format!("{label}, {context}, {title}")
-        };
-        Some(
-            super::icon_key::round_icon_key(
-                "chat-side-toggle",
-                label,
-                &icons::PANEL_RIGHT,
-                key_size,
-                k,
-                if open {
-                    super::icon_key::Look::accent()
-                } else {
-                    super::icon_key::Look::default()
-                },
-                move |s| {
-                    if narrow {
+                "近期交互"
+            });
+            let glyph = strip_glyph(k, &icons::PANEL_RIGHT, open);
+            keys.push(
+                strip_key(k, "chat-side-toggle", label, key_size, open, glyph)
+                    .preserve_focus_on_press(!super::quota::PHONE)
+                    .a11y_value(format!("{context}, {title}"))
+                    .on_press(|s: &mut State| {
                         s.replies.recent_read = None;
                         open_panel(s, THREAD_MENU, None);
                         sync_side_reads(s);
-                    } else {
-                        super::chat_side::toggle(s);
-                    }
-                },
-            )
-            // Closing the panel takes its field away: then only the message box keeps the keyboard.
-            .preserve_focus_on_press(
-                !super::quota::PHONE && (!open || typing(s, super::quota::PHONE)),
-            )
-            .expanded(open)
-            .a11y_value(format!("{context}, {title}"))
-            .help(tooltip),
-        )
+                    }),
+            );
+        }
     } else {
-        None
-    };
-    if !room && let Some(bot) = bot {
-        let editable = super::bot_details::has_side_settings(bot);
-        let label = editable.then(|| format!("{name}, {}", tr("Bot 设置")));
-        let face = capsule_chip(k, "chat-bot-avatar", label)
-            .px(0.0)
-            .size(key_size, key_size)
-            .center()
-            .help(name)
-            .child(crate::art::avatar(s, bot, 24.0, k.dark).a11y_hidden());
-        let face = if editable {
-            let id = bot_id.to_owned();
-            face.press_scale((key_size - 1.0) / key_size)
-                .press_motion(super::motion::PRESS, super::motion::CONTROL_SPRING)
-                .on_press(move |s: &mut State| {
-                    if s.selected.as_deref() == Some(id.as_str()) {
-                        super::bot_details::open(s, &id, settings_width);
-                    }
-                })
-        } else {
-            face.role("img").label(name)
-        };
-        keys.push(super::icon_key::say_name(face, name.to_owned()));
+        // Beside the keys: More, the strips' insets and the gap between them.
+        let beside = key_size + 2.0 + 4.0 * STRIP_INSET + STRIP_GAP;
+        let left = spare - beside - span(&keys);
+        let whole = !room || super::coordination::viewing_history(s);
+        let named = bot.filter(|_| !room);
+        let (tabs, out) = side_keys(s, k, (bot_id, named), whole, left, settings_width);
+        keys.extend(tabs);
+        links = out;
     }
-    keys.extend(side_toggle);
     if room
         && !narrow
         && let Some(room_bot) = bot
@@ -392,43 +320,22 @@ fn chat_tools(
     if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
         keys.push(
-            round_icon_button(
-                MORE_MENU,
-                tr("更多操作"),
-                &icons::DOTS,
-                key_size,
-                k,
-                |s| open_panel(s, MORE_MENU, None),
+            super::icon_key::keeps_typing(
+                strip_key(
+                    k,
+                    MORE_MENU,
+                    tr("更多操作"),
+                    key_size,
+                    false,
+                    strip_glyph(k, &icons::DOTS, false),
+                ),
+                super::quota::PHONE,
             )
-            .expanded(s.panel.as_deref() == Some(MORE_MENU)),
+            .expanded(s.panel.as_deref() == Some(MORE_MENU))
+            .on_press(|s: &mut State| open_panel(s, MORE_MENU, None)),
         );
     }
-    if !narrow
-        && !room
-        && let Some(bot) = bot
-    {
-        // No wider than the panel under it, or than the chat while that is closed.
-        let limit = if s.chat_side {
-            spare.min(super::chat_side::width(s))
-        } else {
-            spare
-        };
-        // 16: the strip's padding, its gap and the hairline.
-        let left = limit - 16.0 - span(&thread) - span(&keys);
-        // Make room for the avatar before dropping the repository shortcut.
-        // The team visibility label still takes precedence over the whole chip.
-        if left < span(&pills)
-            && let Some(repo) = pills.first_mut()
-            && repo.children.last().and_then(El::key_ref) == Some("dev-repo-name")
-        {
-            repo.children.pop();
-        }
-        fit(&mut pills, left);
-        if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
-            thread.insert(0, name);
-        }
-    }
-    let tools = toolbar(pills, thread, keys, k);
+    let tools = toolbar(links, keys, if narrow { 0.0 } else { STRIP_INSET }, k);
     if !narrow {
         return tools;
     }
@@ -539,10 +446,193 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
     chat_tools(s, k, id, bot, false, settings_width, room)
 }
 
-/// About the widest the developer's chips get with their names at their 120-point caps, an
-/// offline run location and a high context share, plus the hairline and three keys: about 560.
-// Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
-const PILLS_ROOM: f32 = 590.0;
+/// The face on a phone, which has no Overview to show the Bot in: it opens the Bot's settings.
+fn phone_face(
+    s: &State,
+    k: &Kit,
+    bot: &Value,
+    bot_id: &str,
+    name: &str,
+    settings_width: f32,
+) -> El {
+    let glyph = crate::art::avatar(s, bot, FACE, k.dark);
+    let editable = super::bot_details::has_side_settings(bot);
+    if !editable {
+        let face = capsule_chip(k, "chat-bot-avatar", None)
+            .px((32.0 - FACE) / 2.0)
+            .h(32.0)
+            .role("img")
+            .label(name)
+            .help(name)
+            .child(glyph.a11y_hidden());
+        return super::icon_key::say_name(face, name.to_owned());
+    }
+    let id = bot_id.to_owned();
+    let label = format!("{name}, {}", tr("Bot 设置"));
+    strip_key(k, "chat-bot-avatar", label, 32.0, false, (glyph, FACE))
+        .help(name)
+        .on_press(move |s: &mut State| {
+            if s.selected.as_deref() == Some(id.as_str()) {
+                super::bot_details::open(s, &id, settings_width);
+            }
+        })
+}
+
+/// The Bot's face in the toolbar.
+const FACE: f32 = 24.0;
+
+/// The side panel's tabs, as keys of the toolbar, and the links that stand before them. Every key
+/// stays however little `left` leaves; the links go first, then what the keys say in words.
+fn side_keys(
+    s: &State,
+    k: &Kit,
+    (bot_id, bot): (&str, Option<&Value>),
+    whole: bool,
+    left: f32,
+    settings_width: f32,
+) -> (Vec<El>, Vec<El>) {
+    use crate::model::ChatSideTab;
+    let typing = typing(s, super::quota::PHONE);
+    let press = |key: El, tab: ChatSideTab| {
+        // Closing the panel takes its field away: then only the message box keeps the keyboard.
+        key.preserve_focus_on_press(!super::quota::PHONE && (!s.chat_side || typing))
+            .on_press(move |s: &mut State| {
+                if super::chat_side::shows(s, tab) {
+                    super::chat_side::close(s);
+                } else if super::chat_side::in_sight(s, tab) {
+                    super::chat_side::open(s);
+                } else {
+                    super::chat_side::open_tab(s, tab);
+                }
+            })
+    };
+    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let (title, context, _, pending) = heading(s, bot_id, bot, name);
+    let ctx = dev_context(s, bot_id, bot, false);
+    let repo = ctx.as_ref().filter(|_| s.developer).and_then(repository);
+    let mut keys = Vec::new();
+    // What each key may say, first come first served: where it is and the words.
+    let mut words: Vec<(usize, &'static str, String)> = Vec::new();
+    let hint = bot
+        .and_then(|bot| team_hint(s, k, bot))
+        .filter(|_| can_name(s, bot));
+    for tab in super::chat_side::tabs(s) {
+        let open = super::chat_side::shows(s, tab);
+        let key = match tab {
+            // A room's own chip already shows who is in it, and leads to its Overview only for
+            // the history of a collaboration.
+            ChatSideTab::Overview if !whole => continue,
+            ChatSideTab::Overview => {
+                let glyph = match bot {
+                    Some(bot) => (
+                        row()
+                            .key("chat-bot-avatar")
+                            .child(crate::art::avatar(s, bot, FACE, k.dark)),
+                        FACE,
+                    ),
+                    None => strip_glyph(k, &icons::PANEL_RIGHT, open),
+                };
+                let value = format!("{context}, {}", team_label(&title, hint.is_some()));
+                let label = tr("这段对话");
+                let key = strip_key(k, "chat-side-toggle", label.clone(), 28.0, open, glyph)
+                    .a11y_value(value.clone());
+                let key = if open {
+                    key
+                } else {
+                    key.help(format!("{label}, {value}"))
+                };
+                let badge = super::sidebar::approval_badge(pending, k)
+                    .map(|badge| badge.key("thread-pending-badge"));
+                let key = match (&hint, &badge) {
+                    (None, None) => key,
+                    _ => key.pr(6.0),
+                };
+                key.children(hint.clone()).children(badge)
+            }
+            ChatSideTab::Context => {
+                let Some(meter) = ctx.as_ref().and_then(|ctx| ctx.context.as_ref()) else {
+                    continue;
+                };
+                context_key(s, k, meter)
+            }
+            ChatSideTab::Changes => {
+                let label = match &repo {
+                    Some((_, about)) => format!("{}, {about}", tr("代码")),
+                    None => tr("代码"),
+                };
+                if let Some((short, _)) = &repo {
+                    words.push((keys.len(), "dev-repo-name", short.clone()));
+                }
+                let glyph = strip_glyph(k, &icons::CODE, open);
+                strip_key(k, "chat-side-tab-changes", label, 28.0, open, glyph)
+            }
+            ChatSideTab::Terminal => {
+                let glyph = strip_glyph(k, &icons::TERMINAL, open);
+                strip_key(k, "chat-side-tab-terminal", tr("终端"), 28.0, open, glyph)
+            }
+            ChatSideTab::Browser => {
+                let (at, held) = browser_page(s);
+                let mut label = tr("浏览器");
+                if let Some(at) = at {
+                    label = format!("{label}, {at}");
+                    words.push((keys.len(), "chat-side-browser-page", at));
+                }
+                let glyph = strip_glyph(k, &icons::GLOBE, open);
+                let key = strip_key(k, "chat-side-tab-browser", label, 28.0, open, glyph);
+                if held {
+                    let held = super::badge::Tone::Warning;
+                    key.pr(6.0)
+                        .child(super::badge::badge(tr("已接管"), held, k))
+                } else {
+                    key
+                }
+            }
+        };
+        keys.push(press(key, tab));
+    }
+    let mut left = left - span(&keys);
+    let mut links = match ctx.as_ref().filter(|_| s.developer) {
+        Some(ctx) => dev_links(s, k, bot_id, bot, ctx, settings_width),
+        None => Vec::new(),
+    };
+    fit(&mut links, left);
+    left -= span(&links);
+    let face = font(k, 12.0, 500.0);
+    let natural = |words: &str| rune::text::measure(words, &[], face, None).0.ceil();
+    for (at, name, line) in words {
+        let wide = natural(&line).min(120.0);
+        if said(wide) <= left {
+            say(&mut keys[at], name, &line, wide, k);
+            left -= said(wide);
+        }
+    }
+    // The open conversation's name takes what is left. A letter or two would say nothing.
+    let room = (left - said(0.0)).min(160.0);
+    if can_name(s, bot) && whole && room >= natural(&title).min(48.0) {
+        say(&mut keys[0], "chat-conversation", &title, room, k);
+    }
+    (keys, links)
+}
+
+/// Whether the Bot has several conversations, so the open one is worth naming.
+fn can_name(s: &State, bot: Option<&Value>) -> bool {
+    bot.and_then(|bot| bot["id"].as_str())
+        .is_some_and(|id| conversation_choices(s, id).len() >= 2)
+}
+
+/// The page the virtual browser is on, in a few words, and whether a person has taken it over.
+fn browser_page(s: &State) -> (Option<String>, bool) {
+    let Some(vb) = &s.virtual_browser else {
+        return (None, false);
+    };
+    let host = super::panels::screen::display_host(vb["url"].as_str().unwrap_or(""));
+    let at = if host.is_empty() {
+        vb["title"].as_str().unwrap_or("").to_owned()
+    } else {
+        host.to_owned()
+    };
+    (Some(at).filter(|at| !at.is_empty()), vb["held"] == true)
+}
 
 /// The chat's column: a reply at its widest between 20pt insets, with the owner's avatar beside it,
 /// so replies, the owner's messages and the composer share both edges.
