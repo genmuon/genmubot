@@ -367,7 +367,7 @@ pub(super) fn keep_attachment(
     };
     let name = std::path::Path::new(name)
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| crate::attachments::storable_name(n.to_string_lossy().into_owned()))
         .filter(|n| !n.starts_with('.') && crate::attachments::validate_name(n).is_ok())
         .unwrap_or_else(|| "附件".into());
     let kept = crate::attachments::store(

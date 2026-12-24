@@ -282,8 +282,20 @@ pub fn table_edit(
 ) -> Result<Value, String> {
     let edit = TableEdit::parse(arguments)?;
     let key = mine(&edit.path);
-    let (session, _) = session(a, &key, Some(""))?;
-    let added = edit.apply(&session, who)?;
+    let (session, made) = session(a, &key, Some(""))?;
+    let added = edit.apply(&session, who).inspect_err(|_| {
+        // Nothing went in, so the blank file made for it goes again.
+        if made {
+            // Not in the `if let`: the database would stay locked while the file goes.
+            let place = place(a, &a.db.lock().unwrap(), &key);
+            if let Ok(Place::Mine(file, _)) = place {
+                let _ = a.space.live.delete(&key, || match file.metadata()?.len() {
+                    0 => std::fs::remove_file(&file),
+                    _ => Ok(()),
+                });
+            }
+        }
+    })?;
     Ok(json!({"saved": below_mine(&key), "added": added}))
 }
 

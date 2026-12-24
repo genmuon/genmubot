@@ -217,7 +217,7 @@ fn take_locked(
     // Left by a copy that was killed or lost power half way; safe to sweep while holding the lock.
     for entry in fs::read_dir(into).into_iter().flatten().flatten() {
         if entry.file_name().to_string_lossy().starts_with(PARTIAL) {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = remove_tree(&entry.path());
         }
     }
     let stamp = local_stamp()?;
@@ -250,7 +250,11 @@ fn take_locked(
             return Ok(());
         }
         copy_personal_vault(data, &partial)?;
-        copy_tree(workspaces, &partial.join(WORKSPACES))?;
+        copy_tree_with(
+            workspaces,
+            &partial.join(WORKSPACES),
+            matches!(scope, Scope::Daily),
+        )?;
         if (matches!(scope, Scope::Daily) || is_manual_label(label)) && !workspaces.try_exists()? {
             fs::create_dir(partial.join(WORKSPACES))?;
         }
@@ -313,13 +317,13 @@ fn take_locked(
         Ok(())
     })();
     if let Err(e) = copied {
-        let _ = fs::remove_dir_all(&partial);
+        let _ = remove_tree(&partial);
         return Err(e);
     }
     let target = into.join(&name);
     fs::rename(&partial, &target)?;
     invalidate_size_cache(&target);
-    prune(into)?;
+    prune(into);
     Ok(target)
 }
 
@@ -374,17 +378,23 @@ fn space_directory(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Copies a folder with everything in it; links are copied as links. Nothing to copy is fine.
-/// macOS clones files, so even a large folder takes little time and room there.
+/// macOS clones files, so even a large folder takes little time and room there. Sockets, pipes
+/// and devices hold nothing to copy and are left out.
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_tree_with(from, to, false)
+}
+
+/// `skip_unreadable` leaves out what this account may not read, with its path in the log. Never
+/// for a copy whose source is then replaced or removed.
+fn copy_tree_with(from: &Path, to: &Path, skip_unreadable: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     if workspace_fs::shared_fs() {
         let target = workspace_fs::PinnedPath::entry(to)?;
-        return copy_tree_to_pinned(from, target.as_path());
+        return copy_to_pinned(from, target.as_path(), skip_unreadable);
     }
     let meta = match fs::symlink_metadata(from) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     let kind = meta.file_type();
     if workspace_fs::is_link(&meta) {
@@ -394,48 +404,91 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    if !kind.is_dir() {
-        return fs::copy(from, to).map(drop);
+    if workspace_fs::is_special(kind) {
+        return Ok(());
     }
+    if !kind.is_dir() {
+        return match fs::File::open(from) {
+            Ok(_) => fs::copy(from, to).map(drop),
+            Err(e) => left_out(from, e, skip_unreadable),
+        };
+    }
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) => return left_out(from, e, skip_unreadable),
+    };
     fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
+    for entry in entries {
         let entry = entry?;
-        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        copy_tree_with(&entry.path(), &to.join(entry.file_name()), skip_unreadable)?;
     }
     fs::set_permissions(to, meta.permissions())
 }
 
+/// `error` opening `from` for a copy: deleted meanwhile is as good as never there.
+fn left_out(from: &Path, error: io::Error, skip_unreadable: bool) -> io::Result<()> {
+    match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        io::ErrorKind::PermissionDenied if skip_unreadable => {
+            eprintln!("backup: left out {}: {error}", from.display());
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn copy_tree_to_pinned(from: &Path, target: &Path) -> std::io::Result<()> {
+    copy_to_pinned(from, target, false)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_to_pinned(from: &Path, target: &Path, skip_unreadable: bool) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let source = match workspace_fs::PinnedPath::entry(from) {
         Ok(source) => source,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     let meta = match fs::symlink_metadata(source.as_path()) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     if meta.is_dir() {
-        let source = workspace_fs::PinnedPath::directory(from)?;
+        // Not through `directory`, which says "not found" for one that may not be read.
+        let source = match workspace_fs::PinnedPath::open_pinned_directory(source.as_path()) {
+            Ok(source) => source,
+            Err(e) => return left_out(from, e, skip_unreadable),
+        };
+        let entries = match fs::read_dir(source.as_path()) {
+            Ok(entries) => entries,
+            Err(e) => return left_out(from, e, skip_unreadable),
+        };
         match fs::create_dir(target) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
         let destination = workspace_fs::PinnedPath::open_pinned_directory(target)?;
-        for entry in fs::read_dir(source.as_path())? {
+        for entry in entries {
             let name = entry?.file_name();
-            copy_tree_to_pinned(&from.join(&name), &destination.as_path().join(&name))?;
+            copy_to_pinned(
+                &from.join(&name),
+                &destination.as_path().join(&name),
+                skip_unreadable,
+            )?;
         }
         return fs::set_permissions(destination.as_path(), meta.permissions());
     }
     if meta.is_symlink() {
         return std::os::unix::fs::symlink(fs::read_link(source.as_path())?, target);
     }
-    let mut input = workspace_fs::open_pinned_regular(source.as_path())?;
+    if workspace_fs::is_special(meta.file_type()) {
+        return Ok(());
+    }
+    let mut input = match workspace_fs::open_pinned_regular(source.as_path()) {
+        Ok(input) => input,
+        Err(e) => return left_out(from, e, skip_unreadable),
+    };
     let mut output =
         tempfile::NamedTempFile::new_in(target.parent().ok_or(ErrorKind::InvalidInput)?)?;
     std::io::copy(&mut input, output.as_file_mut())?;
@@ -1007,21 +1060,50 @@ fn manual_backups(into: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn prune(into: &Path) -> std::io::Result<()> {
+/// `remove_dir_all`, through folders their owner may not write to as well: a copy keeps its
+/// source's modes, and Go's module cache for one is read-only.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fn unlock(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                unlock(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    match fs::remove_dir_all(path) {
+        #[cfg(unix)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && is_real_dir(path) => {
+            unlock(path)?;
+            fs::remove_dir_all(path)
+        }
+        removed => removed,
+    }
+}
+
+/// Best effort: a copy that will not go must not fail the one just finished.
+fn prune(into: &Path) {
+    let remove = |old: &Path| {
+        if let Err(e) = remove_tree(old) {
+            eprintln!("backup: could not remove {}: {e}", old.display());
+        }
+        invalidate_size_cache(old);
+    };
     for upgrades in [false, true] {
         let found = backups(into, upgrades);
         let keep = if upgrades { KEEP } else { KEEP_DAILY };
         for old in &found[..found.len().saturating_sub(keep)] {
-            fs::remove_dir_all(old)?;
-            invalidate_size_cache(old);
+            remove(old);
         }
     }
     let manual = manual_backups(into);
     for old in &manual[..manual.len().saturating_sub(MAX_MANUAL_BACKUPS)] {
-        fs::remove_dir_all(old)?;
-        invalidate_size_cache(old);
+        remove(old);
     }
-    Ok(())
 }
 
 /// How long ago it was made; none for a time ahead of the clock, so a clock set back
@@ -1415,7 +1497,7 @@ fn delete_backup_in(into: &Path, id: &str) -> Result<(), crate::ApiError> {
             "无效的备份名称".into(),
         ));
     }
-    fs::remove_dir_all(&target).map_err(|_| {
+    remove_tree(&target).map_err(|_| {
         crate::ApiError(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "删除备份失败".into(),
@@ -2276,6 +2358,13 @@ fn extract_limited(reader: impl io::Read, dest: &Path, limit: u64) -> Result<(),
                 .map_err(map_extract_io_err)?;
             if copied != size {
                 return Err(crate::bad("无效的备份归档文件"));
+            }
+            // The archive's other modes stay out: a restored file is its owner's alone.
+            #[cfg(unix)]
+            if parse_tar_octal(&header[100..108]).is_some_and(|mode| mode & 0o111 != 0) {
+                use std::os::unix::fs::PermissionsExt;
+                out.set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(map_extract_io_err)?;
             }
             skip_tar_padding(&mut tar, size)?;
         }

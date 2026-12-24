@@ -934,11 +934,23 @@ pub fn parse_markdown_metadata(raw: &str) -> SkillMetadata {
             .iter()
             .position(|l| matches!(l.trim(), "---" | "..."))
         {
-            for line in &lines[1..1 + close_rel] {
+            let mut front = lines[1..1 + close_rel].iter().peekable();
+            while let Some(line) = front.next() {
                 let Some((key, val)) = line.split_once(':') else {
                     continue;
                 };
-                let val = strip_yaml_quotes(val.trim());
+                let mut val = strip_yaml_quotes(val.trim());
+                // `>` or `|`: the value is the indented lines below it.
+                let block;
+                if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                    let more = |l: &&&str| l.trim().is_empty() || l.starts_with([' ', '\t']);
+                    block = std::iter::from_fn(|| front.next_if(more))
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    val = &block;
+                }
                 if val.is_empty() {
                     continue;
                 }
@@ -1451,6 +1463,14 @@ mod tests {
             ("周报".into(), "每周五汇总本周进展。".into())
         );
         assert_eq!(summary("", "weekly"), ("weekly".into(), String::new()));
+        for mark in [">", "|-"] {
+            let text =
+                format!("---\ndescription: {mark}\n  Fill forms.\n\n  name: no\nname: pdf\n---\n");
+            assert_eq!(
+                summary(&text, "x"),
+                ("pdf".into(), "Fill forms. name: no".into())
+            );
+        }
     }
 
     #[tokio::test]

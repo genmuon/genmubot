@@ -397,6 +397,11 @@ pub fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// A socket, pipe or device: opening one to copy it fails or never returns.
+pub fn is_special(kind: std::fs::FileType) -> bool {
+    !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
+}
+
 impl PinnedPath {
     #[cfg(target_os = "linux")]
     fn from_dir(directory: File) -> Self {
@@ -581,7 +586,8 @@ fn write_in(dir: &File, name: &OsStr, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let shared = dir.metadata()?.permissions().mode() & 0o070 != 0;
     let mode = if shared { 0o660 } else { 0o600 };
-    let part = format!(".{}.{}.part", name.to_string_lossy(), uuid::Uuid::new_v4());
+    // Without `name`: one near the length limit has no room for more.
+    let part = format!(".{}.part", uuid::Uuid::new_v4());
     replace_workspace_file_unix(dir, name, &part, bytes, mode, || Ok(()))
 }
 

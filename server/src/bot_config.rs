@@ -1863,7 +1863,7 @@ fn bot_owned_directory(
 }
 
 fn delete_bot_directory(path: &attachments::workspace_files::PinnedPath) -> Result<(), ApiError> {
-    match std::fs::remove_dir_all(path.as_path()) {
+    match crate::backup::remove_tree(path.as_path()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(conflict("没能删除所有 Bot 文件，请重试。")),
@@ -2746,10 +2746,14 @@ pub async fn patch(
     task_context::enrich(&a, &c, &mut bot)?;
     Ok(Json(bot))
 }
-/// A renamed Bot's own folder takes its new name, unless it is working in it now. A team's stays
+/// A renamed Bot's own folder takes its new name, unless it is working in it now or one of its
+/// files is open, whose session would bring the old folder back. A team's stays
 /// `bots/<id>`: that is what its sandboxes mount.
 fn follow_name(a: &App, c: &Connection, bot: &str, name: &str) {
-    if a.hooks.policy().in_team(a) || a.hooks.execution().moving(a, bot) {
+    if a.hooks.policy().in_team(a)
+        || a.hooks.execution().moving(a, bot)
+        || !a.space.live.under(&format!("bots/{bot}")).is_empty()
+    {
         return;
     }
     let Ok((project, busy)) = c.query_row(

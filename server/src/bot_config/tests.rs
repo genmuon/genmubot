@@ -613,6 +613,23 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     }
     let project = record_delete_workspace(&a, "erase", true);
     let kept = record_delete_workspace(&a, "keep", true);
+    let keep = tempfile::tempdir().unwrap();
+    a.space = Arc::new(crate::space::Hub::kept(
+        keep.path().join("Genmubot"),
+        keep.path().join("files"),
+        keep.path().to_owned(),
+    ));
+    let versions =
+        |id: &str| crate::space::keep::versions(keep.path(), &format!("bots/{id}/persona")).len();
+    for id in ["erase", "keep"] {
+        let (key, who) = (format!("bots/{id}/persona"), Default::default());
+        crate::space::keep::record(keep.path(), &key, None, "who it is", &who, true).unwrap();
+        let c = a.db();
+        crate::memory::snapshot_if_changed(&c, &format!("bot:{id}:MEMORY.md"), "secret", "user")
+            .unwrap();
+        c.execute("INSERT INTO bot_disabled_skills VALUES(?1,'weekly')", [id])
+            .unwrap();
+    }
     let _ = delete(State(a.clone()), Path("keep".into())).await.unwrap();
     let run = || delete_with_files(State(a.clone()), Path("erase".into()));
     assert_eq!(
@@ -625,8 +642,19 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     let cookies = |bot: &str| a.virtual_browser.bot_profile_dir(bot).unwrap();
     assert!(!cookies("erase").exists());
     assert!(cookies("keep").join("storage.json").is_file());
+    // Nor does anything it said stay behind outside its folder.
+    assert_eq!((versions("erase"), versions("keep")), (0, 1));
     {
         let c = a.db();
+        let left = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(
+            left("SELECT group_concat(scope) FROM memory_snapshots"),
+            "bot:keep:MEMORY.md"
+        );
+        assert_eq!(
+            left("SELECT group_concat(bot_id) FROM bot_disabled_skills"),
+            "keep"
+        );
         assert!(bot_workbench::bot(&a, &c, "erase").is_err());
         assert_eq!(
             c.query_row(
@@ -659,28 +687,29 @@ fn moved_aside_in(root: &FsPath) -> Vec<PathBuf> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn files_that_cannot_be_erased_yet_go_after_the_bot_and_not_under_the_lock() {
+async fn a_deletion_cut_off_while_erasing_is_finished_at_the_next_start() {
     use std::os::unix::fs::PermissionsExt;
     let (a, _temp) = fixture();
     let project = record_delete_workspace(&a, "erase", true);
-    let stuck = project.join("stuck");
-    std::fs::create_dir(&stuck).unwrap();
-    std::fs::write(stuck.join("file"), "x").unwrap();
-    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // The Bot is gone for good before any file is, so nothing waits for the disk.
+    // Read-only, as Go's module cache is, and erased all the same.
+    let cache = project.join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("file"), "x").unwrap();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
     let reply = delete_with_files(State(a.clone()), Path("erase".into())).await;
     assert_eq!(reply.unwrap().0["files_deleted"], true);
     assert!(bot_workbench::bot(&a, &a.db(), "erase").is_err());
-    let left = moved_aside_in(project.parent().unwrap());
-    assert_eq!(left.len(), 1);
+    assert!(moved_aside_in(project.parent().unwrap()).is_empty());
+    assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+    // As it is when the server stops between the commit and the erasing.
+    let left = project.with_file_name(".deleted-left");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("notes.txt"), "old").unwrap();
+    let saved = serde_json::to_string(&vec![(&project, &left)]).unwrap();
+    settings::set(&a.db(), &aside_key("erase"), &saved).unwrap();
     // Whatever takes the freed name is not what the next start erases.
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("new.txt"), "new Bot's work").unwrap();
-    std::fs::set_permissions(
-        left[0].join("stuck"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     resume_purges(&a).unwrap();
     for _ in 0..200 {
         if moved_aside(&a.db(), "erase").unwrap().is_empty() {
@@ -689,7 +718,7 @@ async fn files_that_cannot_be_erased_yet_go_after_the_bot_and_not_under_the_lock
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
-    assert!(!left[0].exists());
+    assert!(!left.exists());
     assert!(project.join("new.txt").is_file());
 }
 
@@ -1425,4 +1454,35 @@ fn a_preview_of_a_reply_reads_its_card_as_words() {
     let cut = &reply[..reply.find("\"c\"").unwrap()];
     assert_eq!(plain_reply(cut), "Extra spend is 150 USD.");
     assert_eq!(plain_reply("No card here"), "No card here");
+}
+
+#[tokio::test]
+async fn a_renamed_bots_folder_waits_for_its_open_files() {
+    let (a, _dir) = fixture();
+    let new = serde_json::from_value(json!({"name":"Ann"})).unwrap();
+    let bot = create(a.clone(), new).await.unwrap();
+    let id = bot["id"].as_str().unwrap().to_owned();
+    let folder = PathBuf::from(bot["project"].as_str().unwrap());
+    let rename = |name: &'static str| {
+        patch(
+            State(a.clone()),
+            Path(id.clone()),
+            Json(json!({"name":name})),
+        )
+    };
+    let file = folder.join("skills/plan.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "plan").unwrap();
+    let key = format!("bots/{id}/skills/plan.md");
+    let store = crate::space::live::Store::file(file.clone(), 1 << 20, None).unwrap();
+    a.space
+        .live
+        .open(&key, genmubot_collab::Kind::Page, store, true, &a.db)
+        .unwrap();
+    assert_eq!(rename("Bea").await.unwrap()["project"], bot["project"]);
+    assert!(file.exists());
+    a.space.live.delete(&key, || Ok(())).unwrap();
+    let moved = rename("Cleo").await.unwrap();
+    assert_ne!(moved["project"], bot["project"]);
+    assert!(!folder.exists());
 }

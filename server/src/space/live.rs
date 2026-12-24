@@ -426,8 +426,7 @@ impl Sessions {
         Some((to, session))
     }
 
-    #[cfg(unix)]
-    fn under(&self, key: &str) -> Vec<Arc<Session>> {
+    pub fn under(&self, key: &str) -> Vec<Arc<Session>> {
         self.open
             .lock()
             .unwrap()
