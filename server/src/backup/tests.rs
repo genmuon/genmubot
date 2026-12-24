@@ -2361,3 +2361,33 @@ fn lock_in_finder(path: &Path) {
     #[cfg(not(target_os = "macos"))]
     let _ = path;
 }
+
+#[test]
+fn copies_without_the_bots_folders_never_push_out_the_ones_with_them() {
+    let data = data();
+    let workspaces = data.path().join("away/Bot");
+    let into = tempfile::tempdir().unwrap();
+    for (n, folder) in ["bot-workspaces/ann", "bot-workspaces"]
+        .into_iter()
+        .cycle()
+        .take(2 * KEEP_DAILY)
+        .enumerate()
+    {
+        let old = into.path().join(format!("200001{:02}-000000", n + 1));
+        fs::create_dir_all(old.join(folder)).unwrap();
+        dated(&old, SystemTime::now() - DAY * (30 - n as u32));
+    }
+    let full = |into: &Path| {
+        let all = backups(into, false);
+        (all.iter().filter(|p| holds_folders(p)).count(), all.len())
+    };
+    let away = take(data.path(), &workspaces, into.path(), "", Scope::Daily).unwrap();
+    assert!(away.join(WORKSPACES).is_dir());
+    assert_eq!(full(into.path()), (KEEP_DAILY, 2 * KEEP_DAILY));
+    // Back again: only now does the oldest one with folders go.
+    fs::remove_dir_all(away).unwrap();
+    fs::create_dir_all(workspaces.join("ann")).unwrap();
+    take(data.path(), &workspaces, into.path(), "", Scope::Daily).unwrap();
+    assert_eq!(full(into.path()), (KEEP_DAILY, 2 * KEEP_DAILY - 1));
+    assert!(!into.path().join("20000101-000000").exists());
+}

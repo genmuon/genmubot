@@ -1060,17 +1060,25 @@ fn prune(into: &Path) {
         }
         invalidate_size_cache(old);
     };
-    for upgrades in [false, true] {
-        let found = backups(into, upgrades);
-        let keep = if upgrades { KEEP } else { KEEP_DAILY };
+    // Daily copies made while the disk with the Bots' folders is away hold none of them. They
+    // are counted apart, so they never push out the ones that do.
+    let (full, bare): (Vec<_>, Vec<_>) = backups(into, false)
+        .into_iter()
+        .partition(|copy| holds_folders(copy));
+    for (found, keep) in [
+        (full, KEEP_DAILY),
+        (bare, KEEP_DAILY),
+        (backups(into, true), KEEP),
+        (manual_backups(into), MAX_MANUAL_BACKUPS),
+    ] {
         for old in &found[..found.len().saturating_sub(keep)] {
             remove(old);
         }
     }
-    let manual = manual_backups(into);
-    for old in &manual[..manual.len().saturating_sub(MAX_MANUAL_BACKUPS)] {
-        remove(old);
-    }
+}
+
+fn holds_folders(copy: &Path) -> bool {
+    fs::read_dir(copy.join(WORKSPACES)).is_ok_and(|mut folders| folders.next().is_some())
 }
 
 /// How long ago it was made; none for a time ahead of the clock, so a clock set back
