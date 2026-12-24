@@ -314,6 +314,8 @@ pub async fn revoke(
         "DELETE FROM computer_grants WHERE bot_id=?1 AND computer=?2 AND app=?3",
         params![bot, r.computer, r.app],
     )?;
+    a.sync.bump_bots();
+    a.sync.bump_chat(&bot);
     let mut grants = json!(grants(&c, &bot)?);
     if let Some((member, _)) = &member {
         retain_member_grants(&mut grants, member);

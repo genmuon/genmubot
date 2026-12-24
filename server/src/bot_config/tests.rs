@@ -632,10 +632,12 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     }
     let _ = delete(State(a.clone()), Path("keep".into())).await.unwrap();
     let run = || delete_with_files(State(a.clone()), Path("erase".into()));
+    let widgets = a.sync.islands_revision();
     assert_eq!(
         run().await.unwrap().0,
         json!({"deleted":true,"id":"erase","files_deleted":true})
     );
+    assert!(a.sync.islands_revision() > widgets);
     assert!(!project.exists());
     assert!(kept.join("notes.txt").is_file());
     a.virtual_browser.shutdown_all().await;

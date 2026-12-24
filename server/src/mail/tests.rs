@@ -727,12 +727,15 @@ async fn reading_or_marking_a_letter_counts_as_a_change_and_listing_does_not() {
         request(&a, &hub, &call("GET", path, None)).await.unwrap();
     }
     assert_eq!(changes(&hub.store, "counted"), 0, "looking changes nothing");
+    let announced = a.sync.islands_revision();
     // The letter is read, which marks it so.
     request(&a, &hub, &call("GET", "/counted/messages/7", None))
         .await
         .unwrap();
     let read = changes(&hub.store, "counted");
     assert!(read > 0);
+    // The other devices are woken to read the count.
+    assert!(a.sync.islands_revision() > announced);
     let mark = call("PATCH", "/counted/messages/7", Some(json!({"seen": false})));
     request(&a, &hub, &mark).await.unwrap();
     assert_eq!(changes(&hub.store, "counted"), read + 1);
@@ -741,6 +744,57 @@ async fn reading_or_marking_a_letter_counts_as_a_change_and_listing_does_not() {
         .await
         .is_err());
     assert_eq!(changes(&hub.store, "counted"), read + 1);
+}
+#[tokio::test]
+async fn the_other_devices_hear_of_each_change_at_once() {
+    let solo = crate::solo_app();
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute_batch("INSERT INTO bots(id,name,provider,project) VALUES('m','m','codex','/'),('w','w','codex','/'); INSERT INTO bot_metadata(bot_id,is_main) VALUES('m',1),('w',0);").unwrap();
+    let island = islands::add(&solo, &c, "w", "邮箱", Some("mail")).unwrap();
+    let a = app(c);
+    let (port, out) = (
+        imap_server(Arc::default()).await,
+        smtp_server(Arc::default()).await,
+    );
+    let login = json!(fields("imap", port, out));
+    let islands = |a: &App| a.sync.islands_revision();
+    let boot = |a: &App| a.sync.boot_revision();
+    let bots = |a: &App| a.sync.bots_revision();
+    let grant = json!({"computer": "mac", "app": "shell"});
+    type Revision<'a> = &'a dyn Fn(&App) -> u64;
+    let cases: [(&str, String, Value, Revision); 5] = [
+        ("POST", format!("/api/mail/{island}/login"), login, &islands),
+        (
+            "POST",
+            format!("/api/mail/{island}/logout"),
+            json!({}),
+            &islands,
+        ),
+        (
+            "POST",
+            "/api/connectors/github/verify".into(),
+            json!({}),
+            &boot,
+        ),
+        ("DELETE", "/api/bots/w/computer-grants".into(), grant, &bots),
+        // Its widget goes to the main Bot.
+        ("DELETE", "/api/bots/w".into(), json!({}), &islands),
+    ];
+    for (method, path, body, revision) in cases {
+        let before = revision(&a);
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("host", format!("localhost:{}", crate::port()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let router = crate::business_router(&a, Router::new()).with_state(a.clone());
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(revision(&a) > before, "{path}");
+    }
 }
 #[tokio::test]
 async fn an_imap_mailbox_lists_reads_marks_moves_and_deletes() {

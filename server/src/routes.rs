@@ -395,7 +395,10 @@ fn track_connected(a: &App, category: &str, provider: &str) {
     }
 }
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
-    a.connectors.verify(&a, &id).await.map(Json).map_err(bad)
+    let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
+    // A failure is kept with the connector too.
+    a.sync.bump_boot();
+    result
 }
 async fn install_connector_cli(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors
