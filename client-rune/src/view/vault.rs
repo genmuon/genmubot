@@ -1418,11 +1418,12 @@ fn extra_fields(
             .center_y()
             .child(secret.w(0.0).min_w(0.0).grow(1.0))
             .child(remove);
-        let field = |label, control, width| {
+        // As wide as each other, so both labels move above their controls at once.
+        let field = |label, control| {
             super::field::field(k, tr(label), false, control)
                 .min_w(0.0)
                 .grow(1.0)
-                .flex_basis(width)
+                .flex_basis(212.0)
         };
         body = body.child(
             row()
@@ -1430,8 +1431,8 @@ fn extra_fields(
                 .gap(8.0)
                 .flex_wrap()
                 .key(format!("vault-extra-{i}"))
-                .child(field("字段名称", name, 192.0))
-                .child(field("密钥", value, 232.0)),
+                .child(field("字段名称", name))
+                .child(field("密钥", value)),
         );
     }
     let full = extra_rows(s).count() + usize::from(scalar_field(s)) >= MAX_EXTRA_FIELDS;
@@ -3334,7 +3335,8 @@ mod oss_tests {
     #[test]
     fn vault_field_pairs_wrap_by_available_width_and_align_at_control_height() {
         use rune::{Env, Runtime};
-        for width in [256., 320., 608.] {
+        // Wide enough to pair, in steps past where either label moves above its control.
+        for width in [256., 320., 480., 520., 560., 608., 640., 700.] {
             let mut s = personal_editor();
             new_item(&mut s, Scope::Personal, Kind::Credential(Template::Custom));
             set_extra(&mut s, 0, "productCode", "fixture");
