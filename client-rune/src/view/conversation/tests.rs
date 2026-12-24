@@ -113,7 +113,7 @@ fn the_context_is_fetched_for_everyone_and_the_repository_chips_are_a_developer_
         ..State::default()
     };
 
-    // Everyone fetches it (the context ring is everyone's): a single ReadPanel and a Null
+    // Everyone fetches it (the context key is everyone's): a single ReadPanel and a Null
     // placeholder.
     assert!(sync_dev_context(&mut s));
     let path = dev_context_path("b1", None);
@@ -148,7 +148,7 @@ fn the_context_is_fetched_for_everyone_and_the_repository_chips_are_a_developer_
 }
 
 #[test]
-fn virtual_browser_pill_shows_outside_developer_mode_and_opens_docked_browser_tab() {
+fn the_virtual_browser_has_a_key_outside_developer_mode_that_opens_its_tab() {
     use rune::{Env, Runtime};
 
     let bot = json!({"id": "b1", "name": "Helper"});
@@ -179,7 +179,8 @@ fn virtual_browser_pill_shows_outside_developer_mode_and_opens_docked_browser_ta
             let mut layout = col()
                 .w_full()
                 .h_full()
-                .child(navigation_header(s, &k, "b1", bot, false, 960.0));
+                .child(navigation_header(s, &k, "b1", bot, false, 960.0))
+                .children(corner_tools(s, &k, 960.0, 960.0));
             if s.chat_side {
                 layout = layout.child(super::chat_side::panel(s, &k, 720.0));
             }
@@ -190,13 +191,14 @@ fn virtual_browser_pill_shows_outside_developer_mode_and_opens_docked_browser_ta
     );
     rt.frame(0.0);
 
-    assert!(rt.find("chat-virtual-browser-pill").is_some());
+    assert!(rt.find("chat-side-tab-browser").is_some());
+    assert!(rt.find("chat-virtual-browser-pill").is_none());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(texts.iter().any(|t| t == "github.com"));
     assert!(texts.iter().any(|t| t == &tr("已接管")));
 
-    // Clicking the pill opens chat_side on ChatSideTab::Browser without dev-only tabs.
-    let (x, y) = rt.find("chat-virtual-browser-pill").unwrap();
+    // Its key opens chat_side on ChatSideTab::Browser without dev-only tabs.
+    let (x, y) = rt.find("chat-side-tab-browser").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0);
@@ -204,15 +206,14 @@ fn virtual_browser_pill_shows_outside_developer_mode_and_opens_docked_browser_ta
     assert!(rt.state.chat_side);
     assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Browser);
     assert!(super::panels::screen::browser_active(&rt.state));
-    assert!(rt.find("chat-side-tab-overview").is_some());
-    assert!(rt.find("chat-side-tab-browser").is_some());
+    assert!(rt.find("chat-side-toggle").is_some());
     assert!(rt.find("chat-side-tab-changes").is_none());
     assert!(rt.find("chat-side-tab-terminal").is_none());
     assert!(rt.find("chat-side-browser-body").is_some());
 }
 
 #[test]
-fn a_wide_chat_reserves_no_title_row_and_fits_the_virtual_browser_control() {
+fn a_wide_chat_reserves_no_title_row_even_with_a_virtual_browser() {
     let bot = json!({"id": "b1", "name": "Helper"});
     let s = State {
         ready: true,
@@ -240,8 +241,8 @@ fn a_wide_chat_reserves_no_title_row_and_fits_the_virtual_browser_control() {
         rt.frame(0.0);
         (rt.presented("chat-header").unwrap().0[3], rt.state)
     };
-    let (without_pill, mut s) = header_height(s);
-    assert_eq!(without_pill, 8.0);
+    let (plain, mut s) = header_height(s);
+    assert_eq!(plain, 8.0);
 
     s.virtual_browser = Some(json!({
         "active": true,
@@ -250,8 +251,7 @@ fn a_wide_chat_reserves_no_title_row_and_fits_the_virtual_browser_control() {
         "title": "Example",
         "held": false,
     }));
-    let (with_pill, _) = header_height(s);
-    assert_eq!(with_pill, without_pill + 24.0);
+    assert_eq!(header_height(s).0, plain);
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         (0, 0.0, 0)
     );
 
-    // The ring opens its tab, whose button dispatches Action::HandoffThread.
+    // The key opens its tab, whose button dispatches Action::HandoffThread.
     let mut s = State {
         developer: true,
         ready: true,
@@ -345,19 +345,18 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            let (pills, ring) = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
             let side = s
                 .chat_side
                 .then(|| super::super::chat_side::panel(s, &k, 600.0));
             col()
-                .children(toolbar(pills, Vec::from_iter(ring), Vec::new(), &k))
+                .children(corner_tools(s, &k, 1000.0, 1000.0))
                 .children(side)
         },
         (720.0, 720.0),
         rune::Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let (cx, cy) = rt.find(CONTEXT_MENU).expect("context ring should render");
+    let (cx, cy) = rt.find(CONTEXT_MENU).expect("context key should render");
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(0.0);
@@ -972,7 +971,7 @@ fn thread_menu_renders_pending_approvals_pin_inline_rename_and_pin_toggle() {
     rt.frame(0.0);
 
     // Header button shows pending approvals from non-active threads (t1 has 2; active main's 1 is excluded).
-    assert!(rt.find("thread-pending-badge").is_some());
+    assert!(rt.find("thread-picker-badge").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(texts.iter().any(|t| t == "待批 2"));
     assert!(texts.iter().any(|t| t == "待批 1"));
@@ -2109,4 +2108,67 @@ fn the_chat_and_the_bot_list_line_up() {
             "list insets",
         );
     }
+}
+
+/// The less room there is, the less the toolbar says, down to nothing but its keys. Every key
+/// stays, and so does that the team reads the conversation.
+#[test]
+fn the_toolbar_drops_words_to_fit_and_never_a_key() {
+    let mut s = State::default();
+    crate::fixtures::chat_dev_corner(&mut s);
+    s.backend_session = Some(1);
+    let id = s.selected.clone().unwrap();
+    let bot = s.bots.iter_mut().find(|bot| bot["id"] == id).unwrap();
+    bot["team"] = json!({"role": "admin", "department": ""});
+    s.threads = vec![json!({"id": "saved", "title": "本周计划", "pending_approvals": 3})];
+    s.virtual_browser = Some(json!({"active": true, "url": "https://example.com", "held": true}));
+    let mut rt = rune::Runtime::new(
+        s,
+        // The test hands the room over in a field nothing here reads.
+        |s: &State, _| {
+            row().children(corner_tools(
+                s,
+                &crate::theme::kit(false),
+                1000.0,
+                s.chat_side_drawn,
+            ))
+        },
+        (1000.0, 60.0),
+        rune::Env::new(false, 1.0),
+    );
+    let words = [
+        "dev-capsule-pull",
+        "dev-repo-name",
+        "chat-side-browser-page",
+        "chat-conversation",
+    ];
+    let mut said = Vec::new();
+    for room in (320..=760).step_by(10) {
+        rt.update(|s, _| s.chat_side_drawn = room as f32);
+        rt.frame(0.0);
+        for key in [
+            "chat-side-toggle",
+            CONTEXT_MENU,
+            "chat-side-tab-changes",
+            "chat-side-tab-terminal",
+            "chat-side-tab-browser",
+            MORE_MENU,
+        ] {
+            assert!(rt.find(key).is_some(), "{key} in {room}");
+        }
+        let hint = tr("团队可见");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(&hint))
+        );
+        let [_, _, wide, _] = rt.presented("chat-tools").unwrap().0;
+        assert!(wide <= room as f32 + 0.5, "{wide} in {room}");
+        let now = words.map(|key| rt.find(key).is_some());
+        if said.last() != Some(&now) {
+            said.push(now);
+        }
+    }
+    assert_eq!(said.first(), Some(&[false; 4]));
+    assert_eq!(said.last(), Some(&[true; 4]));
 }

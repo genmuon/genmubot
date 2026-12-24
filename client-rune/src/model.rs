@@ -744,7 +744,7 @@ pub enum TeamReply {
 pub enum ChatSideTab {
     #[default]
     Overview,
-    /// How much of the model's context the chat has used; everyone's, like the context ring.
+    /// How much of the model's context the chat has used; everyone's, like the key that shows it.
     Context,
     Changes,
     Terminal,

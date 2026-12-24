@@ -975,13 +975,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // right edge in less.
         let side_open = !narrow && !collaboration_page && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
+        if !narrow && let Some(tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
-            // With the side panel open, the toolbar is as wide as the panel under it.
-            if side_open && room > 0.0 {
-                tools = tools.min_w(side_w.min(room));
-            }
             corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
         let side = side_open && chat_side::fits_beside_chat(width, sidebar_width, side_w);

@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_tabs_travel_without_moving_the_title() {
+    fn the_side_panel_s_keys_share_one_travelling_face_and_stay_where_they_are() {
         for reduced in [false, true] {
             let mut s = State::default();
             crate::fixtures::chat_gallery(&mut s);
@@ -1099,21 +1099,25 @@ mod tests {
             rt.frame(0.);
             for (key, page) in [
                 ("chat-side-tab-changes", "chat-side-pane-Changes"),
-                ("chat-side-tab-overview", "chat-side-pane-Overview"),
+                ("chat-side-toggle", "chat-side-pane-Overview"),
             ] {
                 rt.settle_all();
                 rt.frame(0.);
                 let (x, y) = rt.find(key).unwrap();
+                let bar = rt.presented("chat-tools").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);
                 rt.frame(0.04);
                 let during = rt.presented(page).unwrap();
-                let header = rt.presented("chat-side-title").unwrap();
+                let face = rt.presented("selection-chat-tools").unwrap().0;
                 rt.settle_all();
                 rt.frame(0.);
                 let end = rt.presented(page).unwrap();
-                assert_eq!(rt.presented("chat-side-title").unwrap(), header);
+                assert_eq!(rt.presented("chat-tools").unwrap(), bar);
+                let there = rt.presented("selection-chat-tools").unwrap().0;
+                assert_eq!(there, rt.presented(key).unwrap().0);
+                assert_eq!(face != there, !reduced, "{key}: {face:?} {there:?}");
                 assert_eq!(during.1, 1.);
                 assert_eq!(
                     during.0[0] != end.0[0],
@@ -1142,8 +1146,7 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
 
-        assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
-        assert!(rt.find("chat-side-tabs").is_some());
+        assert!(rt.find("chat-tools").is_some());
         let nav = rt.presented("bot-details-nav").unwrap();
         let previous = rt.presented("settings-page-bot-profile").unwrap().0;
 
@@ -1156,7 +1159,7 @@ mod tests {
         let (page, opacity) = rt.presented("settings-page-bot-access").unwrap();
         assert_eq!(rt.presented("bot-details-nav").unwrap(), nav);
         assert!(rt.find("settings-page-bot-profile").is_none());
-        assert!(rt.find("chat-side-tabs").is_some());
+        assert!(rt.find("chat-tools").is_some());
         assert_eq!(opacity, 1.0);
         assert!(page[1] > previous[1]);
         rt.settle_all();

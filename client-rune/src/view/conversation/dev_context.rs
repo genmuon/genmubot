@@ -12,7 +12,7 @@ pub(crate) fn dev_context_path(bot_id: &str, thread: Option<&str>) -> String {
 }
 
 /// Whether the toolbar reads this conversation's context: a wide window and a plain Bot.
-/// Everyone gets the context ring; only developers get the repository and PR chips.
+/// Everyone gets the context key; only developers get the code, terminal and PR ones.
 pub(in crate::view) fn context_eligible(bot: Option<&Value>, narrow: bool) -> bool {
     !narrow && bot.is_some_and(|b| !b["members"].is_array() && b["special"].is_null())
 }
@@ -353,55 +353,176 @@ pub(super) fn capsule_chip(k: &Kit, key: &'static str, label: Option<String>) ->
     }
 }
 
-/// The context ring's 18 points: a faint track, the used share from twelve o'clock.
-pub(super) fn context_ring(share: f32, ink: rune::Color, k: &Kit) -> El {
+/// How full the context is, a pie among the toolbar's icons: their outline and ink, the used share
+/// filled from twelve o'clock. A ring with a little of it drawn would read as one that is loading.
+pub(super) fn context_pie(share: f32, ink: rune::Color) -> El {
     use std::f32::consts::{FRAC_PI_2, TAU};
-    const SIZE: f32 = 18.0;
-    let (c, line) = (SIZE / 2.0, 2.5);
-    let r = c - line / 2.0;
-    // The track is a border, not a stroke: a see-through stroke shows every joint of its curve.
-    let track = el()
-        .absolute(0.0, 0.0)
-        .size(SIZE, SIZE)
-        .radius(crate::theme::radius::PILL)
-        .border(line, k.c.text_base.alpha(0.12));
+    const SIZE: f32 = 16.0;
+    const LINE: f32 = 1.5;
+    let c = SIZE / 2.0;
     let mut shape = rune::Shape::new();
     if share > 0.0 {
-        let (from, to) = (-FRAC_PI_2, -FRAC_PI_2 + share.min(1.0) * TAU);
-        let steps = (((to - from) / TAU) * 48.0).ceil().max(2.0) as usize;
-        let arc: Vec<[f32; 2]> = (0..=steps)
-            .map(|i| {
-                let a = from + (to - from) * i as f32 / steps as f32;
-                [c + r * a.cos(), c + r * a.sin()]
-            })
-            .collect();
-        shape = shape.stroke_with(arc, false, line, rune::LineCap::Round, ink);
+        let r = c - LINE / 2.0;
+        let turn = share.min(1.0) * TAU;
+        let steps = (share.min(1.0) * 48.0).ceil().max(2.0) as usize;
+        let mut slice = vec![[c, c]];
+        slice.extend((0..=steps).map(|i| {
+            let a = turn * i as f32 / steps as f32 - FRAC_PI_2;
+            [c + r * a.cos(), c + r * a.sin()]
+        }));
+        shape = shape.fill(slice, ink);
     }
     row()
         .size(SIZE, SIZE)
         .a11y_hidden()
-        .child(track)
         .child(rune::canvas(shape).absolute(0.0, 0.0).size(SIZE, SIZE))
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(SIZE, SIZE)
+                .radius(crate::theme::radius::PILL)
+                .border(LINE, ink),
+        )
 }
 
-/// The toolbar's chips, few and icon-led. A developer's, while `chips` has room for them:
-/// the repository (its branch, worktree and where it runs in its hover help), the PR and the run
-/// location only while it is offline. Everyone's: the context ring, once there is usage to show,
-/// which opens the side panel's Context tab.
-pub(super) fn dev_context_pills(
+/// The room a key leaves right of its words.
+const WORD_PAD: f32 = 10.0;
+const GLYPH: &str = "strip-glyph";
+
+/// One key of the toolbar: a glyph `width` wide and, once [`say`] adds them, words on what it
+/// opens. `open` raises it while that is in sight, with the face the tabs of a strip share.
+pub(super) fn strip_key(
+    k: &Kit,
+    key: &'static str,
+    label: String,
+    size: f32,
+    open: bool,
+    (glyph, width): (El, f32),
+) -> El {
+    let anchor = key.to_owned();
+    let face = capsule_chip(k, key, Some(label.clone()))
+        .h(size)
+        .px((size - width) / 2.0)
+        .expanded(open)
+        .cursor(rune::Cursor::Default)
+        .hover_group()
+        .origin(0.5, 1.0)
+        .press_scale((size - 1.0) / size)
+        .press_motion(super::motion::PRESS, super::motion::CONTROL_SPRING)
+        // The open panel says it, and a tooltip would cover its title.
+        .help(if open { String::new() } else { label.clone() })
+        .child(row().key(GLYPH).center_y().a11y_hidden().child(glyph));
+    let face = if open {
+        face.hover(rune::Color::TRANSPARENT)
+            .paint_order(-1)
+            .child(super::motion::selection(
+                super::tabs::chosen(k, el()),
+                "chat-tools",
+                crate::theme::radius::PILL,
+            ))
+    } else {
+        face
+    };
+    super::icon_key::say_name(face, label).on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+        s.motion.record_anchor(&anchor, rect);
+        tx.live_only();
+    })
+}
+
+/// A [`strip_key`]'s glyph.
+pub(super) fn strip_glyph(k: &Kit, glyph: &'static rune::Icon, open: bool) -> (El, f32) {
+    let ink = if open { k.c.text_accent } else { k.c.icon_base };
+    let over = super::icons::action_hover_ink(k, ink);
+    (
+        super::icons::hover_glyph(glyph, 15.0, 2.0, [ink, over], open),
+        15.0,
+    )
+}
+
+/// Words beside a [`strip_key`]'s glyph, no wider than `most`, before anything else it says.
+pub(super) fn say(key: &mut El, name: &'static str, words: &str, most: f32, k: &Kit) {
+    let words = text(words.to_owned())
+        .key(name)
+        .font(font(k, 12.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1)
+        .max_w(most)
+        .truncate();
+    let after = |child: &El| child.key_ref() == Some(GLYPH);
+    let at = key.children.iter().position(after).map_or(0, |at| at + 1);
+    key.children.insert(at, words);
+    *key = std::mem::replace(key, el()).pr(WORD_PAD);
+}
+
+/// What [`say`] adds to a key's width: the words, the gap before them and the wider edge.
+pub(super) fn said(words: f32) -> f32 {
+    words + WORD_PAD
+}
+
+/// What a developer's Bot works on, for the Code key: a short name to write beside it, and all of
+/// it for the tooltip.
+pub(super) fn repository(ctx: &DevContext) -> Option<(String, String)> {
+    let (repo, branch) = (ctx.repo.unwrap_or_default(), ctx.branch.unwrap_or_default());
+    let short = repo.rsplit('/').next().unwrap_or(repo);
+    let short = if short.is_empty() { branch } else { short };
+    if short.is_empty() {
+        return None;
+    }
+    let mut about: Vec<String> = [repo, branch]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ctx.worktree {
+        about.push(tr("工作树"));
+    }
+    if let Some((node, true)) = ctx.node {
+        about.push(tr(node));
+    }
+    Some((short.to_owned(), about.join(", ")))
+}
+
+/// The Context key: a pie of the used share, which it also says in words once that runs high.
+pub(super) fn context_key(s: &State, k: &Kit, meter: &DevContextMeter) -> El {
+    let tone = meter.tone();
+    let ink = match tone {
+        ContextTone::Normal => k.c.icon_base,
+        ContextTone::Warning => k.c.warning.fg,
+        ContextTone::Danger => crate::theme::danger(k),
+    };
+    let share = meter.pct.map_or(0.0, |pct| pct as f32 / 100.0);
+    let open = super::chat_side::shows(s, crate::model::ChatSideTab::Context);
+    let used = genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]);
+    let key = strip_key(
+        k,
+        CONTEXT_MENU,
+        used,
+        28.0,
+        open,
+        (context_pie(share, ink), 16.0),
+    );
+    match meter.pct {
+        Some(pct) if tone != ContextTone::Normal => key.pr(8.0).child(
+            text(format!("{pct}%"))
+                .font(crate::theme::tnum(font(k, 12.0, 600.0)))
+                .color(ink)
+                .max_lines(1)
+                .a11y_hidden(),
+        ),
+        _ => key,
+    }
+}
+
+/// What a developer's Bot has open outside this conversation: its PR, and the computer it runs on
+/// while that is offline.
+pub(super) fn dev_links(
     s: &State,
     k: &Kit,
     bot_id: &str,
     bot: Option<&Value>,
-    narrow: bool,
+    ctx: &DevContext,
     settings_width: f32,
-    chips: bool,
-) -> (Vec<El>, Option<El>) {
+) -> Vec<El> {
     let mut pills: Vec<El> = Vec::new();
-    let Some(ctx) = dev_context(s, bot_id, bot, narrow) else {
-        return (pills, None);
-    };
-    let chips = chips && s.developer;
     let success_dot = crate::theme::status(k.dark, crate::theme::Kind::Success).fill;
     let dot = |color, size: f32| {
         el().size(size, size)
@@ -410,61 +531,9 @@ pub(super) fn dev_context_pills(
             .a11y_hidden()
     };
     let name_font = font(k, 12.0, 500.0);
-    // Like the side panel's tabs, the repository and the ring leave the message box the keyboard.
-    let typing = typing(s, super::quota::PHONE);
-
-    // The repository: its glyph and short name; the branch, worktree and node on hover.
-    if chips && (ctx.repo.is_some() || ctx.branch.is_some()) {
-        let full_repo = ctx.repo.unwrap_or_default();
-        let short = full_repo.rsplit('/').next().unwrap_or(full_repo);
-        let shown = if short.is_empty() {
-            ctx.branch.unwrap_or_default()
-        } else {
-            short
-        };
-        let glyph = if full_repo.contains('/') {
-            &icons::GITHUB
-        } else {
-            &super::panels::icons::FOLDER
-        };
-        let mut about: Vec<String> = [full_repo, ctx.branch.unwrap_or_default()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if ctx.worktree {
-            about.push(tr("工作树"));
-        }
-        if let Some((node, true)) = ctx.node {
-            about.push(tr(node));
-        }
-        let about = about.join(", ");
-        let open = super::chat_side::shows(s, crate::model::ChatSideTab::Changes);
-        let chip = capsule_chip(k, "dev-capsule-repo", Some(about.clone()))
-            // The tooltip would cover the tab it opened.
-            .help(if open {
-                String::new()
-            } else {
-                format!("{about}\n{}", tr("查看代码变更"))
-            })
-            .child(rune::icon(glyph, 14.0).color(k.c.icon_base).a11y_hidden())
-            .child(
-                text(shown)
-                    .key("dev-repo-name")
-                    .font(name_font)
-                    .color(k.c.text_base)
-                    .max_lines(1)
-                    .max_w(120.0)
-                    .truncate(),
-            );
-        let chip = chip.preserve_focus_on_press(typing);
-        pills.push(chip.on_press(|s: &mut State| {
-            super::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
-        }));
-    }
 
     // The PR: a dot while it is followed, then its number; it opens the PR card.
-    if let (true, Some((repo, number, following))) = (chips, ctx.pull) {
+    if let Some((repo, number, following)) = ctx.pull {
         let url = format!("https://github.com/{repo}/pull/{number}");
         let pull_bot = bot_id.to_owned();
         let ink = if following {
@@ -495,7 +564,7 @@ pub(super) fn dev_context_pills(
     }
 
     // Where it runs earns a chip only while that computer is offline.
-    if let (true, Some((node_name, false))) = (chips, ctx.node) {
+    if let Some((node_name, false)) = ctx.node {
         let label = tr(node_name);
         let offline_label = format!("{label}\u{2003}{}", tr("不在线"));
         let readiness = bot.and_then(crate::model::development_readiness_for);
@@ -537,47 +606,5 @@ pub(super) fn dev_context_pills(
         }
         pills.push(chip);
     }
-
-    // The context ring: quiet while there is room, its share in words once it runs high.
-    let ring = ctx.context.map(|meter| {
-        let tone = meter.tone();
-        let ink = match tone {
-            ContextTone::Normal => k.c.text_accent,
-            ContextTone::Warning => k.c.warning.fg,
-            ContextTone::Danger => crate::theme::danger(k),
-        };
-        let used = genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]);
-        let share = meter.pct.map_or(0.0, |pct| pct as f32 / 100.0);
-        let expanded = super::chat_side::shows(s, crate::model::ChatSideTab::Context);
-        let mut chip = capsule_chip(k, CONTEXT_MENU, Some(used.clone()))
-            // The open tab says it all, and the tooltip would cover its title.
-            .help(if expanded {
-                String::new()
-            } else {
-                format!("{used}\n{}", tr("查看上下文详情"))
-            })
-            .expanded(expanded)
-            .on_press(|s: &mut State| {
-                if super::chat_side::shows(s, crate::model::ChatSideTab::Context) {
-                    super::chat_side::close(s);
-                } else {
-                    super::chat_side::open_tab(s, crate::model::ChatSideTab::Context);
-                }
-            })
-            .px(5.0)
-            .gap(4.0)
-            .preserve_focus_on_press(typing)
-            .child(context_ring(share, ink, k));
-        if let (Some(pct), false) = (meter.pct, tone == ContextTone::Normal) {
-            chip = chip.child(
-                text(format!("{pct}%"))
-                    .font(crate::theme::tnum(font(k, 12.0, 600.0)))
-                    .color(ink)
-                    .max_lines(1)
-                    .a11y_hidden(),
-            );
-        }
-        chip
-    });
-    (pills, ring)
+    pills
 }
