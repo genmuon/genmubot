@@ -1325,6 +1325,59 @@ fn a_failed_payload_move_reattaches_the_original_history() {
 }
 
 #[tokio::test]
+async fn a_settings_file_is_typed_into_and_other_files_are_not() {
+    let (a, dir) = fixture();
+    let root = dir.path().join("Genmubot");
+    let file = root.join("run.sh");
+    std::fs::write(&file, "echo 1\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(root.join("gbk.json"), [0xb0, 0xa1, b'"']).unwrap();
+    std::fs::write(root.join("big.log"), vec![b'a'; collab::PLAIN_LIMIT + 1]).unwrap();
+    std::fs::write(root.join("a.pdf"), "x").unwrap();
+    for name in ["gbk.json", "big.log", "a.pdf"] {
+        let path = format!("mine/{name}");
+        let (status, said) = call(
+            &a,
+            "POST",
+            "/api/space/live/join",
+            json_body(json!({"path": path, "client": "a", "name": "a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {said}");
+    }
+    let open = || document(&a, &a.db.lock().unwrap(), "mine/run.sh").unwrap();
+    let (key, kind, store, writable) = open();
+    assert!(writable && kind == Kind::Page);
+    let session = a
+        .space
+        .live
+        .open(&key, kind, store, writable, &a.db)
+        .unwrap();
+    session
+        .local(
+            keep::Author {
+                name: "a".into(),
+                reader: None,
+            },
+            |doc| collab::set(doc, kind, "echo 2\r\n"),
+        )
+        .unwrap();
+    a.space.live.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo 2\r\n");
+    // A script still runs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+}
+
+#[tokio::test]
 async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
     let (a, dir) = fixture();
     let file = dir.path().join("Genmubot/报价.csv");
@@ -1371,6 +1424,23 @@ async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
         std::fs::read_to_string(&file).unwrap(),
         "名称,数量\r\n苹果,3\r\n"
     );
+
+    // A row taken out is put back whole, unless the file changed since.
+    let row = json!([{"do": "remove", "sheet": "", "rows": true, "at": 1, "count": 1}]);
+    let (status, saved) = call(&a, "POST", "/api/space/sheet", save(row)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "名称,数量\r\n");
+    let back = || save(json!([{"do": "back", "version": saved["before"]}]));
+    let (status, _) = call(&a, "POST", "/api/space/sheet", back()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "名称,数量\r\n苹果,3\r\n"
+    );
+    std::fs::write(&file, "名称\r\n").unwrap();
+    let (status, _) = call(&a, "POST", "/api/space/sheet", back()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "名称\r\n");
 
     // The company's NAS folder is only read; other files are not edited this way.
     let nas = dir.path().join("files/销售");

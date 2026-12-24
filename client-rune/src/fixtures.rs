@@ -4258,6 +4258,18 @@ pub fn space_card_empty(s: &mut State) {
     view::space::scenes::fixture_card(s, json!({"path": path, "name": name, "kind": "page"}));
 }
 
+/// A settings file being typed into.
+pub fn space_card_text(s: &mut State) {
+    chat(s);
+    let path = "mine/config.json";
+    let words = "{\n  \"name\": \"genmubot\",\n  \"port\": 8787,\n  \"languages\": [\n    \"zh\",\n    \"en\",\n    \"ja\"\n  ],\n  \"log\": {\n    \"level\": \"info\",\n    \"keep_days\": 30\n  }\n}\n";
+    view::space::page::scene(s, path, words, &[]);
+    view::space::scenes::fixture_card(
+        s,
+        json!({"path": path, "name": "config.json", "kind": "text"}),
+    );
+}
+
 /// A picture open in the card: it runs the card's width (the reading layout's bleed).
 pub fn space_card_image(s: &mut State) {
     chat(s);
@@ -5102,6 +5114,7 @@ mod localization_tests {
             ("space-card-preview", Box::new(space_card_preview)),
             ("space-card-image", Box::new(space_card_image)),
             ("space-card-sheet", Box::new(view::space::sheet::scene)),
+            ("space-card-text", Box::new(space_card_text)),
             ("image-region", Box::new(view::content::image_region::scene)),
             ("widgets", Box::new(widgets)),
             ("bot-list", Box::new(bot_list)),

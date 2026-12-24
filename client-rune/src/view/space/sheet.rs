@@ -4,18 +4,21 @@
 // Known limit: builds every column of each row in sight and looks merges up one by one; a column
 // window and a merge map if sheets thousands of columns wide or with thousands of merges lag.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use genmubot_client_core::collab::sheet::{self, Align, Book, Edit, Sheet, VAlign};
+use genmubot_client_core::collab::sheet::{self, Align, Book, Change, Edit, Sheet, VAlign};
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 use serde_json::Value;
 
-use super::super::{badge, notice, tabs};
+use super::super::{badge, notice};
 use super::{Op, Reply, SpaceState};
 use crate::model::State;
 use crate::theme::{font, tr};
+
+mod tools;
+use tools::{Open, Step, To, Whole};
 
 const KEY: &str = "space-sheet";
 /// The row numbers on the left and the column letters on top.
@@ -31,7 +34,7 @@ const EDIT_LIMIT: usize = 20_000;
 const BODY_LIMIT: usize = 4 * 1024 * 1024 - 64 * 1024;
 /// The chat attachment shown in the file viewer ("content").
 pub(crate) const PREVIEW: &str = "content";
-const LOCKED: &str = "这一格的公式和别的格子共用，在 Excel 里改";
+const LOCKED: &str = "这一格属于数组公式，在 Excel 里改";
 
 #[derive(Default)]
 pub(crate) struct Doc {
@@ -52,14 +55,29 @@ pub(crate) struct Doc {
     sending: Vec<Edit>,
     /// Saved while the file was being read again, for the copy that read brings.
     landed: Vec<Edit>,
+    /// Changes of shape and look, each sent alone after what was typed before it, and the one
+    /// on its way.
+    asks: VecDeque<(Step, To)>,
+    asking: Option<tools::Asking>,
+    /// The file changed under the copy on screen, which stays until it is read again.
+    stale: bool,
+    /// Rows or columns are moving: nothing is typed until they have.
+    moving: bool,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    menu: Option<(Open, String)>,
+    find: Option<TextEdit>,
+    /// A column being dragged to a width.
+    sizing: Option<(u32, f32)>,
     error: Option<String>,
 }
 
 impl Doc {
     pub(super) fn has_active_preedit(&self) -> bool {
-        self.typing
-            .as_ref()
-            .is_some_and(|edit| edit.preedit().is_some())
+        [&self.typing, &self.find]
+            .into_iter()
+            .flatten()
+            .any(|edit| edit.preedit().is_some())
     }
 
     /// The connection went: the file is read again, and a save that may not have landed is
@@ -69,6 +87,11 @@ impl Doc {
         unsent(self, sent);
         // The read that starts now leaves after every save already answered.
         self.landed.clear();
+        // A change that may or may not have landed shows in what is read.
+        self.asks.clear();
+        self.undo.clear();
+        self.redo.clear();
+        (self.asking, self.stale, self.moving) = (None, false, false);
         self.reading = false;
         self.book = None;
         self.error = None;
@@ -119,6 +142,16 @@ pub(crate) fn keep(s: &mut State) {
     {
         wanted.push((PREVIEW.to_owned(), url, name));
     }
+    // One closed with changes still to send is read until they are.
+    for (key, doc) in &s.space.sheets {
+        if !doc.asks.is_empty() && !wanted.iter().any(|(k, ..)| k == key) {
+            wanted.push((
+                key.clone(),
+                doc.url.clone(),
+                key.rsplit('/').next().unwrap_or(key).to_owned(),
+            ));
+        }
+    }
     // A cell still being typed into when its sheet goes is kept, as Enter would.
     let left: Vec<String> = s
         .space
@@ -134,12 +167,13 @@ pub(crate) fn keep(s: &mut State) {
         wanted.iter().any(|(k, url, _)| k == key && *url == doc.url)
             || !doc.waiting.is_empty()
             || !doc.sending.is_empty()
+            || doc.asking.is_some()
             || doc.reading
             || !doc.landed.is_empty()
     });
     for (key, url, name) in wanted {
         match s.space.sheets.get(&key) {
-            Some(doc) if doc.url == url && doc.book.is_some() => continue,
+            Some(doc) if doc.url == url && doc.book.is_some() && !doc.stale => continue,
             // Read again after the connection came back, keeping what was typed.
             Some(doc) if doc.url == url => {}
             _ => {
@@ -159,7 +193,7 @@ pub(crate) fn keep(s: &mut State) {
         }) {
             if let Some(doc) = s.space.sheets.get_mut(&key) {
                 doc.landed.clear();
-                doc.reading = true;
+                (doc.reading, doc.stale) = (true, false);
             }
             s.dispatch(action);
         }
@@ -175,14 +209,16 @@ pub(crate) fn keep(s: &mut State) {
             .map(|(key, _)| key.clone())
             .collect();
         for key in owed {
-            flush(s, &key);
+            tools::settle(s, &key);
         }
     }
 }
 
 /// Whether edits left waiting go now, shown or not.
 fn owes(doc: &Doc) -> bool {
-    doc.sending.is_empty() && !doc.waiting.is_empty() && doc.error.is_none()
+    doc.sending.is_empty()
+        && doc.asking.is_none()
+        && (!doc.waiting.is_empty() && doc.error.is_none() || !doc.asks.is_empty())
 }
 
 pub(super) fn loaded(space: &mut SpaceState, key: &str, url: &str, reply: Result<Reply, String>) {
@@ -193,11 +229,10 @@ pub(super) fn loaded(space: &mut SpaceState, key: &str, url: &str, reply: Result
     // A save answered while this read was out may be missing from it: the read can have left
     // before the save landed.
     let landed = std::mem::take(&mut doc.landed);
+    doc.moving = !doc.asks.is_empty() && doc.moving;
     doc.book = Some(match reply {
         Ok(Reply::Sheet(mut book)) => {
-            for edit in &landed {
-                apply(&mut book, edit);
-            }
+            book.apply(&landed);
             Ok(Rc::new(*book))
         }
         Ok(_) => Err(tr("打不开")),
@@ -207,30 +242,42 @@ pub(super) fn loaded(space: &mut SpaceState, key: &str, url: &str, reply: Result
 
 /// A save answered: what it carried is the file now, or the error says why not.
 pub(super) fn saved(s: &mut State, path: &str, reply: Result<Reply, String>) {
+    if s.space
+        .sheets
+        .get(path)
+        .is_some_and(|doc| doc.asking.is_some())
+    {
+        let reply = reply.map(|reply| match reply {
+            Reply::Json(item) => item,
+            _ => Value::Null,
+        });
+        tools::landed(s, path, reply);
+        return;
+    }
     if let Some(doc) = s.space.sheets.get_mut(path) {
         let sent = std::mem::take(&mut doc.sending);
         match reply {
-            Ok(_) => match &mut doc.book {
-                Some(Ok(book)) => {
-                    let book = Rc::make_mut(book);
-                    for edit in &sent {
-                        apply(book, edit);
-                    }
+            Ok(_) => {
+                if let Some(Ok(book)) = &mut doc.book {
+                    Rc::make_mut(book).apply(&sent);
                 }
                 // Being read again: kept for the copy that read brings.
-                None if doc.reading => doc.landed.extend(sent),
-                None | Some(Err(_)) => {}
-            },
+                if doc.reading {
+                    doc.landed.extend(sent);
+                }
+            }
             Err(error) => {
                 // Kept on screen to send again, under anything typed since; the next edit or
                 // Retry sends them, Discard drops them.
                 unsent(doc, sent);
                 doc.error = Some(error);
+                doc.asks.clear();
+                doc.moving = false;
                 return;
             }
         }
     }
-    flush(s, path);
+    tools::settle(s, path);
 }
 
 fn unsent(doc: &mut Doc, sent: Vec<Edit>) {
@@ -239,31 +286,6 @@ fn unsent(doc: &mut Doc, sent: Vec<Edit>) {
             .entry((edit.sheet, edit.row, edit.col))
             .or_insert(edit.value);
     }
-}
-
-/// A saved edit in the copy on screen, shown as the file's own number format would show it.
-fn apply(book: &mut Book, edit: &Edit) {
-    let Some(sheet) = book.sheets.iter().find(|sheet| sheet.name == edit.sheet) else {
-        return;
-    };
-    let style = sheet
-        .cells
-        .get(&(edit.row, edit.col))
-        .map_or(0, |cell| cell.style);
-    let (text, number) = book.display(&edit.value, style);
-    let Some(sheet) = book
-        .sheets
-        .iter_mut()
-        .find(|sheet| sheet.name == edit.sheet)
-    else {
-        return;
-    };
-    let cell = sheet.cells.entry((edit.row, edit.col)).or_default();
-    cell.input = edit.value.clone();
-    cell.number = number;
-    cell.text = text;
-    sheet.rows = sheet.rows.max(edit.row + 1);
-    sheet.cols = sheet.cols.max(edit.col + 1);
 }
 
 /// What a cell says now: typed and not saved yet, or as the file has it.
@@ -294,29 +316,52 @@ fn book_of(s: &State, key: &str) -> Option<Rc<Book>> {
 
 /// These cells set to what was typed, then on their way to the file.
 fn set(s: &mut State, key: &str, cells: Vec<((u32, u32), String)>) {
+    if set_as(s, key, cells, To::Undo)
+        && let Some(doc) = s.space.sheets.get_mut(key)
+    {
+        doc.redo.clear();
+    }
+}
+
+/// [`set`], with what the cells said before kept in `to`. Whether anything changed.
+fn set_as(s: &mut State, key: &str, cells: Vec<((u32, u32), String)>, to: To) -> bool {
     let Some(book) = book_of(s, key) else {
-        return;
+        return false;
     };
     let Some(doc) = s.space.sheets.get_mut(key) else {
-        return;
+        return false;
     };
     let Some(sheet) = book.sheets.get(doc.at) else {
-        return;
+        return false;
     };
+    if doc.moving {
+        return false;
+    }
+    if doc.waiting.is_empty() {
+        doc.error = None;
+    }
     if cells.len() > EDIT_LIMIT {
         doc.error = Some(tr("一次最多改两万格"));
-        return;
+        return false;
     }
+    let mut before = Vec::new();
     for (at, value) in cells {
         if sheet.is_locked(at.0, at.1) {
             doc.error = Some(tr(LOCKED));
             continue;
         }
-        if input_of(doc, sheet, at) != value {
+        let was = input_of(doc, sheet, at);
+        if was != value {
+            before.push((at, was.into_owned()));
             doc.waiting.insert((sheet.name.clone(), at.0, at.1), value);
         }
     }
+    let changed = !before.is_empty();
+    if changed {
+        tools::keep_step(doc, to, Step::Cells(sheet.name.clone(), before));
+    }
     flush(s, key);
+    changed
 }
 
 /// Moves as much of what is waiting as one save takes into `sending`; the rest goes when it
@@ -347,14 +392,14 @@ fn flush(s: &mut State, key: &str) {
     let Some(doc) = s.space.sheets.get_mut(key) else {
         return;
     };
-    if key == PREVIEW || !doc.sending.is_empty() || doc.waiting.is_empty() {
+    if key == PREVIEW || !doc.sending.is_empty() || doc.asking.is_some() || doc.waiting.is_empty() {
         return;
     }
     next_batch(doc);
     let edits = doc.sending.clone();
     match s.space.queue(Op::SheetSave {
         path: key.to_owned(),
-        edits,
+        edits: edits.into_iter().map(Change::Cell).collect(),
     }) {
         Some(action) => s.dispatch(action),
         None => {
@@ -390,6 +435,12 @@ fn start(s: &mut State, key: &str, seed: Option<&str>) {
     let Some(sheet) = book.sheets.get(doc.at) else {
         return;
     };
+    if doc.moving {
+        return;
+    }
+    if doc.waiting.is_empty() {
+        doc.error = None;
+    }
     if sheet.is_locked(doc.cursor.0, doc.cursor.1) {
         doc.error = Some(tr(LOCKED));
         return;
@@ -541,6 +592,32 @@ fn paste(s: &mut State, key: &str, words: &str) {
     set(s, key, cells);
 }
 
+/// The selection to the clipboard.
+fn copy(s: &mut State, key: &str, tx: &mut Tx) {
+    let (Some(book), Some(doc)) = (book_of(s, key), s.space.sheets.get_mut(key)) else {
+        return;
+    };
+    match book.sheets.get(doc.at).and_then(|sheet| copied(doc, sheet)) {
+        Some(text) => tx.copy(text),
+        None => doc.error = Some(tr("一次最多复制一百万格")),
+    }
+}
+
+fn paste_from(key: &str, tx: &mut Tx) {
+    let key = key.to_owned();
+    tx.read_clipboard(move |s: &mut State, content, _| paste(s, &key, content.text()));
+}
+
+fn clear(s: &mut State, key: &str) {
+    let (Some(book), Some(doc)) = (book_of(s, key), s.space.sheets.get(key)) else {
+        return;
+    };
+    if let Some(sheet) = book.sheets.get(doc.at) {
+        let cells = cleared(doc, sheet);
+        set(s, key, cells);
+    }
+}
+
 fn keys(s: &mut State, key: &str, writable: bool, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(book) = book_of(s, key) else {
         return false;
@@ -548,7 +625,11 @@ fn keys(s: &mut State, key: &str, writable: bool, event: &KeyEvent, tx: &mut Tx)
     let Some(doc) = s.space.sheets.get(key) else {
         return false;
     };
-    if doc.typing.as_ref().is_some_and(|edit| edit.focused) {
+    if [&doc.typing, &doc.find]
+        .into_iter()
+        .flatten()
+        .any(|edit| edit.focused)
+    {
         return false;
     }
     let Some(sheet) = book.sheets.get(doc.at) else {
@@ -557,10 +638,7 @@ fn keys(s: &mut State, key: &str, writable: bool, event: &KeyEvent, tx: &mut Tx)
     let (rows, cols) = extent(sheet, writable);
     let (cmd, shift) = (event.mods.cmd || event.mods.ctrl, event.mods.shift);
     if event.is_command('c') {
-        match copied(doc, sheet) {
-            Some(text) => tx.copy(text),
-            None => s.space.sheets.get_mut(key).unwrap().error = Some(tr("一次最多复制一百万格")),
-        }
+        copy(s, key, tx);
         return true;
     }
     if event.is_command('a') {
@@ -573,8 +651,24 @@ fn keys(s: &mut State, key: &str, writable: bool, event: &KeyEvent, tx: &mut Tx)
         return true;
     }
     if event.is_command('v') && writable {
-        let key = key.to_owned();
-        tx.read_clipboard(move |s: &mut State, content, _| paste(s, &key, content.text()));
+        paste_from(key, tx);
+        return true;
+    }
+    if event.is_command('f') {
+        tools::seek(s, key);
+        return true;
+    }
+    if event.is_command('x') && writable {
+        copy(s, key, tx);
+        clear(s, key);
+        return true;
+    }
+    if event.is_command('z') && writable {
+        tools::undo(s, key, shift);
+        return true;
+    }
+    if (event.is_command('b') || event.is_command('i')) && writable {
+        tools::toggle(s, key, event.is_command('i'));
         return true;
     }
     match &event.key {
@@ -589,10 +683,7 @@ fn keys(s: &mut State, key: &str, writable: bool, event: &KeyEvent, tx: &mut Tx)
             let doc = s.space.sheets.get_mut(key).unwrap();
             doc.anchor = doc.cursor;
         }
-        Key::Backspace | Key::Delete if writable => {
-            let cells = cleared(doc, sheet);
-            set(s, key, cells);
-        }
+        Key::Backspace | Key::Delete if writable => clear(s, key),
         Key::Text(words) if writable && !cmd && !words.trim().is_empty() => {
             start(s, key, Some(words))
         }
@@ -649,6 +740,7 @@ struct Data {
     /// The visible columns, the frozen ones first.
     cols: Vec<u32>,
     frozen_cols: usize,
+    last_row: u32,
     width: f32,
     cursor: (u32, u32),
     range: (u32, u32, u32, u32),
@@ -656,6 +748,7 @@ struct Data {
     typed: BTreeMap<(u32, u32), String>,
     typing: Option<String>,
     writable: bool,
+    sizing: Option<(u32, f32)>,
     kit: Kit,
     paper: Color,
     edge: Color,
@@ -664,6 +757,12 @@ struct Data {
 impl Data {
     fn sheet(&self) -> &Sheet {
         &self.book.sheets[self.at]
+    }
+    fn width_of(&self, col: u32) -> f32 {
+        match self.sizing {
+            Some((sized, width)) if sized == col => width,
+            _ => self.sheet().width_of(col),
+        }
     }
 }
 
@@ -688,7 +787,6 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
     let (rows, cols) = extent(sheet, writable);
     let frozen_cols = cols.iter().take_while(|&&c| c < sheet.frozen.1).count();
     let split = rows.partition_point(|&r| r < sheet.frozen.0);
-    let width = LEAD + cols.iter().map(|&c| sheet.width_of(c)).sum::<f32>();
     let row_height = sheet.height + 1.0;
     let mut typed: BTreeMap<(u32, u32), String> = BTreeMap::new();
     for edit in doc.sending.iter().filter(|e| e.sheet == sheet.name) {
@@ -700,22 +798,27 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
         }
     }
     let paper = if k.dark { k.c.page } else { Color::WHITE };
-    let data = Rc::new(Data {
+    let mut data = Data {
         key: key.to_owned(),
         book: Rc::clone(&book),
         at: doc.at,
         cols,
         frozen_cols,
-        width,
+        last_row: rows.last().copied().unwrap_or(0),
+        width: LEAD,
         cursor: doc.cursor,
         range: range(doc),
         typed,
         typing: doc.typing.as_ref().map(|edit| edit.text.clone()),
         writable,
+        sizing: doc.sizing,
         kit: k.clone(),
         paper,
         edge: crate::theme::separator(k),
-    });
+    };
+    data.width += data.cols.iter().map(|&c| data.width_of(c)).sum::<f32>();
+    let width = data.width;
+    let data = Rc::new(data);
     let mut top = col()
         .w(width)
         .fill(paper)
@@ -812,38 +915,8 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
             .border(1.0, data.edge)
             .child(grid),
     );
-    if book.sheets.len() > 1 {
-        let mut strip = tabs::choices(k, "sheet-tabs", "工作表");
-        for (i, each) in book.sheets.iter().enumerate() {
-            let key = key.to_owned();
-            strip = strip.child(tabs::choice_on(
-                k,
-                "sheet-tabs",
-                &format!("sheet-tab-{i}"),
-                &each.name,
-                i == doc.at,
-                false,
-                move |s: &mut State| {
-                    commit(s, &key);
-                    if let Some(doc) = s.space.sheets.get_mut(&key) {
-                        doc.at = i;
-                        (doc.cursor, doc.anchor) = ((0, 0), (0, 0));
-                    }
-                },
-            ));
-        }
-        view = view.child(
-            row()
-                .key("sheet-tabs-scroll")
-                .w_full()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_x()
-                .child(strip),
-        );
-    }
-    view
+    view.child(tools::foot(&data, doc))
+        .children(tools::overlay(s, &data, doc))
 }
 
 /// The chosen cell's name and what it holds, typed into here.
@@ -956,6 +1029,10 @@ fn strip(d: &Data, r: Option<u32>) -> El {
                 .color(k.c.text_weak)
                 .max_lines(1),
         );
+    let lead = match r {
+        Some(r) => pressed(d, lead.key(format!("sheet-lead-{r}")), (r, 0), Whole::Row),
+        None => lead,
+    };
     let mut left = row()
         .h(h)
         .fill(d.paper)
@@ -990,11 +1067,98 @@ fn header_fill(d: &Data, on: bool) -> Color {
     }
 }
 
+/// Chosen by a press, from there on by dragging or with Shift, and with its menu on the right
+/// button: a cell, or a whole row or column from its first.
+fn pressed(d: &Data, one: El, from: (u32, u32), whole: Whole) -> El {
+    let end = |list: &mut dyn Iterator<Item = u32>| list.last().unwrap_or(0);
+    let last = match whole {
+        Whole::Cell => from,
+        Whole::Row => (from.0, end(&mut d.cols.iter().copied())),
+        Whole::Col => (d.last_row, from.1),
+    };
+    let pick = move |s: &mut State, key: &str, more: bool| {
+        commit(s, key);
+        if let Some(doc) = s.space.sheets.get_mut(key) {
+            if doc.waiting.is_empty() {
+                doc.error = None;
+            }
+            if !more {
+                doc.cursor = from;
+            }
+            doc.anchor = last;
+        }
+    };
+    let (one, writable) = (
+        one.on_press({
+            let key = d.key.clone();
+            move |s: &mut State| pick(s, &key, false)
+        })
+        .on_press_with(rune::Mods::SHIFT, {
+            let key = d.key.clone();
+            move |s: &mut State| pick(s, &key, true)
+        }),
+        d.writable,
+    );
+    let anchor = match whole {
+        Whole::Cell => cell_key(from),
+        Whole::Row => format!("sheet-lead-{}", from.0),
+        Whole::Col => format!("sheet-letter-{}", from.1),
+    };
+    let key = d.key.clone();
+    let one = one.on_secondary_press(move |s: &mut State, _, _| {
+        let inside = s.space.sheets.get(&key).is_some_and(|doc| {
+            let (r0, c0, r1, c1) = range(doc);
+            (r0..=r1).contains(&from.0)
+                && (c0..=c1).contains(&from.1)
+                && r1 >= last.0
+                && c1 >= last.1
+        });
+        if !inside {
+            pick(s, &key, false);
+        }
+        let what = match whole {
+            Whole::Cell => Open::Cell,
+            Whole::Row => Open::Row,
+            Whole::Col => Open::Col,
+        };
+        tools::open(s, &key, what, anchor.clone());
+    });
+    // A finger dragged scrolls the sheet.
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return one;
+    }
+    let key = d.key.clone();
+    one.on_drag(move |s: &mut State, drag, tx| {
+        tools::drag_select(s, &key, writable, from, whole, drag, tx)
+    })
+}
+
+/// The column's right edge, dragged to a width.
+fn grip(d: &Data, c: u32) -> El {
+    let (key, writable, was) = (d.key.clone(), d.writable, d.sheet().width_of(c));
+    el().key(format!("sheet-grip-{c}"))
+        .a11y_hidden()
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(7.0)
+        .cursor(rune::Cursor::ResizeColumn)
+        .on_drag(move |s: &mut State, drag, _| {
+            let to = (was + drag.dx).clamp(24.0, 1000.0);
+            let Some(doc) = s.space.sheets.get_mut(&key) else {
+                return;
+            };
+            doc.sizing = (drag.phase != rune::Phase::Up).then_some((c, to));
+            if drag.phase == rune::Phase::Up && !drag.cancelled() && drag.dx.abs() >= 1.0 {
+                tools::widen(s, &key, writable, c, to);
+            }
+        })
+}
+
 fn letter(d: &Data, c: u32) -> El {
     let k = &d.kit;
     let on = (d.range.1..=d.range.3).contains(&c);
     let heading = row()
-        .w(d.sheet().width_of(c))
+        .key(format!("sheet-letter-{c}"))
+        .w(d.width_of(c))
         .h_full()
         .center()
         .fill(header_fill(d, on))
@@ -1004,7 +1168,8 @@ fn letter(d: &Data, c: u32) -> El {
                 .color(k.c.text_weak)
                 .max_lines(1),
         );
-    lines(heading, d, None, true)
+    let heading = pressed(d, heading, (0, c), Whole::Col);
+    lines(heading, d, None, true).child(grip(d, c))
 }
 
 /// A cell's right and bottom lines, its own borders where the file draws them.
@@ -1057,7 +1222,7 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
     if c != c0 {
         return None;
     }
-    let w: f32 = (c0..=c1).map(|c| sheet.width_of(c)).sum();
+    let w: f32 = (c0..=c1).map(|c| d.width_of(c)).sum();
     let origin = (r0, c0);
     let first = r == r0;
     let found = sheet.cells.get(&origin);
@@ -1159,22 +1324,15 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
             crate::theme::accent_line(k, k.c.bg_accent),
         );
     }
-    let (key, pick, open) = (d.key.clone(), d.key.clone(), d.writable);
-    cell = cell
-        .on_press(move |s: &mut State| {
-            commit(s, &key);
-            if let Some(doc) = s.space.sheets.get_mut(&key) {
-                (doc.cursor, doc.anchor) = (origin, origin);
-            }
-        })
-        .on_double_press(move |s: &mut State| {
-            if let Some(doc) = s.space.sheets.get_mut(&pick) {
-                (doc.cursor, doc.anchor) = (origin, origin);
-            }
-            if open {
-                start(s, &pick, None);
-            }
-        });
+    let (pick, open) = (d.key.clone(), d.writable);
+    cell = pressed(d, cell, origin, Whole::Cell).on_double_press(move |s: &mut State| {
+        if let Some(doc) = s.space.sheets.get_mut(&pick) {
+            (doc.cursor, doc.anchor) = (origin, origin);
+        }
+        if open {
+            start(s, &pick, None);
+        }
+    });
     Some(cell)
 }
 
@@ -1238,6 +1396,7 @@ pub(crate) fn scene(s: &mut State) {
             ..sheet::Style::default()
         },
     ];
+    book.kind = sheet::Kind::Excel;
     let page = &mut book.sheets[0];
     page.name = sheet_qa.into();
     page.merges = vec![(0, 0, 0, 4)];
@@ -1354,15 +1513,12 @@ mod tests {
         assert_eq!(copied(&doc, &book.sheets[0]).unwrap(), "a\tb\n\"x\ty\"\t2");
         doc.waiting.insert((name.clone(), 0, 1), "B".into());
         assert_eq!(copied(&doc, &book.sheets[0]).unwrap(), "a\tB\n\"x\ty\"\t2");
-        apply(
-            &mut book,
-            &Edit {
-                sheet: name,
-                row: 3,
-                col: 0,
-                value: "7".into(),
-            },
-        );
+        book.apply(&[Edit {
+            sheet: name,
+            row: 3,
+            col: 0,
+            value: "7".into(),
+        }]);
         let sheet = &book.sheets[0];
         assert_eq!((sheet.rows, sheet.cells[&(3, 0)].text.as_str()), (4, "7"));
         assert!(sheet.cells[&(3, 0)].number);

@@ -2,9 +2,9 @@
 //! (docs/space.md): the cells someone typed are written into the file itself, and
 //! everything else in it stays as it was. Earlier versions go on the file's history shelf.
 use super::*;
-use collab::sheet::Edit;
+use collab::sheet::{Change, Op};
 
-/// The most cells one save carries: a large paste, not a whole sheet.
+/// The most changes one save carries: a large paste, not a whole sheet.
 pub const EDIT_LIMIT: usize = 20_000;
 /// A save's request body.
 pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
@@ -13,7 +13,7 @@ pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct Save {
     pub path: String,
-    pub edits: Vec<Edit>,
+    pub edits: Vec<Change>,
     /// The name beside this device's edits in the history; the entry fills its own.
     #[serde(default)]
     pub name: String,
@@ -48,18 +48,22 @@ fn current(file: &FsPath) -> Result<Vec<u8>, ApiError> {
 }
 
 /// `edits` written into `file`, kept under `key` on the history shelf in `keep`. Returns the
-/// file's `Item` as it is now.
+/// file's `Item` as it is now; after rows or columns were taken out also `before`, the version to
+/// put back when that is undone.
 pub fn save_at(
     keep: &FsPath,
     key: &str,
     file: &FsPath,
-    edits: &[Edit],
+    edits: &[Change],
     who: keep::Author,
 ) -> Result<Value, ApiError> {
     if edits.is_empty() || edits.len() > EDIT_LIMIT {
         return Err(bad("一次最多改两万格"));
     }
-    if edits.iter().any(|e| e.value.len() > 32 * 1024) {
+    if edits
+        .iter()
+        .any(|change| matches!(change, Change::Cell(e) if e.value.len() > 32 * 1024))
+    {
         return Err(bad("一格最多 32 KB"));
     }
     let name = file_name(file);
@@ -67,10 +71,29 @@ pub fn save_at(
         return Err(bad("这份文件不能在这里编辑"));
     }
     let before = current(file)?;
-    let after = collab::sheet::write(&name, &before, edits).map_err(bad)?;
+    if let [Change::Op(Op::Back { version })] = edits {
+        // Only over the file it left: anything saved since stays.
+        let newest = keep::versions(keep, key)
+            .first()
+            .and_then(|v| keep::version_bytes(keep, key, v["id"].as_str()?));
+        if newest.as_deref() != Some(&before[..]) {
+            return Err(bad("文件后来又改过，不能撤销"));
+        }
+        let _ = restore_at(keep, key, file, version, who)?;
+        let metadata = std::fs::symlink_metadata(file).map_err(|_| not_found())?;
+        return Ok(item(key, &name, &metadata));
+    }
+    let after = collab::sheet::change(&name, &before, edits).map_err(bad)?;
     if after.len() > UPLOAD_LIMIT {
         return Err(bad("文件最大 25 MB"));
     }
+    // What is taken out cannot be put back from the file it leaves: kept on both sides.
+    let removes = edits
+        .iter()
+        .any(|change| matches!(change, Change::Op(Op::Remove { .. })));
+    let kept = removes
+        .then(|| keep::record_bytes(keep, key, None, &before, &Default::default(), true))
+        .flatten();
     replace(file, &after).map_err(|_| bad("没能保存"))?;
     // The file as it was when someone first changed it here, then one version every ten
     // minutes while they keep typing, as pages and tables keep theirs.
@@ -80,10 +103,14 @@ pub fn save_at(
         Some(&before),
         &after,
         &std::collections::BTreeSet::from([who]),
-        false,
+        removes,
     );
     let metadata = std::fs::symlink_metadata(file).map_err(|_| not_found())?;
-    Ok(item(key, &name, &metadata))
+    let mut saved = item(key, &name, &metadata);
+    if let Some(version) = kept {
+        saved["before"] = version.into();
+    }
+    Ok(saved)
 }
 
 /// An earlier version of a spreadsheet file put back in its place.

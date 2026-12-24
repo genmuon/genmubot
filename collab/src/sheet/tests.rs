@@ -106,11 +106,13 @@ fn a_workbook_reads_as_excel_shows_it() {
     assert_eq!(text(sheet, "D2"), "1,234.50");
     assert_eq!(sheet.cells[&cell_ref("D2").unwrap()].input, "1234.5");
     assert_eq!(sheet.cells[&cell_ref("D3").unwrap()].input, "=SUM(D2:D2)");
-    assert!(sheet.cells[&cell_ref("B3").unwrap()].locked);
-    assert!(
-        sheet.cells[&cell_ref("B4").unwrap()].locked,
-        "a cell following a shared formula is part of it"
+    assert_eq!(sheet.cells[&cell_ref("B3").unwrap()].input, "=D2*2");
+    let follows = &sheet.cells[&cell_ref("B4").unwrap()];
+    assert_eq!(
+        follows.input, "=D3*2",
+        "a shared formula reads as this cell's"
     );
+    assert!(!follows.locked);
     assert_eq!(sheet.width_of(0), 425.0);
     assert_eq!(sheet.width_of(1), 64.0);
     assert_eq!(sheet.width_of(2), 0.0, "hidden");
@@ -244,16 +246,6 @@ fn a_formula_makes_excel_work_them_out_again() {
         book.sheets[0].cells[&cell_ref("D3").unwrap()].input,
         "=D2*3"
     );
-    // A formula other cells share is not changed here.
-    let shared = [Edit {
-        sheet: "答疑".into(),
-        row: 2,
-        col: 1,
-        value: "1".into(),
-    }];
-    assert!(write("x.xlsx", &workbook(), &shared)
-        .unwrap_err()
-        .contains("B3"));
 }
 
 #[test]
@@ -530,9 +522,328 @@ fn a_workbook_that_names_its_namespace_keeps_the_prefix_in_what_is_written() {
 }
 
 #[test]
-fn a_cell_following_a_shared_formula_is_not_written_over() {
-    let error = write("x.xlsx", &workbook(), &[edit("B4", "5")]).unwrap_err();
-    assert!(error.contains("B4"), "{error}");
+fn one_cell_of_a_shared_formula_changes_and_the_others_keep_theirs() {
+    for (changed, kept, formula) in [("B4", "B3", "=D2*2"), ("B3", "B4", "=D3*2")] {
+        let saved = write("x.xlsx", &workbook(), &[edit(changed, "5")]).unwrap();
+        let book = read("x.xlsx", &saved).unwrap();
+        let input = |at: &str| book.sheets[0].cells[&cell_ref(at).unwrap()].input.clone();
+        assert_eq!(input(changed), "5");
+        assert_eq!(input(kept), formula);
+    }
+}
+
+#[test]
+fn words_that_look_like_a_number_stay_words() {
+    let edits = [edit("A2", "'12"), edit("C2", "TRUE"), edit("B2", "'=A1")];
+    let saved = write("x.xlsx", &workbook(), &edits).unwrap();
+    let sheet = &read("x.xlsx", &saved).unwrap().sheets[0];
+    for (at, shown, typed) in [
+        ("A2", "12", "'12"),
+        ("C2", "TRUE", "TRUE"),
+        ("B2", "=A1", "'=A1"),
+    ] {
+        let cell = &sheet.cells[&cell_ref(at).unwrap()];
+        assert_eq!(
+            (cell.text.as_str(), cell.input.as_str(), cell.number),
+            (shown, typed, false)
+        );
+    }
+}
+
+fn op(op: Op) -> [Change; 1] {
+    [Change::Op(op)]
+}
+
+fn shift(rows: bool, at: u32, count: u32, insert: bool) -> [Change; 1] {
+    let sheet = "答疑".to_owned();
+    op(if insert {
+        Op::Insert {
+            sheet,
+            rows,
+            at,
+            count,
+        }
+    } else {
+        Op::Remove {
+            sheet,
+            rows,
+            at,
+            count,
+        }
+    })
+}
+
+fn inputs(bytes: &[u8]) -> BTreeMap<String, String> {
+    let book = read("x.xlsx", bytes).unwrap();
+    let cells = book.sheets[0].cells.iter();
+    cells
+        .filter(|(_, cell)| !cell.input.is_empty())
+        .map(|((r, c), cell)| (format!("{}{}", column_name(*c), r + 1), cell.input.clone()))
+        .collect()
+}
+
+#[test]
+fn a_changed_number_shows_in_the_formulas_it_feeds_and_is_saved_there() {
+    let mut book = read("x.xlsx", &workbook()).unwrap();
+    book.apply(&[edit("D2", "100")]);
+    let sheet = &book.sheets[0];
+    assert_eq!(text(sheet, "D2"), "100.00");
+    assert_eq!(
+        (text(sheet, "B3"), text(sheet, "D3"), text(sheet, "B4")),
+        ("200".into(), "100".into(), "200".into())
+    );
+    // Any reader without a calculator of its own finds them in the file.
+    let saved = write("x.xlsx", &workbook(), &[edit("D2", "100")]).unwrap();
+    let xml = Zip::open(&saved)
+        .unwrap()
+        .text("xl/worksheets/sheet1.xml")
+        .unwrap();
+    assert!(xml.contains("<f>SUM(D2:D2)</f><v>100</v>"), "{xml}");
+    // Emptied, it counts as nothing.
+    let saved = write("x.xlsx", &workbook(), &[edit("D2", "")]).unwrap();
+    assert_eq!(text(&read("x.xlsx", &saved).unwrap().sheets[0], "D3"), "0");
+}
+
+#[test]
+fn rows_and_columns_go_in_and_out_with_everything_that_points_at_them() {
+    let original = workbook();
+    let before = inputs(&original);
+    let added = change("x.xlsx", &original, &shift(true, 1, 2, true)).unwrap();
+    let now = inputs(&added);
+    assert_eq!(now["A4"], before["A2"]);
+    assert_eq!(
+        (now["B5"].as_str(), now["B6"].as_str(), now["D5"].as_str()),
+        ("=D4*2", "=D5*2", "=SUM(D4:D4)")
+    );
+    let sheet = &read("x.xlsx", &added).unwrap().sheets[0];
+    assert_eq!(sheet.merges, vec![(4, 0, 5, 0)]);
+    assert_eq!(
+        sheet.cells[&(1, 0)].style,
+        1,
+        "a new row looks like the one above"
+    );
+    // Taken out again, it is the file it was.
+    let back = change("x.xlsx", &added, &shift(true, 1, 2, false)).unwrap();
+    assert_eq!(inputs(&back), before);
+    // Without the row they read, the formulas say so, and a merge cut to one cell is gone.
+    let cut = change("x.xlsx", &original, &shift(true, 1, 1, false)).unwrap();
+    assert_eq!(inputs(&cut)["B2"], "=#REF!*2");
+    assert_eq!(
+        text(&read("x.xlsx", &cut).unwrap().sheets[0], "B2"),
+        "#REF!"
+    );
+    let cut = change("x.xlsx", &original, &shift(true, 2, 1, false)).unwrap();
+    assert!(read("x.xlsx", &cut).unwrap().sheets[0].merges.is_empty());
+    let wide = change("x.xlsx", &original, &shift(false, 1, 1, true)).unwrap();
+    assert_eq!(inputs(&wide)["C3"], "=E2*2");
+    let sheet = &read("x.xlsx", &wide).unwrap().sheets[0];
+    assert_eq!(
+        (sheet.width_of(1), sheet.width_of(3)),
+        (425.0, 0.0),
+        "widths move along"
+    );
+    let back = change("x.xlsx", &wide, &shift(false, 1, 1, false)).unwrap();
+    assert_eq!(inputs(&back), before);
+}
+
+#[test]
+fn a_look_is_added_to_what_the_cell_has_and_comes_off_again() {
+    let mut book = read("x.xlsx", &workbook()).unwrap();
+    let look = Look {
+        bold: Some(true),
+        fill: Some(0x00FF00),
+        format: Some("0.0%".into()),
+        ..Look::default()
+    };
+    let block = (1, 3, 5, 4);
+    let before = book.restyle(0, block, &look);
+    let saved = change(
+        "x.xlsx",
+        &workbook(),
+        &op(Op::Look {
+            sheet: "答疑".into(),
+            block,
+            look: look.clone(),
+        }),
+    )
+    .unwrap();
+    let after = read("x.xlsx", &saved).unwrap();
+    for at in [(1, 3), (2, 3), (5, 4)] {
+        let style = |book: &Book| book.styles[book.sheets[0].cells[&at].style].clone();
+        assert_eq!(style(&after), style(&book), "{at:?}");
+        assert!(style(&after).bold);
+    }
+    assert_eq!(text(&after.sheets[0], "D2"), "123450.0%");
+    assert_eq!(text(&book.sheets[0], "D2"), "123450.0%");
+    let back = change(
+        "x.xlsx",
+        &saved,
+        &op(Op::Styles {
+            sheet: "答疑".into(),
+            cells: before,
+        }),
+    )
+    .unwrap();
+    let back = read("x.xlsx", &back).unwrap();
+    assert_eq!(text(&back.sheets[0], "D2"), "1,234.50");
+    // The same look twice adds nothing to the workbook.
+    let again = change(
+        "x.xlsx",
+        &saved,
+        &op(Op::Look {
+            sheet: "答疑".into(),
+            block,
+            look,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        read("x.xlsx", &again).unwrap().styles.len(),
+        after.styles.len()
+    );
+}
+
+#[test]
+fn a_column_takes_a_width_out_of_the_run_it_was_in() {
+    let wide = |from, to| {
+        op(Op::Width {
+            sheet: "答疑".into(),
+            from,
+            to,
+            width: 120.0,
+        })
+    };
+    let one = change("x.xlsx", &workbook(), &wide(1, 3)).unwrap();
+    let two = change(
+        "x.xlsx",
+        &one,
+        &op(Op::Width {
+            sheet: "答疑".into(),
+            from: 2,
+            to: 2,
+            width: 40.0,
+        }),
+    )
+    .unwrap();
+    let sheet = &read("x.xlsx", &two).unwrap().sheets[0];
+    let widths: Vec<f32> = (0..5).map(|c| sheet.width_of(c)).collect();
+    assert_eq!(widths, [425.0, 120.0, 40.0, 120.0, 64.0]);
+}
+
+#[test]
+fn rows_and_columns_go_in_and_out_of_a_csv() {
+    let csv = |rows, at, count, insert| {
+        let out = change("a.csv", b"a,b\nc,d\n", &shift(rows, at, count, insert)).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(csv(true, 1, 1, true), "a,b\n,\nc,d\n");
+    assert_eq!(csv(true, 0, 1, false), "c,d\n");
+    assert_eq!(csv(false, 1, 1, true), "a,,b\nc,,d\n");
+    assert_eq!(csv(false, 0, 1, false), "b\nd\n");
+}
+
+#[test]
+fn formulas_come_to_what_excel_says() {
+    let mut book = read("x.xlsx", &workbook()).unwrap();
+    let words = ["苹果", "香蕉", "苹果", "桃"];
+    let mut edits = vec![];
+    for (i, word) in words.iter().enumerate() {
+        edits.push(edit(&format!("F{}", i + 1), word));
+        edits.push(edit(&format!("G{}", i + 1), &format!("{}", (i + 1) * 10)));
+    }
+    let cases = [
+        ("=SUM(G1:G4)/2^2", "25"),
+        ("=-2^2", "4"),
+        ("=1+2*3-4/2", "5"),
+        ("=0.1+0.2", "0.3"),
+        ("=AVERAGE(G:G)", "25"),
+        ("=COUNTA(F1:G9)", "8"),
+        ("=COUNTIF(F1:F4,\"苹*\")", "2"),
+        ("=SUMIF(F1:F4,\"苹果\",G1:G4)", "40"),
+        ("=SUMIFS(G1:G4,F1:F4,\"苹果\",G1:G4,\">10\")", "30"),
+        ("=VLOOKUP(\"香蕉\",F1:G4,2,FALSE)", "20"),
+        ("=INDEX(G1:G4,MATCH(\"桃\",F1:F4,0))", "40"),
+        ("=XLOOKUP(\"没有\",F1:F4,G1:G4,\"无\")", "无"),
+        ("=IF(G1>=10,\"够\",\"不够\")&LEN(F1)", "够2"),
+        ("=IFERROR(G1/0,\"-\")", "-"),
+        ("=G1/0", "#DIV/0!"),
+        ("=ROUND(2.345,2)", "2.35"),
+        ("=ROUND(-2.5,0)", "-3"),
+        ("=ROUNDUP(1.01,1)", "1.1"),
+        ("=MAX(G1:G4)-MIN(G1:G4)", "30"),
+        ("=TEXT(1234.5,\"#,##0.00\")", "1,234.50"),
+        ("=YEAR(DATE(2026,14,1))", "2027"),
+        ("=MOD(-3,5)", "2"),
+        ("=10%*G2", "2"),
+        ("=SUM(G1,G2,\"3\")", "33"),
+        ("=LEFT(\"苹果汁\",2)", "苹果"),
+        ("=G1=10", "TRUE"),
+        ("=SUMPRODUCT(G1:G2,G3:G4)", "1100"),
+        // Not worked out here: shown as it was written.
+        ("=OFFSET(G1,1,0)", "=OFFSET(G1,1,0)"),
+        ("=SUM(G1:G4", "=SUM(G1:G4"),
+    ];
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        edits.push(edit(&format!("H{}", i + 1), formula));
+    }
+    book.apply(&edits);
+    for (i, (formula, wanted)) in cases.iter().enumerate() {
+        assert_eq!(
+            text(&book.sheets[0], &format!("H{}", i + 1)),
+            *wanted,
+            "{formula}"
+        );
+    }
+    // A circle keeps what it had, and a long chain does not run out of stack.
+    let mut chain: Vec<Edit> = (2..=20_000)
+        .map(|r| edit(&format!("J{r}"), &format!("=J{}+1", r - 1)))
+        .collect();
+    chain.push(edit("J1", "1"));
+    chain.extend([edit("K1", "=K2"), edit("K2", "=K1")]);
+    book.apply(&chain);
+    assert_eq!(text(&book.sheets[0], "J20000"), "20000");
+}
+
+#[test]
+fn references_follow_what_moves() {
+    use super::formula::{filled, Move};
+    let go = |formula: &str, rows, at, count, insert| {
+        Move {
+            rows,
+            at,
+            count,
+            insert,
+        }
+        .formula(formula, "甲", "甲")
+    };
+    let cases = [
+        ("A1+$B$5&\"A5\"", true, 2, 1, true, "A1+$B$6&\"A5\""),
+        ("SUM(A1:A9)", true, 3, 2, false, "SUM(A1:A7)"),
+        ("SUM(A3:A4)", true, 2, 2, false, "SUM(#REF!)"),
+        (
+            "乙!A5+甲!A5+'甲'!A5",
+            true,
+            0,
+            1,
+            true,
+            "乙!A5+甲!A6+'甲'!A6",
+        ),
+        ("SUM(A:C)+SUM(2:4)", true, 1, 1, true, "SUM(A:C)+SUM(3:5)"),
+        ("SUM(B:C)", false, 0, 1, true, "SUM(C:D)"),
+        (
+            "[1]甲!A5+Table1[A5]+LOG10(A5)+A5B",
+            true,
+            0,
+            1,
+            true,
+            "[1]甲!A5+Table1[A5]+LOG10(A6)+A5B",
+        ),
+    ];
+    for (formula, rows, at, count, insert, wanted) in cases {
+        assert_eq!(go(formula, rows, at, count, insert), wanted, "{formula}");
+    }
+    assert_eq!(filled("A1+$A1+A$1+B2:C3", 1, 1), "B2+$A2+B$1+C3:D4");
+    assert_eq!(filled("A1", -1, 0), "#REF!");
 }
 
 #[test]

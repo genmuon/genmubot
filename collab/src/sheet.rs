@@ -5,10 +5,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod change;
 mod format;
+mod formula;
 
 use crate::ooxml::{attr, parse_xml, rel_id, resolve_target};
 use crate::zip::{Zip, ZipLimits};
+pub use change::{Change, Look, Op, CHANGE_LIMIT, NO_COLOR};
 pub use format::{general, show};
 
 /// Cells past this many in a workbook are not read; the sheet says it was cut.
@@ -24,7 +27,8 @@ const TEXT_LIMIT: usize = 1 << 20;
 pub const MAX_ROW: u32 = 1_048_576;
 pub const MAX_COL: u32 = 16_384;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Align {
     #[default]
     General,
@@ -70,7 +74,11 @@ pub struct Cell {
     pub style: usize,
     /// A number (or date), which sits right unless the style says otherwise.
     pub number: bool,
-    /// A formula other cells share; changing it here would change theirs.
+    /// The number itself, as the file stores it.
+    pub raw: Option<f64>,
+    /// `input` is a formula, not words that start with `=`.
+    pub formula: bool,
+    /// Part of an array formula or a data table; changing it here would change the others.
     pub locked: bool,
 }
 
@@ -99,7 +107,7 @@ pub struct Sheet {
     part: String,
     /// How many fields each line of a CSV has, so a line's empty last fields stay.
     fields: Vec<u32>,
-    /// Cell ranges claimed by shared, array, or data-table formulas (`<f ref="...">`).
+    /// Cell ranges claimed by array or data-table formulas (`<f ref="...">`).
     locked_ranges: Vec<(u32, u32, u32, u32)>,
 }
 
@@ -125,8 +133,8 @@ impl Sheet {
             .copied()
             .find(|&(r0, c0, r1, c1)| (r0..=r1).contains(&row) && (c0..=c1).contains(&col))
     }
-    /// Whether this cell belongs to a shared, array, or data-table formula that should be
-    /// edited in Excel.
+    /// Whether this cell belongs to an array or data-table formula that should be edited in
+    /// Excel.
     pub fn is_locked(&self, row: u32, col: u32) -> bool {
         self.cells.get(&(row, col)).is_some_and(|c| c.locked)
             || in_ranges(&self.locked_ranges, row, col)
@@ -160,10 +168,114 @@ impl Book {
         if format == "@" {
             return (value.to_owned(), false);
         }
+        if let Some(words) = value
+            .strip_prefix('\'')
+            .filter(|_| self.kind == Kind::Excel)
+        {
+            return (words.to_owned(), false);
+        }
         let date = format::is_date(format);
         match number_of(value).or_else(|| date.then(|| format::typed(value)).flatten()) {
             Some(n) => (format::show(n, format), true),
             None => (value.to_owned(), false),
+        }
+    }
+
+    /// A number the file stores, as a cell of `style` shows it.
+    fn shown(&self, raw: f64, style: usize) -> String {
+        let format = self
+            .styles
+            .get(style)
+            .map_or("General", |s| s.format.as_str());
+        let shift = if self.date1904 && format::is_date(format) {
+            format::DAYS_1904
+        } else {
+            0.0
+        };
+        format::show(raw + shift, format)
+    }
+
+    /// What a block holds when two numbers or more are in it: how many, their sum and their
+    /// average. Dates are not summed.
+    pub fn summary(
+        &self,
+        sheet: usize,
+        (r0, c0, r1, c1): (u32, u32, u32, u32),
+    ) -> Option<[String; 3]> {
+        let (mut count, mut sum) = (0u32, 0.0);
+        let cells = &self.sheets.get(sheet)?.cells;
+        for (_, cell) in cells
+            .range((r0, c0)..=(r1, c1))
+            .filter(|((_, c), _)| (c0..=c1).contains(c))
+        {
+            let date = || {
+                self.styles
+                    .get(cell.style)
+                    .is_some_and(|s| format::is_date(&s.format))
+            };
+            // A CSV's numbers are words the file does not tell apart.
+            let raw = cell.raw.or_else(|| number_of(&cell.text));
+            if let Some(n) = raw.filter(|_| cell.number && !date()) {
+                count += 1;
+                sum += n;
+            }
+        }
+        (count > 1).then(|| {
+            [
+                count.to_string(),
+                format::general(sum),
+                format::general(sum / f64::from(count)),
+            ]
+        })
+    }
+
+    /// These cells as they are once saved, with every formula they feed worked out again.
+    pub fn apply(&mut self, edits: &[Edit]) {
+        let mut touched = BTreeSet::new();
+        for edit in edits {
+            let Some(i) = self.sheets.iter().position(|s| s.name == edit.sheet) else {
+                continue;
+            };
+            let at = (edit.row, edit.col);
+            let style = self.sheets[i].cells.get(&at).map_or(0, |cell| cell.style);
+            let format = self
+                .styles
+                .get(style)
+                .map_or("General", |s| s.format.as_str());
+            let formula = self.kind == Kind::Excel
+                && format != "@"
+                && edit.value.len() > 1
+                && edit.value.starts_with('=');
+            let (text, number) = self.display(&edit.value, style);
+            let raw = number
+                .then(|| {
+                    number_of(&edit.value).or_else(|| {
+                        let shift = if self.date1904 {
+                            format::DAYS_1904
+                        } else {
+                            0.0
+                        };
+                        format::typed(&edit.value).map(|n| n - shift)
+                    })
+                })
+                .flatten();
+            let sheet = &mut self.sheets[i];
+            let cell = sheet.cells.entry(at).or_default();
+            cell.input = edit.value.clone();
+            (cell.number, cell.raw, cell.formula) = (number, raw, formula);
+            // Empty until it is worked out; one that cannot be shows as it was written.
+            cell.text = if formula { String::new() } else { text };
+            sheet.rows = sheet.rows.max(edit.row + 1);
+            sheet.cols = sheet.cols.max(edit.col + 1);
+            touched.insert((i, edit.row, edit.col));
+        }
+        formula::work_out(self, &formula::Stale::After(&touched));
+        for (i, row, col) in touched {
+            if let Some(cell) = self.sheets[i].cells.get_mut(&(row, col)) {
+                if cell.formula && cell.text.is_empty() && cell.raw.is_none() {
+                    cell.text = cell.input.clone();
+                }
+            }
         }
     }
 }
@@ -239,8 +351,14 @@ pub fn read_excel_bounded(
 
 /// The same file with these cells changed.
 pub fn write(name: &str, bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String> {
+    let changes: Vec<Change> = edits.iter().cloned().map(Change::Cell).collect();
+    change(name, bytes, &changes)
+}
+
+/// The same file with these changes made to it, one after another.
+pub fn change(name: &str, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, String> {
     match kind_of(name) {
-        Some(Kind::Excel) => write_excel(bytes, edits),
+        Some(Kind::Excel) => change::excel(bytes, changes),
         Some(Kind::Delimited(comma)) => {
             let (text, encoding, had_errors) = decode(bytes);
             if had_errors {
@@ -252,11 +370,16 @@ pub fn write(name: &str, bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String
             if sheet.cut {
                 return Err("表格太大，不能在这里改".into());
             }
-            for edit in edits {
-                if edit.row >= MAX_ROW || edit.col >= MAX_COL {
-                    return Err("超出了表格的范围".into());
+            for change in changes {
+                match change {
+                    Change::Cell(edit) => {
+                        if edit.row >= MAX_ROW || edit.col >= MAX_COL {
+                            return Err("超出了表格的范围".into());
+                        }
+                        set_plain(sheet, edit.row, edit.col, &edit.value);
+                    }
+                    Change::Op(op) => change::plain(sheet, op)?,
                 }
-                set_plain(sheet, edit.row, edit.col, &edit.value);
             }
             let text = to_delimited(sheet, comma, text.contains("\r\n")).ok_or("文件最大 25 MB")?;
             Ok(encode(&text, encoding))
@@ -755,18 +878,21 @@ fn width_px(chars: f32) -> f32 {
     (chars * 7.0 + 5.0).round().max(0.0)
 }
 
-/// Whether a cell's `<f>` reaches past it: a shared formula (where it starts, with `ref`, and
-/// the cells that follow it, without), an array formula, or a data table. Those are edited in Excel.
+/// Whether a cell's `<f>` fills other cells too: an array formula or a data table. Those are
+/// edited in Excel. A shared formula is only a shorter way to write one in each cell.
 fn spread(f: roxmltree::Node) -> bool {
-    attr(f, "ref").is_some() || matches!(attr(f, "t"), Some("shared" | "array" | "dataTable"))
+    matches!(attr(f, "t"), Some("array" | "dataTable"))
 }
 
-/// Cell ranges claimed by `<f ref="A1:B5">` formulas in `sheetData`.
+/// Cell ranges claimed by array and data-table formulas in `sheetData`.
 fn formula_ranges(data: roxmltree::Node) -> Vec<(u32, u32, u32, u32)> {
     let mut ranges = Vec::new();
     for row in kids(data, "row") {
         for c in kids(row, "c") {
-            let Some(reference) = kid(c, "f").and_then(|f| attr(f, "ref")) else {
+            let Some(reference) = kid(c, "f")
+                .filter(|f| spread(*f))
+                .and_then(|f| attr(f, "ref"))
+            else {
                 continue;
             };
             let (from, to) = reference.split_once(':').unwrap_or((reference, reference));
@@ -800,6 +926,19 @@ fn excel(bytes: &[u8]) -> Result<Book, String> {
 }
 
 fn excel_with_options(
+    bytes: &[u8],
+    zip_limits: Option<ZipLimits>,
+    text_limit: usize,
+    lenient: bool,
+) -> Result<Book, String> {
+    let mut book = parsed(bytes, zip_limits, text_limit, lenient)?;
+    // Files a program wrote often leave their formulas for Excel to work out.
+    formula::work_out(&mut book, &formula::Stale::Unsaid);
+    Ok(book)
+}
+
+/// The workbook as the file has it, a formula with no stored result still without one.
+fn parsed(
     bytes: &[u8],
     zip_limits: Option<ZipLimits>,
     text_limit: usize,
@@ -915,6 +1054,8 @@ fn excel_with_options(
         }
         if let Some(data) = kid(root, "sheetData") {
             let locked_ranges = formula_ranges(data);
+            // A shared formula is written once, where it starts; the rest say which one.
+            let mut shared: HashMap<&str, (u32, u32, &str)> = HashMap::new();
             let mut next_row = 0u32;
             'rows: for row in kids(data, "row") {
                 if sheet.cut {
@@ -951,9 +1092,28 @@ fn excel_with_options(
                         .unwrap_or(0);
                     let value = kid(c, "v").and_then(|v| v.text()).unwrap_or_default();
                     let formula = kid(c, "f");
-                    let formula_text = formula.and_then(|f| f.text()).filter(|f| !f.is_empty());
-                    let locked =
-                        formula.is_some_and(spread) || in_ranges(&locked_ranges, row_at, col);
+                    let formula_text: Option<Cow<'_, str>> = formula.and_then(|f| {
+                        let own = f.text().filter(|text| !text.is_empty());
+                        let si = attr(f, "si").filter(|_| attr(f, "t") == Some("shared"));
+                        match (own, si) {
+                            (Some(own), Some(si)) => {
+                                shared.insert(si, (row_at, col, own));
+                                Some(Cow::Borrowed(own))
+                            }
+                            (None, Some(si)) => shared.get(si).map(|&(r0, c0, own)| {
+                                Cow::Owned(formula::filled(
+                                    own,
+                                    i64::from(row_at) - i64::from(r0),
+                                    i64::from(col) - i64::from(c0),
+                                ))
+                            }),
+                            (own, None) => own.map(Cow::Borrowed),
+                        }
+                    });
+                    // One that follows a shared formula the file does not have says nothing.
+                    let locked = formula.is_some_and(|f| {
+                        spread(f) || (formula_text.is_none() && attr(f, "t") == Some("shared"))
+                    }) || in_ranges(&locked_ranges, row_at, col);
                     let format = styles.get(style).map_or("General", |s| s.format.as_str());
                     let date = format::is_date(format);
                     let (text, number): (Cow<'_, str>, bool) = match attr(c, "t") {
@@ -993,7 +1153,11 @@ fn excel_with_options(
                     } else {
                         None
                     };
-                    let input_len = match formula_text {
+                    let raw = match attr(c, "t") {
+                        None | Some("n") => value.parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    let input_len = match &formula_text {
                         Some(f) => f.len().saturating_add(1),
                         None if number && date => {
                             editable_date.as_ref().map_or(text.len(), String::len)
@@ -1020,11 +1184,16 @@ fn excel_with_options(
                     }
                     letters = next_letters;
                     let text = text.into_owned();
+                    let formula = formula_text.is_some();
                     let input = match formula_text {
                         Some(f) => format!("={f}"),
                         // A date edits as one a save reads back, whatever the format shows.
                         None if number && date => editable_date.unwrap_or_else(|| text.clone()),
                         None if number => value.to_owned(),
+                        // Words that would read as something else say they are words.
+                        None if format != "@" && !matches!(attr(c, "t"), Some("b" | "e")) => {
+                            worded(&text).into_owned()
+                        }
                         None => text.clone(),
                     };
                     total += 1;
@@ -1037,6 +1206,8 @@ fn excel_with_options(
                             input,
                             style,
                             number,
+                            raw,
+                            formula,
                             locked,
                         },
                     );
@@ -1098,6 +1269,13 @@ fn excel_with_options(
     })
 }
 
+/// What an edit puts in a cell of the file.
+enum Put<'a> {
+    Value(&'a str),
+    /// The number of its style in the workbook.
+    Style(usize),
+}
+
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1123,6 +1301,27 @@ fn number_of(value: &str) -> Option<f64> {
             && !trimmed.starts_with('+')
             && !(trimmed.len() > 1 && trimmed.starts_with('0') && !trimmed.starts_with("0."))
     })
+}
+
+/// Words as Excel types them where they would read as a number, a formula or TRUE: `'12`.
+fn worded(text: &str) -> Cow<'_, str> {
+    let reads = text.starts_with('\'')
+        || (text.len() > 1 && text.starts_with('='))
+        || truth(text).is_some()
+        || number_of(text).is_some();
+    if reads {
+        Cow::Owned(format!("'{text}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn truth(text: &str) -> Option<bool> {
+    match text {
+        "TRUE" => Some(true),
+        "FALSE" => Some(false),
+        _ => None,
+    }
 }
 
 /// How a sheet's XML is written: its elements' prefix (`x:` when the file names the
@@ -1156,8 +1355,15 @@ impl Writing {
                     escape(formula)
                 ));
             }
+            if let Some(on) = truth(value) {
+                let on = u8::from(on);
+                return Some(format!(
+                    "<{p}c r=\"{r}\"{s} t=\"b\"><{p}v>{on}</{p}v></{p}c>"
+                ));
+            }
         }
-        let number = (!text_only)
+        let words = value.strip_prefix('\'').filter(|_| !text_only);
+        let number = (!text_only && words.is_none())
             .then(|| {
                 number_of(value).or_else(|| {
                     format::is_date(format)
@@ -1170,9 +1376,30 @@ impl Writing {
             Some(number) => format!("<{p}c r=\"{r}\"{s}><{p}v>{number}</{p}v></{p}c>"),
             None => format!(
                 "<{p}c r=\"{r}\"{s} t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>",
-                escape(value)
+                escape(words.unwrap_or(value))
             ),
         })
+    }
+}
+
+impl Writing {
+    /// A cell the file did not have.
+    fn added(
+        &self,
+        row: u32,
+        col: u32,
+        style: Option<&str>,
+        put: &Put,
+        format: &str,
+    ) -> Option<String> {
+        match put {
+            Put::Value(value) => self.cell(row, col, style, value, format),
+            Put::Style(style) => {
+                let p = &self.prefix;
+                let r = format!("{}{}", column_name(col), row + 1);
+                Some(format!("<{p}c r=\"{r}\" s=\"{style}\"/>"))
+            }
+        }
     }
 }
 
@@ -1198,314 +1425,6 @@ fn start_tag<'a>(text: &'a str, node: roxmltree::Node) -> (std::borrow::Cow<'a, 
         Some(open) => (format!("{}>", open.trim_end()).into(), true),
         None => (tag.into(), false),
     }
-}
-
-fn write_excel(bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String> {
-    let zip = Zip::open(bytes).ok_or("不是 Excel 表格，或者文件坏了")?;
-    let parts = sheet_parts(&zip, false)?;
-    let styles = styles(&zip, &[]);
-    let shift = if date1904(&zip) {
-        format::DAYS_1904
-    } else {
-        0.0
-    };
-    if zip.limit_exceeded() {
-        return Err("表格文件坏了".into());
-    }
-    let format_of = |style: Option<&str>| {
-        let index = style.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        styles.get(index).map_or("General", |s| s.format.as_str())
-    };
-    let mut by_part: BTreeMap<String, BTreeMap<(u32, u32), &str>> = BTreeMap::new();
-    for edit in edits {
-        if edit.row >= MAX_ROW || edit.col >= MAX_COL {
-            return Err("超出了表格的范围".into());
-        }
-        let (_, part, _) = parts
-            .iter()
-            .find(|(name, _, _)| *name == edit.sheet)
-            .ok_or("找不到这个工作表")?;
-        by_part
-            .entry(part.clone())
-            .or_default()
-            .insert((edit.row, edit.col), &edit.value);
-    }
-    let mut replaced: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-    for (part, changes) in &by_part {
-        let text = zip.text(part).ok_or_else(|| {
-            if zip.limit_exceeded() {
-                "表格文件坏了"
-            } else {
-                "这个工作表不能改"
-            }
-        })?;
-        let doc = xml(&text)?;
-        let root = doc.root_element();
-        let data = kid(root, "sheetData").ok_or("这个工作表不能改")?;
-        let locked_ranges = formula_ranges(data);
-        for &(row, col) in changes.keys() {
-            if in_ranges(&locked_ranges, row, col) {
-                return Err(format!(
-                    "{}{} 的公式和别的格子共用，在 Excel 里改",
-                    column_name(col),
-                    row + 1
-                ));
-            }
-        }
-        let writing = Writing {
-            prefix: prefix_of(&text, data),
-            shift,
-        };
-        let p = &writing.prefix;
-        // Splices into the text, as (start, end, replacement), applied from the back.
-        let mut splices: Vec<(usize, usize, String)> = Vec::new();
-        let mut pending: BTreeMap<u32, BTreeMap<u32, &str>> = BTreeMap::new();
-        for (&(row, col), value) in changes {
-            pending.entry(row).or_default().insert(col, value);
-        }
-        let mut new_rows: Vec<(u32, String)> = Vec::new();
-        let mut rows_seen = Vec::new();
-        let mut next_row = 0u32;
-        for row in kids(data, "row") {
-            let r = attr(row, "r")
-                .and_then(|v| v.parse::<u32>().ok())
-                .map_or(next_row, |r| r.saturating_sub(1));
-            next_row = r.saturating_add(1);
-            if r >= MAX_ROW {
-                continue;
-            }
-            rows_seen.push((r, row.range()));
-            let Some(cols) = pending.remove(&r) else {
-                continue;
-            };
-            let (open, _) = start_tag(&text, row);
-            let mut cells: BTreeMap<u32, String> = BTreeMap::new();
-            let mut next_col = 0u32;
-            for c in kids(row, "c") {
-                let col = attr(c, "r")
-                    .and_then(cell_ref)
-                    .map_or(next_col, |(_, col)| col);
-                next_col = col.saturating_add(1);
-                if col >= MAX_COL {
-                    continue;
-                }
-                match cols.get(&col) {
-                    Some(value) => {
-                        if let Some(f) = kid(c, "f") {
-                            if spread(f) {
-                                return Err(format!(
-                                    "{}{} 的公式和别的格子共用，在 Excel 里改",
-                                    column_name(col),
-                                    r + 1
-                                ));
-                            }
-                        }
-                        let style = attr(c, "s");
-                        if let Some(xml) = writing.cell(r, col, style, value, format_of(style)) {
-                            cells.insert(col, xml);
-                        }
-                    }
-                    None => {
-                        let raw = &text[c.range()];
-                        // A cell placed by its position says where it is from here on: a cell
-                        // before it may be the one taken out.
-                        let xml = if attr(c, "r").is_some() {
-                            raw.to_owned()
-                        } else {
-                            let name = raw
-                                .find(|ch: char| ch.is_whitespace() || matches!(ch, '>' | '/'))
-                                .unwrap_or(raw.len());
-                            format!(
-                                "{} r=\"{}{}\"{}",
-                                &raw[..name],
-                                column_name(col),
-                                r + 1,
-                                &raw[name..]
-                            )
-                        };
-                        cells.insert(col, xml);
-                    }
-                }
-            }
-            // Cells the row did not have; the row's own style carries over as Excel does.
-            let row_style = flag(row, "customFormat").then(|| attr(row, "s")).flatten();
-            let row_format = format_of(row_style);
-            for (&col, value) in &cols {
-                if let std::collections::btree_map::Entry::Vacant(e) = cells.entry(col) {
-                    if let Some(xml) = writing.cell(r, col, row_style, value, row_format) {
-                        e.insert(xml);
-                    }
-                }
-            }
-            let range = row.range();
-            splices.push((
-                range.start,
-                range.end,
-                format!(
-                    "{open}{}</{}row>",
-                    cells.into_values().collect::<String>(),
-                    prefix_of(&text, row)
-                ),
-            ));
-        }
-        let default_format = format_of(None);
-        for (row, cols) in pending {
-            let cells: String = cols
-                .iter()
-                .filter_map(|(&col, value)| writing.cell(row, col, None, value, default_format))
-                .collect();
-            if !cells.is_empty() {
-                new_rows.push((row, format!("<{p}row r=\"{}\">{cells}</{p}row>", row + 1)));
-            }
-        }
-        if !new_rows.is_empty() {
-            let (data_open, empty) = start_tag(&text, data);
-            if empty {
-                let rows: String = new_rows.into_iter().map(|(_, xml)| xml).collect();
-                let range = data.range();
-                splices.push((
-                    range.start,
-                    range.end,
-                    format!("{data_open}{rows}</{p}sheetData>"),
-                ));
-            } else {
-                let range = data.range();
-                let end_of_rows =
-                    range.start + text[range.clone()].rfind("</").unwrap_or(range.len());
-                for (row, xml) in new_rows {
-                    let at = rows_seen
-                        .iter()
-                        .find(|(r, _)| *r > row)
-                        .map_or(end_of_rows, |(_, range)| range.start);
-                    splices.push((at, at, xml));
-                }
-            }
-        }
-        // The used range grows to take in new cells.
-        if let Some(dimension) = kid(root, "dimension") {
-            let (mut r1, mut c1) = changes
-                .keys()
-                .fold((0, 0), |(r, c), &(row, col)| (r.max(row), c.max(col)));
-            let (mut r0, mut c0) = (0, 0);
-            if let Some((from, to)) =
-                attr(dimension, "ref").and_then(|r| r.split_once(':').or(Some((r, r))))
-            {
-                if let (Some(a), Some(b)) = (cell_ref(from), cell_ref(to)) {
-                    (r0, c0) = (
-                        a.0.min(changes.keys().map(|k| k.0).min().unwrap_or(a.0)),
-                        a.1.min(changes.keys().map(|k| k.1).min().unwrap_or(a.1)),
-                    );
-                    r1 = r1.max(b.0);
-                    c1 = c1.max(b.1);
-                }
-            }
-            let range = dimension.range();
-            splices.push((
-                range.start,
-                range.end,
-                format!(
-                    "<{}dimension ref=\"{}{}:{}{}\"/>",
-                    prefix_of(&text, dimension),
-                    column_name(c0),
-                    r0 + 1,
-                    column_name(c1),
-                    r1 + 1
-                ),
-            ));
-        }
-        splices.sort_by_key(|(start, end, _)| (*start, *end));
-        let mut out = String::with_capacity(text.len() + 1024);
-        let mut at = 0;
-        for (start, end, replacement) in splices {
-            out.push_str(&text[at..start]);
-            out.push_str(&replacement);
-            at = end;
-        }
-        out.push_str(&text[at..]);
-        xml(&out).map_err(|_| "这个工作表不能改")?;
-        replaced.push((part.clone(), Some(out.into_bytes())));
-    }
-    // Excel works every formula out again on opening, since a changed number feeds the formulas
-    // that read it (here or on another sheet), and forgets its old order of working.
-    if let Some(book) = zip.text("xl/workbook.xml") {
-        let doc = xml(&book)?;
-        let updated = match doc.descendants().find(|n| n.tag_name().name() == "calcPr") {
-            Some(calc) if matches!(attr(calc, "fullCalcOnLoad"), Some("1" | "true")) => None,
-            Some(calc) if attr(calc, "fullCalcOnLoad").is_some() => {
-                // Set to 0: the value between its quotes becomes 1.
-                let range = calc.range();
-                let name = "fullCalcOnLoad=";
-                book[range.clone()].find(name).and_then(|at| {
-                    let value = range.start + at + name.len() + 1;
-                    let end = value + book[value..].find(['"', '\''])?;
-                    Some(format!("{}1{}", &book[..value], &book[end..]))
-                })
-            }
-            Some(calc) => {
-                let start = calc.range().start;
-                let name_end = book[start + 1..]
-                    .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-                    .map_or(start + 1, |at| start + 1 + at);
-                Some(format!(
-                    "{} fullCalcOnLoad=\"1\"{}",
-                    &book[..name_end],
-                    &book[name_end..]
-                ))
-            }
-            // In the place the schema gives it: after the defined names, or what comes before them.
-            None => [
-                "definedNames",
-                "externalReferences",
-                "functionGroups",
-                "sheets",
-            ]
-            .iter()
-            .find_map(|name| {
-                doc.root_element()
-                    .children()
-                    .find(|n| n.tag_name().name() == *name)
-            })
-            .map(|before| {
-                let end = before.range().end;
-                format!(
-                    "{}<{}calcPr fullCalcOnLoad=\"1\"/>{}",
-                    &book[..end],
-                    prefix_of(&book, before),
-                    &book[end..]
-                )
-            }),
-        };
-        if let Some(updated) = updated {
-            xml(&updated)?;
-            replaced.push(("xl/workbook.xml".into(), Some(updated.into_bytes())));
-        }
-    }
-    if zip.limit_exceeded() {
-        return Err("表格文件坏了".into());
-    }
-    if zip.has("xl/calcChain.xml") {
-        replaced.push(("xl/calcChain.xml".into(), None));
-        for (part, needle) in [
-            ("xl/_rels/workbook.xml.rels", "calcChain.xml"),
-            ("[Content_Types].xml", "calcChain.xml"),
-        ] {
-            if let Some(text) = zip.text(part) {
-                let doc = xml(&text)?;
-                if let Some(node) = doc
-                    .descendants()
-                    .find(|n| n.is_element() && n.attributes().any(|a| a.value().ends_with(needle)))
-                {
-                    let range = node.range();
-                    let updated = format!("{}{}", &text[..range.start], &text[range.end..]);
-                    replaced.push((part.into(), Some(updated.into_bytes())));
-                }
-            }
-        }
-        if zip.limit_exceeded() {
-            return Err("表格文件坏了".into());
-        }
-    }
-    Ok(zip.rewrite(&replaced))
 }
 
 #[cfg(test)]
