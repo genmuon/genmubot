@@ -399,11 +399,7 @@ pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, 
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.'))
         .unwrap_or_else(|| "附件".into());
-    let name = if cfg!(windows) {
-        name.replace(['<', '>', ':', '"', '|', '?', '*'], "_")
-    } else {
-        name
-    };
+    let name = crate::attachments::storable_name(name);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
         _ => (name.clone(), String::new()),
