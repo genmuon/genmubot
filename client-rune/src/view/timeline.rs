@@ -2530,14 +2530,15 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             let user = message["role"] == "user";
             let text = message_text(message);
             let name = (!user).then(|| {
-                message["from"]
-                    .as_str()
-                    .or_else(|| {
-                        s.bots
-                            .iter()
-                            .find(|b| b["id"].as_str() == s.selected.as_deref())
-                            .and_then(|b| b["name"].as_str())
-                    })
+                let selected = s
+                    .bots
+                    .iter()
+                    .find(|b| b["id"].as_str() == s.selected.as_deref());
+                selected
+                    .and_then(|room| super::room::speaker(s, room, message))
+                    .and_then(|b| b["name"].as_str())
+                    .or_else(|| message["from"].as_str())
+                    .or_else(|| selected.and_then(|b| b["name"].as_str()))
                     .unwrap_or("Bot")
                     .to_owned()
             });

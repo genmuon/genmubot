@@ -3,7 +3,7 @@ use super::*;
 use crate::model::ThreadTools;
 
 #[path = "composer_mentions.rs"]
-pub(super) mod mentions;
+pub(crate) mod mentions;
 
 pub(crate) const CLOSE_THREAD_PANEL: &str = "close-thread";
 pub(super) const CLOSE_THREAD_TITLE: &str = "关掉这个对话？";
@@ -39,6 +39,20 @@ pub(super) use thread_menus::{
 use composer::*;
 use dev_context::*;
 use thread_menus::*;
+
+pub(in crate::view) fn is_legacy_room(bot: &Value) -> bool {
+    bot["members"].is_array() && bot["room_mode"] != super::room::COMMANDER
+}
+
+pub(in crate::view) fn accepts_attachments(s: &State) -> bool {
+    !archived(s)
+        && s.selected.as_deref().is_some_and(|id| {
+            !s.bots
+                .iter()
+                .find(|b| b["id"].as_str() == Some(id))
+                .is_some_and(is_legacy_room)
+        })
+}
 
 /// The window toolbar: two strips on one quiet ground. `links` lead out of the conversation;
 /// `keys` are the side panel's tabs, each opening its own and closing it again, and More.
@@ -735,16 +749,22 @@ pub(super) fn chat(
         let margin = (content_width - chat_column(s)).max(0.0) * 0.5;
         pad_right + (reserved - margin).max(0.0)
     };
-    let mut surface = col()
-        .key("chat-surface")
-        .h_full()
-        .pb(bottom)
-        .min_h(0.0)
-        .on_drop_files(|s: &mut State, files, _| s.queue_files(files.to_vec()))
-        .on_drop_hover(|s: &mut State, over, _| s.files_over = over)
-        .on_paste_content(|s: &mut State, content, _| {
-            super::composer_attachments::paste(s, content);
-        });
+    let writable = !archived(s) && room.is_none_or(|_| collaborating);
+    let mut surface = col().key("chat-surface").h_full().pb(bottom).min_h(0.0);
+    if writable {
+        surface = surface
+            .on_drop_files(|s: &mut State, files, _| {
+                if accepts_attachments(s) {
+                    s.queue_files(files.to_vec());
+                }
+            })
+            .on_drop_hover(|s: &mut State, over, _| {
+                s.files_over = over && accepts_attachments(s);
+            })
+            .on_paste_content(|s: &mut State, content, _| {
+                super::composer_attachments::paste(s, content);
+            });
+    }
     let chat_scroll = s.composer_drag_scroll.chat_scroll.clone();
     let mut scroll = col()
         .key("chat-scroll")
@@ -1152,7 +1172,7 @@ pub(super) fn chat(
         );
     }
     surface = surface.child(composer);
-    if s.files_over || super::chat_drop::over(s) {
+    if (writable && s.files_over) || super::chat_drop::over(s) {
         // The drop veil while files, a widget card or a letter are carried.
         surface = surface.child(
             col()

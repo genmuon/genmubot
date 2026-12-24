@@ -82,8 +82,58 @@ pub(crate) fn slash_general(_s: &State) -> bool {
     true
 }
 
-pub(crate) fn plan_mode(_s: &State) -> bool {
+fn primary_platform(s: &State) -> &str {
+    s.boot["platform"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(std::env::consts::OS)
+}
+
+/// Whether the server can launch a read-only Plan Mode turn for `bot` without failing closed.
+pub(crate) fn plan_mode_for_bot(s: &State, bot: &Value) -> bool {
+    if bot["members"].is_array() || !bot["special"].is_null() {
+        return false;
+    }
+    let source = crate::view::panels::extras::portrait_model(s, bot)
+        .map(|(_, source)| source)
+        .unwrap_or(bot);
+    let provider = source["provider"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .or_else(|| bot["provider"].as_str())
+        .unwrap_or("");
+    let has_vendor = source["vendor"].as_str().is_some_and(|v| !v.is_empty());
+    let team = bot["team"].is_object() || s.team().is_some();
+    if team {
+        return provider != "antigravity";
+    }
+    // Personal/local Cursor (Grok Build) always fails closed under the local vault boundary.
+    if provider == "cursor" {
+        return false;
+    }
+    let remote_computer = bot["computer"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id != "server");
+    if remote_computer {
+        // Remote execution nodes enforce their own OS sandbox rather than the primary's OS.
+        return true;
+    }
+    let platform = primary_platform(s);
+    if provider == "antigravity" && platform != "macos" {
+        return false;
+    }
+    if platform == "windows" {
+        // On Windows, read-only local turns only pass the vault boundary on native Codex CLI.
+        return provider == "codex" && !has_vendor;
+    }
     true
+}
+
+pub(crate) fn plan_mode(s: &State) -> bool {
+    s.selected
+        .as_deref()
+        .and_then(|id| s.bots.iter().find(|b| b["id"].as_str() == Some(id)))
+        .is_some_and(|bot| plan_mode_for_bot(s, bot))
 }
 
 pub(crate) fn chat_side_resizable(_s: &State) -> bool {
@@ -141,9 +191,12 @@ mod tests {
 
     #[test]
     fn normal_mode_exposes_general_efficiency_and_hides_dev_tools() {
-        let s = State::default();
+        let mut s = State::default();
         assert!(!s.developer);
         assert!(slash_general(&s));
+        assert!(!plan_mode(&s));
+        s.bots.push(json!({"id": "b1", "provider": "codex"}));
+        s.selected = Some("b1".into());
         assert!(plan_mode(&s));
         assert!(chat_side_resizable(&s));
         assert!(!slash_dev(&s));
