@@ -53,7 +53,7 @@ async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> bool {
     }
     let note = a.data_dir().join(NOTE);
     a.outlived.store(true, Ordering::SeqCst);
-    let left = json!({"app":app,"port":port,"launch":a.launch});
+    let left = json!({"app":app,"port":port,"launch":a.launch,"pid":std::process::id()});
     if let Err(error) = write(&note, left.to_string().as_bytes()) {
         // No app could find this backend again, so it does not stay.
         eprintln!("Could not stay to finish the work under way: {error}");
@@ -154,7 +154,10 @@ mod tests {
         let left = left(&a, QUIET);
         until(|| note.exists()).await;
         let found: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
-        assert_eq!(found, json!({"app":"1.0","port":4438,"launch":"token"}));
+        assert_eq!(
+            found,
+            json!({"app":"1.0","port":4438,"launch":"token","pid":std::process::id()})
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

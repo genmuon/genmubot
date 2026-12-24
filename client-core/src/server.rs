@@ -92,6 +92,17 @@ fn note(home: &Path) -> PathBuf {
     home.join(".genmubot/data/desktop-left.json")
 }
 
+/// Whether the note is by this very child. One left by a killed backend may still lie there while
+/// the child starts, even under the same token: an app takes over the token of a backend it finds.
+fn stays(note: &Path, launch: &str, child: Option<u32>) -> bool {
+    fs::read(note)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|left| {
+            left["launch"] == launch && child.is_some_and(|child| left["pid"] == child)
+        })
+}
+
 /// Whether a backend from an earlier run of the app is still finishing its work there.
 pub fn working_on(home: &Path) -> bool {
     Left::find(home).is_some()
@@ -660,6 +671,11 @@ impl Server {
         stop(&self.stdin, &self.child);
     }
 
+    /// Whether this is a backend an earlier app left, which stays only while it has work.
+    pub fn left_at_work(&self) -> bool {
+        left_runs(&self.left)
+    }
+
     /// The app quits: a backend with nothing under way stops, and one at work finishes first.
     pub fn leave(&self) {
         if self.transport.is_some() || STOP_WORK.load(Ordering::SeqCst) {
@@ -669,7 +685,9 @@ impl Server {
         self.left.lock().unwrap().take();
         let asked = self.child.lock().unwrap().as_ref().map(Child::id);
         self.stdin.lock().unwrap().take();
-        if wait_for_end(&self.child, asked, || self.note.exists()) {
+        if wait_for_end(&self.child, asked, || {
+            stays(&self.note, &self.launch, asked)
+        }) {
             self.child.lock().unwrap().take();
         }
     }
@@ -1003,7 +1021,7 @@ mod tests {
         // Like the real one: a byte means stop, the end of input means finish first.
         let script = "printf 'GENMUBOT_DESKTOP_READY\\n'\n\
             [ \"$(head -c 1)\" = q ] && exit 0\n\
-            : > \"$HOME/.genmubot/data/desktop-left.json\"\n\
+            printf '{\"launch\":\"%s\",\"pid\":%s}' \"$GENMUBOT_DESKTOP_TOKEN\" $$ > \"$HOME/.genmubot/data/desktop-left.json\"\n\
             while [ ! -e \"$HOME/done\" ]; do sleep 0.05; done\n: > \"$HOME/finished\"\n";
         for leaves in [true, false] {
             let (home, child) = home_with(script);
@@ -1020,6 +1038,30 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
             assert_eq!(home.path().join("finished").exists(), leaves);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_by_another_backend_does_not_keep_the_child_running() {
+        // Asked to finish, it hangs without a note of its own.
+        let script = "printf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n\
+            while [ ! -e \"$HOME/done\" ]; do sleep 0.05; done\n: > \"$HOME/finished\"\n";
+        let (home, child) = home_with(script);
+        let server = start_in(home.path(), child, 52949);
+        ready(&server);
+        let pid = server.child.lock().unwrap().as_ref().unwrap().id();
+        let note = note(home.path());
+        let write = |launch: &str, by: u32| {
+            fs::write(&note, format!("{{\"launch\":\"{launch}\",\"pid\":{by}}}")).unwrap();
+            stays(&note, &server.launch, Some(pid))
+        };
+        assert!(write(&server.launch, pid));
+        assert!(!write("another", pid));
+        assert!(!write(&server.launch, pid + 1));
+        server.leave();
+        fs::write(home.path().join("done"), "").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!home.path().join("finished").exists());
     }
 
     /// However many starts in a row fail, the next Retry starts the backend again.

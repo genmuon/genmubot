@@ -162,9 +162,11 @@ struct Tray {
     icon: tray_icon::TrayIcon,
     open: tray_icon::menu::MenuItem,
     quit: tray_icon::menu::MenuItem,
-    /// In the menu only while tasks run: quitting alone lets them finish.
+    /// In the menu while tasks run or may run: quitting alone lets them finish.
     stop: tray_icon::menu::MenuItem,
+    /// Tasks run in the window's account, or an earlier app left some going in any.
     working: bool,
+    stoppable: bool,
     #[cfg(updates)]
     update: Option<tray_icon::menu::MenuItem>,
     #[cfg(updates)]
@@ -594,11 +596,13 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     .set_text(genmubot_client_core::i18n::t("打开 Genmubot", &[]));
                 desktop.tray.set_quit_text();
             }
-            // Known limit: only the window's own account is looked at, so with tasks in another
-            // account alone the menu does not say that quitting leaves them running.
-            let working = crate::view::tasks_running(state);
-            if desktop.tray.working != working {
+            // Known limit: whether another account's backend has tasks is not known here, so with
+            // several running the item is always there; ask each backend if that is in the way.
+            let working = crate::view::tasks_running(state) || desktop.accounts.left_at_work();
+            let stoppable = working || !desktop.accounts.alone();
+            if (desktop.tray.working, desktop.tray.stoppable) != (working, stoppable) {
                 desktop.tray.working = working;
+                desktop.tray.stoppable = stoppable;
                 desktop.tray.set_quit_text();
                 desktop.tray.set_menu();
             }
@@ -1657,6 +1661,7 @@ fn make_tray(
         quit,
         stop,
         working: false,
+        stoppable: false,
         #[cfg(updates)]
         update,
         #[cfg(updates)]
@@ -1729,7 +1734,7 @@ impl Tray {
             let _ = menu.append(update);
         }
         let _ = menu.append(&self.quit);
-        if self.working {
+        if self.stoppable {
             let _ = menu.append(&self.stop);
         }
         self.icon.set_menu(Some(Box::new(menu)));
