@@ -657,10 +657,10 @@ pub async fn persist_output(
             None
         };
         if let Some(bot_id) = &bot {
-            sync_hub::bump_chat_for_thread(a, bot_id, &thread);
+            sync_hub::bump_thread(a, bot_id, &thread, true);
         }
         if let Some(room_id) = &room {
-            a.sync.bump_chat(room_id);
+            a.sync.bump_shared(room_id, true);
         }
         if preview_changed {
             let now = std::time::Instant::now();

@@ -415,6 +415,8 @@ pub struct ChatQuery {
     /// Fast streaming poll: incremental entries/tasks and current message delivery state.
     #[serde(default)]
     pub delta_only: bool,
+    /// The `details` of the last full reply. Older clients do not send it.
+    details: Option<u64>,
 }
 
 const PAGE: i64 = 250;
@@ -685,11 +687,19 @@ async fn chat_for(
         ));
     }
     let history = q.history_only && q.before.is_some();
+    let viewer = reader.map(|reader| reader.user);
+    // Before the data, so a change in between is read once more instead of missed.
+    let details = a.sync.chat_details(
+        &id,
+        a.hooks
+            .policy()
+            .central_private_thread_owner(&id, &q.thread)
+            .or(viewer),
+    );
     // Read entries and outstanding deliveries from the same snapshot, even if a
     // checkpoint consumes the queue between the two queries.
     let connection = a.read_db();
     let c = connection.unchecked_transaction()?;
-    let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
     let approval_event = |event: &Value| {
         matches!(
@@ -704,8 +714,12 @@ async fn chat_for(
             threads::owned_open(&c, &id, &q.thread)
         }
     };
-    let delta_candidate =
-        q.delta_only && q.after > 0 && !q.latest && q.before.is_none() && !history;
+    let delta_candidate = q.delta_only
+        && q.after > 0
+        && !q.latest
+        && q.before.is_none()
+        && !history
+        && q.details.is_none_or(|seen| seen == details);
     if delta_candidate {
         let team_thread_allowed = match reader {
             Some(r) if a.hooks.policy().shared(&a) && !r.admin => {
@@ -812,6 +826,7 @@ async fn chat_for(
     )?;
     let mut out = json!({});
     if !history {
+        out["details"] = details.into();
         let company_model = a
             .hooks
             .enrichment()

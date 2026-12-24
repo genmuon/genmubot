@@ -8589,6 +8589,29 @@ async fn delta_only_chat_poll_streams_fast_while_running_and_falls_back_on_compl
     assert_eq!(delta_idle["entries"], json!([]));
     assert_eq!(delta_idle["next_cursor"], cursor1);
 
+    // A client that returns `details` gets a full reply once something but the stream changed.
+    let poll = |details: &Value| {
+        chat(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ChatQuery {
+                after: cursor1,
+                delta_only: true,
+                details: details.as_u64(),
+                ..Default::default()
+            }),
+        )
+    };
+    a.sync.bump_shared("b", true);
+    let streamed = poll(&initial["details"]).await.unwrap();
+    assert_eq!(streamed["delta_only"], true);
+    a.sync.bump_chat("b");
+    let changed = poll(&initial["details"]).await.unwrap();
+    assert!(changed.get("delta_only").is_none());
+    assert!(changed["reactions"].is_array());
+    let settled = poll(&changed["details"]).await.unwrap();
+    assert_eq!(settled["delta_only"], true);
+
     // 3. Non-automatic approval event mid-turn triggers automatic full-payload fallback!
     {
         let c = a.db();
