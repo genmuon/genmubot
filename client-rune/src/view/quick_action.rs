@@ -179,10 +179,22 @@ fn kept(s: &mut State, at: &crate::composition::Conversation, text: &str, why: &
     });
 }
 
+fn unsent_target(at: &crate::composition::Conversation) -> crate::desktop::notifications::Target {
+    let tab = if at.thread == crate::composition::SHARED_CHAT_THREAD {
+        String::new()
+    } else {
+        at.thread.clone()
+    };
+    crate::desktop::notifications::Target {
+        bot: at.bot.clone(),
+        tab: Some(tab),
+    }
+}
+
 /// Says so where the words were typed, when the window is not in front to show it. A click opens
 /// the conversation with the draft.
 fn unsent(at: &crate::composition::Conversation, name: String, told: &str) {
-    use crate::desktop::notifications::{Notice, Target, native};
+    use crate::desktop::notifications::{Notice, native};
     if crate::desktop::chat_focused() {
         return;
     }
@@ -191,10 +203,7 @@ fn unsent(at: &crate::composition::Conversation, name: String, told: &str) {
         id: format!("unsent-{}", genmubot_client_core::Api::request_id()),
         title: name,
         body: told.to_owned(),
-        target: Target {
-            bot: at.bot.clone(),
-            tab: Some(at.thread.clone()),
-        },
+        target: unsent_target(at),
         asks: false,
         reply: None,
     });
@@ -563,5 +572,30 @@ mod tests {
         s.backend_session = Some(2);
         poll(&mut s, &mut rune::Tx::default());
         assert!(!repairing(&s, "other", "routine"));
+    }
+
+    #[test]
+    fn unsent_notification_target_maps_shared_thread_to_valid_main_tab() {
+        let shared = crate::composition::Conversation::new(
+            "team-bot",
+            Some(crate::composition::SHARED_CHAT_THREAD),
+        );
+        let target = unsent_target(&shared);
+        assert_eq!(target.bot, "team-bot");
+        assert_eq!(target.tab.as_deref(), Some(""));
+        assert!(
+            target.is_valid(),
+            "shared main thread failure alert must have a valid notification target"
+        );
+
+        let named = crate::composition::Conversation::new("team-bot", Some("tab-1"));
+        let named_target = unsent_target(&named);
+        assert_eq!(named_target.tab.as_deref(), Some("tab-1"));
+        assert!(named_target.is_valid());
+
+        let main = crate::composition::Conversation::new("team-bot", None);
+        let main_target = unsent_target(&main);
+        assert_eq!(main_target.tab.as_deref(), Some(""));
+        assert!(main_target.is_valid());
     }
 }

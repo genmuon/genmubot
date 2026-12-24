@@ -441,6 +441,7 @@ pub(crate) enum BotStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindRead {
     pub scope: crate::composition::Scope,
+    pub serial: u64,
     pub words: String,
 }
 
@@ -476,6 +477,8 @@ pub(crate) struct SearchState {
     pub widget_hits: Vec<WidgetSearchHit>,
     pub error: Option<String>,
     pub serial: u64,
+    pub find_serial: u64,
+    pub page_serial: u64,
     pub read: Option<SearchRead>,
     pub due: Option<f64>,
     pub loading: bool,
@@ -852,7 +855,10 @@ pub enum Action {
     Screen(crate::view::panels::screen::Request),
     Connector(crate::view::panels::connections::Request),
     ConnectorWait(crate::view::panels::connections::Request),
-    FindOlder(SearchLocation),
+    FindOlder {
+        location: SearchLocation,
+        serial: u64,
+    },
     SelectBot(String, Option<String>, u64),
     DeselectBot,
     SelectThread(Option<String>, u64),
@@ -2522,11 +2528,22 @@ impl State {
                 && attachment_ids.is_empty()
                 && self.selected_repositories().is_empty()
                 && self.composer.text.trim().eq_ignore_ascii_case("/compact")
-                && self.queue_handoff_thread()
             {
-                self.composer = TextEdit::new("");
-                self.composer.focused = true;
-                self.composer_edited();
+                if self.queue_handoff_thread() {
+                    self.composer = TextEdit::new("");
+                    self.composer.focused = true;
+                    self.composer_edited();
+                } else {
+                    self.error = Some(crate::theme::tr(if !self.ready {
+                        "后台尚未连接"
+                    } else if self.compact_running() || self.handoff_in_flight.is_some() {
+                        "正在压缩上下文…"
+                    } else if self.running || self.busy {
+                        "回复完成后可压缩"
+                    } else {
+                        "当前对话暂不支持压缩"
+                    }));
+                }
                 return;
             }
             if self.send_waits_for_computer(&bot)
@@ -2700,11 +2717,14 @@ impl State {
             }
             *files = merged;
         }
+        let current = self.draft_key() == pending.key;
         let saved_from_edit = pending
             .saved_editing_turn
             .as_ref()
             .map(|e| e.saved_text.clone());
+        let mut restored_edit = false;
         if !turn_already_forgotten
+            && current
             && let Some(edit) = pending.saved_editing_turn
             && self.editing_turn.is_none()
         {
@@ -2733,6 +2753,7 @@ impl State {
                 }
             }
             self.editing_turn = Some(edit);
+            restored_edit = true;
             let at = pending.snapshot.scope.conversation.clone();
             let _ = self
                 .composition
@@ -2754,16 +2775,16 @@ impl State {
                     .set_reply(at, pending.snapshot.references.reply);
             }
         }
-        let current = self.draft_key() == pending.key;
         let now = if current {
             self.composer.text.as_str()
         } else {
             self.drafts.get(&pending.key).map_or("", String::as_str)
         };
         let restored = if now.trim().is_empty()
-            || saved_from_edit
-                .as_deref()
-                .is_some_and(|saved| !saved.is_empty() && now == saved)
+            || (restored_edit
+                && saved_from_edit
+                    .as_deref()
+                    .is_some_and(|saved| !saved.is_empty() && now == saved))
         {
             pending.sent
         } else if pending.sent.trim().is_empty() {

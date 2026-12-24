@@ -173,7 +173,7 @@ struct Stream<'a> {
     position: usize,
     model: RunModel<'a>,
     blocks: BTreeMap<i64, (String, String)>,
-    open_block: Option<i64>,
+    last_text_block: Option<i64>,
     authoritative: bool,
 }
 
@@ -209,7 +209,9 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
                 _ => {}
             }
         }
-        if entry["kind"] == "user_message" && !matches!(origin, "review" | "compact") {
+        if entry["kind"] == "user_message"
+            && !matches!(origin, "review" | "compact" | "notice" | "quiet")
+        {
             last_task = entry["task_id"].as_str().unwrap_or("");
         }
         let id_key = EntryKey::from_id(&entry["id"]);
@@ -248,7 +250,7 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
                             position: rows.len(),
                             model,
                             blocks: BTreeMap::new(),
-                            open_block: None,
+                            last_text_block: None,
                             authoritative: false,
                         },
                     );
@@ -268,7 +270,9 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
                             index,
                             (block_kind.to_owned(), string(&block, "text").to_owned()),
                         );
-                        stream.open_block = Some(index);
+                        if block_kind == "text" {
+                            stream.last_text_block = Some(index);
+                        }
                         continue;
                     }
                 }
@@ -294,7 +298,6 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
                     }
                 }
                 if frame_kind == "content_block_stop" {
-                    stream.open_block = None;
                     continue;
                 }
             }
@@ -330,7 +333,7 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
                     .and_then(|id| streams.get_mut(&(execution, id.to_owned())))
                     .filter(|_| !text.is_empty())
                 {
-                    if let (1, Some(index)) = (content.len(), stream.open_block) {
+                    if let (1, Some(index)) = (content.len(), stream.last_text_block) {
                         stream.blocks.insert(index, ("text".into(), text));
                     } else {
                         for (index, block) in content.iter().enumerate() {
@@ -2135,4 +2138,170 @@ fn run_steps_preserves_correlation_ids() {
     assert_eq!(steps[3]["status"], "done");
     assert_eq!(steps[4]["id"], "action:act-9");
     assert_eq!(steps[4]["status"], "done");
+}
+
+#[test]
+fn streaming_single_block_assistant_snapshot_after_block_stop_does_not_duplicate_or_overwrite() {
+    // Thinking (block 0) + text (block 1) -> content_block_stop -> single-block assistant snapshot.
+    let thinking_then_text = vec![
+        json!({"id": 1, "task_id": "t1", "kind": "user_message", "content": "hi"}),
+        json!({"id": 2, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg-1"}}
+        }}}),
+        json!({"id": 3, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}
+        }}}),
+        json!({"id": 4, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_stop", "index": 0}
+        }}}),
+        json!({"id": 5, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}
+        }}}),
+        json!({"id": 6, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hello"}}
+        }}}),
+        json!({"id": 7, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_stop", "index": 1}
+        }}}),
+        json!({"id": 8, "task_id": "t1", "event": {"kind": "output", "data": {
+            "type": "assistant",
+            "message": {"id": "msg-1", "content": [{"type": "text", "text": "Hello"}]}
+        }}}),
+    ];
+    let presented = present(&thinking_then_text);
+    assert_eq!(presented.rows.len(), 2);
+    assert_eq!(presented.rows[1].0["assistantText"], "Hello");
+
+    // Text (block 0) + tool_use (block 1) + text (block 2) -> content_block_stop -> single-block snapshot.
+    let tool_use_then_text = vec![
+        json!({"id": 10, "task_id": "t2", "kind": "user_message", "content": "run"}),
+        json!({"id": 11, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg-2"}}
+        }}}),
+        json!({"id": 12, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+        }}}),
+        json!({"id": 13, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Part 1"}}
+        }}}),
+        json!({"id": 14, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_stop", "index": 0}
+        }}}),
+        json!({"id": 15, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "Read"}}
+        }}}),
+        json!({"id": 16, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_stop", "index": 1}
+        }}}),
+        json!({"id": 17, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}}
+        }}}),
+        json!({"id": 18, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Part 2"}}
+        }}}),
+        json!({"id": 19, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "stream_event",
+            "event": {"type": "content_block_stop", "index": 2}
+        }}}),
+        json!({"id": 20, "task_id": "t2", "event": {"kind": "output", "data": {
+            "type": "assistant",
+            "message": {"id": "msg-2", "content": [{"type": "text", "text": "Part 2"}]}
+        }}}),
+    ];
+    let presented = present(&tool_use_then_text);
+    assert_eq!(presented.rows.len(), 2);
+    assert_eq!(presented.rows[1].0["assistantText"], "Part 1\nPart 2");
+}
+
+#[test]
+fn notice_and_quiet_turns_do_not_steal_last_task_from_failed_or_stopped_turn() {
+    for origin in ["notice", "quiet"] {
+        // Stopped turn followed by notice/quiet turn keeps Retry/Continue (retryable=true).
+        let stopped_entries = vec![
+            json!({
+                "id": 1,
+                "task_id": "user-turn",
+                "kind": "user_message",
+                "content": "fix it",
+                "task": {"id": "user-turn", "status": "stopped"}
+            }),
+            json!({
+                "id": 2,
+                "task_id": "user-turn",
+                "event": {"kind": "started", "data": {}}
+            }),
+            json!({
+                "id": 3,
+                "task_id": "user-turn",
+                "event": {"kind": "stopped", "data": {"reason": "stopped"}}
+            }),
+            json!({
+                "id": 4,
+                "task_id": "sys-turn",
+                "kind": "user_message",
+                "origin": origin,
+                "content": "system check",
+                "task": {"id": "sys-turn", "status": "completed"}
+            }),
+        ];
+        let presented = present(&stopped_entries);
+        assert_eq!(presented.last_task, "user-turn", "origin={origin}");
+
+        let rows = crate::presentation::dialogue(&stopped_entries);
+        let note_row = rows
+            .iter()
+            .find(|row| row["id"] == "ending:user-turn")
+            .expect("ending note row for stopped turn");
+        assert_eq!(
+            note_row["retryable"], true,
+            "stopped user turn must remain retryable/continuable after {origin} turn"
+        );
+
+        // Failed turn followed by notice/quiet turn also keeps Retry (retryable=true).
+        let failed_entries = vec![
+            json!({
+                "id": 10,
+                "task_id": "failed-turn",
+                "kind": "user_message",
+                "content": "try again",
+                "task": {"id": "failed-turn", "status": "failed"}
+            }),
+            json!({
+                "id": 11,
+                "task_id": "failed-turn",
+                "event": {"kind": "failed", "data": {"message": "boom"}}
+            }),
+            json!({
+                "id": 12,
+                "task_id": "sys-turn-2",
+                "kind": "user_message",
+                "origin": origin,
+                "content": "system notice",
+                "task": {"id": "sys-turn-2", "status": "completed"}
+            }),
+        ];
+        let rows = crate::presentation::dialogue(&failed_entries);
+        let note_row = rows
+            .iter()
+            .find(|row| row["id"] == "ending:failed-turn")
+            .expect("ending note row for failed turn");
+        assert_eq!(
+            note_row["retryable"], true,
+            "failed user turn must remain retryable after {origin} turn"
+        );
+    }
 }
