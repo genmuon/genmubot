@@ -419,8 +419,15 @@ fn an_idle_child_does_not_hold_the_parent_and_its_report_waits_for_the_answer() 
          INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
          VALUES('reply','a','action:ask','reply','{}','','');"
     ).unwrap();
-    assert!(ready("reply"));
-    assert!(!ready(&report));
+    for request in ["action:ask", "action:ch:telegram:ask"] {
+        c.execute(
+            "UPDATE bot_messages SET request_id=?1 WHERE id='reply'",
+            [request],
+        )
+        .unwrap();
+        assert!(ready("reply"));
+        assert!(!ready(&report), "{request}");
+    }
     c.execute("UPDATE tasks SET status='completed' WHERE id='reply'", [])
         .unwrap();
     assert!(ready(&report));
@@ -961,6 +968,51 @@ fn a_fanned_out_job_reports_once_when_every_part_is_done() {
         let got = reports(&a, "a");
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].1, "> Do your part\n\nBoth parts done");
+    }
+}
+
+#[test]
+fn a_background_report_that_waits_for_a_card_holds_up_nothing_else() {
+    for request in ["action:ask", "action:ch:telegram:ask"] {
+        let a = crew();
+        let run = background::start(&a, &mut a.db(), "a", "t", "Audit the logs", "Audit").unwrap();
+        begin(&a, &run);
+        let bob = hand(&a, "a", &run, "Bob");
+        a.db()
+            .execute(
+                "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+                 VALUES('ask','a',?1,'github','{}','hash','pending',4102444800)",
+                [&run],
+            )
+            .unwrap();
+        assert_eq!(end(&a, &run, "Asked Bob, waiting for approval"), None);
+        end(&a, &bob, "Bob's part");
+        let report = resumed(&a, &run);
+        let next = || background::next(&a.db(), "a", &[]).unwrap();
+        // `launch` would refuse the report, so other conversations must get their turn.
+        assert_eq!(next(), None);
+
+        let reply = {
+            let c = a.db();
+            c.execute("UPDATE connector_actions SET status='executed'", [])
+                .unwrap();
+            let reply =
+                bot_workbench::insert_from(&a, &c, "a", request, "Done", "Done", "{}", "system")
+                    .unwrap();
+            let message: String = c
+                .query_row(
+                    "SELECT id FROM bot_messages WHERE task_id=?1",
+                    [&reply],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            continue_in(&c, &run, &message).unwrap();
+            reply
+        };
+        assert_eq!(next(), Some(reply.clone()), "{request}");
+        begin(&a, &reply);
+        end(&a, &reply, "Sent");
+        assert_eq!(next(), Some(report));
     }
 }
 
