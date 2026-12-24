@@ -951,10 +951,16 @@ pub(super) fn opencode_config(
 pub(super) fn opencode_config_for_mode(
     access: Access,
     plan_mode: bool,
+    open_network: bool,
     mcp: Option<(String, [String; 3])>,
     vendor: Option<(&str, &Path)>,
 ) -> Value {
-    opencode_config(effective_access(access, plan_mode), mcp, vendor)
+    let mut config = opencode_config(effective_access(access, plan_mode), mcp, vendor);
+    if open_network {
+        // It would fetch from this computer's own services too.
+        config["permission"]["webfetch"] = "deny".into();
+    }
+    config
 }
 
 pub(super) fn team_opencode_args(
@@ -1733,7 +1739,10 @@ mod plan_mode_tests {
     fn plan_mode_denies_opencode_writes_shell_and_external_directory_and_preserves_vendor() {
         let key_path = Path::new("/tmp/google-vendor.key");
         for tier in [Access::ReadOnly, Access::Workspace, Access::Full] {
-            let cfg = opencode_config_for_mode(tier, true, None, Some(("google", key_path)));
+            let cfg = opencode_config_for_mode(tier, true, false, None, Some(("google", key_path)));
+            assert_eq!(cfg["permission"]["webfetch"], "allow", "tier={tier:?}");
+            let open = opencode_config_for_mode(tier, true, true, None, None);
+            assert_eq!(open["permission"]["webfetch"], "deny", "tier={tier:?}");
             assert_eq!(cfg["permission"]["edit"], "deny", "tier={tier:?}");
             assert_eq!(cfg["permission"]["bash"], "deny", "tier={tier:?}");
             assert_eq!(
