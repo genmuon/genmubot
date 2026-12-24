@@ -182,12 +182,14 @@ pub(crate) fn jump_to_match(state: &mut State, tx: &mut Tx) {
         card: None,
     });
     // One newer than the page is shown by the chat's next read. What a compaction kept stands in
-    // its own row, under the entry that asked for it.
+    // its own row, under the entry that asked for it, and a streamed reply under its first frame.
     if crate::model::max_message_entry_id(&state.messages).is_some_and(|newest| entry_id <= newest)
-        || state
-            .messages
-            .iter()
-            .any(|message| compaction(message, &entry["task_id"]))
+        || state.messages.iter().any(|message| {
+            compaction(message, &entry["task_id"])
+                || assistant
+                    && message["role"] == "assistant"
+                    && message["task_id"] == entry["task_id"]
+        })
     {
         after_chat(state, &[entry], tx);
     }
@@ -1291,18 +1293,18 @@ mod tests {
                 view,
                 bot: "alpha".into(),
                 thread: None,
-                prepared: prepared_fixture(json!({"entries": entries.clone()})),
+                prepared: prepared_fixture(json!({"entries": entries})),
             },
             &mut tx,
         );
+        // Also in the newest reply, although the hit is newer than every entry on the page.
         for (hit, shown) in [(6, 2), (9, 7)] {
-            state.search.location = Some(crate::model::SearchLocation {
-                scope: state.composition_scope().unwrap(),
+            state.search.find.hits = Some(vec![FindHit {
                 entry_id: hit,
-                assistant: true,
-                card: None,
-            });
-            assert!(after_chat(&mut state, entries.as_array().unwrap(), &mut tx));
+                from: "bot".into(),
+                task_id: "t".into(),
+            }]);
+            jump_to_match(&mut state, &mut tx);
             assert_eq!(state.search.highlight.as_ref().unwrap().0, shown);
         }
     }
