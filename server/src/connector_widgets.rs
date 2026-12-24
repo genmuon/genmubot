@@ -606,7 +606,7 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     if reads.is_empty() && wanted.iter().any(|id| SHELVES.iter().any(|s| s.0 == id)) {
         return Err(bad("Notion 没有提供这项操作。"));
     }
-    // Every call opens a session of its own, so they go out together.
+    // No section needs another's answer, so they go out together.
     let asked = reads.iter().map(|(_, tool, body)| call(tool, body.clone()));
     let found = futures_util::future::join_all(asked).await;
     let (mut sections, mut failed) = (Vec::new(), None);
