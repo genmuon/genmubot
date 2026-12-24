@@ -1,9 +1,10 @@
 //! The local server this app starts and keeps alive. Only that child is ever trusted: its own
-//! stdout says when it is ready (after an exclusive bind), and EOF on its stdin stops it.
-//! Nothing here touches a process the app did not spawn.
+//! stdout says when it is ready (after an exclusive bind), and a byte on its stdin stops it. EOF
+//! there says the app is gone: a backend with work under way finishes it first and leaves a note
+//! (`Left`), so the next app talks to it until it ends. Nothing here touches any other process.
 use std::{
-    fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read},
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -19,6 +20,13 @@ const PORT_IN_USE: &[u8] = b"GENMUBOT_DESKTOP_PORT_IN_USE\n";
 const DATA_IN_USE: &[u8] = b"GENMUBOT_DESKTOP_DATA_IN_USE\n";
 /// Still busy before it can be ready, e.g. moving the space to another disk; the limit starts over.
 const WAIT: &[u8] = b"GENMUBOT_DESKTOP_WAIT\n";
+/// Which app a backend may be found again by: the interface and its backend are one version.
+const APP: &str = match option_env!("GENMUBOT_DESKTOP_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+/// Set once by "stop the work and quit": every backend this app has then stops with it.
+static STOP_WORK: AtomicBool = AtomicBool::new(false);
 const RESTARTS: u32 = 5;
 /// A child that stayed up this long did not crash on start: its exit starts a new count.
 const STABLE: Duration = Duration::from_secs(60);
@@ -39,8 +47,87 @@ pub enum State {
     Maintenance(String),
 }
 
+/// A backend an earlier app left finishing its work (`server/src/outlive.rs`).
+struct Left {
+    /// Its data folder's lock file. Only a backend holds that lock, from before it writes the
+    /// note until it ends, and it holds its port for as long: so while the lock is held, the
+    /// note's writer is who answers there.
+    lock: File,
+    note: PathBuf,
+    app: String,
+    port: u16,
+    launch: String,
+}
+
+impl Left {
+    fn find(home: &Path) -> Option<Self> {
+        let note = note(home);
+        let left: serde_json::Value = serde_json::from_slice(&fs::read(&note).ok()?).ok()?;
+        let left = Self {
+            lock: OpenOptions::new()
+                .write(true)
+                .open(note.with_file_name("server.lock"))
+                .ok()?,
+            note,
+            app: left["app"].as_str()?.to_owned(),
+            port: left["port"].as_u64()?.try_into().ok()?,
+            launch: left["launch"].as_str()?.to_owned(),
+        };
+        left.runs().then_some(left)
+    }
+
+    fn runs(&self) -> bool {
+        match self.lock.try_lock() {
+            Ok(()) => {
+                let _ = self.lock.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+}
+
+fn note(home: &Path) -> PathBuf {
+    home.join(".genmubot/data/desktop-left.json")
+}
+
+/// Whether the note is by this very child. One left by a killed backend may still lie there while
+/// the child starts, even under the same token: an app takes over the token of a backend it finds.
+fn stays(note: &Path, launch: &str, child: Option<u32>) -> bool {
+    fs::read(note)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|left| {
+            left["launch"] == launch && child.is_some_and(|child| left["pid"] == child)
+        })
+}
+
+/// Whether a backend from an earlier run of the app is still finishing its work there.
+pub fn working_on(home: &Path) -> bool {
+    Left::find(home).is_some()
+}
+
+/// The app quits without letting the work under way finish.
+pub fn stop_work_with_app() {
+    STOP_WORK.store(true, Ordering::SeqCst);
+}
+
+/// Whether the backend left by an earlier app still runs. Forgotten once it does not: the lock
+/// is looked at by taking it, which must never get in the way of the next backend's.
+fn left_runs(left: &Mutex<Option<Left>>) -> bool {
+    let mut left = left.lock().unwrap();
+    if !left.as_ref().is_some_and(Left::runs) {
+        *left = None;
+    }
+    left.is_some()
+}
+
 pub struct Server {
     state: Arc<Mutex<State>>,
+    left: Arc<Mutex<Option<Left>>>,
+    /// Where a child that stays to finish its work says so.
+    note: PathBuf,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<Child>>>,
     quitting: Arc<Mutex<bool>>,
@@ -212,20 +299,35 @@ impl Server {
                 "A valid explicit home directory and nonzero port are required".into(),
             );
         }
+        let left = Left::find(&home);
+        // One from another version, or on another port, is asked to stop instead.
+        let usable = left
+            .as_ref()
+            .filter(|left| left.app == APP && left.port == port && !left.launch.is_empty());
+        let launch = usable.map(|left| left.launch.clone());
         let server = Self {
-            state: Arc::new(Mutex::new(State::Starting)),
+            state: Arc::new(Mutex::new(match launch {
+                Some(_) => State::Ready(0),
+                None => State::Starting,
+            })),
+            note: note(&home),
+            left: Arc::new(Mutex::new(left)),
             stdin: Arc::default(),
             child: Arc::default(),
             quitting: Arc::default(),
-            generation: Arc::default(),
+            generation: Arc::new(AtomicU32::new(launch.is_some().into())),
             requested_restart: Arc::default(),
             hot: Arc::new(Mutex::new(Hot {
                 run: hot,
                 refused: None,
             })),
-            launch: uuid::Uuid::new_v4().simple().to_string(),
+            launch: launch
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
             transport: None,
         };
+        let left = server.left.clone();
+        let usable = launch.is_some();
         let hot = server.hot.clone();
         let launch = server.launch.clone();
         let generation = server.generation.clone();
@@ -238,6 +340,16 @@ impl Server {
         );
         thread::spawn(move || {
             let failed = format!("{failed} {}", log.display());
+            if !usable {
+                stop_left(&left);
+            }
+            while left_runs(&left) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            if usable {
+                *state.lock().unwrap() = State::Starting;
+                requested_restart.store(false, Ordering::SeqCst);
+            }
             let mut restarts = 0;
             loop {
                 // Quit must either stop this child or prevent it from being started.
@@ -254,6 +366,7 @@ impl Server {
                             .arg("--desktop")
                             .env("GENMUBOT_PORT", port.to_string())
                             .env("GENMUBOT_DESKTOP_TOKEN", &launch)
+                            .env("GENMUBOT_DESKTOP_KEEP", APP)
                             // What ships beside the backend stays in the app when the backend
                             // itself runs from a hot update.
                             .env("GENMUBOT_BUNDLE_BIN", exe.parent().unwrap_or(&home))
@@ -264,6 +377,9 @@ impl Server {
                             .stdin(Stdio::piped())
                             .stdout(Stdio::piped())
                             .stderr(log);
+                        // launchd ends an app's process group with the app.
+                        #[cfg(unix)]
+                        std::os::unix::process::CommandExt::process_group(&mut command, 0);
                         #[cfg(target_os = "macos")]
                         bind_desktop_process(&mut command, running.as_deref());
                         if let Some(source) = &local_chat_home {
@@ -391,6 +507,8 @@ impl Server {
     pub fn failed(message: String) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::Failed(message))),
+            left: Arc::default(),
+            note: PathBuf::new(),
             stdin: Arc::default(),
             child: Arc::default(),
             quitting: Arc::default(),
@@ -406,6 +524,8 @@ impl Server {
     pub fn with_transport(transport: Arc<dyn crate::transport::TransportBackend>) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::Ready(0))),
+            left: Arc::default(),
+            note: PathBuf::new(),
             stdin: Arc::default(),
             child: Arc::default(),
             quitting: Arc::default(),
@@ -436,10 +556,11 @@ impl Server {
         let state = self.state.lock().unwrap();
         if matches!(*state, State::Ready(_))
             && (*self.quitting.lock().unwrap()
-                || !matches!(
-                    self.child.lock().unwrap().as_mut().map(Child::try_wait),
-                    Some(Ok(None))
-                ))
+                || !left_runs(&self.left)
+                    && !matches!(
+                        self.child.lock().unwrap().as_mut().map(Child::try_wait),
+                        Some(Ok(None))
+                    ))
         {
             State::Starting
         } else {
@@ -524,6 +645,7 @@ impl Server {
         }
         self.requested_restart.store(true, Ordering::SeqCst);
         *self.state.lock().unwrap() = State::Starting;
+        stop_left(&self.left);
         stop(&self.stdin, &self.child);
     }
 
@@ -545,7 +667,29 @@ impl Server {
         if let Some(transport) = &self.transport {
             transport.stop();
         }
+        stop_left(&self.left);
         stop(&self.stdin, &self.child);
+    }
+
+    /// Whether this is a backend an earlier app left, which stays only while it has work.
+    pub fn left_at_work(&self) -> bool {
+        left_runs(&self.left)
+    }
+
+    /// The app quits: a backend with nothing under way stops, and one at work finishes first.
+    pub fn leave(&self) {
+        if self.transport.is_some() || STOP_WORK.load(Ordering::SeqCst) {
+            return self.quit();
+        }
+        *self.quitting.lock().unwrap() = true;
+        self.left.lock().unwrap().take();
+        let asked = self.child.lock().unwrap().as_ref().map(Child::id);
+        self.stdin.lock().unwrap().take();
+        if wait_for_end(&self.child, asked, || {
+            stays(&self.note, &self.launch, asked)
+        }) {
+            self.child.lock().unwrap().take();
+        }
     }
 }
 
@@ -578,7 +722,32 @@ fn stop(stdin: &Mutex<Option<ChildStdin>>, child: &Mutex<Option<Child>>) {
     // Only the child running now: after a restart the slot soon holds the next one, which
     // must not be waited on and killed in its place.
     let asked = child.lock().unwrap().as_ref().map(Child::id);
-    stdin.lock().unwrap().take();
+    if let Some(mut stdin) = stdin.lock().unwrap().take() {
+        let _ = stdin.write_all(b"q");
+    }
+    wait_for_end(child, asked, || false);
+}
+
+/// Asks a backend left by an earlier app to stop, which it does within its own five seconds.
+fn stop_left(left: &Mutex<Option<Left>>) {
+    if let Some(left) = left.lock().unwrap().as_ref() {
+        let _ = fs::remove_file(&left.note);
+    }
+    for _ in 0..35 {
+        if !left_runs(left) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Gives the child that was `asked` five seconds to end, or to say that it `stays`, before
+/// killing it. Whether it stays.
+fn wait_for_end(
+    child: &Mutex<Option<Child>>,
+    asked: Option<u32>,
+    stays: impl Fn() -> bool,
+) -> bool {
     for _ in 0..25 {
         match child
             .lock()
@@ -587,8 +756,9 @@ fn stop(stdin: &Mutex<Option<ChildStdin>>, child: &Mutex<Option<Child>>) {
             .filter(|c| Some(c.id()) == asked)
             .map(|c| c.try_wait())
         {
+            Some(Ok(None)) if stays() => return true,
             Some(Ok(None)) => {}
-            _ => return,
+            _ => return false,
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -601,6 +771,7 @@ fn stop(stdin: &Mutex<Option<ChildStdin>>, child: &Mutex<Option<Child>>) {
         let _ = c.kill();
         let _ = c.wait();
     }
+    false
 }
 
 #[cfg(test)]
@@ -741,6 +912,156 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         server.quit();
+    }
+
+    #[cfg(unix)]
+    fn ready(server: &Server) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let State::Ready(session) = server.state() {
+                return session;
+            }
+            assert!(Instant::now() < deadline, "{:?}", server.state());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A home whose backend, run as `script`, notes the token it was given.
+    #[cfg(unix)]
+    fn home_with(script: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".genmubot/data")).unwrap();
+        let child = home.path().join("child");
+        let start = "printf '%s' \"$GENMUBOT_DESKTOP_TOKEN\" > \"$HOME/token\"";
+        fs::write(&child, format!("#!/bin/sh\n{start}\n{script}")).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        (home, child)
+    }
+
+    #[cfg(unix)]
+    fn start_in(home: &Path, child: PathBuf, port: u16) -> Server {
+        let log = home.join("log");
+        Server::start(child, port, home.into(), log, "fixture".into())
+    }
+
+    #[cfg(unix)]
+    const SERVES: &str = "printf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_left_at_work_is_used_until_it_ends() {
+        let (home, child) = home_with(SERVES);
+        let lock = File::create(home.path().join(".genmubot/data/server.lock")).unwrap();
+        lock.lock().unwrap();
+        let note = note(home.path());
+        let left = serde_json::json!({"app":APP,"port":52941,"launch":"left"});
+        fs::write(&note, left.to_string()).unwrap();
+        assert!(working_on(home.path()));
+        // An app that comes and goes again leaves it be.
+        start_in(home.path(), child.clone(), 52941).leave();
+        let server = start_in(home.path(), child, 52941);
+        assert_eq!((ready(&server), &*server.launch), (0, "left"));
+        thread::sleep(Duration::from_millis(300));
+        assert!(note.exists() && !home.path().join("token").exists());
+        assert_eq!(server.state(), State::Ready(0));
+        // It ends: the app's own takes over, under the same token.
+        drop(lock);
+        while ready(&server) == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            fs::read_to_string(home.path().join("token")).unwrap(),
+            "left"
+        );
+        server.quit();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_left_by_another_version_is_asked_to_stop() {
+        let (home, child) = home_with(SERVES);
+        let lock = File::create(home.path().join(".genmubot/data/server.lock")).unwrap();
+        lock.lock().unwrap();
+        let note = note(home.path());
+        let left = serde_json::json!({"app":"another","port":52943,"launch":"left"});
+        fs::write(&note, left.to_string()).unwrap();
+        let server = start_in(home.path(), child, 52943);
+        assert_ne!(server.launch, "left");
+        while note.exists() {
+            assert_eq!(server.state(), State::Starting);
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(lock);
+        ready(&server);
+        assert_ne!(
+            fs::read_to_string(home.path().join("token")).unwrap(),
+            "left"
+        );
+        server.quit();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_whose_backend_is_gone_is_not_believed() {
+        let (home, child) = home_with(SERVES);
+        File::create(home.path().join(".genmubot/data/server.lock")).unwrap();
+        let left = serde_json::json!({"app":APP,"port":52945,"launch":"left"});
+        fs::write(note(home.path()), left.to_string()).unwrap();
+        assert!(!working_on(home.path()));
+        let server = start_in(home.path(), child, 52945);
+        assert_ne!(server.launch, "left");
+        ready(&server);
+        server.quit();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_leaves_lets_the_work_finish_and_one_that_quits_does_not() {
+        // Like the real one: a byte means stop, the end of input means finish first.
+        let script = "printf 'GENMUBOT_DESKTOP_READY\\n'\n\
+            [ \"$(head -c 1)\" = q ] && exit 0\n\
+            printf '{\"launch\":\"%s\",\"pid\":%s}' \"$GENMUBOT_DESKTOP_TOKEN\" $$ > \"$HOME/.genmubot/data/desktop-left.json\"\n\
+            while [ ! -e \"$HOME/done\" ]; do sleep 0.05; done\n: > \"$HOME/finished\"\n";
+        for leaves in [true, false] {
+            let (home, child) = home_with(script);
+            let server = start_in(home.path(), child, 52947);
+            ready(&server);
+            if leaves {
+                server.leave();
+            } else {
+                server.quit();
+            }
+            // The app goes with the server it held.
+            drop(server);
+            fs::write(home.path().join("done"), "").unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(home.path().join("finished").exists(), leaves);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_by_another_backend_does_not_keep_the_child_running() {
+        // Asked to finish, it hangs without a note of its own.
+        let script = "printf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n\
+            while [ ! -e \"$HOME/done\" ]; do sleep 0.05; done\n: > \"$HOME/finished\"\n";
+        let (home, child) = home_with(script);
+        let server = start_in(home.path(), child, 52949);
+        ready(&server);
+        let pid = server.child.lock().unwrap().as_ref().unwrap().id();
+        let note = note(home.path());
+        let write = |launch: &str, by: u32| {
+            fs::write(&note, format!("{{\"launch\":\"{launch}\",\"pid\":{by}}}")).unwrap();
+            stays(&note, &server.launch, Some(pid))
+        };
+        assert!(write(&server.launch, pid));
+        assert!(!write("another", pid));
+        assert!(!write(&server.launch, pid + 1));
+        server.leave();
+        fs::write(home.path().join("done"), "").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!home.path().join("finished").exists());
     }
 
     /// However many starts in a row fail, the next Retry starts the backend again.

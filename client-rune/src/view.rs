@@ -81,6 +81,8 @@ mod update;
 pub(crate) use update::parse_releases;
 #[cfg(all(test, updates))]
 pub(crate) use update::release_lead_end;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) use update::tasks_running;
 pub(crate) use update::{Release, release_history, startup};
 pub mod widget;
 use conversation::chat;
