@@ -601,7 +601,16 @@ fn record_delete_workspace(a: &App, id: &str, managed: bool) -> PathBuf {
 
 #[tokio::test]
 async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable() {
-    let (a, _temp) = fixture();
+    let (mut a, temp) = fixture();
+    let (_browser, manager) = crate::virtual_browser::tests::start_mock_manager(temp.path()).await;
+    a.virtual_browser = manager;
+    for bot in ["erase", "keep"] {
+        let surface = crate::virtual_browser::bridge::surface_id_for(bot);
+        a.virtual_browser
+            .ensure_surface(bot, &surface)
+            .await
+            .unwrap();
+    }
     let project = record_delete_workspace(&a, "erase", true);
     let kept = record_delete_workspace(&a, "keep", true);
     let _ = delete(State(a.clone()), Path("keep".into())).await.unwrap();
@@ -612,6 +621,10 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     );
     assert!(!project.exists());
     assert!(kept.join("notes.txt").is_file());
+    a.virtual_browser.shutdown_all().await;
+    let cookies = |bot: &str| a.virtual_browser.bot_profile_dir(bot).unwrap();
+    assert!(!cookies("erase").exists());
+    assert!(cookies("keep").join("storage.json").is_file());
     {
         let c = a.db();
         assert!(bot_workbench::bot(&a, &c, "erase").is_err());

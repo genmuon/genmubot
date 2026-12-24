@@ -1975,6 +1975,12 @@ fn bot_file_directories(
 ) -> Result<Vec<attachments::workspace_files::PinnedPath>, ApiError> {
     let mut paths = conversation_directories(a, c, id)?;
     paths.push(project.to_owned());
+    // The browser's cookies: its sign-ins go with the Bot.
+    if let Ok(profile) = a.virtual_browser.bot_profile_dir(id) {
+        if profile.exists() {
+            paths.push(profile);
+        }
+    }
     paths.iter().map(|path| bot_owned_directory(path)).collect()
 }
 
@@ -2019,6 +2025,11 @@ async fn purge_files(a: App, id: String) -> ApiResult {
     };
 
     a.hooks.execution().remove_workspaces(&a, &id).await?;
+    // An open page would write its cookies again when it closes.
+    let _ = a
+        .virtual_browser
+        .close_surface(&crate::virtual_browser::bridge::surface_id_for(&id))
+        .await;
 
     tokio::task::spawn_blocking(move || -> ApiResult {
         // A client disconnect must not release these while the disk operation continues.

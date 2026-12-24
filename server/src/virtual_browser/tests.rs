@@ -29,6 +29,7 @@ struct MockCdpState {
     real_chromium_navigate: AtomicBool,
     history: Mutex<HashMap<String, HistoryStack>>,
     reload_count: AtomicUsize,
+    browser_closes: AtomicUsize,
     runtime_url_override: Mutex<Option<String>>,
 }
 
@@ -238,6 +239,10 @@ async fn handle_mock_cdp(
                     *idx = pos;
                 }
             }
+            json!({})
+        }
+        "Browser.close" => {
+            state.browser_closes.fetch_add(1, Ordering::SeqCst);
             json!({})
         }
         "Page.reload" => {
@@ -779,8 +784,9 @@ async fn owner_input_rejected_unless_held_and_maps_normalized_coords() {
     }));
     assert!(inputs.iter().any(|(_, method, params)| {
         method == "Input.dispatchKeyEvent"
-            && params["type"] == "rawKeyDown"
+            && params["type"] == "keyDown"
             && params["key"] == "Enter"
+            && params["text"] == "\r"
     }));
 
     manager.shutdown_all().await;
@@ -854,6 +860,56 @@ async fn idle_reaper_auto_shuts_down_browser_and_preserves_storage() {
     assert_eq!(restored, vec![cookie]);
 
     manager.shutdown_all().await;
+}
+
+/// Like Chrome, the stand-in hands over to a browser already using its folder and ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_browser_left_by_a_killed_server_is_closed_and_not_reused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (left, fresh) = (MockCdpServer::start().await, MockCdpServer::start().await);
+    let data = tempfile::tempdir().unwrap();
+    let profiles = data.path().join(BROWSER_PROFILES_DIR);
+    let old = profiles.join(SHARED_HOST_PROFILE);
+    std::fs::create_dir_all(&old).unwrap();
+    let port = left.ws_url.split([':', '/']).nth(4).unwrap();
+    std::fs::write(
+        old.join("DevToolsActivePort"),
+        format!("{port}\n/devtools/browser/mock"),
+    )
+    .unwrap();
+    let in_use = HostProfile::new(&profiles).unwrap();
+    std::fs::copy(
+        old.join("DevToolsActivePort"),
+        in_use.dir.path().join("DevToolsActivePort"),
+    )
+    .unwrap();
+    let browser = data.path().join("browser");
+    std::fs::write(
+        &browser,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${{a#*=}}\";; esac; done\n\
+             [ -e \"$d/DevToolsActivePort\" ] && exit 0\n\
+             echo 'DevTools listening on {}' >&2\nexec sleep 60\n",
+            fresh.ws_url
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let host = launch_shared_browser(&browser, &profiles, Viewport::default(), 1)
+        .await
+        .unwrap();
+    host.client.create_browser_context().await.unwrap();
+    assert_eq!(fresh.state.contexts.lock().unwrap().len(), 1);
+    assert_eq!(left.state.browser_closes.load(Ordering::SeqCst), 1);
+    assert!(!old.exists());
+    host.stop().await;
+    let kept: Vec<_> = std::fs::read_dir(&profiles)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept, [in_use.dir.path()]);
 }
 
 #[test]
@@ -1192,11 +1248,21 @@ async fn extended_owner_inputs_dispatch_move_middle_smooth_scroll_and_key_hold()
             modifiers: vec!["ctrl".into()],
             display: None,
         },
+        SurfaceInput::Move {
+            x: 0.75,
+            y: 0.5,
+            display: None,
+        },
         SurfaceInput::MouseUp {
             x: 0.5,
             y: 0.5,
             button: SurfaceButton::Middle,
             modifiers: vec!["ctrl".into()],
+            display: None,
+        },
+        SurfaceInput::Move {
+            x: 1.0,
+            y: 0.5,
             display: None,
         },
         SurfaceInput::Scroll {
@@ -1229,6 +1295,17 @@ async fn extended_owner_inputs_dispatch_move_middle_smooth_scroll_and_key_hold()
             && p["buttons"] == 4
             && p["modifiers"] == 2
     }));
+    // A drag names its button on every move until the release, and on none after it.
+    let moved_at = |x: f64| {
+        let (_, _, p) = inputs
+            .iter()
+            .find(|(_, _, p)| p["type"] == "mouseMoved" && p["x"] == x)
+            .unwrap();
+        (p["button"].clone(), p["buttons"].clone())
+    };
+    assert_eq!(moved_at(320.0), (json!("none"), json!(0)));
+    assert_eq!(moved_at(960.0), (json!("middle"), json!(4)));
+    assert_eq!(moved_at(1280.0), (json!("none"), json!(0)));
     assert!(inputs.iter().any(|(_, m, p)| {
         m == "Input.dispatchMouseEvent"
             && p["type"] == "mouseWheel"

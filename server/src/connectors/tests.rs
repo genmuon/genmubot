@@ -2652,6 +2652,86 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
 }
 
 #[tokio::test]
+async fn merged_pulls_leave_an_older_open_one_followed() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::Arc;
+
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch("INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/tmp');")
+        .unwrap();
+    for number in 1..=20 {
+        crate::bot_pulls::record(&c, "b", "o/r", number, "", None, None).unwrap();
+    }
+    crate::bot_pulls::follow::set(&c, "b", true).unwrap();
+    let hub = hub();
+    signed_in(&hub, "github");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let open = Arc::new(std::sync::Mutex::new(vec![1]));
+    let state = open.clone();
+    let upstream = Router::new().route(
+        "/graphql",
+        post(move |Json(request): Json<Value>| {
+            let state = state.clone();
+            async move {
+                let mut data = json!({"viewer": {"login": "owner"}});
+                let mut asked = 0;
+                while let Some(number) = request["variables"][format!("k{asked}")].as_u64() {
+                    let open = state.lock().unwrap().contains(&number);
+                    data[format!("p{asked}")] = json!({"pullRequest": {
+                        "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
+                        "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
+                        "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
+                        "author": {"login": "owner"}, "mergeable": "MERGEABLE",
+                        "statusCheckRollup": {"state": "FAILURE"},
+                        "comments": {"nodes": []}, "reviews": {"nodes": []}}});
+                    asked += 1;
+                }
+                assert!(asked <= 8, "{asked}");
+                Json(json!({"data": data}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut app = crate::app(c);
+    app.connectors = Arc::new(hub);
+    let mut told = Vec::new();
+    // Twenty pulls, eight a look; then the newest one is reopened.
+    for reopened in [false, true] {
+        if reopened {
+            open.lock().unwrap().push(20);
+        }
+        for _ in 0..4 {
+            if crate::bot_pulls::follow::look(&app, "b").await.unwrap() {
+                let c = app.db.lock().unwrap();
+                told.push(
+                    c.query_row("SELECT prompt FROM tasks WHERE status='queued'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                );
+                c.execute("UPDATE tasks SET status='completed'", [])
+                    .unwrap();
+            }
+        }
+    }
+    server.abort();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("o/r#1「") && told[1].contains("o/r#20「"),
+        "{told:?}"
+    );
+    // The merged ones are still the Bot's own to list.
+    assert_eq!(
+        crate::bot_pulls::tracked_for_pulls(&app.db(), "o/r", &[1, 19])
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn bot_pulls_graphql_responses_preserve_rows_and_report_unavailable() {
     use axum::{body::to_bytes, routing::post, Json, Router};
     use std::sync::Arc;
