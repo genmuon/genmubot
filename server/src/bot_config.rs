@@ -2042,6 +2042,19 @@ fn bot_file_directories(
 ) -> Result<Vec<PathBuf>, ApiError> {
     let mut paths = conversation_directories(a, c, id)?;
     paths.push(project.to_owned());
+    // Kept outside them: earlier contents of their files, and the runs' own transcripts.
+    let data = a.data_dir();
+    let stores: Vec<_> = paths
+        .iter()
+        .flat_map(|path| [path.clone(), path.join(attachments::WORK)])
+        .map(|path| crate::checkpoints::store(&data, &path))
+        .chain([
+            crate::runner::api_sessions_dir(&data, Some(id), project),
+            crate::runner::gemini_sessions_dir(&data, Some(id), project),
+        ])
+        .filter(|path| path.exists())
+        .collect();
+    paths.extend(stores);
     // The browser's cookies: its sign-ins go with the Bot.
     if let Ok(profile) = a.virtual_browser.bot_profile_dir(id) {
         if profile.exists() {

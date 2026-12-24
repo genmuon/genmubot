@@ -191,7 +191,7 @@ fn a_personal_vault_survives_backup_handover_and_rollback() {
     .unwrap();
     assert_eq!(vault_title(target), "Incoming");
     assert!(fs::read(&key).unwrap() == kept_key);
-    put_back(&kept, target, space.path(), &workspaces).unwrap();
+    put_back(kept, target).unwrap();
     assert_eq!(vault_title(target), "Local");
     assert!(fs::read(&key).unwrap() == kept_key);
 }
@@ -219,7 +219,7 @@ fn personal_vault_restore_validates_the_pair_and_undoes_a_first_install() {
 
     let kept = restore_into(source, target, &space, &workspaces, Some(backups.path())).unwrap();
     assert_eq!(vault_title(target), "Incoming");
-    put_back(&kept, target, &space, &workspaces).unwrap();
+    put_back(kept, target).unwrap();
     for extension in ["key", "bin"] {
         assert!(!local_vault.with_extension(extension).exists());
     }
@@ -345,7 +345,6 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
         "{before:?}"
     );
     let before = kept.path().join(&before[0]);
-    assert_eq!(returned.copy.as_deref(), Some(before.as_path()));
     assert_eq!(read_value(before.join(USAGE)), "local usage");
     assert_eq!(read_value(before.join(FILES[0])), "here");
     assert!(before.join("bot-workspaces/stale").is_dir());
@@ -415,7 +414,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     drop(c);
 
     // A switch that the relay then refuses puts back what this computer had.
-    put_back(&returned, &here, &mine, &here.join("bot-workspaces")).unwrap();
+    put_back(returned, &here).unwrap();
     assert_eq!(read_value(here.join(FILES[0])), "here");
     assert_eq!(read_value(here.join(USAGE)), "local usage");
     assert!(here.join("bot-workspaces/stale").is_dir());
@@ -830,7 +829,7 @@ fn put_back_keeps_workspaces_nested_inside_space() {
         "remote-bot"
     );
 
-    put_back(&kept, &data, &space, &workspaces).unwrap();
+    put_back(kept, &data).unwrap();
     assert_eq!(
         fs::read_to_string(space.join("mine.md")).unwrap(),
         "local-mine"
@@ -2338,7 +2337,343 @@ fn a_copy_with_read_only_folders_can_be_removed() {
     let module = into.path().join(id).join("bot-workspaces/b/module");
     fs::create_dir_all(&module).unwrap();
     fs::write(module.join("go.mod"), "module").unwrap();
-    fs::set_permissions(&module, fs::Permissions::from_mode(0o500)).unwrap();
+    lock_in_finder(&module.join("go.mod"));
+    lock_in_finder(&module);
+    fs::set_permissions(module.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
     delete_backup_in(into.path(), id).unwrap();
     assert!(names(into.path()).is_empty());
+}
+
+/// Finder's Locked box. Copies keep it.
+#[cfg(unix)]
+fn lock_in_finder(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(
+            unsafe { libc::lchflags(path.as_ptr(), libc::UF_IMMUTABLE) },
+            0
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+#[test]
+fn copies_without_the_bots_folders_never_push_out_the_ones_with_them() {
+    let data = data();
+    let workspaces = data.path().join("away/Bot");
+    let into = tempfile::tempdir().unwrap();
+    for (n, folder) in ["bot-workspaces/ann", "bot-workspaces"]
+        .into_iter()
+        .cycle()
+        .take(2 * KEEP_DAILY)
+        .enumerate()
+    {
+        let old = into.path().join(format!("200001{:02}-000000", n + 1));
+        fs::create_dir_all(old.join(folder)).unwrap();
+        dated(&old, SystemTime::now() - DAY * (30 - n as u32));
+    }
+    let full = |into: &Path| {
+        let all = backups(into, false);
+        (all.iter().filter(|p| holds_folders(p)).count(), all.len())
+    };
+    let away = take(data.path(), &workspaces, into.path(), "", Scope::Daily).unwrap();
+    assert!(away.join(WORKSPACES).is_dir());
+    assert_eq!(full(into.path()), (KEEP_DAILY, 2 * KEEP_DAILY));
+    // Back again: only now does the oldest one with folders go.
+    fs::remove_dir_all(away).unwrap();
+    fs::create_dir_all(workspaces.join("ann")).unwrap();
+    take(data.path(), &workspaces, into.path(), "", Scope::Daily).unwrap();
+    assert_eq!(full(into.path()), (KEEP_DAILY, 2 * KEEP_DAILY - 1));
+    assert!(!into.path().join("20000101-000000").exists());
+}
+
+/// Every file under `root`, but for the databases' own and what an import works in.
+fn files_under(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut left = vec![root.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let (path, name) = {
+                let entry = entry.unwrap();
+                (entry.path(), entry.file_name().into_string().unwrap())
+            };
+            if path.is_dir() {
+                left.push(path);
+            } else if !name.contains("sqlite3") {
+                let bytes = fs::read(&path).unwrap();
+                found.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Killed at any rename of an import or of its rollback, the next start has all of the old data.
+/// Once the import is settled, no start undoes it.
+#[test]
+fn an_import_cut_off_anywhere_is_undone_at_the_next_start() {
+    let fill = |home: &Path, who: &str| {
+        let (data, space) = (home.join("data"), home.join("Genmubot"));
+        for (file, text) in [
+            (space.join("mine.md"), "page"),
+            (space.join("Bot/ann/MEMORY.md"), "memory"),
+            (data.join(SPACE_KEEP).join("history/v"), "version"),
+            (data.join(WORK_ELSEWHERE).join("mac/ann.gz"), "elsewhere"),
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, format!("{who} {text}")).unwrap();
+        }
+        fs::write(space.join("Bot").join(format!("only {who}")), who).unwrap();
+        write_value(data.join(FILES[0]), who);
+        write_value(data.join(USAGE), who);
+        save_vault_item(&data, who);
+        (data, space)
+    };
+    let remote = tempfile::tempdir().unwrap();
+    let (their_data, their_space) = fill(remote.path(), "new");
+    let copy = |label, scope| {
+        let into = remote.path().join("copies");
+        take(&their_data, &their_space.join("Bot"), &into, label, scope).unwrap()
+    };
+    let copies = [
+        copy("move", Scope::Move(&their_space)),
+        copy("", Scope::Daily),
+    ];
+    for from in &copies {
+        for cut in 0.. {
+            let home = tempfile::tempdir().unwrap();
+            let (data, space) = fill(home.path(), "old");
+            let sweep = || sweep_imports(data.clone(), home.path().join("backups"));
+            let before = files_under(home.path());
+            RENAMES_LEFT.set(cut);
+            let imported = restore_into(from, &data, &space, &space.join("Bot"), None);
+            RENAMES_LEFT.set(usize::MAX);
+            if imported.is_ok() {
+                // The new database is in use when the end comes.
+                let c = Connection::open(data.join(FILES[0])).unwrap();
+                c.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )
+                .unwrap();
+                c.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO t VALUES('later');")
+                    .unwrap();
+            } else {
+                assert!(cut == 0 || unfinished(&data), "{cut}");
+            }
+            for again in 0.. {
+                RENAMES_LEFT.set(again);
+                let recovered = recover(&data);
+                RENAMES_LEFT.set(usize::MAX);
+                if recovered.is_ok() {
+                    break;
+                }
+            }
+            sweep().join().unwrap();
+            assert_eq!(files_under(home.path()), before, "{cut}");
+            for database in LIVE_FILES {
+                assert_eq!(read_value(data.join(database)), "old", "{cut}");
+            }
+            assert_eq!(vault_title(&data), "old", "{cut}");
+            for place in [home.path(), &data, &space] {
+                assert!(
+                    !names(place).iter().any(|name| name.contains("import")),
+                    "{cut}: {:?}",
+                    names(place)
+                );
+            }
+            if imported.is_ok() {
+                assert!(cut > 8, "every rename was cut off: {cut}");
+                let kept = restore_into(from, &data, &space, &space.join("Bot"), None).unwrap();
+                kept.import.settle(&data).unwrap();
+                recover(&data).unwrap();
+                sweep().join().unwrap();
+                assert_eq!(read_value(data.join(FILES[0])), "new");
+                assert_eq!(names(&space.join("Bot")), ["ann", "only new"]);
+                assert!(!names(&space).iter().any(|name| name.contains("import")));
+                assert!(!data.join(UNFINISHED).exists());
+                break;
+            }
+        }
+    }
+}
+
+/// The space's disk can be away at the next start.
+#[test]
+fn an_import_cut_off_is_undone_once_its_disk_is_back() {
+    let home = tempfile::tempdir().unwrap();
+    let (data, disk) = (home.path().join("data"), home.path().join("disk"));
+    let workspaces = disk.join("Genmubot/Bot");
+    fs::create_dir_all(workspaces.join("ann")).unwrap();
+    fs::create_dir(&data).unwrap();
+    write_value(data.join(FILES[0]), "old");
+    let from = home.path().join("copy");
+    fs::create_dir_all(from.join(WORKSPACES).join("new")).unwrap();
+    write_value(from.join(FILES[0]), "new");
+    let import = || restore_into(&from, &data, &disk.join("Genmubot"), &workspaces, None);
+    import().unwrap();
+    let away = home.path().join("away");
+    fs::rename(&disk, &away).unwrap();
+    recover(&data).unwrap();
+    assert_eq!(read_value(data.join(FILES[0])), "old");
+    assert!(unfinished(&data) && import().is_err());
+    let sweep = || sweep_imports(data.clone(), home.path().join("backups")).join();
+    sweep().unwrap();
+    // What is written until then stays.
+    Connection::open(data.join(FILES[0]))
+        .unwrap()
+        .execute("UPDATE t SET v='used since'", [])
+        .unwrap();
+    fs::rename(&away, &disk).unwrap();
+    recover(&data).unwrap();
+    sweep().unwrap();
+    assert_eq!(read_value(data.join(FILES[0])), "used since");
+    assert_eq!(names(&workspaces), ["ann"]);
+    assert_eq!(names(&disk.join("Genmubot")), ["Bot"]);
+    assert!(!data.join(UNFINISHED).exists());
+}
+
+#[test]
+fn a_start_deletes_what_a_killed_import_had_unpacked() {
+    let home = tempfile::tempdir().unwrap();
+    let left = home.path().join(".import-abc");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join(CREDENTIALS), "{}").unwrap();
+    let kept = home.path().join("20261201-000000");
+    fs::create_dir(&kept).unwrap();
+    let data = home.path().join("data");
+    sweep_imports(data, home.path().to_path_buf())
+        .join()
+        .unwrap();
+    assert!(!left.exists() && kept.exists());
+}
+
+/// Go's module cache is read-only, and Finder locks files.
+#[cfg(unix)]
+#[test]
+fn import_replaces_or_puts_back_folders_that_cannot_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let bot = a.workspace_root.join("ann");
+    fs::create_dir_all(bot.join("module")).unwrap();
+    for file in ["a.md", "module/go.mod", "z.md"] {
+        fs::write(bot.join(file), file).unwrap();
+    }
+    fs::set_permissions(bot.join("module"), fs::Permissions::from_mode(0o500)).unwrap();
+    lock_in_finder(&bot.join("a.md"));
+    let staged = tempfile::tempdir().unwrap();
+    fs::create_dir_all(staged.path().join("bot-workspaces/new")).unwrap();
+    let fill = |sql: &str| {
+        let c = Connection::open(staged.path().join(FILES[0])).unwrap();
+        c.execute_batch(sql).unwrap();
+        c
+    };
+    // One the workbench cannot open, found out after everything is replaced.
+    fill("CREATE TABLE bots(id,project);");
+    let import = || import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a));
+    assert!(import().is_err());
+    assert_eq!(names(&bot), ["a.md", "module", "z.md"]);
+    assert!(bot.join("module/go.mod").exists());
+    assert!(!a.storage_failed.load(std::sync::atomic::Ordering::SeqCst));
+
+    // A rollback that fails too stops the work until a start undoes the rest.
+    RENAMES_LEFT.set(1);
+    let stopped = import();
+    RENAMES_LEFT.set(usize::MAX);
+    assert!(stopped.is_err());
+    assert!(a
+        .storage_failed
+        .swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(a
+        .shutting_down
+        .swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(unfinished(&a.data_dir()) && !a.workspace_root.exists());
+    recover(&a.data_dir()).unwrap();
+    assert_eq!(names(&bot), ["a.md", "module", "z.md"]);
+    *a.db() = Connection::open(a.data_dir().join(FILES[0])).unwrap();
+
+    crate::init_db(&fill("DROP TABLE bots;")).unwrap();
+    import().unwrap();
+    assert_eq!(names(&a.workspace_root), ["new"]);
+    assert!(!names(&a.data_dir())
+        .iter()
+        .any(|name| name.contains("import")));
+
+    // A copy made while the disk with the Bots' folders was away replaces none of them.
+    fs::remove_dir(staged.path().join("bot-workspaces/new")).unwrap();
+    fill(
+        "INSERT INTO bots(id,name,provider,project) VALUES('ann','Ann','codex','/away/ann');
+         INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('ann','/away/ann');",
+    );
+    import().unwrap();
+    assert_eq!(names(&a.workspace_root), ["new"]);
+    // The safety copies hold the locked file too, which `TempDir` cannot delete.
+    remove_tree(&app_dir(&a)).unwrap();
+}
+
+#[test]
+fn an_older_backup_does_not_take_linked_chats_or_entry_ids_back() {
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&incoming).unwrap();
+    fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
+    let fill = |c: &Connection, links: [(&str, &str, &str, &str); 4], ids: &str| {
+        for (bot, account, chat, seen) in links {
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex','')",
+                [bot],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO channel_links(bot_id,kind,id,account,name,chat,seen)
+                 VALUES(?1,'telegram',?1||?3,?2,?1,?3,?4)",
+                [bot, account, chat, seen],
+            )
+            .unwrap();
+        }
+        c.execute_batch(ids).unwrap();
+    };
+    fill(
+        &a.db(),
+        [
+            ("behind", "1", "c", "1000"),
+            ("ahead", "2", "c", "99"),
+            ("other", "3", "old", "9"),
+            ("relinked", "4", "c", "9"),
+        ],
+        "INSERT INTO sqlite_sequence VALUES('bot_chat_entries',50),('events',7);",
+    );
+    fill(
+        &incoming,
+        [
+            ("behind", "1", "c", "999"),
+            ("ahead", "2", "c", "100"),
+            ("other", "3", "new", "5"),
+            ("relinked", "5", "c", "5"),
+        ],
+        "INSERT INTO sqlite_sequence VALUES('events',9);",
+    );
+    drop(incoming);
+    import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap();
+    let c = a.db();
+    let got = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        got("SELECT group_concat(bot_id||seen) FROM (SELECT * FROM channel_links ORDER BY bot_id)"),
+        "ahead100,behind1000,other5,relinked5"
+    );
+    assert_eq!(
+        got(
+            "SELECT group_concat(name||seq) FROM (SELECT * FROM sqlite_sequence
+             WHERE name IN ('events','bot_chat_entries') ORDER BY name)"
+        ),
+        "bot_chat_entries50,events9"
+    );
 }
