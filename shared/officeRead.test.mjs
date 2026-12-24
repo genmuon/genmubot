@@ -611,6 +611,29 @@ test("an open spreadsheet stays within its size and keeps comments out of its ce
   assert.deepEqual((await sheet(row(noted))).rows, [["12"]]);
 });
 
+test("a far cell does not widen a workbook past its size", async () => {
+  const sheet = async (rows) =>
+    (
+      await readSheets(
+        zip({
+          "xl/workbook.xml": `<workbook xmlns:r="r"><sheets><sheet name="s" r:id="r1"/></sheets></workbook>`,
+          "xl/_rels/workbook.xml.rels": rels({ r1: "worksheets/sheet1.xml" }),
+          "xl/worksheets/sheet1.xml": `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
+        }),
+      )
+    )[0];
+  const cell = (at, text) => `<c r="${at}"><v>${text}</v></c>`;
+  assert.deepEqual((await sheet(`<row>${cell("A1", 1)}${cell("ZZZZZZ1", 2)}</row>`)).rows, [["1"]]);
+  const wide = await sheet(`<row>${cell("XFD1", 1)}</row>`.repeat(2000));
+  assert.ok(wide.cut && wide.rows.length * 16_384 <= 512_000);
+  // The first number of an .xls moved to the last column its record can name.
+  const book = Buffer.from(fixture("old.xls").slice(512, 512 + 4096));
+  let at = 0;
+  while (book.readUInt16LE(at) !== 0x203) at += 4 + book.readUInt16LE(at + 2);
+  book.writeUInt16LE(0xffff, at + 6);
+  for (const { rows } of await readOldSheets(shortStream("Workbook", book))) assert.ok(rows.every((cells) => cells.length <= 256));
+});
+
 test("a slide keeps what is hidden, unplaced, kept for old readers or too long", async () => {
   const say = (text, kind = "") =>
     `<p:sp><p:nvSpPr><p:nvPr>${kind && `<p:ph type="${kind}"/>`}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;

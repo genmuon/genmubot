@@ -267,6 +267,10 @@ test('JSON on one line is laid out only when it is JSON, and never changes a num
   const said=async name=>{const page=await open(name);await page.locator('.ui-code-line').first().waitFor();const lines=await page.locator('.ui-code-line').allTextContents();await page.close();return lines;};
   assert.deepEqual(await said('broken.json'),['{"a": 1,"b":[tru e,  2],"c":"x']);
   assert.deepEqual(await said('exact.json'),['{','  "id": 12345678901234567890,','  "list": [','    1.10,','    {}','  ]','}']);
+  // Brackets without end are not indented without end.
+  const deep=await said('deep.json');
+  assert.equal(deep.join('').replaceAll(' ',''),'['.repeat(3000)+']'.repeat(3000));
+  assert(deep.every(line=>line.length<=202));
 });
 test('a long table of contents scrolls instead of squeezing its lines',async()=>{
   const page=await open('long.md');

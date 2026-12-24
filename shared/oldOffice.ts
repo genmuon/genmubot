@@ -368,7 +368,8 @@ function workbook(bytes: Uint8Array): Sheet[] {
     let depth = 0;
     const put = (row: number, column: number, text: string) => {
       last = Math.max(last, row + 1);
-      if (row < MAX_ROWS) (rows[row] ??= [])[column] = text;
+      // An .xls sheet is 256 columns wide.
+      if (row < MAX_ROWS && column < 256) (rows[row] ??= [])[column] = text;
     };
     while (at + 4 <= book.length) {
       const { kind, from, to } = record(at);

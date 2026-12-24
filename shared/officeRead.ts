@@ -487,7 +487,9 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
     const doc = target && (await zip.xml(beside(part, target)));
     if (!doc) continue;
     const rows = all(doc, "row");
-    const table = rows.slice(0, MAX_ROWS).map((row) => {
+    const table: string[][] = [];
+    let left = MAX_CELLS;
+    for (const row of rows.slice(0, MAX_ROWS)) {
       const cells: string[] = [];
       for (const cell of kids(row, "c")) {
         const kind = attr(cell, "t");
@@ -504,14 +506,17 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
                 : (!kind || kind === "n") && value
                   ? shownNumber(Number(value), formats[Number(attr(cell, "s") ?? 0)] ?? "", from1904)
                   : value;
-        cells[column(attr(cell, "r") ?? "A")] = text;
+        const at = column(attr(cell, "r") ?? "A");
+        if (at < MAX_COLUMNS) cells[at] = text;
       }
-      return Array.from(cells, (cell) => cell ?? "");
-    });
+      left -= cells.length;
+      if (left < 0) break;
+      table.push(Array.from(cells, (cell) => cell ?? ""));
+    }
     sheets.push({
       name: attr(sheet, "name") ?? "",
       rows: table,
-      cut: rows.length > MAX_ROWS,
+      cut: rows.length > table.length,
     });
   }
   return sheets;

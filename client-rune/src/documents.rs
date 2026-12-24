@@ -1578,11 +1578,13 @@ mod tests {
         // JSON on one line that ends too early, and one with a number no float holds.
         let broken = r#"{"a": 1,"b":[tru e,  2],"c":"x"#.to_string();
         let exact = r#"{"id":12345678901234567890,"list":[1.10,{}]}"#.to_string();
+        let deep = "[".repeat(3000) + &"]".repeat(3000);
         for (name, text) in [
             ("long.csv", rows),
             ("long.md", headings),
             ("broken.json", broken),
             ("exact.json", exact),
+            ("deep.json", deep),
         ] {
             let long = page(name, text.as_bytes(), Options::default()).unwrap();
             std::fs::write(

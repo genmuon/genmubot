@@ -1678,7 +1678,8 @@
     const parts = text.match(/"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s"{}\[\],:]+/g) || [];
     let depth = 0;
     let out = "";
-    const line = () => `\n${"  ".repeat(depth)}`;
+    // Thousands of brackets in a row would otherwise ask for far more spaces than text.
+    const line = () => `\n${"  ".repeat(Math.min(depth, 100))}`;
     parts.forEach((part, at) => {
       const empty = /^[}\]]$/.test(parts[at + 1] || "");
       if (part === "{" || part === "[") {
