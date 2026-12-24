@@ -49,21 +49,16 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
             .role("link"),
         k,
     ));
+    rows.push(super::settings_row("字体", value("SIL OFL 1.1"), k));
+    rows.push(super::settings_row(
+        "图标",
+        value("Solar Icons, CC BY 4.0"),
+        k,
+    ));
     col()
         .w_full()
-        .gap(5.0)
+        .gap(16.0)
         .child(super::list(k, rows))
-        .child(
-            text(format!(
-                "{}\n{}",
-                tr("字体：SIL OFL 1.1"),
-                tr("图标：Solar Icons（CC-BY-4.0）")
-            ))
-            .font(crate::theme::font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .px(10.0)
-            .pb(4.0),
-        )
         .child(history(s, k))
 }
 

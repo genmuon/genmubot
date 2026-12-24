@@ -216,6 +216,35 @@ pub fn settings_row(label: &str, trailing: El, k: &Kit) -> El {
         .child(row().grow(1.0).min_w(0.0).justify_end().child(trailing))
 }
 
+/// A settings row that opens something: the whole row is the key, a chevron at its end.
+pub(in crate::view) fn open_row<S: 'static>(
+    k: &Kit,
+    key: impl Into<String>,
+    label: &str,
+    disabled: bool,
+    open: impl Fn(&mut S) + 'static,
+) -> El {
+    let line = settings_line()
+        .py(3.0)
+        .gap(12.0)
+        .radius(crate::theme::radius::MD)
+        .key(key.into())
+        .role("button")
+        .label(tr(label))
+        .focusable(!disabled)
+        .disabled(disabled)
+        .child(general::label(label, k).grow(1.0).min_w(0.0))
+        .child(
+            rune::icon(&super::icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.icon_base)
+                .a11y_hidden(),
+        );
+    if disabled {
+        return line.opacity(0.5);
+    }
+    super::list_row::states(k, line, false).on_press(move |s: &mut S| open(s))
+}
+
 macro_rules! panel_buttons {
     ($($(#[$m:meta])* $name:ident($variant:ident, $size:ident, $def:literal);)*) => {$(
         $(#[$m])*
@@ -732,12 +761,12 @@ pub(crate) fn owned_team_rows(
         let online = team["host"]["online"] == true;
         let deleting = team["deleting"] == true;
         // Touch and keyboard never see the tooltip, so a greyed Connect says why in the row too.
-        let status = (!online && !deleting).then(|| {
-            text(tr(owned_team_server_status(team)))
-                .wrap()
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-        });
+        let status = (!online && !deleting).then(|| tr(owned_team_server_status(team)));
+        let title = super::copy(name, k).max_lines(1).help(name.to_owned());
+        let words = match &status {
+            Some(status) => super::titled(k, title, status, k.c.text_muted),
+            None => title.grow(1.0).min_w(0.0),
+        };
         let action = if deleting {
             let key = format!("owned-team-retry-deletion-{id}");
             let id = id.to_owned();
@@ -771,13 +800,7 @@ pub(crate) fn owned_team_rows(
                 .center_y()
                 .gap(8.0)
                 .padding(8.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(super::copy(name, k).max_lines(1).help(name.to_owned()))
-                        .children(status),
-                )
+                .child(words)
                 .children(action),
         );
     }
@@ -1171,6 +1194,9 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
                 Some(account_title) => account_title,
                 None if page == screen::PAGE && screen::for_bot(s) => "终端",
                 None if page == screen::PAGE && screen::for_virtual(s) => "虚拟浏览器",
+                None if page == routines::PAGE => {
+                    routines::form_title(s).unwrap_or_else(|| title(page))
+                }
                 None => title(page),
             },
         )
@@ -1896,36 +1922,39 @@ pub(in crate::view) fn dialog_sheet(
             rune::Color::TRANSPARENT
         })
         .children(buttons);
-    let header = row()
-        .key("settings-page-header")
-        .w_full()
-        .pt(6.0)
-        .pl(12.0)
-        .pr(6.0)
-        .gap(4.0)
-        .center_y()
-        .child(
-            text(title)
-                .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
-                .color(k.c.text_base)
-                .grow(1.0),
-        )
-        .children(close.map(|close| {
-            super::icon_button(
-                "panel-close",
-                tr("关闭面板"),
-                &super::icons::X,
-                28.0,
-                k,
-                close,
+    // In a page's own place the page is already named above.
+    let header = close.is_some().then(|| {
+        row()
+            .key("settings-page-header")
+            .w_full()
+            .pt(6.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(title)
+                    .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
+                    .color(k.c.text_base)
+                    .grow(1.0),
             )
-        }));
+            .children(close.map(|close| {
+                super::icon_button(
+                    "panel-close",
+                    tr("关闭面板"),
+                    &super::icons::X,
+                    28.0,
+                    k,
+                    close,
+                )
+            }))
+    });
     col()
         .key(key)
         .label(title)
         .w_full()
         .h_full()
-        .child(header)
+        .children(header)
         .children(close.and_then(|_| page_alert(s, k, 12.0)))
         .child(super::parts::dialog_scroll(
             k,

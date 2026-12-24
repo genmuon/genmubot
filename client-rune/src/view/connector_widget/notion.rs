@@ -670,39 +670,38 @@ fn writer(s: &State, k: &Kit) -> El {
             body = body.child(el.pt(if tight { 0.0 } else { 8.0 }));
         }
     }
-    page.child(body)
-        .child(row().w_full().child(small_action(
-            k,
-            "notion-add-paragraph",
-            "＋ 段落",
-            blocked,
-            add_paragraph,
-        )))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .child(quiet_action(k, "notion-cancel", "取消", writing(s), cancel))
-                .child(small_primary(
-                    k,
-                    "notion-save",
-                    "保存",
-                    blocked || empty,
-                    save,
-                )),
-        )
+    page = page.child(body).child(row().w_full().child(small_action(
+        k,
+        "notion-add-paragraph",
+        "＋ 段落",
+        blocked,
+        add_paragraph,
+    )));
+    card::v(10.0).child(card::sheet(k).child(page)).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .justify_end()
+            .child(quiet_action(k, "notion-cancel", "取消", writing(s), cancel))
+            .child(small_primary(
+                k,
+                "notion-save",
+                "保存",
+                blocked || empty,
+                save,
+            )),
+    )
 }
 
 fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool) -> Option<El> {
-    let (ink, size) = (k.c.text_base, 13.0);
+    let (ink, size) = (k.c.text_base, 15.0);
     if block.kind == Kind::Fixed {
         let words = shown_cached(&block.raw);
         return (!words.trim().is_empty()).then(|| markdown::render(s, &words, false, size, k));
     }
     let face = match block.kind {
         Kind::Heading(n) => {
-            let (sz, h, w) = markdown::CHAT_HEADINGS[(n - 1).min(2)];
+            let (sz, h, w) = markdown::PAGE_HEADINGS[(n - 1).min(2)];
             font(k, sz, w).lh(theme::line(k, h))
         }
         _ => font(k, size, 400.0).lh(theme::line(k, size * 1.6)),
@@ -782,6 +781,8 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let page = read.as_ref().and_then(|r| r.as_ref().ok());
     let title = match (&c.url, page) {
         (None, _) => tr("新页面"),
+        // The page's own title is in the box under it.
+        (Some(_), Some(_)) if c.editing.is_some() => tr("编辑页面"),
         (Some(_), Some(p)) => display_title(p["title"].as_str()),
         _ => "Notion".to_owned(),
     };
@@ -856,9 +857,11 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     }
     let body = match (viewing, read) {
         (false, _) => writer(s, k),
-        (true, Some(Ok(p))) => {
-            markdown::document(s, &shown_cached(p["content"].as_str().unwrap_or("")), k)
-        }
+        (true, Some(Ok(p))) => card::sheet(k).child(markdown::document(
+            s,
+            &shown_cached(p["content"].as_str().unwrap_or("")),
+            k,
+        )),
         (true, Some(Err(status))) => *status,
         (true, None) => col(),
     };

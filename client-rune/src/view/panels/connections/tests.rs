@@ -601,7 +601,7 @@ fn a_server_of_the_owners_own_is_added_by_name_and_https_address() {
             .iter()
             .any(|element| element.text.as_deref() == Some(words.as_str()))
     };
-    let crumb = format!("/ {}", tr("添加 MCP"));
+    let crumb = format!("› {}", tr("添加 MCP"));
     assert!(titled(&rt, "连接应用") && titled(&rt, &crumb));
     fill(&mut rt, "connection-add-name", "My server");
     // Anything but https is turned away here, before a request leaves.
@@ -912,6 +912,24 @@ fn a_connected_app_keeps_its_keys_out_of_sight_and_disconnect_in_its_card() {
     let card = rt.presented("connection-card").unwrap().0;
     let (x, y) = rt.find("connection-disconnect").unwrap();
     assert!(x >= card[0] && x <= card[0] + card[2] && y >= card[1] && y <= card[1] + card[3]);
+}
+
+#[test]
+fn saving_with_a_box_left_empty_stops_at_that_box() {
+    let mut s = state("apple");
+    // The issuer may stay empty; the key id may not.
+    s.boot["connectors"][3]["fields"][2]["filled"] = false.into();
+    *editor(&mut s, "private_key") = TextEdit::new(SECRET);
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    tap(&mut rt, "connection-form-save");
+    assert!(rt.state.connections.pending.is_none(), "nothing is sent");
+    assert!(!editor(&mut rt.state, "issuer_id").focused);
+    assert!(editor(&mut rt.state, "key_id").focused);
+    let marked = |edit: &TextEdit| edit.text.trim() == "connection-key_id";
+    assert!(rt.state.edits.values().any(marked), "the box is marked");
 }
 
 #[test]

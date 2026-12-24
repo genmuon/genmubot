@@ -568,14 +568,12 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
 }
 
 fn shared_memory(k: &Kit) -> El {
-    group(k).key("general-shared-memory").child(setting_row(
-        "共享记忆",
-        crate::theme::Button::new(tr("打开"))
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| crate::view::space::reveal(s, "shared"))
-            .build(k)
-            .key("general-memory-open"),
+    group(k).key("general-shared-memory").child(super::open_row(
         k,
+        "general-memory-open",
+        "共享记忆",
+        false,
+        |s: &mut State| crate::view::space::reveal(s, "shared"),
     ))
 }
 

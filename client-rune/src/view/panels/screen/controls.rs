@@ -147,8 +147,8 @@ fn display_label(displays: &[DisplayInfo], selected: Option<&str>) -> String {
 /// Compact toggleable stats HUD pill: transport · RTT · FPS · resolution + codec.
 pub(super) fn stats_pill(s: &State, k: &Kit) -> Option<El> {
     let video = feed(s);
-    let has_picture = video.is_some() || s.screen.frame.is_some();
-    if !has_picture && s.screen.rtt_ms.is_none() {
+    // Stills say nothing of the line but how long an answer takes.
+    if video.is_none() && s.screen.rtt_ms.is_none() {
         return None;
     }
     let stats = video.as_ref().map(|f| f.stats());
@@ -156,7 +156,6 @@ pub(super) fn stats_pill(s: &State, k: &Kit) -> Option<El> {
         Some("direct") => Some(tr("直连 (P2P)")),
         Some("relay") => Some(tr("中继")),
         Some("local") => Some(tr("本机")),
-        _ if video.is_none() && s.screen.frame.is_some() => Some("JPEG".to_owned()),
         _ => None,
     };
     let dot_color = match stats.as_ref().map(|st| st.transport.as_str()) {

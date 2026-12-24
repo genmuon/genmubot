@@ -253,7 +253,6 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
         s.stage.card.get()[2] - 176.5
     };
     let inner = (width - 32.0 - super::super::parts::SCROLL_ROOM).max(240.0);
-    let wide = inner >= 560.0;
     let iconic = width < 520.0;
     let (crumb, tabs, tools, body, foot): (_, _, _, _, Option<El>) = match page {
         APPS => (
@@ -267,14 +266,14 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             None,
             None,
             None,
-            starter_templates(s, k, wide).instant_changes(),
+            starter_templates(s, k).instant_changes(),
             None,
         ),
         TEMPLATES => (
             None,
             None,
             template_tools(s, k),
-            team_templates(s, k, wide).instant_changes(),
+            team_templates(s, k).instant_changes(),
             None,
         ),
         _ => (
@@ -341,7 +340,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             heading.color(k.c.text_base)
         })
         .children(crumb.map(|crumb| {
-            text(format!("/ {crumb}"))
+            text(format!("› {crumb}"))
                 .key("market-crumb")
                 .font(crate::theme::title_font(s, k))
                 .color(k.c.text_base)
@@ -501,23 +500,31 @@ fn template_fields(item: &Value) -> (String, String, String) {
     )
 }
 
-fn starter_templates(s: &State, k: &Kit, wide: bool) -> El {
-    let mut out = col().key("starter-template-list").w_full().gap(10.0);
-    let per = if wide { 2 } else { 1 };
-    for chunk in STARTER_TEMPLATES.chunks(per) {
-        let mut line = row()
-            .w_full()
-            .gap(8.0)
-            .children(chunk.iter().map(|item| starter_template_card(s, k, item)));
-        if chunk.len() < per {
-            line = line.child(el().grow(1.0).w(0.0).min_w(0.0));
-        }
-        out = out.child(line);
-    }
-    out
+fn starter_templates(s: &State, k: &Kit) -> El {
+    let rows = STARTER_TEMPLATES
+        .iter()
+        .map(|item| starter_template_row(s, k, item))
+        .collect();
+    super::super::grouped(k, rows).key("starter-template-list")
 }
 
-fn starter_template_card(
+/// A template to install: its face, its name with what it does beside it, and its keys.
+fn template_row(k: &Kit, key: String, emoji: &str, name: &str, summary: String, keys: El) -> El {
+    let face = text(emoji.to_owned())
+        .font(crate::theme::font(k, 20.0, 400.0))
+        .color(k.c.text_base);
+    super::super::list_row(
+        k,
+        key,
+        face,
+        name,
+        k.c.text_base,
+        (!summary.is_empty()).then_some(summary),
+        Some(keys),
+    )
+}
+
+fn starter_template_row(
     s: &State,
     k: &Kit,
     &(id, emoji, name, summary, purpose): &(
@@ -528,68 +535,33 @@ fn starter_template_card(
         &'static str,
     ),
 ) -> El {
-    let actions = row()
-        .w_full()
-        .justify_end()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(super::super::panels::small_action(
-            k,
-            &format!("starter-template-install-{id}"),
-            "安装",
-            s.busy,
-            move |s| {
-                s.error = None;
-                super::super::stage::close(s);
-                s.dispatch(Action::CreateBot {
-                    name: tr(name),
-                    emoji: emoji.to_owned(),
-                    appearance: serde_json::Map::new(),
-                    group: None,
-                    approval: None,
-                    purpose: tr(purpose),
-                    provider: None,
-                });
-            },
-        ));
-    crate::theme::card(k)
-        .key(format!("starter-template-{id}"))
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(emoji)
-                        .font(crate::theme::font(k, 20.0, 400.0))
-                        .color(k.c.text_base),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(tr(name))
-                                .font(crate::theme::font(k, 13.0, 600.0))
-                                .color(k.c.text_base)
-                                .max_lines(1),
-                        )
-                        .child(
-                            text(tr(summary))
-                                .font(crate::theme::font(k, 12.0, 400.0))
-                                .color(k.c.text_muted)
-                                .max_lines(2),
-                        ),
-                ),
-        )
-        .child(actions)
+    let install = super::super::panels::small_action(
+        k,
+        &format!("starter-template-install-{id}"),
+        "安装",
+        s.busy,
+        move |s| {
+            s.error = None;
+            super::super::stage::close(s);
+            s.dispatch(Action::CreateBot {
+                name: tr(name),
+                emoji: emoji.to_owned(),
+                appearance: serde_json::Map::new(),
+                group: None,
+                approval: None,
+                purpose: tr(purpose),
+                provider: None,
+            });
+        },
+    );
+    template_row(
+        k,
+        format!("starter-template-{id}"),
+        emoji,
+        &tr(name),
+        tr(summary),
+        install,
+    )
 }
 
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
@@ -813,14 +785,12 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
 }
 
 fn shared_skill_form(s: &State, k: &Kit) -> El {
-    let name = super::super::panels::value(s, SHARED_SKILL_NAME, "");
     let content_edit = s
         .edits
         .get(SHARED_SKILL_CONTENT)
         .cloned()
         .unwrap_or_default();
     let busy = s.busy;
-    let can_save = !busy && !name.trim().is_empty() && !content_edit.text.trim().is_empty();
     let content_field = super::super::field::field(
         k,
         tr("技能内容"),
@@ -829,6 +799,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
             .label(tr("技能内容"))
             .placeholder(tr("用 Markdown 写明适用场景与步骤…"))
             .rows(3)
+            .asked(s, SHARED_SKILL_CONTENT)
             .disabled(busy)
             .on_edit(|s: &mut State| s.edits.entry(SHARED_SKILL_CONTENT.to_owned()).or_default())
             .build(k)
@@ -859,7 +830,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
                     k,
                     "shared-skill-save",
                     "保存",
-                    !can_save,
+                    busy,
                     |s| {
                         let name = super::super::panels::value(s, SHARED_SKILL_NAME, "")
                             .trim()
@@ -867,8 +838,14 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
                         let content = super::super::panels::value(s, SHARED_SKILL_CONTENT, "")
                             .trim()
                             .to_owned();
-                        if name.is_empty() || content.is_empty() {
-                            return;
+                        for (key, words) in
+                            [(SHARED_SKILL_NAME, &name), (SHARED_SKILL_CONTENT, &content)]
+                        {
+                            if words.is_empty() {
+                                return super::super::field::ask_for(s, key, |s| {
+                                    s.edits.entry(key.to_owned()).or_default()
+                                });
+                            }
                         }
                         s.error = None;
                         s.dispatch(Action::Team {
@@ -1183,15 +1160,6 @@ fn add_card(s: &State, k: &Kit, listed: &Value, url: &str, only: Option<&str>) -
                 .color(k.c.text_base)
                 .wrap_anywhere(),
         )
-        .child(
-            text(tr(
-                "只导入 Markdown 说明页（.md / SKILL.md），不下载同目录里的脚本或其他文件",
-            ))
-            .key("skill-add-note")
-            .font(crate::theme::font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .wrap_anywhere(),
-        )
         .child(if bots.is_empty() {
             crate::view::muted(tr("没有能加技能的 Bot"), k)
         } else {
@@ -1237,7 +1205,7 @@ fn template_tools(s: &State, k: &Kit) -> Option<El> {
     ))
 }
 
-fn team_templates(s: &State, k: &Kit, wide: bool) -> El {
+fn team_templates(s: &State, k: &Kit) -> El {
     let admin = is_team_admin(s);
     let creating = admin && s.edits.contains_key(TEMPLATE_DRAFT);
     let Some(listed) = s.panel_cache.get(TEMPLATES_PATH) else {
@@ -1265,23 +1233,14 @@ fn team_templates(s: &State, k: &Kit, wide: bool) -> El {
             .key("team-template-none"),
         );
     }
-    let per = if wide { 2 } else { 1 };
-    for chunk in all.chunks(per) {
-        let mut line = row()
-            .w_full()
-            .gap(8.0)
-            .children(chunk.iter().map(|item| template_card(s, k, item, admin)));
-        if chunk.len() < per {
-            line = line.child(el().grow(1.0).w(0.0).min_w(0.0));
-        }
-        out = out.child(line);
-    }
-    out
+    let rows = all
+        .iter()
+        .map(|item| team_template_row(s, k, item, admin))
+        .collect();
+    out.child(super::super::grouped(k, rows))
 }
 
 fn template_form(s: &State, k: &Kit) -> El {
-    let name = super::super::panels::value(s, TEMPLATE_NAME, "");
-    let can_save = !s.busy && !name.trim().is_empty();
     let busy = s.busy;
     crate::theme::card(k)
         .key("team-template-form")
@@ -1333,13 +1292,15 @@ fn template_form(s: &State, k: &Kit) -> El {
                     k,
                     "team-template-save",
                     "保存模板",
-                    !can_save,
+                    busy,
                     |s| {
                         let name = super::super::panels::value(s, TEMPLATE_NAME, "")
                             .trim()
                             .to_owned();
                         if name.is_empty() {
-                            return;
+                            return super::super::field::ask_for(s, TEMPLATE_NAME, |s| {
+                                s.edits.entry(TEMPLATE_NAME.to_owned()).or_default()
+                            });
                         }
                         let emoji = super::super::panels::value(s, TEMPLATE_EMOJI, "")
                             .trim()
@@ -1368,7 +1329,7 @@ fn template_form(s: &State, k: &Kit) -> El {
 
 const TEAM_TEMPLATE_DELETE: &str = "team-template-delete-confirm";
 
-fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
+fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
     let id = str_at(item, "id").to_owned();
     let (name, emoji, install_purpose) = template_fields(item);
     let summary = str_at(item, "summary").to_owned();
@@ -1381,7 +1342,7 @@ fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
             .is_some_and(|e| e.text == id);
     let delete_id = id.clone();
     let confirm_id = id.clone();
-    let mut actions = row().w_full().justify_end().gap(6.0).center_y().flex_wrap();
+    let mut actions = row().gap(6.0).center_y();
     if confirming {
         actions = actions
             .child(super::super::panels::quiet_action(
@@ -1446,43 +1407,14 @@ fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
                 },
             ));
     }
-    crate::theme::card(k)
-        .key(format!("team-template-{id}"))
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(emoji)
-                        .font(crate::theme::font(k, 20.0, 400.0))
-                        .color(k.c.text_base),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(name)
-                                .font(crate::theme::font(k, 13.0, 600.0))
-                                .color(k.c.text_base)
-                                .max_lines(1),
-                        )
-                        .children((!summary.is_empty()).then(|| {
-                            text(summary)
-                                .font(crate::theme::font(k, 12.0, 400.0))
-                                .color(k.c.text_muted)
-                                .max_lines(2)
-                        })),
-                ),
-        )
-        .child(actions)
+    template_row(
+        k,
+        format!("team-template-{id}"),
+        &emoji,
+        &name,
+        summary,
+        actions,
+    )
 }
 
 #[cfg(test)]

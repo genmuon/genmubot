@@ -393,14 +393,11 @@ fn notice_banner(
     ink: rune::Color,
     words: impl rune::el::IntoTextStr,
 ) -> El {
-    row()
-        .w_full()
+    // The icon keeps to the first line; a key added after the words stands level with them.
+    let said = row()
+        .grow(1.0)
+        .min_w(0.0)
         .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
-        .role(role)
         .child(rune::icon(glyph, 16.0).color(ink).mt(2.0).a11y_hidden())
         .child(
             text(words)
@@ -409,7 +406,17 @@ fn notice_banner(
                 .wrap_anywhere()
                 .grow(1.0)
                 .min_w(0.0),
-        )
+        );
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .px(10.0)
+        .py(6.0)
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::tint(k))
+        .role(role)
+        .child(said)
 }
 
 /// Plain `danger` notice without the Ask Kitty button: used for pure local form validation errors

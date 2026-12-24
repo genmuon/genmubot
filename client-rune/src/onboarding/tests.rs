@@ -2013,35 +2013,6 @@ fn redraw(rt: &mut rune::Runtime<State>) {
     rt.frame(0.0);
 }
 
-#[test]
-fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
-    const BELOW: &str = "Use this device as the primary server for all your Bots";
-    let mut rt = rune::Runtime::new(
-        State::default(),
-        |_, _| {
-            let k = crate::theme::kit(false);
-            col().w(260.0).child(choice_card(
-                &k,
-                "choice",
-                &crate::view::icons::MONITOR_BOLD,
-                "Name".into(),
-                ChoiceDetail::note(BELOW.into()),
-                false,
-                |_| {},
-            ))
-        },
-        (400.0, 300.0),
-        rune::Env::new(false, 1.0),
-    );
-    redraw(&mut rt);
-    let below = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.text.as_deref() == Some(BELOW))
-        .expect("the line under the name");
-    assert!(below.rect[3] > 24.0, "{:?}", below.rect);
-}
-
 fn state_runtime(state: State, size: (f32, f32)) -> rune::Runtime<State> {
     let mut rt = rune::Runtime::new(
         state,

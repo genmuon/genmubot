@@ -1589,7 +1589,9 @@ fn text_buttons_hug_their_caption_on_every_page() {
         page(&mut rt, tab);
         for e in rt.elements() {
             let key = e.key.unwrap_or_default();
-            if e.role == "button" {
+            // A row that opens is pressed anywhere along it.
+            let row = key.starts_with("bot-note-") && key.ends_with("-open");
+            if e.role == "button" && !row {
                 assert!(e.rect[2] < 200.0, "{tab:?}: {key} is {} wide", e.rect[2]);
             }
         }
@@ -1766,21 +1768,23 @@ fn a_failed_routine_message_is_not_squeezed_by_its_buttons() {
                 .unwrap_or_else(|| panic!("missing {text}"))
                 .rect
         };
-        let warning = rect("连续失败 3 次，已自动暂停");
-        let error = rect("连接超时");
+        // What went wrong follows on the same line.
+        let warning = rect("连续失败 3 次，已自动暂停\u{2003}连接超时");
         let [_, retry_top, ..] = rt.presented("bot-routine-retry-weekly").unwrap().0;
         let [_, _, card_width, _] = rt.presented("bot-routine-weekly").unwrap().0;
-        assert!(
-            error[1] >= warning[1] + warning[3],
-            "{error:?} below {warning:?}"
-        );
         // Beside its buttons where there is room for both, over them where there is not.
         if width > 400.0 {
             assert!(warning[2] > card_width * 0.5, "{warning:?} in {card_width}");
-            assert!(retry_top < error[1] + error[3], "{retry_top} {error:?}");
+            assert!(
+                retry_top < warning[1] + warning[3],
+                "{retry_top} {warning:?}"
+            );
         } else {
             assert!(warning[2] > card_width * 0.8, "{warning:?} in {card_width}");
-            assert!(retry_top >= error[1] + error[3], "{retry_top} {error:?}");
+            assert!(
+                retry_top >= warning[1] + warning[3],
+                "{retry_top} {warning:?}"
+            );
         }
     }
 }

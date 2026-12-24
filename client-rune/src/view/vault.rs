@@ -2454,11 +2454,7 @@ fn ssh_settings(
     let shell_row = ssh_setting_row(
         k,
         tr("允许 SSH 远程命令"),
-        if shell_on {
-            tr("当前为 SSH + SFTP 模式，支持远程命令与文件传输。")
-        } else {
-            tr("当前为仅 SFTP 模式，仅允许文件上传与下载。")
-        },
+        tr(if shell_on { "SSH + SFTP" } else { "仅 SFTP" }),
         theme::Toggle::new(shell_on)
             .label(tr("允许 SSH 远程命令"))
             .hide_label()
@@ -2472,11 +2468,11 @@ fn ssh_settings(
     let production_row = ssh_setting_row(
         k,
         tr("正式环境"),
-        if production {
-            tr("正式环境的 SSH 命令和 SFTP 上传需要管理员批准。")
+        tr(if production {
+            "需管理员批准"
         } else {
-            tr("关闭后，SSH 命令和 SFTP 上传按 Bot 的批准方式执行。设为「不问」时可自动执行。")
-        },
+            "按 Bot 的批准方式"
+        }),
         theme::Toggle::new(production)
             .label(tr("正式环境"))
             .hide_label()
@@ -2493,10 +2489,8 @@ fn ssh_settings(
     );
     let connection_card = col()
         .w_full()
-        .padding(12.0)
         .gap(4.5)
-        .radius(theme::radius::MD)
-        .border(0.5, k.c.border_muted)
+        .child(theme::hairline(k))
         .child(
             row()
                 .w_full()
@@ -2513,25 +2507,11 @@ fn ssh_settings(
                 .child(sub_actions),
         )
         .child(theme::hairline(k))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    field(("name", "服务器名称", ""))
-                        .w(0.0)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(field(user).w(0.0).min_w(0.0).grow(1.0)),
-        )
-        .child(theme::hairline(k))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(field(host).w(0.0).min_w(0.0).grow(1.0))
-                .child(field(port).w(84.0)),
+        .child(field(("name", "服务器名称", "")))
+        .children(
+            [host, port, user]
+                .into_iter()
+                .flat_map(|spec| [theme::hairline(k), field(spec)]),
         )
         .children(
             remaining

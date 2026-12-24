@@ -754,11 +754,16 @@ pub(super) fn content(
         .min_w(0.0)
         .gap(10.0)
         .pt(4.0)
-        .child(col().pl(left).pr(right).child(heading));
+        .child(
+            col()
+                .pl(left)
+                .pr(right)
+                .child(theme::card(k).px(12.0).py(8.0).child(heading)),
+        );
     if s.collaboration_ui.records {
         return page.child(history);
     }
-    let max_lane_h = (height - 172.0).max(180.0);
+    let max_lane_h = (height - 188.0).max(180.0);
     let mut body = col()
         .key("coord-content")
         .pl(left)
