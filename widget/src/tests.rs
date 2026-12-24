@@ -71,6 +71,15 @@ fn a_runaway_widget_is_stopped() {
 }
 
 #[test]
+fn one_mark_or_link_inside_another_is_sent_without_a_crash() {
+    assert_eq!(
+        reply::sendable("[see [b](tone:danger) c](tone:info)"),
+        "[see b c](tone:info)"
+    );
+    reply::sendable("[a [b](x.md) c](y.md)");
+}
+
+#[test]
 fn private_data_cannot_leave_through_addresses() {
     let code = r#"
 widget({

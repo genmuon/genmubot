@@ -1717,6 +1717,7 @@
     "挂件已不存在，内容未清空。": "Widżet już nie istnieje, więc nic nie wyczyszczono.",
     "挂件已经移除，请重新读取列表。": "Widżet został usunięty. Wczytaj listę ponownie.",
     "挂件布局": "Układy widżetów",
+    "挂件数据同步失败：{0}": "Nie udało się zsynchronizować danych widżetu: {0}",
     "挂件菜单": "Menu widżetu",
     "挂件要替你操作：": "Widżet chce to zrobić za Ciebie:",
     "挂件速览": "Podgląd widżetów",

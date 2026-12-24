@@ -23,8 +23,6 @@ pub(super) fn snapped(s: &State, id: &str) -> Option<Side> {
     w.side.filter(|_| w.mode == Mode::Icon)
 }
 
-// A newly mounted fixed-size icon may not yet have native bounds. Its saved
-// frame is also its content frame because these windows have no system chrome.
 pub(super) fn edge_placement(s: &State, id: &str) -> Option<WindowPlacement> {
     let w = s.island_dock.windows.get(id)?;
     w.handle.as_ref()?.placement().or_else(|| {
@@ -45,8 +43,6 @@ pub(super) fn allowed(s: &State, id: &str) -> bool {
     SUPPORTED && s.ready && visible_pane(s, id)
 }
 
-// Only the local navigation snapshot knows about desktop windows. Never serialize
-// native keys, widget content or a second copy of the workbench layout.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct WidgetWindow {
     #[serde(skip)]
@@ -55,14 +51,12 @@ pub(crate) struct WidgetWindow {
     mode: Mode,
     frame: Option<Frame>,
     compact: Option<Frame>,
-    // Keep a parked icon's slot while its full window is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     side: Option<Side>,
     #[serde(skip)]
     tear: Option<([f32; 2], (f32, f32))>,
     #[serde(skip)]
     live: Live,
-    // The icon and the expanded minimize button occupy the same screen point.
     #[serde(skip)]
     icon_press: Option<(Instant, [f32; 2])>,
 }
@@ -78,21 +72,17 @@ enum Mode {
 
 const FULL_MIN: (f32, f32) = (280., 240.);
 
-/// Only the chosen window mode is saved. Derive the face from this workbench.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Live {
     #[default]
     Static,
     Idle,
     Working,
-    /// The minutes until it starts. They count on below zero, so that the island is drawn again
-    /// when one event under way gives place to another.
     Meeting(i64),
 }
 
 impl Live {
     fn for_pane(s: &State, id: &str) -> Self {
-        use crate::view::sidebar;
         if matches!(id, BOT | COLLAB) {
             let active = if id == BOT {
                 sidebar::live_attention(s)
@@ -104,7 +94,7 @@ impl Live {
         match island(s, id).and_then(|p| p["kind"].as_str()) {
             Some(kind @ ("calendar" | "team-calendar")) => {
                 announced_meeting(s, kind, chrono::Utc::now())
-                    .map_or(Self::Idle, |(minutes, _)| Self::Meeting(minutes))
+                    .map_or(Self::Idle, |(m, _)| Self::Meeting(m))
             }
             _ => Self::Static,
         }
@@ -125,7 +115,6 @@ impl WidgetWindow {
     pub(in crate::view) fn is_island(&self) -> bool {
         self.mode == Mode::Island
     }
-
     pub(super) fn compact(&self) -> bool {
         self.mode != Mode::Full
     }
@@ -142,7 +131,6 @@ impl WidgetWindow {
         if !self.compact() {
             return self.frame?.placement();
         }
-        // A newly parked face may still have a preview handle on another monitor.
         if self.mode == Mode::Icon && self.side.is_some() {
             return self.compact?.validated();
         }
@@ -152,7 +140,6 @@ impl WidgetWindow {
             .map(|p| self.anchored(p, self.display_mode()))
     }
 
-    // Keep the top right (the minimize button) on the display where the user left the widget.
     fn anchored(&self, mut p: WindowPlacement, mode: Mode) -> WindowPlacement {
         let right = p.position.0 + p.content_size.0 as i32;
         let work = self
@@ -161,23 +148,20 @@ impl WidgetWindow {
             .and_then(|w| w.display())
             .map(|d| d.work_area())
             .or(p.work_area);
-        let pixel = |n: f32| (f64::from(n) * p.scale).round() as u32;
         let (w, h) = mode.size();
         p.content_size = if mode == Mode::Full {
             let (w, h) = self
                 .frame
                 .and_then(Frame::placement)
                 .map_or((w, h), |f| f.logical_content_size());
-            let (_, (width, height)) = work.unwrap_or(((0, 0), (u32::MAX, u32::MAX)));
-            // Round the *minimum* up. At fractional scaling one pixel less
-            // would invalidate the placement and reopen the window at the default size.
-            let minimum = |n: f32| (f64::from(n) * p.scale).ceil() as u32;
+            let (_, (mw, mh)) = work.unwrap_or(((0, 0), (u32::MAX, u32::MAX)));
+            let min_px = |n: f32| (f64::from(n) * p.scale).ceil() as u32;
             (
-                pixel(w).min(width).max(minimum(FULL_MIN.0)),
-                pixel(h).min(height).max(minimum(FULL_MIN.1)),
+                px_u32(w, p.scale).min(mw).max(min_px(FULL_MIN.0)),
+                px_u32(h, p.scale).min(mh).max(min_px(FULL_MIN.1)),
             )
         } else {
-            (pixel(w), pixel(h))
+            (px_u32(w, p.scale), px_u32(h, p.scale))
         };
         p.position.0 = right - p.content_size.0 as i32;
         if let Some((origin, area)) = work {
@@ -233,7 +217,7 @@ impl DockState {
     pub(in crate::view) fn by_key(&self, key: &str) -> Option<&rune::WindowHandle> {
         self.windows
             .values()
-            .filter_map(|entry| entry.handle.as_ref())
+            .filter_map(|e| e.handle.as_ref())
             .find(|w| w.key() == key && !w.is_closed())
     }
 
@@ -250,11 +234,8 @@ impl DockState {
 
     pub(crate) fn has_mail_window(&self, islands: &[Value]) -> bool {
         !self.windows.is_empty()
-            && islands.iter().any(|item| {
-                item["kind"] == "mail"
-                    && item["id"]
-                        .as_str()
-                        .is_some_and(|id| self.window(id).is_some())
+            && islands.iter().any(|i| {
+                i["kind"] == "mail" && i["id"].as_str().is_some_and(|id| self.window(id).is_some())
             })
     }
 
@@ -266,29 +247,28 @@ impl DockState {
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(id, value)| {
-                Some((id.clone(), serde_json::from_value(value.clone()).ok()?))
-            })
+            .filter_map(|(id, v)| Some((id.clone(), serde_json::from_value(v.clone()).ok()?)))
             .collect();
         self.restore_pending = !self.windows.is_empty();
     }
 
     pub(super) fn close_windows(&mut self) {
-        self.restore_pending = false;
-        self.expand_pending = None;
-        self.placement_due = None;
-        self.carry = None;
+        (
+            self.restore_pending,
+            self.expand_pending,
+            self.placement_due,
+            self.carry,
+        ) = (false, None, None, None);
         self.windows.clear();
     }
 }
 
-// A window belongs either to a drag or to the saved layout, never to both.
 impl Drop for WidgetWindow {
     fn drop(&mut self) {
-        if let Some(handle) = &self.handle
-            && !handle.is_closed()
+        if let Some(h) = &self.handle
+            && !h.is_closed()
         {
-            handle.close();
+            h.close();
         }
     }
 }
@@ -297,43 +277,39 @@ pub(super) fn remove(s: &mut State, id: &str) {
     if snapped(s, id).is_some() {
         super::edge_peek::dismiss(s);
     }
-    if let Some(window) = s.island_dock.window(id).cloned() {
-        popout::dismiss_window_menu(s, Some(window.key()));
+    if let Some(w) = s.island_dock.window(id).cloned() {
+        popout::dismiss_window_menu(s, Some(w.key()));
     }
-    let dock = &mut s.island_dock;
-    if dock.windows.remove(id).is_some() {
-        dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+    if s.island_dock.windows.remove(id).is_some() {
+        s.island_dock.bump_layouts();
     }
 }
 
 pub(super) fn sync(s: &mut State) {
-    let gone = s
+    let gone: Vec<_> = s
         .island_dock
         .windows
         .iter()
-        .filter(|(id, entry)| {
-            entry
-                .handle
+        .filter(|(id, e)| {
+            e.handle
                 .as_ref()
-                .is_some_and(|window| window.is_closed() || (s.ready && !allowed(s, id)))
+                .is_some_and(|w| w.is_closed() || (s.ready && !allowed(s, id)))
         })
         .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
+        .collect();
     for id in gone {
         remove(s, &id);
     }
 }
 
-// Keep the right edge anchored when a live face appears or retires. A clock
-// tick updates the text in place. Manual icons never wake on their own.
 fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
     if s.island_dock.carry.is_some() || s.island_dock.windows.is_empty() {
         return false;
     }
-    let now = Instant::now();
-    let due = s.island_dock.calendar_due.is_none_or(|due| now >= due);
-    let mut changes = Vec::new();
-    let mut calendar = false;
+    // Meetings start by the wall clock, which keeps going while the computer sleeps.
+    let (now, utc) = (std::time::SystemTime::now(), chrono::Utc::now());
+    let (mut cals, mut active) = (Vec::new(), Vec::new());
+    let mut rev_changed = false;
     for (id, w) in &s.island_dock.windows {
         if w.mode != Mode::Island
             || w.live == Live::Static
@@ -343,26 +319,68 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
         {
             continue;
         }
-        if !matches!(id.as_str(), BOT | COLLAB) {
-            calendar = true;
-            if !due {
-                continue;
+        let is_cal = !matches!(id.as_str(), BOT | COLLAB);
+        if is_cal
+            && let Some(kind @ ("calendar" | "team-calendar")) =
+                island(s, id).and_then(|p| p["kind"].as_str())
+            && !cals.iter().any(|&(k, _, _)| k == kind)
+        {
+            let path = connector_widget::calendar_week_path(s, kind, 0);
+            let rev = s
+                .panel_cache
+                .contains_key(&path)
+                .then(|| s.panel_cache.revision(&path));
+            rev_changed |= s
+                .island_dock
+                .caches
+                .borrow()
+                .calendar
+                .get(&path)
+                .map(|(r, _)| *r)
+                != Some(rev);
+            cals.push((kind, path, rev));
+        }
+        active.push((id.clone(), w.live, is_cal));
+    }
+    let due = rev_changed || s.island_dock.calendar_due.is_none_or(|d| now >= d);
+    let changes: Vec<_> = active
+        .into_iter()
+        .filter(|(_, _, cal)| !cal || due)
+        .filter_map(|(id, old, _)| {
+            let next = Live::for_pane(s, &id);
+            (next != old).then_some((id, next))
+        })
+        .collect();
+    if cals.is_empty() {
+        s.island_dock.calendar_due = None;
+        s.island_dock.caches.borrow_mut().calendar_wakes = false;
+    } else if due {
+        let mut wait: Option<Duration> = None;
+        for (kind, path, rev) in cals {
+            if rev.is_none() {
+                cache_put(
+                    &mut s.island_dock.caches.borrow_mut().calendar,
+                    8,
+                    path,
+                    (None, Vec::new()),
+                );
+            } else if let Some(w) = next_calendar_boundary(s, kind, utc) {
+                wait = Some(wait.map_or(w, |c| c.min(w)));
             }
         }
-        let next = Live::for_pane(s, id);
-        if next != w.live {
-            changes.push((id.clone(), next));
-        }
-    }
-    if calendar {
-        if due {
-            s.island_dock.calendar_due = Some(now + Duration::from_secs(5));
-        }
-        if let Some(at) = s.island_dock.calendar_due {
-            tx.wake_after(at.saturating_duration_since(now));
-        }
-    } else {
-        s.island_dock.calendar_due = None;
+        let (due_at, wakes) = match wait {
+            Some(w) => {
+                tx.wake_at_wall_time(now + w);
+                (now + w, true)
+            }
+            None => (now + Duration::from_secs(3600), false),
+        };
+        s.island_dock.calendar_due = Some(due_at);
+        s.island_dock.caches.borrow_mut().calendar_wakes = wakes;
+    } else if s.island_dock.caches.borrow().calendar_wakes
+        && let Some(at) = s.island_dock.calendar_due
+    {
+        tx.wake_at_wall_time(at);
     }
     let changed = !changes.is_empty();
     for (id, live) in changes {
@@ -377,8 +395,6 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The main window may never be shown on a login launch. Wait for the live
-/// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
     let peek_changed = super::edge_peek::poll(s, tx) | super::forget_seen(s);
     if let Some(at) = s.island_dock.placement_due {
@@ -386,7 +402,7 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after(left);
         } else {
             s.island_dock.placement_due = None;
-            s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+            s.island_dock.bump_layouts();
         }
     }
     if let Some(key) = s.island_dock.expand_pending.take()
@@ -407,7 +423,7 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
     for id in s.island_dock.windows.keys().cloned().collect::<Vec<_>>() {
         if allowed(s, &id) {
             if id == USAGE {
-                crate::view::panels::usage::open_widget(s);
+                panels::usage::open_widget(s);
             }
             spawn(s, &id, tx);
         } else {
@@ -419,7 +435,6 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
-/// An action in an independent window must work even if the main window is hidden.
 pub(in crate::view) fn show_related(s: &mut State, id: &str, tx: &mut Tx) {
     if current(s, tx.window_key()).is_some() {
         open(s, id, tx);
@@ -434,22 +449,22 @@ pub(super) fn open(s: &mut State, id: &str, tx: &mut Tx) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn float_usage(s: &mut State, screen: (i32, i32), scale: f32, tx: &mut Tx) {
-    let mut preview = Preview::begin(s, None, [0., 0.], screen, scale);
-    if let Some(frame) = &mut preview.window.frame {
-        snap::fit_new(frame, preview.point);
+    let mut pv = Preview::begin(s, None, [0., 0.], screen, scale);
+    if let Some(frame) = &mut pv.window.frame {
+        snap::fit_new(frame, pv.point);
     }
-    tear_off(s, USAGE, Some(preview), tx);
+    tear_off(s, USAGE, Some(pv), tx);
 }
 
 pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &mut Tx) {
     if !allowed(s, id) {
         return;
     }
-    if let Some(window) = s.island_dock.window(id).filter(|w| !w.is_closed()) {
+    if let Some(w) = s.island_dock.window(id).filter(|w| !w.is_closed()) {
         if s.island_dock.windows[id].compact() {
             change_mode(s, id, Mode::Full, tx);
         } else {
-            tx.focus_window(window.key());
+            tx.focus_window(w.key());
         }
         return;
     }
@@ -458,23 +473,22 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
     }
     glance::dismiss_for(s, id);
     if id == USAGE {
-        crate::view::panels::usage::open_widget(s);
+        panels::usage::open_widget(s);
     }
     if id == BOT {
         super::super::bot_intro::dismiss(s);
     }
-    // On Linux the system places windows.
     if preview.is_none() && !cfg!(target_os = "linux") {
         snap::fit_beside(s, id, crate::desktop::main_placement());
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
-    if let Some(preview) = preview {
-        *entry = preview.window;
+    if let Some(pv) = preview {
+        *entry = pv.window;
     }
-    if !point.is_some_and(|point| snap::park(s, id, point, tx)) {
+    if !point.is_some_and(|pt| snap::park(s, id, pt, tx)) {
         activate(s, id, tx);
-        s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+        s.island_dock.bump_layouts();
     }
     super::sync(s);
 }
@@ -484,38 +498,33 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
         return;
     };
     if let Some(w) = entry.handle.as_ref().filter(|w| !w.is_closed()) {
-        // A quick release can precede the native window. Its first mount
-        // will finish the same handoff once hit testing is available.
         if w.scale().is_none() {
             return;
         }
-        let tear = entry.tear.take();
-        let mut rescaled = false;
+        let (tear, mut rescaled) = (entry.tear.take(), false);
         if let Some(frame) = &mut entry.frame
-            && let Some(display) = w.display()
+            && let Some(d) = w.display()
         {
-            let (origin, area) = display.work_area();
-            if (frame.scale - display.scale).abs() > 1e-3 {
+            let (origin, area) = d.work_area();
+            if (frame.scale - d.scale).abs() > 1e-3 {
                 rescaled = true;
-                let lw = frame.size.0 as f64 / frame.scale;
-                let lh = frame.size.1 as f64 / frame.scale;
                 frame.size = (
-                    (lw * display.scale).ceil() as u32,
-                    (lh * display.scale).ceil() as u32,
+                    (frame.size.0 as f64 / frame.scale * d.scale).ceil() as u32,
+                    (frame.size.1 as f64 / frame.scale * d.scale).ceil() as u32,
                 );
-                if let Some((grab, point)) = tear {
-                    let target = display.scale as f32;
+                if let Some((grab, pt)) = tear {
+                    let target = d.scale as f32;
                     let raw = if cfg!(target_os = "macos") {
                         (
-                            (point.0 * target).round() as i32,
-                            (point.1 * target).round() as i32,
+                            (pt.0 * target).round() as i32,
+                            (pt.1 * target).round() as i32,
                         )
                     } else {
-                        (point.0.round() as i32, point.1.round() as i32)
+                        (pt.0.round() as i32, pt.1.round() as i32)
                     };
                     frame.position = grabbed_origin(raw, grab, target);
                 }
-                frame.scale = display.scale;
+                frame.scale = d.scale;
                 frame.position = fit(frame.position, frame.size, origin, area);
             } else {
                 let bounded = fit(frame.position, frame.size, origin, area);
@@ -534,12 +543,9 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
     } else {
         entry.tear = None;
     }
-    // A direct drop, cross-DPI handoff, or platform without hit-test restoration needs a regular window.
     spawn(s, id, tx);
 }
 
-/// A press stays captured by its original header. The separate surface follows the
-/// desktop pointer, with the exact grab offset, even before the pointer leaves the app.
 pub(super) struct Preview {
     window: WidgetWindow,
     grab: [f32; 2],
@@ -554,17 +560,16 @@ impl Preview {
         point: (i32, i32),
         scale: f32,
     ) -> Self {
-        let zoom = crate::theme::zoom(s);
-        let (size, grab) = pane
-            .map(|p| {
-                let size = (
+        let zoom = theme::zoom(s);
+        let (size, grab) = pane.map_or((Mode::Full.size(), [24., 24.]), |p| {
+            (
+                (
                     (p.box_.width() * zoom).max(FULL_MIN.0),
                     (p.height(s.island_dock.space.get()) * zoom).max(FULL_MIN.1),
-                );
-                let grab = [start[0] - p.box_.left * zoom, start[1] - p.box_.top * zoom];
-                (size, grab)
-            })
-            .unwrap_or((Mode::Full.size(), [24., 24.]));
+                ),
+                [start[0] - p.box_.left * zoom, start[1] - p.box_.top * zoom],
+            )
+        });
         let frame = Frame {
             position: grabbed_origin(point, grab, scale),
             size: (
@@ -574,37 +579,33 @@ impl Preview {
             scale: f64::from(scale),
         };
         let desktop = desktop_point(point, scale);
-        let window = WidgetWindow {
-            handle: None,
-            frame: Some(frame),
-            tear: Some((grab, desktop)),
-            ..Default::default()
-        };
         Self {
-            window,
+            window: WidgetWindow {
+                handle: None,
+                frame: Some(frame),
+                tear: Some((grab, desktop)),
+                ..Default::default()
+            },
             grab,
             point: desktop,
         }
     }
 
     pub(super) fn reaches_edge(&self, [x, y]: [f32; 2], [width, height]: [f32; 2]) -> bool {
-        let left = x - self.grab[0];
-        let top = y - self.grab[1];
+        let (l, t) = (x - self.grab[0], y - self.grab[1]);
         let (w, h) = self
             .window
             .placement()
             .map_or_else(|| Mode::Full.size(), |p| p.logical_content_size());
-        left <= 0. || top <= 0. || left + w >= width || top + h >= height
+        l <= 0. || t <= 0. || l + w >= width || t + h >= height
     }
 
     pub(super) fn show(&mut self, s: &State, id: &str, tx: &mut Tx) {
         self.window.handle = Some(create(s, id, &self.window, true, tx));
     }
-
     pub(super) fn follows(&self, key: &str) -> bool {
         self.window.handle.as_ref().is_some_and(|w| w.key() == key)
     }
-
     pub(super) fn live(&self) -> bool {
         self.window.handle.as_ref().is_some_and(|w| !w.is_closed())
     }
@@ -612,62 +613,56 @@ impl Preview {
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
         self.point = desktop_point(point, scale);
         self.window.tear = Some((self.grab, self.point));
-        let position = grabbed_origin(point, self.grab, scale);
-        if let Some(frame) = &mut self.window.frame
-            && frame.position != position
+        let pos = grabbed_origin(point, self.grab, scale);
+        if let Some(f) = &mut self.window.frame
+            && f.position != pos
         {
-            frame.position = position;
+            f.position = pos;
             if let Some(w) = &self.window.handle {
-                let (x, y) = desktop_point(position, scale);
+                let (x, y) = desktop_point(pos, scale);
                 move_window(w, x, y);
             }
         }
     }
 }
 
-fn grabbed_origin(point: (i32, i32), grab: [f32; 2], scale: f32) -> (i32, i32) {
+fn grabbed_origin(pt: (i32, i32), grab: [f32; 2], scale: f32) -> (i32, i32) {
     (
-        point.0.saturating_sub((grab[0] * scale).round() as i32),
-        point.1.saturating_sub((grab[1] * scale).round() as i32),
+        pt.0.saturating_sub((grab[0] * scale).round() as i32),
+        pt.1.saturating_sub((grab[1] * scale).round() as i32),
     )
 }
 
 fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
     let live = Live::for_pane(s, id);
-    let Some(entry) = s.island_dock.windows.get_mut(id) else {
+    let Some(e) = s.island_dock.windows.get_mut(id) else {
         return;
     };
-    entry.live = live;
-    let Some(entry) = s.island_dock.windows.get(id) else {
-        return;
-    };
-    let next = create(s, id, entry, false, tx);
-    if let Some(entry) = s.island_dock.windows.get_mut(id)
-        && let Some(previous) = entry.handle.replace(next)
-        && !previous.is_closed()
+    e.live = live;
+    let next = create(s, id, &s.island_dock.windows[id], false, tx);
+    if let Some(e) = s.island_dock.windows.get_mut(id)
+        && let Some(prev) = e.handle.replace(next)
+        && !prev.is_closed()
     {
-        // The retired window's close callback cannot dock its replacement.
-        previous.close();
+        prev.close();
     }
 }
 
 fn window_options(mode: Mode, preview: bool) -> rune::WindowOptions {
-    let options = popout::frameless()
+    let base = popout::frameless()
         .click_through(preview)
         .always_on_top(preview);
     if mode == Mode::Full {
-        options.min_size(FULL_MIN)
+        base.min_size(FULL_MIN)
     } else {
-        options
-            // Clip AppKit's material layer as well as Rune's transparent content.
-            .macos(|m| {
-                m.corner_radius(ISLAND / 2.0)
-                    .corner_curve_circular()
-                    .shadow(false)
-            })
-            .resizable(false)
-            .min_size(mode.size())
-            .max_size(mode.size())
+        base.macos(|m| {
+            m.corner_radius(ISLAND / 2.0)
+                .corner_curve_circular()
+                .shadow(false)
+        })
+        .resizable(false)
+        .min_size(mode.size())
+        .max_size(mode.size())
     }
 }
 
@@ -679,22 +674,32 @@ fn create(
     tx: &mut Tx,
 ) -> rune::WindowHandle {
     let title = pane_bookmark(s, id)
-        .map(|item| item.name)
-        .filter(|name| !name.contains('@'))
+        .map(|i| i.name)
+        .filter(|n| !n.contains('@'))
         .unwrap_or_else(|| tr("挂件"));
-    // Never reuse an old window key, even if the next workbench has a pane with the same ID.
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let key = format!("widget-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    // The first layout must match the restored full window. Compact forms have
-    // fixed logical sizes, independent of rounding to physical pixels.
     let placement = entry.placement();
-    let size = placement.as_ref().filter(|_| !entry.compact()).map_or_else(
-        || entry.display_mode().size(),
-        WindowPlacement::logical_content_size,
-    );
+    let mode = entry.display_mode();
+    let size = placement
+        .as_ref()
+        .filter(|_| !entry.compact())
+        .map_or_else(|| mode.size(), WindowPlacement::logical_content_size);
     let parked = entry.mode == Mode::Icon && entry.side.is_some();
-    let options = window_options(entry.display_mode(), preview).always_on_top(preview || parked);
-    let render = if preview { preview_view } else { view };
+    let options = window_options(mode, preview).always_on_top(preview || parked);
+    let render = if preview {
+        |s: &State, cx: &mut rune::Cx<State>| {
+            view(s, cx).on_mount(|s: &mut State, tx| {
+                if let Some(id) = current(s, tx.window_key()).cloned() {
+                    activate(s, &id, tx);
+                } else {
+                    tx.live_only();
+                }
+            })
+        }
+    } else {
+        view
+    };
     let mut spec = popout::shared_window(key, title, size, render)
         .on_placement(placed)
         .on_close_request(popout::close_widget)
@@ -733,29 +738,26 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     if mode != Mode::Full {
         snap::revalidate_compact(s, id);
     }
-    let Some(entry) = s.island_dock.windows.get_mut(id) else {
+    let Some(e) = s.island_dock.windows.get_mut(id) else {
         return;
     };
-    if entry.mode == mode {
+    if e.mode == mode {
         return;
     }
     if mode == Mode::Island {
-        entry.side = None;
+        e.side = None;
     }
     if mode == Mode::Full
-        && let Some(parked) = entry.compact.and_then(Frame::validated)
+        && let Some(parked) = e.compact.and_then(Frame::validated)
     {
-        entry.frame = Some(Frame::from(entry.anchored(parked, mode)));
+        e.frame = Some(Frame::from(e.anchored(parked, mode)));
     }
-    // Install the new content and native bounds together. Resizing a transparent shared
-    // surface in place can leave the old viewport drawn and hit-tested until the next focus.
-    entry.mode = mode;
-    entry.icon_press = None;
+    (e.mode, e.icon_press) = (mode, None);
     if mode == Mode::Full && id == USAGE {
-        crate::view::panels::usage::open_widget(s);
+        panels::usage::open_widget(s);
     }
     spawn(s, id, tx);
-    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    s.island_dock.bump_layouts();
 }
 
 pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
@@ -766,7 +768,7 @@ pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
-        super::super::panels::close(s);
+        panels::close(s);
         let next = if s
             .island_dock
             .windows
@@ -783,16 +785,16 @@ pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn shrink(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
-        let window = s.island_dock.windows.get_mut(&id).unwrap();
-        if let Some((until, [x, y])) = window.icon_press.take()
+        let w = s.island_dock.windows.get_mut(&id).unwrap();
+        if let Some((until, [x, y])) = w.icon_press.take()
             && Instant::now() <= until
             && let Some(p) = tx.press_point()
         {
-            let width = window
+            let width = w
                 .handle
                 .as_ref()
-                .and_then(|handle| handle.placement())
-                .or_else(|| window.placement())
+                .and_then(|h| h.placement())
+                .or_else(|| w.placement())
                 .map_or(Mode::Full.size().0, |p| p.logical_content_size().0);
             if (width - p.window_x - x).hypot(p.window_y - y) < 10. {
                 return;
@@ -814,44 +816,38 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
     if !p.minimized
         && !p.maximized
         && !p.full_screen
-        && let Some(entry) = s.island_dock.windows.values_mut().find(|entry| {
-            entry
-                .handle
+        && let Some(e) = s.island_dock.windows.values_mut().find(|e| {
+            e.handle
                 .as_ref()
                 .is_some_and(|h| Some(h.key()) == tx.window_key())
         })
     {
         let frame = Frame::from(p);
-        if entry.compact() {
+        if e.compact() {
             if frame.validated().is_none() {
                 return false;
             }
-            // A monitor change may resize a fixed logical window. Ordinary moves keep its region.
             #[cfg(windows)]
-            if entry.compact.is_none_or(|old| old.size != frame.size)
-                && let Some(handle) = &entry.handle
+            if e.compact.is_none_or(|o| o.size != frame.size)
+                && let Some(h) = &e.handle
             {
-                crate::desktop::windows_chrome::round_widget(handle);
+                crate::desktop::windows_chrome::round_widget(h);
             }
-            // Dragging a parked icon is provisional until release.
-            if entry.side.is_none() {
-                entry.compact = Some(frame);
+            if e.side.is_none() {
+                e.compact = Some(frame);
             }
         } else {
             if frame.placement().is_none() {
                 return false;
             }
-            // A manual move of the full window supersedes the previous parking spot.
-            if entry.side.is_none()
-                && entry
-                    .frame
-                    .is_some_and(|old| old.position != frame.position || old.scale != frame.scale)
+            if e.side.is_none()
+                && e.frame
+                    .is_some_and(|o| o.position != frame.position || o.scale != frame.scale)
             {
-                entry.compact = None;
+                e.compact = None;
             }
-            entry.frame = Some(frame);
+            e.frame = Some(frame);
         }
-        // Keep motion off the preference writer. Explicit quit still saves the latest frame.
         let delay = Duration::from_millis(350);
         s.island_dock.placement_due = Some(Instant::now() + delay);
         tx.wake_after(delay);
@@ -865,9 +861,8 @@ pub(super) fn dock(s: &mut State, id: &str) {
     }
     remove(s, id);
     if allowed(s, id) {
-        // Taking one widget back is not asking for everything else that was hidden.
         if s.island_dock.collapsed && !narrow(s) {
-            s.island_dock.layout.retain(|open| open == id);
+            s.island_dock.layout.retain(|o| o == id);
         }
         if !narrow(s) || id != USAGE {
             reveal(s, id);
@@ -878,31 +873,48 @@ pub(super) fn dock(s: &mut State, id: &str) {
     }
 }
 
-// macOS expresses both endpoints in the pixels of their respective displays.
-// Compare in desktop points there. Windows and X11 share a physical pixel grid.
+fn unit(scale: f64) -> f32 {
+    if cfg!(target_os = "macos") {
+        1.0
+    } else {
+        scale as f32
+    }
+}
+fn px_i32(len: f32, scale: f64) -> i32 {
+    (f64::from(len) * scale).round() as i32
+}
+fn px_u32(len: f32, scale: f64) -> u32 {
+    (f64::from(len) * scale).round() as u32
+}
+
 pub(super) fn desktop_point((x, y): (i32, i32), scale: f32) -> (f32, f32) {
-    let unit = if cfg!(target_os = "macos") {
+    let div = if cfg!(target_os = "macos") {
         scale
     } else {
         1.0
     };
-    (x as f32 / unit, y as f32 / unit)
+    (x as f32 / div, y as f32 / div)
 }
 
-fn inside(p: WindowPlacement, point: (f32, f32)) -> bool {
-    let (x, y) = desktop_point(p.content_position, p.scale as f32);
-    let (w, h) = desktop_point(
-        (p.content_size.0 as i32, p.content_size.1 as i32),
-        p.scale as f32,
+fn desktop_rect(pos: (i32, i32), size: (u32, u32), scale: f64) -> [f32; 4] {
+    let ((x, y), (w, h)) = (
+        desktop_point(pos, scale as f32),
+        desktop_point((size.0 as i32, size.1 as i32), scale as f32),
     );
-    (x..x + w).contains(&point.0) && (y..y + h).contains(&point.1)
+    [x, y, w, h]
 }
 
-// Overlap is ordinary window placement. Dock for an explicit Shift-drag or a drop on the rail.
+fn inside(p: WindowPlacement, pt: (f32, f32)) -> bool {
+    gesture::contains_open(
+        desktop_rect(p.content_position, p.content_size, p.scale),
+        [pt.0, pt.1],
+    )
+}
+
 pub(super) fn dock_requested(
     s: &State,
     shift: bool,
-    point: (f32, f32),
+    pt: (f32, f32),
     main: impl FnOnce() -> Option<WindowPlacement>,
 ) -> bool {
     if !shift && (narrow(s) || s.island_dock.collapsed || s.motion.anchor("island-shelf").is_none())
@@ -912,28 +924,23 @@ pub(super) fn dock_requested(
     let Some(p) = main() else {
         return false;
     };
-    shift && inside(p, point)
-        || relative_point(p, point, crate::theme::zoom(s))
-            .is_some_and(|wb| glance::over_rail(s, wb))
+    (shift && inside(p, pt))
+        || relative_point(p, pt, theme::zoom(s)).is_some_and(|wb| glance::over_rail(s, wb))
 }
 
-fn relative_point(p: WindowPlacement, point: (f32, f32), zoom: f32) -> Option<[f32; 2]> {
-    if !inside(p, point) {
+fn relative_point(p: WindowPlacement, pt: (f32, f32), zoom: f32) -> Option<[f32; 2]> {
+    if !inside(p, pt) {
         return None;
     }
-    let (left, top) = desktop_point(p.content_position, p.scale as f32);
-    let unit = if cfg!(target_os = "macos") {
-        zoom
-    } else {
-        p.scale as f32 * zoom
-    };
-    Some([(point.0 - left) / unit, (point.1 - top) / unit])
+    let ((l, t), div) = (
+        desktop_point(p.content_position, p.scale as f32),
+        unit(p.scale) * zoom,
+    );
+    Some([(pt.0 - l) / div, (pt.1 - t) / div])
 }
 
-/// A record leaving a separate window must land in the actual workbench, not at
-/// the same local coordinates on the display underneath the source card.
 pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]> {
-    let Some(key) = tx.window_key().filter(|key| *key != "main") else {
+    let Some(key) = tx.window_key().filter(|k| *k != "main") else {
         return Some(super::super::chat_drop::pointer(s, drag));
     };
     let source = s
@@ -941,15 +948,14 @@ pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]
         .window(key)
         .or_else(|| s.island_dock.by_key(key))?;
     let screen = drag.screen_point()?;
-    let point = desktop_point(screen, tx.scale());
-    if inside(source.placement()?, point) {
+    let pt = desktop_point(screen, tx.scale());
+    if inside(source.placement()?, pt) {
         return None;
     }
     let main = crate::desktop::main_window()?;
     let frame = main.placement()?;
     #[cfg(any(target_os = "macos", windows))]
     let exposed = |local| crate::desktop::receives_drop(&main, local, screen);
-    // Without a native z-order query, reject ambiguous points inside a sibling.
     #[cfg(not(any(target_os = "macos", windows)))]
     let exposed = |_| {
         !s.island_dock
@@ -962,19 +968,19 @@ pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]
                     && !w.is_closed()
                     && !w.is_concealed()
                     && w.is_minimized() != Some(true)
-                    && w.placement().is_some_and(|p| inside(p, point))
+                    && w.placement().is_some_and(|p| inside(p, pt))
             })
     };
-    drop_point(frame, point, crate::theme::zoom(s), exposed)
+    drop_point(frame, pt, theme::zoom(s), exposed)
 }
 
 fn drop_point(
     frame: WindowPlacement,
-    point: (f32, f32),
+    pt: (f32, f32),
     zoom: f32,
     exposed: impl FnOnce([f32; 2]) -> bool,
 ) -> Option<[f32; 2]> {
-    let local = relative_point(frame, point, 1.)?;
+    let local = relative_point(frame, pt, 1.)?;
     exposed(local).then(|| local.map(|v| v / zoom))
 }
 
@@ -985,7 +991,6 @@ fn move_window(w: &rune::WindowHandle, x: f32, y: f32) {
     w.set_position((x as i32, y as i32));
 }
 
-/// Moving a detached widget is independent of the windows under it.
 pub(super) fn drag_header(header: El, id: &str) -> El {
     movable(
         header.on_double_press(|s: &mut State, tx: &mut Tx| {
@@ -1009,7 +1014,7 @@ fn movable(header: El, id: &str) -> El {
                 .island_dock
                 .windows
                 .get(&id)
-                .and_then(|entry| entry.handle.as_ref())
+                .and_then(|e| e.handle.as_ref())
                 .filter(|w| Some(w.key()) == tx.window_key())
                 .cloned()
             else {
@@ -1025,13 +1030,13 @@ fn movable(header: El, id: &str) -> El {
                 }
                 return;
             }
-            let Some(point) = drag.screen_point() else {
+            let Some(pt) = drag.screen_point() else {
                 if drag.phase == Phase::Down {
                     tx.drag_window();
                 }
                 return;
             };
-            let (x, y) = desktop_point(point, tx.scale());
+            let (x, y) = desktop_point(pt, tx.scale());
             if drag.phase == Phase::Down {
                 if let Some(p) = edge_placement(s, &id) {
                     let (ox, oy) = desktop_point(p.position, p.scale as f32);
@@ -1045,12 +1050,7 @@ fn movable(header: El, id: &str) -> El {
                 return;
             }
             let (dx, dy) = (x - px, y - py);
-            let unit = if cfg!(target_os = "macos") {
-                1.
-            } else {
-                tx.scale()
-            };
-            if drag.data == 1.0 && dx.hypot(dy) < gesture::SLOP * unit {
+            if drag.data == 1.0 && dx.hypot(dy) < gesture::SLOP * unit(f64::from(tx.scale())) {
                 return;
             }
             if drag.data != 2.0 {
@@ -1078,16 +1078,6 @@ fn movable(header: El, id: &str) -> El {
         })
 }
 
-fn preview_view(s: &State, cx: &mut rune::Cx<State>) -> El {
-    view(s, cx).on_mount(|s: &mut State, tx| {
-        if let Some(id) = current(s, tx.window_key()).cloned() {
-            activate(s, &id, tx);
-        } else {
-            tx.live_only();
-        }
-    })
-}
-
 fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let Some(id) = current(s, cx.window_key())
         .or_else(|| gesture::preview_id(s, cx.window_key()))
@@ -1095,31 +1085,41 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
-    crate::theme::observe(s, cx);
-    if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
-        let k = crate::theme::with_system_unscaled(s, cx.system_dark());
-        return compact_view(s, &k, id, entry.display_mode());
+    theme::observe(s, cx);
+    if let Some(e) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
+        return compact_view(
+            s,
+            &theme::with_system_unscaled(s, cx.system_dark()),
+            id,
+            e.display_mode(),
+        );
     }
-    let k = crate::theme::with_system(s, cx.system_dark());
+    let k = theme::with_system(s, cx.system_dark());
     super::super::lens::begin(s, cx.window_key());
-    let window = col()
-        .key("widget-window")
-        .w_full()
-        .h_full()
-        .hover_group()
-        .clip_rounded(crate::theme::corner(s, 5))
-        .fill(k.c.page);
-    let window = super::super::sidebar::guard_decisions(s, cx, window);
-    let (width, height) = cx.window_size();
-    let zoom = crate::theme::zoom(s);
-    let size = [width / zoom, height / zoom];
+    let window = sidebar::guard_decisions(
+        s,
+        cx,
+        col()
+            .key("widget-window")
+            .w_full()
+            .h_full()
+            .hover_group()
+            .clip_rounded(theme::corner(s, 5))
+            .fill(k.c.page),
+    );
+    let ((w, h), zoom) = (cx.window_size(), theme::zoom(s));
+    let size = [w / zoom, h / zoom];
     crate::art::sharpness(s, cx.env().scale * zoom);
-    let canvas = col()
-        .absolute(0., 0.)
-        .size(size[0], size[1])
-        .origin(0., 0.)
-        .scale(zoom);
-    let mut canvas = crate::theme::desktop_canvas(canvas, s, &k, size);
+    let mut canvas = theme::desktop_canvas(
+        col()
+            .absolute(0., 0.)
+            .size(size[0], size[1])
+            .origin(0., 0.)
+            .scale(zoom),
+        s,
+        &k,
+        size,
+    );
     if matches!(id.as_str(), BOT | COLLAB) {
         s.characters.begin_view();
     }
@@ -1138,44 +1138,36 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         }
     } else {
         canvas = canvas
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.)
-                    .min_h(0.)
-                    .child(crate::theme::surface(
-                        widget_pane(s, &k, id, size),
-                        s,
-                        &k,
-                        64,
-                    )),
-            )
+            .child(col().w_full().grow(1.).min_h(0.).child(theme::surface(
+                widget_pane(s, &k, id, size),
+                s,
+                &k,
+                64,
+            )))
             .children(super::super::widget::overlays_for(s, &k, Some(id)));
     }
-    if cx
-        .window_key()
-        .is_some_and(|key| s.carry_window.as_deref() == Some(key))
-    {
-        let chip_w = size[0].min(220.);
+    let wk = cx.window_key();
+    if wk.is_some_and(|k| s.carry_window.as_deref() == Some(k)) {
+        let cw = size[0].min(220.);
         canvas = canvas
             .children(
-                super::super::widget::carried(s, &k, chip_w)
+                super::super::widget::carried(s, &k, cw)
                     .into_iter()
                     .flatten(),
             )
             .children(
                 (id != BOT || s.bot_carried.is_none())
-                    .then(|| super::super::mail::drag_chip(s, &k, chip_w))
+                    .then(|| super::super::mail::drag_chip(s, &k, cw))
                     .flatten()
                     .into_iter()
                     .flatten(),
             )
             .children(glance::drag_chip(s, &k));
     }
-    if popout::blocks_widget(s, cx.window_key()) {
+    if popout::blocks_widget(s, wk) {
         return window.child(canvas.inert());
     }
-    if popout::owns_menu(s, cx.window_key()) {
+    if popout::owns_menu(s, wk) {
         canvas = canvas.children(super::super::menu_layer(
             s,
             &k,
@@ -1186,29 +1178,25 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             false,
         ));
     }
-    canvas = canvas.children(popout::widget_questions(
-        s,
-        &k,
-        cx.window_key(),
-        size,
-        cx.is_reduced_motion(),
-    ));
-    canvas = canvas.children(popout::retry_layer(s, &k, cx.window_key()));
-    canvas = canvas.children(super::super::lens::glass(s, &k, [0., 0.], zoom));
-    canvas = canvas.children(super::super::context_menu::text_layer(
-        s,
-        &k,
-        size,
-        zoom,
-        [0., 0.],
-        cx.window_key(),
-    ));
-    canvas = canvas.children(super::super::icon_key::name_layer(
-        s,
-        &k,
-        size,
-        cx.window_key(),
-    ));
+    canvas = canvas
+        .children(popout::widget_questions(
+            s,
+            &k,
+            wk,
+            size,
+            cx.is_reduced_motion(),
+        ))
+        .children(popout::retry_layer(s, &k, wk))
+        .children(super::super::lens::glass(s, &k, [0., 0.], zoom))
+        .children(super::super::context_menu::text_layer(
+            s,
+            &k,
+            size,
+            zoom,
+            [0., 0.],
+            wk,
+        ))
+        .children(super::super::icon_key::name_layer(s, &k, size, wk));
     popout::resizable(window.child(canvas))
 }
 
@@ -1217,28 +1205,22 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         return el();
     };
     let folded = mode == Mode::Icon;
-    // Distinguish unnamed accounts, but keep a mailbox's chosen display name.
     let name = if item.mail && (item.name == tr("邮箱") || item.name == tr("邮件")) {
         s.mail
             .boxes
             .get(id)
-            .and_then(|mail| mail.status.as_ref()?.address.as_deref())
-            .filter(|address| !address.is_empty())
+            .and_then(|m| m.status.as_ref()?.address.as_deref())
+            .filter(|a| !a.is_empty())
             .unwrap_or(&item.name)
     } else {
         &item.name
     };
-    let meeting = item
-        .connector
-        .filter(|kind| !folded && matches!(*kind, "calendar" | "team-calendar"))
-        .and_then(|kind| announced_meeting(s, kind, chrono::Utc::now()))
-        .map(meeting_line);
     let title = if id == USAGE && !folded {
-        super::super::panels::usage::widget_rows(s)
+        panels::usage::widget_rows(s)
             .into_iter()
             .next()
             .map(|(head, detail, end)| {
-                let short = head.split("\u{2003}").next().unwrap_or(&head);
+                let short = head.split('\u{2003}').next().unwrap_or(&head);
                 if !end.is_empty() {
                     format!("{short}\u{2003}{end}")
                 } else if !detail.is_empty() {
@@ -1249,16 +1231,19 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             })
             .unwrap_or_else(|| name.to_owned())
     } else {
-        meeting.unwrap_or_else(|| name.to_owned())
+        item.connector
+            .filter(|k| !folded && matches!(*k, "calendar" | "team-calendar"))
+            .and_then(|k| announced_meeting(s, k, chrono::Utc::now()))
+            .map(meeting_line)
+            .unwrap_or_else(|| name.to_owned())
     };
-    let mut label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
+    let mut label = t("打开挂件 {0}", &[name]);
     if title != name {
         label = format!("{label}, {}", title.replace('\u{2003}', ", "));
     }
-    // The bookmarks in a stack are icons of their own here. The pill has the name beside its icon.
-    let bookmarks: Vec<_> = glance::sort_groups(s).into_iter().flatten().collect();
-    let mut initials = bookmark_initials(&bookmarks);
-    let initial = initials.remove(id).filter(|_| folded);
+    let initial = folded
+        .then(|| bookmark_initials(&glance::all(s)).remove(id))
+        .flatten();
     let (mark, cue) = desktop_mark(s, k, &item, 22.0, initial);
     let face = row()
         .key("widget-face")
@@ -1266,7 +1251,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .label(label.clone())
         .focusable(true)
         .hover_group()
-        .hover(crate::theme::hover_fill(k))
+        .hover(theme::hover_fill(k))
         .press(k.c.pressed)
         .radius(ISLAND / 2.0)
         .center_y()
@@ -1277,7 +1262,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             el().size(ISLAND, ISLAND)
                 .center()
                 .child(mark)
-                .children(cue.map(|cue| cue.absolute(ISLAND / 2.0, ISLAND / 2.0))),
+                .children(cue.map(|c| c.absolute(ISLAND / 2.0, ISLAND / 2.0))),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(id) = current(s, tx.window_key()).cloned()
@@ -1292,13 +1277,10 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 }
             }
         })
-        .on_secondary_press(|s: &mut State, _, tx: &mut Tx| {
-            dock_current(s, tx);
-        });
+        .on_secondary_press(|s: &mut State, _, tx: &mut Tx| dock_current(s, tx));
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let face = if id == USAGE {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let face = super::usage_scroll(face);
-        face
+        super::usage_scroll(face)
     } else {
         face
     };
@@ -1307,59 +1289,38 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     } else if folded {
         face.help(label)
     } else {
-        // The pill has the name in it, and a tooltip drawn inside the window would hide the count.
         face
     };
-    let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
+    let face = theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
-        let notice = if id == BOT {
-            super::super::sidebar::news_dot(s, k)
-        } else if id == COLLAB {
-            super::super::sidebar::collaboration_dot(s, k)
-        } else if item.mail {
-            let unread = mail_unread_count(s, id);
-            (unread > 0).then(|| {
-                super::super::badge::dot(
-                    genmubot_client_core::i18n::t("{0} 封未读邮件", &[&unread.to_string()]),
-                    k,
-                )
-            })
-        } else {
-            shelf_badge(s, id, k, true)
-        };
-        // A single painted disc. Native glass adds a bright rim at this size.
+        let notice = shelf_badge(s, id, k, BadgeStyle::Dot);
         return row()
             .key("widget-icon")
             .size(ISLAND, ISLAND)
             .radius(ISLAND / 2.0)
-            .fill(crate::theme::sheet(s, k))
+            .fill(theme::sheet(s, k))
             .child(movable(
-                face.children(
-                    notice.map(|dot| dot.key("widget-notice").absolute(ISLAND - 13.0, 6.0)),
-                ),
+                face.children(notice.map(|d| d.key("widget-notice").absolute(ISLAND - 13.0, 6.0))),
                 id,
             ));
     }
-    // The name comes last. The two buttons cover the end of the pill while the pointer is on it.
     let face = face
         .w_full()
         .children(
             item.connector
-                .and_then(|kind| super::super::connector_widget::team_icon(kind, k))
-                .map(|icon| icon.mr(6.0)),
+                .and_then(|kind| connector_widget::team_icon(kind, k))
+                .map(|i| i.mr(6.0)),
         )
-        .children(shelf_badge(s, id, k, true).map(|badge| badge.mr(6.0)))
+        .children(shelf_badge(s, id, k, BadgeStyle::Island).map(|b| b.mr(6.0)))
         .child(
-            text(title.clone())
+            grow_text(title.clone(), font(k, 14.0, 600.0), k.c.text_base)
                 .key("widget-name")
-                .font(font(k, 14.0, 600.0))
-                .color(k.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
                 .help_when_truncated(title),
         )
         .pr(12.0);
+    let act = |key, lbl, ic, f: fn(&mut State, &mut Tx)| {
+        super::super::icon_key::round_icon_key_tx(key, tr(lbl), ic, 28.0, k, Default::default(), f)
+    };
     let actions = row()
         .key("widget-island-actions")
         .pin(None, Some(8.0), Some(8.0), None)
@@ -1367,35 +1328,27 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .center_y()
         .pl(6.0)
         .radius(ISLAND / 2.0)
-        .fill(crate::theme::sheet(s, k))
+        .fill(theme::sheet(s, k))
         .group_opacity(0.0, 1.0)
         .group_focus_within("widget-island-pill")
-        .child(super::super::icon_key::round_icon_key_tx(
+        .child(act(
             "widget-compact-dock",
-            tr("放回侧边栏"),
+            "放回侧边栏",
             &icons::LOG_OUT,
-            28.0,
-            k,
-            Default::default(),
             dock_current,
         ))
-        .child(super::super::icon_key::round_icon_key_tx(
-            "widget-shrink",
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            28.0,
-            k,
-            Default::default(),
-            shrink,
-        ));
-    let line = row()
-        .key("widget-island-pill")
-        .hover_group()
-        .center_y()
-        .size(mode.size().0, ISLAND)
-        .child(movable(face, id))
-        .child(actions);
-    island_surface(line, s, k)
+        .child(act("widget-shrink", "最小化", &icons::MINIMIZE2, shrink));
+    island_surface(
+        row()
+            .key("widget-island-pill")
+            .hover_group()
+            .center_y()
+            .size(mode.size().0, ISLAND)
+            .child(movable(face, id))
+            .child(actions),
+        s,
+        k,
+    )
 }
 
 #[cfg(test)]

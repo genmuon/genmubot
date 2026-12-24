@@ -33,20 +33,15 @@ pub(crate) struct Block {
     was: Option<(Kind, String, Vec<MarkRange>)>,
 }
 
-/// The inline marks a block keeps; Markdown has no underline.
-fn marks() -> [Mark; 5] {
-    [
-        Mark::Bold,
-        Mark::Italic,
-        Mark::Strike,
-        Mark::Code,
-        Mark::Link(String::new()),
-    ]
-}
-
 pub(crate) fn field(text: String, marks: Vec<MarkRange>) -> TextEdit {
     TextEdit::from_parts(text, marks, Vec::new())
-        .allow_marks(self::marks())
+        .allow_marks([
+            Mark::Bold,
+            Mark::Italic,
+            Mark::Strike,
+            Mark::Code,
+            Mark::Link(String::new()),
+        ])
         .allow_blocks([])
 }
 
@@ -119,39 +114,37 @@ impl Block {
         }
     }
 
-    /// The block as Markdown: as it came while it says what it did.
     fn markdown(&self) -> String {
-        let same = |(kind, text, marks): &(Kind, String, Vec<MarkRange>)| {
-            *kind == self.kind && *text == self.edit.text && marks.as_slice() == self.edit.marks()
+        let same = |(k, t, m): &(Kind, String, Vec<MarkRange>)| {
+            *k == self.kind && *t == self.edit.text && m.as_slice() == self.edit.marks()
         };
         if self.kind == Kind::Fixed || self.was.as_ref().is_some_and(same) {
-            return self.raw.clone();
+            self.raw.clone()
+        } else {
+            format!(
+                "{}{}{}{}",
+                self.indent,
+                self.marker,
+                words(&self.edit),
+                self.suffix
+            )
         }
-        format!(
-            "{}{}{}{}",
-            self.indent,
-            self.marker,
-            words(&self.edit),
-            self.suffix
-        )
     }
 
-    /// How many tabs (or four spaces) in, for a list's depth.
     pub(crate) fn depth(&self) -> usize {
-        let tabs = self.indent.matches('\t').count();
-        tabs + self.indent.matches(' ').count() / 4
+        self.indent.matches('\t').count() + self.indent.matches(' ').count() / 4
     }
 
-    /// Flips a Markdown todo checkbox (`- [ ] ` <-> `- [x] `), preserving indent and suffix.
     pub(crate) fn toggle_todo(&mut self) -> bool {
         if self.kind != Kind::Bullet || !self.marker.contains('[') {
             return false;
         }
         self.marker = if self.marker == "- [ ] " {
-            "- [x] ".to_owned()
+            "- [x] "
         } else {
-            "- [ ] ".to_owned()
-        };
+            "- [ ] "
+        }
+        .to_owned();
         self.was = None;
         true
     }
@@ -159,48 +152,46 @@ impl Block {
 
 pub(crate) fn parse(content: &str) -> Vec<Block> {
     let lines: Vec<&str> = content.split('\n').collect();
-    let mut blocks = Vec::new();
-    let mut at = 0;
+    let (mut blocks, mut at) = (Vec::new(), 0);
     while at < lines.len() {
-        match fixed(&lines[at..]) {
-            0 => {
-                blocks.push(Block::line(lines[at]));
-                at += 1;
-            }
-            n => {
-                blocks.push(Block::fixed(lines[at..at + n].join("\n")));
-                at += n;
-            }
-        }
+        let n = fixed(&lines[at..]);
+        blocks.push(if n == 0 {
+            Block::line(lines[at])
+        } else {
+            Block::fixed(lines[at..at + n].join("\n"))
+        });
+        at += n.max(1);
     }
     blocks
 }
 
 pub(crate) fn markdown(blocks: &[Block]) -> String {
-    let lines: Vec<String> = blocks.iter().map(Block::markdown).collect();
-    lines.join("\n")
+    blocks
+        .iter()
+        .map(Block::markdown)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// How many of these lines are one block that is shown, not edited; 0 for a line to edit.
 fn fixed(lines: &[&str]) -> usize {
-    let line = lines[0].trim_start_matches(['\t', ' ']);
-    fn within<'a>(line: &&'a str) -> &'a str {
-        line.trim_start_matches(['\t', ' '])
+    fn trim(s: &str) -> &str {
+        s.trim_start_matches(['\t', ' '])
     }
+    let line = trim(lines[0]);
     if line.is_empty() || matches!(line.trim_end(), "---" | "***" | "___") || line.starts_with("$$")
     {
         return 1;
     }
     if let Some(fence) = crate::view::markdown::fence_opens(line) {
-        let close = lines[1..]
+        return lines[1..]
             .iter()
-            .position(|l| crate::view::markdown::fence_closes(within(l), fence));
-        return close.map_or(lines.len(), |i| i + 2);
+            .position(|l| crate::view::markdown::fence_closes(trim(l), fence))
+            .map_or(lines.len(), |i| i + 2);
     }
     if line.starts_with('|') {
         return lines
             .iter()
-            .take_while(|l| within(l).starts_with('|'))
+            .take_while(|l| trim(l).starts_with('|'))
             .count();
     }
     let Some(rest) = line.strip_prefix('<') else {
@@ -229,8 +220,6 @@ fn fixed(lines: &[&str]) -> usize {
     if INLINE.contains(&name.as_str()) || name.starts_with("mention-") {
         return 0;
     }
-    // Known limit: counts the tag's opens and closes line by line; a self-closing one of the same
-    // name inside its own kind would keep it open to the page's end.
     let (open, close) = (format!("<{name}"), format!("</{name}>"));
     let mut depth = 0i32;
     for (i, l) in lines.iter().enumerate() {
@@ -241,8 +230,9 @@ fn fixed(lines: &[&str]) -> usize {
                     .starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace())
             })
             .count() as i32;
-        let selfclosed = i == 0 && l.trim_end().ends_with("/>");
-        depth += opens - l.matches(&close).count() as i32 - i32::from(selfclosed);
+        depth += opens
+            - l.matches(&close).count() as i32
+            - i32::from(i == 0 && l.trim_end().ends_with("/>"));
         if depth <= 0 {
             return i + 1;
         }
@@ -358,53 +348,35 @@ fn label(raw: &str) -> String {
     }
 }
 
-/// Marks opened outside in: a link around bold around code.
-fn rank(mark: &Mark) -> u8 {
+fn mark_meta(mark: &Mark) -> (u8, &'static str) {
     match mark {
-        Mark::Link(_) => 0,
-        Mark::Bold => 1,
-        Mark::Italic => 2,
-        Mark::Strike => 3,
-        _ => 4,
+        Mark::Link(_) => (0, "["),
+        Mark::Bold => (1, "**"),
+        Mark::Italic => (2, "*"),
+        Mark::Strike => (3, "~~"),
+        Mark::Code => (4, "`"),
+        _ => (4, ""),
     }
 }
 
-fn opens(mark: &Mark) -> &'static str {
-    match mark {
-        Mark::Bold => "**",
-        Mark::Italic => "*",
-        Mark::Strike => "~~",
-        Mark::Code => "`",
-        Mark::Link(_) => "[",
-        _ => "",
-    }
-}
-
-fn closes(mark: &Mark) -> String {
-    match mark {
-        Mark::Link(url) => format!("]({url})"),
-        mark => opens(mark).to_owned(),
-    }
-}
-
-/// Text and marks as Markdown: marks nest, pills give back what they held, lines are `<br>`.
 pub(crate) fn words(edit: &TextEdit) -> String {
-    let text = &edit.text;
-    let marks = edit.marks();
-    let mut cuts: Vec<usize> = marks.iter().flat_map(|m| [m.start, m.end]).collect();
-    cuts.extend([0, text.len()]);
+    let (text, marks) = (&edit.text, edit.marks());
+    let mut cuts: Vec<usize> = marks
+        .iter()
+        .flat_map(|m| [m.start, m.end])
+        .chain([0, text.len()])
+        .collect();
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = String::new();
-    let mut open: Vec<&Mark> = Vec::new();
-    // Code is fenced by one backtick more than its longest run, spaced off one at its edge.
-    let mut fence = String::new();
-    let close = |out: &mut String, mark: &Mark, fence: &str| {
-        if *mark == Mark::Code {
-            out.push_str(fence);
-        } else {
-            out.push_str(&closes(mark));
+    let (mut out, mut open, mut fence) = (String::new(), Vec::<&Mark>::new(), String::new());
+    let close = |out: &mut String, mark: &Mark, fence: &str| match mark {
+        Mark::Code => out.push_str(fence),
+        Mark::Link(url) => {
+            out.push_str("](");
+            out.push_str(url);
+            out.push(')');
         }
+        m => out.push_str(mark_meta(m).1),
     };
     for pair in cuts.windows(2) {
         let (from, to) = (pair[0], pair[1]);
@@ -413,36 +385,35 @@ pub(crate) fn words(edit: &TextEdit) -> String {
             .filter(|m| m.start <= from && to <= m.end && !matches!(m.mark, Mark::Pill(_)))
             .map(|m| &m.mark)
             .collect();
-        here.sort_by_key(|m| rank(m));
-        // Known limit: closes down to the first mark that ends and opens again what goes on; a
-        // mark that starts or ends beside a space stays as written, which Markdown may not read.
+        here.sort_by_key(|m| mark_meta(m).0);
         if let Some(gone) = open.iter().position(|m| !here.contains(m)) {
             for mark in open.drain(gone..).rev() {
                 close(&mut out, mark, &fence);
             }
         }
         for mark in here {
-            if !open.contains(&mark) {
-                if *mark == Mark::Code {
-                    let span = marks
-                        .iter()
-                        .find(|m| m.mark == Mark::Code && m.start <= from && to <= m.end)
-                        .map_or("", |m| &text[m.start..m.end]);
-                    let run = span.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-                    let ticks = "`".repeat(run + 1);
-                    let pad = if span.starts_with('`') || span.ends_with('`') {
-                        " "
-                    } else {
-                        ""
-                    };
-                    out.push_str(&ticks);
-                    out.push_str(pad);
-                    fence = format!("{pad}{ticks}");
-                } else {
-                    out.push_str(opens(mark));
-                }
-                open.push(mark);
+            if open.contains(&mark) {
+                continue;
             }
+            if *mark == Mark::Code {
+                let span = marks
+                    .iter()
+                    .find(|m| m.mark == Mark::Code && m.start <= from && to <= m.end)
+                    .map_or("", |m| &text[m.start..m.end]);
+                let ticks =
+                    "`".repeat(span.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
+                let pad = if span.starts_with('`') || span.ends_with('`') {
+                    " "
+                } else {
+                    ""
+                };
+                out.push_str(&ticks);
+                out.push_str(pad);
+                fence = format!("{pad}{ticks}");
+            } else {
+                out.push_str(mark_meta(mark).1);
+            }
+            open.push(mark);
         }
         let pill = marks
             .iter()

@@ -3,14 +3,18 @@
 //! Each reads its route into `panel_cache`; a failed read is kept there as `{"error": …}` until
 //! the owner refreshes. A team's admin has each once more through the team Bots' connectors
 //! (Team connectors): kind `team-github` and so on, read under `/team/`, marked on its bookmark.
+use super::panels::small_action;
+use super::tabs::{choices, named};
 use super::*;
-use genmubot_client_core::i18n::t_server;
+use crate::theme::{self, radius};
+use genmubot_client_core::i18n::{t, t_server};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) mod calendar;
+mod card;
 pub(crate) mod notion;
 pub(crate) mod pull;
 
@@ -135,8 +139,10 @@ pub(crate) struct WidgetState {
     query: [rune::TextEdit; 2],
     searched: [Option<String>; 2],
     /// Live PR filter search box per scope (personal = 0, team = 1).
-    pr_query: [rune::TextEdit; 2],
+    pub(crate) pr_query: [rune::TextEdit; 2],
     pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
+    calendar_cards: [std::cell::RefCell<Option<PrCards>>; 2],
+    notion_cards: [std::cell::RefCell<Option<PrCards>>; 2],
     repo_names: [std::cell::RefCell<Option<RepoNames>>; 2],
     /// Live filter inside the GitHub repository picker menu.
     pub(super) repo_query: rune::TextEdit,
@@ -271,9 +277,10 @@ pub(crate) fn sync_dev_overview(s: &mut State, kind: &str) -> bool {
     if !s.developer || !s.ready || s.fixture || s.dev_overview[idx].loading {
         return false;
     }
+    let ttl = dev_overview_ttl(&s.dev_overview[idx]);
     if s.dev_overview[idx]
         .fetched_at
-        .is_some_and(|at| at.elapsed() < DEV_OVERVIEW_TTL)
+        .is_some_and(|at| at.elapsed() < ttl)
     {
         return false;
     }
@@ -597,7 +604,13 @@ pub(crate) fn trim_for_background(s: &mut State) {
             s.connector_widgets.repo_names[idx].take();
         }
     }
-    for cards in &mut s.connector_widgets.pr_cards {
+    let w = &mut s.connector_widgets;
+    for cards in w
+        .pr_cards
+        .iter_mut()
+        .chain(&mut w.calendar_cards)
+        .chain(&mut w.notion_cards)
+    {
         cards.get_mut().take_if(|c| !keep.contains(&c.path));
     }
 }
@@ -981,26 +994,43 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
     }
 }
 
-/// Reads shown connector widgets again over what they show, without a loading state in between.
-/// Each pane follows its own window's visibility. Returns how soon it wants to run again.
+const DEV_OVERVIEW_IDLE_TTL: Duration = Duration::from_secs(60);
+
+fn dev_overview_ttl(cache: &DevOverviewCache) -> Duration {
+    // Nothing read yet, or a failed read, is not an idle team: try again soon.
+    let active = cache.error.is_some()
+        || cache.data.as_ref().is_none_or(|d| {
+            d.list("bots")
+                .iter()
+                .any(|b| matches!(b["status"].as_str(), Some("running" | "waiting_approval")))
+        });
+    if active {
+        DEV_OVERVIEW_TTL
+    } else {
+        DEV_OVERVIEW_IDLE_TTL
+    }
+}
+
 pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duration> {
     let shown = shown_kinds(s, visible);
     if !visible && shown.is_empty() {
         s.connector_widgets.in_view = Default::default();
         return None;
     }
-    // Resolve the dock once across all six feeds.
     let mut next = KINDS
         .into_iter()
         .filter_map(|(kind, ..)| poll_one(s, kind, now, shown.contains(&kind), visible))
         .min();
     if s.developer {
-        for kind in shown.into_iter().filter(|kind| app(kind) == "github") {
-            let fetched = s.dev_overview[slot(kind)].fetched_at;
+        for kind in shown.into_iter().filter(|k| app(k) == "github") {
+            let (ttl, fetched) = {
+                let ov = &s.dev_overview[slot(kind)];
+                (dev_overview_ttl(ov), ov.fetched_at)
+            };
             let wait = match fetched {
-                Some(at) if at + DEV_OVERVIEW_TTL > now => (at + DEV_OVERVIEW_TTL) - now,
+                Some(at) if at + ttl > now => (at + ttl) - now,
                 _ if sync_dev_overview(s, kind) => Duration::ZERO,
-                _ => DEV_OVERVIEW_TTL,
+                _ => ttl,
             };
             next = Some(next.map_or(wait, |d| d.min(wait)));
         }
@@ -1015,14 +1045,13 @@ fn poll_one(
     pane_open: bool,
     main_visible: bool,
 ) -> Option<Duration> {
-    let app_i = app_index(kind);
-    let slot = slot(kind);
+    let (app_i, slot) = (app_index(kind), slot(kind));
     let card_open = match app_i {
         APP_GITHUB => s
             .connector_widgets
             .pull
             .as_ref()
-            .is_some_and(|card| card.kind == kind),
+            .is_some_and(|c| c.kind == kind),
         APP_CALENDAR => {
             s.panel.as_deref() == Some(calendar::CARD)
                 && s.connector_widgets.calendar_card.kind == kind
@@ -1032,25 +1061,20 @@ fn poll_one(
     let shown = main_visible && card_open || pane_open;
     let back = shown && !s.connector_widgets.in_view[app_i][slot];
     s.connector_widgets.in_view[app_i][slot] = shown;
-    if !shown {
-        return None;
-    }
-    let last_read = s.connector_widgets.read_at[app_i][slot]?;
+    let last_read = shown
+        .then(|| s.connector_widgets.read_at[app_i][slot])
+        .flatten()?;
     let (every, rollover_today) = match app_i {
         APP_GITHUB => (EVERY, None),
         APP_CALENDAR => {
             let today = chrono::Local::now().date_naive();
             let rollover = s.connector_widgets.calendar_date[slot]
-                .is_some_and(|prev| prev != today)
+                .is_some_and(|p| p != today)
                 .then_some(today);
             (CALENDAR_EVERY, rollover)
         }
-        _ => {
-            if s.connector_widgets.searched[slot].is_some() {
-                return None;
-            }
-            (NOTION_EVERY, None)
-        }
+        _ if s.connector_widgets.searched[slot].is_some() => return None,
+        _ => (NOTION_EVERY, None),
     };
     let due = if rollover_today.is_some() {
         now
@@ -1065,30 +1089,25 @@ fn poll_one(
         APP_CALENDAR => calendar_path(s, kind),
         _ => notion_path(s, kind),
     };
-    if s.ready && s.connector_widgets.reading.insert(path.clone()) {
-        s.connector_widgets.read_at[app_i][slot] = Some(now);
-        if let Some(today) = rollover_today {
-            s.connector_widgets.calendar_date[slot] = Some(today);
-            let cal_prefix = at(kind, CALENDAR);
-            s.panel_cache.retain(|cached, _| {
-                cached == &path
-                    || !(cached == &cal_prefix
-                        || cached
-                            .strip_prefix(&cal_prefix)
-                            .is_some_and(|rest| rest.starts_with('?')))
-            });
-        }
-        s.dispatch(Action::ReadPanel(path));
-        if app_i == APP_CALENDAR
-            && let Some(current) = live_week(s, kind)
-            && s.connector_widgets.reading.insert(current.clone())
-        {
-            s.dispatch(Action::ReadPanel(current));
-        }
-        // The action goes out with the next frame.
-        return Some(Duration::ZERO);
+    if !s.ready || !s.connector_widgets.reading.insert(path.clone()) {
+        return Some(every);
     }
-    Some(every)
+    s.connector_widgets.read_at[app_i][slot] = Some(now);
+    if let Some(today) = rollover_today {
+        s.connector_widgets.calendar_date[slot] = Some(today);
+        let pfx = at(kind, CALENDAR);
+        s.panel_cache.retain(|k, _| {
+            k == &path || !(k == &pfx || k.strip_prefix(&pfx).is_some_and(|r| r.starts_with('?')))
+        });
+    }
+    s.dispatch(Action::ReadPanel(path));
+    if app_i == APP_CALENDAR
+        && let Some(cur) = live_week(s, kind)
+        && s.connector_widgets.reading.insert(cur.clone())
+    {
+        s.dispatch(Action::ReadPanel(cur));
+    }
+    Some(Duration::ZERO)
 }
 
 pub(super) fn refresh_feed(s: &mut State, kind: &str) {
@@ -1098,24 +1117,28 @@ pub(super) fn refresh_feed(s: &mut State, kind: &str) {
     read(s);
 }
 
+fn app_prefix(kind: &str) -> String {
+    at(
+        kind,
+        match app(kind) {
+            "github" => "/project-updates",
+            "calendar" => CALENDAR,
+            _ => NOTION,
+        },
+    )
+}
+
 fn refresh(s: &mut State, kind: &str) {
-    let prefix = match app(kind) {
-        "github" => "/project-updates",
-        "calendar" => CALENDAR,
-        _ => NOTION,
-    };
-    let app_i = app_index(kind);
-    let idx = slot(kind);
+    let (app_i, idx) = (app_index(kind), slot(kind));
     if app_i == APP_GITHUB {
         s.dev_overview[idx].fetched_at = None;
     }
     s.connector_widgets.stale_error[app_i][idx] = None;
-    let prefix = at(kind, prefix);
+    let prefix = app_prefix(kind);
     s.panel_cache.retain(|path, _| !path.starts_with(&prefix));
     read(s);
 }
 
-/// One in-place reload per path. Keep successful content usable while waiting.
 fn reload(s: &mut State, path: String) {
     if s.panel_cache
         .get(&path)
@@ -1124,14 +1147,12 @@ fn reload(s: &mut State, path: String) {
         s.panel_cache.remove(&path);
     }
     if s.ready && s.connector_widgets.reading.insert(path.clone()) {
-        // Only an explicit Notion reload bypasses the server cache. The pending
-        // read and the displayed rows share the normal, scope-specific key.
-        let request = if route(&path).1.starts_with("/connector-widgets/notion?q=") {
+        let req = if route(&path).1.starts_with("/connector-widgets/notion?q=") {
             format!("{path}{FRESH_PARAM}")
         } else {
             path
         };
-        s.dispatch(Action::ReadPanel(request));
+        s.dispatch(Action::ReadPanel(req));
     }
 }
 
@@ -1140,21 +1161,13 @@ pub(super) fn manual_refresh(s: &mut State, kind: &str) {
     if app(kind) == "github" {
         s.dev_overview[idx].fetched_at = None;
     } else if !shown_kinds(s, crate::desktop::shown()).contains(&kind) {
-        refresh(s, kind);
-        return;
+        return refresh(s, kind);
     }
     let feeds = paths(s, kind);
     if app(kind) != "github" {
-        let prefix = at(
-            kind,
-            if app(kind) == "notion" {
-                NOTION
-            } else {
-                CALENDAR
-            },
-        );
+        let prefix = app_prefix(kind);
         s.panel_cache
-            .retain(|path, _| !path.starts_with(&prefix) || feeds.contains(path));
+            .retain(|p, _| !p.starts_with(&prefix) || feeds.contains(p));
     }
     s.connector_widgets.stale_error[app_index(kind)][idx] = None;
     for path in feeds {
@@ -1196,86 +1209,78 @@ pub(super) fn body(
         "calendar" => calendar(s, k, id, kind),
         _ => notion(s, k, id, kind),
     };
-    let scroll = |content: El| {
+    let scroll = |c: El| {
+        let sc = col()
+            .key("connector-widget")
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(c.w_full().gap(10.0));
         super::parts::scrollbar(
             k,
-            crate::theme::ring_room(
-                col()
-                    .key("connector-widget")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(content.w_full().gap(10.0)),
-            )
-            .mr(-super::parts::SCROLL_ROOM),
+            crate::theme::ring_room(sc).mr(-super::parts::SCROLL_ROOM),
         )
     };
     let Some(tools) = tools else {
         return scroll(content);
     };
-    // Leave at least a row below the controls, even when panes are stacked. GitHub
-    // has two rows of controls. In a short pane everything can scroll out of the way.
-    let minimum = if app(kind) == "github" { 210.0 } else { 166.0 };
-    let page = col()
-        .w_full()
-        .gap(8.0)
-        .child(super::island_dock::glance::toolbar(s, id, tools));
-    if height < minimum {
-        scroll(page.child(content))
-    } else {
-        let list = scroll(content);
-        let list = if app(kind) == "github" {
-            super::island_dock::glance::list_arrival(s, id, list)
-        } else {
-            list
-        };
-        page.grow(1.0).min_h(0.0).child(list)
+    let is_gh = app(kind) == "github";
+    let page = card::v(8.0).child(super::island_dock::glance::toolbar(s, id, tools));
+    if height < if is_gh { 210.0 } else { 166.0 } {
+        return scroll(page.child(content));
     }
+    let list = scroll(content);
+    page.grow(1.0).min_h(0.0).child(if is_gh {
+        super::island_dock::glance::list_arrival(s, id, list)
+    } else {
+        list
+    })
 }
 
-/// The widget's data as the parts a Bot's widget is built from (`widget::parts`): the same
-/// cards and rows, each card carried into the chat by dragging it there. With no card to show
-/// the pane says `none` in a line, so no app's widget is ever a blank pane.
 fn parts(s: &State, k: &Kit, id: &str, mut cards: Vec<Value>, none: &str) -> El {
     if cards.is_empty() {
         cards.push(json!({"t": "empty", "p": {"value": tr(none)}}));
     }
-    let stack = with_children(json!({"t": "stack"}), cards);
-    super::widget::parts(s, k, id, &stack)
+    super::widget::parts(s, k, id, &with_children(json!({"t": "stack"}), cards))
 }
 
-// Move the completed rows into their parent. json! would serialize the entire subtree again.
 fn with_children(mut node: Value, children: Vec<Value>) -> Value {
     node["c"] = Value::Array(children);
     node
 }
 
-/// A row of an app's widget was pressed: a PR, Notion page, or Calendar event opens in its card
-/// here. False for any other row, which then opens its address.
+fn rows_card(props: Value, rows: Vec<Value>) -> Value {
+    with_children(
+        json!({"t": "card", "p": props}),
+        vec![with_children(
+            json!({"t": "rows", "p": {"lined": true}}),
+            rows,
+        )],
+    )
+}
+
 pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
-    if pull::open(s, id, &row["pull"]) {
-        return true;
-    }
-    if row["notion"]
-        .as_str()
-        .is_some_and(|url| notion::open(s, id, url))
+    if pull::open(s, id, &row["pull"])
+        || row["notion"]
+            .as_str()
+            .is_some_and(|u| notion::open(s, id, u))
     {
         return true;
     }
     if row["calendar_event"].is_object() {
-        let widget_kind = row["calendar_kind"]
+        let cal_kind = row["calendar_kind"]
             .as_str()
-            .and_then(|k| KINDS.iter().map(|(kind, ..)| *kind).find(|kind| *kind == k))
+            .and_then(|k| KINDS.iter().map(|(kind, ..)| *kind).find(|&kind| kind == k))
             .or_else(|| {
                 s.islands
                     .iter()
-                    .find(|item| item["id"] == id)
+                    .find(|i| i["id"] == id)
                     .and_then(kind)
                     .filter(|k| app(k) == "calendar")
             });
-        if let Some(kind) = widget_kind {
+        if let Some(kind) = cal_kind {
             calendar::open(s, kind, &row["calendar_event"]);
             return true;
         }
@@ -1283,8 +1288,6 @@ pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
     false
 }
 
-/// An answer can refer to a connected repository without creating a sidebar widget.
-/// Shared feeds must still go through the member's own list of visible repositories.
 pub(super) fn open_reply_pull(s: &mut State, kind: &'static str, repo: &str, number: u64) -> bool {
     let item = s
         .islands
@@ -1295,10 +1298,11 @@ pub(super) fn open_reply_pull(s: &mut State, kind: &'static str, repo: &str, num
         if !s.developer || (team(kind) && !s.hooks.session().is_team_admin(s)) {
             return false;
         }
-        match connector(s, kind) {
-            Some(c) if c["policy"] == "closed" || c["status"] != "connected" => return false,
-            None if item.is_none() => return false,
-            _ => {}
+        if match connector(s, kind) {
+            Some(c) => c["policy"] == "closed" || c["status"] != "connected",
+            None => item.is_none(),
+        } {
+            return false;
         }
     }
     pull::open_reference(
@@ -1309,13 +1313,11 @@ pub(super) fn open_reply_pull(s: &mut State, kind: &'static str, repo: &str, num
     )
 }
 
-/// Resolve only within the source connector, using the same access checks as a widget
-/// press. In particular, a team link never falls through to the personal connector.
 pub(super) fn open_reference(s: &mut State, card: &crate::composition::WidgetCard) -> bool {
     let Some(item) = s
         .islands
         .iter()
-        .find(|item| item["kind"] == card.kind && visible(s, item))
+        .find(|i| i["kind"] == card.kind && visible(s, i))
     else {
         return false;
     };
@@ -1325,20 +1327,16 @@ pub(super) fn open_reference(s: &mut State, card: &crate::composition::WidgetCar
     match app(kind) {
         "github" => pull::open_reference(s, kind, &card.target, read_only(item)),
         "notion" => {
-            // A different search may have replaced the sidebar. The page endpoint
-            // validates the page ID and reads it through this connector, never a browser.
-            let page = url::Url::parse(&card.target).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.port().is_none()
-                    && url.host_str().is_some_and(|host| {
-                        host == "notion.so"
-                            || host.ends_with(".notion.so")
-                            || host.ends_with(".notion.com")
+            let valid = url::Url::parse(&card.target).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.port().is_none()
+                    && u.host_str().is_some_and(|h| {
+                        h == "notion.so" || h.ends_with(".notion.so") || h.ends_with(".notion.com")
                     })
             });
-            page && notion::open(s, &id, &card.target)
+            valid && notion::open(s, &id, &card.target)
         }
         "calendar" => {
             let event = s
@@ -1346,16 +1344,14 @@ pub(super) fn open_reference(s: &mut State, card: &crate::composition::WidgetCar
                 .get(&calendar_path(s, kind))
                 .and_then(|v| v["events"].as_array())
                 .and_then(|events| {
-                    let mut matching = events.iter().filter(|event| event["url"] == card.target);
-                    let event = matching.next()?;
-                    matching.next().is_none().then_some(event)
+                    let mut m = events.iter().filter(|e| e["url"] == card.target);
+                    m.next().filter(|_| m.next().is_none())
                 })
                 .cloned();
-            if let Some(event) = event {
-                calendar::open(s, kind, &event);
-                return true;
-            }
-            false
+            event.is_some_and(|ev| {
+                calendar::open(s, kind, &ev);
+                true
+            })
         }
         _ => false,
     }
@@ -1402,30 +1398,23 @@ fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Op
     })
 }
 
-/// What a read stands at: nothing yet, a failure with recovery buttons, or the reply.
+fn error_retry(k: &Kit, err: &str, retry: El, reconnect: Option<El>) -> El {
+    card::v(6.0)
+        .child(notice::danger(k, err))
+        .child(card::wrap_row(6.0).child(retry).children(reconnect))
+}
+
 fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'a Value, Box<El>> {
     match s.panel_cache.get(path) {
         None => Err(Box::new(super::loading(k).key("connector-reading"))),
-        Some(value) => match value["error"].as_str() {
-            Some(error) => {
-                let mut actions = row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(retry_button(s, k, "connector-retry", kind));
-                if let Some(action) = reconnect_button(s, k, value, kind) {
-                    actions = actions.child(action);
-                }
-                Err(Box::new(
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(notice::danger(k, error))
-                        .child(actions),
-                ))
-            }
-            None => Ok(value),
+        Some(v) => match v["error"].as_str() {
+            Some(err) => Err(Box::new(error_retry(
+                k,
+                err,
+                retry_button(s, k, "connector-retry", kind),
+                reconnect_button(s, k, v, kind),
+            ))),
+            None => Ok(v),
         },
     }
 }
@@ -1437,15 +1426,11 @@ pub(super) fn refresh_error<'a>(s: &'a State, kind: &str) -> Option<&'a Value> {
 fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
     let error = refresh_error(s, kind)?;
     Some(
-        row()
+        card::wrap_row(6.0)
             .key(format!("connector-stale-{kind}"))
-            .w_full()
-            .gap(6.0)
             .px(8.0)
             .py(4.0)
-            .center_y()
-            .flex_wrap()
-            .radius(crate::theme::radius::MD)
+            .radius(radius::MD)
             .fill(crate::theme::tint(k))
             .role("status")
             .child(
@@ -1453,22 +1438,18 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                     .color(k.c.warning.fg)
                     .a11y_hidden(),
             )
-            .child(
-                text(tr("更新失败，显示缓存数据"))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.warning.fg)
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
+            .child(card::wrap_text(
+                tr("更新失败，显示缓存数据"),
+                font(k, 12.0, 400.0),
+                k.c.warning.fg,
+            ))
             .child(retry_button(s, k, "connector-stale-retry", kind))
             .children(reconnect_button(s, k, error, kind)),
     )
 }
 
 fn synced_footer(s: &State, k: &Kit, kind: &str) -> Option<El> {
-    let app_i = app_index(kind);
-    let idx = slot(kind);
+    let (app_i, idx) = (app_index(kind), slot(kind));
     if s.connector_widgets.stale_error[app_i][idx].is_some() {
         return None;
     }
@@ -1479,11 +1460,13 @@ fn synced_footer(s: &State, k: &Kit, kind: &str) -> Option<El> {
             .w_full()
             .justify_end()
             .px(4.0)
-            .child(
-                text(genmubot_client_core::i18n::t("更新于 {0}", &[ts]))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_faint),
-            ),
+            .child(card::label(
+                k,
+                t("更新于 {0}", &[ts]),
+                12.0,
+                400.0,
+                k.c.text_faint,
+            )),
     )
 }
 
@@ -1495,9 +1478,12 @@ pub(super) fn has_project(s: &State, kind: &str, repo: &str) -> bool {
             .panel_cache
             .get(TEAM_FEED)
             .is_some_and(|feed| team_project_visible(feed, repo)),
-        "github" => chosen(s, kind, &repositories(s, kind))
-            .iter()
-            .any(|r| r == repo),
+        "github" => {
+            s.repositories.chosen.iter().any(|r| r == repo)
+                && repositories(s, kind)
+                    .binary_search_by(|name| name.as_str().cmp(repo))
+                    .is_ok()
+        }
         _ => false,
     }
 }
@@ -1545,8 +1531,6 @@ pub(super) fn quotable(s: &State, kind: &str) -> bool {
     any
 }
 
-/// A small preview borrows the same per-revision PR tree as the full widget.
-/// A saved repository can be narrower than the current search or filter.
 pub(super) fn visit_cards(
     s: &State,
     kind: &str,
@@ -1554,52 +1538,71 @@ pub(super) fn visit_cards(
     limit: usize,
     mut visit: impl FnMut(&Value) -> bool,
 ) {
-    let other = match app(kind) {
-        "github" => {
-            let (path, picked) = if team(kind) {
-                (TEAM_FEED.to_owned(), Vec::new())
-            } else {
-                let picked = chosen(s, kind, &repositories(s, kind));
-                let Some(path) = personal_updates_path(s, &picked) else {
-                    return;
-                };
-                (path, picked)
-            };
-            let Some(value) = s.panel_cache.get(&path) else {
+    let idx = slot(kind);
+    if app(kind) == "github" {
+        let (path, picked) = if team(kind) {
+            (TEAM_FEED.to_owned(), Vec::new())
+        } else {
+            let picked = chosen(s, kind, &repositories(s, kind));
+            let Some(path) = personal_updates_path(s, &picked) else {
                 return;
             };
-            if let Some(repo) = repo {
-                for found in value.list("projects") {
-                    let name = found["repo"].as_str().unwrap_or_default();
-                    if (repo.is_empty() || name == repo)
-                        && has_project(s, kind, name)
-                        && let Some(card) =
-                            project(found, &[name.to_owned()], PrFilter::All, "", limit)
-                        && !visit(&card)
-                    {
-                        break;
-                    }
-                }
-            } else {
-                let feed = project_stack(s, slot(kind), &path, &picked, value);
-                for card in feed.stack.list("c") {
-                    if !visit(card) {
-                        break;
-                    }
+            (path, picked)
+        };
+        let Some(value) = s.panel_cache.get(&path) else {
+            return;
+        };
+        if let Some(repo) = repo {
+            let year = chrono::Datelike::year(&chrono::Local::now());
+            for found in value.list("projects") {
+                let name = found["repo"].as_str().unwrap_or_default();
+                if (repo.is_empty() || name == repo)
+                    && has_project(s, kind, name)
+                    && let Some(c) =
+                        project(found, &[name.to_owned()], PrFilter::All, "", limit, year)
+                    && !visit(&c)
+                {
+                    break;
                 }
             }
-            return;
+        } else {
+            let _ = project_stack(s, idx, &path, &picked, value)
+                .stack
+                .list("c")
+                .iter()
+                .all(&mut visit);
         }
-        "calendar" => s
-            .panel_cache
-            .get(&calendar_path(s, kind))
-            .map(|v| day_cards(v, kind)),
-        _ => s.panel_cache.get(&notion_path(s, kind)).map(page_cards),
+        return;
+    }
+    let is_cal = app(kind) == "calendar";
+    let path = if is_cal {
+        calendar_path(s, kind)
+    } else {
+        notion_path(s, kind)
     };
-    for card in other.as_deref().unwrap_or_default() {
-        if !visit(card) {
-            break;
+    let Some(v) = s.panel_cache.get(&path) else {
+        return;
+    };
+    let cache = if is_cal {
+        &s.connector_widgets.calendar_cards[idx]
+    } else {
+        &s.connector_widgets.notion_cards[idx]
+    };
+    let build = |n| {
+        if is_cal {
+            day_cards_of(v, kind, n)
+        } else {
+            page_cards_of(v, n)
         }
+    };
+    if limit == usize::MAX || cache_warm(s, cache, &path, PrFilter::All, "") {
+        let _ = feed_stack(s, cache, &path, || build(usize::MAX))
+            .stack
+            .list("c")
+            .iter()
+            .all(&mut visit);
+    } else {
+        let _ = build(limit).iter().all(&mut visit);
     }
 }
 
@@ -1660,99 +1663,116 @@ pub(super) fn open_menu(s: &mut State, kind: &str) {
     }
 }
 
-/// Every authorized repository, the chosen ones ticked. A press outside closes the picker.
+fn widget_search<E, C, S>(
+    k: &Kit,
+    edit: &rune::TextEdit,
+    key: String,
+    (label, placeholder): (&str, &str),
+    access: E,
+    clear: Option<(String, C)>,
+    submit: Option<S>,
+) -> El
+where
+    E: Fn(&mut WidgetState) -> &mut rune::TextEdit + Copy + 'static,
+    C: Fn(&mut State) + Copy + 'static,
+    S: Fn(&mut State) + 'static,
+{
+    let on_esc = clear.as_ref().map(|(_, f)| *f);
+    let mut input = TextInput::new(edit)
+        .label(tr(label))
+        .placeholder(tr(placeholder))
+        .on_edit(move |s: &mut State| access(&mut s.connector_widgets))
+        .on_key(move |s: &mut State, ev, _| match on_esc {
+            Some(f) if ev.key == rune::Key::Escape => {
+                f(s);
+                true
+            }
+            Some(_) => false,
+            None => crate::theme::escape_clears(access(&mut s.connector_widgets), ev),
+        });
+    if let Some(sub) = submit {
+        input = input.on_submit(move |s: &mut State, _| sub(s));
+    }
+    if let Some((ckey, on_clear)) = clear {
+        input = input.trailing(super::panels::search_clear(
+            k,
+            ckey,
+            "清除搜索",
+            false,
+            on_clear,
+        ));
+    }
+    crate::theme::search(k, input, edit.focused).key(key)
+}
+
 pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     let kind = menu_kind(s);
     if team(kind) && !s.hooks.session().is_team_admin(s) {
         return None;
     }
     let names = repositories(s, kind);
-    // Keep the picker steady while filtering or selecting. Reserve room for the checkmark
-    // and measure one candidate, even for a directory with thousands of entries.
     let narrow = super::island_dock::narrow(s);
     let width = if narrow {
         (super::island_dock::window_width(s) - 16.0).max(156.0)
     } else {
-        let longest = names.iter().max_by_key(|name| name.len());
-        let label = longest.map_or(0.0, |name| {
-            rune::text::measure(name, &[], font(k, 13.0, 500.0), None).0
+        let label = names.iter().max_by_key(|n| n.len()).map_or(0.0, |n| {
+            rune::text::measure(n, &[], font(k, 13.0, 500.0), None).0
         });
         (label + 48.0).ceil().clamp(208.0, 320.0)
     };
-    let row_width = width - 8.0;
-    let inner = row_width - 16.0;
+    let (row_width, inner) = (width - 8.0, width - 24.0);
     let mut list = super::menu::Menu::new(width).compact().sheet(narrow);
     if names.is_empty() {
-        let repos_path = at(kind, REPOS);
-        let face = font(k, 12.0, 400.0);
-        if let Some(error) = s
+        let (repos_path, face) = (at(kind, REPOS), font(k, 12.0, 400.0));
+        let error = s
             .panel_cache
             .get(&repos_path)
             .and_then(|v| v["error"].as_str())
             .or_else(|| {
                 team(kind)
-                    .then(|| {
-                        s.panel_cache
-                            .get(TEAM_SETTINGS)
-                            .and_then(|v| v["error"].as_str())
-                    })
+                    .then(|| s.panel_cache.get(TEAM_SETTINGS)?["error"].as_str())
                     .flatten()
-            })
-        {
-            let msg = t_server(error);
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
-            list = list.raw(
-                col()
-                    .key("github-repos-failed")
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(6.0)
-                    .child(
-                        text(msg)
-                            .font(face)
-                            .color(crate::theme::danger(k))
-                            .wrap_anywhere(),
-                    )
-                    .child(row().child(super::panels::small_action(
-                        k,
-                        "github-repo-menu-retry",
-                        "重试",
-                        !s.ready,
-                        move |s| open_menu(s, kind),
-                    ))),
-                row_width,
-                h + 44.0,
-            );
-        } else if s.panel_cache.contains_key(&repos_path) {
-            let msg = if s.panel_cache.get(&repos_path).is_some_and(Value::is_array) {
-                tr("还没有已授权的 GitHub 仓库。")
-            } else {
-                tr("无法读取仓库。")
-            };
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
-            list = list.raw(
-                row()
-                    .key("github-repos-empty")
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .center_y()
-                    .child(text(msg).font(face).color(k.c.text_muted).wrap_anywhere()),
-                row_width,
-                h + 12.0,
-            );
-        } else {
-            list = list.raw(
-                super::loading(k).key("github-repos-loading"),
-                row_width,
-                78.0,
-            );
-        }
-        return Some(list);
+            });
+        let raw_msg = |key, msg: String, color, retry: Option<El>| {
+            let h = rune::text::measure(&msg, &[], face, Some(inner)).1
+                + if retry.is_some() { 44.0 } else { 12.0 };
+            let box_el = card::v(6.0)
+                .key(key)
+                .px(8.0)
+                .py(6.0)
+                .child(text(msg).font(face).color(color).wrap_anywhere())
+                .children(retry);
+            (box_el, h)
+        };
+        let (body, h) = match (error, s.panel_cache.get(&repos_path)) {
+            (Some(err), _) => raw_msg(
+                "github-repos-failed",
+                t_server(err),
+                theme::danger(k),
+                Some(row().child(small_action(
+                    k,
+                    "github-repo-menu-retry",
+                    "重试",
+                    !s.ready,
+                    move |s| open_menu(s, kind),
+                ))),
+            ),
+            (None, Some(cached)) => raw_msg(
+                "github-repos-empty",
+                tr(if cached.is_array() {
+                    "还没有已授权的 GitHub 仓库。"
+                } else {
+                    "无法读取仓库。"
+                }),
+                k.c.text_muted,
+                None,
+            ),
+            (None, None) => (super::loading(k).key("github-repos-loading"), 78.0),
+        };
+        return Some(list.raw(body, row_width, h));
     }
     let picked = chosen(s, kind, &names);
-    let count = genmubot_client_core::i18n::t(
+    let count = t(
         "仓库 {0}/{1}",
         &[&picked.len().to_string(), &LIMIT.to_string()],
     );
@@ -1762,16 +1782,14 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         .pr_preview
         .or_else(|| {
             if team(kind) {
-                s.panel_cache
-                    .get(TEAM_SETTINGS)
-                    .and_then(|settings| settings["count"].as_u64())
-                    .and_then(|count| u8::try_from(count).ok())
+                s.panel_cache.get(TEAM_SETTINGS)?["count"]
+                    .as_u64()
+                    .and_then(|c| u8::try_from(c).ok())
             } else {
                 s.repositories.pr_count
             }
         })
         .unwrap_or(PULLS);
-    // Any count from 1 to 100, a point at every ten. Dragging moves the key; letting go reads.
     let slider = super::parts::Slider {
         key: "repository-pr-count".into(),
         label: tr("每个仓库的 PR"),
@@ -1786,12 +1804,12 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     }
     .build(
         k,
-        |s: &mut State, count| s.repositories.pr_preview = Some(count.round() as u8),
-        move |s: &mut State, count| {
+        |s: &mut State, c| s.repositories.pr_preview = Some(c.round() as u8),
+        move |s: &mut State, c| {
             s.repositories.pr_preview = None;
-            let count = count.round() as u8;
+            let count = c.round() as u8;
             if team(kind) {
-                save_team_settings(s, json!({"count":count}));
+                save_team_settings(s, json!({"count": count}));
             } else {
                 s.repositories.pr_count = Some(count);
                 read(s);
@@ -1814,42 +1832,32 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             48.0,
         )
         .raw(
-            row()
+            card::h(8.0)
                 .key("github-repos-count")
-                .w_full()
                 .px(8.0)
-                .center_y()
-                .gap(8.0)
                 .child(text(count).font(face).color(k.c.text_muted).max_lines(1))
-                .child(el().grow(1.0).h(1.0).fill(crate::theme::separator(k))),
+                .child(el().grow(1.0).h(1.0).fill(theme::separator(k))),
             row_width,
             20.0,
         );
     if names.len() > 6 {
+        let search = widget_search(
+            k,
+            &s.connector_widgets.repo_query,
+            "github-repo-menu-search".into(),
+            ("搜索仓库", "搜索仓库"),
+            |w| &mut w.repo_query,
+            None::<(String, fn(&mut State))>,
+            None::<fn(&mut State)>,
+        )
+        .w_full();
         list = list.raw(
             row()
                 .key("github-repos-filter")
                 .w_full()
                 .px(4.0)
                 .py(2.0)
-                .child(
-                    crate::theme::search(
-                        k,
-                        TextInput::new(&s.connector_widgets.repo_query)
-                            .label(tr("搜索仓库"))
-                            .placeholder(tr("搜索仓库"))
-                            .on_edit(|s: &mut State| &mut s.connector_widgets.repo_query)
-                            .on_key(|s: &mut State, event, _| {
-                                crate::theme::escape_clears(
-                                    &mut s.connector_widgets.repo_query,
-                                    event,
-                                )
-                            }),
-                        s.connector_widgets.repo_query.focused,
-                    )
-                    .key("github-repo-menu-search")
-                    .w_full(),
-                ),
+                .child(search),
             row_width,
             36.0,
         );
@@ -1860,106 +1868,85 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         .text
         .trim()
         .to_ascii_lowercase();
-    let names = if query.is_empty() {
+    let names: Arc<[String]> = if query.is_empty() {
         names
     } else {
         names
             .iter()
-            .filter(|name| name.to_ascii_lowercase().contains(&query))
+            .filter(|n| n.to_ascii_lowercase().contains(&query))
             .cloned()
-            .collect()
+            .collect::<Vec<_>>()
+            .into()
     };
     let pending = team(kind) && (s.busy || !team_settings_ready(s));
-    let selection = move |picked: &[String], name: &String| {
-        let checked = picked.contains(name);
-        (checked, pending || (!checked && picked.len() >= LIMIT))
-    };
-    if names.len() > 32 {
-        let (row_height, gap) = list.row_metrics();
-        let height = (row_height + gap) * names.len() as f32 - gap;
-        // virtual_rows_version covers keys only. A region can keep the mounted rows too:
-        // both lazy closures depend only on the directory and the inputs below.
-        let keys_version = (
-            s.backend_session,
-            kind,
-            s.panel_cache.revision(&at(kind, REPOS)),
-            &query,
+    if names.is_empty() {
+        return Some(
+            list.raw(
+                row()
+                    .key("github-repos-no-match")
+                    .px(8.0)
+                    .center_y()
+                    .child(text(tr("没有找到")).font(face).color(k.c.text_muted)),
+                row_width,
+                24.0,
+            ),
         );
-        let version = (
-            keys_version,
-            &picked,
-            pending,
-            row_height.to_bits(),
-            gap.to_bits(),
-            k.dark,
-            &k.c,
-            &k.ty,
-        );
-        let rows = rune::region_with("github-repository-list", version, || {
-            let picked = picked.clone();
-            let kit = k.clone();
-            let keys = names.clone();
-            super::virtual_column()
-                .w_full()
-                // Match Menu::build's raw entry height so the region root stays unchanged.
-                .h(height)
-                .gap(gap)
-                .virtual_rows(
-                    names.len(),
-                    row_height,
-                    move |_: &State, i| format!("repository-{}", keys[i]).into(),
-                    move |_: &State, i| {
-                        let name = &names[i];
-                        let (checked, disabled) = selection(&picked, name);
-                        let line = super::menu::line(
-                            &kit,
-                            format!("repository-{name}"),
-                            name.clone(),
-                            None,
-                            None,
-                            false,
-                            Some(checked),
-                            false,
-                        )
-                        .min_h(row_height);
-                        if disabled {
-                            super::menu::disabled_line(line)
-                        } else {
-                            let repo = name.clone();
-                            line.on_press(move |s: &mut State| toggle(s, kind, &repo))
-                        }
-                    },
-                )
-                .virtual_rows_version(keys_version)
-        });
-        list = list.raw(rows, row_width, height);
-    } else if names.is_empty() {
-        list = list.raw(
-            row()
-                .key("github-repos-no-match")
-                .px(8.0)
-                .center_y()
-                .child(text(tr("没有找到")).font(face).color(k.c.text_muted)),
-            row_width,
-            24.0,
-        );
-    } else {
-        for name in names.iter() {
-            let (checked, disabled) = selection(&picked, name);
-            let repo = name.clone();
-            list = list
-                .item(format!("repository-{name}"), name, move |s| {
-                    toggle(s, kind, &repo)
-                })
-                .checked(checked)
-                .disabled(disabled);
-        }
     }
-    Some(list)
+    let (row_height, gap) = list.row_metrics();
+    let height = (row_height + gap) * names.len() as f32 - gap;
+    let keys_version = (
+        s.backend_session,
+        kind,
+        s.panel_cache.revision(&at(kind, REPOS)),
+        &query,
+    );
+    let version = (
+        keys_version,
+        &picked,
+        pending,
+        row_height.to_bits(),
+        gap.to_bits(),
+        card::memo_env(s, k),
+    );
+    let rows = rune::region_with("github-repository-list", version, || {
+        let (picked, kit, keys) = (picked.clone(), k.clone(), names.clone());
+        super::virtual_column()
+            .w_full()
+            .h(height)
+            .gap(gap)
+            .virtual_rows(
+                names.len(),
+                row_height,
+                move |_: &State, i| format!("repository-{}", keys[i]).into(),
+                move |_: &State, i| {
+                    let name = &names[i];
+                    let checked = picked.contains(name);
+                    let line = super::menu::line(
+                        &kit,
+                        format!("repository-{name}"),
+                        name.clone(),
+                        None,
+                        None,
+                        false,
+                        Some(checked),
+                        false,
+                    )
+                    .min_h(row_height);
+                    if pending || (!checked && picked.len() >= LIMIT) {
+                        super::menu::disabled_line(line)
+                    } else {
+                        let repo = name.clone();
+                        line.on_press(move |s: &mut State| toggle(s, kind, &repo))
+                    }
+                },
+            )
+            .virtual_rows_version(keys_version)
+    });
+    Some(list.raw(rows, row_width, height))
 }
 
 fn choose_repos(s: &State, k: &Kit, kind: &'static str) -> El {
-    crate::theme::Button::new(tr("选择仓库"))
+    theme::Button::new(tr("选择仓库"))
         .control_size(rune_kit::ControlSize::Small)
         .variant(rune_kit::ButtonVariant::Neutral)
         .disabled(!s.ready)
@@ -1971,45 +1958,35 @@ fn choose_repos(s: &State, k: &Kit, kind: &'static str) -> El {
 }
 
 fn pr_filter_chips(s: &State, k: &Kit, width: f32, kind: &'static str) -> El {
-    let slot = slot(kind);
+    let (slot, tail) = (slot(kind), if team(kind) { "-team" } else { "" });
     let current = s.connector_widgets.pr_filter[slot];
-    let tail = if team(kind) { "-team" } else { "" };
     let strip_key = format!("github-pr-filter{tail}");
     let iconic = width < 290.0 + (s.font_size - 14.0).max(0.0) * 10.0;
-    let mut strip = super::tabs::choices(k, &strip_key, "筛选 PR");
-    for (filter, key_part, glyph) in [
+    let mut strip = choices(k, &strip_key, "筛选 PR");
+    for (filter, part, glyph) in [
         (PrFilter::All, "all", &icons::GRID2_X2),
         (PrFilter::Merged, "merged", &icons::CHECK),
         (PrFilter::Open, "open", &icons::GIT_BRANCH),
         (PrFilter::Draft, "draft", &super::panels::icons::PENCIL),
         (PrFilter::Closed, "closed", &icons::X),
     ] {
-        strip = strip.child(super::tabs::named(
+        strip = strip.child(named(
             s,
             k,
             &strip_key,
-            &format!("github-pr-filter-{key_part}{tail}"),
+            &format!("github-pr-filter-{part}{tail}"),
             &tr(filter.state().unwrap_or("全部")),
             glyph,
             iconic,
             current == filter,
             false,
-            move |s: &mut State| s.connector_widgets.pr_filter[slot] = filter,
+            move |s| s.connector_widgets.pr_filter[slot] = filter,
         ));
     }
     row()
         .key("github-pr-filter-row")
         .w_full()
         .child(strip.shrink().min_w(0.0).scroll_x())
-}
-
-fn dev_overview_status_dot(k: &Kit, status: &str) -> Color {
-    match status {
-        "running" => crate::theme::status(k.dark, crate::theme::Kind::Success).fill,
-        "waiting_approval" => k.c.warning.fg,
-        "failed" => crate::theme::danger(k),
-        _ => k.c.text_muted.alpha(0.55),
-    }
 }
 
 /// How long a working Bot's PR holds the row's right end before the next slides up into its
@@ -2062,42 +2039,66 @@ fn pr_turns(n: usize) -> &'static [[f32; 2]] {
     })[n]
 }
 
+fn hash_dev_overview(bots: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bots.len().hash(&mut h);
+    for b in bots {
+        (
+            b["bot_id"].as_str(),
+            b["name"].as_str(),
+            b["status"].as_str(),
+            b["thread_id"].as_str(),
+        )
+            .hash(&mut h);
+        for pr in bot_prs(b) {
+            pr.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Option<El> {
     if !s.developer {
         return None;
     }
-    let overview = s.dev_overview[slot(kind)].data.as_ref()?;
-    let bots = overview["bots"].as_array().filter(|b| !b.is_empty())?;
+    let bots = s.dev_overview[slot(kind)]
+        .data
+        .as_ref()?
+        .get("bots")?
+        .as_array()
+        .filter(|b| !b.is_empty())?;
     let tail = if team(kind) { "-team" } else { "" };
-
-    let dot = |color: Color| {
-        el().size(6.0, 6.0)
-            .radius(crate::theme::radius::PILL)
-            .fill(color)
-            .a11y_hidden()
-    };
-
-    // Inset the 4pt highlights by 4pt inside the 8pt card. The folded card stays 40pt tall.
     let (folded, flip) = folding(s, id, "bot-status");
-    let header = conversation::goes_on_typing(s, row())
-        .key(format!("dev-overview-fold{tail}"))
-        .role("button")
-        .label(tr("Bot 状态"))
+    let detached = !s.fixture && super::island_dock::detached(s, id);
+    let reduced = s.motion.reduced_motion();
+    let ver = (
+        hash_dev_overview(bots),
+        folded,
+        detached,
+        reduced,
+        conversation::typing(s, super::quota::PHONE),
+        card::memo_env(s, k),
+    );
+    Some(rune::memo(format!("dev-overview-strip{tail}"), ver, || {
+        let header = card::interactive(
+            conversation::goes_on_typing(s, row())
+                .key(format!("dev-overview-fold{tail}"))
+                .w_full()
+                .min_w(0.0)
+                .min_h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y(),
+            k,
+            "button",
+            tr("Bot 状态"),
+            true,
+            radius::XS,
+        )
         .expanded(!folded)
-        .focusable(true)
-        .focus_halo(k, crate::theme::radius::XS)
-        .hover(crate::theme::hover_fill(k))
-        .cursor(rune::Cursor::Pointer)
-        .w_full()
-        .min_w(0.0)
-        .min_h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
         .child(
-            text(tr("Bot 状态"))
-                .font(font(k, 12.0, 600.0))
-                .color(k.c.text_weak)
+            card::label(k, tr("Bot 状态"), 12.0, 600.0, k.c.text_weak)
                 .max_lines(1)
                 .truncate()
                 .grow(1.0)
@@ -2105,40 +2106,36 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
         )
         .child(crate::view::disclosure_chevron(k, !folded))
         .on_press(flip);
-
-    let mut strip = col()
-        .key(format!("dev-overview-strip{tail}"))
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .padding(4.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::face_fill(k))
-        .border(1.0, k.c.border_muted)
-        .child(header);
-    if folded {
-        return Some(strip);
-    }
-
-    let detached = !s.fixture && super::island_dock::detached(s, id);
-    let pr_chip = |bot_id: &str, repo: &str, number: u64, url: String, again: bool| {
-        let caption = format!("#{number}");
-        let chip = row()
-            .key(format!(
-                "dev-overview-pr-{bot_id}-{number}{}{tail}",
-                if again { "-again" } else { "" }
-            ))
-            .role("button")
-            .label(format!("{repo} {caption}"))
-            .focusable(!again)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .hover(crate::theme::hover_fill(k))
-            .cursor(rune::Cursor::Pointer)
-            .h(24.0)
-            .px(6.0)
-            .center_y()
-            .radius(crate::theme::radius::PILL)
-            .fill(k.c.text_base.alpha(0.05))
+        let mut strip = card::v(4.0)
+            .key(format!("dev-overview-strip{tail}"))
+            .min_w(0.0)
+            .padding(4.0)
+            .radius(radius::MD)
+            .fill(theme::face_fill(k))
+            .border(1.0, k.c.border_muted)
+            .child(header);
+        if folded {
+            return strip;
+        }
+        let pr_chip = |bot_id: &str, repo: &str, number: u64, url: String, again: bool| {
+            let caption = format!("#{number}");
+            let chip = card::interactive(
+                row()
+                    .key(format!(
+                        "dev-overview-pr-{bot_id}-{number}{}{tail}",
+                        if again { "-again" } else { "" }
+                    ))
+                    .h(24.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(radius::PILL)
+                    .fill(k.c.text_base.alpha(0.05)),
+                k,
+                "button",
+                format!("{repo} {caption}"),
+                !again,
+                radius::PILL,
+            )
             .child(
                 text(caption)
                     .font(crate::theme::tnum(font(k, 12.0, 500.0)))
@@ -2146,91 +2143,85 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                     .max_lines(1),
             )
             .on_press(move |s: &mut State| {
-                let open_in_card =
-                    !s.connector_widgets.no_card[slot(kind)] && pull::open_link_with(s, &url, kind);
-                if !open_in_card {
+                if s.connector_widgets.no_card[slot(kind)] || !pull::open_link_with(s, &url, kind) {
                     s.dispatch(Action::OpenUrl(url.clone()));
                 }
             });
-        // The first PR again under the last, so the turn comes round without a jump.
-        if again { chip.a11y_hidden() } else { chip }
-    };
-
-    for bot in bots {
-        let Some(bot_id) = bot.str_nonempty("bot_id") else {
-            continue;
+            if again { chip.a11y_hidden() } else { chip }
         };
-        let name = bot.str_nonempty("name").unwrap_or(bot_id);
-        let status = bot["status"].as_str().unwrap_or("idle");
-        let working = status == "running";
-        let thread_id = bot.str_nonempty("thread_id").map(str::to_owned);
-        let jump_id = bot_id.to_owned();
-        let jump_thread = thread_id.clone();
-
-        // A working Bot turns its spokes where the others show a dot, both in the same box.
-        let mark = if working {
-            super::parts::activity(k, MARK).key(format!("dev-overview-working-{bot_id}{tail}"))
-        } else {
-            el().size(MARK, MARK)
-                .center()
-                .child(dot(dev_overview_status_dot(k, status)))
-        };
-        let mut bot_btn = row()
-            .key(format!("dev-overview-bot-{bot_id}{tail}"))
-            .role("button")
-            .label(if working {
+        for bot in bots {
+            let Some(bot_id) = bot.str_nonempty("bot_id") else {
+                continue;
+            };
+            let (name, status) = (
+                bot.str_nonempty("name").unwrap_or(bot_id),
+                bot["status"].as_str().unwrap_or("idle"),
+            );
+            let working = status == "running";
+            let (jump_id, jump_thread) = (
+                bot_id.to_owned(),
+                bot.str_nonempty("thread_id").map(str::to_owned),
+            );
+            let mark = if working {
+                super::parts::activity(k, MARK).key(format!("dev-overview-working-{bot_id}{tail}"))
+            } else {
+                let color = match status {
+                    "waiting_approval" => k.c.warning.fg,
+                    "failed" => crate::theme::danger(k),
+                    _ => k.c.text_muted.alpha(0.55),
+                };
+                el().size(MARK, MARK).center().child(
+                    el().size(6.0, 6.0)
+                        .radius(radius::PILL)
+                        .fill(color)
+                        .a11y_hidden(),
+                )
+            };
+            let label = if working {
                 format!("{name} {}", tr("工作中"))
             } else {
                 name.to_owned()
-            })
-            .focusable(true)
-            .focus_halo(k, crate::theme::radius::XS)
-            .hover(crate::theme::hover_fill(k))
-            .cursor(rune::Cursor::Pointer)
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(24.0)
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
+            };
+            let bot_btn = card::interactive(
+                row()
+                    .key(format!("dev-overview-bot-{bot_id}{tail}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(24.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y(),
+                k,
+                "button",
+                label,
+                true,
+                radius::XS,
+            )
             .child(mark)
             .child(
-                text(name)
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_base)
+                card::label(k, name, 12.0, 500.0, k.c.text_base)
                     .max_lines(1)
                     .truncate(),
-            );
-        bot_btn = bot_btn.on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.select_bot_and_thread(&jump_id, jump_thread.as_deref());
-            conversation::type_next(s, tx);
-            if detached {
-                crate::desktop::return_to_window();
-            }
-        });
-
-        let mut line = row().w_full().min_w(0.0).gap(4.0).center_y().child(bot_btn);
-        let prs = bot_prs(bot);
-        match prs.len() {
-            0 => {}
-            1 => {
-                let (repo, number, url) = prs[0].clone();
-                line = line.child(pr_chip(bot_id, repo, number, url, false));
-            }
-            // Reduced motion: every PR side by side instead of taking turns.
-            _ if s.motion.reduced_motion() => {
-                for (repo, number, url) in prs {
-                    line = line.child(pr_chip(bot_id, repo, number, url, false));
+            )
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.select_bot_and_thread(&jump_id, jump_thread.as_deref());
+                conversation::type_next(s, tx);
+                if detached {
+                    crate::desktop::return_to_window();
                 }
-            }
-            n => {
-                let (repo, number, url) = prs[0].clone();
-                let mut column = col();
-                for (repo, number, url) in prs {
-                    column = column.child(pr_chip(bot_id, repo, number, url, false));
-                }
-                column = column
-                    .child(pr_chip(bot_id, repo, number, url, true))
+            });
+            let mut line = card::h(4.0).min_w(0.0).child(bot_btn);
+            let prs = bot_prs(bot);
+            let chips = prs
+                .iter()
+                .map(|(r, num, u)| pr_chip(bot_id, r, *num, u.clone(), false));
+            if prs.len() <= 1 || reduced {
+                line = line.children(chips);
+            } else {
+                let (n, first) = (prs.len(), &prs[0]);
+                let column = col()
+                    .children(chips)
+                    .child(pr_chip(bot_id, first.0, first.1, first.2.clone(), true))
                     .min_h(24.0 * (n + 1) as f32)
                     .looping(
                         rune::LoopSpec::slide(
@@ -2243,86 +2234,74 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                 line = line.child(
                     el().key(format!("dev-overview-prs-{bot_id}{tail}"))
                         .h(24.0)
-                        .clip_rounded(crate::theme::radius::PILL)
+                        .clip_rounded(radius::PILL)
                         .child(column),
                 );
             }
+            strip = strip.child(line);
         }
-        strip = strip.child(line);
-    }
-
-    Some(strip)
+        strip
+    }))
 }
 
 fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
-    let idx = slot(kind);
-    let tail = if team(kind) { "-team" } else { "" };
+    let (idx, tail) = (slot(kind), if team(kind) { "-team" } else { "" });
     let edit = &s.connector_widgets.pr_query[idx];
-    let input = TextInput::new(edit)
-        .label(tr("搜索 PR"))
-        .placeholder(tr("搜索 PR 标题、编号或作者"))
-        .on_edit(move |s: &mut State| &mut s.connector_widgets.pr_query[idx])
-        .on_key(move |s: &mut State, event, _| {
-            crate::theme::escape_clears(&mut s.connector_widgets.pr_query[idx], event)
-        });
-    let input = if edit.text.is_empty() {
-        input
-    } else {
-        input.trailing(super::panels::search_clear(
-            k,
-            format!("github-pr-search-clear{tail}"),
-            "清除搜索",
-            false,
-            move |s| {
-                let focused = s.connector_widgets.pr_query[idx].focused;
-                s.connector_widgets.pr_query[idx] = rune::TextEdit::new("");
-                s.connector_widgets.pr_query[idx].focused = focused;
-            },
-        ))
-    };
-    row().key("github-pr-search-row").w_full().center_y().child(
-        crate::theme::search(k, input, edit.focused)
-            .key(format!("github-pr-search{tail}"))
-            .grow(1.0)
-            .min_w(0.0),
-    )
+    let search = widget_search(
+        k,
+        edit,
+        format!("github-pr-search{tail}"),
+        ("搜索 PR", "搜索 PR 标题、编号或作者"),
+        move |w| &mut w.pr_query[idx],
+        (!edit.text.is_empty()).then(|| {
+            (
+                format!("github-pr-search-clear{tail}"),
+                move |s: &mut State| card::clear_edit(&mut s.connector_widgets.pr_query[idx]),
+            )
+        }),
+        None::<fn(&mut State)>,
+    );
+    row()
+        .key("github-pr-search-row")
+        .w_full()
+        .center_y()
+        .child(search.grow(1.0).min_w(0.0))
 }
 
-// Chat input can redraw the dock on every keystroke. Keep only the rendered row data for the
-// active filter in each scope. Always check the current feed and repository access first.
-fn project_stack<'a>(
-    s: &'a State,
-    idx: usize,
+fn cache_warm(
+    s: &State,
+    cache: &std::cell::RefCell<Option<PrCards>>,
     path: &str,
-    picked: &[String],
-    value: &Value,
-) -> std::cell::Ref<'a, PrCards> {
-    let cache = &s.connector_widgets.pr_cards[idx];
-    let revision = s.panel_cache.revision(path);
-    let filter = s.connector_widgets.pr_filter[idx];
-    let query = s.connector_widgets.pr_query[idx].text.trim();
-    let language = genmubot_client_core::i18n::current();
-    let date = chrono::Local::now().date_naive();
-    if !cache.borrow().as_ref().is_some_and(|c| {
-        c.revision == revision
+    filter: PrFilter,
+    query: &str,
+) -> bool {
+    cache.borrow().as_ref().is_some_and(|c| {
+        c.revision == s.panel_cache.revision(path)
             && c.path == path
             && c.filter == filter
             && c.query == query
-            && c.language == language
-            && c.date == date
-    }) {
-        let (received, cards) = if path == TEAM_FEED {
-            project_cards(&team_projects(value), value, filter, query)
-        } else {
-            project_cards(picked, value, filter, query)
-        };
+            && c.language == genmubot_client_core::i18n::current()
+            && c.date == chrono::Local::now().date_naive()
+    })
+}
+
+fn cached_stack<'a>(
+    s: &'a State,
+    cache: &'a std::cell::RefCell<Option<PrCards>>,
+    path: &str,
+    filter: PrFilter,
+    query: &str,
+    build: impl FnOnce() -> (usize, Vec<Value>),
+) -> std::cell::Ref<'a, PrCards> {
+    if !cache_warm(s, cache, path, filter, query) {
+        let (received, cards) = build();
         cache.replace(Some(PrCards {
-            revision,
+            revision: s.panel_cache.revision(path),
             path: path.to_owned(),
             filter,
             query: query.to_owned(),
-            language,
-            date,
+            language: genmubot_client_core::i18n::current(),
+            date: chrono::Local::now().date_naive(),
             received,
             stack: with_children(json!({"t": "stack"}), cards),
         }));
@@ -2330,8 +2309,48 @@ fn project_stack<'a>(
     std::cell::Ref::map(cache.borrow(), |c| c.as_ref().unwrap())
 }
 
-// Only the built-in PR feed owns these rows. Leave the fold and bookmark controls
-// outside the memo, and keep scripted widgets and quoted cards on their normal path.
+fn project_stack<'a>(
+    s: &'a State,
+    idx: usize,
+    path: &str,
+    picked: &[String],
+    value: &Value,
+) -> std::cell::Ref<'a, PrCards> {
+    let filter = s.connector_widgets.pr_filter[idx];
+    let query = s.connector_widgets.pr_query[idx].text.trim();
+    cached_stack(
+        s,
+        &s.connector_widgets.pr_cards[idx],
+        path,
+        filter,
+        query,
+        || {
+            if path == TEAM_FEED {
+                project_cards(&team_projects(value), value, filter, query)
+            } else {
+                project_cards(picked, value, filter, query)
+            }
+        },
+    )
+}
+
+fn feed_stack<'a>(
+    s: &'a State,
+    cache: &'a std::cell::RefCell<Option<PrCards>>,
+    path: &str,
+    build: impl FnOnce() -> Vec<Value>,
+) -> std::cell::Ref<'a, PrCards> {
+    cached_stack(s, cache, path, PrFilter::All, "", || (0, build()))
+}
+
+fn feed_parts(s: &State, k: &Kit, id: &str, stack: &Value, none: &str) -> El {
+    if stack["c"].as_array().is_some_and(Vec::is_empty) {
+        parts(s, k, id, Vec::new(), none)
+    } else {
+        super::widget::parts(s, k, id, stack)
+    }
+}
+
 pub(super) fn project_rows(
     s: &State,
     k: &Kit,
@@ -2343,36 +2362,41 @@ pub(super) fn project_rows(
     let Some(item) = super::island_dock::island(s, id) else {
         return build();
     };
-    let Some(kind @ ("github" | "team-github")) = kind(item) else {
+    let Some(kind) = kind(item) else {
         return build();
     };
-    let cache = s.connector_widgets.pr_cards[slot(kind)].borrow();
-    let Some(feed) = cache.as_ref().filter(|feed| {
-        feed.stack
-            .list("c")
-            .iter()
-            .any(|candidate| std::ptr::eq(candidate, card))
-    }) else {
+    let idx = slot(kind);
+    let slot_cache = match app(kind) {
+        "github" => &s.connector_widgets.pr_cards[idx],
+        "calendar" => &s.connector_widgets.calendar_cards[idx],
+        "notion" => &s.connector_widgets.notion_cards[idx],
+        _ => return build(),
+    };
+    let cache = slot_cache.borrow();
+    let Some(f) = cache
+        .as_ref()
+        .filter(|f| f.stack.list("c").iter().any(|c| std::ptr::eq(c, card)))
+    else {
         return build();
     };
-    let version = (
+    let ver = (
         (
-            feed.revision,
-            &feed.path,
-            feed.filter.state(),
-            &feed.query,
-            feed.language,
-            feed.date,
+            f.revision,
+            &f.path,
+            f.filter.state(),
+            &f.query,
+            f.language,
+            f.date,
         ),
         (
-            s.backend_session,
             kind,
             item["name"].as_str(),
             read_only(item),
+            super::widget::parts_env(s, id),
+            card::memo_env(s, k),
         ),
-        (k.dark, &k.c, &k.ty),
     );
-    rune::memo(format!("{id}-{key}"), version, build)
+    rune::memo(format!("{id}-{key}"), ver, build)
 }
 
 fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Option<El>, El) {
@@ -2383,12 +2407,12 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Opti
     let (path, picked) = if team(kind) {
         (TEAM_FEED.to_owned(), Vec::new())
     } else {
-        let list = match reply(s, k, REPOS, kind) {
-            Ok(list) => list,
+        match reply(s, k, REPOS, kind) {
             Err(status) => return (None, page.child(*status)),
-        };
-        if !list.is_array() {
-            return (None, page.child(notice::danger(k, tr("无法读取仓库。"))));
+            Ok(list) if !list.is_array() => {
+                return (None, page.child(notice::danger(k, tr("无法读取仓库。"))));
+            }
+            Ok(_) => {}
         }
         let names = repositories(s, kind);
         if names.is_empty() {
@@ -2404,23 +2428,23 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Opti
         (path, picked)
     };
     let value = match reply(s, k, &path, kind) {
-        Ok(value) => value,
+        Ok(v) => v,
         Err(status) => return (None, page.child(*status)),
     };
-    let expected = picked.len();
     let feed = project_stack(s, slot(kind), &path, &picked, value);
     let count = feed.received;
     if count == 0 && team(kind) {
-        if s.hooks.session().is_team_admin(s) {
-            return (None, page.child(choose_repos(s, k, kind)));
-        }
         return (
             None,
-            page.child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
-                .children(synced_footer(s, k, kind)),
+            if s.hooks.session().is_team_admin(s) {
+                page.child(choose_repos(s, k, kind))
+            } else {
+                page.child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
+                    .children(synced_footer(s, k, kind))
+            },
         );
     }
-    if !team(kind) && count != expected {
+    if !team(kind) && count != picked.len() {
         page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
         if count == 0 {
             return (
@@ -2434,20 +2458,14 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Opti
         }
     }
     let tools = (count > 0).then(|| {
-        col()
-            .w_full()
-            .gap(6.0)
+        card::v(6.0)
             .child(pr_search_box(s, k, kind))
             .child(pr_filter_chips(s, k, width, kind))
     });
-    let results = if feed.stack["c"].as_array().is_some_and(Vec::is_empty) {
-        parts(s, k, id, Vec::new(), "没有符合筛选条件的 PR")
-    } else {
-        super::widget::parts(s, k, id, &feed.stack)
-    };
     (
         tools,
-        page.child(results).children(synced_footer(s, k, kind)),
+        page.child(feed_parts(s, k, id, &feed.stack, "没有符合筛选条件的 PR"))
+            .children(synced_footer(s, k, kind)),
     )
 }
 
@@ -2508,6 +2526,7 @@ fn project_cards(
     filter: PrFilter,
     query: &str,
 ) -> (usize, Vec<Value>) {
+    let current_year = chrono::Datelike::year(&chrono::Local::now());
     let mut received = 0;
     let scoped = picked.iter().find(|r| r.eq_ignore_ascii_case(query.trim()));
     let cards = picked
@@ -2529,6 +2548,7 @@ fn project_cards(
                 filter,
                 if scoped.is_some() { "" } else { query },
                 usize::MAX,
+                current_year,
             )
         })
         .collect();
@@ -2541,27 +2561,17 @@ fn pr_matches_query(pr: &Value, query: &str) -> bool {
         return true;
     }
     let lower = q.to_ascii_lowercase();
-    if pr["subject"]
-        .as_str()
-        .is_some_and(|s| s.to_ascii_lowercase().contains(&lower))
-    {
+    if ["subject", "author"].iter().any(|k| {
+        pr[*k]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&lower))
+    }) {
         return true;
     }
-    if pr["author"]
-        .as_str()
-        .is_some_and(|a| a.to_ascii_lowercase().contains(&lower))
-    {
-        return true;
-    }
-    if let Some(number) = pr["number"].as_u64() {
-        let num_str = number.to_string();
-        let hash_num = format!("#{number}");
+    pr["number"].as_u64().is_some_and(|n| {
         let q_num = lower.strip_prefix('#').unwrap_or(&lower);
-        if hash_num.contains(&lower) || (!q_num.is_empty() && num_str.contains(q_num)) {
-            return true;
-        }
-    }
-    false
+        format!("#{n}").contains(&lower) || (!q_num.is_empty() && n.to_string().contains(q_num))
+    })
 }
 
 /// GitHub returns 404 for private repository pages when the browser is signed out.
@@ -2613,18 +2623,20 @@ fn rank(label: &str) -> Option<usize> {
 }
 
 pub(super) fn mark(label: &str) -> Mark {
-    if is(label, "已合并") {
-        Mark::Merged
-    } else if is(label, "开放中") {
-        Mark::Open
-    } else if is(label, "已关闭") {
-        Mark::Closed
-    } else if is(label, "草稿") {
-        Mark::Draft
-    } else if rank(label).is_some_and(|at| at < WRONG) {
+    for (zh, kind) in [
+        ("已合并", Mark::Merged),
+        ("开放中", Mark::Open),
+        ("已关闭", Mark::Closed),
+        ("草稿", Mark::Draft),
+        ("检查未报告", Mark::Unreported),
+        ("审阅未报告", Mark::Unreported),
+    ] {
+        if is(label, zh) {
+            return kind;
+        }
+    }
+    if rank(label).is_some_and(|at| at < WRONG) {
         Mark::Wrong
-    } else if is(label, "检查未报告") || is(label, "审阅未报告") {
-        Mark::Unreported
     } else {
         Mark::Other
     }
@@ -2652,7 +2664,17 @@ pub(super) fn tracked_bot(pr: &Value) -> Option<&Value> {
 /// it stands and its number, and at the end the day it last changed. Merged or closed says
 /// itself; otherwise what is wrong comes before being a draft, and that before what is pending.
 /// The rest of its labels are in its card.
+#[cfg(test)]
 fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
+    pull_row_in_year(
+        repo,
+        private,
+        pr,
+        chrono::Datelike::year(&chrono::Local::now()),
+    )
+}
+
+fn pull_row_in_year(repo: &str, private: bool, pr: &Value, current_year: i32) -> Option<Value> {
     let number = pr["number"].as_u64().filter(|&n| n > 0)?;
     let mut labels = pr
         .list("labels")
@@ -2674,23 +2696,21 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
     };
     let mut row = row_of(
         pr["subject"].as_str().unwrap_or(""),
-        &pr["updated_at"].as_str().and_then(day).unwrap_or_default(),
+        &pr["updated_at"]
+            .as_str()
+            .and_then(|at| day_in_year(at, current_year))
+            .unwrap_or_default(),
         Some(&github_page(&format!("/{repo}/pull/{number}"), private)),
     );
     let mut notes = vec![json!([stands, tone]), json!([format!("#{number}"), ""])];
     if let Some(tracker) = tracked_bot(pr) {
         let bot_name = tracker["bot_name"].as_str().unwrap_or("").trim();
         let active = tracker["following"] == true || tracker["working"] == true;
-        let tag = if bot_name.is_empty() {
-            if active {
-                tr("Bot 跟进中")
-            } else {
-                tr("Bot 负责")
-            }
-        } else if active {
-            genmubot_client_core::i18n::t("{0} 跟进中", &[bot_name])
-        } else {
-            bot_name.to_owned()
+        let tag = match (bot_name.is_empty(), active) {
+            (true, true) => tr("Bot 跟进中"),
+            (true, false) => tr("Bot 负责"),
+            (false, true) => t("{0} 跟进中", &[bot_name]),
+            (false, false) => bot_name.to_owned(),
         };
         notes.push(json!([tag, "iris"]));
     }
@@ -2706,6 +2726,7 @@ fn project(
     filter: PrFilter,
     query: &str,
     limit: usize,
+    current_year: i32,
 ) -> Option<Value> {
     let filtered = filter != PrFilter::All || !query.trim().is_empty();
     let repo = value["repo"].as_str().unwrap_or("");
@@ -2725,7 +2746,7 @@ fn project(
         let updates = value.list("updates").iter();
         let rows: Vec<Value> = updates
             .filter(|pr| filter.matches(pr) && pr_matches_query(pr, query))
-            .filter_map(|pr| pull_row(repo, private, pr))
+            .filter_map(|pr| pull_row_in_year(repo, private, pr, current_year))
             .take(limit)
             .collect();
         if rows.is_empty() && status == "ok" {
@@ -2753,12 +2774,15 @@ fn when(at: &str) -> Option<chrono::DateTime<chrono::Local>> {
         .map(|at| at.with_timezone(&chrono::Local))
 }
 
-/// The day something happened, the year only when it is not this one.
-fn day(at: &str) -> Option<String> {
+/// The day something happened, the year only when it is not `current_year`.
+fn day_in_year(at: &str, current_year: i32) -> Option<String> {
     use chrono::Datelike;
     let at = when(at)?;
-    let this_year = at.year() == chrono::Local::now().year();
-    let form = if this_year { "%m-%d" } else { "%Y-%m-%d" };
+    let form = if at.year() == current_year {
+        "%m-%d"
+    } else {
+        "%Y-%m-%d"
+    };
     Some(at.format(form).to_string())
 }
 
@@ -2772,16 +2796,8 @@ fn day_of(event: &Value) -> Option<chrono::NaiveDate> {
 }
 
 pub(super) fn weekday_label(day: chrono::Weekday) -> String {
-    use chrono::Weekday::*;
-    tr(match day {
-        Mon => "周一",
-        Tue => "周二",
-        Wed => "周三",
-        Thu => "周四",
-        Fri => "周五",
-        Sat => "周六",
-        Sun => "周日",
-    })
+    const DAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    tr(DAYS[day.num_days_from_monday() as usize])
 }
 
 fn week_range_label(week_offset: i32) -> String {
@@ -2792,53 +2808,49 @@ fn week_range_label(week_offset: i32) -> String {
 }
 
 /// One foldable card per day, its events in order.
+#[cfg(test)]
 fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
+    day_cards_of(value, kind, usize::MAX)
+}
+
+fn day_cards_of(value: &Value, kind: &str, row_limit: usize) -> Vec<Value> {
     use chrono::Datelike;
     let today = chrono::Local::now().date_naive();
     let tomorrow = today.succ_opt().unwrap_or(today);
     let mut days: Vec<(Option<chrono::NaiveDate>, Vec<Value>)> = Vec::new();
-    for event in value.list("events") {
+    for event in value.list("events").iter().take(row_limit) {
         let date = day_of(event);
         let time = if event["all_day"] == true {
             tr("全天")
         } else {
-            let clock = |key: &str| {
-                event[key]
+            let clk = |k| {
+                event[k]
                     .as_str()
                     .and_then(when)
-                    .map(|at| at.format("%H:%M").to_string())
+                    .map(|t| t.format("%H:%M").to_string())
             };
-            match (clock("start"), clock("end")) {
-                (Some(start), Some(end)) => format!("{start} – {end}"),
-                (Some(start), None) => start,
+            match (clk("start"), clk("end")) {
+                (Some(s), Some(e)) => format!("{s} – {e}"),
+                (Some(s), None) => s,
                 _ => String::new(),
             }
         };
-        let video = event["meeting_url"]
-            .as_str()
-            .filter(|url| url.starts_with("https://"))
-            .map(|_| tr("视频会议"));
+        let video = card::https_url(event, "meeting_url").map(|_| tr("视频会议"));
         let meta = [
             time.as_str(),
             event["place"].as_str().unwrap_or(""),
             video.as_deref().unwrap_or(""),
         ]
         .into_iter()
-        .filter(|part| !part.is_empty())
+        .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\u{2003}");
-        let title = event
-            .str_nonempty("title")
-            .map_or_else(|| tr("（无标题）"), str::to_owned);
-        let url = event["url"]
-            .as_str()
-            .filter(|url| url.starts_with("https://"))
-            .or_else(|| {
-                event
-                    .str_nonempty("id")
-                    .map(|_| "https://calendar.google.com")
-            });
-        let mut row = row_of(&title, &meta, url);
+        let url = card::https_url(event, "url").or_else(|| {
+            event
+                .str_nonempty("id")
+                .map(|_| "https://calendar.google.com")
+        });
+        let mut row = row_of(&calendar::event_title(event), &meta, url);
         row["p"]["calendar_event"] = event.clone();
         row["p"]["calendar_kind"] = json!(kind);
         match days.last_mut() {
@@ -2848,34 +2860,31 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
     }
     days.into_iter()
         .map(|(date, rows)| {
-            let (title, fold) = match date {
-                Some(date) => {
-                    let wk = weekday_label(date.weekday());
-                    let label = if date == today {
-                        format!("{}\u{2003}{wk}", tr("今天"))
-                    } else if date == tomorrow {
-                        format!("{}\u{2003}{wk}", tr("明天"))
-                    } else {
-                        format!("{}\u{2003}{wk}", date.format("%m-%d"))
-                    };
-                    (label, Some(date.format("%Y-%m-%d").to_string()))
+            let props = match date {
+                Some(d) => {
+                    let head = if d == today { tr("今天") } else if d == tomorrow { tr("明天") } else { d.format("%m-%d").to_string() };
+                    json!({"title": format!("{head}\u{2003}{}", weekday_label(d.weekday())), "fold": d.format("%Y-%m-%d").to_string()})
                 }
-                None => (String::new(), None),
+                None => json!({"title": ""}),
             };
-            let mut props = json!({"title": title});
-            if let Some(key) = fold {
-                props["fold"] = json!(key);
-            }
-            let rows = with_children(json!({"t": "rows", "p": {"lined":true}}), rows);
-            with_children(json!({"t": "card", "p": props}), vec![rows])
+            rows_card(props, rows)
         })
         .collect()
 }
 
 fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) {
-    let idx = slot(kind);
-    let tail = if team(kind) { "-team" } else { "" };
+    let (idx, tail) = (slot(kind), if team(kind) { "-team" } else { "" });
     let week = s.connector_widgets.calendar_week[idx];
+    let nav = |delta: i32| {
+        move |s: &mut State| {
+            s.connector_widgets.calendar_week[idx] = if delta == 0 {
+                0
+            } else {
+                (s.connector_widgets.calendar_week[idx] + delta).clamp(-4, 8)
+            };
+            read(s);
+        }
+    };
     let center = if week == 0 {
         row()
             .key(format!("calendar-today{tail}"))
@@ -2884,30 +2893,39 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             .h(28.0)
             .center()
             .child(
-                text(format!("{}\u{2003}{}", tr("今天"), week_range_label(0)))
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_base)
-                    .truncate(),
+                card::label(
+                    k,
+                    format!("{}\u{2003}{}", tr("今天"), week_range_label(0)),
+                    12.0,
+                    500.0,
+                    k.c.text_base,
+                )
+                .truncate(),
             )
     } else {
-        crate::theme::Button::new(week_range_label(week))
+        theme::Button::new(week_range_label(week))
             .control_size(rune_kit::ControlSize::Small)
             .variant(rune_kit::ButtonVariant::Neutral)
             .disabled(!s.ready)
-            .on_press(move |s: &mut State| {
-                s.connector_widgets.calendar_week[idx] = 0;
-                read(s);
-            })
+            .on_press(nav(0))
             .build_beside_chat(s, k)
             .key(format!("calendar-today{tail}"))
             .help(tr("回到今天"))
             .grow(1.0)
             .min_w(0.0)
     };
-    let toolbar = row()
-        .w_full()
-        .gap(4.0)
-        .center_y()
+    let tool = |part, tip, glyph: &'static rune::Icon, off, on: fn(&mut State, &'static str)| {
+        icon_button_off(
+            format!("calendar-{part}{tail}"),
+            tr(tip),
+            glyph,
+            28.0,
+            k,
+            off,
+            move |s| on(s, kind),
+        )
+    };
+    let toolbar = card::h(4.0)
         .child(icon_button_off(
             format!("calendar-prev{tail}"),
             tr("上一周"),
@@ -2915,11 +2933,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             28.0,
             k,
             !s.ready || week <= -4,
-            move |s: &mut State| {
-                s.connector_widgets.calendar_week[idx] =
-                    (s.connector_widgets.calendar_week[idx] - 1).clamp(-4, 8);
-                read(s);
-            },
+            nav(-1),
         ))
         .child(center)
         .child(icon_button_off(
@@ -2929,75 +2943,65 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             28.0,
             k,
             !s.ready || week >= 8,
-            move |s: &mut State| {
-                s.connector_widgets.calendar_week[idx] =
-                    (s.connector_widgets.calendar_week[idx] + 1).clamp(-4, 8);
-                read(s);
-            },
+            nav(1),
         ))
-        .child(icon_button_off(
-            format!("calendar-new{tail}"),
-            tr("新建日程"),
+        .child(tool(
+            "new",
+            "新建日程",
             &icons::PLUS,
-            28.0,
-            k,
             !s.ready,
-            move |s: &mut State| calendar::create(s, kind),
+            calendar::create,
         ));
-
     let mut page = col().gap(10.0).children(stale_banner(s, k, kind));
     let path = calendar_path(s, kind);
     let current_ok = s.panel_cache.get(&path).filter(|v| v["error"].is_null());
-    let calendars: &[Value] = current_ok
-        .and_then(|v| v["calendars"].as_array())
-        .filter(|c| c.len() > 1)
+    fn ok_cals(v: &Value) -> Option<&[Value]> {
+        v["calendars"]
+            .as_array()
+            .filter(|c| c.len() > 1)
+            .map(Vec::as_slice)
+    }
+    let calendars = current_ok
+        .and_then(ok_cals)
         .or_else(|| {
             s.panel_cache
                 .get(&at(kind, CALENDAR))
                 .filter(|v| v["error"].is_null())
-                .and_then(|v| v["calendars"].as_array())
-                .filter(|c| c.len() > 1)
+                .and_then(ok_cals)
         })
-        .map(Vec::as_slice)
         .unwrap_or_else(|| s.connector_widgets.calendar_list[idx].as_slice());
     if calendars.len() > 1 {
         let active_id = s.connector_widgets.calendar_id[idx]
             .as_deref()
             .or_else(|| current_ok.and_then(|v| v["calendar_id"].as_str()))
             .unwrap_or("primary");
-        let mut strip =
-            super::tabs::choices(k, &format!("calendar-list{tail}"), "选择日历").gap(0.0);
-        for (i, cal) in calendars.iter().enumerate() {
-            let Some(cid) = cal.str_nonempty("id") else {
-                continue;
-            };
-            let cname = cal["name"]
-                .as_str()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or(cid);
-            let is_primary = cal["primary"] == true || cid == "primary";
-            let selected = active_id == cid || (active_id == "primary" && is_primary);
-            let target_id = (!is_primary).then(|| cid.to_owned());
-            strip = strip.child(
-                super::tabs::choice_on(
-                    k,
-                    &format!("calendar-list{tail}"),
-                    &format!("calendar-select-{i}{tail}"),
-                    cname,
-                    selected,
+        let strip_key = format!("calendar-list{tail}");
+        let strip = card::choice_strip(
+            k,
+            &strip_key,
+            "选择日历",
+            Some(7.0),
+            calendars.iter().enumerate().filter_map(|(i, cal)| {
+                let cid = cal.str_nonempty("id")?;
+                let is_primary = cal["primary"] == true || cid == "primary";
+                let target_id = (!is_primary).then(|| cid.to_owned());
+                Some((
+                    format!("calendar-select-{i}{tail}"),
+                    cal.str_nonempty("name").unwrap_or(cid).to_owned(),
+                    active_id == cid || (active_id == "primary" && is_primary),
                     !s.ready,
                     move |s: &mut State| {
                         s.connector_widgets.calendar_id[idx] = target_id.clone();
                         read(s);
                     },
-                )
-                .px(7.0),
-            );
-        }
+                ))
+            }),
+        )
+        .gap(0.0);
         page = page.child(row().w_full().child(strip.shrink().min_w(0.0).scroll_x()));
     }
     let value = match reply(s, k, &path, kind) {
-        Ok(value) => value,
+        Ok(v) => v,
         Err(status) => return (Some(toolbar), page.child(*status)),
     };
     let none = if week == 0 {
@@ -3005,9 +3009,12 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
     } else {
         "这一周没有日程。"
     };
+    let feed = feed_stack(s, &s.connector_widgets.calendar_cards[idx], &path, || {
+        day_cards_of(value, kind, usize::MAX)
+    });
     (
         Some(toolbar),
-        page.child(parts(s, k, id, day_cards(value, kind), none))
+        page.child(feed_parts(s, k, id, &feed.stack, none))
             .children(synced_footer(s, k, kind)),
     )
 }
@@ -3015,109 +3022,81 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
 fn search(s: &mut State, kind: &str) {
     let slot = slot(kind);
     let words = s.connector_widgets.query[slot].text.trim().to_owned();
-    // An empty search goes back to the pages opened last.
     s.connector_widgets.searched[slot] = (!words.is_empty()).then_some(words);
-    // Searching the same words again reads them afresh.
     s.panel_cache.remove(&notion_path(s, kind));
     read(s);
 }
 
-/// One card of pages, under the shelf's name when it has one; no card for no pages.
-fn page_card(title: Option<&str>, pages: &Value) -> Option<Value> {
-    let rows: Vec<Value> = pages
-        .as_list()
-        .iter()
-        .map(|item| {
-            let untitled = tr("未命名");
-            let name = item.str_nonempty("title").unwrap_or(&untitled);
-            // Notion's emoji for the page; a custom icon is an address, which is not drawn.
-            let name = match item["icon"].as_str().filter(|icon| !icon.contains('/')) {
-                Some(icon) => format!("{icon} {name}"),
-                None => name.to_owned(),
-            };
-            let edited = item["edited"].as_str().and_then(day).unwrap_or_default();
-            let url = item["url"]
-                .as_str()
-                .filter(|url| url.starts_with("https://"));
-            let mut row = row_of(&name, &edited, url);
-            // Pressed, the row opens the page's card; quoted into the chat it keeps its address.
-            row["p"]["notion"] = json!(url);
-            row
-        })
-        .collect();
-    (!rows.is_empty()).then(|| {
-        let mut props = json!({"title": title});
-        if let Some(label) = title {
-            props["fold"] = json!(label);
-        }
-        let rows = with_children(json!({"t": "rows", "p": {"lined": true}}), rows);
-        with_children(json!({"t": "card", "p": props}), vec![rows])
-    })
+#[cfg(test)]
+fn page_cards(value: &Value) -> Vec<Value> {
+    page_cards_of(value, usize::MAX)
 }
 
-/// What a search found, or with none every shelf of the owner's sidebar.
-fn page_cards(value: &Value) -> Vec<Value> {
-    let shelves = value.list("sections").iter();
-    shelves
-        .filter_map(|shelf| page_card(shelf["label"].as_str(), &shelf["pages"]))
-        .chain(page_card(None, &value["pages"]))
-        .collect()
+fn page_cards_of(value: &Value, mut remaining: usize) -> Vec<Value> {
+    let year = chrono::Datelike::year(&chrono::Local::now());
+    let untitled = tr("未命名");
+    let mut cards = Vec::new();
+    for (title, pages) in value
+        .list("sections")
+        .iter()
+        .map(|s| (s["label"].as_str(), &s["pages"]))
+        .chain(std::iter::once((None, &value["pages"])))
+    {
+        if remaining == 0 {
+            break;
+        }
+        let rows: Vec<Value> = pages
+            .as_list()
+            .iter()
+            .take(remaining)
+            .map(|item| {
+                let name = item.str_nonempty("title").unwrap_or(&untitled);
+                let name = item["icon"]
+                    .as_str()
+                    .filter(|i| !i.contains('/'))
+                    .map_or_else(|| name.to_owned(), |i| format!("{i} {name}"));
+                let edited = item["edited"]
+                    .as_str()
+                    .and_then(|at| day_in_year(at, year))
+                    .unwrap_or_default();
+                let url = card::https_url(item, "url");
+                let mut row = row_of(&name, &edited, url);
+                row["p"]["notion"] = json!(url);
+                row
+            })
+            .collect();
+        remaining = remaining.saturating_sub(rows.len());
+        if !rows.is_empty() {
+            let mut props = json!({"title": title});
+            if let Some(label) = title {
+                props["fold"] = json!(label);
+            }
+            cards.push(rows_card(props, rows));
+        }
+    }
+    cards
 }
 
 fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) {
     let state = &s.connector_widgets;
-    let slot = slot(kind);
-    // Both Notion widgets may be open at once: the team one's keys are its own.
-    let tail = if team(kind) { "-team" } else { "" };
+    let (slot, tail) = (slot(kind), if team(kind) { "-team" } else { "" });
     let has_search = !state.query[slot].text.is_empty() || state.searched[slot].is_some();
-    let input = TextInput::new(&state.query[slot])
-        .label(tr("搜索 Notion"))
-        .placeholder(tr("搜索 Notion"))
-        .on_edit(move |s: &mut State| &mut s.connector_widgets.query[slot])
-        .on_submit(move |s: &mut State, _| search(s, kind))
-        .on_key(move |s: &mut State, event, _| {
-            if event.key != rune::Key::Escape {
-                return false;
-            }
-            let had_text = !s.connector_widgets.query[slot].text.is_empty();
-            let had_search = s.connector_widgets.searched[slot].is_some();
-            if !had_text && !had_search {
-                return false;
-            }
-            let focused = s.connector_widgets.query[slot].focused;
-            s.connector_widgets.query[slot] = rune::TextEdit::new("");
-            s.connector_widgets.query[slot].focused = focused;
-            s.connector_widgets.searched[slot] = None;
-            read(s);
-            true
-        });
-    let input = if has_search {
-        input.trailing(super::panels::search_clear(
-            k,
-            format!("notion-search-clear{tail}"),
-            "清除搜索",
-            false,
-            move |s| {
-                let focused = s.connector_widgets.query[slot].focused;
-                s.connector_widgets.query[slot] = rune::TextEdit::new("");
-                s.connector_widgets.query[slot].focused = focused;
-                s.connector_widgets.searched[slot] = None;
-                read(s);
-            },
-        ))
-    } else {
-        input
+    let clear_notion = move |s: &mut State| {
+        card::clear_edit(&mut s.connector_widgets.query[slot]);
+        s.connector_widgets.searched[slot] = None;
+        read(s);
     };
-    let top = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            crate::theme::search(k, input, state.query[slot].focused)
-                .key(format!("notion-search{tail}"))
-                .grow(1.0)
-                .min_w(0.0),
-        )
+    let search_box = widget_search(
+        k,
+        &state.query[slot],
+        format!("notion-search{tail}"),
+        ("搜索 Notion", "搜索 Notion"),
+        move |w| &mut w.query[slot],
+        has_search.then(|| (format!("notion-search-clear{tail}"), clear_notion)),
+        Some(move |s: &mut State| search(s, kind)),
+    );
+    let top = card::h(6.0)
+        .child(search_box.grow(1.0).min_w(0.0))
         .child(icon_button_off(
             format!("notion-new{tail}"),
             tr("新建页面"),
@@ -3128,7 +3107,8 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             move |s: &mut State| notion::create(s, kind),
         ));
     let page = col().gap(10.0).children(stale_banner(s, k, kind));
-    let value = match reply(s, k, &notion_path(s, kind), kind) {
+    let path = notion_path(s, kind);
+    let value = match reply(s, k, &path, kind) {
         Ok(value) => value,
         Err(status) => return (Some(top), page.child(*status)),
     };
@@ -3137,9 +3117,12 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
     } else {
         "没有页面"
     };
+    let feed = feed_stack(s, &s.connector_widgets.notion_cards[slot], &path, || {
+        page_cards_of(value, usize::MAX)
+    });
     (
         Some(top),
-        page.child(parts(s, k, id, page_cards(value), none))
+        page.child(feed_parts(s, k, id, &feed.stack, none))
             .children(synced_footer(s, k, kind)),
     )
 }

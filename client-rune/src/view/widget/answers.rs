@@ -1,10 +1,34 @@
 //! Local changes to a reply are scoped like drafts. They never go to the Bot, the connector
 //! or a widget's program. A device keeps the most recently edited cards, not a chat archive.
 use super::*;
+use crate::composition::protected_chat_text;
+use crate::theme::{self as T, radius as R};
+use crate::view::{connector_widget as cw, icon_key, panels};
 
 const PIN_BYTES: usize = 384 * 1024;
 const RECENT: usize = 128;
 const EDIT_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    static COPY_WIDTH_CACHE: Cell<Option<(u32, &'static str, f32)>> = const { Cell::new(None) };
+}
+
+fn copy_button_width(k: &Kit, copy: &str, copied: &str) -> f32 {
+    let key = (
+        T::line(k, 12.0).to_bits(),
+        genmubot_client_core::i18n::current(),
+    );
+    if let Some((bits, lang, w)) = COPY_WIDTH_CACHE.get()
+        && (bits, lang) == key
+    {
+        return w;
+    }
+    let face = font(k, 12.0, 600.0);
+    let m = |s| rune::text::measure(s, &[], face, None).0;
+    let w = m(copy).max(m(copied)).ceil() + 24.0;
+    COPY_WIDTH_CACHE.set(Some((key.0, key.1, w)));
+    w
+}
 
 #[derive(Default)]
 pub(crate) struct Replies {
@@ -14,14 +38,12 @@ pub(crate) struct Replies {
     pub(crate) bookmarks_read: Option<(u64, Option<u32>)>,
     pub(crate) dev_context_read: Option<(u64, Option<u32>)>,
     pub(in crate::view) preview: Option<std::sync::Arc<Value>>,
-    /// Why the last button pressed in a pinned card could not open: the card and the
-    /// reason. Its pane shows it, since the chat's notice may not be on that screen.
+    /// Why the last button pressed in a pinned card could not open: the card and the reason.
     pub(in crate::view) failed: Option<(String, String)>,
     pub(crate) revision: u64,
 }
 
 impl Replies {
-    /// The cache lost what stands beside the chat: it is read again.
     pub(crate) fn read_again(&mut self) {
         (self.recent_read, self.bookmarks_read, self.dev_context_read) = (None, None, None);
     }
@@ -30,7 +52,7 @@ impl Replies {
         self.fields
             .iter()
             .rev()
-            .find(|(key, _)| key == id)
+            .find(|(k, _)| k == id)
             .map(|(_, v)| v)
     }
 
@@ -41,7 +63,7 @@ impl Replies {
         let mut entry = self
             .fields
             .iter()
-            .position(|(key, _)| key == id)
+            .position(|(k, _)| k == id)
             .and_then(|i| self.fields.remove(i))
             .unwrap_or_else(|| (id.to_owned(), json!({})));
         entry.1[field] = value;
@@ -53,35 +75,33 @@ impl Replies {
     }
 
     pub(crate) fn saved(&self) -> Value {
-        let mut left = EDIT_BYTES;
-        let mut edits = Vec::new();
+        let (mut left, mut edits) = (EDIT_BYTES, Vec::new());
         for pair in self.fields.iter().rev() {
-            let Ok(bytes) = serde_json::to_vec(pair) else {
-                continue;
-            };
-            if bytes.len() <= left {
-                left -= bytes.len();
+            if let Ok(b) = serde_json::to_vec(pair)
+                && b.len() <= left
+            {
+                left -= b.len();
                 edits.push(pair);
             }
         }
         edits.reverse();
-        json!({"edits":edits,"pins":self.pins})
+        json!({"edits": edits, "pins": self.pins})
     }
 
     pub(crate) fn restore(saved: &Value) -> Self {
         let mut cards = Self::default();
-        for entry in saved.list("edits").iter().take(RECENT) {
-            let Some(id) = entry[0]
-                .as_str()
+        let valid_id = |v: &Value| {
+            v.as_str()
                 .filter(|s| s.starts_with("reply-") && s.len() <= 80)
-            else {
+                .map(str::to_owned)
+        };
+        for entry in saved.list("edits").iter().take(RECENT) {
+            let (Some(id), Some(map)) = (valid_id(&entry[0]), entry[1].as_object()) else {
                 continue;
             };
-            if let Some(map) = entry[1].as_object() {
-                for (key, value) in map.iter().take(reply::MAX_FIELDS) {
-                    if reply::field_key(&Value::String(key.clone())) {
-                        cards.set(id, key, value.clone());
-                    }
+            for (k, v) in map.iter().take(reply::MAX_FIELDS) {
+                if reply::field_key(&Value::String(k.clone())) {
+                    cards.set(&id, k, v.clone());
                 }
             }
         }
@@ -90,13 +110,11 @@ impl Replies {
             if pin["kind"] == "reply"
                 && pin["bot_id"].is_string()
                 && pin["chat_id"].is_string()
-                && pin["id"]
+                && let Some(id) = valid_id(&pin["id"])
+                && pin["source"]
                     .as_str()
-                    .is_some_and(|s| s.starts_with("reply-") && s.len() <= 80)
-                && pin["source"].as_str().is_some_and(|s| {
-                    s.len() <= reply::MAX_BYTES && !crate::composition::protected_chat_text(s)
-                })
-                && cards.pin(pin["id"].as_str().unwrap_or_default()).is_none()
+                    .is_some_and(|s| s.len() <= reply::MAX_BYTES && !protected_chat_text(s))
+                && cards.pin(&id).is_none()
                 && let Some(left) = remaining.checked_sub(pin_bytes(pin))
             {
                 remaining = left;
@@ -117,13 +135,11 @@ impl Replies {
     pub(in crate::view) fn retain_access(&mut self, bots: &[Value]) -> Vec<String> {
         let mut lost = Vec::new();
         self.pins.retain(|pin| {
-            if can_access(bots, pin) {
-                return true;
+            let ok = can_access(bots, pin);
+            if !ok {
+                lost.extend(pin["id"].as_str().map(str::to_owned));
             }
-            if let Some(id) = pin["id"].as_str() {
-                lost.push(id.to_owned());
-            }
-            false
+            ok
         });
         if !lost.is_empty() {
             self.revision = self.revision.wrapping_add(1);
@@ -132,63 +148,51 @@ impl Replies {
     }
 }
 
-// In group conversations only an actual member may claim authorship. A stale
-// speaker must never select whichever personal connector happens to be open.
+// In group conversations only an actual member may claim authorship.
 pub(super) fn author<'a>(bots: &'a [Value], chat: &str, speaker: Option<&str>) -> Option<&'a str> {
     let bot = bots.iter().find(|b| b["id"] == chat)?;
     if let Some(members) = bot["members"].as_array() {
-        let speaker = speaker?;
-        if !members.iter().any(|id| id == speaker) {
-            return None;
-        }
+        let speaker = speaker.filter(|sp| members.iter().any(|id| id == sp))?;
         return bots.iter().find(|b| b["id"] == speaker)?["id"].as_str();
     }
-    if speaker.is_some_and(|id| id != chat) || bot["provider"] == "room" {
-        return None;
-    }
-    bot["id"].as_str()
+    (speaker.is_none_or(|id| id == chat) && bot["provider"] != "room")
+        .then(|| bot["id"].as_str())
+        .flatten()
 }
 
 fn can_access(bots: &[Value], pin: &Value) -> bool {
-    let Some(chat) = pin["chat_id"].as_str() else {
-        return false;
-    };
-    let Some(owner) = pin["bot_id"].as_str() else {
-        return false;
-    };
-    author(bots, chat, Some(owner)) == Some(owner)
+    matches!((pin["chat_id"].as_str(), pin["bot_id"].as_str()), (Some(c), Some(o)) if author(bots, c, Some(o)) == Some(o))
 }
 
 fn valid_value(value: &Value) -> bool {
     value.is_number()
         || value.is_boolean()
-        || value.as_str().is_some_and(|v| {
-            v.len() <= reply::INPUT_BYTES && !crate::composition::protected_chat_text(v)
-        })
+        || value
+            .as_str()
+            .is_some_and(|v| v.len() <= reply::INPUT_BYTES && !protected_chat_text(v))
 }
 
 pub(super) fn reset_icon(s: &State, k: &Kit, id: &str) -> El {
-    let session = s.backend_session;
-    let id = id.to_owned();
+    let (session, id) = (s.backend_session, id.to_owned());
     crate::view::icon_button_off(
         format!("answer-reset-{id}"),
         tr("恢复默认"),
         &icons::RESET,
-        28.,
+        28.0,
         k,
         s.replies.values(&id).is_none(),
         move |s| {
             if s.backend_session == session {
-                reset(s, &id)
+                reset(s, &id);
             }
         },
     )
 }
 
 pub(super) fn reset(s: &mut State, id: &str) {
-    s.replies.fields.retain(|(key, _)| key != id);
-    s.edits
-        .retain(|key, _| !key.starts_with(&format!("{id}\n")));
+    s.replies.fields.retain(|(k, _)| k != id);
+    let prefix = format!("{id}\n");
+    s.edits.retain(|k, _| !k.starts_with(&prefix));
     s.replies.revision = s.replies.revision.wrapping_add(1);
 }
 
@@ -196,36 +200,30 @@ fn pin_bytes(pin: &Value) -> usize {
     serde_json::to_vec(pin).map_or(PIN_BYTES + 1, |b| b.len())
 }
 
-// A button can ask the host to open an object, never to perform a connector write. Resolve
-// the original Bot again at click time, including for a detached pane over another chat.
-// A refusal says what the person can do about it, when there is something.
+// Resolve the original Bot again at click time, including for a detached pane over another chat.
 fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), String> {
     let closed = || tr("暂时打不开，请检查数据来源和访问权限。");
     let denied = || tr("这个 Bot 还没有获得访问权限。");
-    let Some(bot) = s.bots.iter().find(|b| b["id"] == owner && s.ready) else {
-        return Err(closed());
-    };
+    let bot = s
+        .bots
+        .iter()
+        .find(|b| b["id"] == owner && s.ready)
+        .ok_or_else(closed)?;
     match p["action"].as_str() {
         Some("github") => {
-            let Some(repo) = p["repo"]
+            let repo = p["repo"]
                 .as_str()
                 .filter(|r| crate::view::repositories::valid_repo(r))
-            else {
-                return Err(closed());
-            };
-            let Some(number) = p["number"].as_u64().filter(|n| *n > 0) else {
-                return Err(closed());
-            };
-            if bot["connectors"]
+                .ok_or_else(closed)?;
+            let number = p["number"].as_u64().filter(|n| *n > 0).ok_or_else(closed)?;
+            let has_conn = bot["connectors"]
                 .as_array()
-                .is_some_and(|apps| !apps.iter().any(|id| id == "github"))
-                || bot["github_repos"].as_array().is_some_and(|repos| {
-                    !repos.iter().any(|item| {
-                        item.as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
-                    })
-                })
-            {
+                .is_none_or(|a| a.iter().any(|id| id == "github"));
+            let has_repo = bot["github_repos"].as_array().is_none_or(|r| {
+                r.iter()
+                    .any(|i| i.as_str().is_some_and(|n| n.eq_ignore_ascii_case(repo)))
+            });
+            if !has_conn || !has_repo {
                 return Err(denied());
             }
             let kind = if bot["team"].is_object() {
@@ -233,12 +231,12 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), 
             } else {
                 "github"
             };
-            crate::view::connector_widget::open_reply_pull(s, kind, repo, number)
+            cw::open_reply_pull(s, kind, repo, number)
                 .then_some(())
                 .ok_or_else(closed)
         }
         Some("mail" | "reply") => {
-            let (Some(account), Some(address), Some(folder), Some(uid)) = (
+            let (Some(acct), Some(addr), Some(folder), Some(uid)) = (
                 p["mailbox"].as_str(),
                 p["address"].as_str().filter(|a| !a.is_empty()),
                 p["folder"].as_str(),
@@ -248,68 +246,65 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), 
             };
             if s.mail.session.is_none()
                 || s.mail.session != s.backend_session
-                || !island(s, account).is_some_and(|v| v["kind"] == "mail")
+                || !island(s, acct).is_some_and(|v| v["kind"] == "mail")
             {
                 return Err(closed());
             }
-            let relogin = tr("邮箱需要重新登录，或已换成别的账号。");
-            // Only a mailbox on screen is kept fresh. One that is just a bookmark is read
-            // now, as opening its pane would, and the next press finds it ready.
             let Some(b) = s
                 .mail
                 .boxes
-                .get(account)
+                .get(acct)
                 .filter(|b| b.relogin || (b.status.is_some() && !b.needs_refresh))
             else {
-                if s.mail.ui_for(account).is_some_and(|ui| ui.error.is_some()) {
+                if s.mail.ui_for(acct).is_some_and(|ui| ui.error.is_some()) {
                     return Err(closed());
                 }
-                if !s.mail.busy_for(account) {
-                    s.mail.ui_mut(account).settings_page = false;
-                    s.mail.open_for(account);
+                if !s.mail.busy_for(acct) {
+                    s.mail.ui_mut(acct).settings_page = false;
+                    s.mail.open_for(acct);
                 }
                 return Err(tr("邮箱正在连接，请稍后再点一次。"));
             };
             let status = b.status.as_ref();
-            if b.relogin || status.and_then(|s| s.address.as_deref()) != Some(address) {
-                return Err(relogin);
+            if b.relogin || status.and_then(|s| s.address.as_deref()) != Some(addr) {
+                return Err(tr("邮箱需要重新登录，或已换成别的账号。"));
             }
-            if !status.is_some_and(|status| status.allows_bot(owner)) {
+            if !status.is_some_and(|st| st.allows_bot(owner)) {
                 return Err(denied());
             }
-            let switch = b.folder != folder;
-            let destination = b.folders.iter().find(|f| f.name == folder);
-            if (switch && destination.is_none())
+            let (switch, dest) = (
+                b.folder != folder,
+                b.folders.iter().find(|f| f.name == folder),
+            );
+            if (switch && dest.is_none())
                 || crate::mail_operations::encode_id(uid).is_err()
                 || (!b.pop() && uid.parse::<u32>().is_err())
             {
                 return Err(closed());
             }
-            // IDs are local to a folder. A Bot may have found a message beyond the
-            // current page. Use the normal verified read, even for matching IDs in it.
-            let loaded = !switch && b.letter.as_ref().is_some_and(|l| l.id == uid);
-            let reply = p["action"] == "reply";
-            if reply && s.mail.drafts.contains_key(account) {
+            let (loaded, reply) = (
+                !switch && b.letter.as_ref().is_some_and(|l| l.id == uid),
+                p["action"] == "reply",
+            );
+            if reply && s.mail.drafts.contains_key(acct) {
                 return Err(tr("请先处理邮箱里未完成的草稿。"));
             }
             if reply
-                && (destination.and_then(|f| f.role.as_deref()) == Some("drafts")
-                    || crate::composition::protected_chat_text(body))
+                && (dest.and_then(|f| f.role.as_deref()) == Some("drafts")
+                    || protected_chat_text(body))
             {
                 return Err(closed());
             }
-            s.mail.activate(Some(account.to_owned()));
+            s.mail.activate(Some(acct.to_owned()));
             if switch {
                 s.mail.folder(folder.to_owned());
             }
             if !loaded {
-                s.mail.read_letter(
-                    uid.to_owned(),
-                    Some(crate::mail_operations::CardRead {
-                        owner: owner.to_owned(),
-                        proposal: reply.then(|| body.to_owned()),
-                    }),
-                );
+                let read = crate::mail_operations::CardRead {
+                    owner: owner.to_owned(),
+                    proposal: reply.then(|| body.to_owned()),
+                };
+                s.mail.read_letter(uid.to_owned(), Some(read));
             } else if reply && !s.mail.propose_reply(body) {
                 return Err(closed());
             }
@@ -320,61 +315,74 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), 
     }
 }
 
-/// Pull requests belong to developer mode. Without it only a team's shared read-only feed
-/// can open one, so a button that never works is not drawn and takes no place in its row.
+/// Pull requests belong to developer mode or a team's shared read-only feed.
 pub(super) fn drawn(s: &State, p: &Value) -> bool {
-    p["action"] != "github"
-        || s.developer
-        || s.islands
-            .iter()
-            .any(crate::view::connector_widget::read_only)
-}
-
-fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-    test(node) || node.list("c").iter().any(|c| any(c, test))
+    p["action"] != "github" || s.developer || s.islands.iter().any(cw::read_only)
 }
 
 fn missing_widget(s: &State, p: &Value, owner: &str) -> bool {
-    p["action"] == "widget"
-        && !p["widget"]
-            .as_str()
-            .is_some_and(|target| linked(s, target, owner))
+    p["action"] == "widget" && !p["widget"].as_str().is_some_and(|t| linked(s, t, owner))
 }
 
-// The protocol admits two actions. A hidden or unavailable first destination
-// and local tools such as copy must not demote the only way forward.
-fn has_primary(s: &State, root: &Value, owner: &str) -> bool {
-    any(root, &|node| {
-        let p = &node["p"];
-        node["t"] == "button"
-            && p["secondary"] != true
-            && matches!(
-                p["action"].as_str(),
-                Some("github" | "mail" | "reply" | "widget")
-            )
-            && drawn(s, p)
-            && !missing_widget(s, p, owner)
-    })
+/// Precomputed per-card button facts so every button avoids full-tree scans on every frame.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CardFacts {
+    pub has_primary: bool,
+    pub has_input: bool,
 }
 
-/// A card whose values can be changed always has a way back to the Bot's own figures,
-/// whether or not the Bot thought of one.
+pub(super) fn card_facts(s: &State, root: &Value, owner: &str) -> CardFacts {
+    fn walk(s: &State, n: &Value, owner: &str, out: &mut CardFacts) {
+        if out.has_primary && out.has_input {
+            return;
+        }
+        match n["t"].as_str() {
+            Some("input") => out.has_input = true,
+            Some("button")
+                if !out.has_primary
+                    && n["p"]["secondary"] != true
+                    && matches!(
+                        n["p"]["action"].as_str(),
+                        Some("github" | "mail" | "reply" | "widget")
+                    )
+                    && drawn(s, &n["p"])
+                    && !missing_widget(s, &n["p"], owner) =>
+            {
+                out.has_primary = true;
+            }
+            _ => {}
+        }
+        n.list("c").iter().for_each(|c| walk(s, c, owner, out));
+    }
+    let mut facts = CardFacts::default();
+    walk(s, root, owner, &mut facts);
+    facts
+}
+
+/// A card whose values can be changed always has a way back to the Bot's own figures.
 pub(super) fn offer_reset(root: &mut Value) {
-    let changes = |n: &Value| {
-        matches!(
-            n["t"].as_str(),
-            Some("slider" | "input" | "check" | "toggle" | "filter")
-        )
-    };
-    if root["p"]["partial"] == true
-        || !matches!(root["t"].as_str(), Some("card" | "stack"))
-        || !any(root, &changes)
-        || any(root, &|n| n["t"] == "button" && n["p"]["action"] == "reset")
-    {
+    if root["p"]["partial"] == true || !matches!(root["t"].as_str(), Some("card" | "stack")) {
         return;
     }
-    if let Some(parts) = root["c"].as_array_mut() {
-        parts.push(json!({"t":"button","p":{"action":"reset","secondary":true}}));
+    fn scan(n: &Value, field: &mut bool, reset: &mut bool) {
+        match n["t"].as_str() {
+            Some("slider" | "input" | "check" | "toggle" | "filter") => *field = true,
+            Some("button") if n["p"]["action"] == "reset" => *reset = true,
+            _ => {}
+        }
+        for c in n.list("c") {
+            if !(*field && *reset) {
+                scan(c, field, reset);
+            }
+        }
+    }
+    let (mut has_field, mut has_reset) = (false, false);
+    scan(root, &mut has_field, &mut has_reset);
+    if has_field
+        && !has_reset
+        && let Some(parts) = root["c"].as_array_mut()
+    {
+        parts.push(json!({"t": "button", "p": {"action": "reset", "secondary": true}}));
     }
 }
 
@@ -392,30 +400,29 @@ pub(super) fn button(
     root: &Arc<Value>,
     owner: &str,
     p: &Value,
+    facts: CardFacts,
 ) -> El {
     use crate::theme::Button;
-    use rune_kit::ButtonVariant;
-    let id = id.to_owned();
-    let session = s.backend_session;
+    use rune_kit::ButtonVariant as V;
+    let (id, session, gone) = (
+        id.to_owned(),
+        s.backend_session,
+        missing_widget(s, p, owner),
+    );
     let mut width = None;
-    let gone = missing_widget(s, p, owner);
     let b = match p["action"].as_str() {
         Some("reset") => Button::new(tr("恢复默认"))
             .disabled(s.replies.values(&id).is_none())
             .on_press(move |s| {
                 if s.backend_session == session {
-                    reset(s, &id)
+                    reset(s, &id);
                 }
             }),
         Some("copy") => {
-            let copy = tr("复制");
-            let copied = tr("已复制");
-            // Keep the next button under the pointer while feedback comes and goes.
-            let measure = |word: &str| rune::text::measure(word, &[], font(k, 12., 600.), None).0;
-            width = Some(measure(&copy).max(measure(&copied)).ceil() + 24.);
-            let label = if s.copied(&id) { copied } else { copy };
+            let (copy, copied) = (tr("复制"), tr("已复制"));
+            width = Some(copy_button_width(k, &copy, &copied));
             let content = root.clone();
-            Button::new(label).on_press_tx(move |s, tx| {
+            Button::new(if s.copied(&id) { copied } else { copy }).on_press_tx(move |s, tx| {
                 if s.backend_session == session {
                     tx.copy(reply::markdown(&content));
                     s.mark_copied(&id);
@@ -432,10 +439,8 @@ pub(super) fn button(
                 "reply" => tr("拟回复"),
                 _ => tr("打开挂件"),
             };
-            let pin = s.replies.pin(&id);
-            let owner = owner.to_owned();
-            let view = s.chat_view;
-            let fixed = pin.is_some();
+            let (owner, view, fixed) =
+                (owner.to_owned(), s.chat_view, s.replies.pin(&id).is_some());
             let body = p["field"]
                 .as_str()
                 .and_then(|key| draft_text(root, key))
@@ -449,33 +454,29 @@ pub(super) fn button(
                         return;
                     }
                     s.replies.failed = None;
-                    if fixed {
-                        if !s
-                            .replies
+                    let valid = if fixed {
+                        s.replies
                             .pin(&id)
                             .is_some_and(|v| v["bot_id"] == owner && can_access(&s.bots, v))
-                        {
-                            return;
-                        }
-                    } else if s.chat_view != view
-                        || s.selected
-                            .as_deref()
-                            .and_then(|chat| author(&s.bots, chat, Some(&owner)))
-                            != Some(owner.as_str())
-                    {
+                    } else {
+                        s.chat_view == view
+                            && s.selected
+                                .as_deref()
+                                .and_then(|chat| author(&s.bots, chat, Some(&owner)))
+                                == Some(owner.as_str())
+                    };
+                    if !valid {
                         return;
                     }
                     let opened = if props["action"] == "widget" {
                         props["widget"]
                             .as_str()
-                            .filter(|target| linked(s, target, &owner))
-                            .map(|target| island_dock::show_related(s, target, tx))
+                            .filter(|t| linked(s, t, &owner))
+                            .map(|t| island_dock::show_related(s, t, tx))
                             .ok_or_else(|| tr("暂时打不开，请检查数据来源和访问权限。"))
                     } else {
                         open_object(s, &owner, &props, &body)
                     };
-                    // A pinned card may be in its own window or fill a phone: the chat's
-                    // notice is not on that screen, so the reason stays with the card.
                     match opened {
                         Ok(()) => {}
                         Err(why) if pane => s.replies.failed = Some((id.clone(), why)),
@@ -485,35 +486,25 @@ pub(super) fn button(
         }
         _ => return el(),
     };
-    // Copy and reset are the reader's own tools. Only a way onward is the main action, or in a
-    // form with no other, copying what was filled in.
     let button = b
         .variant(match p["action"].as_str() {
-            Some("reset") => ButtonVariant::Ghost,
-            Some("copy")
-                if any(root, &|node| node["t"] == "input") && !has_primary(s, root, owner) =>
-            {
-                ButtonVariant::Submit
-            }
-            Some("copy") => ButtonVariant::Neutral,
-            _ if gone || (p["secondary"] == true && has_primary(s, root, owner)) => {
-                ButtonVariant::Neutral
-            }
-            _ => ButtonVariant::Submit,
+            Some("reset") => V::Ghost,
+            Some("copy") if facts.has_input && !facts.has_primary => V::Submit,
+            Some("copy") => V::Neutral,
+            _ if gone || (p["secondary"] == true && facts.has_primary) => V::Neutral,
+            _ => V::Submit,
         })
         .control_size(rune_kit::ControlSize::Small)
         .build_wrapped(k);
-    match width {
-        Some(w) => button.w(w),
-        None => button,
+    if let Some(w) = width {
+        button.w(w)
+    } else {
+        button
     }
 }
 
-/// Live data always belongs to an existing widget owned by this Bot. Keep its original
-/// approval, connector identity, version checks and timers; a reply cannot supply code.
 fn live_id<'a>(s: &State, root: &'a Value, owner: &str) -> Option<&'a str> {
-    let id = root["p"]["live"].as_str()?;
-    linked(s, id, owner).then_some(id)
+    root["p"]["live"].as_str().filter(|id| linked(s, id, owner))
 }
 
 fn linked(s: &State, id: &str, owner: &str) -> bool {
@@ -531,43 +522,39 @@ pub(super) fn folds(node: &Value) -> bool {
         || (p["fold"] != false && p["folded"].is_boolean())
 }
 
-/// The title a reply's card stands under, which is also the key that keeps it.
 pub(super) fn titled(root: &Value) -> Option<&str> {
     (root["t"] == "card" && !folds(root))
         .then(|| root["p"]["title"].as_nonempty_str())
         .flatten()
 }
 
-/// The look of a card's title: an icon and its words on the wash a reply's links wear.
 pub(super) fn title_chip(k: &Kit, title: &str, glyph: &'static rune::Icon, on: bool) -> El {
     let ink = k.c.text_accent;
     row()
-        .min_w(0.)
+        .min_w(0.0)
         .shrink()
-        .min_h(28.)
-        .px(8.)
-        .py(4.)
-        .gap(6.)
+        .min_h(28.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
         .center_y()
-        .radius(crate::theme::radius::MD)
+        .radius(R::MD)
         .fill(if on {
-            crate::theme::chosen_fill(k)
+            T::chosen_fill(k)
         } else {
             ink.alpha(0.1)
         })
-        .child(rune::icon(glyph, 14.).color(ink))
+        .child(rune::icon(glyph, 14.0).color(ink))
         .child(
             text(title.to_owned())
-                .font(font(k, 13., 500.))
+                .font(font(k, 13.0, 500.0))
                 .color(ink)
-                .min_w(0.)
+                .min_w(0.0)
                 .shrink()
                 .wrap_anywhere(),
         )
 }
 
-// Both entry points use the original reply identity. Dragging or reopening a recent
-// card must never create a second snapshot, timer or desktop window.
 fn pin_handle(
     s: &State,
     k: &Kit,
@@ -578,34 +565,31 @@ fn pin_handle(
     recent: Option<(i64, usize)>,
 ) -> El {
     let live = live_id(s, root, owner);
-    let target = live.unwrap_or(id);
-    let pinned = s.replies.pins.iter().any(|p| p["id"] == id);
+    let (target, pinned) = (
+        live.unwrap_or(id),
+        s.replies.pins.iter().any(|p| p["id"] == id),
+    );
     let new = (live.is_none() && !pinned).then(|| {
         let name = reply::card_name(root);
-        std::sync::Arc::new(
-            json!({"kind":"reply","id":id,"name":if name.is_empty(){tr("挂件")}else{name},
-            "source":source,"bot_id":owner,"chat_id":s.selected}),
-        )
+        let title = if name.is_empty() { tr("挂件") } else { name };
+        Arc::new(json!({"kind":"reply","id":id,"name":title,"source":source,"bot_id":owner,"chat_id":s.selected}))
     });
-    let session = s.backend_session;
-    let view = s.chat_view;
-    let open = target.to_owned();
-    let pin = new.clone();
-    let label = if live.is_some() {
-        tr("打开实时挂件")
+    let (session, view, open, pin) = (
+        s.backend_session,
+        s.chat_view,
+        target.to_owned(),
+        new.clone(),
+    );
+    let (label, glyph) = if live.is_some() {
+        (tr("打开实时挂件"), &icons::REFRESH)
     } else if pinned {
-        tr("打开挂件")
+        (tr("打开挂件"), &icons::PIN)
     } else {
-        tr("固定到侧边栏")
-    };
-    let glyph = if live.is_some() {
-        &icons::REFRESH
-    } else {
-        &icons::PIN
+        (tr("固定到侧边栏"), &icons::PIN)
     };
     let key = recent.map_or_else(
         || format!("answer-pin-{id}"),
-        |(entry, ordinal)| format!("chat-side-pin-{entry}-{ordinal}"),
+        |(e, o)| format!("chat-side-pin-{e}-{o}"),
     );
     let press = move |s: &mut State, tx: &mut rune::Tx| {
         if session != s.backend_session
@@ -618,7 +602,7 @@ fn pin_handle(
         if pin.as_deref().is_none_or(|p| pin_card(s, p)) {
             if recent.is_some() {
                 if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
-                    crate::view::panels::close(s);
+                    panels::close(s);
                 }
                 crate::view::chat_side::close_overlay(s);
             }
@@ -632,21 +616,23 @@ fn pin_handle(
                 .role("button")
                 .label(format!("{title}: {label}"))
                 .focusable(true)
-                .focus_halo(k, crate::theme::radius::MD)
-                .hover(crate::theme::hover_fill(k))
+                .focus_halo(k, R::MD)
+                .hover(T::hover_fill(k))
                 .help(label.clone())
                 .on_press(press);
-            let chip = crate::view::icon_key::keeps_typing(chip, crate::view::quota::PHONE);
-            crate::view::icon_key::say_name(chip, label)
+            icon_key::say_name(
+                icon_key::keeps_typing(chip, crate::view::quota::PHONE),
+                label,
+            )
         }
-        None => crate::view::icon_key::icon_key_tx(
+        None => icon_key::icon_key_tx(
             key,
             label,
             glyph,
-            if recent.is_some() { 24. } else { 28. },
+            if recent.is_some() { 24.0 } else { 28.0 },
             k,
             if pinned {
-                crate::view::icon_key::Look::accent()
+                icon_key::Look::accent()
             } else {
                 Default::default()
             },
@@ -666,19 +652,19 @@ pub(in crate::view) fn recent_pin_key(
         return None;
     }
     let chat = s.selected.as_deref()?;
-    let index = s
+    let idx = s
         .messages
         .iter()
         .rposition(|m| crate::presentation::has_entry(m, entry_id))?;
-    let (part, msg_key) = crate::view::timeline::card_part_and_key(s, index, entry_id)?;
+    let (part, msg_key) = crate::view::timeline::card_part_and_key(s, idx, entry_id)?;
     if part["streaming"] == true {
         return None;
     }
     let source = crate::view::markdown::reply_card_source(part["text"].as_str()?, ordinal)?;
-    let root = parsed(&source, false, None)?;
+    let root = parsed(&source, false)?;
     let speaker = part["speaker_id"]
         .as_str()
-        .or_else(|| s.messages[index]["speaker_id"].as_str());
+        .or_else(|| s.messages[idx]["speaker_id"].as_str());
     let owner = author(&s.bots, chat, speaker)?;
     let id = genmubot_client_core::preferences::reply_card_id(&s.draft_key(), &msg_key, ordinal);
     Some(pin_handle(
@@ -702,10 +688,7 @@ pub(in crate::view) fn pin_card(s: &mut State, pin: &Value) -> bool {
     if s.replies.pins.iter().any(|item| item["id"] == id) {
         return true;
     }
-    if pin["source"]
-        .as_str()
-        .is_none_or(crate::composition::protected_chat_text)
-    {
+    if pin["source"].as_str().is_none_or(protected_chat_text) {
         s.error = Some(crate::composition::protected_chat_notice());
         return false;
     }
@@ -721,19 +704,16 @@ pub(in crate::view) fn pin_card(s: &mut State, pin: &Value) -> bool {
 }
 
 pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
-    let Some(node) = s
-        .replies
-        .pin(id)
+    let pin = s.replies.pin(id);
+    let Some(node) = pin
         .and_then(|p| p["source"].as_str())
-        .and_then(|source| parsed(source, false, s.replies.values(id)))
+        .and_then(|src| parsed_for(s, src, false, id))
     else {
         return text(tr("卡片没能显示"))
-            .font(font(k, 13., 400.))
+            .font(font(k, 13.0, 400.0))
             .color(k.c.text_muted);
     };
-    let owner = s
-        .replies
-        .pin(id)
+    let owner = pin
         .filter(|p| can_access(&s.bots, p))
         .and_then(|p| p["bot_id"].as_str())
         .unwrap_or_default();
@@ -743,46 +723,42 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
         (&node, owner),
         id,
         &format!("pane-{id}"),
-        room.max(120.),
+        room.max(120.0),
         None,
     );
     let failed = s
         .replies
         .failed
         .as_ref()
-        .filter(|(card, _)| card == id)
+        .filter(|(c, _)| c == id)
         .map(|(_, why)| {
             text(why.clone())
                 .key("pane-status")
-                .font(font(k, 12., 400.))
+                .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere()
         });
-    // A card taller than its pane scrolls, as every other widget does. The view reaches
-    // into the pane's own padding: the card keeps the width it was laid out for, and a
-    // focus ring or a row's tint at its edge is not cut. The reason stays under the view,
-    // in sight wherever the card is scrolled to.
     let view = crate::view::parts::scrollbar(
         k,
         col()
             .key(format!("pane-scroll-{id}"))
-            .grow(1.)
-            .min_h(0.)
+            .grow(1.0)
+            .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .ml(-12.)
-            .pl(12.)
-            .mt(-crate::theme::RING)
-            .pt(crate::theme::RING)
+            .ml(-12.0)
+            .pl(12.0)
+            .mt(-T::RING)
+            .pt(T::RING)
             .mr(-crate::view::parts::SCROLL_ROOM)
             .child(card),
     );
     col()
         .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .gap(8.)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
         .child(view)
         .children(failed)
 }
@@ -952,7 +928,6 @@ mod tests {
         crate::fixtures::mail_letter(&mut s);
         s.backend_session = s.mail.session;
         let p = json!({"action":"mail","mailbox":"fixture-mail","address":"hello@example.com","folder":"Archive","id":"321"});
-        // Not open to this Bot, and then another account: each says so.
         let why = open_object(&mut s, "fixture-main", &p, "").unwrap_err();
         assert_eq!(why, tr("这个 Bot 还没有获得访问权限。"));
         let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
@@ -961,8 +936,6 @@ mod tests {
         other["address"] = json!("other@example.invalid");
         let why = open_object(&mut s, "fixture-main", &other, "").unwrap_err();
         assert_eq!(why, tr("邮箱需要重新登录，或已换成别的账号。"));
-        // A mailbox that is only a bookmark is stale after a reconnect. The press reads
-        // it again instead of blaming access, and leaves the mailbox in front alone.
         s.mail.boxes.get_mut("fixture-mail").unwrap().needs_refresh = true;
         s.mail.activate(None);
         let (front, queued) = (s.mail.current.clone(), s.mail.actions.len());
@@ -989,7 +962,6 @@ mod tests {
             offered(json!({"t":"stack","c":[{"t":"columns","c":[slider]}]})),
             1
         );
-        // The Bot's own, nothing to change, only a disclosure, or still arriving.
         assert_eq!(offered(json!({"t":"card","c":[slider, reset]})), 1);
         assert_eq!(offered(json!({"t":"card","c":["Words"]})), 0);
         assert_eq!(
@@ -1013,7 +985,6 @@ mod tests {
             name(json!([{"t":"pairs","p":{"items":[["CPU",16]]}}])),
             "CPU: 16"
         );
-        // The marks of the readable text go; a minus sign is part of the words.
         let nested = json!([{"t":"card","p":{"title":"Weather"},"c":["Sunny"]}]);
         assert_eq!(name(nested), "Weather");
         assert_eq!(name(json!(["-5 degrees tonight"])), "-5 degrees tonight");

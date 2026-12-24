@@ -1,54 +1,43 @@
-//! Snap only on release. The work area and any other parked faces are sampled
-//! once here, never during pointer motion or a normal widget render.
+//! Snap on release. Work area and parked faces are sampled once here.
 use super::*;
 
 const REACH: f32 = 24.;
 const GAP: f32 = 6.;
 
-fn in_bounds([left, top, width, height]: [f64; 4], (x, y): (f32, f32)) -> bool {
-    (left..left + width).contains(&f64::from(x)) && (top..top + height).contains(&f64::from(y))
-}
-
-pub(super) fn display_at(displays: &[rune::Display], point: (f32, f32)) -> Option<&rune::Display> {
-    displays
-        .iter()
-        .find(|d| in_bounds(d.native_bounds(), point))
+pub(super) fn display_at(displays: &[rune::Display], (x, y): (f32, f32)) -> Option<&rune::Display> {
+    displays.iter().find(|d| {
+        let [l, t, w, h] = d.native_bounds();
+        (l..l + w).contains(&f64::from(x)) && (t..t + h).contains(&f64::from(y))
+    })
 }
 
 fn outer_sides(displays: &[rune::Display], d: &rune::Display, (px, py): (f32, f32)) -> [bool; 4] {
-    let bounds @ [left, top, width, height] = d.native_bounds();
-    let exposed = |probe: (f32, f32)| {
+    let b @ [l, t, w, h] = d.native_bounds();
+    let exposed = |probe| {
         !displays
             .iter()
-            .any(|other| other.native_bounds() != bounds && in_bounds(other.native_bounds(), probe))
+            .any(|o| o.native_bounds() != b && display_at(std::slice::from_ref(o), probe).is_some())
     };
     [
-        exposed((left as f32 - 2., py)),
-        exposed(((left + width) as f32 + 2., py)),
-        exposed((px, top as f32 - 2.)),
-        exposed((px, (top + height) as f32 + 2.)),
+        exposed((l as f32 - 2., py)),
+        exposed(((l + w) as f32 + 2., py)),
+        exposed((px, t as f32 - 2.)),
+        exposed((px, (t + h) as f32 + 2.)),
     ]
 }
 
-fn unit(scale: f64) -> f32 {
-    if cfg!(target_os = "macos") {
-        1.
-    } else {
-        scale as f32
-    }
-}
-
 fn work(d: &rune::Display) -> [f32; 4] {
-    let ((x, y), (w, h)) = d.work_area();
-    let (left, top) = desktop_point((x, y), d.scale as f32);
-    let (width, height) = desktop_point((w as i32, h as i32), d.scale as f32);
-    [left, top, width, height]
+    let (pos, sz) = d.work_area();
+    desktop_rect(pos, sz, d.scale)
 }
 
 fn rect(f: Frame) -> [f32; 4] {
-    let (x, y) = desktop_point(f.position, f.scale as f32);
-    let (w, h) = desktop_point((f.size.0 as i32, f.size.1 as i32), f.scale as f32);
-    [x, y, w, h]
+    desktop_rect(f.position, f.size, f.scale)
+}
+
+fn center_of(f: Frame) -> (f32, f32) {
+    let [x, y, w, h] = rect(f);
+    (x + w * 0.5, y + h * 0.5)
 }
 
 #[cfg(test)]
@@ -58,12 +47,11 @@ fn closest(area: [f32; 4], point: (f32, f32), scale: f64, previous: Option<Side>
 
 fn closest_outer(
     [x, y, w, h]: [f32; 4],
-    point: (f32, f32),
+    (px, py): (f32, f32),
     scale: f64,
-    previous: Option<Side>,
+    prev: Option<Side>,
     outer: [bool; 4],
 ) -> Option<Side> {
-    let (px, py) = point;
     [
         (Side::Left, px - x, outer[0]),
         (Side::Right, x + w - px, outer[1]),
@@ -71,17 +59,14 @@ fn closest_outer(
         (Side::Bottom, y + h - py, outer[3]),
     ]
     .into_iter()
-    .filter(|&(_, _, allowed)| allowed)
+    .filter(|&(_, _, ok)| ok)
     .min_by(|a, b| a.1.total_cmp(&b.1))
-    .filter(|&(side, distance, _)| {
-        // A parked icon's center is slightly farther from the edge than the
-        // initial hit zone. Allow sliding it along the edge by its center.
-        let reach = if Some(side) == previous {
+    .filter(|&(side, dist, _)| {
+        dist <= (if Some(side) == prev {
             ISLAND + GAP
         } else {
             REACH
-        };
-        distance <= reach * unit(scale)
+        }) * unit(scale)
     })
     .map(|(side, _, _)| side)
 }
@@ -90,20 +75,16 @@ fn occupied(s: &State, except: &str) -> Vec<[f32; 4]> {
     let mut slots = Vec::new();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     slots.extend(crate::desktop::edge::occupied());
-    for (id, w) in &s.island_dock.windows {
-        if id != except
-            && w.side.is_some()
-            && let Some(f) = w.compact
-        {
-            slots.push(rect(f));
-        }
-    }
+    slots.extend(
+        s.island_dock
+            .windows
+            .iter()
+            .filter(|(id, w)| id.as_str() != except && w.side.is_some())
+            .filter_map(|(_, w)| w.compact.map(rect)),
+    );
     slots
 }
 
-// Work in desktop coordinates along the edge. The nearest free position
-// is either the desired one or just before/after another parked rectangle.
-// Testing both axes also prevents icons at perpendicular edges colliding.
 fn slot(
     [x, y, w, h]: [f32; 4],
     scale: f64,
@@ -112,16 +93,15 @@ fn slot(
     occupied: &[[f32; 4]],
 ) -> Option<Frame> {
     let size = (f64::from(ISLAND) * scale).round() as u32;
-    let icon = size as f32 * unit(scale) / scale as f32;
-    let gap = GAP * unit(scale);
-    let vertical = matches!(side, Side::Left | Side::Right);
-    let (a, b, len, depth, center) = if vertical {
+    let (u, s) = (unit(scale), scale as f32);
+    let (icon, gap) = (size as f32 * u / s, GAP * u);
+    let vert = matches!(side, Side::Left | Side::Right);
+    let (a, b, len, depth, center) = if vert {
         (y, x, h, w, point.1)
     } else {
         (x, y, w, h, point.0)
     };
-    let min = a + gap;
-    let max = a + len - icon - gap;
+    let (min, max) = (a + gap, a + len - icon - gap);
     if min > max || depth < icon + gap * 2. {
         return None;
     }
@@ -131,17 +111,14 @@ fn slot(
     } else {
         b + depth - icon - gap
     };
-    let mut blocked = Vec::new();
-    for &[left, top, width, height] in occupied {
-        let (start, other, length, span) = if vertical {
-            (top, left, height, width)
-        } else {
-            (left, top, width, height)
-        };
-        if other < across + icon + gap && other + span + gap > across {
-            blocked.push((start - icon - gap, start + length + gap));
-        }
-    }
+    let blocked: Vec<_> = occupied
+        .iter()
+        .filter_map(|&[l, t, ow, oh]| {
+            let (st, ot, ln, sp) = if vert { (t, l, oh, ow) } else { (l, t, ow, oh) };
+            (ot < across + icon + gap && ot + sp + gap > across)
+                .then_some((st - icon - gap, st + ln + gap))
+        })
+        .collect();
     let along = std::iter::once(desired)
         .chain(blocked.iter().flat_map(|&(lo, hi)| [lo, hi]))
         .filter(|&n| (min..=max).contains(&n) && !blocked.iter().any(|&(lo, hi)| lo < n && n < hi))
@@ -151,11 +128,11 @@ fn slot(
                 .total_cmp(&(b - desired).abs())
                 .then(a.total_cmp(b))
         })?;
-    let pixel = |n: f32| (n * scale as f32 / unit(scale)).round() as i32;
-    let position = if vertical {
-        (pixel(across), pixel(along))
+    let px = |n: f32| (n * s / u).round() as i32;
+    let position = if vert {
+        (px(across), px(along))
     } else {
-        (pixel(along), pixel(across))
+        (px(along), px(across))
     };
     Some(Frame {
         position,
@@ -165,10 +142,8 @@ fn slot(
 }
 
 pub(super) fn park(s: &mut State, id: &str, point: (f32, f32), tx: &mut Tx) -> bool {
-    if id == USAGE && super::super::park_usage_edge(s, point, tx) {
-        return true;
-    }
-    park_on(s, id, point, &rune::displays(), tx)
+    (id == USAGE && super::super::park_usage_edge(s, point, tx))
+        || park_on(s, id, point, &rune::displays(), tx)
 }
 
 pub(super) fn park_on(
@@ -182,8 +157,13 @@ pub(super) fn park_on(
         return false;
     };
     let area = work(d);
-    let outer = outer_sides(displays, d, point);
-    let Some(side) = closest_outer(area, point, d.scale, snapped(s, id), outer) else {
+    let Some(side) = closest_outer(
+        area,
+        point,
+        d.scale,
+        snapped(s, id),
+        outer_sides(displays, d, point),
+    ) else {
         return false;
     };
     let Some(frame) = slot(area, d.scale, side, point, &occupied(s, id)) else {
@@ -192,8 +172,7 @@ pub(super) fn park_on(
     let Some(entry) = s.island_dock.windows.get_mut(id) else {
         return false;
     };
-    entry.compact = Some(frame);
-    entry.side = Some(side);
+    (entry.compact, entry.side) = (Some(frame), Some(side));
     if entry.mode == Mode::Icon
         && let Some(w) = &entry.handle
     {
@@ -204,7 +183,7 @@ pub(super) fn park_on(
         entry.mode = Mode::Icon;
         spawn(s, id, tx);
     }
-    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    s.island_dock.bump_layouts();
     tx.animated();
     true
 }
@@ -221,58 +200,123 @@ pub(super) fn release(s: &mut State, id: &str, tx: &mut Tx) {
                 entry.compact = Some(Frame::from(p));
             }
         }
-        s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+        s.island_dock.bump_layouts();
         tx.animated();
     }
 }
 
+fn repack_parked(
+    s: &mut State,
+    displays: &[rune::Display],
+    fallback: Option<&rune::Display>,
+    only_id: Option<&str>,
+    overlap: Option<[f32; 4]>,
+    clear_missing: bool,
+    restoring: bool,
+) -> bool {
+    let ids: Vec<_> = match only_id {
+        Some(id) => vec![id.to_owned()],
+        None => s.island_dock.windows.keys().cloned().collect(),
+    };
+    let mut moved = false;
+    let mut slots = if restoring {
+        Vec::new()
+    } else {
+        occupied(s, "")
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if restoring {
+        slots.extend(crate::desktop::edge::occupied());
+    }
+    for id in ids {
+        let ok = !restoring || allowed(s, &id);
+        let (side, frame, host) = {
+            let Some(w) = s.island_dock.windows.get_mut(&id) else {
+                continue;
+            };
+            let side = if restoring { w.side.take() } else { w.side };
+            let (Some(side), Some(frame)) = (side, w.compact) else {
+                continue;
+            };
+            if restoring && (w.mode == Mode::Island || frame.validated().is_none() || !ok) {
+                continue;
+            }
+            (
+                side,
+                frame,
+                only_id.and_then(|_| w.handle.as_ref()?.display()),
+            )
+        };
+        let r = rect(frame);
+        if let Some([l, t, sw, sh]) = overlap {
+            let gap = GAP * unit(frame.scale);
+            if r[0] + r[2] + gap <= l
+                || r[1] + r[2] + gap <= t
+                || r[0] >= l + sw + gap
+                || r[1] >= t + sh + gap
+            {
+                continue;
+            }
+        }
+        if !restoring && let Some(i) = slots.iter().position(|v| *v == r) {
+            slots.swap_remove(i);
+        }
+        let c = center_of(frame);
+        let next = display_at(displays, c)
+            .or(host.as_ref().or(fallback))
+            .and_then(|d| slot(work(d), d.scale, side, c, &slots));
+        if let Some(dest) = next {
+            slots.push(rect(dest));
+            if let Some(w) = s.island_dock.windows.get_mut(&id)
+                && (restoring || clear_missing || frame.position != dest.position)
+            {
+                moved |= frame.position != dest.position;
+                w.compact = Some(dest);
+                if restoring {
+                    w.side = Some(side);
+                }
+                if overlap.is_some()
+                    && w.mode == Mode::Icon
+                    && let Some(h) = &w.handle
+                {
+                    let [dx, dy, ..] = rect(dest);
+                    move_window(h, dx, dy);
+                }
+            }
+        } else if clear_missing && let Some(w) = s.island_dock.windows.get_mut(&id) {
+            (w.compact, w.side) = (None, None);
+        } else if !restoring {
+            slots.push(r);
+        }
+    }
+    moved
+}
+
 pub(super) fn revalidate_compact(s: &mut State, id: &str) {
     let displays = rune::displays();
-    if displays.is_empty() {
-        return;
-    }
     let Some(f) = s
         .island_dock
         .windows
         .get(id)
         .and_then(|w| w.compact)
-        .filter(|f| f.validated().is_some())
+        .filter(|f| !displays.is_empty() && f.validated().is_some())
     else {
         return;
     };
-    let [x, y, w, h] = rect(f);
-    let center = (x + w * 0.5, y + h * 0.5);
-    if display_at(&displays, center).is_some() {
+    if display_at(&displays, center_of(f)).is_some() {
         return;
     }
-    let side = s.island_dock.windows.get(id).and_then(|w| w.side);
-    if let Some(side) = side {
-        let host = s
-            .island_dock
-            .windows
-            .get(id)
-            .and_then(|w| w.handle.as_ref())
-            .and_then(rune::WindowHandle::display);
-        let fallback = host
-            .as_ref()
-            .or_else(|| displays.iter().find(|d| d.primary))
+    if s.island_dock.windows.get(id).and_then(|w| w.side).is_some() {
+        let primary = displays
+            .iter()
+            .find(|d| d.primary)
             .or_else(|| displays.first());
-        let next = fallback.and_then(|d| slot(work(d), d.scale, side, center, &occupied(s, id)));
-        if let Some(entry) = s.island_dock.windows.get_mut(id) {
-            if let Some(dest) = next {
-                entry.compact = Some(dest);
-            } else {
-                entry.side = None;
-                entry.compact = None;
-            }
-        }
-    } else if let Some(entry) = s.island_dock.windows.get_mut(id) {
-        entry.compact = None;
+        repack_parked(s, &displays, primary, Some(id), None, true, false);
+    } else if let Some(w) = s.island_dock.windows.get_mut(id) {
+        w.compact = None;
     }
 }
 
-// The strip can arrive after widget restoration or move over an icon.
-// A cheap comparison avoids monitor/position queries on ordinary ticks.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn strip_moved(s: &mut State) -> bool {
     let next = crate::desktop::edge::occupied();
@@ -280,52 +324,14 @@ pub(super) fn strip_moved(s: &mut State) -> bool {
         return false;
     }
     s.island_dock.strip_rect = next;
-    let Some([left, top, width, height]) = next else {
+    let Some(strip) = next.filter(|_| s.island_dock.windows.values().any(|w| w.side.is_some()))
+    else {
         return false;
     };
-    if !s.island_dock.windows.values().any(|w| w.side.is_some()) {
-        return false;
-    }
-    let displays = rune::displays();
-    let mut moved = false;
-    let mut slots = occupied(s, "");
-    for w in s.island_dock.windows.values_mut() {
-        let (Some(side), Some(frame)) = (w.side, w.compact) else {
-            continue;
-        };
-        let [x, y, size, _] = rect(frame);
-        let gap = GAP * unit(frame.scale);
-        if x + size + gap <= left
-            || y + size + gap <= top
-            || x >= left + width + gap
-            || y >= top + height + gap
-        {
-            continue;
-        }
-        let point = (x + size * 0.5, y + size * 0.5);
-        let Some(d) = display_at(&displays, point) else {
-            continue;
-        };
-        let Some(index) = slots.iter().position(|r| *r == rect(frame)) else {
-            continue;
-        };
-        slots.swap_remove(index);
-        let dest = slot(work(d), d.scale, side, point, &slots).unwrap_or(frame);
-        slots.push(rect(dest));
-        if frame.position != dest.position {
-            moved = true;
-            w.compact = Some(dest);
-            if w.mode == Mode::Icon
-                && let Some(handle) = &w.handle
-            {
-                let [dx, dy, ..] = rect(dest);
-                move_window(handle, dx, dy);
-            }
-        }
-    }
+    let moved = repack_parked(s, &rune::displays(), None, None, Some(strip), false, false);
     if moved {
         super::super::edge_peek::dismiss(s);
-        s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+        s.island_dock.bump_layouts();
     }
     moved
 }
@@ -335,35 +341,12 @@ pub(super) fn restore(s: &mut State) {
         return;
     }
     let displays = rune::displays();
-    let Some(primary) = displays
+    if let Some(primary) = displays
         .iter()
         .find(|d| d.primary)
         .or_else(|| displays.first())
-    else {
-        return;
-    };
-    let mut saved = Vec::new();
-    for (id, w) in &mut s.island_dock.windows {
-        if let Some(side) = w.side.take()
-            && w.mode != Mode::Island
-            && let Some(f) = w.compact.filter(|f| f.validated().is_some())
-        {
-            saved.push((id.clone(), side, f));
-        }
-    }
-    for (id, side, f) in saved {
-        if !allowed(s, &id) {
-            continue;
-        }
-        let [x, y, w, h] = rect(f);
-        let point = (x + w * 0.5, y + h * 0.5);
-        let d = display_at(&displays, point).unwrap_or(primary);
-        if let Some(frame) = slot(work(d), d.scale, side, point, &occupied(s, &id))
-            && let Some(entry) = s.island_dock.windows.get_mut(&id)
-        {
-            entry.compact = Some(frame);
-            entry.side = Some(side);
-        }
+    {
+        repack_parked(s, &displays, Some(primary), None, None, false, true);
     }
 }
 
@@ -373,18 +356,20 @@ pub(super) fn fit_new(frame: &mut Frame, point: (f32, f32)) {
     let Some(d) = display_at(&displays, point) else {
         return;
     };
-    let pixel = |n: f32| (n * d.scale as f32).round() as i32;
-    let origin = (
-        pixel(point.0 / unit(d.scale) - 24.),
-        pixel(point.1 / unit(d.scale) - 24.),
+    let u = unit(d.scale);
+    *frame = full_at(
+        (
+            px_i32(point.0 / u - 24., d.scale),
+            px_i32(point.1 / u - 24., d.scale),
+        ),
+        d.scale,
+        d.work_area(),
     );
-    *frame = full_at(origin, d.scale, d.work_area());
 }
 
 fn full_at(at: (i32, i32), scale: f64, (origin, area): ((i32, i32), (u32, u32))) -> Frame {
-    let pixel = |n: f32| (f64::from(n) * scale).round() as u32;
     let (w, h) = Mode::Full.size();
-    let size = (pixel(w).min(area.0), pixel(h).min(area.1));
+    let size = (px_u32(w, scale).min(area.0), px_u32(h, scale).min(area.1));
     Frame {
         position: fit(at, size, origin, area),
         size,
@@ -392,57 +377,53 @@ fn full_at(at: (i32, i32), scale: f64, (origin, area): ((i32, i32), (u32, u32)))
     }
 }
 
-/// Beside the main window, where its screen has more room, and a step below the widgets
-/// already there, so that their titles stay in view. A widget that has a place keeps it.
 pub(super) fn fit_beside(s: &mut State, id: &str, main: Option<WindowPlacement>) {
     let Some((main, (origin, area))) = main.and_then(|p| Some((p, p.work_area?))) else {
         return;
     };
-    let pixel = |n: f32| (f64::from(n) * main.scale).round() as i32;
-    let end = |position: (i32, i32), size: (u32, u32)| position.0 + size.0 as i32;
-    // Titles follow the zoom, folded widgets do not.
-    let step = pixel(ISLAND * crate::theme::zoom(s).max(1.));
-    let (left, top) = main.content_position;
-    let right = end(main.content_position, main.content_size);
-    // Equal room goes to the left. The chat is on the right.
+    let px = |n: f32| (f64::from(n) * main.scale).round() as i32;
+    let end = |pos: (i32, i32), sz: (u32, u32)| pos.0 + sz.0 as i32;
+    let step = px(ISLAND * crate::theme::zoom(s).max(1.));
+    let ((left, top), right) = (
+        main.content_position,
+        end(main.content_position, main.content_size),
+    );
     let (x, inward) = if end(origin, area) - right > left - origin.0 {
-        (right + pixel(GAP), -step)
+        (right + px(GAP), -step)
     } else {
-        (left - pixel(GAP + Mode::Full.size().0), step)
+        (left - px(GAP + Mode::Full.size().0), step)
     };
     let mut frame = full_at((x, top), main.scale, (origin, area));
     let last = origin.1 + (area.1 - frame.size.1) as i32;
-    let others = s
+    let others: Vec<_> = s
         .island_dock
         .windows
         .values()
         .filter_map(WidgetWindow::placement)
-        .collect::<Vec<_>>();
-    // Every form keeps its top right corner, so the right edges tell who shares a column.
-    // Elsewhere a title is covered if less than a step of it shows on either side.
-    let covers_a_title = |f: Frame| {
-        others.iter().any(|p| {
-            let below = p.position.1 - f.position.1;
-            let left = f.position.0 - p.position.0;
-            let right = end(p.position, p.content_size) - end(f.position, f.size);
-            (right.abs() < step || left.max(right) < step)
-                && below > -step
-                && below < f.size.1 as i32
-        })
-    };
-    while covers_a_title(frame) {
+        .collect();
+    while others.iter().any(|p| {
+        let (below, l, r) = (
+            p.position.1 - frame.position.1,
+            frame.position.0 - p.position.0,
+            end(p.position, p.content_size) - end(frame.position, frame.size),
+        );
+        (r.abs() < step || l.max(r) < step) && below > -step && below < frame.size.1 as i32
+    }) {
         let mut next = (frame.position.0, frame.position.1 + step);
         if next.1 > last {
             next = (next.0 + inward, origin.1);
         }
-        // Known limit: on a screen full of titles, further widgets share the last place.
         if fit(next, frame.size, origin, area) != next {
             break;
         }
         frame.position = next;
     }
-    let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
-    entry.frame.get_or_insert(frame);
+    s.island_dock
+        .windows
+        .entry(id.to_owned())
+        .or_default()
+        .frame
+        .get_or_insert(frame);
 }
 
 #[cfg(test)]
