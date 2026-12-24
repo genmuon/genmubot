@@ -98,11 +98,57 @@ impl Roots {
 }
 
 fn roots_of(profile: &crate::service::Profile) -> Roots {
-    // The account's own home: a desktop backend's HOME is the app's isolated profile.
-    let home = profile.cli_home();
     Roots {
-        desktop: home.join("Desktop"),
-        downloads: home.join("Downloads"),
+        desktop: account_dir(profile, TargetDir::Desktop),
+        downloads: account_dir(profile, TargetDir::Downloads),
+    }
+}
+
+/// The account's own Desktop or Downloads: a desktop backend's HOME is the app's isolated profile.
+pub(crate) fn account_dir(profile: &crate::service::Profile, target: TargetDir) -> PathBuf {
+    let home = profile.cli_home();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Profile,
+        };
+        // A trial with a home of its own stays in it.
+        if known_folder(&FOLDERID_Profile).as_deref() == Some(home) {
+            let moved = known_folder(match target {
+                TargetDir::Desktop => &FOLDERID_Desktop,
+                TargetDir::Downloads => &FOLDERID_Downloads,
+            });
+            if let Some(dir) = moved {
+                // Stored as `%USERPROFILE%\…`, which this process has set to the app's profile.
+                return match dir.strip_prefix(&profile.home) {
+                    Ok(rest) => home.join(rest),
+                    Err(_) => dir,
+                };
+            }
+        }
+    }
+    home.join(match target {
+        TargetDir::Desktop => "Desktop",
+        TargetDir::Downloads => "Downloads",
+    })
+}
+
+/// A folder of the Windows account, which OneDrive or its owner may have moved.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    let mut path = std::ptr::null_mut();
+    // SAFETY: a valid folder id and out pointer; the shell allocates a NUL-terminated string,
+    // read up to its NUL and then freed with CoTaskMemFree as the API requires.
+    unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) >= 0;
+        let folder = ok.then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        folder
     }
 }
 
@@ -259,8 +305,8 @@ fn finalize_unique(staging: &Path, dir: &Path, name: &str) -> Result<PathBuf, St
                 return Ok(canonical);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                // Fallback for filesystems without hard links (e.g. FAT32/exFAT).
+            Err(_) => {
+                // No hard links here (FAT32, exFAT, a synced folder), by whatever error.
                 if fs::symlink_metadata(&candidate).is_ok() {
                     continue;
                 }
@@ -273,7 +319,6 @@ fn finalize_unique(staging: &Path, dir: &Path, name: &str) -> Result<PathBuf, St
                 }
                 return Ok(canonical);
             }
-            Err(_) => return Err("写入文件失败".to_owned()),
         }
     }
     Err("写入文件失败".to_owned())

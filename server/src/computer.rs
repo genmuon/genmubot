@@ -31,6 +31,7 @@ pub use windows::release_input;
 
 pub use agent::{id as device_id, name as device_name, spawn as spawn_agent};
 pub use direct::{watch as watch_directly, ControlChannel as DirectControl, MAX_CONTROL_LINE};
+pub(crate) use files::{account_dir, TargetDir};
 pub use routes::{control, control_status, finish, list, permissions, poll};
 pub use screen::Input as ScreenInput;
 pub use screen::TRANSPORT_HEADER;

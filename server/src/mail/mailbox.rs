@@ -386,8 +386,7 @@ pub(super) fn download_dir(a: &App) -> std::path::PathBuf {
     if a.hooks.policy().in_team(a) {
         return a.data_dir().join("downloads");
     }
-    // The desktop app's own HOME is a folder of its profile.
-    a.profile.cli_home().join("Downloads")
+    crate::computer::account_dir(&a.profile, crate::computer::TargetDir::Downloads)
 }
 
 pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, String> {
