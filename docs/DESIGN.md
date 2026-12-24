@@ -25,6 +25,10 @@ screens that differ are brought over as they are next changed.
   two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
   template card. A subtitle that has to be read whole (a time, a path, a reason) goes under the title
   where the line has no room for both (`titled_or_under`).
+- No cell carries a second line in small type, in a table, a form, a list, an approval or any other
+  interactive card. What a value adds (a conversion, a kind, a reason) has a column of its own;
+  without room for one, the table splits or the row does; and only then does it follow the value on
+  the value's own line, in the same size. The name above a large figure is not such a line.
 - Every language fits a phone. A row whose parts do not fit side by side wraps, and its buttons
   move to the next line together; it never squeezes a word into a column. Prefer the shorter
   translation. `phone_language_tests.rs` checks every page in every language.
@@ -166,7 +170,8 @@ and the lists on an approval card stand on `theme::inset`: a flat block with a l
 theme's accent in it, so it parts from the bubble. A table's or code block's head wears a
 second coat, and a field on it is filled with paper. An approval card lists what will be
 written as names in one column and values right beside them (`approvals::facts`): where it
-goes, then its title and words, then the rest. An object or a list gets no line of its own, but
+goes, then its title and words, then the rest. What else an item of a list carries stands in
+a column to its right. An object or a list gets no line of its own, but
 every value in it is said, and its keys stand on the card without a grey strip. A table keeps
 short cells on one line and scrolls by itself when it cannot fit. Rows of a list on a card are
 parted by a hairline (`panels::list_rows`). A formula is a `latex` block with its preview. A
@@ -186,7 +191,9 @@ list (All, Keys and so on) are not page tabs: they stay above the list they filt
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
 and side by side, or one table with a column for each thing compared. A table of figures has a
-rule between its columns that runs unbroken from the names to the last line. Figures that open a
+rule between its columns that runs unbroken from the names to the last line. The note in a
+figure's brackets is a column beside it (`Columns`); where the things compared have no room for
+their notes, each is a table of its own, with its columns in line with the others. Figures that open a
 card stand large; further down they are lines of its list. A row's subtitle stands beside its
 title, never under it, and a chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one

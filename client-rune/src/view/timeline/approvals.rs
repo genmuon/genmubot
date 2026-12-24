@@ -113,7 +113,7 @@ struct Fact {
     said: Vec<Said>,
 }
 
-/// What one item says, and in small type under it what else it carries (a paragraph's kind).
+/// What one item says, and in the column beside it what else it carries (a paragraph's kind).
 #[derive(Debug, Default, PartialEq)]
 struct Said {
     words: String,
@@ -329,13 +329,23 @@ fn fact(k: &Kit, width: f32, fact: Fact) -> El {
                     .child(words(one.words))
             }))
     } else {
+        // What else an item carries has a column of its own; a phone has no room for one.
+        let more = fact.said.iter().map(|one| {
+            let (wide, _) = rune::text::measure(&one.more, &[], face, None);
+            wide.ceil()
+        });
+        let more = more.fold(0., f32::max).min(240.);
         col().gap(6.).children(fact.said.into_iter().map(|one| {
-            col()
-                .w_full()
+            let side = (!one.more.is_empty()).then(|| {
+                let side = words(one.more).color(k.c.text_muted);
+                if PHONE { side } else { side.w(more) }
+            });
+            let line = if PHONE { col() } else { row().gap(16.) };
+            line.w_full()
                 .min_w(0.)
-                .gap(1.)
-                .child(words(one.words))
-                .children((!one.more.is_empty()).then(|| label(one.more, k).selectable(true)))
+                .items_start()
+                .child(words(one.words).grow(1.).shrink().min_w(0.))
+                .children(side)
         }))
     };
     named(k, width, 24., fact.name, beside.py(2.9))

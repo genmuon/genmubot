@@ -1078,39 +1078,28 @@ fn ssh_target_row(
             .map(|(_, label)| tr(label))
             .collect::<Vec<_>>()
             .join("\u{2003}");
+        // Where it is and what the Bot may do there, on the name's own line.
+        let said = if grants.is_empty() {
+            address
+        } else {
+            format!("{address}\u{2003}{grants}")
+        };
         return Some(
-            col()
+            row()
                 .w_full()
                 .px(12.0)
                 .py(10.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(crate::view::titled_with(
-                            k,
-                            text(name.to_owned())
-                                .font(font(k, 13.0, 600.0))
-                                .color(k.c.text_base)
-                                .wrap_anywhere(),
-                            &address,
-                            place(&address),
-                        ))
-                        .children(production.then(|| {
-                            crate::view::badge::badge(
-                                tr("正式环境"),
-                                crate::view::badge::Tone::Warning,
-                                k,
-                            )
-                        })),
-                )
-                .children((!grants.is_empty()).then(|| {
-                    text(grants)
-                        .font(font(k, 12.0, 500.0))
-                        .color(k.c.text_weak)
-                        .wrap_anywhere()
+                .gap(6.0)
+                .center_y()
+                .child(crate::view::titled_or_under(
+                    text(name.to_owned())
+                        .font(font(k, 13.0, 600.0))
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                    place(&said),
+                ))
+                .children(production.then(|| {
+                    crate::view::badge::badge(tr("正式环境"), crate::view::badge::Tone::Warning, k)
                 })),
         );
     }
@@ -1155,7 +1144,7 @@ fn ssh_target_row(
             )
             .child(
                 text(key_title.to_owned())
-                    .font(font(k, 12.0, 400.0))
+                    .font(font(k, 13.0, 400.0))
                     .color(k.c.text_muted)
                     .min_w(0.0)
                     .grow(1.0)
@@ -1192,7 +1181,7 @@ fn ssh_target_row(
             .child(switches)
             .children((!can_command).then(|| {
                 text(tr("此连接仅允许 SFTP。"))
-                    .font(font(k, 12.0, 400.0))
+                    .font(font(k, 13.0, 400.0))
                     .color(k.c.text_muted)
                     .wrap_anywhere()
             })),
@@ -2522,6 +2511,33 @@ fn format_daily_cap(cap: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_ssh_target_is_one_line() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |_: &State, _| {
+                let mut target = serde_json::json!({"name":"Tokyo","host":"tokyo.example.invalid","port":22,"production":true});
+                for (field, _) in SSH_GRANTS {
+                    target[field] = true.into();
+                }
+                ssh_target_row(&crate::theme::kit(false), "", &target, false, false).unwrap()
+            },
+            (560., 200.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        let all = rt.elements();
+        let words: Vec<_> = all.iter().filter(|e| e.text.is_some()).collect();
+        assert_eq!(words.len(), 3, "{words:?}");
+        let middle = |r: [f32; 4]| r[1] + r[3] / 2.;
+        for word in &words {
+            assert!(
+                (middle(word.rect) - middle(words[0].rect)).abs() < 1.5,
+                "{words:?}"
+            );
+        }
+    }
 
     #[test]
     fn daily_cap_options_include_expanded_presets_and_preserve_custom_caps() {

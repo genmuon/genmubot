@@ -122,26 +122,26 @@ impl Checkbox {
             root = root.description(d.clone());
         }
         if self.show_label {
-            let mut words = col()
-                .px(10.0)
-                .py(4.0)
-                .justify_center()
-                .min_w(0.0)
-                .shrink()
-                .child(
-                    text(self.label)
-                        .font(font(k, 13.0, 400.0))
-                        .color(k.c.text_base)
-                        .wrap_anywhere(),
-                );
-            if let Some(d) = self.description {
-                words = words.child(
+            let title = text(self.label)
+                .font(font(k, 13.0, 400.0))
+                .color(k.c.text_base)
+                .wrap_anywhere();
+            let words = match self.description {
+                Some(d) => super::titled_or_under(
+                    title,
                     text(d)
-                        .font(font(k, 12.0, 400.0))
+                        .font(font(k, 13.0, 400.0))
                         .color(k.c.text_muted)
                         .wrap_anywhere(),
-                );
+                ),
+                None => row()
+                    .min_w(0.0)
+                    .shrink()
+                    .center_y()
+                    .child(title.min_w(0.0).shrink()),
             }
+            .px(10.0)
+            .py(4.0);
             root = root
                 .child(el().w(1.0).self_stretch().fill(crate::theme::separator(k)))
                 .child(words.a11y_hidden());
@@ -154,5 +154,39 @@ impl Checkbox {
             Some(f) => root.on_press(move |s: &mut State| f(s)),
             None => root,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_description_stands_beside_its_label_while_the_line_has_room() {
+        let shown = |wide: f32| {
+            let mut rt = rune::Runtime::new(
+                State::default(),
+                |_: &State, _| {
+                    Checkbox::new(true)
+                        .label("Weekly plan")
+                        .description("Codex, today 18:00")
+                        .build(&crate::theme::kit(false))
+                        .w_full()
+                },
+                (wide, 200.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements();
+            ["Weekly plan", "Codex, today 18:00"].map(|words| {
+                let found = all.iter().find(|e| e.text.as_deref() == Some(words));
+                found.unwrap_or_else(|| panic!("{words}: {all:?}")).rect
+            })
+        };
+        let [label, words] = shown(400.0);
+        assert_eq!((label[1], label[3]), (words[1], words[3]));
+        assert!(words[0] + words[2] > 380.0, "{words:?}");
+        let [label, words] = shown(180.0);
+        assert!(words[1] >= label[1] + label[3]);
     }
 }
