@@ -447,6 +447,75 @@ pub fn member_catalog(store: &Store) -> Vec<Value> {
 
 type ToolCatalog = Arc<[Value]>;
 
+const AVATAR_CACHE_MAX: usize = 256;
+const AVATAR_CACHE_TTL: Duration = Duration::from_secs(600);
+const CALENDAR_LIST_TTL: Duration = Duration::from_secs(600);
+const CALENDAR_EVENTS_TTL: Duration = Duration::from_secs(60);
+const CALENDAR_EVENTS_MAX: usize = 16;
+
+#[derive(Default)]
+struct AvatarCache {
+    tick: u64,
+    entries: HashMap<String, (Instant, u64, Arc<String>)>,
+}
+
+impl AvatarCache {
+    fn get(&mut self, url: &str) -> Option<Arc<String>> {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .get(url)
+            .is_some_and(|(at, ..)| now.duration_since(*at) >= AVATAR_CACHE_TTL);
+        if expired {
+            self.entries.remove(url);
+            return None;
+        }
+        let tick = self.tick.wrapping_add(1);
+        self.tick = tick;
+        let entry = self.entries.get_mut(url)?;
+        entry.1 = tick;
+        Some(entry.2.clone())
+    }
+
+    fn insert(&mut self, url: String, data: String) {
+        let now = Instant::now();
+        self.entries
+            .retain(|_, (at, ..)| now.duration_since(*at) < AVATAR_CACHE_TTL);
+        if self.entries.len() >= AVATAR_CACHE_MAX && !self.entries.contains_key(&url) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        let tick = self.tick.wrapping_add(1);
+        self.tick = tick;
+        self.entries.insert(url, (now, tick, Arc::new(data)));
+    }
+}
+
+#[derive(Default)]
+struct CalendarCache {
+    generation: u64,
+    token_hash: u64,
+    tick: u64,
+    list: Option<(Instant, Vec<Value>)>,
+    events: HashMap<(String, i32), (Instant, u64, Vec<Value>)>,
+}
+
+impl CalendarCache {
+    fn sync_token(&mut self, token_hash: u64) {
+        if self.token_hash != token_hash {
+            self.token_hash = token_hash;
+            self.list = None;
+            self.events.clear();
+        }
+    }
+}
+
 pub struct Hub {
     pub store: Store,
     // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
@@ -462,6 +531,10 @@ pub struct Hub {
     notion_session: tokio::sync::Mutex<Option<requests::McpSession>>,
     /// Concurrent widget reads may share one lookup. The hub never keeps a completed grant.
     github_listing: Mutex<std::sync::Weak<requests::GitHubListing>>,
+    /// Bounded TTL/LRU cache for public GitHub avatar payloads keyed by exact avatar URL.
+    github_avatars: Mutex<AvatarCache>,
+    /// Generation-guarded cache for Google Calendar list and recent week events.
+    calendar_cache: Mutex<CalendarCache>,
     /// The servers this owner added, from this hub's vault only.
     added: std::sync::RwLock<HashMap<&'static str, &'static Connector>>,
     /// One install of the 1Password CLI at a time.
@@ -513,6 +586,8 @@ impl Hub {
             tools: Default::default(),
             notion_session: Default::default(),
             github_listing: Default::default(),
+            github_avatars: Default::default(),
+            calendar_cache: Default::default(),
             added: std::sync::RwLock::new(added),
             op_install: Default::default(),
             test_base: Default::default(),
@@ -797,6 +872,125 @@ impl Hub {
         })?;
         self.forget_proof(c)
     }
+    pub(crate) fn cached_avatar(&self, url: &str) -> Option<Arc<String>> {
+        self.github_avatars.lock().unwrap().get(url)
+    }
+
+    pub(crate) fn store_avatar(&self, url: String, data: String) {
+        self.github_avatars.lock().unwrap().insert(url, data);
+    }
+
+    fn calendar_token_hash(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let c = self.connector("calendar").ok()?;
+        self.store.with_entry(c.vault, |entry| {
+            let entry = entry?;
+            let token = entry.fields.get("access_token").filter(|s| !s.is_empty())?;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            token.hash(&mut hasher);
+            entry.fields.get("refresh_token").hash(&mut hasher);
+            entry.account.hash(&mut hasher);
+            Some(hasher.finish())
+        })
+    }
+
+    pub(crate) fn calendar_cache_key(&self) -> Option<(u64, u64)> {
+        let token_hash = self.calendar_token_hash()?;
+        let mut cache = self.calendar_cache.lock().unwrap();
+        cache.sync_token(token_hash);
+        Some((cache.generation, token_hash))
+    }
+
+    pub(crate) fn cached_calendar_list(&self, token_hash: u64) -> Option<Vec<Value>> {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        cache.sync_token(token_hash);
+        let (at, list) = cache.list.as_ref()?;
+        if at.elapsed() >= CALENDAR_LIST_TTL {
+            cache.list = None;
+            return None;
+        }
+        Some(list.clone())
+    }
+
+    pub(crate) fn cached_calendar_events(
+        &self,
+        token_hash: u64,
+        cal_id: &str,
+        week_offset: i32,
+    ) -> Option<Vec<Value>> {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        cache.sync_token(token_hash);
+        let key = (cal_id.to_owned(), week_offset);
+        let expired = cache
+            .events
+            .get(&key)
+            .is_some_and(|(at, ..)| at.elapsed() >= CALENDAR_EVENTS_TTL);
+        if expired {
+            cache.events.remove(&key);
+            return None;
+        }
+        let tick = cache.tick.wrapping_add(1);
+        cache.tick = tick;
+        let entry = cache.events.get_mut(&key)?;
+        entry.1 = tick;
+        Some(entry.2.clone())
+    }
+
+    pub(crate) fn store_calendar_list(&self, expected_gen: u64, token_hash: u64, list: Vec<Value>) {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        if cache.generation != expected_gen {
+            return;
+        }
+        cache.sync_token(token_hash);
+        cache.list = Some((Instant::now(), list));
+    }
+
+    pub(crate) fn store_calendar_events(
+        &self,
+        expected_gen: u64,
+        token_hash: u64,
+        cal_id: String,
+        week_offset: i32,
+        events: Vec<Value>,
+    ) {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        if cache.generation != expected_gen {
+            return;
+        }
+        cache.sync_token(token_hash);
+        let now = Instant::now();
+        cache
+            .events
+            .retain(|_, (at, ..)| now.duration_since(*at) < CALENDAR_EVENTS_TTL);
+        let key = (cal_id, week_offset);
+        if cache.events.len() >= CALENDAR_EVENTS_MAX && !cache.events.contains_key(&key) {
+            if let Some(oldest) = cache
+                .events
+                .iter()
+                .min_by_key(|(_, (_, tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                cache.events.remove(&oldest);
+            }
+        }
+        let tick = cache.tick.wrapping_add(1);
+        cache.tick = tick;
+        cache.events.insert(key, (now, tick, events));
+    }
+
+    pub(crate) fn clear_calendar_cache(&self) {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.list = None;
+        cache.events.clear();
+    }
+
+    pub(crate) fn clear_calendar_events(&self) {
+        let mut cache = self.calendar_cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.events.clear();
+    }
+
     fn forget_proof(&self, c: &Connector) -> Result<(), String> {
         let members = self.all();
         self.store.update_entries(c.vault, |entries| {
@@ -809,6 +1003,9 @@ impl Hub {
             Ok(true)
         })?;
         self.tools.lock().unwrap().remove(c.id);
+        if c.auth == Auth::Google {
+            self.clear_calendar_cache();
+        }
         Ok(())
     }
     /// The service turned the saved sign-in away: stop showing it as connected. Verify again or
@@ -838,6 +1035,9 @@ impl Hub {
         if matches!(changed, Ok(true)) {
             for member in members {
                 tools.remove(member.id);
+            }
+            if c.auth == Auth::Google {
+                self.clear_calendar_cache();
             }
         }
     }

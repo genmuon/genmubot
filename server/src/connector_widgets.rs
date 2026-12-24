@@ -83,6 +83,8 @@ pub struct CalendarQuery {
     week_offset: i32,
     #[serde(default)]
     calendar_id: Option<String>,
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Deserialize)]
@@ -160,12 +162,20 @@ fn calendar_window(now: i64, week_offset: i32) -> (i64, i64) {
     }
 }
 
-fn safe_https_url(value: &Value) -> Option<String> {
+pub(crate) fn safe_https_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?.trim();
     reqwest::Url::parse(raw)
         .ok()
         .filter(|url| url.scheme() == "https")
         .map(|_| raw.to_owned())
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn clipped(value: Option<&str>, max: usize) -> Option<String> {
+    non_empty(value).map(|s| s.chars().take(max).collect())
 }
 
 fn meeting_url(item: &Value) -> Option<String> {
@@ -253,21 +263,9 @@ fn event_item(item: &Value, calendar_id: &str) -> Option<Value> {
             .or(at["date"].as_str())
             .map(str::to_owned)
     };
-    let description = item["description"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(CALENDAR_DESC_LIMIT).collect::<String>());
-    let organizer = item["organizer"]["displayName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            item["organizer"]["email"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let description = clipped(item["description"].as_str(), CALENDAR_DESC_LIMIT);
+    let organizer = non_empty(item["organizer"]["displayName"].as_str())
+        .or_else(|| non_empty(item["organizer"]["email"].as_str()));
     let attendees_raw = item["attendees"].as_array();
     let self_status = attendees_raw.and_then(|list| {
         list.iter()
@@ -280,11 +278,7 @@ fn event_item(item: &Value, calendar_id: &str) -> Option<Value> {
         .take(CALENDAR_ATTENDEES_LIMIT)
         .map(|a| {
             let email = a["email"].as_str().unwrap_or("");
-            let name = a["displayName"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(email);
+            let name = non_empty(a["displayName"].as_str()).unwrap_or(email);
             json!({
                 "name": name,
                 "email": a["email"],
@@ -329,6 +323,28 @@ fn update_self_attendee(event: &Value, status: &str) -> Option<Vec<Value>> {
 pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) -> ApiResult {
     let week_offset = query.week_offset.clamp(MIN_WEEK_OFFSET, MAX_WEEK_OFFSET);
     let cal_id = valid_calendar_id(query.calendar_id.as_deref())?;
+    let cache_key = a.connectors.calendar_cache_key();
+    let cached_list = if query.fresh {
+        None
+    } else {
+        cache_key.and_then(|(_, tok)| a.connectors.cached_calendar_list(tok))
+    };
+    if !query.fresh {
+        if let (Some(calendars), Some(events)) = (
+            cached_list.as_ref(),
+            cache_key.and_then(|(_, tok)| {
+                a.connectors
+                    .cached_calendar_events(tok, cal_id, week_offset)
+            }),
+        ) {
+            return Ok(Json(json!({
+                "events": events,
+                "calendars": calendars,
+                "calendar_id": cal_id,
+                "week_offset": week_offset,
+            })));
+        }
+    }
     let now = crate::time_util::now();
     let (start, end) = calendar_window(now, week_offset);
     let events_query = BTreeMap::from([
@@ -342,29 +358,57 @@ pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) 
         ("maxResults".to_owned(), json!(EVENTS)),
     ]);
     let events_path = format!("/calendars/{}/events", encode_path_segment(cal_id));
-    let list_query = BTreeMap::from([("maxResults".to_owned(), json!(50))]);
-    let (events_reply, list_reply) = tokio::join!(
-        read(&a, "calendar", "GET", &events_path, events_query, None),
-        read(
-            &a,
-            "calendar",
-            "GET",
-            "/users/me/calendarList",
-            list_query,
-            None
-        ),
-    );
-    let events_reply = events_reply?;
+    let (events_reply, calendars) = if let Some(calendars) = cached_list {
+        let events_reply = read(&a, "calendar", "GET", &events_path, events_query, None).await;
+        (events_reply, calendars)
+    } else {
+        let list_query = BTreeMap::from([("maxResults".to_owned(), json!(50))]);
+        let (events_reply, list_reply) = tokio::join!(
+            read(&a, "calendar", "GET", &events_path, events_query, None),
+            read(
+                &a,
+                "calendar",
+                "GET",
+                "/users/me/calendarList",
+                list_query,
+                None
+            ),
+        );
+        let calendars = match list_reply {
+            Ok(reply) => {
+                let list = calendar_list(&reply);
+                if let (Some((gen_id, _)), Some((_, tok))) =
+                    (cache_key, a.connectors.calendar_cache_key())
+                {
+                    a.connectors.store_calendar_list(gen_id, tok, list.clone());
+                }
+                list
+            }
+            Err(_) => Vec::new(),
+        };
+        (events_reply, calendars)
+    };
+    let events_reply = events_reply.inspect_err(|err| {
+        if matches!(err.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            a.connectors.clear_calendar_cache();
+        }
+    })?;
     // Google names what it sends. Any other answer is not a week without events.
     if !events_reply["items"].is_array() && events_reply["kind"] != "calendar#events" {
         return Err(bad(READ_FAILED));
     }
-    let calendars = list_reply
-        .ok()
-        .map(|reply| calendar_list(&reply))
-        .unwrap_or_default();
+    let items = events(&events_reply, cal_id);
+    if let (Some((gen_id, _)), Some((_, tok))) = (cache_key, a.connectors.calendar_cache_key()) {
+        a.connectors.store_calendar_events(
+            gen_id,
+            tok,
+            cal_id.to_owned(),
+            week_offset,
+            items.clone(),
+        );
+    }
     Ok(Json(json!({
-        "events": events(&events_reply, cal_id),
+        "events": items,
         "calendars": calendars,
         "calendar_id": cal_id,
         "week_offset": week_offset,
@@ -396,21 +440,11 @@ pub async fn calendar_create(State(a): State<App>, Json(body): Json<CalendarCrea
         "start": if body.all_day { json!({"date": start}) } else { json!({"dateTime": start}) },
         "end": if body.all_day { json!({"date": end}) } else { json!({"dateTime": end}) },
     });
-    if let Some(place) = body
-        .place
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        payload["location"] = json!(place.chars().take(500).collect::<String>());
+    if let Some(place) = clipped(body.place.as_deref(), 500) {
+        payload["location"] = json!(place);
     }
-    if let Some(desc) = body
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        payload["description"] = json!(desc.chars().take(CALENDAR_DESC_LIMIT).collect::<String>());
+    if let Some(desc) = clipped(body.description.as_deref(), CALENDAR_DESC_LIMIT) {
+        payload["description"] = json!(desc);
     }
     let path = format!("/calendars/{}/events", encode_path_segment(cal_id));
     let created = read(
@@ -422,6 +456,7 @@ pub async fn calendar_create(State(a): State<App>, Json(body): Json<CalendarCrea
         Some(payload),
     )
     .await?;
+    a.connectors.clear_calendar_events();
     let event = event_item(&created, cal_id).unwrap_or(created);
     Ok(Json(json!({"event": event})))
 }
@@ -453,6 +488,7 @@ pub async fn calendar_rsvp(State(a): State<App>, Json(body): Json<CalendarRsvp>)
         Some(json!({"attendees": updated})),
     )
     .await?;
+    a.connectors.clear_calendar_events();
     Ok(Json(json!({"ok": true, "status": body.status})))
 }
 
@@ -904,11 +940,7 @@ pub async fn notion_save(State(a): State<App>, Json(body): Json<PageWrite>) -> A
         return Err(bad("请填写标题。"));
     }
     let page = json!({"properties": {"title": title}, "content": body.content});
-    let parent_id = body
-        .parent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let parent_id = non_empty(body.parent_id.as_deref())
         .map(|raw| page_id(raw).ok_or_else(|| bad("无效的父页面 ID。")))
         .transpose()?;
     let made = if let Some(pid) = parent_id {
@@ -1530,6 +1562,7 @@ mod tests {
             Query(CalendarQuery {
                 week_offset: 99,
                 calendar_id: Some("team@example.com".into()),
+                fresh: false,
             }),
         )
         .await
@@ -1656,6 +1689,7 @@ mod tests {
                 Query(CalendarQuery {
                     week_offset: 0,
                     calendar_id: Some("team@example.com".into()),
+                    fresh: false,
                 }),
             )
             .await
@@ -1979,5 +2013,144 @@ mod tests {
             cached_notion(&a),
             Some(json!({"sections": [{"label": "fresh"}]}))
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_caches_list_across_weeks_and_invalidates_on_write_and_token_change() {
+        use axum::{extract::Request, response::IntoResponse, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let event_calls = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new().fallback({
+            let list_calls = list_calls.clone();
+            let event_calls = event_calls.clone();
+            move |req: Request| {
+                let list_calls = list_calls.clone();
+                let event_calls = event_calls.clone();
+                async move {
+                    match (req.method().as_str(), req.uri().path()) {
+                        ("GET", "/users/me/calendarList") => {
+                            list_calls.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "items": [{"id": "primary", "summary": "Personal", "primary": true}]
+                            }))
+                            .into_response()
+                        }
+                        ("GET", "/calendars/primary/events") => {
+                            let n = event_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            Json(json!({
+                                "kind": "calendar#events",
+                                "items": [{
+                                    "id": format!("e{n}"),
+                                    "summary": format!("Event {n}"),
+                                    "start": {"dateTime": "2026-11-11T10:00:00Z"},
+                                    "end": {"dateTime": "2026-11-11T10:30:00Z"}
+                                }]
+                            }))
+                            .into_response()
+                        }
+                        ("POST", "/calendars/primary/events") => Json(json!({
+                            "id": "created",
+                            "summary": "New",
+                            "start": {"date": "2026-11-12"},
+                            "end": {"date": "2026-11-13"}
+                        }))
+                        .into_response(),
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = crate::solo_app();
+        a.connectors
+            .store
+            .update("google", |e| {
+                e.fields.insert("access_token".into(), "tok-1".into());
+                e.fields.insert("expires_at".into(), "0".into());
+            })
+            .unwrap();
+        a.connectors
+            .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let read_week = |week_offset: i32, fresh: bool| {
+            let a = a.clone();
+            async move {
+                calendar(
+                    State(a),
+                    Query(CalendarQuery {
+                        week_offset,
+                        calendar_id: None,
+                        fresh,
+                    }),
+                )
+                .await
+                .unwrap()
+                .0
+            }
+        };
+
+        // First read populates both calendarList and week 0 events.
+        let w0 = read_week(0, false).await;
+        assert_eq!(w0["events"][0]["id"], "e1");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 1);
+
+        // Repeat read of week 0 hits both caches (0 upstream calls).
+        let w0_cached = read_week(0, false).await;
+        assert_eq!(w0_cached["events"][0]["id"], "e1");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 1);
+
+        // Week 1 reuses cached calendarList (only 1 events call, 0 list calls).
+        let w1 = read_week(1, false).await;
+        assert_eq!(w1["events"][0]["id"], "e2");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 2);
+
+        // fresh=true bypasses both caches.
+        let w0_fresh = read_week(0, true).await;
+        assert_eq!(w0_fresh["events"][0]["id"], "e3");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 3);
+
+        // Creating an event invalidates cached events while keeping calendarList warm.
+        let _ = calendar_create(
+            State(a.clone()),
+            Json(CalendarCreate {
+                calendar_id: None,
+                title: "New".into(),
+                start: "2026-11-12".into(),
+                end: "2026-11-13".into(),
+                all_day: true,
+                place: None,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let w0_after_create = read_week(0, false).await;
+        assert_eq!(w0_after_create["events"][0]["id"], "e4");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 4);
+
+        // Switching the Google token invalidates both calendarList and events.
+        a.connectors
+            .store
+            .update("google", |e| {
+                e.fields.insert("access_token".into(), "tok-2".into());
+            })
+            .unwrap();
+        let w0_new_tok = read_week(0, false).await;
+        assert_eq!(w0_new_tok["events"][0]["id"], "e5");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(event_calls.load(Ordering::SeqCst), 5);
+
+        server.abort();
     }
 }
