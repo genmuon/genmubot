@@ -3737,7 +3737,7 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
                 Menu::Ask => ("widget-ask", [360., 220.]),
-                Menu::Rename => ("widget-rename", [360., 180.]),
+                Menu::Rename => ("widget-rename", [360., 160.]),
                 Menu::Delete if unpins => ("widget-unpin", UNPIN_SIZE),
                 Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
             }
