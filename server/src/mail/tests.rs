@@ -2384,6 +2384,22 @@ fn a_picture_whose_id_begins_like_another_ones_still_shows() {
     }
 }
 #[test]
+fn a_letter_repeating_a_picture_cannot_fill_the_memory() {
+    let letter = |shown: usize| {
+        let html = "<img src=\"cid:a\">".repeat(shown) + "<img src=\"cid:b\">";
+        let big = "QUFB".repeat(64 << 10);
+        format!("Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n{html}\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\n{big}\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <b>\r\nContent-Transfer-Encoding: base64\r\n\r\nQkJC\r\n--b--\r\n")
+    };
+    let shown = |raw: &str| {
+        let page = page(raw.as_bytes()).unwrap();
+        assert!(page.len() <= 2 * (raw.len() + mime::PICTURES));
+        assert!(page.contains("data:image/png;base64,QkJC"));
+        page.matches("data:image/png;base64,QUFB").count()
+    };
+    assert_eq!(shown(&letter(3)), 3);
+    assert_eq!(shown(&letter(1000)), 0);
+}
+#[test]
 fn the_trash_is_known_by_its_name_in_every_language_of_the_app() {
     for name in [
         "Trash",

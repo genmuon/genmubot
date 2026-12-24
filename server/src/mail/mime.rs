@@ -179,6 +179,8 @@ pub(super) const STYLE: &str = "html{overflow-wrap:anywhere;background:#fff;colo
 body{margin:14px;font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','PingFang SC','Microsoft YaHei',sans-serif}\
 img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap}\
 blockquote{margin:8px 0;padding-left:10px;border-left:3px solid #d4d4dc;color:#5c5c66}";
+/// Room for the pictures of a letter that shows some of them more than once.
+pub(super) const PICTURES: usize = 32 << 20;
 pub(super) fn page(raw: &[u8]) -> Option<String> {
     use base64::Engine;
     let m = MessageParser::default().parse(raw)?;
@@ -203,6 +205,7 @@ pub(super) fn page(raw: &[u8]) -> Option<String> {
         &letter[..at],
         &letter[at..]
     );
+    let limit = page.len() + raw.len() * 2 + PICTURES;
     let mut parts: Vec<_> = m.parts.iter().collect();
     // Longest id first: `cid:img1` is also the start of `cid:img10`.
     parts.sort_by_key(|part| std::cmp::Reverse(part.content_id().map_or(0, str::len)));
@@ -210,13 +213,22 @@ pub(super) fn page(raw: &[u8]) -> Option<String> {
         let (Some(id), Some(kind)) = (part.content_id(), part.content_type()) else {
             continue;
         };
+        let reference = format!("cid:{id}");
+        let shown = page.matches(&reference).count();
+        if shown == 0 {
+            continue;
+        }
         let data = format!(
             "data:{}/{};base64,{}",
             kind.ctype(),
             kind.subtype().unwrap_or("octet-stream"),
             base64::engine::general_purpose::STANDARD.encode(part.contents())
         );
-        page = page.replace(&format!("cid:{id}"), &data);
+        // Each mention is a whole copy, so a small letter could ask for gigabytes. Past the
+        // limit a picture stays missing; every picture shown once always fits.
+        if page.len().saturating_add(shown.saturating_mul(data.len())) <= limit {
+            page = page.replace(&reference, &data);
+        }
     }
     Some(page)
 }
