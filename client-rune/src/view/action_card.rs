@@ -103,17 +103,8 @@ pub(crate) fn keep_focus(card: El, key: &str, pending: bool, k: &Kit) -> El {
 impl ActionCard {
     pub(crate) fn build(self, k: &Kit) -> El {
         let copy = match self.detail {
-            // Without room for both on one line, the detail goes under the title: what is asked
-            // for never gives way to why.
-            Some(detail) => row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .child(self.title.shrink().min_w(0.0))
-                .child(detail.shrink().min_w(0.0)),
+            // What is asked for never gives way to why.
+            Some(detail) => super::titled_or_under(self.title, detail),
             None => self.title.grow(1.0).min_w(0.0),
         };
         let mut card = keep_focus(crate::theme::card(k), &self.key, self.pending, k)

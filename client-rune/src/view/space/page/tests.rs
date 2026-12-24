@@ -974,3 +974,58 @@ fn a_diff_line_shows_a_list_dash_as_a_bullet_and_keeps_task_boxes_and_headings()
     assert_eq!(bulleted("**bold** words"), "**bold** words");
     assert_eq!(bulleted("---"), "---");
 }
+
+/// Code is one block typed into as written: Return keeps the indent and the file's line ends,
+/// and nothing in it is taken for Markdown.
+#[test]
+fn a_code_file_is_typed_into_as_written() {
+    let path = "mine/config.yaml";
+    let mut s = State::default();
+    scene(&mut s, path, "# a\r\n\r\nlist:\r\n  - one\r\n", &[]);
+    let ed = s.pages.get_mut(path).unwrap();
+    assert_eq!(ed.block.text, "# a\r\n\r\nlist:\r\n  - one\r\n");
+    ed.block.focused = true;
+    let at = "# a\r\n\r\nlist:\r\n  - one".len();
+    ed.block.set_caret(at);
+    newline(&mut s, path);
+    s.pages.get_mut(path).unwrap().block.insert("two");
+    assert!(across(&mut s, path, &rune::Key::Tab, false));
+    let said = "# a\r\n\r\nlist:\r\n  - one\r\n  two  \r\n";
+    let now = |s: &State| {
+        let shared = s.documents[path].shared.lock().unwrap();
+        shared.replica.as_ref().unwrap().text()
+    };
+    assert_eq!(now(&s), said);
+    assert!(!across(&mut s, path, &rune::Key::Up, false));
+    undo(&mut s, path, false);
+    assert_eq!(
+        now(&s),
+        "# a\r\n\r\nlist:\r\n  - one\r\n",
+        "typed in one go"
+    );
+    assert_eq!(indent("a\n\tb"), "\t");
+    assert_eq!(indent("a\n    b"), "    ");
+    assert_eq!(indent("a"), "  ");
+}
+
+#[test]
+fn a_press_below_the_code_writes_at_its_end() {
+    use rune::{Env, Runtime};
+    const PATH: &str = "mine/a.json";
+    let mut s = State::default();
+    scene(&mut s, PATH, "{}\n", &[]);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| view(s, &crate::theme::kit(false), PATH),
+        (900.0, 640.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("page-code").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    let ed = &rt.state.pages[PATH];
+    assert!(ed.block.focused);
+    assert_eq!(ed.block.focus, 3);
+}

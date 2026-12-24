@@ -38,6 +38,81 @@ impl Kind {
             None
         }
     }
+
+    /// What a file someone may type into is edited as: a page, a table, or for [`plain`] text a
+    /// page whose words are kept as they are.
+    pub fn editable(name: &str) -> Option<Kind> {
+        Kind::of(name).or_else(|| plain(name).then_some(Kind::Page))
+    }
+}
+
+/// The largest [`plain`] file that is typed into; a longer one is only read.
+pub const PLAIN_LIMIT: usize = 1024 * 1024;
+
+/// Whether a file is code, settings or data in plain text: typed into as written, with nothing
+/// read as Markdown.
+pub fn plain(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
+    extension.is_some_and(|end| {
+        [
+            "json",
+            "jsonl",
+            "yaml",
+            "yml",
+            "toml",
+            "ini",
+            "conf",
+            "cfg",
+            "properties",
+            "xml",
+            "html",
+            "htm",
+            "css",
+            "scss",
+            "less",
+            "js",
+            "mjs",
+            "cjs",
+            "jsx",
+            "ts",
+            "tsx",
+            "vue",
+            "svelte",
+            "py",
+            "rs",
+            "go",
+            "java",
+            "kt",
+            "swift",
+            "c",
+            "h",
+            "cc",
+            "cpp",
+            "hpp",
+            "cs",
+            "php",
+            "rb",
+            "lua",
+            "r",
+            "dart",
+            "scala",
+            "sh",
+            "bash",
+            "zsh",
+            "bat",
+            "ps1",
+            "sql",
+            "graphql",
+            "log",
+            "srt",
+            "vtt",
+            "tex",
+            "rst",
+            "diff",
+            "patch",
+        ]
+        .contains(&end.as_str())
+    })
 }
 
 /// Byte offsets, as Rust strings index.

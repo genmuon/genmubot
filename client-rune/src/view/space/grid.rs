@@ -2107,12 +2107,18 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
         Some(group) => format!("{}{}{}", tr("分组"), tr("："), name(group)),
         None => tr("分组"),
     };
-    row()
-        .key("grid-tools")
-        .w_full()
+    // The tools stay together: without room beside the views they take the next line whole.
+    let room: f32 = [&sort, &filter, &group]
+        .map(|label| rune::text::measure(label, &[], font(k, 13.0, 500.0), None).0 + 28.0)
+        .iter()
+        .sum();
+    let tools = row()
+        .grow(1.0)
+        .flex_basis(room + 44.0)
+        .min_w(0.0)
         .gap(4.0)
         .center_y()
-        .child(mode)
+        .flex_wrap()
         .child(tool(
             k,
             "grid-sort",
@@ -2140,7 +2146,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
             off,
             Open::Group,
         ))
-        .child(el().grow(1.0))
+        .child(el().grow(1.0).min_w(0.0))
         // One thing to do with the table as a whole, so a button, not a menu of one.
         .child(
             icon_button(
@@ -2152,7 +2158,15 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
                 |_| {},
             )
             .on_press(save_csv(data.clone())),
-        )
+        );
+    row()
+        .key("grid-tools")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(mode)
+        .child(tools)
 }
 
 /// A pill of the table's tools. `desc` is a sort's direction: an arrow after the label, and

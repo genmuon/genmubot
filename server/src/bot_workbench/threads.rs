@@ -430,7 +430,7 @@ fn clean_title_source(raw: &str) -> String {
 
 /// Clip `text` to at most `max_units` display columns (CJK = 2, ASCII = 1), preferring ASCII word
 /// boundaries and appending `…` only when truncated.
-fn clip_title_width(text: &str, max_units: usize) -> String {
+pub(super) fn clip_title_width(text: &str, max_units: usize) -> String {
     if title_display_width(text) <= max_units {
         return text.to_owned();
     }
@@ -478,7 +478,7 @@ fn clip_title_width(text: &str, max_units: usize) -> String {
 }
 
 /// Maximum display width for auto-generated conversation titles (20 units ≈ 10 CJK or 20 ASCII).
-const AUTO_TITLE_MAX_UNITS: usize = 20;
+pub(super) const AUTO_TITLE_MAX_UNITS: usize = 20;
 
 pub(super) fn auto_title(first: Option<String>) -> String {
     let clean = clean_title_source(first.as_deref().unwrap_or_default());
@@ -504,7 +504,7 @@ fn fill_auto_titles(
          WHERE t.bot_id=?1 AND t.status<>'usage' ORDER BY t.created_at, t.rowid",
     )?;
     let mut message = c.prepare_cached(&format!(
-        "SELECT {}
+        "SELECT {},(SELECT title FROM turn_titles WHERE task_id=t.id AND title<>'')
          FROM tasks t LEFT JOIN bot_messages bm ON bm.task_id=t.id
          WHERE t.id=?1
            AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
@@ -514,9 +514,9 @@ fn fill_auto_titles(
     ))?;
     let mut title = |id: &str| -> rusqlite::Result<Option<String>> {
         Ok(message
-            .query_row([id], |r| r.get(0))
+            .query_row([id], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))
             .optional()?
-            .map(|prompt| auto_title(Some(prompt))))
+            .map(|(prompt, written)| written.unwrap_or_else(|| auto_title(Some(prompt)))))
     };
     let mut rows = turns.query([bot])?;
     let mut scanned = 0;
@@ -568,7 +568,7 @@ fn automatic_title(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<
     Ok(title)
 }
 
-fn stored_title(c: &Connection, thread: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn stored_title(c: &Connection, thread: &str) -> rusqlite::Result<Option<String>> {
     if thread.is_empty() {
         return Ok(None);
     }

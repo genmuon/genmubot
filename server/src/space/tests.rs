@@ -1325,6 +1325,59 @@ fn a_failed_payload_move_reattaches_the_original_history() {
 }
 
 #[tokio::test]
+async fn a_settings_file_is_typed_into_and_other_files_are_not() {
+    let (a, dir) = fixture();
+    let root = dir.path().join("Genmubot");
+    let file = root.join("run.sh");
+    std::fs::write(&file, "echo 1\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(root.join("gbk.json"), [0xb0, 0xa1, b'"']).unwrap();
+    std::fs::write(root.join("big.log"), vec![b'a'; collab::PLAIN_LIMIT + 1]).unwrap();
+    std::fs::write(root.join("a.pdf"), "x").unwrap();
+    for name in ["gbk.json", "big.log", "a.pdf"] {
+        let path = format!("mine/{name}");
+        let (status, said) = call(
+            &a,
+            "POST",
+            "/api/space/live/join",
+            json_body(json!({"path": path, "client": "a", "name": "a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {said}");
+    }
+    let open = || document(&a, &a.db.lock().unwrap(), "mine/run.sh").unwrap();
+    let (key, kind, store, writable) = open();
+    assert!(writable && kind == Kind::Page);
+    let session = a
+        .space
+        .live
+        .open(&key, kind, store, writable, &a.db)
+        .unwrap();
+    session
+        .local(
+            keep::Author {
+                name: "a".into(),
+                reader: None,
+            },
+            |doc| collab::set(doc, kind, "echo 2\r\n"),
+        )
+        .unwrap();
+    a.space.live.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo 2\r\n");
+    // A script still runs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+}
+
+#[tokio::test]
 async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
     let (a, dir) = fixture();
     let file = dir.path().join("Genmubot/报价.csv");
@@ -1372,6 +1425,24 @@ async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
         "名称,数量\r\n苹果,3\r\n"
     );
 
+    // A row taken out is put back whole, unless the file changed since.
+    let row = json!([{"do": "remove", "sheet": "", "rows": true, "at": 1, "count": 1}]);
+    let (status, saved) = call(&a, "POST", &sheet_on(&sha(&file)), save(row)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "名称,数量\r\n");
+    let back = || save(json!([{"do": "back", "version": saved["before"]}]));
+    let left = sheet_on(saved["version"].as_str().unwrap());
+    let (status, _) = call(&a, "POST", &left, back()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "名称,数量\r\n苹果,3\r\n"
+    );
+    std::fs::write(&file, "名称\r\n").unwrap();
+    let (status, _) = call(&a, "POST", &left, back()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "名称\r\n");
+
     // The company's NAS folder is only read; other files are not edited this way.
     let nas = dir.path().join("files/销售");
     std::fs::create_dir_all(&nas).unwrap();
@@ -1397,6 +1468,201 @@ async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A file's state as a client that read it names it.
+fn sha(file: &FsPath) -> String {
+    use sha2::Digest;
+    crate::checkpoints::hex(&sha2::Sha256::digest(std::fs::read(file).unwrap()))
+}
+
+fn sheet_on(base: &str) -> String {
+    format!("/api/space/sheet?base={base}")
+}
+
+/// One save of `edits` to `path` by `who`.
+async fn edit(a: &App, path: &str, who: &str, uri: &str, edits: Value) -> (StatusCode, Value) {
+    let body = json_body(json!({"path": path, "edits": edits, "name": who}));
+    call(a, "POST", uri, body).await
+}
+
+fn cell(row: u32, col: u32, value: &str) -> Value {
+    json!({"sheet": "", "row": row, "col": col, "value": value})
+}
+
+fn rows(what: &str, at: u32) -> Value {
+    json!([{"do": what, "sheet": "", "rows": true, "at": at, "count": 1}])
+}
+
+#[tokio::test]
+async fn undoing_a_deletion_never_takes_back_what_someone_else_did_since() {
+    let (a, dir) = fixture();
+    let file = dir.path().join("Genmubot/a.csv");
+    std::fs::write(&file, "h\nr1\nr2\nr3\n").unwrap();
+    let path = "mine/a.csv";
+    let (status, gone) = edit(&a, path, "A", &sheet_on(&sha(&file)), rows("remove", 1)).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let (status, _) = edit(
+        &a,
+        path,
+        "B",
+        &sheet_on(&sha(&file)),
+        json!([cell(1, 0, "B's work")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // A deletion keeps a version of what it leaves, so the newest version is the file again.
+    let (status, _) = edit(&a, path, "B", &sheet_on(&sha(&file)), rows("remove", 2)).await;
+    assert_eq!(status, StatusCode::OK);
+    let back = json!([{"do": "back", "version": gone["before"]}]);
+    let left = sheet_on(gone["version"].as_str().unwrap());
+    // Nor without saying what it was left as.
+    for uri in [left.as_str(), "/api/space/sheet"] {
+        let (status, said) = edit(&a, path, "A", uri, back.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+        assert_eq!(said["error"], "文件后来又改过，不能撤销");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "h\nB's work\n");
+}
+
+#[tokio::test]
+async fn a_save_made_before_rows_moved_is_refused_and_two_people_typing_are_not() {
+    let (a, dir) = fixture();
+    let file = dir.path().join("Genmubot/a.csv");
+    std::fs::write(&file, "h,\nr1,\nr2,\n").unwrap();
+    let path = "mine/a.csv";
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let first = sheet_on(&sha(&file));
+    // Both have the file as it was: neither loses what they typed, and the second learns that
+    // there is more to read.
+    let (status, one) = edit(&a, path, "A", &first, json!([cell(1, 1, "A")])).await;
+    assert_eq!((status, &one["behind"]), (StatusCode::OK, &Value::Null));
+    assert_eq!(one["version"], sha(&file));
+    let (status, two) = edit(&a, path, "B", &first, json!([cell(2, 1, "B")])).await;
+    assert_eq!((status, &two["behind"]), (StatusCode::OK, &json!(true)));
+    // Someone from before versions types too.
+    let (status, _) = edit(
+        &a,
+        path,
+        "old",
+        "/api/space/sheet",
+        json!([cell(0, 1, "o")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = edit(&a, path, "A", &first, json!([cell(1, 1, "A2")])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read(), "h,o\nr1,A2\nr2,B\n");
+    // Rows move only on the file as it is.
+    for (uri, op) in [
+        (first.as_str(), rows("insert", 0)),
+        (first.as_str(), rows("remove", 1)),
+        ("/api/space/sheet", rows("remove", 1)),
+    ] {
+        let (status, said) = edit(&a, path, "A", uri, op).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    }
+    let before_move = sheet_on(&sha(&file));
+    let (status, moved) = edit(&a, path, "B", &before_move, rows("insert", 0)).await;
+    assert_eq!(status, StatusCode::OK);
+    // Meant for r2, which is a row further down now.
+    for uri in [&first, &before_move] {
+        let (status, _) = edit(&a, path, "A", uri, json!([cell(2, 0, "x")])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert_eq!(read(), ",\nh,o\nr1,A2\nr2,B\n");
+    let on = sheet_on(moved["version"].as_str().unwrap());
+    let (status, _) = edit(&a, path, "A", &on, json!([cell(3, 0, "x")])).await;
+    assert_eq!(status, StatusCode::OK);
+    // Written by another program, where the cells went is not known.
+    std::fs::write(&file, "new\n,\nh,o\n").unwrap();
+    let (status, _) = edit(&a, path, "A", &on, json!([cell(3, 0, "x")])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(read(), "new\n,\nh,o\n");
+}
+
+#[tokio::test]
+async fn undoing_an_edit_gives_back_the_cell_and_leaves_other_peoples_cells() {
+    let (a, dir) = fixture();
+    let file = dir.path().join("Genmubot/a.xlsx");
+    let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+    let sheet = [
+        "<c r=\"A1\" s=\"1\"><v>45000.123456789</v></c>",
+        "<c r=\"B1\" t=\"s\"><v>0</v></c>",
+        "<c r=\"C1\" t=\"e\"><v>#N/A</v></c>",
+        "<c r=\"D1\" s=\"1\"><v>45000.75</v></c>",
+    ];
+    let parts = [
+        (
+            "xl/workbook.xml",
+            format!("<workbook {ns}><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"x\" Target=\"worksheets/sheet1.xml\"/></Relationships>".into(),
+        ),
+        (
+            "xl/styles.xml",
+            format!("<styleSheet {ns}><fonts><font/></fonts><fills><fill/></fills><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>"),
+        ),
+        (
+            "xl/sharedStrings.xml",
+            format!("<sst {ns}><si><r><t>a</t></r><r><rPr><b/></rPr><t>b</t></r></si></sst>"),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            format!("<worksheet {ns}><sheetData><row r=\"1\">{}</row></sheetData></worksheet>", sheet.concat()),
+        ),
+    ];
+    // Stored as they are, so the test reads the cells in the file's bytes.
+    let parts: Vec<(&str, &[u8], bool)> = parts
+        .iter()
+        .map(|(name, text)| (*name, text.as_bytes(), false))
+        .collect();
+    std::fs::write(&file, crate::bridge_extras::build_test_zip(&parts)).unwrap();
+    let path = "mine/a.xlsx";
+    let cell = |row: u32, col: u32, value: &str| json!({"sheet": "S", "row": row, "col": col, "value": value});
+    let shown = || {
+        let book = collab::sheet::read("a.xlsx", &std::fs::read(&file).unwrap()).unwrap();
+        book.sheets[0].cells.clone()
+    };
+    let was = shown();
+    let over = json!([
+        cell(0, 0, "x"),
+        cell(0, 1, "x"),
+        cell(0, 2, "x"),
+        cell(0, 3, "x")
+    ]);
+    let (status, typed) = edit(&a, path, "A", &sheet_on(&sha(&file)), over).await;
+    assert_eq!((status, &typed["kept"]), (StatusCode::OK, &json!(true)));
+    let version = typed["version"].as_str().unwrap();
+    let (status, _) = edit(&a, path, "B", &sheet_on(version), json!([cell(4, 0, "B")])).await;
+    assert_eq!(status, StatusCode::OK);
+    let say = |col: u32| cell(0, col, &was[&(0, col)].input);
+    let undo = json!([say(0), say(1), say(2), say(3)]);
+    let uri = format!("{}&undo={version}", sheet_on(version));
+    let (status, said) = edit(&a, path, "A", &uri, undo.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let mut now = shown();
+    assert_eq!(now.remove(&(4, 0)).unwrap().text, "B");
+    assert_eq!(now, was);
+    assert_eq!(now[&(0, 0)].raw, Some(45000.123456789));
+    assert_eq!(now[&(0, 3)].raw, Some(45000.75));
+    // An edit taken back before it was sent leaves them whole as well, and what each holds past
+    // its words is there again to be kept.
+    let on = sheet_on(&sha(&file));
+    let (status, same) = edit(&a, path, "A", &on, undo.clone()).await;
+    assert_eq!((status, &same["kept"]), (StatusCode::OK, &Value::Null));
+    for col in 0..3 {
+        let on = sheet_on(&sha(&file));
+        let (_, typed) = edit(&a, path, "A", &on, json!([cell(0, col, "y")])).await;
+        assert_eq!(typed["kept"], true, "{col}");
+    }
+    // Nothing kept for it: refused, not written back as less than it was.
+    let uri = format!("{}&undo=gone", sheet_on(&sha(&file)));
+    let (status, said) = edit(&a, path, "A", &uri, undo).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(said["error"], "文件后来又改过，不能撤销");
 }
 
 #[tokio::test]

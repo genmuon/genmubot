@@ -491,18 +491,23 @@ fn line(title: &str, k: &Kit) -> El {
         .min_h(32.0)
         .px(10.0)
         .py(2.0)
-        .gap(8.0)
+        .gaps(4.0, 8.0)
         .center_y();
     if title.is_empty() {
         return line;
     }
-    line.child(
-        text(tr(title))
-            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2)))
+    let words = tr(title);
+    let face = font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2));
+    // Without room for the name and the field, the field goes under the name.
+    let least = rune::text::measure(&words, &[], face, None).0.ceil() + 1.0;
+    line.justify_end().flex_wrap().child(
+        text(words)
+            .font(face)
             .color(k.c.text_base)
             .wrap_anywhere()
             .min_w(0.0)
-            .grow(1.0),
+            .grow(1.0)
+            .flex_basis(least.min(super::field::label_width(k))),
     )
 }
 /// A card of rows with hairlines between them.
@@ -788,7 +793,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .w_full()
             .min_h(52.0)
             .pl(if tab.is_some() && bot["special"].is_null() {
-                12.0
+                8.0
             } else {
                 20.0
             })
@@ -798,11 +803,15 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .center_y();
         if tab.is_some() && bot["special"].is_null() {
             header = header.child(
-                crate::theme::Button::new(tr("返回"))
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(go_back)
-                    .build(k)
-                    .key("bot-details-back"),
+                super::icon_button(
+                    "bot-details-back",
+                    tr("返回"),
+                    &super::icons::ARROW_LEFT,
+                    28.0,
+                    k,
+                    |_| {},
+                )
+                .on_press(go_back),
             );
         }
         header = header
@@ -819,6 +828,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
                 .max_lines(1)
                 .truncate(),
             )
+            .children(tab.and_then(|tab| header_tools(s, k, bot, tab)))
             .child(close_btn);
         let Some(tab) = tab else {
             return root.child(header).child(
@@ -886,6 +896,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
                 .max_lines(1)
                 .truncate(),
         )
+        .children(header_tools(s, k, bot, tab))
         .child(close_btn);
     let content = body(s, k, bot, tab)
         .gap(16.0)
@@ -924,6 +935,11 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .child(nav)
         .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
         .child(page)
+}
+
+/// The keys that act on the whole page, on the title's line.
+fn header_tools(s: &State, k: &Kit, bot: &Value, tab: Tab) -> Option<El> {
+    (tab == Tab::Routines).then(|| routines::tools(s, k, bot))
 }
 
 fn can_make_main(bot: &Value) -> bool {

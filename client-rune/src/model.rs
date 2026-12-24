@@ -3400,6 +3400,37 @@ impl State {
         }
     }
 
+    /// Puts words that were not sent after whatever the conversation's draft holds. True when that
+    /// conversation is the open one.
+    pub(crate) fn append_draft(
+        &mut self,
+        conversation: &crate::composition::Conversation,
+        text: &str,
+    ) -> bool {
+        // Match by conversation key rather than session so disconnect/reconnect still restores
+        // into the live composer instead of being overwritten by saved(state) on reconnect.
+        let key = conversation_draft_key(conversation);
+        let after = |draft: &str| match draft.trim_end() {
+            "" => text.to_owned(),
+            draft => format!("{draft}\n\n{text}"),
+        };
+        if self.draft_key() != key {
+            let draft = self.drafts.entry(key).or_default();
+            *draft = after(draft);
+            return false;
+        }
+        // While a sent message is being edited, the draft waits beside it.
+        if let Some(edit) = &mut self.editing_turn
+            && edit.conversation == *conversation
+        {
+            edit.saved_text = after(&edit.saved_text);
+        } else {
+            self.composer.amend_text(after(&self.composer.text));
+            self.composer_edited();
+        }
+        true
+    }
+
     /// Appends an unfinished reference or a user-written note, never a preset request.
     pub fn ask_in_composer(&mut self, question: &str) {
         if crate::composition::protected_chat_text(question) {

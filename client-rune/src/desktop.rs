@@ -140,6 +140,10 @@ struct Desktop {
     updater: updater::Updater,
     #[cfg(updates)]
     next_update: Instant,
+    /// The start found tasks an earlier run left going: it neither waits for the update check
+    /// nor installs, which would stop them. The update follows once nothing runs.
+    #[cfg(updates)]
+    left_working: bool,
     /// Started in the tray at login: the updated app reopens there too.
     #[cfg(updates)]
     background: bool,
@@ -158,6 +162,11 @@ struct Tray {
     icon: tray_icon::TrayIcon,
     open: tray_icon::menu::MenuItem,
     quit: tray_icon::menu::MenuItem,
+    /// In the menu while tasks run or may run: quitting alone lets them finish.
+    stop: tray_icon::menu::MenuItem,
+    /// Tasks run in the window's account, or an earlier app left some going in any.
+    working: bool,
+    stoppable: bool,
     #[cfg(updates)]
     update: Option<tray_icon::menu::MenuItem>,
     #[cfg(updates)]
@@ -210,6 +219,32 @@ pub fn install_edge(app: &mut rune::App<State>, handle: AppHandle<State>, profil
     EDGE.with(|slot| *slot.borrow_mut() = Some(bar));
 }
 
+/// The main conversation of a member's private team Bot is the shared one.
+fn open_tab(bot: &Value, tab: Option<String>) -> Option<String> {
+    let shared = bot["team"]["private"] == true && bot["team"]["role"] != "admin";
+    if shared && tab.as_deref() == Some("") {
+        return Some(crate::composition::SHARED_CHAT_THREAD.into());
+    }
+    tab
+}
+
+/// Sends what was typed into a notification to the conversation it names. Neither the window nor
+/// the open conversation changes.
+fn reply_to(
+    state: &mut State,
+    notice: &str,
+    target: notifications::Target,
+    reply: notifications::Reply,
+    text: &str,
+) {
+    let tab = match state.bots.iter().find(|bot| bot["id"] == target.bot) {
+        Some(bot) => open_tab(bot, target.tab),
+        None => target.tab,
+    };
+    let scope = crate::composition::Scope::new(reply.session, target.bot, tab.as_deref());
+    crate::view::quick_action::reply(state, notice, scope, reply.question, text);
+}
+
 /// Opens the conversation a native notification points at.
 fn go_to(state: &mut State, target: notifications::Target) {
     if state.fixture || !state.ready {
@@ -218,16 +253,12 @@ fn go_to(state: &mut State, target: notifications::Target) {
     let Some(bot) = state.bots.iter().find(|bot| bot["id"] == target.bot) else {
         return;
     };
-    let private_default = bot["team"]["private"] == true && bot["team"]["role"] != "admin";
+    let tab = open_tab(bot, target.tab);
     state.panel = None;
     crate::view::stage::close(state);
-    match target.tab.as_deref() {
-        Some("") if private_default => state.select_bot_in(
-            target.bot,
-            Some(crate::composition::SHARED_CHAT_THREAD.into()),
-        ),
+    match tab.as_deref() {
         Some("") => state.select_main(target.bot),
-        Some(_) => state.select_bot_in(target.bot, target.tab),
+        Some(_) => state.select_bot_in(target.bot, tab),
         None => crate::view::sidebar::select_status_bot(state, &target.bot),
     }
 }
@@ -293,23 +324,41 @@ pub fn init(handle: AppHandle<State>, config: &configuration::Configuration) -> 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let tray = make_tray(&handle, &profile, update_enabled)?;
     let click_handle = handle.clone();
-    notifications::native::install_click_handler(move |target, token| {
-        if !LIVE.load(Ordering::Acquire) || !target.is_valid() {
+    notifications::native::install_click_handler(move |click| {
+        use notifications::native::Click;
+        if !LIVE.load(Ordering::Acquire) {
             return;
         }
-        // A removed Bot can no longer be selected, but its banner still opens the app. Without a
-        // token this is open().
-        click_handle.activate(token);
-        click_handle.update(move |state, _| go_to(state, target));
+        match click {
+            Click::Open { target, token } if target.is_valid() => {
+                // A removed Bot can no longer be selected, but its banner still opens the app.
+                // Without a token this is open().
+                click_handle.activate(token);
+                click_handle.update(move |state, _| go_to(state, target));
+            }
+            Click::Open { .. } => {}
+            Click::Reply {
+                notice,
+                target,
+                reply,
+                text,
+            } => {
+                click_handle.update(move |state, _| reply_to(state, &notice, target, reply, &text))
+            }
+        }
     });
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let accounts = accounts::Accounts::open(config);
     DESKTOP.with(|slot| {
         *slot.borrow_mut() = Some(Desktop {
+            #[cfg(updates)]
+            left_working: accounts.left_working(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             tray,
             _handle: handle,
             autostart,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            accounts: accounts::Accounts::open(config),
+            accounts,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             arriving: false,
             #[cfg(updates)]
@@ -454,6 +503,7 @@ fn switch_account(state: &mut State) -> bool {
         if let Some(request) = state.account_request.take()
             && state.bridge.is_some()
         {
+            crate::view::quick_action::reset(state);
             crate::controller::flush_preferences(state);
             crate::controller::save_snapshot_if_ready(state);
             let bridge = &mut state.bridge;
@@ -473,6 +523,7 @@ fn switch_account(state: &mut State) -> bool {
             }
             // Each backend counts its own sessions.
             *monitor().lock().unwrap_or_else(|error| error.into_inner()) = Monitor::default();
+            notifications::native::withdraw_replies();
             notifications::native::clear_routes();
             content::invalidate();
             downloads::invalidate();
@@ -581,10 +632,17 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     .tray
                     .open
                     .set_text(genmubot_client_core::i18n::t("打开 Genmubot", &[]));
-                desktop
-                    .tray
-                    .quit
-                    .set_text(genmubot_client_core::i18n::t("退出 Genmubot", &[]));
+                desktop.tray.set_quit_text();
+            }
+            // Known limit: whether another account's backend has tasks is not known here, so with
+            // several running the item is always there; ask each backend if that is in the way.
+            let working = crate::view::tasks_running(state) || desktop.accounts.left_at_work();
+            let stoppable = working || !desktop.accounts.alone();
+            if (desktop.tray.working, desktop.tray.stoppable) != (working, stoppable) {
+                desktop.tray.working = working;
+                desktop.tray.stoppable = stoppable;
+                desktop.tray.set_quit_text();
+                desktop.tray.set_menu();
             }
             let finished = finished_jobs(&state.boot);
             if desktop.finished_jobs != finished {
@@ -640,6 +698,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     }
                 }
                 if state.startup_update
+                    && !desktop.left_working
                     && matches!(desktop.updater.phase(), updater::Phase::Ready(_))
                 {
                     desktop.updater.request_install(desktop.background);
@@ -694,6 +753,8 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                         && !notifications::native::app_focused()
                 }) {
                     NEXT_INSTALL.with(|slot| *slot.borrow_mut() = Some(request));
+                    // The backend's program is about to be replaced.
+                    genmubot_client_core::server::stop_work_with_app();
                     crate::controller::flush_preferences(state);
                     window_size::save();
                     tx.quit();
@@ -754,7 +815,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 if take_backend_start(
                     &mut desktop.pending_start,
                     &mut state.startup_update,
-                    update_current,
+                    update_current || desktop.left_working,
                 )
                 .is_some()
                 {
@@ -1149,6 +1210,8 @@ pub fn moved(to: &str) {
             bot: "genmubot".into(),
             tab: None,
         },
+        asks: false,
+        reply: None,
     });
 }
 
@@ -1182,6 +1245,8 @@ fn mention_notice(
             bot: "genmubot".into(),
             tab: None,
         },
+        asks: false,
+        reply: None,
     }
 }
 
@@ -1195,8 +1260,14 @@ pub fn mentioned(worker: u64, session: u32, said: &Value, preferences: notificat
 /// Connect this to the background worker after every complete successful `/bots`
 /// response, not to a view render. Pass only the current, owned backend generation.
 /// The worker supplies explicit preferences; both default to false.
+/// `waiting` reads what the Bots wait on, for a notice that may take an answer.
 /// Native submission can be suppressed by the OS and is not a delivery receipt.
-pub fn observe(session: u32, bots: &[Value], preferences: notifications::Preferences) {
+pub fn observe(
+    session: u32,
+    bots: &[Value],
+    preferences: notifications::Preferences,
+    waiting: impl Fn() -> Value,
+) {
     if !LIVE.load(Ordering::Acquire) {
         return;
     }
@@ -1216,7 +1287,10 @@ pub fn observe(session: u32, bots: &[Value], preferences: notifications::Prefere
         monitor.observer.set_focused(chat_focused());
         monitor.observer.observe_for(session, bots, preferences)
     };
-    for notice in notices {
+    for mut notice in notices {
+        if let Some(bot) = bots.iter().find(|bot| bot["id"] == notice.target.bot) {
+            notifications::offer_answer(&mut notice, session, bot, preferences, &waiting);
+        }
         if LIVE.load(Ordering::Acquire) {
             // No logging of previews and no replay on failure. A later task transition
             // may produce a new notice after the person fixes OS notification settings.
@@ -1253,6 +1327,7 @@ pub fn shutdown() {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     content::invalidate();
     FOCUSED.store(true, Ordering::Release);
+    notifications::native::withdraw_replies();
     notifications::native::clear_routes();
     *notification_error()
         .lock()
@@ -1558,6 +1633,12 @@ fn make_tray(
         true,
         None,
     );
+    let stop = MenuItem::with_id(
+        format!("{identity}-stop"),
+        t("停止任务并退出", &[]),
+        true,
+        None,
+    );
     #[cfg(updates)]
     let update = _update_enabled
         .then(|| MenuItem::with_id(format!("{identity}-update"), t("检查更新", &[]), true, None));
@@ -1581,6 +1662,7 @@ fn make_tray(
         .map_err(|error| error.to_string())?;
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
+    let stop_id = stop.id().clone();
     #[cfg(updates)]
     let update_id = update.as_ref().map(|item| item.id().clone());
     let menu_handle = handle.clone();
@@ -1590,7 +1672,10 @@ fn make_tray(
         }
         if event.id == open_id {
             menu_handle.open();
-        } else if event.id == quit_id {
+        } else if event.id == quit_id || event.id == stop_id {
+            if event.id == stop_id {
+                genmubot_client_core::server::stop_work_with_app();
+            }
             menu_handle.update(|state, tx| {
                 crate::controller::flush_preferences(state);
                 window_size::save();
@@ -1626,6 +1711,9 @@ fn make_tray(
         icon: tray,
         open,
         quit,
+        stop,
+        working: false,
+        stoppable: false,
         #[cfg(updates)]
         update,
         #[cfg(updates)]
@@ -1642,6 +1730,31 @@ impl Tray {
             return;
         }
         self.usage = board.clone();
+        self.set_menu();
+        let tip = edge::account_tip(board, &board["bars"][0]);
+        let tooltip: String = tip
+            .as_deref()
+            .or_else(|| board["empty"].as_str())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Genmubot")
+            .chars()
+            .take(127)
+            .collect();
+        let _ = self.icon.set_tooltip(Some(tooltip));
+    }
+
+    fn set_quit_text(&self) {
+        use genmubot_client_core::i18n::t;
+        self.quit.set_text(if self.working {
+            t("退出，任务继续做完", &[])
+        } else {
+            t("退出 Genmubot", &[])
+        });
+        self.stop.set_text(t("停止任务并退出", &[]));
+    }
+
+    fn set_menu(&self) {
+        let board = &self.usage;
         use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
         let menu = Menu::new();
         if let Some(groups) = board["groups"]
@@ -1673,17 +1786,10 @@ impl Tray {
             let _ = menu.append(update);
         }
         let _ = menu.append(&self.quit);
+        if self.stoppable {
+            let _ = menu.append(&self.stop);
+        }
         self.icon.set_menu(Some(Box::new(menu)));
-        let tip = edge::account_tip(board, &board["bars"][0]);
-        let tooltip: String = tip
-            .as_deref()
-            .or_else(|| board["empty"].as_str())
-            .filter(|text| !text.is_empty())
-            .unwrap_or("Genmubot")
-            .chars()
-            .take(127)
-            .collect();
-        let _ = self.icon.set_tooltip(Some(tooltip));
     }
 
     #[cfg(updates)]
@@ -1697,13 +1803,15 @@ impl Tray {
         }
         #[cfg(windows)]
         if matches!(phase, Phase::Ready(_)) {
-            let _ = winrt_notification::Toast::new("com.genmuon.genmubot")
-                .title("Genmubot")
-                .text1(&genmubot_client_core::i18n::t(
-                    "更新已下载，可在应用内重启安装",
-                    &[],
-                ))
-                .show();
+            use rune_mac::notify::{Notification, post};
+            post(
+                &Notification::new("genmubot-update", "Genmubot")
+                    .body(genmubot_client_core::i18n::t(
+                        "更新已下载，可在应用内重启安装",
+                        &[],
+                    ))
+                    .sound(true),
+            );
         }
         item.set_text(update_label(&phase));
         item.set_enabled(!matches!(
@@ -2031,6 +2139,20 @@ mod tests {
         assert_eq!(
             s.thread.as_deref(),
             Some(crate::composition::SHARED_CHAT_THREAD)
+        );
+        // A reply goes where the click would, from wherever the person is.
+        s.backend_session = Some(4);
+        s.select_main("alpha".into());
+        s.actions.clear();
+        let reply = notifications::Reply {
+            session: 4,
+            question: None,
+        };
+        reply_to(&mut s, "notice", target(Some("")), reply, "ok");
+        assert_eq!(s.selected.as_deref(), Some("alpha"));
+        assert!(
+            matches!(&s.actions[..], [crate::model::Action::Send { bot, thread, .. }]
+            if bot == "beta" && thread.as_deref() == Some(crate::composition::SHARED_CHAT_THREAD))
         );
     }
 

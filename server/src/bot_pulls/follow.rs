@@ -680,7 +680,7 @@ pub fn spawn(a: App) {
             if a.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if !a.accepting_work() || !a.hooks.policy().connector_allowed(&a, "github") {
+            if !a.starting_work() || !a.hooks.policy().connector_allowed(&a, "github") {
                 continue;
             }
             let bots = following(&a.db.lock().unwrap()).unwrap_or_default();

@@ -4,7 +4,6 @@ use super::card;
 use super::*;
 use crate::theme;
 use crate::view::badge::{Tone, badge};
-use crate::view::checkbox::Checkbox;
 use crate::view::panels::{quiet_action, small_action, small_primary};
 use crate::view::reader;
 use crate::view::timeline::approvals::label as muted;
@@ -431,6 +430,11 @@ fn submit_create(s: &mut State) {
     let Mode::Create(form) = &c.mode else {
         return;
     };
+    if form.title.text.trim().is_empty() {
+        return super::super::field::ask_for(s, "calendar-create-title", |s| {
+            edit_form(s, |f| &mut f.title)
+        });
+    }
     match build_create_payload(form, c.calendar_id.as_deref()) {
         Ok(body) => send(s, EVENTS, body, None),
         Err(error) => {
@@ -467,12 +471,11 @@ fn edit_form(s: &mut State, f: fn(&mut CreateForm) -> &mut TextEdit) -> &mut Tex
 }
 
 fn labeled(k: &Kit, label: &str, control: El) -> El {
-    card::v(4.0)
-        .child(card::label(k, tr(label), 12.0, 500.0, k.c.text_weak))
-        .child(control)
+    super::super::field::field(k, tr(label), false, control)
 }
 
 fn form_field(
+    s: &State,
     k: &Kit,
     (key, label, placeholder): (&'static str, &str, &str),
     edit: &TextEdit,
@@ -489,7 +492,8 @@ fn form_field(
         .on_submit(|s: &mut State, _| submit_create(s))
         .plain()
         .build(k);
-    labeled(k, label, theme::well(k, input, edit.focused).key(key))
+    let state = super::super::field::state(s, key, edit);
+    labeled(k, label, theme::well_state(k, input, state).key(key))
 }
 
 fn detail_body(s: &State, k: &Kit, c: &Card, event: &Value) -> El {
@@ -606,7 +610,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     let busy = writing(s);
     let blocked = busy || !s.ready;
     let c = &s.connector_widgets.calendar_card;
-    let field = |spec, edit, acc| form_field(k, spec, edit, busy, acc);
+    let field = |spec, edit, acc| form_field(s, k, spec, edit, busy, acc);
     let mut fields: Vec<El> = non_primary(c.calendar_id.as_deref())
         .map(|cid| {
             let name = s.connector_widgets.calendar_list[super::slot(c.kind)]
@@ -632,41 +636,38 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             &form.date,
             |f| &mut f.date,
         ),
-        Checkbox::new(form.all_day)
-            .label(tr("全天"))
-            .disabled(blocked)
-            .on_toggle(|s: &mut State| {
-                if let Mode::Create(form) = &mut s.connector_widgets.calendar_card.mode {
-                    form.all_day = !form.all_day;
-                }
-            })
-            .build(k)
-            .key("calendar-create-all-day"),
+        row()
+            .w_full()
+            .min_h(32.0)
+            .center_y()
+            .child(card::label(k, tr("全天"), 13.0, 500.0, k.c.text_base).grow(1.0))
+            .child(
+                theme::Toggle::new(form.all_day)
+                    .label(tr("全天"))
+                    .hide_label()
+                    .disabled(blocked)
+                    .on_toggle(|s: &mut State| {
+                        if let Mode::Create(form) = &mut s.connector_widgets.calendar_card.mode {
+                            form.all_day = !form.all_day;
+                        }
+                    })
+                    .build(k)
+                    .key("calendar-create-all-day"),
+            ),
     ]);
     if !form.all_day {
-        fields.push(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    field(
-                        ("calendar-create-start", "开始时间", "HH:MM"),
-                        &form.start,
-                        |f| &mut f.start,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    field(
-                        ("calendar-create-end", "结束时间", "HH:MM"),
-                        &form.end,
-                        |f| &mut f.end,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
-        );
+        fields.extend([
+            field(
+                ("calendar-create-start", "开始时间", "HH:MM"),
+                &form.start,
+                |f| &mut f.start,
+            ),
+            field(
+                ("calendar-create-end", "结束时间", "HH:MM"),
+                &form.end,
+                |f| &mut f.end,
+            ),
+        ]);
     }
     fields.extend([
         field(
@@ -677,11 +678,10 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
         labeled(
             k,
             "说明",
-            rune_kit::TextArea::new(&form.description)
+            crate::view::parts::Textarea::new(&form.description)
                 .label(tr("说明"))
                 .placeholder(tr("补充会议议程或备注（可选）"))
-                .width(None)
-                .auto_grow(2, 5)
+                .rows(2)
                 .disabled(busy)
                 .on_edit(|s: &mut State| edit_form(s, |f| &mut f.description))
                 .build(k)
@@ -703,7 +703,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                 k,
                 "calendar-create-submit",
                 "创建日程",
-                blocked || form.title.text.trim().is_empty(),
+                blocked,
                 submit_create,
             )),
     ]);
@@ -1103,11 +1103,9 @@ mod tests {
         );
         // An event can span two weeks: the other one is read again once it is shown, not now.
         assert!(!s.panel_cache.contains_key(&next_week));
-        assert!(
-            s.actions
-                .iter()
-                .any(|a| matches!(a, Action::ReadPanel(p) if p == &this_week))
-        );
+        assert!(s.actions.iter().any(
+            |a| matches!(a, Action::ReadPanel(p) if p == &super::super::past_memory(&this_week))
+        ));
         assert!(
             !s.actions
                 .iter()

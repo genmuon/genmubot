@@ -1379,14 +1379,21 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
     let id = item["id"].as_str().unwrap_or_default().to_owned();
     let name = t_server(item["name"].as_str().unwrap_or_default());
     let connected = item["status"] == "connected";
-    // Connected, the badge says so and the line under the name is the account, if any.
-    let caption = if connected {
-        item.str_nonempty("account").map(str::to_owned)
-    } else {
-        Some(status(item))
-    };
-    // The section named for it already says so.
+    // The section named for it already says it is connected; what stands there is the account.
     let under_connected = key.starts_with("connection-on-");
+    let caption = if connected {
+        under_connected
+            .then(|| item.str_nonempty("account").map(str::to_owned))
+            .flatten()
+    } else {
+        // Most apps are not connected yet: only one that needs a look says how it stands.
+        (item["status"] == "configured_unverified").then(|| status(item))
+    };
+    let title = copy(name.clone(), k).max_lines(1);
+    let words = match &caption {
+        Some(line) => crate::view::titled(k, title, line, k.c.text_muted),
+        None => title.grow(1.0).min_w(0.0),
+    };
     let card = crate::theme::card(k)
         .key(key)
         .role("button")
@@ -1414,15 +1421,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(mark(item, k))
-                // Two lines: a narrow card with a badge has no room for a name and an account.
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(copy(name, k).max_lines(1))
-                        .children(caption.map(|line| note(&line, k).max_lines(1))),
-                )
+                .child(words)
                 .children((connected && !under_connected).then(|| {
                     crate::view::badge::badge(tr("已连接"), crate::view::badge::Tone::Success, k)
                 }))
@@ -1568,8 +1567,9 @@ pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
         )
         .key(format!("connection-category-{chosen}"));
     }
+    // The catalogue is never empty once read.
     if all.is_empty() {
-        return crate::view::empty_note(k, "没有找到").key("connection-none");
+        return crate::view::loading(k).key("connection-none");
     }
     // Two lines a category, never fewer than four apps.
     let shown = (per * 2).max(4);
@@ -1703,13 +1703,10 @@ pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(
-                super::search_well(s, k, SEARCH, "搜索应用", Vec::new())
-                    .w(300.0)
-                    .min_w(0.0)
-                    .shrink(),
-            )
-            .child(el().grow(1.0))
+            .child(row().grow(1.0).min_w(0.0).child(super::search_width(
+                s,
+                super::search_well(s, k, SEARCH, "搜索应用", Vec::new()),
+            )))
             .children(may_add(s).then(|| {
                 super::primary_key(
                     k,
@@ -1772,7 +1769,6 @@ fn step_list(item: &Value, phone: bool) -> Vec<String> {
             } else {
                 "填密钥 ID，选择下载的 .p8 文件"
             }),
-            tr("点保存并验证"),
         ],
         Some("token") => {
             // A vendor whose key takes more than one page sends its own way there.
@@ -1923,6 +1919,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
             String::new()
         };
         let name = format!("connection-field-{key}");
+        let field_key = key.to_owned();
         let key = key.to_owned();
         let input = if field["multiline"] == true && phone {
             crate::view::parts::Textarea::new(&value)
@@ -1965,7 +1962,11 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
                 .on_submit(|s: &mut State, _| request(s, Kind::Save))
                 .plain();
             let input = if public { input } else { input.secure() };
-            crate::theme::well(k, input.build(k), value.focused)
+            crate::theme::well_state(
+                k,
+                input.build(k),
+                super::super::field::state(s, &format!("connection-{field_key}"), &value),
+            )
         };
         rows.push(super::super::field::field(
             k,
@@ -1979,27 +1980,52 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
     } else {
         "保存并验证"
     };
-    let disabled = !can_request(s, item, Kind::Save);
+    let disabled = !available(s) || item["policy"] == "closed";
     rows.push(
-        crate::theme::Button::new(tr(label))
-            .variant(ButtonVariant::Submit)
-            .disabled(disabled)
-            .on_press(|s| request(s, Kind::Save))
-            .build(k)
-            .key("connection-form-save")
-            .self_start(),
+        row().w_full().justify_end().child(
+            crate::theme::Button::new(tr(label))
+                .variant(ButtonVariant::Submit)
+                .disabled(disabled)
+                .on_press(save_or_ask)
+                .build(k)
+                .key("connection-form-save"),
+        ),
     );
     crate::theme::card(k)
         .padding(10.0)
         .child(crate::view::divided(k, rows).gap(4.5))
 }
 
-fn browser_link(k: &Kit, key: &str, label: String, url: Url) -> El {
-    button(key, label, k, move |s| {
+/// Saves the form, or stops at the first box that still has to be filled in.
+fn save_or_ask(s: &mut State) {
+    let missing = item(s).and_then(|item| {
+        credential_fields(item).iter().find_map(|field| {
+            let key = field["key"].as_str()?;
+            let blank = s
+                .connections
+                .edits
+                .get(key)
+                .is_none_or(|edit| edit.text.trim().is_empty());
+            let needed = field["optional"] != true && (field["filled"] != true || !typed(s));
+            (blank && needed).then(|| (key.to_owned(), field["multiline"] == true))
+        })
+    });
+    match missing {
+        // A key file is chosen, not typed.
+        Some((_, true)) if !PHONE => s.connections.error = Some(tr("选择密钥文件")),
+        Some((key, _)) => {
+            super::super::field::ask_for(s, &format!("connection-{key}"), |s| editor(s, &key));
+        }
+        None => request(s, Kind::Save),
+    }
+}
+
+/// A row of the app's card that opens its page in the browser.
+fn browser_link(k: &Kit, key: &str, label: &str, url: Url) -> El {
+    super::open_row(k, key, label, false, move |s: &mut State| {
         s.dispatch(Action::OpenUrl(url.to_string()))
     })
     .role("link")
-    .self_start()
 }
 
 fn bot_permission(s: &State, k: &Kit, connector: &Value) -> Option<El> {
@@ -2101,20 +2127,28 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             .padding(10.0)
             .child(mark(item, k))
             .child(
-                col()
+                // A long name keeps its line and what stands beside it takes the next one.
+                row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(
-                        // A long name keeps its line and the badge takes the next one.
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .flex_wrap()
-                            .child(copy(name.clone(), k).max_lines(1).shrink().min_w(0.0))
-                            .child(badge(tr(standing), tone, k))
-                            .children(policy(item, k)),
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(copy(name.clone(), k).max_lines(1).shrink().min_w(0.0))
+                    .child(badge(tr(standing), tone, k))
+                    .children(policy(item, k))
+                    .children(account.map(|account| note(account, k).shrink().min_w(0.0))),
+            )
+            .children(
+                (item["status"] == "configured_unverified" && !typed).then(|| {
+                    button_off(
+                        "connection-verify",
+                        tr("重新验证"),
+                        k,
+                        !can_request(s, item, Kind::Verify),
+                        |s| request(s, Kind::Verify),
                     )
-                    .children(account.map(|account| note(account, k))),
+                }),
             )
             .children((!settled && !saved_below).then_some(primary))
             .children((!disconnected || own(item)).then(|| leave(s, k, own(item)))),
@@ -2125,12 +2159,18 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     {
         facts.push(grant);
     }
-    if state.pending.is_some() || state.authorization.is_some() {
-        let message = tr(if state.authorization.is_some() {
-            "等待授权"
-        } else {
-            "正在处理"
-        });
+    if !disconnected
+        && let Some(url) = item["repositories"]
+            .as_str()
+            .and_then(github_url)
+            .filter(|url| {
+                url.path().starts_with("/apps/") && url.path().ends_with("/installations/new")
+            })
+    {
+        facts.push(browser_link(k, "connection-repositories", "选择仓库", url));
+    }
+    if state.pending.is_some() && state.authorization.is_none() {
+        let message = tr("正在处理");
         facts.push(
             row()
                 .min_h(32.0)
@@ -2234,14 +2274,26 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     {
         body = body.child(crate::view::notice::danger(k, error));
     }
+    let mut help = ((keyed && !connected) || editing_oauth)
+        .then(|| item["help"].as_str().and_then(https))
+        .flatten();
     if let Some(auth) = &state.authorization {
         let github = auth.state.is_some();
-        body = body
-            .child(note("请在浏览器完成授权，然后返回这里。", k))
-            .child(
+        body = body.child(
+            super::card(k).child(
                 row()
-                    .gap(6.0)
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
                     .flex_wrap()
+                    .child(crate::view::parts::spinner(k, 14.0))
+                    .child(
+                        note("请在浏览器完成授权，然后返回这里。", k)
+                            .role("status")
+                            .grow(1.0)
+                            .flex_basis(180.0)
+                            .min_w(0.0),
+                    )
                     .child(
                         crate::theme::Button::new(tr(if github {
                             "打开 GitHub"
@@ -2267,7 +2319,8 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                         cancel_wait(s);
                         s.connections.widget = None;
                     })),
-            );
+            ),
+        );
     } else if !stdio && item["status"] != "connected" && (keyed || !PHONE) {
         // A phone cannot start a sign-in and its button says so; steps to press it would not.
         let ink = |line: String, color| {
@@ -2275,22 +2328,38 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                 .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
                 .color(color)
         };
+        let mut help = help.take();
         let steps = step_list(item, PHONE)
             .into_iter()
             .enumerate()
             .map(|(index, step)| {
-                row()
+                let line = row()
+                    .w_full()
                     .min_h(32.0)
                     .px(10.0)
                     .py(6.0)
                     .gap(8.0)
                     .child(ink((index + 1).to_string(), k.c.text_muted).w(10.0))
                     .child(
-                        ink(step, k.c.text_base)
+                        ink(step.clone(), k.c.text_base)
                             .wrap_anywhere()
                             .grow(1.0)
                             .min_w(0.0),
-                    )
+                    );
+                // The steps begin at the vendor's page, so the first one opens it.
+                let Some(url) = help.take() else { return line };
+                let line = line
+                    .key("connection-help")
+                    .role("link")
+                    .label(step)
+                    .focusable(true)
+                    .child(
+                        rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
+                            .color(k.c.icon_base)
+                            .a11y_hidden(),
+                    );
+                crate::view::list_row::states(k, line, false)
+                    .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.to_string())))
             });
         body = body.child(
             list(k, steps.collect())
@@ -2298,87 +2367,61 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                 .role("list"),
         );
     }
-    // The steps begin at the vendor's page, so its link comes before what is filled in after.
-    if ((keyed && !connected) || editing_oauth)
-        && let Some(url) = item["help"].as_str().and_then(https)
-    {
+    // No steps to carry it: the page the credentials come from is a row of its own.
+    if let Some(url) = help {
         let label = if google {
-            tr("打开 Google Cloud 凭据页")
-        } else if item["auth"] == "apple" {
-            tr("打开 App Store Connect")
-        } else if let Some(open) = vendor_steps(item).next() {
-            // Its first step is the page itself, so the button reads as that step does.
-            t_server(open)
+            "打开 Google Cloud 凭据页".to_owned()
         } else {
             t("打开 {0} 的令牌页", &[&name])
         };
-        body = body.child(browser_link(k, "connection-help", label, url));
+        body = body.child(list(
+            k,
+            vec![browser_link(k, "connection-help", &label, url)],
+        ));
     }
     if (item["needs_setup"] == true || editing_oauth)
         && let Some(redirects) = s.boot["redirect_uris"].as_array()
     {
         for (index, redirect) in redirects.iter().filter_map(Value::as_str).enumerate() {
             let copy_key = format!("connection-redirect-{index}");
-            body = body.child(col().gap(4.0).child(note("重定向地址", k)).child(
+            body = body.child(super::card(k).child(super::super::field::field(
+                k,
+                tr("重定向地址"),
+                false,
                 crate::view::copy_field::copy_field(s, k, &copy_key, "重定向地址", redirect),
-            ));
+            )));
         }
     }
     if keyed && !connected {
         body = body.child(credential_form(s, k, item, PHONE));
     } else if advanced {
-        body = body.child(
-            button(
-                "connection-advanced",
-                tr(if oauth {
-                    "更换 OAuth 客户端"
-                } else if custom.is_some() {
-                    "用 API Key 连接"
-                } else {
-                    "用服务账号令牌"
-                }),
-                k,
-                |s| {
+        body = body.child(list(
+            k,
+            vec![
+                crate::view::disclosure_head(
+                    k,
+                    "connection-advanced",
+                    tr(if oauth {
+                        "更换 OAuth 客户端"
+                    } else if custom.is_some() {
+                        "用 API Key 连接"
+                    } else {
+                        "用服务账号令牌"
+                    }),
+                    state.disclosure,
+                )
+                .min_h(32.0)
+                .on_press(|s: &mut State| {
                     s.connections.disclosure = !s.connections.disclosure;
-                },
-            )
-            .expanded(state.disclosure)
-            .self_start(),
-        );
+                }),
+            ],
+        ));
         if state.disclosure {
             body = body.child(credential_form(s, k, item, PHONE));
         }
     }
-    if !disconnected {
-        if let Some(url) = item["repositories"]
-            .as_str()
-            .and_then(github_url)
-            .filter(|url| {
-                url.path().starts_with("/apps/") && url.path().ends_with("/installations/new")
-            })
-        {
-            body = body.child(browser_link(
-                k,
-                "connection-repositories",
-                tr("选择仓库"),
-                url,
-            ));
-        }
-        if repositories_open(s) {
-            body = body.child(repositories(s, k));
-        }
-        if item["status"] == "configured_unverified" && !typed {
-            body = body.child(
-                button_off(
-                    "connection-verify",
-                    tr("重新验证"),
-                    k,
-                    !can_request(s, item, Kind::Verify),
-                    |s| request(s, Kind::Verify),
-                )
-                .self_start(),
-            );
-        }
+    if !disconnected && repositories_open(s) {
+        body = body.child(repositories(s, k));
     }
     body
 }

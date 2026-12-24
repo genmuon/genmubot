@@ -3629,6 +3629,12 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             .expect("cached lists populated")
                             .bots,
                         preferences,
+                        || {
+                            self.api
+                                .as_ref()
+                                .and_then(|api| api.for_poll().get(crate::model::WAITING).ok())
+                                .unwrap_or_default()
+                        },
                     );
                     if let Some(mentions_reply) = reply.mentions {
                         // A workbench without a company space, or one briefly out, is asked

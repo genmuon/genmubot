@@ -2434,8 +2434,7 @@ fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
     s.boot["connectors"] =
         json!([{"id":"github","name":"GitHub","status":"configured_unverified","auth":"github"}]);
     inside(s, "connection-steps", &["点重新连接"]);
-    // A vendor's own steps, then the one that is ours; the button that opens its page reads as
-    // the first of them.
+    // A vendor's own steps, the first of which opens its page, then the one that is ours.
     let slack = || {
         let mut s = state();
         fixtures::github_connector(&mut s);
@@ -2451,7 +2450,11 @@ fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
     let opens = all
         .iter()
         .filter(|e| e.text.as_deref() == Some("打开 Slack API"));
-    assert_eq!(opens.count(), 2, "the step, and the button under the steps");
+    assert_eq!(opens.count(), 1, "the step itself opens the page");
+    let step = all
+        .iter()
+        .find(|e| e.key.as_deref() == Some("connection-help"));
+    assert_eq!(step.map(|e| e.role), Some("link"));
 }
 
 #[test]

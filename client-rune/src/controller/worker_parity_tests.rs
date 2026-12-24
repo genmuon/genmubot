@@ -980,6 +980,54 @@ fn memory_compaction_sends_only_the_scope_and_a_digest_of_the_visible_version() 
 }
 
 #[test]
+fn a_sheet_save_says_what_it_was_made_on_beside_a_body_any_server_takes() {
+    use crate::view::space::{Op, Reply, run};
+    use genmubot_client_core::collab::sheet::{Change, Edit};
+
+    let owner = Owner::new();
+    let ok = json!({"path": "a.csv", "version": "v2"});
+    let requests = scripted(
+        &owner,
+        vec![
+            (200, ok),
+            (409, json!({"error": "moved"})),
+            (400, json!({"error": "no"})),
+        ],
+    );
+    let save = |path: &str, undo: Option<&str>| Op::SheetSave {
+        path: path.into(),
+        edits: vec![Change::Cell(Edit {
+            sheet: String::new(),
+            row: 1,
+            col: 2,
+            value: "x".into(),
+        })],
+        base: Some("v1".into()),
+        undo: undo.map(str::to_owned),
+    };
+    let reply = run(&owner.api, &save("company/a.csv", None));
+    assert!(matches!(reply, Ok(Reply::Json(item)) if item["path"] == "company/a.csv"));
+    let reply = run(&owner.api, &save("company/a.csv", Some("v0")));
+    assert!(matches!(reply, Ok(Reply::Changed(said)) if said == "moved"));
+    assert!(matches!(run(&owner.api, &save("mine/a.csv", None)), Err(said) if said == "no"));
+    let sent = requests.join().unwrap();
+    let cell = json!({"sheet": "", "row": 1, "col": 2, "value": "x"});
+    let paths: Vec<&str> = sent.iter().map(|req| req.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/api/team/space/sheet?base=v1",
+            "/api/team/space/sheet?base=v1&undo=v0",
+            "/api/space/sheet?base=v1"
+        ]
+    );
+    // The fields released servers know, and no more: they refuse others.
+    assert_eq!(sent[0].body, json!({"path": "a.csv", "edits": [cell]}));
+    let fields = sent[2].body.as_object().unwrap().keys();
+    assert!(fields.eq(["edits", "name", "path"]));
+}
+
+#[test]
 fn a_space_rewrite_requires_its_own_request_id_on_the_wire() {
     use crate::view::space::{Op, Reply, run};
 

@@ -258,8 +258,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let title_size = if mode == CardMode::Center { 14.0 } else { 13.0 };
     let title_lh = if mode == CardMode::Center { 19.6 } else { 18.2 };
-    let title_block = super::super::titled(
-        k,
+    // The times are read whole: they go under a name that leaves them no room.
+    let title_block = super::super::titled_or_under(
         row()
             .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
             .center_y()
@@ -272,8 +272,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .wrap_anywhere(),
             )
             .children(bot_pill),
-        &subtitle,
-        k.c.text_muted,
+        text(subtitle)
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
     );
 
     let toggle_rid = rid.clone();
@@ -371,7 +373,11 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             "立即重试"
         };
         let ink = crate::theme::danger(k);
-        let words = |line: String| copy(line, k).color(ink).w_full().min_w(0.0);
+        // One sentence: how it stands, then what it last failed with.
+        let words = match last_error.as_str() {
+            "" => warning,
+            error => format!("{warning}\u{2003}{error}"),
+        };
         card = card.child(
             row()
                 .key(format!("{prefix}-error-{rid}"))
@@ -384,16 +390,18 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .fill(k.c.danger.bg.alpha(k.c.danger.bg.a * 0.5))
                 .role("alert")
                 .child(
-                    col()
+                    copy(words, k)
+                        .color(ink)
                         .grow(1.0)
                         .flex_basis(180.0)
-                        .min_w(0.0)
-                        .child(words(warning))
-                        .children((!last_error.is_empty()).then(|| words(last_error))),
+                        .min_w(0.0),
                 )
                 .child(
                     row()
                         .gap(6.0)
+                        .flex_wrap()
+                        .min_w(0.0)
+                        .shrink()
                         .child(fix_button(
                             s,
                             k,
@@ -700,15 +708,11 @@ pub(super) fn poll_runs(s: &mut State, bot: &str) {
     }
 }
 
-pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or_default();
-    let disabled = locked(s);
-    let create_target = id.to_owned();
-    let toolbar = row()
-        .w_full()
+pub(super) fn tools(s: &State, k: &Kit, bot: &Value) -> El {
+    let create_target = bot["id"].as_str().unwrap_or_default().to_owned();
+    row()
         .gap(6.0)
         .center_y()
-        .justify_end()
         .child(super::super::panels::quiet_action(
             k,
             "bot-routines-all",
@@ -720,15 +724,15 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             k,
             "bot-routines-new",
             "新建",
-            disabled,
+            locked(s),
             move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
-        ));
+        ))
+}
+
+pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
+    let id = bot["id"].as_str().unwrap_or_default();
     let path = Resource::Routines(id.into()).path();
-    let mut page = col()
-        .w_full()
-        .gap(5.0)
-        .child(toolbar)
-        .children(error(s, &path, k));
+    let mut page = col().w_full().gap(5.0).children(error(s, &path, k));
     let Some(items) = for_bot(s, id) else {
         if !s.ready {
             return page;

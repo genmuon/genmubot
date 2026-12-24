@@ -1589,7 +1589,9 @@ fn text_buttons_hug_their_caption_on_every_page() {
         page(&mut rt, tab);
         for e in rt.elements() {
             let key = e.key.unwrap_or_default();
-            if e.role == "button" {
+            // A row that opens is pressed anywhere along it.
+            let row = key.starts_with("bot-note-") && key.ends_with("-open");
+            if e.role == "button" && !row {
                 assert!(e.rect[2] < 200.0, "{tab:?}: {key} is {} wide", e.rect[2]);
             }
         }
@@ -1766,21 +1768,23 @@ fn a_failed_routine_message_is_not_squeezed_by_its_buttons() {
                 .unwrap_or_else(|| panic!("missing {text}"))
                 .rect
         };
-        let warning = rect("连续失败 3 次，已自动暂停");
-        let error = rect("连接超时");
+        // What went wrong follows on the same line.
+        let warning = rect("连续失败 3 次，已自动暂停\u{2003}连接超时");
         let [_, retry_top, ..] = rt.presented("bot-routine-retry-weekly").unwrap().0;
         let [_, _, card_width, _] = rt.presented("bot-routine-weekly").unwrap().0;
-        assert!(
-            error[1] >= warning[1] + warning[3],
-            "{error:?} below {warning:?}"
-        );
         // Beside its buttons where there is room for both, over them where there is not.
         if width > 400.0 {
             assert!(warning[2] > card_width * 0.5, "{warning:?} in {card_width}");
-            assert!(retry_top < error[1] + error[3], "{retry_top} {error:?}");
+            assert!(
+                retry_top < warning[1] + warning[3],
+                "{retry_top} {warning:?}"
+            );
         } else {
             assert!(warning[2] > card_width * 0.8, "{warning:?} in {card_width}");
-            assert!(retry_top >= error[1] + error[3], "{retry_top} {error:?}");
+            assert!(
+                retry_top >= warning[1] + warning[3],
+                "{retry_top} {warning:?}"
+            );
         }
     }
 }
@@ -2423,16 +2427,10 @@ fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() 
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
 
-    // One unified card with live connected count across its channels.
+    // One card for every channel.
     assert!(rt.find("bot-channels-card").is_some());
     // The open build has no Feishu channel; a build that adds it tests it there.
     assert!(rt.find("bot-feishu").is_none());
-    let count_text = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("bot-channels-count"))
-        .and_then(|e| e.label);
-    assert_eq!(count_text.as_deref(), Some("1/3 已连接"));
 
     // Connected Discord sorts above idle Telegram and Slack (which keep canonical order).
     let y = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];

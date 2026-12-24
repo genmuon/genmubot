@@ -43,15 +43,21 @@ fn divider(k: &Kit) -> El {
     crate::theme::hairline(k)
 }
 
+/// The title keeps its own width, up to a column's: a control without room beside that much
+/// goes under it, against the far end.
 fn setting_row(title: &str, trailing: El, k: &Kit) -> El {
+    let (natural, _) = rune::text::measure(&tr(title), &[], label_font(k), None);
+    let least = (natural.ceil() + 1.0).min(crate::view::field::label_width(k));
     row()
         .w_full()
         .min_h(32.0)
         .px(10.0)
         .py(3.0)
-        .gap(8.0)
+        .gaps(4.0, 8.0)
         .center_y()
-        .child(label(title, k).grow(1.0).min_w(0.0))
+        .justify_end()
+        .flex_wrap()
+        .child(label(title, k).grow(1.0).flex_basis(least).min_w(0.0))
         .child(trailing)
 }
 
@@ -568,14 +574,12 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
 }
 
 fn shared_memory(k: &Kit) -> El {
-    group(k).key("general-shared-memory").child(setting_row(
-        "共享记忆",
-        crate::theme::Button::new(tr("打开"))
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| crate::view::space::reveal(s, "shared"))
-            .build(k)
-            .key("general-memory-open"),
+    group(k).key("general-shared-memory").child(super::open_row(
         k,
+        "general-memory-open",
+        "共享记忆",
+        false,
+        |s: &mut State| crate::view::space::reveal(s, "shared"),
     ))
 }
 
