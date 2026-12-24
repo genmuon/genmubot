@@ -5,17 +5,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ACTIVE_UPLOADS: usize = 8;
 const MAX_TOTAL_STAGED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
-const MAX_LIST_ENTRIES: usize = 200;
 const STALE_UPLOAD_TTL: Duration = Duration::from_secs(10 * 60);
 const STAGING_PREFIX: &str = ".genmubot-part-";
 
@@ -39,17 +37,6 @@ pub enum FileRequest {
         data: String,
         #[serde(default, alias = "final")]
         done: bool,
-    },
-    List {
-        target: TargetDir,
-    },
-    DownloadChunk {
-        target: TargetDir,
-        name: String,
-        #[serde(default)]
-        offset: u64,
-        #[serde(default)]
-        limit: Option<usize>,
     },
 }
 
@@ -173,17 +160,6 @@ fn resolve_target_dir(dir: &Path) -> Result<PathBuf, String> {
         return Err("路径无效".to_owned());
     }
     fs::canonicalize(dir).map_err(|_| "路径无效".to_owned())
-}
-
-fn open_nofollow_read(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
 }
 
 fn open_nofollow_write(path: &Path, create_new: bool) -> std::io::Result<File> {
@@ -439,99 +415,6 @@ fn handle_sync_with_limits(
                 }
             }
         }
-        FileRequest::List { target } => {
-            let dir = resolve_target_dir(roots.get(target))?;
-            let entries = fs::read_dir(&dir).map_err(|_| "路径无效".to_owned())?;
-            let mut items = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                items.push(json!({
-                    "name": name,
-                    "size": if meta.is_dir() { 0 } else { meta.len() },
-                    "is_dir": meta.is_dir(),
-                    "modified": modified,
-                }));
-                if items.len() >= MAX_LIST_ENTRIES {
-                    break;
-                }
-            }
-            items.sort_by(|a, b| {
-                let dir_a = a["is_dir"].as_bool().unwrap_or(false);
-                let dir_b = b["is_dir"].as_bool().unwrap_or(false);
-                dir_b.cmp(&dir_a).then_with(|| {
-                    a["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .cmp(&b["name"].as_str().unwrap_or("").to_ascii_lowercase())
-                })
-            });
-            Ok(json!({ "files": items }))
-        }
-        FileRequest::DownloadChunk {
-            target,
-            name,
-            offset,
-            limit,
-        } => {
-            if !valid_filename(&name) {
-                return Err("路径无效".to_owned());
-            }
-            let dir = resolve_target_dir(roots.get(target))?;
-            let path = dir.join(&name);
-            let meta =
-                fs::symlink_metadata(&path).map_err(|_| format!("这台电脑上没有文件 {name}"))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("路径无效".to_owned());
-            }
-            let canonical = fs::canonicalize(&path).map_err(|_| "路径无效".to_owned())?;
-            if canonical.parent() != Some(dir.as_path()) {
-                return Err("路径无效".to_owned());
-            }
-            let mut file = open_nofollow_read(&canonical).map_err(|_| "路径无效".to_owned())?;
-            let file_meta = file.metadata().map_err(|_| "路径无效".to_owned())?;
-            if !file_meta.is_file() {
-                return Err("路径无效".to_owned());
-            }
-            let total = file_meta.len();
-            if offset > total {
-                return Err("请求无效".to_owned());
-            }
-            let max_read = limit
-                .unwrap_or(MAX_DOWNLOAD_CHUNK_BYTES)
-                .clamp(1, MAX_DOWNLOAD_CHUNK_BYTES);
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| "电脑操作失败了。".to_owned())?;
-            let mut buf = vec![0u8; max_read];
-            let mut filled = 0usize;
-            while filled < max_read {
-                match file.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(_) => return Err("电脑操作失败了。".to_owned()),
-                }
-            }
-            buf.truncate(filled);
-            let eof = offset.saturating_add(filled as u64) >= total;
-            let mut chunk = json!({"offset":offset, "total":total, "eof":eof});
-            chunk["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&buf));
-            Ok(chunk)
-        }
     }
 }
 
@@ -679,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn path_traversal_symlinks_and_oversized_uploads_are_rejected() {
+    fn path_traversal_and_oversized_uploads_are_rejected() {
         let (_dir, roots) = test_roots();
         for bad_name in [
             "",
@@ -722,80 +605,6 @@ mod tests {
             &roots,
         );
         assert!(oversize.is_err());
-
-        // Symlink download is rejected on Unix.
-        #[cfg(unix)]
-        {
-            let secret = _dir.path().join("secret.txt");
-            fs::write(&secret, b"top-secret").unwrap();
-            std::os::unix::fs::symlink(&secret, roots.downloads.join("link.txt")).unwrap();
-            let dl = handle_sync(
-                FileRequest::DownloadChunk {
-                    target: TargetDir::Downloads,
-                    name: "link.txt".into(),
-                    offset: 0,
-                    limit: Some(1024),
-                },
-                &roots,
-            );
-            assert!(dl.is_err());
-        }
-    }
-
-    #[test]
-    fn list_skips_hidden_and_symlinks_and_download_chunks_reconstruct_file() {
-        let (_dir, roots) = test_roots();
-        fs::write(roots.downloads.join(".hidden"), b"secret").unwrap();
-        fs::write(roots.downloads.join("notes.txt"), b"0123456789abcdef").unwrap();
-        fs::create_dir(roots.downloads.join("folder")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                roots.downloads.join("notes.txt"),
-                roots.downloads.join("sym.txt"),
-            )
-            .unwrap();
-        }
-
-        let listed = handle_sync(
-            FileRequest::List {
-                target: TargetDir::Downloads,
-            },
-            &roots,
-        )
-        .unwrap();
-        let files = listed["files"].as_array().unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["folder", "notes.txt"]);
-        assert_eq!(files[0]["is_dir"], true);
-        assert_eq!(files[1]["size"], 16);
-
-        // Chunked download with small limit.
-        let mut out = Vec::new();
-        let mut offset = 0u64;
-        loop {
-            let chunk = handle_sync(
-                FileRequest::DownloadChunk {
-                    target: TargetDir::Downloads,
-                    name: "notes.txt".into(),
-                    offset,
-                    limit: Some(5),
-                },
-                &roots,
-            )
-            .unwrap();
-            assert_eq!(chunk["total"], 16);
-            assert_eq!(chunk["offset"], offset);
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(chunk["data"].as_str().unwrap())
-                .unwrap();
-            offset += bytes.len() as u64;
-            out.extend_from_slice(&bytes);
-            if chunk["eof"] == true {
-                break;
-            }
-        }
-        assert_eq!(out, b"0123456789abcdef");
     }
 
     #[test]

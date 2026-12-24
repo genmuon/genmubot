@@ -809,17 +809,8 @@ pub fn count_active_bots(c: &Connection) -> i64 {
 }
 
 pub fn count_saved_widgets(c: &Connection) -> i64 {
-    let islands: i64 = c
-        .query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
-        .unwrap_or(0);
-    let reply_cards: i64 = c
-        .query_row(
-            "SELECT COALESCE(json_array_length(json_extract(value,'$.replyCards')),0) FROM app_settings WHERE key='desktop_workbench_preferences'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    islands.saturating_add(reply_cards)
+    c.query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
+        .unwrap_or(0)
 }
 
 pub trait ServerHooks: Any + Send + Sync + 'static {

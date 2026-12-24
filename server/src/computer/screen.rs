@@ -347,32 +347,26 @@ pub async fn stream(
         });
         return Ok(video(axum::body::Body::from_stream(body), "relay"));
     }
-    #[cfg(not(any(unix, windows)))]
-    return Err(no_video());
-    #[cfg(any(unix, windows))]
-    {
-        let transport = if peer.is_some() { "relay" } else { "local" };
-        let reader = a
-            .computers
-            .stream_local(serde_json::to_value(&w).unwrap())
-            .await
-            .map_err(|message| ApiError(StatusCode::SERVICE_UNAVAILABLE, message))?;
-        // Watching keeps a held turn, as asking for pictures does, until the reply is dropped.
-        let looking = StopLease(keep_watching(a.clone(), id.clone()));
-        let body =
-            futures_util::stream::unfold((reader, looking), |(mut reader, stop)| async move {
-                use tokio::io::AsyncReadExt;
-                let mut chunk = Vec::with_capacity(1 << 16);
-                match reader.read_buf(&mut chunk).await {
-                    Ok(0) | Err(_) => None,
-                    Ok(_) => Some((
-                        Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)),
-                        (reader, stop),
-                    )),
-                }
-            });
-        Ok(video(axum::body::Body::from_stream(body), transport))
-    }
+    let transport = if peer.is_some() { "relay" } else { "local" };
+    let reader = a
+        .computers
+        .stream_local(serde_json::to_value(&w).unwrap())
+        .await
+        .map_err(|message| ApiError(StatusCode::SERVICE_UNAVAILABLE, message))?;
+    // Watching keeps a held turn, as asking for pictures does, until the reply is dropped.
+    let looking = StopLease(keep_watching(a.clone(), id.clone()));
+    let body = futures_util::stream::unfold((reader, looking), |(mut reader, stop)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = Vec::with_capacity(1 << 16);
+        match reader.read_buf(&mut chunk).await {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some((
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)),
+                (reader, stop),
+            )),
+        }
+    });
+    Ok(video(axum::body::Body::from_stream(body), transport))
 }
 
 /// Secondary desktop upload endpoint for the one-time relay video fallback (`POST /api/computers/relay-stream/{token}`).
