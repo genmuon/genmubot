@@ -1034,6 +1034,14 @@ impl MutationJob {
                     },
                 )
             }
+            Action::ShowAnswer(show) => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let _ = ctx.run_mutate(Action::ShowAnswer(show))?;
+                    Ok(UiApply::noop())
+                },
+            ),
             Action::RevertTurn(rev) => {
                 let (dry_run, scope, task) = (rev.dry_run, rev.scope.clone(), rev.task.clone());
                 let (fail_bot, fail_task) = (scope.conversation.bot.clone(), task.clone());
@@ -5022,6 +5030,9 @@ pub(super) fn prepare_chat_from_parts(
                 message["mentions"] = mentions.value();
             }
             message["widgets_removed"] = (entry["widgets_removed"] == true).into();
+            if entry["answers"].is_array() {
+                message["answers"] = entry["answers"].clone();
+            }
         }
     }
     let threads = array(&body, "threads");

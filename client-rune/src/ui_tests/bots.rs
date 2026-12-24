@@ -1520,6 +1520,53 @@ fn a_run_quiet_for_ten_minutes_says_it_may_be_stuck_with_stop_at_hand() {
     assert!(matches!(last_act(&rt), Some(Action::Stop(task)) if task == "task-1"));
 }
 
+/// "‹ 2/3 ›" under the newest reply shows the answers beside the one drawn.
+#[test]
+fn the_newest_reply_switches_between_its_answers() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":1,"entry":1,"role":"user","text":"问","task_id":"b","task_status":"completed","answers":["a","b","c"]}),
+        json!({"id":2,"entry":2,"role":"assistant","text":"答","task_id":"b","task_status":"completed"}),
+    ];
+    let sent = crate::composition::SendSnapshot::retry(
+        crate::composition::Scope::new(0, "alpha", None),
+        &json!({"id":1,"kind":"user_message","content":"问"}),
+    )
+    .unwrap();
+    s.retry_sources.insert("b".into(), sent);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    for (key, answer) in [("previous", "a"), ("next", "c")] {
+        rt.clear();
+        rt.tap_key(&format!("message-answer-{key}"));
+        assert!(matches!(
+            last_act(&rt),
+            Some(Action::ShowAnswer(show)) if show.task == "b" && show.answer == answer
+        ));
+    }
+    // At either end there is nothing further that way.
+    rt.upd(|s| s.messages[0]["answers"] = json!(["b", "c"]));
+    rt.clear();
+    rt.tap_key("message-answer-previous");
+    assert!(rt.state.actions.is_empty());
+    // The new answer failed before it said anything: the old ones stay in reach.
+    rt.upd(|s| {
+        s.messages[0]["task_status"] = json!("failed");
+        s.messages[1] = json!({"id":"ending:b","role":"assistant","text":"执行没有完成","task_id":"b","failed":true,"notice":true,"retryable":true});
+    });
+    rt.clear();
+    rt.tap_key("message-answer-next");
+    assert!(matches!(last_act(&rt), Some(Action::ShowAnswer(_))));
+    for only in [json!(["b"]), Value::Null] {
+        rt.upd(|s| s.messages[0]["answers"] = only);
+        assert!(!rt.has("message-answers"));
+    }
+    rt.upd(|s| {
+        s.messages[0]["answers"] = json!(["a", "b"]);
+        s.running = true;
+    });
+    assert!(!rt.has("message-answers"));
+}
+
 #[test]
 fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
     let mut s = state();

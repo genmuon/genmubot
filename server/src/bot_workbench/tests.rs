@@ -484,6 +484,7 @@ fn request(id: &str) -> BotMessage {
         thread: String::new(),
         mentions: None,
         retry_of: None,
+        answer_of: None,
         queue: false,
         supplement: None,
         expected_task: None,
@@ -523,6 +524,7 @@ async fn attachments_bind_retry_and_stay_in_the_working_directory() {
         thread: String::new(),
         mentions: None,
         retry_of: None,
+        answer_of: None,
         queue: false,
         supplement: None,
         expected_task: None,
@@ -4525,8 +4527,13 @@ async fn an_engine_round_trip_never_forks_the_old_session() {
 #[derive(Clone, Debug)]
 enum Step {
     Send,
-    /// Regenerate or Edit: the tab's newest turn is deleted and a message sent again.
+    /// Edit, or Regenerate on an older host: the tab's newest turn is deleted and a message sent
+    /// again.
     Redo,
+    /// Regenerate: the tab's newest turn gives way to another answer.
+    Again,
+    /// Shows the other answer that is this far among the newest turn's, and goes on from it.
+    Swap(usize),
     /// Deletes the tab's turn this far from its newest.
     Delete(usize),
     /// A turn whose engine ran out once it had started, answered by a backup engine.
@@ -4581,6 +4588,7 @@ struct World {
     /// Each tab's turn that ran last, which a message sent now interrupts (`running_turn`).
     running: std::collections::HashMap<String, usize>,
     count: usize,
+    swaps: usize,
 }
 /// The words a text holds.
 fn words(text: &str) -> BTreeSet<String> {
@@ -4749,6 +4757,55 @@ impl World {
                     !cut || run.fork.is_some(),
                     "a regeneration in a clean session forks"
                 );
+            }
+            Step::Again => {
+                let Some(&newest) = shown.last() else {
+                    self.send(a);
+                    return;
+                };
+                let (task, word) = self.queue(a);
+                let replaced =
+                    answers::replace(&a.db(), "b", &self.tab, &self.turns[newest].task, &task)
+                        .is_ok();
+                let cut = replaced
+                    && self.clean.get(&self.tab).copied().unwrap_or(true)
+                    && self.turns[newest].resumed;
+                if replaced {
+                    self.deleted.insert(self.turns[newest].word.clone());
+                }
+                let run = self.run(a, &task, std::slice::from_ref(&word), false);
+                assert!(
+                    !cut || run.fork.is_some(),
+                    "a new answer in a clean session forks"
+                );
+                self.ran(Sent {
+                    task,
+                    tab: self.tab.clone(),
+                    word,
+                    resumed: run.resume_id.is_some(),
+                    ..Default::default()
+                });
+            }
+            Step::Swap(pick) => {
+                let Some(&newest) = shown.last() else {
+                    return;
+                };
+                let task = self.turns[newest].task.clone();
+                let mut others = answers::versions(&a.db(), &task).unwrap();
+                others.retain(|other| *other != task);
+                if others.is_empty() {
+                    return;
+                }
+                let other = others[pick % others.len()].clone();
+                if runtime.block_on(show_answer(a, &task, &other)).is_err() {
+                    return;
+                }
+                let other = self.turns.iter().position(|t| t.task == other).unwrap();
+                self.deleted.insert(self.turns[newest].word.clone());
+                self.deleted.remove(&self.turns[other].word);
+                self.running.insert(self.tab.clone(), other);
+                self.not_clean();
+                self.swaps += 1;
             }
             Step::Delete(back) => {
                 if shown.is_empty() {
@@ -5003,6 +5060,7 @@ impl World {
                     )
                     .unwrap();
                     messages::retried(&c, "b", &self.tab, &self.turns[failed].task).unwrap();
+                    answers::join(&c, &self.turns[failed].task, &task).unwrap();
                     task
                 };
                 self.turns[failed].retried = true;
@@ -5057,7 +5115,9 @@ fn owner_step() -> impl proptest::strategy::Strategy<Value = Step> {
     use proptest::prelude::*;
     prop_oneof![
         3 => Just(Step::Send),
-        4 => Just(Step::Redo),
+        3 => Just(Step::Redo),
+        3 => Just(Step::Again),
+        3 => (0usize..3).prop_map(Step::Swap),
         1 => (0usize..4).prop_map(Step::Delete),
         1 => Just(Step::Failover),
         1 => Just(Step::StopQueued),
@@ -5073,7 +5133,7 @@ fn owner_step() -> impl proptest::strategy::Strategy<Value = Step> {
     ]
 }
 /// Runs the owner's steps, after two messages so that most cases have a session to cut.
-fn owner_does(steps: &[Step]) {
+fn owner_does(steps: &[Step]) -> usize {
     let (a, _d) = claude_fixture();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5083,6 +5143,31 @@ fn owner_does(steps: &[Step]) {
     for step in [Step::Send, Step::Send].iter().chain(steps) {
         world.step(&a, &runtime, step);
     }
+    world.swaps
+}
+/// Answers are really switched by the steps the property draws from.
+#[test]
+fn answers_switch_between_later_turns() {
+    use Step::{Again, Send, Swap};
+    let steps = [
+        Again,
+        Swap(0),
+        Send,
+        Again,
+        Swap(0),
+        Again,
+        Swap(1),
+        Send,
+        Swap(0),
+    ];
+    assert_eq!(owner_does(&steps), 3);
+}
+/// Regenerating a message that had been sent again after a stop also takes back what the stopped
+/// turn heard.
+#[test]
+fn a_new_answer_to_a_message_sent_again_forgets_the_stopped_turn() {
+    use Step::{Again, Interrupt, Retry, Send};
+    owner_does(&[Interrupt, Send, Retry, Again]);
 }
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
@@ -8957,4 +9042,258 @@ fn an_unfinished_run_hands_over_its_own_words_and_leaves_room_for_older_turns() 
     assert!(told.contains("OLDER_ANSWER"), "{} bytes", told.len());
     assert!(told.contains("OWN_WORDS"));
     assert!(!told.contains("SUBAGENT_WORDS"));
+}
+
+/// A run in another tab, so nothing sent here starts.
+fn busy_elsewhere(a: &App) -> watch::Sender<bool> {
+    let exists = a
+        .db()
+        .execute("UPDATE tasks SET status='running' WHERE id='busy'", []);
+    if exists.unwrap() == 1 {
+        let (tx, _) = watch::channel(false);
+        a.stops.lock().unwrap().insert("busy".into(), tx.clone());
+        return tx;
+    }
+    let busy = hold_busy(a);
+    a.db()
+        .execute_batch(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('elsewhere','b');
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES('busy','elsewhere');",
+        )
+        .unwrap();
+    busy
+}
+/// `ask {key}` answered again: the turn sent leaves `old` in its place as an earlier version.
+async fn regenerate(a: &App, old: &str, key: &str) -> String {
+    let _busy = busy_elsewhere(a);
+    let mut m = request(key);
+    m.content = "ask again".into();
+    m.answer_of = Some(old.into());
+    let sent = send(State(a.clone()), Path("b".into()), Json(m))
+        .await
+        .unwrap();
+    a.stops.lock().unwrap().clear();
+    sent["task"]["id"].as_str().unwrap().to_owned()
+}
+async fn show_answer(a: &App, shown: &str, answer: &str) -> Result<(), StatusCode> {
+    answers::show(
+        State(a.clone()),
+        Path(("b".into(), shown.into())),
+        HeaderMap::new(),
+        Json(serde_json::from_value(json!({ "answer": answer })).unwrap()),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.0)
+}
+/// The turns in the chat in order, and the versions the last message offers.
+async fn shown_turns(a: &App) -> (Vec<String>, Value) {
+    let read = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let entries = read["entries"].as_array().unwrap();
+    let mut asked = entries.iter().filter(|e| e["kind"] == "user_message");
+    let turns: Vec<String> = asked
+        .clone()
+        .map(|e| e["task_id"].as_str().unwrap().to_owned())
+        .collect();
+    for turn in &turns {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["task_id"] == **turn && e["kind"] != "user_message")
+                || turn == turns.last().unwrap(),
+            "{turn} lost its reply"
+        );
+    }
+    (turns, asked.next_back().unwrap()["answers"].clone())
+}
+
+/// Regenerate keeps the answer it replaces: either can be shown, and the Bot goes on in the
+/// session of the one that is, never in one that holds the other.
+#[tokio::test]
+async fn an_answer_that_was_replaced_can_be_shown_again_and_continued() {
+    let (a, _d) = claude_fixture();
+    let start = said(&a, "start", Some("s1"));
+    let first = said(&a, "first", None);
+    let second = regenerate(&a, &first, "second").await;
+    let run = run_turn(&a, &second, None, "reply second");
+    assert_eq!(run.resume_id.as_deref(), Some("s1"));
+    let forked = run
+        .fork
+        .expect("the first answer is cut out of the session")
+        .1;
+    let both = json!([first, second]);
+    assert_eq!(
+        shown_turns(&a).await,
+        (vec![start.clone(), second.clone()], both.clone())
+    );
+
+    show_answer(&a, &second, &first).await.unwrap();
+    assert_eq!(
+        shown_turns(&a).await,
+        (vec![start.clone(), first.clone()], both.clone())
+    );
+    let probe = queued_turn(&a, "", "probe one");
+    let run = plan(&a, &probe);
+    assert_eq!(run.resume_id.as_deref(), Some("s1"));
+    assert!(run.fork.is_none() && run.handoff.is_none());
+    {
+        let c = a.db();
+        // Taken back while it waited.
+        c.execute_batch(&format!(
+            "UPDATE tasks SET status='stopped' WHERE id='{probe}';
+             UPDATE bot_messages SET payload=json_set(payload,'$.queued_prompt',json('{{}}'))
+                 WHERE task_id='{probe}';"
+        ))
+        .unwrap();
+        set_aside(&c, "b", &probe).unwrap();
+    }
+
+    show_answer(&a, &first, &second).await.unwrap();
+    assert_eq!(
+        shown_turns(&a).await,
+        (vec![start.clone(), second.clone()], both)
+    );
+    let next = queued_turn(&a, "", "next");
+    let run = run_turn(&a, &next, None, "reply next");
+    assert_eq!(run.resume_id.as_deref(), Some(forked.as_str()));
+    // A later turn followed from this answer, so the choice is settled.
+    assert_eq!(
+        show_answer(&a, &second, &first).await,
+        Err(StatusCode::CONFLICT)
+    );
+    let after = plan(&a, &queued_turn(&a, "", "after"));
+    assert_eq!(after.resume_id.as_deref(), Some(forked.as_str()));
+}
+
+/// The CLI ignored the cut and wrote the second answer into the first one's session: showing the
+/// first again must not resume it.
+#[tokio::test]
+async fn an_answer_whose_session_took_the_other_one_too_is_handed_off() {
+    let (a, _d) = claude_fixture();
+    said(&a, "start", Some("s1"));
+    let first = said(&a, "first", None);
+    let second = regenerate(&a, &first, "second").await;
+    assert!(plan(&a, &second).fork.is_some());
+    {
+        let c = a.db();
+        event(&c, &second, "running", json!({"provider":"claude"})).unwrap();
+        for line in engine_said("claude", "s1", "reply second") {
+            event(&c, &second, "output", line).unwrap();
+        }
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&second])
+            .unwrap();
+    }
+    show_answer(&a, &second, &first).await.unwrap();
+    let run = plan(&a, &queued_turn(&a, "", "next"));
+    assert!(run.resume_id.is_none());
+    let text = run.handoff.unwrap();
+    assert!(
+        text.contains("reply first") && !text.contains("reply second"),
+        "{text}"
+    );
+}
+
+/// Codex cannot cut a session: a new answer starts one, and each answer keeps its own.
+#[tokio::test]
+async fn each_codex_answer_keeps_its_own_session() {
+    let (a, _d) = fixture();
+    said(&a, "start", Some("s1"));
+    let first = said(&a, "first", None);
+    let second = regenerate(&a, &first, "second").await;
+    let run = run_turn(&a, &second, Some("s2"), "reply second");
+    assert!(run.resume_id.is_none());
+    assert!(!run.handoff.unwrap().contains("reply first"));
+    show_answer(&a, &second, &first).await.unwrap();
+    let run = plan(&a, &queued_turn(&a, "", "next"));
+    assert_eq!(run.resume_id.as_deref(), Some("s1"));
+}
+
+/// What an answer shared goes and comes with it, a failed answer is not offered, and deleting the
+/// shown answer deletes the others.
+#[tokio::test]
+async fn versions_take_their_shared_memory_along_and_are_deleted_together() {
+    let (a, _d) = claude_fixture();
+    let shared = |a: &App| crate::memory::shared_text(&a.db()).unwrap();
+    said(&a, "start", Some("s1"));
+    let first = said(&a, "first", None);
+    crate::memory::share(&a.db(), "b", &first, "likes tea").unwrap();
+    let failed = regenerate(&a, &first, "failed").await;
+    assert_eq!(shared(&a), "");
+    a.db()
+        .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+        .unwrap();
+    assert_eq!(shown_turns(&a).await.1, json!([first, failed]));
+    show_answer(&a, &failed, &first).await.unwrap();
+    assert_eq!(shared(&a).trim(), "- likes tea");
+    assert_eq!(shown_turns(&a).await.1, Value::Null);
+    assert_eq!(
+        show_answer(&a, &first, &failed).await,
+        Err(StatusCode::CONFLICT)
+    );
+    let second = regenerate(&a, &first, "second").await;
+    run_turn(&a, &second, None, "reply second");
+    forget_turn(&a, &second).await;
+    assert_eq!(
+        show_answer(&a, &second, &first).await,
+        Err(StatusCode::NOT_FOUND)
+    );
+    let left: i64 = a
+        .db()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM answer_versions)
+                  + (SELECT COUNT(*) FROM app_settings WHERE key LIKE 'memory_shared:%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((left, shared(&a).as_str()), (0, ""));
+}
+
+/// Only the tab's newest answered turn can be answered again, and nothing is sent otherwise.
+#[tokio::test]
+async fn only_the_newest_answer_can_be_replaced() {
+    let (a, _d) = claude_fixture();
+    let first = said(&a, "first", Some("s1"));
+    let newest = said(&a, "newest", None);
+    for (key, old) in [("older", first.as_str()), ("unknown", "nope")] {
+        let mut m = request(key);
+        m.answer_of = Some(old.into());
+        let refused = send(State(a.clone()), Path("b".into()), Json(m)).await;
+        assert_eq!(refused.unwrap_err().0, StatusCode::CONFLICT, "{key}");
+    }
+    assert_eq!(shown_turns(&a).await, (vec![first, newest], Value::Null));
+}
+
+/// A new answer withdrawn while it waits gives the one it was to replace back.
+#[tokio::test]
+async fn a_withdrawn_regeneration_brings_the_answer_back() {
+    let (a, _d) = claude_fixture();
+    let first = said(&a, "first", Some("s1"));
+    let _busy = busy_elsewhere(&a);
+    let mut m = request("again");
+    m.content = "ask again".into();
+    m.queue = true;
+    m.answer_of = Some(first.clone());
+    let sent = send(State(a.clone()), Path("b".into()), Json(m))
+        .await
+        .unwrap();
+    let waiting = sent["task"]["id"].as_str().unwrap().to_owned();
+    let _ = cancel_queued(
+        State(a.clone()),
+        Path(("b".into(), waiting)),
+        Query(serde_json::from_value(json!({})).unwrap()),
+        HeaderMap::new(),
+        Json(serde_json::from_value(json!({"expected":"ask again"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown_turns(&a).await, (vec![first], Value::Null));
+    a.stops.lock().unwrap().clear();
 }

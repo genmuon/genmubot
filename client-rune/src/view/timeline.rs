@@ -1398,6 +1398,16 @@ pub(super) fn message_row_indexed(
             super::quota::PHONE,
         ));
     }
+    // The newest turn can be taken back: its reply asked for again, its message edited.
+    let latest = idx
+        .last_user
+        .map(|u| &s.messages[u])
+        .filter(|user| user["task_id"] == m["task_id"])
+        .and_then(|user| latest_turn_for(s, user));
+    // A turn that did not finish may have no reply to hold the keys.
+    if m["notice"] == true {
+        content = content.children(answer_keys(s, m, latest, k));
+    }
     if role == "assistant"
         && m["notice"] != true
         && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
@@ -1488,12 +1498,6 @@ pub(super) fn message_row_indexed(
         } else {
             (time.map(|time| time.pl(8.0).pr(4.0)), None)
         };
-        // The newest turn can be taken back: its reply asked for again, its message edited.
-        let latest = idx
-            .last_user
-            .map(|u| &s.messages[u])
-            .filter(|user| user["task_id"] == m["task_id"])
-            .and_then(|user| latest_turn_for(s, user));
         let regenerate = regenerable_turn(m, latest).map(|task| {
             let task = task.to_owned();
             tool_key(
@@ -1508,6 +1512,7 @@ pub(super) fn message_row_indexed(
                 }
             })
         });
+        let answers = answer_keys(s, m, latest, k);
         let edit = editable_turn(s, m, latest).map(|task| {
             let task = task.to_owned();
             tool_key(
@@ -1547,6 +1552,7 @@ pub(super) fn message_row_indexed(
                 })
             }))
             .children(regenerate)
+            .children(answers)
             .child(
                 tool_key(format!("message-react-{id}"), "贴表情", &icons::SMILE, k)
                     .on_press(move |s: &mut State| open_reactions(s, id)),
@@ -2264,6 +2270,71 @@ fn regenerable_turn<'a>(message: &Value, latest: Option<&'a str>) -> Option<&'a 
     latest.filter(|task| {
         message["role"] == "assistant" && message["task_id"] == *task && message["failed"] != true
     })
+}
+
+/// "‹ 1/2 ›" under the newest reply, or under the notice that it did not finish, once its message
+/// has been answered more than once: shows the other answers, and the Bot goes on from the one
+/// shown.
+fn answer_keys(s: &State, message: &Value, latest: Option<&str>, k: &Kit) -> Option<El> {
+    let task =
+        latest.filter(|task| message["role"] == "assistant" && message["task_id"] == *task)?;
+    let asked = s
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user" && m["task_id"] == task)?;
+    let finished = asked["task_status"] == "completed";
+    let answers = asked["answers"]
+        .as_array()
+        .filter(|_| finished != (message["notice"] == true))?;
+    let shown = answers.iter().position(|answer| answer == task)?;
+    if answers.len() < 2 {
+        return None;
+    }
+    // As large as the reply's other keys.
+    let (key_box, key_glyph) = if super::island_dock::narrow(s) {
+        (super::panels::KEY, 16.0)
+    } else {
+        (24.0, 14.0)
+    };
+    let key = |name: &str, label: &str, glyph: &'static rune::Icon, to: Option<&Value>| {
+        let show = to
+            .and_then(Value::as_str)
+            .filter(|_| s.ready && !s.busy)
+            .map(|answer| (task.to_owned(), answer.to_owned()));
+        let key = tool_key(format!("message-answer-{name}"), label, glyph, key_glyph, k)
+            .size(key_box, key_box);
+        match show {
+            Some((task, answer)) => key.on_press(move |s: &mut State| {
+                if let Some(scope) = s.composition_scope().filter(|_| s.ready && !s.busy) {
+                    s.dispatch(Action::ShowAnswer(crate::composition::ShowAnswer {
+                        scope,
+                        task: task.clone(),
+                        answer: answer.clone(),
+                    }));
+                }
+            }),
+            None => key.disabled(true).opacity(0.35),
+        }
+    };
+    let before = shown.checked_sub(1).and_then(|i| answers.get(i));
+    Some(
+        row()
+            .key("message-answers")
+            .center_y()
+            .child(key("previous", "上一个回答", &icons::CHEVRON_LEFT, before))
+            .child(
+                text(format!("{}/{}", shown + 1, answers.len()))
+                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted),
+            )
+            .child(key(
+                "next",
+                "下一个回答",
+                &icons::CHEVRON_RIGHT,
+                answers.get(shown + 1),
+            )),
+    )
 }
 
 /// First visible message strictly after `s.unread_divider_after`, provided an earlier message exists.

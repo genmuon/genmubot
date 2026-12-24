@@ -847,6 +847,7 @@ pub enum Action {
     },
     Reaction(crate::composition::ReactionAction),
     ForgetTurn(crate::composition::ForgetTurn),
+    ShowAnswer(crate::composition::ShowAnswer),
     RevertTurn(crate::composition::RevertTurn),
     ReapplyTurn(crate::composition::ReapplyTurn),
     HandoffThread {
@@ -1162,6 +1163,7 @@ impl Action {
                 | Self::RetryRoomTurn(_)
                 | Self::Reaction(_)
                 | Self::ForgetTurn(_)
+                | Self::ShowAnswer(_)
                 | Self::RevertTurn(_)
                 | Self::ReapplyTurn(_)
                 | Self::HandoffThread { .. }
@@ -2216,7 +2218,8 @@ impl State {
                 Some(mut snapshot) => {
                     // One that failed, was cut off or was stopped is taken out of the chat by
                     // the server as it accepts this message, and the Bot goes on in the same
-                    // session. An answered one (Regenerate) is deleted first: the Bot forgets it.
+                    // session. An answered one (Regenerate) gives way to the new answer and can be
+                    // shown again (`ShowAnswer`).
                     let unfinished = self.messages.iter().any(|m| {
                         m["task_id"] == task.as_str()
                             && matches!(

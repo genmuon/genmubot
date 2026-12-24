@@ -33,6 +33,11 @@ pub(crate) fn adapt_widget_reply(body: &mut Value, boot: &Value) {
     }
 }
 
+/// The host keeps an answer that is regenerated; an older one can only delete it.
+pub(crate) fn node_answer_versions(boot: &Value) -> bool {
+    boot["node_capabilities"]["answer_versions"] == true
+}
+
 pub(crate) fn node_terminal(s: &State) -> bool {
     node_cap(s, "terminal", s.team().is_none())
 }

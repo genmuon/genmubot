@@ -1357,6 +1357,12 @@ fn plan(
                 break;
             };
             let gone = turn.gone(c)?;
+            // An earlier answer is shown again in its place. Whether the session found below ever
+            // held this one is checked with it.
+            if turn.deleted && super::answers::earlier_shown(c, &turn.id)? {
+                passed.push(turn);
+                continue;
+            }
             if !cut_ok && (gone || turn.lost(c)?) {
                 break 'resume None;
             }
@@ -1500,6 +1506,7 @@ fn plan(
             skip.extend(passed.iter().map(|p| p.id.clone()));
         }
         let mut target = session.clone();
+        let mut lineage = vec![session.clone()];
         let mut since = 0;
         for turn in std::iter::once(Ok(head)).chain(turns.by_ref()) {
             let turn = turn?;
@@ -1531,6 +1538,7 @@ fn plan(
                 break 'resume None;
             }
             target = from.to_owned();
+            lineage.push(target.clone());
             skip.extend(left_out);
         }
         // In the order turns ran, not the order they were sent: a held turn or a report can run
@@ -1559,9 +1567,16 @@ fn plan(
         let skipped = json!(skip.iter().collect::<Vec<_>>()).to_string();
         let mut rows = ran_since.query(params![bot_id, task, since, skipped])?;
         while let Some(row) = rows.next()? {
-            if row.get::<_, bool>("deleted")?
+            let id = row.get_ref(0)?.as_str()?;
+            // Swapped for an earlier answer: it ran in a session of its own, unless the CLI
+            // ignored the cut it was given.
+            let elsewhere = || -> rusqlite::Result<bool> {
+                Ok(super::answers::earlier_shown(c, id)?
+                    && native_session(c, id)?.is_some_and(|(id, _)| !lineage.contains(&id)))
+            };
+            if row.get::<_, bool>("deleted")? && !elsewhere()?
                 || row.get::<_, bool>("note_gone")?
-                || row.get::<_, bool>("derived")? && derived_gone(c, row.get_ref(0)?.as_str()?)?
+                || row.get::<_, bool>("derived")? && derived_gone(c, id)?
             {
                 break 'resume None;
             }
