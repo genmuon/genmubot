@@ -1417,7 +1417,7 @@ pub fn in_thread(
                 OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
            AND NOT EXISTS(
-               SELECT 1 FROM events e WHERE e.task_id=connector_actions.task_id
+               SELECT 1 FROM events e INDEXED BY events_task_cursor WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=connector_actions.id
            )

@@ -1284,7 +1284,7 @@ fn plan(
                 {} AS claimed
          FROM tasks t
          LEFT JOIN bot_messages m ON m.task_id=t.id
-         LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
+         LEFT JOIN events e INDEXED BY events_task_cursor ON e.task_id=t.id AND e.kind='running'
            AND json_extract(e.data,'$.ephemeral_cli')=1
          WHERE t.bot_id=?1 AND t.id<>?2 AND t.status NOT IN ('queued','running')
          AND (t.status<>'usage' OR e.id IS NOT NULL)
@@ -1589,7 +1589,7 @@ pub fn ephemeral_cli(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<
     let tx = c.unchecked_transaction()?;
     let plan = plan_without_cli_session(&tx, bot, task)?;
     tx.execute(
-        "UPDATE events SET data=json_set(data,'$.ephemeral_cli',json('true'))
+        "UPDATE events INDEXED BY events_task_cursor SET data=json_set(data,'$.ephemeral_cli',json('true'))
          WHERE task_id=?1 AND kind='running'",
         [task],
     )?;
