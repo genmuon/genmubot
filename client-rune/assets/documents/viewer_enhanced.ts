@@ -1668,8 +1668,13 @@
     return count;
   }
 
-  /** JSON saved on one line, laid out. Only the space between its parts changes, never a number. */
+  /** JSON saved on one line, laid out. Only the space between its parts changes, never a number. Text that is no JSON stays as it is. */
   function laidOut(text) {
+    try {
+      JSON.parse(text);
+    } catch {
+      return text;
+    }
     const parts = text.match(/"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s"{}\[\],:]+/g) || [];
     let depth = 0;
     let out = "";

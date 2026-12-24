@@ -11,6 +11,8 @@ import {
   readSheets,
   readText,
   readWord,
+  shownNumber,
+  Zip,
 } from "./officeRead.ts";
 import { readOldSheets, readOldSlides, readOldWord, readRtf } from "./oldOffice.ts";
 import { readSlides } from "./slideRead.ts";
@@ -430,4 +432,211 @@ test("an archive lists its files and a notebook its cells", () => {
   assert.equal(pieces.length, 3);
   assert.ok(JSON.stringify(pieces[2]).includes("bad"));
   assert.ok(!JSON.stringify(pieces).includes("\\u001b"));
+});
+
+test("a number shows as Excel rounds, scales and splits it", () => {
+  const cases = [
+    ["# ?/?", 0.5, "0.5"],
+    ["# ??/??", 1.25, "1.25"],
+    ["# ?/8", 0.375, "0.375"],
+    ["0.??", 0.5, "0.5"],
+    // A slash in a date or in quoted words makes no fraction.
+    ["m/d/yyyy", 45992, "2025-12-01"],
+    ['0.0" km/h"', 5.44, "5.4"],
+    ["#,##0,", 1234567, "1,235"],
+    ["0.0,,", 12345678, "12.3"],
+    ['0.0,"K"', 1550, "1.6"],
+    ["#,##0", 1234567, "1,234,567"],
+    ["0%", 0.285, "29%"],
+    ["0.00", 1.005, "1.01"],
+    ["0", -2.5, "-3"],
+  ];
+  assert.deepEqual(
+    cases.map(([format, value]) => [format, value, shownNumber(value, format)]),
+    cases,
+  );
+  // Every half goes up, however its product comes out in binary.
+  for (let count = 0; count < 1000; count++) {
+    assert.equal(shownNumber((count * 10 + 5) / 1000, "0%"), `${count + 1}%`);
+    assert.equal(shownNumber((count * 10 + 5) / 1000, "0.00"), ((count + 1) / 100).toFixed(2));
+  }
+});
+
+test("text deleted with changes tracked stays out of the older files too", async () => {
+  const rtf = (body) => readRtf(new TextEncoder().encode(`{\\rtf1 ${body}\\par}`).buffer);
+  assert.equal(words(rtf("a{\\deleted gone}b\\deleted gone\\deleted0 c\\deleted gone\\plain d")[0].runs), "abcd");
+  // The saved file's bold (0x0835) made a tracked deletion (0x0800).
+  const bytes = Buffer.from(fixture("old.doc"));
+  for (let at; (at = bytes.indexOf(Buffer.from([0x35, 0x08, 0x01]))) >= 0; ) bytes[at] = 0;
+  const said = (await readOldWord(Uint8Array.from(bytes).buffer)).map((block) => words(block.runs ?? []));
+  assert.ok(!said.join().includes("粗体"));
+  assert.equal(said.at(-1), "End");
+});
+
+test("rich text keeps words of one look in one run", () => {
+  const spelled = [..."漢字テスト"].map((letter) => `\\u${letter.charCodeAt(0)}?`).join("");
+  const [block] = readRtf(
+    new TextEncoder().encode(
+      `{\\rtf1 ${spelled}\\b0  ok{\\b x}{\\field{\\*\\fldinst HYPERLINK "https://example.com"}{\\fldrslt y}}\\par}`,
+    ).buffer,
+  );
+  assert.deepEqual(
+    block.runs.map((run) => [run.text, !!run.bold, run.href]),
+    [
+      ["漢字テスト ok", false, undefined],
+      ["x", true, undefined],
+      ["y", false, "https://example.com"],
+    ],
+  );
+});
+
+test("a list restarts where the file says so and otherwise counts on", async () => {
+  const listed = ([list, level]) =>
+    `<w:p><w:pPr><w:numPr><w:ilvl w:val="${level}"/><w:numId w:val="${list}"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>`;
+  const level = (at, shape) =>
+    `<w:lvl w:ilvl="${at}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${shape}"/></w:lvl>`;
+  const num = (id, ...starts) =>
+    `<w:num w:numId="${id}"><w:abstractNumId w:val="1"/>${starts
+      .map(([at, from]) => `<w:lvlOverride w:ilvl="${at}"><w:startOverride w:val="${from}"/></w:lvlOverride>`)
+      .join("")}</w:num>`;
+  const labels = async (...items) =>
+    (
+      await readWord(
+        zip({
+          "word/document.xml": `<w:document ${NS}><w:body>${items.map(listed).join("")}</w:body></w:document>`,
+          "word/numbering.xml": `<w:numbering ${NS}><w:abstractNum w:abstractNumId="1">${level(0, "%1")}${level(1, "%1.%2")}</w:abstractNum>
+            ${num(1)}${num(2)}${num(3, [0, 1])}${num(4, [0, 5], [1, 3])}${num(5, [1, 7])}</w:numbering>`,
+        }),
+      )
+    ).map((block) => block.label);
+  // 2 has the shape of 1 and no start of its own; 3 starts over once.
+  assert.deepEqual(await labels([1, 0], [1, 0], [2, 0], [3, 0], [3, 0]), ["1", "2", "3", "1", "2"]);
+  assert.deepEqual(await labels([1, 0], [1, 1], [4, 1], [4, 0]), ["1", "1.1", "5.3", "6"]);
+  // A start for a deeper level leaves the one above it counting.
+  assert.deepEqual(await labels([1, 0], [1, 1], [5, 1], [5, 1]), ["1", "1.1", "1.7", "1.8"]);
+});
+
+/** Runs with a limit on the bytes asked for, whatever the file declares. */
+async function within(limit, run) {
+  const Real = globalThis.Uint8Array;
+  let asked = 0;
+  globalThis.Uint8Array = class extends Real {
+    constructor(...args) {
+      if (typeof args[0] === "number" && (asked += args[0]) > limit) throw new Error(`Asked for ${asked} bytes`);
+      super(...args);
+    }
+  };
+  try {
+    return await run();
+  } finally {
+    globalThis.Uint8Array = Real;
+  }
+}
+/** A compound file with one stream, kept among the short ones, behind any number of root entries. */
+function shortStream(name, content, { roots = 1, length = content.length } = {}) {
+  const size = 512;
+  const pool = Math.ceil(content.length / size);
+  const directory = Math.ceil((roots + 1) / 4);
+  const file = Buffer.alloc((3 + pool + directory) * size);
+  const chain = (at, first, count) => {
+    for (let index = 0; index < count; index++) file.writeUInt32LE(index + 1 < count ? first + index + 1 : 0xfffffffe, at + index * 4);
+  };
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(file);
+  file.writeUInt16LE(9, 30);
+  file.writeUInt16LE(6, 32);
+  // The directory lies behind the pool; streams below the last number are short.
+  for (const [at, value] of [[44, 1], [48, 2 + pool], [56, 0xffffffff], [60, 1], [64, 1], [68, 0xfffffffe]]) file.writeUInt32LE(value, at);
+  file.fill(0xff, 80, size);
+  chain(size + 8, 2, pool);
+  chain(size + 8 + pool * 4, 2 + pool, directory);
+  chain(size * 2, 0, Math.ceil(content.length / 64));
+  Buffer.from(content).copy(file, size * 3);
+  for (let index = 0; index <= roots; index++) {
+    const at = (3 + pool) * size + index * 128;
+    const [title, kind, bytes] = index < roots ? ["Root Entry", 5, content.length] : [name, 2, length];
+    file.write(title, at, "utf16le");
+    file.writeUInt16LE(title.length * 2 + 2, at + 64);
+    file[at + 66] = kind;
+    file.writeUInt32LE(index < roots ? 2 : 0, at + 116);
+    file.writeUInt32LE(bytes, at + 120);
+  }
+  return Uint8Array.from(file).buffer;
+}
+
+test("an old workbook takes no more room than its file holds", async () => {
+  const saved = fixture("old.xls");
+  const book = Buffer.from(saved.slice(512, 512 + 4096));
+  const sheets = await readOldSheets(saved);
+  // Millions of bytes more than the file has, and a root entry for each of 400 readings.
+  for (const claims of [{}, { length: 3_900_000_000 }, { roots: 400 }]) {
+    const file = shortStream("Workbook", book, claims);
+    assert.deepEqual(await within(file.byteLength * 4, () => readOldSheets(file)), sheets);
+  }
+  // Two names for one sheet read it once.
+  const names = [];
+  for (let at = 0; book.readUInt16LE(at) !== 0x0a; at += 4 + book.readUInt16LE(at + 2)) if (book.readUInt16LE(at) === 0x85) names.push(at + 4);
+  for (const at of names) book.copyWithin(at, names[0], names[0] + 4);
+  const [first, second] = await readOldSheets(shortStream("Workbook", book));
+  assert.deepEqual([first.name, second.name], ["数据", "Two"]);
+  assert.equal(second.rows, first.rows);
+});
+
+test("a zip unpacks to a limit, and a picture only once", async () => {
+  const archive = new Zip(new Uint8Array(zip({ "a.txt": Buffer.alloc(100 << 20), "b.png": Buffer.alloc(60 << 20) })));
+  const pictures = await Promise.all(Array.from({ length: 20 }, () => archive.picture("b.png")));
+  assert.equal(new Set(pictures).size, 1);
+  assert.equal((await archive.blob("a.txt")).size, 100 << 20);
+  await assert.rejects(archive.blob("a.txt"), /too large/);
+});
+
+test("an open spreadsheet stays within its size and keeps comments out of its cells", async () => {
+  const sheet = async (rows) =>
+    (
+      await readOpenSheets(
+        zip({
+          "content.xml": `<o:document-content xmlns:o="o" xmlns:table="t" xmlns:text="x"><o:body><o:spreadsheet><table:table table:name="s">${rows}</table:table></o:spreadsheet></o:body></o:document-content>`,
+        }),
+      )
+    )[0];
+  const cell = (text, times = 1) => `<table:table-cell table:number-columns-repeated="${times}"><text:p>${text}</text:p></table:table-cell>`;
+  const row = (cells, times = 1) => `<table:table-row table:number-rows-repeated="${times}">${cells}</table:table-row>`;
+  const huge = await sheet(row(cell("a", 1000).repeat(40), 1_000_000));
+  assert.ok(huge.rows[0].length <= 16_384);
+  assert.ok(huge.rows.reduce((sum, cells) => sum + cells.length, 0) <= 512_000);
+  assert.equal(huge.cut, true);
+  // A sheet of ordinary size is whole, and says so.
+  const usual = await sheet(row(cell("a", 256), 2000));
+  assert.deepEqual([usual.rows.length, usual.rows[0].length, usual.cut], [2000, 256, false]);
+  const noted = `<table:table-cell><o:annotation><text:p>a comment</text:p></o:annotation><text:p>12</text:p></table:table-cell>`;
+  assert.deepEqual((await sheet(row(noted))).rows, [["12"]]);
+});
+
+test("a slide keeps what is hidden, unplaced, kept for old readers or too long", async () => {
+  const say = (text, kind = "") =>
+    `<p:sp><p:nvSpPr><p:nvPr>${kind && `<p:ph type="${kind}"/>`}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+  const placed = (body) =>
+    `<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="500" cy="250"/></p:xfrm><a:graphic>${body}</a:graphic></p:graphicFrame>`;
+  const cell = (text, size = "") => `<a:tc><a:txBody><a:p><a:r><a:rPr${size}/><a:t>${text}</a:t></a:r></a:p></a:txBody></a:tc>`;
+  const slides = await readSlides(
+    zip({
+      "ppt/presentation.xml": `<p:presentation ${NS}><p:sldIdLst><p:sldId id="256" r:id="r1"/></p:sldIdLst><p:sldSz cx="1000" cy="500"/></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": rels({ r1: "slides/slide1.xml" }),
+      "ppt/slides/slide1.xml": `<p:sld ${NS} xmlns:mc="mc" xmlns:c="c" show="0"><p:cSld><p:spTree>
+        ${say("title", "title")}${say("one", "body")}${say("two", "body")}
+        <mc:AlternateContent><mc:Choice>${say("newer", "body")}</mc:Choice><mc:Fallback/></mc:AlternateContent>
+        ${placed(`<a:tbl><a:tr>${cell("a", ' sz="800"')}${cell("b")}</a:tr></a:tbl>`)}
+        ${placed('<c:chart r:id="r1"/>')}
+      </p:spTree></p:cSld></p:sld>`,
+      "ppt/slides/_rels/slide1.xml.rels": rels({ r1: "../charts/chart1.xml" }),
+      // More points than a call takes arguments.
+      "ppt/charts/chart1.xml": `<c:chartSpace xmlns:c="c">${`<c:ser><c:val>${Array.from({ length: 500 }, (_, at) => `<c:pt idx="${at}"><c:v>1</c:v></c:pt>`).join("")}</c:val></c:ser>`.repeat(260)}</c:chartSpace>`,
+    }),
+  );
+  assert.deepEqual(slides.map(said), [["title", "one", "two", "newer"]]);
+  // One under the other, inside the slide.
+  const text = slides[0].shapes.filter((shape) => shape.lines);
+  text.forEach((shape, at) => assert.ok(shape.y >= (at ? text[at - 1].y + text[at - 1].h - 1e-9 : 0) && shape.y + shape.h <= 1));
+  const [table, chart] = slides[0].shapes.filter((shape) => shape.rows);
+  assert.deepEqual([table.rows, table.sizes], [[["a", "b"]], [[8, undefined]]]);
+  assert.deepEqual([chart.rows.length, chart.cut], [201, true]);
 });

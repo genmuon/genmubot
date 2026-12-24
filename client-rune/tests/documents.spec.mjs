@@ -236,6 +236,38 @@ test('no reader scrolls sideways or keeps a bar above the file',async()=>{
     await page.close();
   }
 });
+test('every row of a long table on a slide can be reached and a shortened chart says so',async()=>{
+  // Hand-made: 20 rows at 8 points in a frame for 17, a hidden slide whose words have no place,
+  // and a chart of 300 points.
+  const page=await open('crowded.pptx');
+  assert.equal(await page.locator('#document').getAttribute('data-state'),'ready');
+  assert.equal(await page.locator('.ui-slide').count(),3);
+  const table=page.locator('.ui-slide').first().locator('.ui-tablewrap');
+  // As a hand does it: a script can scroll what a person cannot.
+  await table.hover();
+  await page.mouse.wheel(0,400);
+  await page.waitForFunction(()=>document.querySelector('.ui-slide .ui-tablewrap').scrollTop>0,undefined,{timeout:5000}).catch(()=>{});
+  const seen=await table.evaluate(wrap=>{
+    const last=wrap.querySelector('tr:last-child td');
+    const [box,frame]=[last.getBoundingClientRect(),wrap.getBoundingClientRect()];
+    return {said:last.textContent,inside:box.bottom<=frame.bottom+1&&box.top>=frame.top,points:parseFloat(getComputedStyle(last).fontSize)*960/wrap.closest('.ui-slide').clientWidth};
+  });
+  assert.deepEqual({...seen,points:Math.round(seen.points*10)/10},{said:'Row 20',inside:true,points:8});
+  const unplaced=await page.locator('.ui-slide').nth(1).evaluate(slide=>{
+    const frame=slide.getBoundingClientRect();
+    return Array.from(slide.querySelectorAll('.ui-slide-text'),text=>{const {top,bottom}=text.getBoundingClientRect();return {said:text.innerText.trim().replace(/\s+/g,' '),inside:top>=frame.top&&bottom<=frame.bottom};});
+  });
+  assert.deepEqual(unplaced,['A hidden slide','Words without a place Second line','More words without a place'].map(said=>({said,inside:true})));
+  const chart=page.locator('.ui-slide').nth(2);
+  assert.equal(await chart.locator('tr').count(),201);
+  assert.match(await chart.locator('.ui-note').innerText(),/200/);
+  await page.close();
+});
+test('JSON on one line is laid out only when it is JSON, and never changes a number',async()=>{
+  const said=async name=>{const page=await open(name);await page.locator('.ui-code-line').first().waitFor();const lines=await page.locator('.ui-code-line').allTextContents();await page.close();return lines;};
+  assert.deepEqual(await said('broken.json'),['{"a": 1,"b":[tru e,  2],"c":"x']);
+  assert.deepEqual(await said('exact.json'),['{','  "id": 12345678901234567890,','  "list": [','    1.10,','    {}','  ]','}']);
+});
 test('a long table of contents scrolls instead of squeezing its lines',async()=>{
   const page=await open('long.md');
   await page.locator('.ui-doc-tools button').first().click();

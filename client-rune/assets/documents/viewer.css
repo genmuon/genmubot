@@ -853,17 +853,22 @@ body[data-doc-kind="sheet"] .ui-tabs button {
 .ui-slide-bullet {
   position: absolute;
 }
+/* A table taller than its frame scrolls inside it. */
 .ui-slide .ui-tablewrap {
   max-height: 100%;
-  overflow: hidden;
+  overflow: auto;
   border-radius: 0;
   background: #fff;
 }
 .ui-slide .ui-table {
   font-size: inherit;
 }
+.ui-slide .ui-note {
+  color: inherit;
+}
 .ui-slide .ui-table td {
   height: auto;
+  line-height: 1.2;
   padding: 0.4em 0.6em;
 }
 .ui-slide-plain {

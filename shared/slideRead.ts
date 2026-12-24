@@ -36,6 +36,12 @@ export type Shape = {
   inset?: number[];
   lines?: Line[];
   rows?: string[][];
+  /** Points, where a cell says its own. */
+  sizes?: (number | undefined)[][];
+  /** Whether the file has more rows than these. */
+  cut?: boolean;
+  /** Words the file gives no place for. */
+  loose?: boolean;
 };
 /** In points. */
 export type Slide = { width: number; height: number; fill: string; shapes: Shape[] };
@@ -88,7 +94,7 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
   for (const entry of all(deck, "sldId")) {
     const target = rels.found.get(linkId(entry) ?? "");
     const slide = await layer(target && beside(part, target));
-    if (!slide || attr(slide.doc.documentElement, "show") === "0") continue;
+    if (!slide) continue;
     const layout = await above(slide, "slideLayouts");
     const master = await above(layout, "slideMasters");
     const colors = await palette(master);
@@ -108,8 +114,9 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
         const holder = all(node, "ph")[0];
         const kind = attr(holder, "type") ?? "body";
         if (name === "AlternateContent") {
-          const choice = kid(node, "Fallback") ?? kid(node, "Choice");
-          if (choice) await draw(choice, from, background, place);
+          const [plainer, choice] = [kid(node, "Fallback"), kid(node, "Choice")];
+          const drawable = plainer?.children.length ? plainer : choice;
+          if (drawable) await draw(drawable, from, background, place);
         } else if (name === "grpSp") {
           const frame = kid(kid(node, "grpSpPr"), "xfrm");
           const [outer, inner] = [boxOf(frame, "off", "ext"), boxOf(frame, "chOff", "chExt")];
@@ -150,8 +157,9 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
       const props = chain.map((one) => kid(one, "spPr"));
       const frame = [kid(node, "xfrm"), ...props.map((one) => one && kid(one, "xfrm"))].find(Boolean);
       const own = boxOf(frame, "off", "ext");
-      if (!own) return;
-      const [x, y, w, h] = place(own);
+      if (!own && !(holder && node.localName === "sp")) return;
+      // Without a place anywhere: a title at the top, other words below it, shared out further down.
+      const [x, y, w, h] = own ? place(own) : [width * 0.05, height * 0.05, width * 0.9, height * 0.15];
       const at: Shape = {
         x: x / width,
         y: y / height,
@@ -164,17 +172,21 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
         const table = all(node, "tbl")[0];
         const chart = all(node, "chart")[0];
         const art = all(node, "relIds")[0];
-        if (table)
-          at.rows = kids(table, "tr").map((row) => kids(row, "tc").map((cell) => all(cell, "p").map(plain).join("\n")));
-        else if (chart) {
+        if (table) {
+          const cells = kids(table, "tr").map((row) => kids(row, "tc"));
+          at.rows = cells.map((row) => row.map((cell) => all(cell, "p").map(plain).join("\n")));
+          at.sizes = cells.map((row) =>
+            row.map((cell) => Number(all(cell, "rPr").map((run) => attr(run, "sz")).find(Boolean)) / 100 || undefined),
+          );
+        } else if (chart) {
           const file = await layer(beside(from.rels.part, from.rels.found.get(linkId(chart) ?? "") ?? ""));
-          at.rows = file ? chartRows(file.doc) : [];
+          if (file) Object.assign(at, chartRows(file.doc));
         } else if (art) {
           // SmartArt keeps what it last drew beside its data, under the same number.
           const number = /(\d+)\.xml$/.exec(from.rels.found.get(attr(art, "dm") ?? "") ?? "")?.[1];
           const drawing = await layer(number && beside(from.rels.part, `../diagrams/drawing${number}.xml`));
           const tree = drawing && all(drawing.doc, "spTree")[0];
-          if (tree) await draw(tree, drawing, false, (box) => place([box[0] + own[0], box[1] + own[1], box[2], box[3]]));
+          if (tree) await draw(tree, drawing, false, (box) => place([box[0] + own![0], box[1] + own![1], box[2], box[3]]));
           return;
         }
         if (at.rows?.length) shapes.push(at);
@@ -205,7 +217,9 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
         const bodies = chain.map((one) => kid(kid(one, "txBody"), "bodyPr"));
         const bodyAttr = (name: string) => bodies.map((one) => attr(one, name)).find((value) => value !== undefined);
         at.title = title;
-        at.anchor = bodyAttr("anchor");
+        if (!own) at.loose = true;
+        // Words that scroll start at the top, or their first lines could not be reached.
+        at.anchor = own && bodyAttr("anchor");
         at.inset = [["tIns", 45720], ["rIns", 91440], ["bIns", 45720], ["lIns", 91440]].map(
           ([name, usual]) => Number(bodyAttr(name as string) ?? usual) / EMU,
         );
@@ -215,7 +229,7 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
         const themed = kid(kid(node, "style"), "fontRef");
         at.lines = lines(body, defaults, shrink, (themed && colorOf(themed)) || css(colors.get("tx1") ?? "000000"), from);
       }
-      if (at.lines || at.fill || at.image || at.edge) shapes.push(at);
+      if (at.lines || (own && (at.fill || at.image || at.edge))) shapes.push(at);
     }
     function lines(body: Element, defaults: (Element | undefined)[], shrink: number, ink: string, from: Layer) {
       let count = 0;
@@ -251,7 +265,7 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
         const empty = attr(kid(line, "endParaRPr"), "sz") ?? styles.map((one) => attr(one, "sz")).find(Boolean);
         return {
           runs,
-          size: Math.max(...runs.map((run) => run.size ?? 0)) || (Number(empty ?? 1800) / 100) * shrink,
+          size: runs.reduce((most, run) => Math.max(most, run.size ?? 0), 0) || (Number(empty ?? 1800) / 100) * shrink,
           align: { ctr: "center", r: "right", just: "justify" }[first("algn") ?? ""],
           bullet: mark === "buAutoNum" ? `${count}.` : mark === "buChar" ? symbol(attr(marks, "char")) : undefined,
           indent,
@@ -286,6 +300,8 @@ export async function readSlides(data: ArrayBuffer): Promise<Slide[]> {
       const wide = Number(attr(line, "w") ?? 9525) / EMU;
       return says ? { edge: { color: says, width: Math.max(0.5, wide) } } : {};
     }
+    const loose = shapes.filter((shape) => shape.loose && !shape.title);
+    loose.forEach((shape, at) => Object.assign(shape, { y: 0.25 + (0.7 * at) / loose.length, h: 0.7 / loose.length }));
     let fill = css(colors.get("bg1") ?? "ffffff");
     let picturePart: Shape | undefined;
     for (const one of stack) {
@@ -327,7 +343,8 @@ function css(hex: string, changes?: Element) {
 }
 /** Bullets drawn with a picture font arrive as letters or private characters that mean nothing here. */
 const symbol = (char = "•") => (/^[\ue000-\uf8ff§ØüqvnlwuÜ]$/.test(char) ? "•" : char);
-function chartRows(doc: Document): string[][] {
+const CHART_ROWS = 200;
+function chartRows(doc: Document): Pick<Shape, "rows" | "cut"> {
   const series = all(doc, "ser");
   const points = (node: Element | undefined) =>
     node
@@ -335,11 +352,11 @@ function chartRows(doc: Document): string[][] {
       : new Map<number, string>();
   const names = points(kid(series[0], "cat") ?? kid(series[0], "xVal"));
   const values = series.map((one) => points(kid(one, "val") ?? kid(one, "yVal")));
-  const length = Math.min(200, Math.max(0, ...[names, ...values].flatMap((column) => [...column.keys()])) + 1);
-  if (!series.length) return [];
-  return [
+  const length = [names, ...values].flatMap((column) => [...column.keys()]).reduce((most, at) => Math.max(most, at + 1), 1);
+  if (!series.length) return {};
+  const rows = [
     ["", ...series.map((one) => [...points(kid(one, "tx")).values()][0] ?? "")],
-    ...Array.from({ length }, (_, at) => [
+    ...Array.from({ length: Math.min(CHART_ROWS, length) }, (_, at) => [
       names.get(at) ?? String(at + 1),
       ...values.map((column) => {
         const value = column.get(at) ?? "";
@@ -347,4 +364,5 @@ function chartRows(doc: Document): string[][] {
       }),
     ]),
   ];
+  return { rows, cut: length > CHART_ROWS };
 }

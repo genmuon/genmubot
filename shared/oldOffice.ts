@@ -4,7 +4,7 @@
  * Known limit: pictures in a .doc or .ppt, the numbers of a .doc's lists and where a .ppt's words sat
  * are left out, and so are files older than Office 97 or with a password.
  */
-import { MAX_ROWS, formatOf, readDelimited, readSheets, readText, readWord, relative, safeLink, shownNumber } from "./officeRead.ts";
+import { MAX_ROWS, addRun, formatOf, readDelimited, readSheets, readText, readWord, relative, safeLink, shownNumber } from "./officeRead.ts";
 import type { Block, Cell, Run, Sheet } from "./officeRead.ts";
 
 const starts = (bytes: Uint8Array, ...head: number[]) => head.every((byte, at) => bytes[at] === byte);
@@ -46,7 +46,8 @@ function compound(bytes: Uint8Array) {
     const length = Math.max(0, list.getUint16(at + 64, true) - 2);
     const name = new TextDecoder("utf-16le").decode(directory.subarray(at, at + Math.min(64, length)));
     const entry = { start: list.getUint32(at + 116, true), length: list.getUint32(at + 120, true) };
-    if (directory[at + 66] === 5) pool = read(entry.start);
+    // The first entry is the root; there is no other.
+    if (at === 0) pool = read(entry.start);
     else if (directory[at + 66] === 2 && !entries.has(name)) entries.set(name, entry);
   }
   const shorts = read(u32(60));
@@ -55,16 +56,17 @@ function compound(bytes: Uint8Array) {
     const entry = entries.get(name);
     if (!entry) return undefined;
     if (entry.length >= u32(56)) return read(entry.start).slice(0, entry.length);
-    const whole = new Uint8Array(Math.ceil(entry.length / small) * small);
+    // The length is only the file's word for it: a stream is no longer than the pool all of them share.
+    const whole = new Uint8Array(Math.min(entry.length, pool.length));
     for (let id = entry.start, at = 0; at < whole.length && id * 4 + 4 <= shorts.length; at += small) {
-      whole.set(pool.subarray(id * small, (id + 1) * small), at);
+      whole.set(pool.subarray(id * small, id * small + Math.min(small, whole.length - at)), at);
       id = chain.getUint32(id * 4, true);
     }
-    return whole.slice(0, entry.length);
+    return whole;
   };
 }
 
-type Look = { bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean; size?: number; hidden?: boolean };
+type Look = { bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean; size?: number; hidden?: boolean; deleted?: boolean };
 type Place = { style: number; table?: boolean; rowEnd?: boolean; list?: boolean; level?: number; align?: number; outline?: number };
 
 /** null for a file that only carries the name: a web page, which the caller shows as one. */
@@ -153,6 +155,7 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
       if (code === 0x0836) look.italic = value === 1;
       if (code === 0x0837) look.strike = value === 1;
       if (code === 0x083c) look.hidden = value === 1;
+      if (code === 0x0800) look.deleted = value === 1;
       if (code === 0x2a3e) look.underline = value !== 0;
       if (code === 0x4a43) look.size = value / 2;
     });
@@ -225,14 +228,11 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
       }
       runs = [];
     } else if (!fields.includes(1)) {
-      const { hidden, ...look } = looks(file) ?? {};
+      const { hidden, deleted, ...look } = looks(file) ?? {};
       const said = letter === "\x0b" ? "\n" : letter === "\x1e" ? "-" : letter < " " && letter !== "\t" ? "" : letter;
-      if (!said || hidden) continue;
+      if (!said || hidden || deleted) continue;
       look.size ??= 10;
-      const last = runs.at(-1);
-      if (last && last.bold === look.bold && last.italic === look.italic && last.underline === look.underline && last.strike === look.strike && last.size === look.size)
-        last.text += said;
-      else runs.push({ ...look, text: said });
+      addRun(runs, { ...look, text: said });
     }
   }
   finish();
@@ -361,7 +361,7 @@ function workbook(bytes: Uint8Array): Sheet[] {
     }
     return value & 1 ? is / 100 : is;
   };
-  return names.map(({ name, at }) => {
+  const sheet = (at: number) => {
     const rows: string[][] = [];
     let last = 0;
     let formula: [number, number] | undefined;
@@ -400,10 +400,15 @@ function workbook(bytes: Uint8Array): Sheet[] {
       }
     }
     return {
-      name,
       rows: Array.from({ length: Math.min(last, MAX_ROWS) }, (_, row) => Array.from(rows[row] ?? [], (cell) => cell ?? "")),
       cut: last > MAX_ROWS,
     };
+  };
+  // Any number of names may share one sheet.
+  const read = new Map<number, ReturnType<typeof sheet>>();
+  return names.map(({ name, at }) => {
+    if (!read.has(at)) read.set(at, sheet(at));
+    return { name, ...read.get(at)! };
   });
 }
 
@@ -522,9 +527,9 @@ export function readRtf(data: ArrayBuffer): Block[] {
   const blocks: Block[] = [];
   const say = (text: string) => {
     if (state.to === "link") link += text;
-    if (state.to !== "text" || state.hidden) return;
+    if (state.to !== "text" || state.hidden || state.deleted) return;
     const { bold, italic, underline, strike, size = 12, href } = state;
-    runs.push({ text, bold, italic, underline, strike, size, href });
+    addRun(runs, { text, bold, italic, underline, strike, size, href });
   };
   // A letter of Chinese or Japanese is two bytes, one of which may stand in the file as plain text.
   const flush = () => {
@@ -577,7 +582,7 @@ export function readRtf(data: ArrayBuffer): Block[] {
       if (was.to === "picture" && state.to !== "picture") {
         const type = { pngblip: "image/png", jpegblip: "image/jpeg" }[kind];
         const picture = Uint8Array.from(hex.match(/../g) ?? [], (pair) => parseInt(pair, 16));
-        if (type && picture.length) blocks.push({ tag: "img", src: URL.createObjectURL(new Blob([picture], { type })) });
+        if (type && picture.length && !was.deleted) blocks.push({ tag: "img", src: URL.createObjectURL(new Blob([picture], { type })) });
         hex = kind = "";
       }
       if (was.to === "link" && state.to !== "link") {
@@ -595,7 +600,7 @@ export function readRtf(data: ArrayBuffer): Block[] {
     } else if (word !== undefined) {
       const value = digits === undefined ? undefined : Number(digits);
       const onOff = value !== 0;
-      const look = word === "ul" ? "underline" : { b: "bold", i: "italic", strike: "strike", v: "hidden" }[word];
+      const look = word === "ul" ? "underline" : { b: "bold", i: "italic", strike: "strike", v: "hidden", deleted: "deleted" }[word];
       if (word === "fldinst") state.to = "link";
       else if (word === "shppict") state.to = "text";
       else if (word === "fonttbl") state.to = "fonts";
@@ -613,7 +618,7 @@ export function readRtf(data: ArrayBuffer): Block[] {
       } else if (look) state = { ...state, [look]: onOff };
       else if (word === "ulnone") state.underline = false;
       else if (word === "fs") state.size = (value ?? 24) / 2;
-      else if (word === "plain") state = { ...state, bold: false, italic: false, underline: false, strike: false, hidden: false, size: 12 };
+      else if (word === "plain") state = { ...state, bold: false, italic: false, underline: false, strike: false, hidden: false, deleted: false, size: 12 };
       else if (state.to !== "text") continue;
       else if (word === "par" || word === "sect") line();
       else if (word === "line") say("\n");

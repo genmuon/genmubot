@@ -31,12 +31,19 @@ export type Sheet = { name: string; rows: string[][]; cut: boolean };
 
 /** More than this is a lot to scroll, and a lot of DOM. */
 export const MAX_ROWS = 2000;
+/** As wide as a sheet gets, and as many cells as are drawn: a few bytes can ask for any number of them. */
+const MAX_COLUMNS = 16_384;
+const MAX_CELLS = 512_000;
 const MAX_ENTRY = 128 * 1024 * 1024;
+/** What one file may unpack to in all, an entry counted every time it is read. */
+const MAX_UNPACKED = 256 * 1024 * 1024;
 
 type Entry = { method: number; start: number; size: number; full: number };
 export class Zip {
   readonly entries = new Map<string, Entry>();
   private bytes: Uint8Array;
+  private left = MAX_UNPACKED;
+  private pictures = new Map<string, Promise<string | undefined>>();
   constructor(bytes: Uint8Array) {
     this.bytes = bytes;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
@@ -73,7 +80,10 @@ export class Zip {
     const entry = this.entries.get(name);
     if (!entry) return null;
     const raw = this.bytes.slice(entry.start, entry.start + entry.size);
-    if (entry.method === 0) return new Blob([raw], { type });
+    if (entry.method === 0) {
+      this.spend(raw.length);
+      return new Blob([raw], { type });
+    }
     // Counted as it comes out: the size in the header is only the file's word for it.
     const inflated = new Blob([raw])
       .stream()
@@ -85,10 +95,24 @@ export class Zip {
       const { done, value } = await inflated.read();
       if (done) break;
       total += value.length;
+      this.spend(value.length);
       if (total > MAX_ENTRY) throw new Error("File too large");
       parts.push(value);
     }
     return new Blob(parts as BlobPart[], { type });
+  }
+  private spend(bytes: number) {
+    this.left -= bytes;
+    if (this.left < 0) throw new Error("File too large");
+  }
+  /** A picture's local address, unpacked once however often the file shows it. */
+  picture(name: string) {
+    const type = picturesByName[name.split(".").pop()!.toLowerCase()];
+    // EMF and WMF, which only Office draws.
+    if (!type) return undefined;
+    if (!this.pictures.has(name))
+      this.pictures.set(name, this.blob(name, type).then((blob) => (blob ? URL.createObjectURL(blob) : undefined)));
+    return this.pictures.get(name);
   }
   async xml(name: string) {
     const blob = await this.blob(name);
@@ -143,12 +167,8 @@ export async function picture(
   id?: string,
 ): Promise<{ tag: "img"; src: string } | null> {
   const target = rels.found.get(id ?? "");
-  if (!target) return null;
-  const type = picturesByName[target.split(".").pop()?.toLowerCase() ?? ""];
-  // EMF and WMF, which only Office draws.
-  if (!type) return null;
-  const blob = await zip.blob(beside(rels.part, target), type);
-  return blob && { tag: "img", src: URL.createObjectURL(blob) };
+  const src = target && (await zip.picture(beside(rels.part, target)));
+  return src ? { tag: "img", src } : null;
 }
 const on = (props: Element | undefined, name: string) => {
   const mark = props && kid(props, name);
@@ -187,6 +207,18 @@ function wordRun(run: Element, base: number, href?: string): Run {
     size: Number(attr(props && kid(props, "sz"), "val")) / 2 || base,
     href,
   };
+}
+/** Adds a run, or its text to the last one when both look the same, so a word stays in one piece. */
+export function addRun(runs: Run[], run: Run) {
+  const last = runs.at(-1);
+  if (
+    last &&
+    (["bold", "italic", "underline", "strike"] as const).every((name) => !last[name] === !run[name]) &&
+    last.size === run.size &&
+    last.href === run.href
+  )
+    last.text += run.text;
+  else runs.push(run);
 }
 export const safeLink = (target?: string) =>
   target && /^(https?:|mailto:)/i.test(target) ? target : undefined;
@@ -249,18 +281,26 @@ function numeral(count: number, format: string): string {
 /** Counts a file's numbered paragraphs; undefined for a bullet. */
 function numbering(doc: Document | null) {
   const shapes = new Map((doc ? all(doc, "abstractNum") : []).map((shape) => [attr(shape, "abstractNumId"), shape]));
-  const lists = new Map(
-    (doc ? all(doc, "num") : []).map((num) => [attr(num, "numId"), attr(kid(num, "abstractNumId"), "val")]),
-  );
+  const lists = new Map((doc ? all(doc, "num") : []).map((num) => [attr(num, "numId"), num]));
+  // Lists of one shape count on from each other, unless a list says where its levels start.
+  const begun = new Set<string | undefined>();
   const counts = new Map<string, number[]>();
   return (list: string | undefined, level: number) => {
-    const id = lists.get(list) ?? "";
+    const id = attr(kid(lists.get(list), "abstractNumId"), "val") ?? "";
     const levels = shapes.get(id) ? kids(shapes.get(id)!, "lvl") : [];
     const format = (at: number) => attr(kid(levels[at], "numFmt"), "val") ?? "decimal";
     if (!levels[level] || format(level) === "bullet") return undefined;
     const count = counts.get(id) ?? [];
     counts.set(id, count);
-    const start = (at: number) => Number(attr(kid(levels[at], "start"), "val") ?? 1);
+    const starts = new Map(
+      kids(lists.get(list), "lvlOverride").flatMap((own) => {
+        const from = attr(kid(own, "startOverride"), "val");
+        return from === undefined ? [] : [[Number(attr(own, "ilvl")) || 0, Number(from)]];
+      }),
+    );
+    if (!begun.has(list)) count.length = Math.min(count.length, ...starts.keys());
+    begun.add(list);
+    const start = (at: number) => starts.get(at) ?? Number(attr(kid(levels[at], "start"), "val") ?? 1);
     for (let at = 0; at < level; at++) count[at] ??= start(at);
     count[level] = count[level] === undefined ? start(level) : count[level] + 1;
     count.length = level + 1;
@@ -396,13 +436,17 @@ export function shownNumber(value: number, format: string, from1904 = false) {
   const code = format.split(";")[0].replace(/"[^"]*"|\[[^\]]*\]|\\./g, "");
   if (/[ymdhs]/i.test(code) && !/general/i.test(code) && value >= 0 && value < 2958466)
     return excelDate(value + (from1904 ? 1462 : 0));
-  // Fifteen digits is all Excel keeps, so 0.1 + 0.2 is 0.3.
-  if (!/[0#]/.test(code) || /e[+-]/i.test(code)) return String(Number(value.toPrecision(15)));
+  // Fifteen digits is all Excel keeps, so 0.1 + 0.2 is 0.3 and 28.499999999999996% is 28.5%.
+  const kept = (number: number) => Number(number.toPrecision(15));
+  // Fractions (`# ?/?`) come as the plain number.
+  if (!/[0#]/.test(code) || /e[+-]|[0#?] *\/ *[\d#?]/i.test(code)) return String(kept(value));
   const percent = code.includes("%");
-  const places = /\.([0#]+)/.exec(code)?.[1] ?? "";
+  const places = /\.([0#?]+)/.exec(code)?.[1] ?? "";
+  // Each comma after the last digit before the point, or at the end, is a thousand.
+  const thousands = /[0#?](,+)(?![,0#?])/.exec(code)?.[1].length ?? 0;
   return (
-    (percent ? value * 100 : value).toLocaleString("en-US", {
-      minimumFractionDigits: places.replaceAll("#", "").length,
+    kept((percent ? value * 100 : value) / 1000 ** thousands).toLocaleString("en-US", {
+      minimumFractionDigits: places.replace(/[#?]/g, "").length,
       maximumFractionDigits: places.length,
       useGrouping: /[0#],[0#]/.test(code),
     }) + (percent ? "%" : "")
@@ -479,6 +523,8 @@ async function openDocument(data: ArrayBuffer) {
   const [doc, common] = await Promise.all([zip.xml("content.xml"), zip.xml("styles.xml")]);
   const body = doc && all(doc, "body")[0]?.firstElementChild;
   if (!body) throw new Error("Not an OpenDocument file");
+  // Comments sit inside the text they are about.
+  for (const comment of all(body, "annotation")) comment.remove();
   const styles = new Map(
     [doc, common].flatMap((part) => (part ? all(part, "style") : [])).map((style) => [attr(style, "name"), style]),
   );
@@ -514,16 +560,13 @@ async function openDocument(data: ArrayBuffer) {
       else if (name === "line-break") say("\n");
       else if (name === "a") await inline(child, { ...from, href: safeLink(attr(child, "href")) }, runs, into);
       else if (name === "frame" || name === "custom-shape" || name === "g") await frame(child, into);
-      else if (!["note", "annotation", "bookmark", "tracked-changes"].includes(name))
+      else if (!["note", "bookmark", "tracked-changes"].includes(name))
         await inline(child, look(child, from), runs, into);
     }
   };
   const frame = async (node: Element, into: Block[]) => {
-    const image = kid(node, "image");
-    const href = attr(image, "href") ?? "";
-    const type = picturesByName[href.split(".").pop()?.toLowerCase() ?? ""];
-    const blob = type && (await zip.blob(href.replace(/^\.\//, ""), type));
-    if (blob) into.push({ tag: "img", src: URL.createObjectURL(blob) });
+    const src = await zip.picture((attr(kid(node, "image"), "href") ?? "").replace(/^\.\//, ""));
+    if (src) into.push({ tag: "img", src });
     else await read(kid(node, "text-box") ?? node, into);
   };
   const text = (cell: Element) =>
@@ -531,19 +574,26 @@ async function openDocument(data: ArrayBuffer) {
   // Files pad a sheet to its edges with one empty cell or row repeated thousands of times.
   const grid = (table: Element) => {
     const rows: string[][] = [];
+    let left = MAX_CELLS;
     for (const row of all(table, "table-row").filter((row) => row.closest("table") === table)) {
-      const cells: string[] = [];
+      const filled: string[] = [];
+      let width = 0;
       for (const cell of kids(row, "table-cell", "covered-table-cell")) {
         const said = text(cell);
-        const times = Number(attr(cell, "number-columns-repeated") ?? 1);
-        for (let at = 0; at < Math.min(times, 1024); at++) cells.push(said);
+        const from = width;
+        width = Math.min(MAX_COLUMNS, width + Number(attr(cell, "number-columns-repeated") ?? 1));
+        if (said) for (let at = from; at < width; at++) filled[at] = said;
       }
-      while (cells.length && !cells.at(-1)) cells.pop();
+      const cells = Array.from(filled, (cell) => cell ?? "");
       const times = Number(attr(row, "number-rows-repeated") ?? 1);
-      for (let at = 0; at < Math.min(times, MAX_ROWS + 1) && rows.length <= MAX_ROWS; at++) rows.push(cells);
+      for (let at = 0; at < times && rows.length <= MAX_ROWS; at++) {
+        left -= cells.length;
+        if (left < 0) return { rows, cut: true };
+        rows.push(cells);
+      }
     }
     while (rows.length && !rows.at(-1)!.length) rows.pop();
-    return rows;
+    return { rows: rows.slice(0, MAX_ROWS), cut: rows.length > MAX_ROWS };
   };
   const read = async (node: Element, blocks: Block[], level = 0, bullet?: string) => {
     let count = 0;
@@ -568,7 +618,7 @@ async function openDocument(data: ArrayBuffer) {
         for (const item of kids(part, "list-item", "list-header"))
           await read(item, blocks, level + 1, ordered ? `${++count}.` : "•");
         count = 0;
-      } else if (name === "table") blocks.push({ tag: "table", rows: grid(part) });
+      } else if (name === "table") blocks.push({ tag: "table", rows: grid(part).rows });
       else if (["frame", "custom-shape", "g"].includes(name)) await frame(part, blocks);
       else if (["section", "text-box", "index-body", "table-of-content"].includes(name)) await read(part, blocks);
     }
@@ -583,10 +633,7 @@ export async function readOpenText(data: ArrayBuffer) {
 }
 export async function readOpenSheets(data: ArrayBuffer): Promise<Sheet[]> {
   const { body, grid } = await openDocument(data);
-  return kids(body, "table").map((table) => {
-    const rows = grid(table);
-    return { name: attr(table, "name") ?? "", rows: rows.slice(0, MAX_ROWS), cut: rows.length > MAX_ROWS };
-  });
+  return kids(body, "table").map((table) => ({ name: attr(table, "name") ?? "", ...grid(table) }));
 }
 export async function readOpenSlides(data: ArrayBuffer) {
   const { body, read } = await openDocument(data);

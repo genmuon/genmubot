@@ -2,7 +2,7 @@
  * Reads books (.epub), notebooks (.ipynb) and what a zip holds. A book and a notebook carry web pages;
  * only their words, tables and pictures are taken, each element made anew without its attributes.
  */
-import { all, attr, beside, picturesByName, readText, Zip } from "./officeRead.ts";
+import { all, attr, beside, readText, Zip } from "./officeRead.ts";
 
 const KEPT = new Set(
   "p h1 h2 h3 h4 h5 h6 ul ol li dl dt dd blockquote em strong i b u s del ins sub sup small br hr pre code kbd mark table caption thead tbody tfoot tr th td figure figcaption div section article ruby rt rp".split(" "),
@@ -55,7 +55,6 @@ export async function readBook(data: ArrayBuffer) {
   const book = part && (await zip.xml(part));
   if (!book) throw new Error("Not a book");
   const files = new Map(all(book, "item").map((item) => [attr(item, "id"), attr(item, "href") ?? ""]));
-  const pictures = new Map<string, Promise<string | undefined>>();
   const whole = document.createDocumentFragment();
   for (const entry of all(book, "itemref")) {
     const href = files.get(attr(entry, "idref"));
@@ -70,22 +69,13 @@ export async function readBook(data: ArrayBuffer) {
     const chapter = document.createElement("section");
     await cleanPage(
       page.querySelector("body") ?? page.documentElement,
-      (src) => {
-        const file = beside(name, unescaped(src));
-        if (!pictures.has(file)) pictures.set(file, load(file));
-        return pictures.get(file)!;
-      },
+      async (src) => zip.picture(beside(name, unescaped(src))),
       chapter,
     );
     if (chapter.textContent?.trim() || chapter.querySelector("img")) whole.append(chapter);
   }
   if (!whole.childElementCount) throw new Error("An empty book");
   return whole;
-  async function load(file: string) {
-    const type = picturesByName[file.split(".").pop()!.toLowerCase()];
-    const blob = type && (await zip.blob(file, type));
-    return blob ? URL.createObjectURL(blob) : undefined;
-  }
 }
 const unescaped = (href: string) => {
   const path = href.split("#")[0];

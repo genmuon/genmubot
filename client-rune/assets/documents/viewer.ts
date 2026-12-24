@@ -97,6 +97,7 @@ function blocks(items: Block[]) {
   }
   return wrap;
 }
+const rowsNote = (count: number) => element("p", "ui-note", payload.labels.rows.replace("{0}", String(count)));
 function paper(body: HTMLElement) {
   const wrap = element("div", "ui-filepaper");
   wrap.append(body); return wrap;
@@ -154,9 +155,20 @@ function drawn({ width, height, fill, shapes }: Slide) {
       text.style.padding = (shape.inset ?? []).map(points).join(" ");
       text.style.justifyContent = shape.anchor === "ctr" ? "center" : shape.anchor === "b" ? "flex-end" : "flex-start";
       text.append(...shape.lines.map((line) => words(line, shape.title && line.runs.length > 0)));
+      if (shape.loose) style.overflow = "auto";
       box.append(text);
     }
-    if (shape.rows) { const grid = table(shape.rows); grid.style.fontSize = points(12); box.append(grid); }
+    if (shape.rows) {
+      const grid = table(shape.rows);
+      grid.style.fontSize = points(12);
+      grid.querySelectorAll("tr").forEach((row, at) => Array.from(row.cells).forEach((cell, index) => {
+        const size = shape.sizes?.[at][index];
+        if (size) cell.style.fontSize = points(size);
+      }));
+      // Not counting the row that names the columns.
+      if (shape.cut) grid.append(rowsNote(shape.rows.length - 1));
+      box.append(grid);
+    }
     return box;
   };
   slide.append(...shapes.map(draw));
@@ -175,7 +187,7 @@ function sheets(items: Sheet[]) {
   const content = element("div");
   const show = (index: number) => {
     const sheet = items[index]; content.replaceChildren(table(sheet.rows));
-    if (sheet.cut) content.append(element("p", "ui-note", payload.labels.rows.replace("{0}", String(sheet.rows.length))));
+    if (sheet.cut) content.append(rowsNote(sheet.rows.length));
   };
   if (items.length > 1) {
     const tabs = element("div", "ui-tabs"); tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", payload.labels.sheet);

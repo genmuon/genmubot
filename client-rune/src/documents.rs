@@ -1543,6 +1543,7 @@ mod tests {
             ("word.docx", include_bytes!("../tests/office/libreoffice.docx")),
             ("sheet.xlsx", include_bytes!("../tests/office/libreoffice.xlsx")),
             ("slides.pptx", include_bytes!("../tests/office/libreoffice.pptx")),
+            ("crowded.pptx", include_bytes!("../tests/office/crowded.pptx")),
             ("table.csv", "名称,值\n中文,3\n\"多行\n内容\",4\n".as_bytes()),
             ("unsafe.html", b"<script>window.documentPwned=true;fetch('https://example.invalid/leak')</script><iframe src='file:///etc/passwd'></iframe>"),
             ("links.md", b"# Safe heading\n\n[unsafe](javascript:alert(1)) ![remote image](https://example.invalid/tracker.png)\n\n<script>window.documentPwned=true</script>\n\n| A | B |\n| - | - |\n| 1 | 2 |"),
@@ -1574,7 +1575,15 @@ mod tests {
         let headings = (0..40)
             .map(|index| format!("## Part {index}\n\ntext\n\n"))
             .collect::<String>();
-        for (name, text) in [("long.csv", rows), ("long.md", headings)] {
+        // JSON on one line that ends too early, and one with a number no float holds.
+        let broken = r#"{"a": 1,"b":[tru e,  2],"c":"x"#.to_string();
+        let exact = r#"{"id":12345678901234567890,"list":[1.10,{}]}"#.to_string();
+        for (name, text) in [
+            ("long.csv", rows),
+            ("long.md", headings),
+            ("broken.json", broken),
+            ("exact.json", exact),
+        ] {
             let long = page(name, text.as_bytes(), Options::default()).unwrap();
             std::fs::write(
                 directory.join(format!("{name}.headers.json")),
