@@ -647,12 +647,12 @@ fn bot_session_scope(bot_id: Option<&str>, project: &Path) -> String {
     format!("{kind}-{}", crate::checkpoints::hex(&digest[..16]))
 }
 
-fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+pub(crate) fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
     data.join("gemini-sessions")
         .join(bot_session_scope(bot_id, project))
 }
 
-fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+pub(crate) fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
     data.join("api-sessions")
         .join(bot_session_scope(bot_id, project))
 }

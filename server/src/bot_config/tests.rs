@@ -630,6 +630,19 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
         c.execute("INSERT INTO bot_disabled_skills VALUES(?1,'weekly')", [id])
             .unwrap();
     }
+    let outside = |id: &str, project: &FsPath| {
+        let data = a.data_dir();
+        [
+            crate::checkpoints::store(&data, project),
+            data.join("api-sessions").join(id),
+            data.join("gemini-sessions").join(id),
+        ]
+    };
+    let (gone, stay) = (outside("erase", &project), outside("keep", &kept));
+    for dir in gone.iter().chain(&stay) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("copy"), "what it said").unwrap();
+    }
     let _ = delete(State(a.clone()), Path("keep".into())).await.unwrap();
     let run = || delete_with_files(State(a.clone()), Path("erase".into()));
     assert_eq!(
@@ -643,6 +656,8 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     assert!(!cookies("erase").exists());
     assert!(cookies("keep").join("storage.json").is_file());
     // Nor does anything it said stay behind outside its folder.
+    assert!(gone.iter().all(|dir| !dir.exists()));
+    assert!(stay.iter().all(|dir| dir.join("copy").is_file()));
     assert_eq!((versions("erase"), versions("keep")), (0, 1));
     {
         let c = a.db();
