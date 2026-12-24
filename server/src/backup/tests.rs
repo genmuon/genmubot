@@ -2503,6 +2503,41 @@ fn an_import_cut_off_anywhere_is_undone_at_the_next_start() {
     }
 }
 
+/// The space's disk can be away at the next start.
+#[test]
+fn an_import_cut_off_is_undone_once_its_disk_is_back() {
+    let home = tempfile::tempdir().unwrap();
+    let (data, disk) = (home.path().join("data"), home.path().join("disk"));
+    let workspaces = disk.join("Genmubot/Bot");
+    fs::create_dir_all(workspaces.join("ann")).unwrap();
+    fs::create_dir(&data).unwrap();
+    write_value(data.join(FILES[0]), "old");
+    let from = home.path().join("copy");
+    fs::create_dir_all(from.join(WORKSPACES).join("new")).unwrap();
+    write_value(from.join(FILES[0]), "new");
+    let import = || restore_into(&from, &data, &disk.join("Genmubot"), &workspaces, None);
+    import().unwrap();
+    let away = home.path().join("away");
+    fs::rename(&disk, &away).unwrap();
+    recover(&data).unwrap();
+    assert_eq!(read_value(data.join(FILES[0])), "old");
+    assert!(unfinished(&data) && import().is_err());
+    let sweep = || sweep_imports(data.clone(), home.path().join("backups")).join();
+    sweep().unwrap();
+    // What is written until then stays.
+    Connection::open(data.join(FILES[0]))
+        .unwrap()
+        .execute("UPDATE t SET v='used since'", [])
+        .unwrap();
+    fs::rename(&away, &disk).unwrap();
+    recover(&data).unwrap();
+    sweep().unwrap();
+    assert_eq!(read_value(data.join(FILES[0])), "used since");
+    assert_eq!(names(&workspaces), ["ann"]);
+    assert_eq!(names(&disk.join("Genmubot")), ["Bot"]);
+    assert!(!data.join(UNFINISHED).exists());
+}
+
 #[test]
 fn a_start_deletes_what_a_killed_import_had_unpacked() {
     let home = tempfile::tempdir().unwrap();
@@ -2546,6 +2581,22 @@ fn import_replaces_or_puts_back_folders_that_cannot_be_deleted() {
     assert_eq!(names(&bot), ["a.md", "module", "z.md"]);
     assert!(bot.join("module/go.mod").exists());
     assert!(!a.storage_failed.load(std::sync::atomic::Ordering::SeqCst));
+
+    // A rollback that fails too stops the work until a start undoes the rest.
+    RENAMES_LEFT.set(1);
+    let stopped = import();
+    RENAMES_LEFT.set(usize::MAX);
+    assert!(stopped.is_err());
+    assert!(a
+        .storage_failed
+        .swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(a
+        .shutting_down
+        .swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(unfinished(&a.data_dir()) && !a.workspace_root.exists());
+    recover(&a.data_dir()).unwrap();
+    assert_eq!(names(&bot), ["a.md", "module", "z.md"]);
+    *a.db() = Connection::open(a.data_dir().join(FILES[0])).unwrap();
 
     crate::init_db(&fill("DROP TABLE bots;")).unwrap();
     import().unwrap();
