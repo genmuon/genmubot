@@ -85,8 +85,9 @@ impl OutputText {
 /// Extract readable bot output text, distinguishing spoken replies from terminal `result`
 /// fallbacks so callers like Markdown export can deduplicate per task.
 pub(super) fn extract_output_text(data: &str) -> Option<OutputText> {
-    if let Some(spoken) = crate::search::spoken(data).filter(|s| !s.trim().is_empty()) {
-        return Some(OutputText::Spoken(spoken));
+    // A reply holding only hidden blocks is blank: skip it, so the task's result can still show.
+    if let Some(spoken) = crate::search::spoken(data) {
+        return (!spoken.trim().is_empty()).then_some(OutputText::Spoken(spoken));
     }
     let v: Value = serde_json::from_str(data).ok()?;
     if v["type"] == "assistant" {
@@ -1904,4 +1905,15 @@ fn a_crash_after_next_assistant_tool_use_is_not_cleanly_saved() {
     let run = plan_run(&c, &bot, "next").unwrap();
     assert!(run.resume_id.is_none());
     assert!(run.handoff.is_some());
+}
+
+#[test]
+fn a_reply_with_only_hidden_blocks_has_no_output_text() {
+    let hidden = "```genmubot-cat-actions\n[]\n```";
+    let line = |content| json!({"type": "assistant", "message": {"content": content}}).to_string();
+    assert!(extract_output_text(&line(json!(hidden))).is_none());
+    assert!(matches!(
+        extract_output_text(&line(json!("hello"))),
+        Some(OutputText::Spoken(text)) if text == "hello"
+    ));
 }
