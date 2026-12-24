@@ -1587,9 +1587,10 @@ async fn undoing_an_edit_gives_back_the_cell_and_leaves_other_peoples_cells() {
     let file = dir.path().join("Genmubot/a.xlsx");
     let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
     let sheet = [
-        "<c r=\"A1\" s=\"1\"><v>45000.75</v></c>",
+        "<c r=\"A1\" s=\"1\"><v>45000.123456789</v></c>",
         "<c r=\"B1\" t=\"s\"><v>0</v></c>",
         "<c r=\"C1\" t=\"e\"><v>#N/A</v></c>",
+        "<c r=\"D1\" s=\"1\"><v>45000.75</v></c>",
     ];
     let parts = [
         (
@@ -1626,21 +1627,27 @@ async fn undoing_an_edit_gives_back_the_cell_and_leaves_other_peoples_cells() {
         book.sheets[0].cells.clone()
     };
     let was = shown();
-    let over = json!([cell(0, 0, "x"), cell(0, 1, "x"), cell(0, 2, "x")]);
+    let over = json!([
+        cell(0, 0, "x"),
+        cell(0, 1, "x"),
+        cell(0, 2, "x"),
+        cell(0, 3, "x")
+    ]);
     let (status, typed) = edit(&a, path, "A", &sheet_on(&sha(&file)), over).await;
     assert_eq!((status, &typed["kept"]), (StatusCode::OK, &json!(true)));
     let version = typed["version"].as_str().unwrap();
     let (status, _) = edit(&a, path, "B", &sheet_on(version), json!([cell(4, 0, "B")])).await;
     assert_eq!(status, StatusCode::OK);
     let say = |col: u32| cell(0, col, &was[&(0, col)].input);
-    let undo = json!([say(0), say(1), say(2)]);
+    let undo = json!([say(0), say(1), say(2), say(3)]);
     let uri = format!("{}&undo={version}", sheet_on(version));
     let (status, said) = edit(&a, path, "A", &uri, undo.clone()).await;
     assert_eq!(status, StatusCode::OK, "{said}");
     let mut now = shown();
     assert_eq!(now.remove(&(4, 0)).unwrap().text, "B");
     assert_eq!(now, was);
-    assert_eq!(now[&(0, 0)].raw, Some(45000.75));
+    assert_eq!(now[&(0, 0)].raw, Some(45000.123456789));
+    assert_eq!(now[&(0, 3)].raw, Some(45000.75));
     // An edit taken back before it was sent leaves them whole as well, and what each holds past
     // its words is there again to be kept.
     let on = sheet_on(&sha(&file));

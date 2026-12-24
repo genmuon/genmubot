@@ -210,14 +210,14 @@ mod tests {
 
     #[test]
     fn a_cell_that_says_less_than_it_holds_comes_back_whole() {
-        // A time the format hides, rich text, an error, a number, a word and a formula.
+        // A time finer than words say, rich text, an error, a number, a word and a formula.
         let cells = [
-            "<c r=\"A1\" s=\"1\"><v>45000.75</v></c>",
+            "<c r=\"A1\" s=\"1\"><v>45000.123456789</v></c>",
             "<c r=\"B1\" t=\"s\"><v>0</v></c>",
             "<c r=\"C1\" t=\"e\"><v>#N/A</v></c>",
             "<c r=\"D1\"><v>7</v></c>",
             "<c r=\"E1\" t=\"s\"><v>1</v></c>",
-            "<c r=\"F1\"><f>A1*2</f><v>90001.5</v></c>",
+            "<c r=\"F1\"><f>A1*2</f><v>90000.246913578</v></c>",
         ];
         let sheet = format!(
             "<worksheet {NS}><sheetData><row r=\"1\">{}</row></sheetData></worksheet>",
