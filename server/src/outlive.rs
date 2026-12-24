@@ -15,12 +15,14 @@ use std::{
 const APP: &str = "GENMUBOT_DESKTOP_KEEP";
 /// In the data folder while a backend works on without its app. Whoever holds the folder's lock
 /// wrote it. Deleting it asks that backend to stop. `client-core/src/server.rs` reads it.
-const NOTE: &str = "desktop-left.json";
+pub(crate) const NOTE: &str = "desktop-left.json";
 const TICK: Duration = Duration::from_millis(500);
 /// Messages the owner held stay queued for good, so a queue nothing works on is not waited for.
 const QUIET: Duration = Duration::from_secs(30);
 /// What the app itself gives a backend it asked to stop.
 const STOP: Duration = Duration::from_secs(5);
+/// What a service manager gives one whose runs still have to be stopped (`docs/runners.md`).
+const STOP_RUNS: Duration = Duration::from_secs(45);
 
 /// A note from a backend that was killed names a token nothing answers to any more. Call it
 /// holding the data folder's lock.
@@ -35,21 +37,21 @@ pub async fn until_done(a: &App, port: u16) {
     let asked = matches!(tokio::io::stdin().read(&mut [0]).await, Ok(1..));
     let app = std::env::var(APP).ok().filter(|app| !app.is_empty());
     if let (false, Some(app)) = (asked, app) {
-        if !finish(a, &app, port, QUIET).await {
-            // The app waits this long for the data folder; a stuck run must not keep it.
-            std::thread::spawn(|| {
-                std::thread::sleep(STOP);
-                std::process::exit(1);
-            });
-        }
+        let limit = finish(a, &app, port, QUIET).await;
+        // No app is there to end it. A stuck run, or a request that never ends such as live
+        // video, must not keep the port and the data folder from the next backend.
+        std::thread::spawn(move || {
+            std::thread::sleep(limit);
+            std::process::exit(1);
+        });
     }
 }
 
-/// Whether it ended by itself rather than because an app asked it to stop.
-async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> bool {
+/// Returns when it should end, with the time its shutdown may take.
+async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> Duration {
     // Nothing under way: the same check and stop as before an update.
     if retired(a) {
-        return true;
+        return STOP;
     }
     let note = a.data_dir().join(NOTE);
     a.outlived.store(true, Ordering::SeqCst);
@@ -57,7 +59,7 @@ async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> bool {
     if let Err(error) = write(&note, left.to_string().as_bytes()) {
         // No app could find this backend again, so it does not stay.
         eprintln!("Could not stay to finish the work under way: {error}");
-        return true;
+        return STOP;
     }
     let mut worked = Instant::now();
     #[cfg(unix)]
@@ -66,23 +68,23 @@ async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> bool {
     #[cfg(not(unix))]
     let ended = std::future::pending::<()>();
     tokio::pin!(ended);
-    loop {
+    let limit = loop {
         tokio::select! {
-            _ = &mut ended => break,
+            _ = &mut ended => break STOP_RUNS,
             _ = tokio::time::sleep(TICK) => {}
         }
         if !note.exists() {
-            return false;
+            return STOP;
         }
         if !a.stops.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             worked = Instant::now();
         }
         if worked.elapsed() >= quiet || retired(a) {
-            break;
+            break STOP;
         }
-    }
+    };
     let _ = std::fs::remove_file(note);
-    true
+    limit
 }
 
 fn retired(a: &App) -> bool {
@@ -143,7 +145,7 @@ mod tests {
         panic!("did not happen in five seconds");
     }
 
-    fn left(a: &App, quiet: Duration) -> tokio::task::JoinHandle<bool> {
+    fn left(a: &App, quiet: Duration) -> tokio::task::JoinHandle<Duration> {
         let a = a.clone();
         tokio::spawn(async move { finish(&a, "1.0", 4438, quiet).await })
     }
@@ -170,14 +172,14 @@ mod tests {
             .unwrap()
             .execute("UPDATE tasks SET status='completed'", [])
             .unwrap();
-        assert!(left.await.unwrap());
+        assert_eq!(left.await.unwrap(), STOP);
         assert!(!note.exists() && a.shutting_down.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn a_backend_with_nothing_under_way_ends_with_its_app() {
         let (a, _folder, note) = at_work("completed");
-        assert!(finish(&a, "1.0", 4438, QUIET).await);
+        assert_eq!(finish(&a, "1.0", 4438, QUIET).await, STOP);
         assert!(!note.exists() && !a.outlived.load(Ordering::SeqCst));
     }
 
@@ -187,14 +189,49 @@ mod tests {
         let left = left(&a, QUIET);
         until(|| note.exists()).await;
         forget(note.parent().unwrap());
-        assert!(!left.await.unwrap());
+        assert_eq!(left.await.unwrap(), STOP);
     }
 
     #[tokio::test]
     async fn a_queue_nothing_works_on_does_not_keep_the_backend() {
         let (a, _folder, note) = at_work("queued");
-        assert!(finish(&a, "1.0", 4438, Duration::ZERO).await);
+        assert_eq!(finish(&a, "1.0", 4438, Duration::ZERO).await, STOP);
         assert!(!note.exists());
+    }
+
+    #[tokio::test]
+    async fn a_routine_waits_for_the_next_app_once_this_one_quit() {
+        let (a, _folder, _note) = at_work("running");
+        assert!(a.starting_work(), "its app is there");
+        a.outlived.store(true, Ordering::SeqCst);
+        assert!(!a.starting_work() && a.accepting_work());
+        let window = a.sync.try_acquire_waiter().unwrap();
+        assert!(a.starting_work(), "a window came back");
+        drop(window);
+        a.db()
+            .execute(
+                "INSERT INTO routines(id,bot_id,name,prompt,schedule,next_run_at,enabled) VALUES('r','b','r','hi','daily 09:00',1,1)",
+                [],
+            )
+            .unwrap();
+        crate::routines::tick(&a, 2).unwrap();
+        let due: i64 = a
+            .db()
+            .query_row("SELECT next_run_at FROM routines", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(due, 1, "still due for the next backend");
+    }
+
+    #[test]
+    fn a_bots_sandbox_never_reaches_the_note() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap();
+        let bots = root.join("bot-workspaces");
+        std::fs::create_dir_all(bots.join("b")).unwrap();
+        // The note is written after the run it outlives has started.
+        let closed = crate::runner::protected_paths(&root, &bots, &bots.join("b")).unwrap();
+        assert!(closed.contains(&root.join(NOTE)));
+        assert!(closed.contains(&root.join("desktop-left.new")));
     }
 
     #[tokio::test]

@@ -362,6 +362,12 @@ impl App {
         self.hooks.policy().accepting_work(self)
             && self.hooks.execution().export_only_reason(self).is_none()
     }
+    /// Whether work nobody asked for just now may start: a routine, new mail, a followed pull
+    /// request, a widget's own schedule. Once the app quit it waits for the next one, so the
+    /// backend ends with the work that was under way (`outlive`).
+    pub fn starting_work(&self) -> bool {
+        self.accepting_work() && (!self.outlived.load(Ordering::SeqCst) || self.sync.has_waiters())
+    }
     pub fn admit_unqueued(&self) -> Result<(), ApiError> {
         self.hooks.policy().admit_unqueued(self)?;
         if let Some(error) = self.export_only_error() {
