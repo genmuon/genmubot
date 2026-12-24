@@ -471,6 +471,7 @@ Because `'\u{200b}'.is_whitespace()` is `false`, calling `breakable()` a second 
 | Backup copies | Sockets, pipes and devices never stop a copy. Files that may not be read are logged and left out of daily and manual copies, and stop a copy made before a move. | Counterexample | `odd_files_in_a_bots_folder_do_not_stop_the_daily_copy` |
 | Backup copies | Daily copies made while the disk with the Bots' folders is away never push out the ones that hold them, and importing one leaves the folders that are there. | Counterexample | `copies_without_the_bots_folders_never_push_out_the_ones_with_them`, `import_replaces_or_puts_back_folders_that_cannot_be_deleted` |
 | Backup copies | A copy with read-only folders or files locked in Finder can be removed. | Counterexample | `a_copy_with_read_only_folders_can_be_removed` |
+| Withdrawing changes | Changes of earlier turns can be withdrawn after the Bot's folder was renamed, also back to a name it had. | Counterexample | `an_earlier_runs_changes_can_be_withdrawn_after_the_folder_moved` |
 | File history | A move onto a free name replaces only history whose file is gone, and a failed move puts it back. | Counterexample | `the_history_of_a_file_deleted_elsewhere_does_not_hold_its_name` |
 | Conversation export | An export is cut only at 2 MB of text, never by its number of tool calls. | Counterexample | `only_the_size_of_the_text_cuts_an_export_short` |
 | Refused sends | A message that is refused never stops the running turn. | Counterexample | `a_refused_send_leaves_the_running_turn_alone` |

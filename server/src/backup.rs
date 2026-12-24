@@ -835,9 +835,9 @@ fn repoint(c: &Connection, at: Option<&Path>, workspaces: &Path) -> rusqlite::Re
     rewrite(c, moved, true)
 }
 
-/// Every Bot folder `moved` names a new place for, in each table that keeps one. Engine sessions
-/// stay with the old path, so those Bots (or `all`) resume none: the next run takes the history
-/// over.
+/// Every Bot folder `moved` names a new place for, in each table that keeps one and in what each
+/// run changed, whose earlier contents (`checkpoints`) follow. Engine sessions stay with the old
+/// path, so those Bots (or `all`) resume none: the next run takes the history over.
 pub fn rewrite(
     c: &Connection,
     moved: impl Fn(&str) -> Option<String>,
@@ -845,6 +845,7 @@ pub fn rewrite(
 ) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
     let mut bots = Vec::new();
+    let mut folders = HashSet::new();
     for table in ["bots", "managed_bot_workspaces", "task_context"] {
         if !crate::schema::table_exists(&tx, table)? {
             continue;
@@ -869,6 +870,33 @@ pub fn rewrite(
                 if table == "bots" {
                     bots.push(row);
                 }
+                folders.insert((project, new));
+            }
+        }
+    }
+    if crate::schema::table_exists(&tx, "events")? {
+        let roots = tx
+            .prepare(
+                "SELECT id,CASE WHEN json_valid(data) THEN json_extract(data,'$.root') END
+                 FROM events WHERE kind='file_changes'",
+            )?
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut write =
+            tx.prepare("UPDATE events SET data=json_set(data,'$.root',?1) WHERE id=?2")?;
+        for (id, root) in roots {
+            let Some(root) = root else { continue };
+            if let Some(new) = moved(&root) {
+                // Compared with the canonical path, which has this prefix on Windows.
+                let verbatim = r"\\?\";
+                let new = if root.starts_with(verbatim) && !new.starts_with(verbatim) {
+                    format!("{verbatim}{new}")
+                } else {
+                    new
+                };
+                write.execute(rusqlite::params![new, id])?;
             }
         }
     }
@@ -888,7 +916,14 @@ pub fn rewrite(
             )?;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    let data = c.path().map(Path::new).and_then(Path::parent);
+    for (old, new) in &folders {
+        if let Some(Err(e)) = data.map(|data| crate::checkpoints::follow(data, old, new)) {
+            eprintln!("The earlier contents of {new}'s files stayed behind: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Whether no database was written after the copy at `backup` was started. Its folder is made

@@ -107,6 +107,34 @@ pub fn store(data: &Path, project: &Path) -> PathBuf {
     data.join("checkpoints").join(name)
 }
 
+/// A workspace's folder moved: what is kept of it follows.
+pub(crate) fn follow(data: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let (from, to) = (store(data, Path::new(from)), store(data, Path::new(to)));
+    if from == to || !from.exists() {
+        return Ok(());
+    }
+    if !to.exists() {
+        return std::fs::rename(from, to);
+    }
+    // A workspace was at `to` before. Contents are named by their hash, so both sets fit.
+    for shard in std::fs::read_dir(from.join("objects"))
+        .into_iter()
+        .flatten()
+    {
+        let shard = shard?;
+        let into = to.join("objects").join(shard.file_name());
+        std::fs::create_dir_all(&into)?;
+        for file in std::fs::read_dir(shard.path())? {
+            let file = file?;
+            std::fs::rename(file.path(), into.join(file.file_name()))?;
+        }
+    }
+    match std::fs::rename(from.join("manifest.json"), to.join("manifest.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => std::fs::remove_dir_all(from),
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
