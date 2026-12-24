@@ -1,9 +1,11 @@
 //! Workbench bookmarks. The shelf owns navigation and metadata edits; HTML stays in ContentHost.
-use super::*;
+use super::{connector_widget, panels, popout, sidebar, *};
 use crate::desktop::content::Request;
+use crate::theme::{self, radius};
+use genmubot_client_core::i18n::{t, t_server};
 use rune::{AnimExt, Phase, Spring, TextEdit, Transition};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
@@ -32,17 +34,46 @@ pub(super) use resize::{CHAT_WIDTH, OWNER_WIDTH};
 pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
 const RAIL: f32 = 48.0;
+pub(super) const TOP_SCROLL: ScrollSpec = ScrollSpec {
+    stick_bottom: false,
+};
+
+pub(super) fn clipped(s: impl rune::IntoTextStr, style: rune::TextStyle, color: Color) -> El {
+    text(s).font(style).color(color).min_w(0.0).truncate()
+}
+
+pub(super) fn grow_text(s: impl rune::IntoTextStr, style: rune::TextStyle, color: Color) -> El {
+    clipped(s, style, color).grow(1.0)
+}
+
+pub(super) fn flex_row(key: impl rune::IntoMemoKey, gap: f32) -> El {
+    row().key(key).w_full().min_w(0.0).center_y().gap(gap)
+}
+
+pub(super) fn vflex() -> El {
+    col().w_full().min_w(0.0).min_h(0.0)
+}
+
+pub(super) fn abs_el(key: impl rune::IntoMemoKey, [x, y, w, h]: [f32; 4]) -> El {
+    el().key(key).absolute(x, y).size(w, h)
+}
+
+pub(super) fn reveal_seq(s: &State, on: bool, el: El, beats: &'static [rune::Beat]) -> El {
+    if !on || s.motion.reduced_motion() {
+        el
+    } else {
+        el.sequence(rune::Sequence::new(beats))
+    }
+}
+
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 pub(crate) const TAB_DWELL: Duration = Duration::from_millis(135);
 pub(crate) const PREVIEW_DWELL: Duration = Duration::from_millis(600);
-/// A straight way from a bookmark into its open list brushes the next ones.
 const PASS_DWELL: Duration = Duration::from_millis(300);
 const LABEL_PAD: f32 = 10.0;
-// Leave room for the longest built-in title at 18 pt text and 80% interface size.
 pub(super) const MAX_LABEL: f32 = 216.0;
-// The opening spring overshoots by about 9.5%. Leave room for rapid reversals too.
 const BOUNCE: f32 = MAX_LABEL / 8.0;
 const TAB_GLIDE: rune::Curve = rune::Curve::tween(0.17, rune::Easing::cubic(0.16, 0.8, 0.25, 1.0));
 pub(crate) const TAB_OVERLAP: f32 = 18.0;
@@ -73,9 +104,7 @@ enum Popup {
 pub(crate) struct DockState {
     pub order: Vec<String>,
     pub layout: Layout,
-    /// Named layouts belong to the device's scoped navigation. Only the active layout is synced.
     pub(crate) layouts: BTreeMap<String, Value>,
-    /// Fingerprinting preferences runs on every UI tick. Do not rehash each saved layout.
     pub(crate) layouts_revision: u64,
     pub(crate) collapsed: bool,
     flyout: Option<String>,
@@ -86,34 +115,106 @@ pub(crate) struct DockState {
     usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
-    /// The panes that just made room for another one, while their bookmarks light up.
     gave_way: Option<(Vec<String>, std::time::Instant)>,
-    /// Widgets that have not been on screen since a Bot saved them, new or with changed code, or
-    /// since they came while the owner was busy with the dock.
-    /// Known limit: in memory only, so a restart forgets them.
     pub(crate) fresh: HashSet<String>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
-    /// The native window to expand on the next UI update when navigation has no Tx.
     expand_pending: Option<String>,
     placement_due: Option<std::time::Instant>,
-    calendar_due: Option<std::time::Instant>,
+    calendar_due: Option<std::time::SystemTime>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
     space: Cell<Space>,
     popup: Option<Popup>,
     input: TextEdit,
     pending_prompt: Option<String>,
-    /// True when `s.error` inside a widget popup came from a server/send failure (vs local validation).
     server_error: bool,
     pulling: Option<resize::Pull>,
     carry: Option<gesture::Carry>,
-    /// The bookmark a drag just let go of: its release lands on it, which is not a click.
     dropped: Option<String>,
     drag_rects: HashMap<String, [f32; 4]>,
+    caches: RefCell<DockCaches>,
+}
+
+#[derive(Clone)]
+pub(in crate::view) struct UsageSummary {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(in crate::view) min_ring: Option<crate::desktop::edge::Ring>,
+    pub(in crate::view) rows: Vec<(String, String, String)>,
+}
+
+#[derive(Clone)]
+struct CachedMeeting {
+    start: chrono::DateTime<chrono::Utc>,
+    end: Option<chrono::DateTime<chrono::Utc>>,
+    title: String,
+}
+
+#[derive(Default)]
+struct DockCaches {
+    rows: glance::RowCache,
+    github: HashMap<String, (u64, String, GithubAttention)>,
+    calendar: HashMap<String, (Option<u64>, Vec<CachedMeeting>)>,
+    calendar_wakes: bool,
+    measure: HashMap<(String, u32, u32, String), f32>,
+    usage: Option<(u64, UsageSummary)>,
+}
+
+pub(super) fn cache_put<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, cap: usize, k: K, v: V) {
+    if m.len() >= cap {
+        m.clear();
+    }
+    m.insert(k, v);
+}
+
+pub(in crate::view) fn cached_usage(
+    s: &State,
+    path: &str,
+    rev: Option<u64>,
+    computer: Option<&str>,
+    lang: &'static str,
+    build: impl FnOnce() -> UsageSummary,
+) -> UsageSummary {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, rev, computer, &s.usage_edge_hidden, lang).hash(&mut h);
+    let key = h.finish();
+    if let Some((saved, summary)) = &s.island_dock.caches.borrow().usage
+        && *saved == key
+    {
+        return summary.clone();
+    }
+    let summary = build();
+    s.island_dock.caches.borrow_mut().usage = Some((key, summary.clone()));
+    summary
+}
+
+pub(super) fn measure_width(s: &State, text: &str, style: rune::TextStyle) -> f32 {
+    let key = (
+        text.to_owned(),
+        style.size.to_bits(),
+        style.weight.to_bits(),
+        // The interface language picks the font.
+        s.language.clone(),
+    );
+    if let Some(&width) = s.island_dock.caches.borrow().measure.get(&key) {
+        return width;
+    }
+    let width = rune::text::measure(text, &[], style, None).0;
+    cache_put(
+        &mut s.island_dock.caches.borrow_mut().measure,
+        128,
+        key,
+        width,
+    );
+    width
 }
 
 impl DockState {
+    pub(super) fn bump_layouts(&mut self) {
+        self.layouts_revision = self.layouts_revision.wrapping_add(1);
+    }
+
     pub(crate) fn restore_order(&mut self, order: &Value) {
         self.order = order
             .as_list()
@@ -123,7 +224,6 @@ impl DockState {
             .take(160)
             .map(str::to_owned)
             .collect();
-        // Older saved strips predate Collaborations. Preserve all explicit positions.
         if !self.order.is_empty() && !self.order.iter().any(|id| id == COLLAB) {
             let next = self
                 .order
@@ -136,7 +236,7 @@ impl DockState {
 
     pub(crate) fn restore_layouts(&mut self, saved: &Value) {
         self.collapsed = false;
-        self.layouts_revision = self.layouts_revision.wrapping_add(1);
+        self.bump_layouts();
         self.layouts = saved
             .as_object()
             .into_iter()
@@ -171,7 +271,6 @@ struct Bookmark<'a> {
     name: String,
     emoji: &'a str,
     mail: bool,
-    /// The connector kind includes the scope, e.g. github and team-github.
     connector: Option<&'static str>,
     pinned: bool,
 }
@@ -182,7 +281,7 @@ pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     }
     s.islands
         .iter()
-        .find(|item| item["id"] == id)
+        .find(|i| i["id"] == id)
         .or_else(|| s.replies.pin(id))
 }
 
@@ -190,22 +289,19 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let id = item["id"].as_str()?;
     if id.is_empty()
         || matches!(id, BOT | COLLAB | SPACE | USAGE)
-        || !super::connector_widget::visible(s, item)
+        || !connector_widget::visible(s, item)
     {
         return None;
     }
-    let name = super::connector_widget::name(item)
-        .filter(|name| !name.trim().is_empty())
+    let name = connector_widget::name(item)
+        .filter(|n| !n.trim().is_empty())
         .or_else(|| dockable(item).then(|| tr("挂件")))?;
-    let mail = item["kind"] == "mail";
     Some(Bookmark {
         id,
         name,
-        // Empty: drawn as the kind's line icon, not a text glyph the system
-        // turns into a colour emoji.
         emoji: item["emoji"].as_str().unwrap_or(""),
-        mail,
-        connector: super::connector_widget::kind(item),
+        mail: item["kind"] == "mail",
+        connector: connector_widget::kind(item),
         pinned: item["pinned"] == true,
     })
 }
@@ -228,75 +324,138 @@ fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
     })
 }
 
-fn items(s: &State) -> Vec<Bookmark<'_>> {
+fn items_unsorted(s: &State, exclude_pinned: bool) -> Vec<Bookmark<'_>> {
     let mut rows: Vec<_> = [BOT, COLLAB, SPACE]
         .into_iter()
         .chain(
-            (!narrow(s) && visible_pane(s, USAGE) && !super::sidebar::on_bar(s, USAGE))
-                .then_some(USAGE),
+            (!narrow(s) && visible_pane(s, USAGE) && !sidebar::on_bar(s, USAGE)).then_some(USAGE),
         )
+        .filter(|id| !exclude_pinned || (!pinned_space(s, id) && !pinned_usage(s, id)))
         .filter_map(|id| pane_bookmark(s, id))
+        .chain(
+            s.islands
+                .iter()
+                .chain(&s.replies.pins)
+                .filter_map(|i| bookmark(s, i)),
+        )
         .collect();
-    rows.extend(
-        s.islands
-            .iter()
-            .chain(&s.replies.pins)
-            .filter_map(|item| bookmark(s, item)),
-    );
-    // One mailbox needs just a short label. Keep account identities when
-    // several mailboxes share the shelf, including the one in an open pane.
-    let mut mailboxes = rows.iter_mut().filter(|row| row.mail);
-    if let Some(single) = mailboxes.next()
-        && mailboxes.next().is_none()
-        && single.name.contains('@')
+    let mut mail = rows.iter_mut().filter(|r| r.mail);
+    if let Some(one) = mail.next()
+        && mail.next().is_none()
+        && one.name.contains('@')
     {
-        single.name = tr("邮件");
+        one.name = tr("邮件");
     }
+    rows
+}
+
+fn sort_by_order(s: &State, rows: &mut [Bookmark<'_>]) {
+    let rank: HashMap<&str, usize> = s
+        .island_dock
+        .order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
     rows.sort_by_key(|item| {
         (
             !item.pinned,
-            s.island_dock
-                .order
-                .iter()
-                .position(|id| id == item.id)
-                .unwrap_or(usize::MAX),
+            rank.get(item.id).copied().unwrap_or(usize::MAX),
         )
     });
+}
+
+#[cfg(test)]
+fn items(s: &State) -> Vec<Bookmark<'_>> {
+    let mut rows = items_unsorted(s, false);
+    sort_by_order(s, &mut rows);
     rows
+}
+
+struct RailSnapshot<'a> {
+    columns: Vec<Vec<&'a str>>,
+    groups: Vec<Vec<Bookmark<'a>>>,
+    group_by_id: HashMap<&'a str, (&'static str, usize)>,
+}
+
+impl<'a> RailSnapshot<'a> {
+    fn build(s: &'a State) -> Self {
+        let (columns, groups, stacks) = (
+            columns(s),
+            glance::sort_groups(s),
+            &s.island_dock.glance.saved.stacks,
+        );
+        let mut group_by_id = HashMap::new();
+        if !stacks.is_empty() {
+            for (idx, g) in groups.iter().enumerate() {
+                if g.len() > 1
+                    && let Some(k) = glance::family(s, &g[0]).filter(|k| stacks.contains(*k))
+                {
+                    for b in g {
+                        group_by_id.insert(b.id, (k, idx));
+                    }
+                }
+            }
+        }
+        Self {
+            columns,
+            groups,
+            group_by_id,
+        }
+    }
+
+    fn is_open(&self, id: &str) -> bool {
+        self.columns.iter().any(|c| c.contains(&id))
+    }
+    fn group(&self, id: &str) -> Option<&'static str> {
+        self.group_by_id.get(id).map(|&(k, _)| k)
+    }
+    fn members(&self, id: &str) -> &[Bookmark<'a>] {
+        self.group_by_id
+            .get(id)
+            .map_or(&[], |&(_, i)| self.groups[i].as_slice())
+    }
+
+    fn visible_leaders(&self, narrow: bool) -> Vec<&Bookmark<'a>> {
+        let hide_bot = narrow || self.is_open(BOT);
+        self.groups
+            .iter()
+            .filter_map(|g| g.first())
+            .filter(|b| !hide_bot || b.id != BOT)
+            .collect()
+    }
 }
 
 pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool) {
     let dock = &s.island_dock;
-    let preview = dock.pulling.as_ref().map(|pull| &pull.preview);
-    let preferred = preview
-        .and_then(|preview| preview.panel)
-        .unwrap_or(dock.panel);
-    let second = preview
-        .and_then(|preview| preview.second)
-        .or(dock.layout.second);
-    let mut space = Space::measured(width, height, top, narrow, preferred, second);
-    // Determine whether Bot has a bookmark using the compact layout first.
-    // A wider rail can hide a pane beside Company, never reveal one.
+    let pv = dock.pulling.as_ref().map(|p| &p.preview);
+    let mut space = Space::measured(
+        width,
+        height,
+        top,
+        narrow,
+        pv.and_then(|p| p.panel).unwrap_or(dock.panel),
+        pv.and_then(|p| p.second).or(dock.layout.second),
+    );
     dock.space.set(space);
-    if !narrow && !dock.collapsed && needs_marker_column(s) {
-        space.rail = RAIL;
-        dock.space.set(space);
-    }
-}
-
-fn needs_marker_column(s: &State) -> bool {
-    // A stack still shows its connector scope or the sum of its mail counts.
-    if s.islands.iter().chain(&s.replies.pins).any(|item| {
-        if item["kind"].is_null() {
-            return false;
+    if !narrow && !dock.collapsed {
+        let marker = !dock.fresh.is_empty()
+            || s.islands.iter().chain(&s.replies.pins).any(|i| {
+                !i["kind"].is_null()
+                    && connector_widget::visible(s, i)
+                    && i["id"].as_str().is_some_and(|id| {
+                        !id.is_empty()
+                            && !matches!(id, BOT | COLLAB | SPACE | USAGE)
+                            && (connector_widget::kind(i).is_some()
+                                || (i["kind"] == "mail" && mail_unread_count(s, id) > 0))
+                    })
+            })
+            || sidebar::rail_has_badge(s, !columns(s).iter().any(|c| c.contains(&BOT)));
+        if marker {
+            space.rail = RAIL;
+            dock.space.set(space);
         }
-        bookmark(s, item)
-            .is_some_and(|b| b.connector.is_some() || (b.mail && mail_unread_count(s, b.id) > 0))
-    }) {
-        return true;
     }
-    let show_bots = !columns(s).iter().any(|ids| ids.contains(&BOT));
-    !s.island_dock.fresh.is_empty() || super::sidebar::rail_has_badge(s, show_bots)
 }
 
 pub(super) fn rail_width(s: &State) -> f32 {
@@ -306,8 +465,7 @@ pub(super) fn rail_width(s: &State) -> f32 {
 fn visible_pane(s: &State, id: &str) -> bool {
     matches!(id, BOT | COLLAB | SPACE)
         || (id == USAGE && !cfg!(any(target_os = "android", target_os = "ios")))
-        || island(s, id)
-            .is_some_and(|item| dockable(item) && super::connector_widget::visible(s, item))
+        || island(s, id).is_some_and(|i| dockable(i) && connector_widget::visible(s, i))
 }
 
 fn columns(s: &State) -> Vec<Vec<&str>> {
@@ -315,15 +473,13 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     if (space.narrow && s.selected.is_some()) || (!space.narrow && s.island_dock.collapsed) {
         return Vec::new();
     }
-    let mut columns = s.island_dock.layout.shown(
+    let mut cols = s.island_dock.layout.shown(
         space,
-        // A card still being dragged out by its handle has no pane yet, even at a place
-        // another device left for it.
         |id| {
             s.island_dock.window(id).is_none()
                 && !(space.narrow && id == USAGE)
                 && visible_pane(s, id)
-                && s.replies.preview.as_ref().is_none_or(|pin| pin["id"] != id)
+                && s.replies.preview.as_ref().is_none_or(|p| p["id"] != id)
         },
         |id| {
             if !space.narrow
@@ -337,32 +493,29 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
             }
         },
     );
-    if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
-        columns.push(vec![BOT]);
+    if cols.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
+        cols.push(vec![BOT]);
     }
-    // A compact desktop keeps the bookmarks beside Company or Market,
-    // without changing which panes should return when the card closes.
     if !space.narrow && s.stage.open.is_some() && !s.popouts.has_stage() {
         let right = space.panel.right
-            + if columns.len() > 1 {
+            + if cols.len() > 1 {
                 PANEL_GAP + space.secondary
             } else {
                 0.
             };
-        let room = space.width - right - space.rail - PANEL_GAP - super::card_window::MARGIN;
-        if room < super::stage::DEFAULT_SIZE[0] {
-            columns.clear();
+        if space.width - right - space.rail - PANEL_GAP - super::card_window::MARGIN
+            < super::stage::DEFAULT_SIZE[0]
+        {
+            cols.clear();
         }
     }
-    columns
+    cols
 }
 
 pub fn narrow(s: &State) -> bool {
     s.island_dock.space.get().narrow
 }
 
-/// In a narrow workbench the Bot tab can point to a separate desktop window.
-/// A widget in the foreground still belongs to the Widgets tab.
 pub(super) fn on_bots_tab(s: &State) -> bool {
     columns(s)
         .into_iter()
@@ -371,7 +524,6 @@ pub(super) fn on_bots_tab(s: &State) -> bool {
         .is_none_or(|id| id == BOT)
 }
 
-/// The window's width as last measured.
 pub fn window_width(s: &State) -> f32 {
     s.popouts
         .width
@@ -380,8 +532,11 @@ pub fn window_width(s: &State) -> f32 {
 }
 
 pub(super) fn width(s: &State) -> f32 {
-    let space = s.island_dock.space.get();
-    match columns(s).len() {
+    width_for(s.island_dock.space.get(), &columns(s))
+}
+
+fn width_for(space: Space, cols: &[Vec<&str>]) -> f32 {
+    match cols.len() {
         0 => 0.0,
         1 => space.primary,
         _ => space.primary + PANEL_GAP + space.secondary,
@@ -392,28 +547,27 @@ pub(super) fn geometry(s: &State) -> PanelBox {
     geometry_for(s.island_dock.space.get(), &columns(s))
 }
 
-fn geometry_for(space: Space, columns: &[Vec<&str>]) -> PanelBox {
-    let mut box_ = space.panel;
-    if columns.iter().map(Vec::len).sum::<usize>() > 1 {
-        box_.bottom = PANEL_FLOOR;
+fn geometry_for(space: Space, cols: &[Vec<&str>]) -> PanelBox {
+    let mut b = space.panel;
+    if cols.iter().map(Vec::len).sum::<usize>() > 1 {
+        b.bottom = PANEL_FLOOR;
     }
-    box_
+    b
 }
 
 pub(super) fn grips(s: &State, k: &Kit) -> Vec<El> {
-    let columns = columns(s);
+    let (cols, space) = (columns(s), s.island_dock.space.get());
     let typing = super::conversation::typing(s, super::quota::PHONE);
-    let grips = resize::grips(
+    resize::grips(
         s,
         k,
-        s.island_dock.space.get(),
-        geometry_for(s.island_dock.space.get(), &columns),
-        &positioned(s, &columns),
-    );
-    grips
-        .into_iter()
-        .map(|grip| grip.preserve_focus_on_press(typing))
-        .collect()
+        space,
+        geometry_for(space, &cols),
+        &positioned(s, &cols),
+    )
+    .into_iter()
+    .map(|g| g.preserve_focus_on_press(typing))
+    .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -428,14 +582,12 @@ impl Pane<'_> {
     }
 }
 
-fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
-    let dock = &s.island_dock;
-    let space = dock.space.get();
-    let box_ = geometry_for(space, columns);
-    let joined = columns.iter().map(Vec::len).sum::<usize>() > 1;
-    let preview = dock.pulling.as_ref().map(|pull| &pull.preview.heights);
-    columns
-        .iter()
+fn positioned<'a>(s: &State, cols: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
+    let (dock, space) = (&s.island_dock, s.island_dock.space.get());
+    let box_ = geometry_for(space, cols);
+    let joined = cols.iter().map(Vec::len).sum::<usize>() > 1;
+    let pv = dock.pulling.as_ref().map(|p| &p.preview.heights);
+    cols.iter()
         .enumerate()
         .map(|(lane, ids)| {
             let left = if lane == 0 {
@@ -450,30 +602,24 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
             };
             let mut top = box_.top;
             let heights = layout::row_heights(ids, space.height - top - box_.bottom, |id| {
-                if !joined {
-                    return None;
-                }
-                preview
-                    .and_then(|sizes| {
-                        sizes
-                            .iter()
-                            .find_map(|(key, height)| (key == id).then_some(*height))
-                    })
-                    .or_else(|| dock.layout.heights.get(id).copied())
+                joined.then(|| {
+                    pv.and_then(|v| v.iter().find_map(|(k, h)| (k == id).then_some(*h)))
+                        .or_else(|| dock.layout.heights.get(id).copied())
+                })?
             });
             ids.iter()
                 .zip(heights)
-                .map(|(id, height)| {
+                .map(|(id, h)| {
                     let pane = Pane {
                         id,
                         box_: PanelBox {
                             left,
                             right,
                             top,
-                            bottom: space.height - top - height,
+                            bottom: space.height - top - h,
                         },
                     };
-                    top += height + PANEL_GAP;
+                    top += h + PANEL_GAP;
                     pane
                 })
                 .collect()
@@ -482,22 +628,20 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
 }
 
 fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
-    if id == USAGE {
-        super::panels::usage::widget(s, k, size)
-    } else if id == COLLAB {
-        super::sidebar::rooms(s, k, narrow(s) && !detached(s, id), size[0])
-    } else if id == SPACE {
-        super::space::pane(s, k)
-    } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
-        super::mail::widget(s, k, id, size)
-    } else {
-        super::content::widget(s, k, id, size)
+    match id {
+        USAGE => panels::usage::widget(s, k, size),
+        COLLAB => sidebar::rooms(s, k, narrow(s) && !detached(s, id), size[0]),
+        SPACE => super::space::pane(s, k),
+        _ if island(s, id).is_some_and(|i| i["kind"] == "mail") => {
+            super::mail::widget(s, k, id, size)
+        }
+        _ => super::content::widget(s, k, id, size),
     }
 }
 
 pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> Option<El> {
-    let columns = columns(s);
-    if columns.is_empty() {
+    let snap = RailSnapshot::build(s);
+    if snap.columns.is_empty() {
         return (narrow && s.selected.is_none() && detached(s, BOT)).then(|| {
             col().h_full().center().child(button(
                 "sidebar-restore",
@@ -508,11 +652,10 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
         });
     }
     let space = s.island_dock.space.get();
-    // A tablet or an unfolded phone wide enough for the dock moves and sizes panes as a computer does.
-    let sizes = (!narrow).then(|| positioned(s, &columns));
+    let sizes = (!narrow).then(|| positioned(s, &snap.columns));
     let mut dock = row().key("island-dock").gap(PANEL_GAP).h_full().min_h(0.0);
-    for (index, column) in columns.into_iter().enumerate() {
-        let pane_width = if narrow {
+    for (index, column) in snap.columns.iter().enumerate() {
+        let w = if narrow {
             phone_size[0]
         } else if index == 0 {
             space.primary
@@ -522,39 +665,28 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
         let mut lane = col()
             .key(format!("island-column-{index}"))
             .transition(Transition::none())
-            .w(pane_width)
+            .w(w)
             .h_full()
             .min_h(0.0)
             .gap(PANEL_GAP);
         if narrow {
-            // Reserve the bookmark row before moving the pane. Its title must
-            // never pass under the incoming bookmarks.
             lane = lane.frame_motion(rune::Spring::NONE);
         }
-        for (at, id) in column.into_iter().enumerate() {
-            // A separate optical surface for each pane, including while two lanes are visible.
+        for (at, &id) in column.iter().enumerate() {
             let glass = 64 + (32 * index + at) as u32;
-            let pane_height = sizes.as_ref().map(|sizes| sizes[index][at].height(space));
+            let h = sizes.as_ref().map(|v| v[index][at].height(space));
             let pane = if id == BOT {
-                super::sidebar(s, k, narrow, pane_width)
+                super::sidebar(s, k, narrow, w)
             } else {
-                let content =
-                    widget_pane(s, k, id, [pane_width, pane_height.unwrap_or(space.height)]);
+                let content = widget_pane(s, k, id, [w, h.unwrap_or(space.height)]);
                 if glance::expanding(s, id) {
-                    let face = crate::theme::surface(col(), s, k, glass)
+                    let face = theme::surface(col(), s, k, glass)
                         .w_full()
                         .h_full()
                         .min_h(0.0);
-                    glance::flight(
-                        s,
-                        id,
-                        face,
-                        content,
-                        pane_height.unwrap_or(phone_size[1]),
-                        false,
-                    )
+                    glance::flight(s, id, face, content, h.unwrap_or(phone_size[1]), false)
                 } else {
-                    crate::theme::surface(content, s, k, glass)
+                    theme::surface(content, s, k, glass)
                 }
             };
             let target = id.to_owned();
@@ -567,32 +699,30 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                         focus_left(s, &target, tx);
                     }
                 });
-            let cell = if let Some(height) = pane_height {
-                cell.h(height).child(pane)
-            } else {
-                // The outer pane slides. Its text arrives fully painted on the first frame.
-                cell.grow(1.0).child(pane.instant_entrances()).transition(
+            let cell = match h {
+                Some(h) => cell.h(h).child(pane),
+                None => cell.grow(1.0).child(pane.instant_entrances()).transition(
                     super::motion::page_enter(if id == BOT { -12.0 } else { 12.0 }, 0.0),
-                )
+                ),
             };
             let cell = if glance::expanding(s, id) {
                 cell.transition(Transition::none())
             } else {
                 cell
             };
-            let cell = cell.children(return_origin(s, id, false));
-            lane = lane.child(gesture::lift(s, id, false, cell));
+            lane = lane.child(gesture::lift(
+                s,
+                id,
+                false,
+                cell.children(return_origin(s, id, false, Some(&snap))),
+            ));
         }
         dock = dock.child(lane);
     }
     Some(dock)
 }
 
-/// A pane that leaves the window with the focus inside hands it to its bookmark. `focus_return`
-/// would also take it from a pane that only moves to the other column.
 fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
-    // A field that the same change gave the keyboard to keeps it. A message box that has just
-    // come into the window does not count as one yet.
     if tx.text_focused()
         || tx.focus_within("composer-input")
         || columns(s).into_iter().flatten().any(|v| v == id)
@@ -600,14 +730,10 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
         return;
     }
     let chat = narrow(s) && s.selected.is_some();
-    if !tx.focus_visible() || chat && id == BOT {
-        // Nobody saw it, or a chat took the place of the list. Left on a neighbour, it would
-        // turn the next space into a press.
+    if !tx.focus_visible() || (chat && id == BOT) {
         tx.blur();
         return;
     }
-    // A narrow chat shows the bookmarks only with a preview, the page of the Bots never. A
-    // deleted widget takes its own along.
     let bare = if chat {
         !glance::shown(s)
     } else if narrow(s) {
@@ -615,15 +741,16 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
     } else {
         s.island_dock.collapsed || !visible_pane(s, id)
     };
-    let key = if bare {
-        glance::way_in(s).to_owned()
-    } else {
-        glance::bookmark_key(s, id)
-    };
-    tx.focus(key, true);
+    tx.focus(
+        if bare {
+            glance::way_in(s).to_owned()
+        } else {
+            glance::bookmark_key(s, id)
+        },
+        true,
+    );
 }
 
-// A letter opened from the shelf can outlive its transient preview.
 pub(super) fn mail_visible(s: &State, id: &str) -> bool {
     is_shown(s, id)
         || s.panel.as_deref() == Some(super::mail::CARD)
@@ -643,16 +770,14 @@ pub(crate) fn requests(s: &State) -> Vec<(String, Request)> {
         .filter(|id| mail_visible(s, id))
         .into_iter()
         .filter_map(|id| {
-            let item = island(s, id)?;
-            (item["kind"] == "mail")
+            (island(s, id)?["kind"] == "mail")
                 .then(|| super::mail::html_request(s, id))
                 .flatten()
-                .map(|request| (id.to_owned(), request))
+                .map(|r| (id.into(), r))
         })
         .collect()
 }
 
-/// Headless scenes open a widget the way its bookmark does.
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) fn fixture_show(s: &mut State, id: &str) {
     show(s, id);
@@ -660,7 +785,7 @@ pub(crate) fn fixture_show(s: &mut State, id: &str) {
 
 pub(super) fn show_space(s: &mut State) {
     show(s, SPACE);
-    if s.island_dock.space.get().narrow {
+    if narrow(s) {
         super::stage::close(s);
         s.deselect_bot();
     }
@@ -670,7 +795,6 @@ pub(super) fn detached(s: &State, id: &str) -> bool {
     s.island_dock.window(id).is_some() && windows::allowed(s, id)
 }
 
-/// Only an explicit trip to chat or a different workbench raises the main window.
 pub(super) fn show_workbench(s: &State, id: &str) {
     if !s.fixture && detached(s, id) {
         crate::desktop::return_to_window();
@@ -686,8 +810,8 @@ pub(super) fn showing_body(s: &State, id: &str, main_visible: bool) -> bool {
 }
 
 pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
-    s.island_dock.window(id).map_or(main_visible, |window| {
-        !window.is_closed() && window.is_minimized() != Some(true)
+    s.island_dock.window(id).map_or(main_visible, |w| {
+        !w.is_closed() && w.is_minimized() != Some(true)
     })
 }
 
@@ -697,14 +821,7 @@ pub(crate) fn usage_widget_shown(s: &State) -> bool {
 
 pub(crate) fn usage_present(s: &State) -> bool {
     detached(s, USAGE)
-        || ((s.fixture || crate::desktop::shown())
-            && s.island_dock
-                .layout
-                .columns
-                .iter()
-                .flatten()
-                .any(|id| id == USAGE)
-            && is_shown(s, USAGE))
+        || ((s.fixture || crate::desktop::shown()) && columns(s).iter().any(|c| c.contains(&USAGE)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -717,7 +834,7 @@ pub(crate) fn release_usage_edge(s: &mut State, screen: (i32, i32), scale: f32, 
     if crate::desktop::shown()
         && windows::dock_requested(s, false, point, crate::desktop::main_placement)
     {
-        if super::sidebar::on_bar(s, USAGE) {
+        if sidebar::on_bar(s, USAGE) {
             s.island_dock.layout.remove(USAGE);
         } else {
             show(s, USAGE);
@@ -742,15 +859,13 @@ fn park_usage_edge(s: &mut State, point: (f32, f32), tx: &mut rune::Tx) -> bool 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         use crate::desktop::edge;
+        let has_rings = |b: &Value| !edge::visible_rings(b, &s.usage_edge_hidden).is_empty();
         let board = s
             .panel_cache
             .get(&s.edge_limits())
-            .filter(|board| !edge::visible_rings(board, &s.usage_edge_hidden).is_empty())
+            .filter(|b| has_rings(b))
             .or_else(|| s.panel_cache.get(crate::model::USAGE_LIMITS));
-        if edge::near_right(point)
-            && board
-                .is_some_and(|board| !edge::visible_rings(board, &s.usage_edge_hidden).is_empty())
-        {
+        if edge::near_right(point) && board.is_some_and(has_rings) {
             set_usage_edge(s, true);
             edge::set_at(point.1);
             tx.animated();
@@ -763,20 +878,17 @@ fn park_usage_edge(s: &mut State, point: (f32, f32), tx: &mut rune::Tx) -> bool 
 }
 
 pub(crate) fn is_shown(s: &State, id: &str) -> bool {
-    detached(s, id) || columns(s).iter().any(|column| column.contains(&id))
+    detached(s, id) || columns(s).iter().any(|c| c.contains(&id))
 }
 
-/// Opens the new-widget prompt dialog (first-party widgets remain available at custom-widget limit).
 pub(super) fn open_new_widget(s: &mut State) {
     close_popup(s);
     s.error = None;
     s.island_dock.input = TextEdit::new("");
-    // A touch keyboard would cover the choices before the reader asks to type.
     s.island_dock.input.focused = !narrow(s);
     s.island_dock.popup = Some(Popup::Add);
-    // An admin may add the team Bots' connectors' widgets too: which are signed in.
     if s.hooks.session().is_team_admin(s) {
-        s.dispatch(Action::ReadPanel(super::panels::connections::TEAM.into()));
+        s.dispatch(Action::ReadPanel(panels::connections::TEAM.into()));
     }
 }
 
@@ -786,7 +898,7 @@ pub(super) fn minimize(s: &mut State, id: &str) {
         s.collaboration_filter = None;
     } else if id == SPACE {
         s.space.exit_selection();
-    } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
+    } else if island(s, id).is_some_and(|i| i["kind"] == "mail") {
         s.mail.activate(Some(id.to_owned()));
         s.mail.settings_page = false;
         s.mail.hide();
@@ -795,31 +907,24 @@ pub(super) fn minimize(s: &mut State, id: &str) {
     if !space.narrow {
         s.island_dock.layout.remove(id);
     } else if is_shown(s, id) {
-        // Only this window turns away. Another device may have the pane open.
         s.island_dock.layout.show(BOT, space);
     }
     s.island_dock.feedback.remove(id);
-    // Put away by hand, a pane that has just made room does not light up either.
     s.island_dock.gave_way = None;
     glance::fold(s, id);
 }
 
-/// Whether a menu or a dialog of the rail is open. A page that a reply opens can take the menu's
-/// place, and `popup` then keeps what the menu was about.
 fn popup_open(s: &State) -> bool {
-    super::popout::menu_open(s, MENU) || dialog_size(s).is_some()
+    popout::menu_open(s, MENU) || dialog_size(s).is_some()
 }
 
 pub(crate) fn covers_content(s: &State) -> bool {
     popup_open(s)
         || s.island_dock.pulling.is_some()
         || s.island_dock.carry.is_some()
-        // The sheet asking about a link stands over the whole window.
         || super::content::pending_link(s).is_some()
-        // So does a right-click menu over a card.
         || s.context_menu.is_some()
         || super::context_menu::is_standard_open(s)
-        // And the centered release-notes popup card + scrim.
         || super::update::news_visible(s)
 }
 
@@ -830,8 +935,7 @@ fn drag_header(s: &State, header: El, id: &str) -> El {
         return windows::drag_header(header, id);
     }
     let header = if !narrow(s) && windows::allowed(s, id) {
-        let target = id.to_owned();
-        let session = s.backend_session;
+        let (target, session) = (id.to_owned(), s.backend_session);
         header.on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
             if session == s.backend_session {
                 windows::open(s, &target, tx);
@@ -844,9 +948,8 @@ fn drag_header(s: &State, header: El, id: &str) -> El {
 }
 
 pub(super) fn drop_indicator(s: &State, k: &Kit) -> Option<El> {
-    // Every mark of a drag is a line in the accent.
     let mut k = k.clone();
-    k.c.bg_accent = crate::theme::accent_line(&k, k.c.bg_accent);
+    k.c.bg_accent = theme::accent_line(&k, k.c.bg_accent);
     gesture::indicator(s, &k)
 }
 
@@ -854,10 +957,9 @@ fn dockable(item: &Value) -> bool {
     item["kind"] == "mail"
         || item["kind"] == "reply"
         || super::widget::is_widget(item)
-        || super::connector_widget::kind(item).is_some()
+        || connector_widget::kind(item).is_some()
 }
 
-/// Every pane on screen, in dock order.
 pub(super) fn shown_ids(s: &State) -> Vec<String> {
     columns(s)
         .into_iter()
@@ -873,34 +975,24 @@ pub(super) fn shown_ids(s: &State) -> Vec<String> {
         .collect()
 }
 
-/// The chat beside the dock (in layout points), where a carried card or pane goes in as a
-/// quote.
 fn chat_target(s: &State, point: [f32; 2], right: f32) -> Option<[f32; 4]> {
-    let space = s.island_dock.space.get();
+    let sp = s.island_dock.space.get();
     let rect = [
         right + PANEL_GAP,
         10.0,
-        space.width - right - PANEL_GAP - 10.0,
-        space.height - 20.0,
+        sp.width - right - PANEL_GAP - 10.0,
+        sp.height - 20.0,
     ];
     (gesture::contains(rect, point) && !super::stage::covers(s, point)).then_some(rect)
 }
 
-/// Whether a window point (in layout points) is over that chat, and not over the Company card
-/// floating on it.
 pub fn over_chat(s: &State, point: [f32; 2]) -> bool {
     chat_target(s, point, s.island_dock.space.get().panel.left + width(s)).is_some()
 }
 
-/// The compact workbench has room for either a pane or chat, never both.
 pub(super) fn phone_drop_rect(s: &State) -> [f32; 4] {
-    let space = s.island_dock.space.get();
-    [
-        10.0,
-        space.height - 64.0,
-        (space.width - 20.0).max(0.0),
-        56.0,
-    ]
+    let sp = s.island_dock.space.get();
+    [10.0, sp.height - 64.0, (sp.width - 20.0).max(0.0), 56.0]
 }
 
 pub(super) fn over_drop_target(s: &State, point: [f32; 2]) -> bool {
@@ -911,58 +1003,44 @@ pub(super) fn over_drop_target(s: &State, point: [f32; 2]) -> bool {
     }
 }
 
-/// A file can land only on an actual, unobscured mailbox in this workbench.
 pub(super) fn mail_at(s: &State, point: [f32; 2]) -> Option<&str> {
     if s.panel.is_some() || narrow(s) || covers_content(s) || super::stage::covers(s, point) {
         return None;
     }
-    let space = s.island_dock.space.get();
+    let sp = s.island_dock.space.get();
     positioned(s, &columns(s))
         .into_iter()
         .flatten()
-        .find_map(|pane| {
-            let rect = [
-                pane.box_.left,
-                pane.box_.top,
-                pane.box_.width(),
-                pane.height(space),
-            ];
-            (gesture::contains(rect, point)
-                && island(s, pane.id).is_some_and(|item| item["kind"] == "mail"))
-            .then_some(pane.id)
+        .find_map(|p| {
+            let r = [p.box_.left, p.box_.top, p.box_.width(), p.height(sp)];
+            (gesture::contains(r, point) && island(s, p.id).is_some_and(|i| i["kind"] == "mail"))
+                .then_some(p.id)
         })
 }
 
 pub(crate) fn clip_content(s: &State, id: &str, rect: [f32; 4]) -> [f32; 4] {
-    let columns = columns(s);
-    let lanes = positioned(s, &columns);
-    let Some(pane) = lanes.iter().flatten().find(|pane| pane.id == id) else {
+    let lanes = positioned(s, &columns(s));
+    let Some(p) = lanes.iter().flatten().find(|p| p.id == id) else {
         return [0.0; 4];
     };
-    let zoom = crate::theme::zoom(s);
-    let left = rect[0].max(pane.box_.left * zoom);
-    let top = rect[1].max(pane.box_.top * zoom);
-    let right = (rect[0] + rect[2]).min(pane.box_.right * zoom);
-    let bottom =
-        (rect[1] + rect[3]).min((s.island_dock.space.get().height - pane.box_.bottom) * zoom);
-    [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
+    let z = theme::zoom(s);
+    let (l, t) = (rect[0].max(p.box_.left * z), rect[1].max(p.box_.top * z));
+    let r = (rect[0] + rect[2]).min(p.box_.right * z);
+    let b = (rect[1] + rect[3]).min((s.island_dock.space.get().height - p.box_.bottom) * z);
+    [l, t, (r - l).max(0.0), (b - t).max(0.0)]
 }
 
-/// Preserve hidden slots until this device actually rearranges panes. A desktop
-/// window or a reply only known to another device must not evict a visible pane.
 fn free_hidden_slots(s: &mut State) {
-    let pins = &s.replies.pins;
-    let dock = &mut s.island_dock;
+    let (pins, dock) = (&s.replies.pins, &mut s.island_dock);
     dock.layout.retain(|id| {
         !dock.windows.contains_key(id)
-            && (!id.starts_with("reply-") || pins.iter().any(|pin| pin["id"] == id))
+            && (!id.starts_with("reply-") || pins.iter().any(|p| p["id"] == id))
     });
 }
 
 fn reveal(s: &mut State, id: &str) {
     let space = s.island_dock.space.get();
     if space.narrow {
-        // Turning a page leaves the wide window alone: what it hides, and which pane is on top.
         s.island_dock.layout.show(id, space);
         return;
     }
@@ -973,26 +1051,27 @@ fn reveal(s: &mut State, id: &str) {
     let present = dock.layout.columns.iter().flatten().any(|open| open == id);
     if space.beside == 0 && dock.glance.saved.front.as_deref() != Some(id) {
         dock.glance.saved.front = Some(id.into());
-        dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+        dock.bump_layouts();
     }
     let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
-    // Where panes hide one another, the one drawn is the one with the most visits.
-    let covered = hidden && (present || space.beside == 0);
-    *visits = if covered { highest } else { *visits }.saturating_add(1);
+    *visits = if hidden && (present || space.beside == 0) {
+        highest
+    } else {
+        *visits
+    }
+    .saturating_add(1);
     if !present {
         free_hidden_slots(s);
     }
     s.island_dock.layout.show(id, space);
-    // Opening a second pane can consume the room an inline card had beside the first.
     if s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
         super::stage::close(s);
     }
     let shown = shown_ids(s);
     gone.retain(|open| !shown.contains(open));
     if !gone.is_empty() {
-        let until = std::time::Instant::now() + Duration::from_secs(2);
-        s.island_dock.gave_way = Some((gone, until));
+        s.island_dock.gave_way = Some((gone, std::time::Instant::now() + Duration::from_secs(2)));
     }
 }
 
@@ -1001,7 +1080,7 @@ pub(crate) fn open_mail(s: &mut State, id: &str) {
 }
 
 fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_operations::Filter)>) {
-    if !island(s, id).is_some_and(|item| item["kind"] == "mail") {
+    if !island(s, id).is_some_and(|i| i["kind"] == "mail") {
         return;
     }
     close_popup(s);
@@ -1019,71 +1098,69 @@ fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_oper
         return;
     }
     reveal(s, id);
-    if s.island_dock.space.get().narrow {
+    if narrow(s) {
         s.deselect_bot();
     }
 }
 
-/// The phone's Bot tab.
 pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the collaborations while they have news, else the owner's first widget,
-/// else the collaborations again. While there are none of either, it offers a new widget.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
     }
-    if !detached(s, COLLAB) && super::sidebar::collaboration_has_news(s) {
+    if !detached(s, COLLAB) && sidebar::collaboration_has_news(s) {
         show(s, COLLAB);
         if !on_bots_tab(s) {
             return;
         }
     }
-    let widgets = items(s)
+    let mut rows = items_unsorted(s, false);
+    sort_by_order(s, &mut rows);
+    let ids: Vec<_> = rows
         .into_iter()
-        .map(|item| item.id.to_owned())
+        .map(|i| i.id.to_owned())
         .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) && !detached(s, id))
-        .collect::<Vec<_>>();
-    for id in widgets {
+        .collect();
+    for id in ids {
         show(s, &id);
         if is_shown(s, &id) {
             return;
         }
     }
     show(s, COLLAB);
-    if !s.bots.iter().any(super::sidebar::listed_room) {
+    if !s.bots.iter().any(sidebar::listed_room) {
         open_new_widget(s);
     }
 }
 
 fn focus_detached(s: &mut State, id: &str) -> bool {
-    if let Some(window) = s
+    let Some(w) = s
         .island_dock
         .window(id)
         .filter(|w| !w.is_closed() && windows::allowed(s, id))
-    {
-        if s.island_dock.windows[id].compact() {
-            s.island_dock.expand_pending = Some(window.key().to_owned());
-        } else {
-            window.focus();
-        }
-        return true;
+    else {
+        return false;
+    };
+    if s.island_dock.windows[id].compact() {
+        s.island_dock.expand_pending = Some(w.key().to_owned());
+    } else {
+        w.focus();
     }
-    false
+    true
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
     if id == USAGE {
         if (narrow(s) || !visible_pane(s, id)) && !detached(s, id) {
-            s.open_usage();
-            return;
+            return s.open_usage();
         }
         if s.panel.as_deref() == Some("usage") {
             s.panel = None;
         }
-        super::panels::usage::open_widget(s);
+        panels::usage::open_widget(s);
     }
     s.island_dock.flyout = None;
     close_popup(s);
@@ -1097,33 +1174,29 @@ pub(crate) fn show(s: &mut State, id: &str) {
         if id == COLLAB && narrow(s) && s.selected.is_some() {
             s.deselect_bot();
         }
-        reveal(s, id);
-        return;
+        return reveal(s, id);
     }
-    let Some(item) = island(s, id).filter(|item| super::connector_widget::visible(s, item)) else {
+    let Some(item) = island(s, id).filter(|i| connector_widget::visible(s, i)) else {
         return;
     };
     if item["kind"] == "mail" {
         open_mail(s, id);
-    } else if super::connector_widget::kind(item).is_some() {
+    } else if connector_widget::kind(item).is_some()
+        || item["kind"] == "reply"
+        || super::widget::is_widget(item)
+    {
+        let is_conn = connector_widget::kind(item).is_some();
         reveal(s, id);
         if narrow(s) && s.selected.is_some() {
             s.deselect_bot();
         }
-        super::connector_widget::read(s);
-    } else if item["kind"] == "reply" || super::widget::is_widget(item) {
-        reveal(s, id);
-        // A phone shows the conversation instead of the dock. Only an explicit open
-        // leaves the chat here (open_saved never opens a new widget on a phone).
-        if narrow(s) && s.selected.is_some() {
-            s.deselect_bot();
+        if is_conn {
+            connector_widget::read(s);
         }
     }
 }
 
 pub(crate) fn sync(s: &mut State) {
-    // The arrangement belongs to all of the owner's devices. A narrow window turns pages of
-    // its own, so it never tidies what a computer has open.
     let narrow = narrow(s);
     if s.bots_loaded && !s.snapshot_preview && s.ready {
         for id in s.replies.retain_access(&s.bots) {
@@ -1132,43 +1205,37 @@ pub(crate) fn sync(s: &mut State) {
             }
         }
     }
-    // What a button said belongs to its pin and goes with it.
     if let Some((id, _)) = &s.replies.failed
-        && !s.replies.pins.iter().any(|pin| pin["id"] == id.as_str())
+        && !s.replies.pins.iter().any(|p| p["id"] == id.as_str())
     {
         s.replies.failed = None;
     }
     windows::sync(s);
     let islands = || s.islands.iter().chain(&s.replies.pins);
-    // The layout is shared by the account's devices and a pinned reply is kept by one of
-    // them. Its place stays for that device; here it is simply not drawn.
-    // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
     if !narrow {
         s.island_dock.layout.retain(|id| {
             matches!(id, BOT | COLLAB | SPACE | USAGE)
-                || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
-                || islands().any(|item| item["id"] == id && dockable(item))
+                || (id.starts_with("reply-") && !islands().any(|i| i["id"] == id))
+                || islands().any(|i| i["id"] == id && dockable(i))
         });
     }
-    let exists = |id: &str| {
-        matches!(id, BOT | COLLAB | SPACE | USAGE) || islands().any(|item| item["id"] == id)
-    };
+    let exists =
+        |id: &str| matches!(id, BOT | COLLAB | SPACE | USAGE) || islands().any(|i| i["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.fresh.retain(|id| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
-        (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && glance::saved_name(s, id).is_none() && island(s, id).is_none_or(super::connector_widget::read_only)))
+        (!exists(id) && glance::link(s, id).is_none())
+        || (*menu != Menu::Actions && glance::saved_name(s, id).is_none() && island(s, id).is_none_or(connector_widget::read_only)))
     {
         close_popup(s);
     }
-    // A connector's widget opens once the list has it, as a new mailbox does. While the owner is
-    // busy with the dock it stays a bookmark: opening it would close a dialog with its words.
     if let Some(kind) = s.connector_widgets.adding.clone()
         && let Some(id) = s
             .islands
             .iter()
-            .find(|item| item["kind"] == kind.as_str())
-            .and_then(|item| item["id"].as_str())
+            .find(|i| i["kind"] == kind.as_str())
+            .and_then(|i| i["id"].as_str())
             .map(str::to_owned)
     {
         s.connector_widgets.adding = None;
@@ -1178,7 +1245,7 @@ pub(crate) fn sync(s: &mut State) {
             show(s, &id);
         }
     }
-    super::connector_widget::read(s);
+    connector_widget::read(s);
     if s.ready && s.mail.session.is_some() && s.panel.as_deref() != Some("mail") {
         let mut shown = shown_ids(s);
         if !crate::desktop::shown() {
@@ -1195,24 +1262,19 @@ pub(crate) fn sync(s: &mut State) {
                 s.mail.refresh_changed(id);
             }
         }
-        let missing = shown
-            .iter()
-            .map(String::as_str)
-            .filter(|id| island(s, id).is_some_and(|item| item["kind"] == "mail"))
-            .filter(|id| {
-                s.mail
-                    .boxes
-                    .get(*id)
-                    .is_none_or(|b| b.status.is_none() || b.needs_refresh)
-            })
-            .filter(|id| {
-                !s.mail.busy_for(id) && s.mail.ui_for(id).is_none_or(|ui| ui.error.is_none())
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for id in missing
+        for id in shown
             .into_iter()
+            .filter(|id| {
+                island(s, id).is_some_and(|i| i["kind"] == "mail")
+                    && s.mail
+                        .boxes
+                        .get(id)
+                        .is_none_or(|b| b.status.is_none() || b.needs_refresh)
+                    && !s.mail.busy_for(id)
+                    && s.mail.ui_for(id).is_none_or(|ui| ui.error.is_none())
+            })
             .take(8usize.saturating_sub(s.mail.actions.len()))
+            .collect::<Vec<_>>()
         {
             s.mail.ui_mut(&id).settings_page = false;
             s.mail.open_for(&id);
@@ -1220,37 +1282,35 @@ pub(crate) fn sync(s: &mut State) {
     }
 }
 
-/// The widgets Bots saved since the last list, new or changed.
 pub(crate) fn saved(before: &[Value], after: &[Value]) -> Vec<String> {
-    let saved = after.iter().filter(|item| {
-        super::widget::is_widget(item)
-            && !before
-                .iter()
-                .any(|old| old["id"] == item["id"] && old["version"] == item["version"])
-    });
-    saved
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+    after
+        .iter()
+        .filter(|i| {
+            super::widget::is_widget(i)
+                && !before
+                    .iter()
+                    .any(|o| o["id"] == i["id"] && o["version"] == i["version"])
+        })
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
         .collect()
 }
 
-/// Opens what the Bot of the open chat just saved beside that chat and the first pane. Where it
-/// would have to cover one of them, or while the owner is busy with the dock, it stays a bookmark.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
-    let bot = island(s, id).and_then(|item| item["bot_id"].as_str());
+    let bot = island(s, id).and_then(|i| i["bot_id"].as_str());
     if bot.is_none() || bot != s.selected.as_deref() {
         return;
     }
-    let space = s.island_dock.space.get();
-    let room = space.beside > 0
+    let sp = s.island_dock.space.get();
+    let room = sp.beside > 0
         && (!s.chat_side
             || super::chat_side::fits_beside_chat(
-                space.width,
-                space.panel.right + PANEL_GAP + space.secondary,
+                sp.width,
+                sp.panel.right + PANEL_GAP + sp.secondary,
                 super::chat_side::width(s),
             ));
     if room
         && !s.island_dock.collapsed
-        && !super::popout::covers_main(s)
+        && !popout::covers_main(s)
         && !covers_content(s)
         && !is_shown(s, id)
     {
@@ -1258,18 +1318,16 @@ pub(crate) fn open_saved(s: &mut State, id: &str) {
     }
 }
 
-/// What Bots just saved and is still not on screen gets a mark on its bookmark.
 pub(crate) fn mark_saved(s: &mut State, saved: Vec<String>) {
     s.island_dock.fresh.extend(saved);
     forget_seen(s);
 }
 
-/// A widget on screen is not new any more, whichever way it got there.
 fn forget_seen(s: &mut State) -> bool {
     let mut fresh = std::mem::take(&mut s.island_dock.fresh);
-    let marked = fresh.len();
+    let n = fresh.len();
     fresh.retain(|id| !is_shown(s, id) || !showing_body(s, id, true));
-    let changed = fresh.len() < marked;
+    let changed = fresh.len() < n;
     s.island_dock.fresh = fresh;
     changed
 }
@@ -1283,21 +1341,19 @@ pub(crate) fn reset(s: &mut State) {
         s.island_dock.usage_wheel = 0.;
     }
     s.island_dock.close_windows();
-    s.island_dock.pulling = None;
-    s.island_dock.carry = None;
-    s.island_dock.flyout = None;
-    s.island_dock.feedback.clear();
-    s.island_dock.layouts.clear();
-    s.island_dock.glance = Default::default();
-    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
-    s.island_dock.collapsed = false;
+    let d = &mut s.island_dock;
+    (d.pulling, d.carry, d.flyout, d.collapsed) = (None, None, None, false);
+    d.feedback.clear();
+    d.layouts.clear();
+    d.glance = Default::default();
+    *d.caches.borrow_mut() = Default::default();
+    d.bump_layouts();
 }
 
 fn manage(s: &mut State, id: &str) {
     if island(s, id).is_some()
         || glance::link(s, id).is_some()
-        || id == USAGE
-        || id == COLLAB
+        || matches!(id, USAGE | COLLAB)
         || (!narrow(s) && matches!(id, SPACE | BOT))
         || (id == SPACE && glance::has_folders(s))
     {
@@ -1312,10 +1368,8 @@ fn manage(s: &mut State, id: &str) {
     }
 }
 
-/// The panel a bookmark's Menu opens under; `bookmark_menu` draws it.
 pub(crate) const MENU: &str = "island-menu";
 
-/// A right-click (or the phone's "…") on a bookmark: its Menu, at the pointer.
 pub(super) fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     manage(s, id);
     if s.island_dock.popup.is_some() {
@@ -1324,7 +1378,6 @@ pub(super) fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>)
     }
 }
 
-/// All expanded widgets keep the same trailing controls and drag surface.
 pub(super) fn header(key: &str) -> El {
     row()
         .key(key)
@@ -1345,23 +1398,12 @@ pub(super) fn key_size(s: &State, id: &str) -> f32 {
         28.
     }
 }
-
 pub(super) fn more_anchor(id: &str) -> String {
     format!("island-more-{id}")
 }
 
 fn has_header_menu(s: &State, id: &str) -> bool {
-    detached(s, id) || island(s, id).is_some_and(|item| !super::connector_widget::read_only(item))
-}
-
-fn header_menu_open_for(s: &State, id: &str) -> bool {
-    (s.panel.as_deref() == Some(MENU) && menu_widget(s) == Some(id))
-        || (matches!(
-            s.panel.as_deref(),
-            Some(super::connector_widget::MENU | super::connector_widget::TEAM_MENU)
-        ) && super::connector_widget::menu_widget(s) == Some(id))
-        || (id == BOT && s.panel.as_deref() == Some("bot-add"))
-        || (id == SPACE && s.panel.as_deref() == Some(super::space::ADD))
+    detached(s, id) || island(s, id).is_some_and(|i| !connector_widget::read_only(i))
 }
 
 pub(super) fn header_actions(
@@ -1373,11 +1415,8 @@ pub(super) fn header_actions(
     extra_chrome: Option<El>,
     minimize_key: impl Into<String>,
 ) -> El {
-    let desktop = detached(s, id);
-    let size = key_size(s, id);
-    let has_menu = has_header_menu(s, id);
-    let can_context_menu = has_menu || (!narrow(s) && windows::allowed(s, id));
-    if can_context_menu {
+    let (desktop, size, has_menu) = (detached(s, id), key_size(s, id), has_header_menu(s, id));
+    if has_menu || (!narrow(s) && windows::allowed(s, id)) {
         let target = id.to_owned();
         head = head.on_secondary_press(move |s: &mut State, at, _| {
             open_header_menu(s, &target);
@@ -1385,18 +1424,25 @@ pub(super) fn header_actions(
         });
     }
     if has_menu || extra_chrome.is_some() {
-        let keep_chrome = narrow(s) || header_menu_open_for(s, id);
+        let p = s.panel.as_deref();
+        let keep = narrow(s)
+            || (p == Some(MENU) && menu_widget(s) == Some(id))
+            || (matches!(
+                p,
+                Some(connector_widget::MENU | connector_widget::TEAM_MENU)
+            ) && connector_widget::menu_widget(s) == Some(id))
+            || (id == BOT && p == Some("bot-add"))
+            || (id == SPACE && p == Some(super::space::ADD));
         let mut chrome = row()
             .key(format!("island-chrome-{id}"))
             .center_y()
             .gap(2.)
-            .group_opacity(if keep_chrome { 1.0 } else { 0.0 }, 1.0)
+            .group_opacity(if keep { 1.0 } else { 0.0 }, 1.0)
             .group_focus_within(header_key)
             .children(extra_chrome);
         if has_menu {
-            let key = more_anchor(id);
+            let (key, target) = (more_anchor(id), id.to_owned());
             s.motion.mark_mounted_anchor(&key);
-            let target = id.to_owned();
             chrome = chrome.child(icon_button(
                 key,
                 tr("更多操作"),
@@ -1408,7 +1454,6 @@ pub(super) fn header_actions(
         }
         head = head.child(chrome);
     }
-    // The narrow Bot tab is a full page. Every collapsible pane keeps its minimize key visible.
     if desktop || id != BOT || !narrow(s) {
         let target = id.to_owned();
         head = head.child(super::icon_key::icon_key_tx(
@@ -1422,7 +1467,6 @@ pub(super) fn header_actions(
                 if desktop {
                     windows::shrink(s, tx);
                 } else {
-                    // The next press on its bookmark is no second click.
                     s.island_dock.glance.pressed = None;
                     minimize(s, &target);
                 }
@@ -1434,20 +1478,10 @@ pub(super) fn header_actions(
 
 fn open_header_menu(s: &mut State, id: &str) {
     if s.panel.as_deref() == Some(MENU)
-        && matches!(
-            &s.island_dock.popup,
-            Some(Popup::Bookmark {
-                id: open,
-                menu: Menu::Actions,
-                from_header: true,
-                ..
-            }) if open == id
-        )
+        && matches!(&s.island_dock.popup, Some(Popup::Bookmark { id: o, menu: Menu::Actions, from_header: true, .. }) if o == id)
     {
-        s.panel = None;
-        s.menu_at = None;
-        close_popup(s);
-        return;
+        (s.panel, s.menu_at) = (None, None);
+        return close_popup(s);
     }
     if matches!(id, USAGE | SPACE | BOT | COLLAB) || island(s, id).is_some() || detached(s, id) {
         close_popup(s);
@@ -1458,12 +1492,10 @@ fn open_header_menu(s: &mut State, id: &str) {
             menu: Menu::Actions,
             from_header: true,
         });
-        s.panel = Some(MENU.into());
-        s.menu_at = None;
+        (s.panel, s.menu_at) = (Some(MENU.into()), None);
     }
 }
 
-/// Header buttons move with their pane. The workbench bookmark stays on the workbench.
 pub(super) fn menu_widget(s: &State) -> Option<&str> {
     match &s.island_dock.popup {
         Some(Popup::Bookmark {
@@ -1476,11 +1508,9 @@ pub(super) fn menu_widget(s: &State) -> Option<&str> {
 }
 
 pub(super) fn menu_window<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    // Keep the anchor until removal dismisses its menu, even on a native close.
     s.island_dock.window(id).map(rune::WindowHandle::key)
 }
 
-/// The control whose Menu is open, which takes focus back when it closes.
 pub(super) fn menu_trigger(s: &State) -> Option<String> {
     match &s.island_dock.popup {
         Some(Popup::Bookmark {
@@ -1493,8 +1523,14 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
     }
 }
 
-/// Keep widget actions, window placement and destructive commands in separate groups.
-/// Bookmark ordering and shelf layout commands belong to the shelf.
+pub(super) fn close_and(f: impl Fn(&mut State) + 'static) -> impl Fn(&mut State) + 'static {
+    move |s| {
+        panels::close(s);
+        close_popup(s);
+        f(s);
+    }
+}
+
 pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let Some(Popup::Bookmark {
         id,
@@ -1505,10 +1541,11 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     else {
         return None;
     };
-    let from_header = *from_header;
-    let desktop = from_header && detached(s, id);
-    let compact = from_header && !desktop && narrow(s);
-    let stack = glance::stack_menu(s, id);
+    let (from_header, desktop, stack) = (
+        *from_header,
+        *from_header && detached(s, id),
+        glance::stack_menu(s, id),
+    );
     let mut window = super::menu::Menu::new(256.);
     if desktop {
         if has_status(s, id) {
@@ -1516,8 +1553,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
         window = window.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
     } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
-        let target = id.clone();
-        let session = s.backend_session;
+        let (target, session) = (id.clone(), s.backend_session);
         window = window.item_tx(
             "island-popout",
             tr("在新窗口中打开"),
@@ -1525,91 +1561,81 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 if s.backend_session != session {
                     return;
                 }
-                let keyboard = tx.focus_visible();
-                super::panels::close(s);
+                let kb = tx.focus_visible();
+                panels::close(s);
                 windows::open(s, &target, tx);
-                if keyboard {
+                if kb {
                     tx.focus(glance::bookmark_key(s, &target), true);
                 }
             },
         );
     } else if detached(s, id) {
         let target = id.clone();
-        window = window.item("widget-dock", tr("放回侧边栏"), move |s| {
-            super::panels::close(s);
-            windows::dock(s, &target);
-        });
+        window = window.item(
+            "widget-dock",
+            tr("放回侧边栏"),
+            close_and(move |s| windows::dock(s, &target)),
+        );
     }
     let layouts = |list: super::menu::Menu| {
         if narrow(s) || from_header {
             return list;
         }
-        let mut group =
-            super::menu::Menu::new(256.).item("island-layouts", tr("挂件布局"), |s| {
-                super::panels::close(s);
-                open_layouts(s);
-            });
+        let mut g = super::menu::Menu::new(256.).item(
+            "island-layouts",
+            tr("挂件布局"),
+            close_and(open_layouts),
+        );
         if !s.island_dock.collapsed {
-            group = group.item("island-collapse-all", tr("收起全部挂件"), |s| {
-                super::panels::close(s);
-                collapse(s);
-                sync(s);
-            });
+            g = g.item(
+                "island-collapse-all",
+                tr("收起全部挂件"),
+                close_and(|s| {
+                    collapse(s);
+                    sync(s);
+                }),
+            );
         }
-        list.group(group)
+        list.group(g)
     };
     if from_header && matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) {
         return Some(window);
     }
     if matches!(id.as_str(), BOT | COLLAB) {
-        let mut list = super::menu::Menu::new(256.0);
-        if sort_to(s, id, -1).is_some() {
-            let target = id.clone();
-            list = list.item("island-earlier", tr("向前移动"), move |s| {
-                super::panels::close(s);
-                move_bookmark(s, &target, -1);
-                close_popup(s);
-            });
-        }
-        if sort_to(s, id, 1).is_some() {
-            let target = id.clone();
-            list = list.item("island-later", tr("向后移动"), move |s| {
-                super::panels::close(s);
-                move_bookmark(s, &target, 1);
-                close_popup(s);
-            });
-        }
-        return Some(layouts(list.group(window)));
+        return Some(layouts(
+            glance::menu_reorder(s, id, super::menu::Menu::new(256.)).group(window),
+        ));
     }
     if stack || matches!(id.as_str(), USAGE | SPACE) || glance::link(s, id).is_some() {
-        let list = glance::menu(s, id, super::menu::Menu::new(256.0));
-        // A stack stays on the rail: no window for one of its members.
+        let list = glance::menu(s, id, super::menu::Menu::new(256.));
         return Some(layouts(if stack { list } else { list.group(window) }));
     }
     let item = island(s, id)?;
-    let blocked = s.busy || !s.ready;
-    let pinned = item["pinned"] == true;
-    let mail = item["kind"] == "mail";
-    let reply = item["kind"] == "reply";
-    let page = item["kind"].is_null();
-    // Each row closes the menu first; a row that leads on opens its dialog over the dock.
+    let (blocked, pinned, mail, reply, page) = (
+        s.busy || !s.ready,
+        item["pinned"] == true,
+        item["kind"] == "mail",
+        item["kind"] == "reply",
+        item["kind"].is_null(),
+    );
     let pick = |f: fn(&mut State, &str)| {
         let id = id.clone();
         move |s: &mut State| {
-            s.panel = None;
-            s.menu_at = None;
-            f(s, &id)
+            (s.panel, s.menu_at) = (None, None);
+            f(s, &id);
         }
     };
-    // Fit the longest localized action at maximum text size. The menu still measures
-    // its rows and only grows to this limit when needed.
-    let mut list = super::menu::Menu::new(368.0);
-    if from_header && let Some(kind) = super::connector_widget::kind(item) {
+    let act = |m: super::menu::Menu, k, lbl, f: fn(&mut State, &str)| {
+        m.item(k, tr(lbl), pick(f)).disabled(blocked)
+    };
+    let mut list = super::menu::Menu::new(368.);
+    if from_header && let Some(kind) = connector_widget::kind(item) {
         list = list
-            .item(format!("island-refresh-{id}"), tr("刷新"), move |s| {
-                super::panels::close(s);
-                super::connector_widget::manual_refresh(s, kind);
-            })
+            .item(
+                format!("island-refresh-{id}"),
+                tr("刷新"),
+                close_and(move |s| connector_widget::manual_refresh(s, kind)),
+            )
             .disabled(!s.ready);
     } else if from_header && let Some(enabled) = super::widget::refresh_enabled(s, id) {
         list = list
@@ -1623,90 +1649,71 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             )
             .disabled(!enabled);
     }
-    if !from_header || compact {
+    if !from_header || (!desktop && narrow(s)) {
         list = glance::menu(s, id, list);
     }
-    if super::connector_widget::read_only(item) {
+    if connector_widget::read_only(item) {
         return Some(layouts(list.group(window)));
     }
     if from_header
-        && let Some(kind) = super::connector_widget::kind(item)
-        && super::connector_widget::app(kind) == "github"
+        && let Some(kind) = connector_widget::kind(item)
+        && connector_widget::app(kind) == "github"
     {
         list = list
             .item(
                 format!("island-repositories-{id}"),
                 tr("选择仓库"),
-                move |s| {
-                    super::panels::close(s);
-                    super::connector_widget::open_menu(s, kind);
-                },
+                close_and(move |s| connector_widget::open_menu(s, kind)),
             )
             .trailing(&icons::CHEVRON_RIGHT)
             .disabled(!s.ready);
     }
     if page {
-        list = list
-            .item("island-ask", tr("让 AI 改"), pick(open_ask))
-            .disabled(blocked);
+        list = act(list, "island-ask", "让 AI 改", open_ask);
     }
-    let settings = super::menu::Menu::new(368.)
-        .item(
-            "island-rename",
-            tr("重命名"),
-            pick(|s, id| edit(s, id, Menu::Rename)),
-        )
-        .disabled(blocked)
-        .item(
+    let settings = act(
+        act(
+            act(
+                super::menu::Menu::new(368.),
+                "island-rename",
+                "重命名",
+                |s, id| edit(s, id, Menu::Rename),
+            ),
             "island-icon",
-            tr("更换图标"),
-            pick(|s, id| edit(s, id, Menu::Icon)),
-        )
-        .disabled(blocked)
-        .item(
-            "island-pin",
-            tr(if pinned { "取消置顶" } else { "置顶" }),
-            pick(|s, id| {
-                let pinned = island(s, id).is_some_and(|item| item["pinned"] == true);
-                mutate(
-                    s,
-                    id,
-                    Menu::Actions,
-                    Action::EditIsland {
-                        id: id.into(),
-                        changes: serde_json::json!({"pinned": !pinned}),
-                    },
-                );
-                close_popup(s);
-            }),
-        )
-        .disabled(blocked);
+            "更换图标",
+            |s, id| edit(s, id, Menu::Icon),
+        ),
+        "island-pin",
+        if pinned { "取消置顶" } else { "置顶" },
+        |s, id| {
+            let p = island(s, id).is_some_and(|i| i["pinned"] == true);
+            mutate(
+                s,
+                id,
+                Menu::Actions,
+                Action::EditIsland {
+                    id: id.into(),
+                    changes: serde_json::json!({"pinned": !p}),
+                },
+            );
+            close_popup(s);
+        },
+    );
     list = layouts(list.group(settings).group(window));
     if mail && from_header {
         list = super::mail::header_menu(s, id, list);
     }
     list = list.sep();
     if page {
-        list = list
-            .item(
-                "island-clear",
-                tr("清空内容"),
-                pick(|s, id| edit(s, id, Menu::Clear)),
-            )
-            .disabled(blocked);
+        list = act(list, "island-clear", "清空内容", |s, id| {
+            edit(s, id, Menu::Clear)
+        });
     }
     list = list.item(
         "island-delete",
-        tr(if reply {
-            // A pinned reply is still in the chat: this takes back the pin, nothing more.
-            "取消固定"
-        } else {
-            "删除"
-        }),
+        tr(if reply { "取消固定" } else { "删除" }),
         pick(|s, id| {
-            let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
-            if mail {
-                // It signs out as well, so the mailbox asks its own question.
+            if island(s, id).is_some_and(|i| i["kind"] == "mail") {
                 super::mail::delete_mailbox(s, id);
                 close_popup(s);
             } else {
@@ -1717,32 +1724,20 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     if !reply {
         list = list.danger();
     }
-    let busy = mail && (s.mail.busy_for(id) || s.mail.session.is_none());
-    Some(list.disabled(blocked || busy))
+    Some(list.disabled(blocked || (mail && (s.mail.busy_for(id) || s.mail.session.is_none()))))
 }
 
-// A pinned Space or Usage shortcut lives below Add. It must not take a second slot in the list or its sort order.
 fn pinned_space(s: &State, id: &str) -> bool {
-    id == SPACE && !narrow(s) && super::sidebar::on_bar(s, SPACE)
+    id == SPACE && !narrow(s) && sidebar::on_bar(s, SPACE)
 }
-
 fn pinned_usage(s: &State, id: &str) -> bool {
-    id == USAGE && !narrow(s) && super::sidebar::on_bar(s, USAGE)
+    id == USAGE && !narrow(s) && sidebar::on_bar(s, USAGE)
 }
 
-// Phones already have a Bot tab. Desktop shows the bookmark only without an inline Bot pane.
-fn shelf_bookmarks<'a>(s: &'a State, narrow: bool, shown: &[Vec<&str>]) -> Vec<Bookmark<'a>> {
-    let mut visible = glance::bookmarks(s);
-    if narrow || shown.iter().any(|ids| ids.contains(&BOT)) {
-        visible.retain(|item| item.id != BOT);
-    }
-    visible
-}
-
-/// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
-    let visible = shelf_bookmarks(s, narrow(s), &columns(s));
-    let from = visible.iter().position(|item| item.id == id)?;
+    let snap = RailSnapshot::build(s);
+    let visible = snap.visible_leaders(narrow(s));
+    let from = visible.iter().position(|i| i.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
     (to != from && visible[from].pinned == visible[to].pinned)
         .then(|| (visible[to].id.to_owned(), to > from))
@@ -1752,124 +1747,111 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     let Some((target, _)) = sort_to(s, id, offset) else {
         return;
     };
-    // Move by visible slot, even if two stacks' members were interleaved before grouping.
     let mut groups = glance::sort_groups(s);
-    let Some(from) = groups.iter().position(|group| group[0].id == id) else {
-        return;
-    };
-    let Some(to) = groups.iter().position(|group| group[0].id == target) else {
+    let (Some(from), Some(to)) = (
+        groups.iter().position(|g| g[0].id == id),
+        groups.iter().position(|g| g[0].id == target),
+    ) else {
         return;
     };
     let moved = groups.remove(from);
     groups.insert(to, moved);
-
-    // A pinned widget can have unpinned folder or repository bookmarks in its stack.
-    let mut rows = groups.into_iter().flatten().collect::<Vec<_>>();
+    let mut rows: Vec<_> = groups.into_iter().flatten().collect();
     rows.sort_by_key(|item| !item.pinned);
-    let mut order = rows
-        .into_iter()
-        .map(|item| item.id.to_owned())
-        .collect::<Vec<_>>();
+    let mut order: Vec<_> = rows.into_iter().map(|i| i.id.to_owned()).collect();
     if pinned_space(s, SPACE) && !order.iter().any(|id| id == SPACE) {
         order.push(SPACE.into());
     }
-    for existing in &s.island_dock.order {
-        if !order.iter().any(|id| id == existing) {
-            order.push(existing.clone());
+    for old in &s.island_dock.order {
+        if !order.iter().any(|id| id == old) {
+            order.push(old.clone());
         }
     }
     s.island_dock.order = order;
 }
 
 pub(super) fn heading_mark(s: &State, k: &Kit, id: &str) -> Option<El> {
-    if detached(s, id) {
-        return None;
-    }
-    pane_bookmark(s, id).map(|item| bookmark_mark(s, k, &item, 16.0).mr(4.0).a11y_hidden())
+    (!detached(s, id))
+        .then(|| pane_bookmark(s, id).map(|i| bookmark_mark(s, k, &i, 16.0).mr(4.0).a11y_hidden()))
+        .flatten()
 }
 
-fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+    let glyph = |icon| {
+        rune::icon(icon, size)
+            .color(k.c.icon_base)
+            .group_color(k.c.text_accent)
+    };
     match item.id {
         id if id == SPACE
             || matches!(
-                glance::link(_s, id).map(|l| &l.target),
+                glance::link(s, id).map(|l| &l.target),
                 Some(glance::Destination::Folder { .. })
             ) =>
         {
-            rune::icon(&super::panels::icons::FOLDER, size)
-                .color(k.c.icon_base)
-                .group_color(k.c.text_accent)
+            glyph(&panels::icons::FOLDER)
         }
-        USAGE => super::panels::usage::widget_mark(_s, k, size),
-        COLLAB => rune::icon(&icons::USERS, size)
-            .color(k.c.icon_base)
-            .group_color(k.c.text_accent),
-        BOT => rune::icon(&super::panels::icons::BOT, size)
-            .color(k.c.icon_base)
-            .group_color(k.c.text_accent),
+        USAGE => panels::usage::widget_mark(s, k, size),
+        COLLAB => glyph(&icons::USERS),
+        BOT => glyph(&panels::icons::BOT),
         _ if item.emoji.is_empty()
             && let Some(kind) = item.connector =>
         {
-            super::panels::connections::brand_mark_sized(
-                super::connector_widget::app(kind),
-                size,
-                k,
-            )
+            panels::connections::brand_mark_sized(connector_widget::app(kind), size, k)
         }
-        _ if item.emoji.is_empty() => rune::icon(
-            if item.mail {
-                &super::panels::icons::MAIL
-            } else {
-                &icons::LAYOUT_DASHBOARD
-            },
-            size,
-        )
-        .color(k.c.icon_base)
-        .group_color(k.c.text_accent),
+        _ if item.emoji.is_empty() => glyph(if item.mail {
+            &panels::icons::MAIL
+        } else {
+            &icons::LAYOUT_DASHBOARD
+        }),
         _ => text(item.emoji)
             .font(font(k, size, 400.0))
             .color(k.c.text_muted),
     }
 }
 
-/// Only visually identical bookmarks need an extra cue. Include open panes so
-/// opening a sibling or sorting the rail never changes the remaining initials.
-fn bookmark_initials<'a>(items: &[Bookmark<'a>]) -> HashMap<&'a str, String> {
-    let mut groups = Vec::with_capacity(items.len());
-    for item in items
-        .iter()
-        .filter(|row| !matches!(row.id, BOT | COLLAB | SPACE | USAGE))
-    {
-        let icon = match item.emoji {
-            "" if item.mail => "mail",
-            "" => item
-                .connector
-                .map(super::connector_widget::app)
-                .unwrap_or("widget"),
-            emoji => emoji,
-        };
-        let scope = item.connector.map(super::connector_widget::team);
-        let initial = item
-            .name
-            .chars()
-            .find(|c| c.is_alphabetic())
-            .map(|c| c.to_ascii_uppercase());
-        groups.push(((icon, scope), initial, item.name.as_str(), item.id));
-    }
+fn bookmark_initials<'a, 'b>(
+    items: impl IntoIterator<Item = &'b Bookmark<'a>>,
+) -> HashMap<&'a str, String>
+where
+    'a: 'b,
+{
+    let mut groups: Vec<_> = items
+        .into_iter()
+        .filter(|r| !matches!(r.id, BOT | COLLAB | SPACE | USAGE))
+        .map(|item| {
+            let icon = match item.emoji {
+                "" if item.mail => "mail",
+                "" => item
+                    .connector
+                    .map(connector_widget::app)
+                    .unwrap_or("widget"),
+                e => e,
+            };
+            let initial = item
+                .name
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .map(|c| c.to_ascii_uppercase());
+            (
+                (icon, item.connector.map(connector_widget::team)),
+                initial,
+                item.name.as_str(),
+                item.id,
+            )
+        })
+        .collect();
     groups.sort_unstable();
     let mut marks = HashMap::new();
-    for group in groups
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter(|group| group.len() > 1)
-    {
-        let mut number = 0;
+    for group in groups.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1) {
+        let mut n = 0;
         for peers in group.chunk_by(|a, b| a.1 == b.1) {
             for &(_, initial, _, id) in peers {
                 let mark = match initial {
                     Some(c) if peers.len() == 1 => c.to_string(),
                     _ => {
-                        number += 1;
-                        number.to_string()
+                        n += 1;
+                        n.to_string()
                     }
                 };
                 marks.insert(id, mark);
@@ -1879,8 +1861,6 @@ fn bookmark_initials<'a>(items: &[Bookmark<'a>]) -> HashMap<&'a str, String> {
     marks
 }
 
-/// Replace a generic grid with its monogram. Keep a real icon or chosen
-/// emoji visible and put the cue in its corner, separate from unread counts.
 fn desktop_mark(
     s: &State,
     k: &Kit,
@@ -1888,21 +1868,21 @@ fn desktop_mark(
     size: f32,
     initial: Option<String>,
 ) -> (El, Option<El>) {
-    let icon = || bookmark_mark(s, k, item, size).font(crate::theme::ui(size, 400.0));
+    let icon = || bookmark_mark(s, k, item, size).font(theme::ui(size, 400.0));
     let Some(letter) = initial else {
         return (icon(), None);
     };
     let placeholder = item.emoji.is_empty() && !item.mail && item.connector.is_none();
-    let unit = size / 15.0;
-    let (side, size, weight) = if placeholder {
-        (16.0 * unit, 11.0 * unit, 600.0)
+    let u = size / 15.0;
+    let (side, sz, weight) = if placeholder {
+        (16.0 * u, 11.0 * u, 600.0)
     } else {
-        (12.0 * unit, 9.5 * unit, 650.0)
+        (12.0 * u, 9.5 * u, 650.0)
     };
-    let size = match letter.chars().count() {
-        1 => size,
-        2 => size - 1.5,
-        digits => side * 1.4 / digits as f32,
+    let sz = match letter.chars().count() {
+        1 => sz,
+        2 => sz - 1.5,
+        d => side * 1.4 / d as f32,
     };
     let cue = el()
         .key("initial")
@@ -1911,33 +1891,29 @@ fn desktop_mark(
         .a11y_hidden()
         .child(
             text(letter)
-                .font(crate::theme::ui(size, weight))
+                .font(theme::ui(sz, weight))
                 .color(k.c.text_base)
                 .group_color(k.c.text_accent),
         );
     if placeholder {
-        (
-            cue.radius(crate::theme::radius::XS)
-                .fill(k.c.text_base.alpha(0.08)),
-            None,
-        )
+        (cue.radius(radius::XS).fill(k.c.text_base.alpha(0.08)), None)
     } else {
-        let corner = cue
-            .absolute(
-                if rail_width(s) == STEP {
-                    STEP - side - 2.
-                } else {
-                    COLUMN - side
-                },
-                STEP - side - 2.0,
-            )
-            .radius(crate::theme::radius::PILL)
-            .fill(crate::theme::sheet(s, k));
-        (icon(), Some(corner))
+        let x = if rail_width(s) == STEP {
+            STEP - side - 2.
+        } else {
+            COLUMN - side
+        };
+        (
+            icon(),
+            Some(
+                cue.absolute(x, STEP - side - 2.0)
+                    .radius(radius::PILL)
+                    .fill(theme::sheet(s, k)),
+            ),
+        )
     }
 }
 
-// Two inward curves join the active bookmark to the card on its left.
 fn linked_tab(k: &Kit, rail: f32) -> El {
     let tip = rail - 3.0;
     let path = rune::Path::new()
@@ -1963,11 +1939,8 @@ fn linked_tab(k: &Kit, rail: f32) -> El {
 }
 
 fn open_tab(k: &Kit) -> El {
-    el().key("open-pane")
-        .absolute(0.0, 6.0)
-        .size(3.0, 20.0)
-        .radius(crate::theme::radius::PILL)
-        // With Increase contrast on, the accent itself may be too faint for a line.
+    abs_el("open-pane", [0.0, 6.0, 3.0, 20.0])
+        .radius(radius::PILL)
         .fill(if k.is_increased_contrast() {
             k.c.border_focus
         } else {
@@ -1976,23 +1949,16 @@ fn open_tab(k: &Kit) -> El {
         .inert()
 }
 
-/// A pinned shortcut shows its open pane as a bookmark does. `rail_key` already joins the one
-/// whose preview was expanded.
 pub(super) fn mark_open(s: &State, k: &Kit, key: El, id: &str) -> El {
-    let open = columns(s).iter().any(|column| column.contains(&id)) || glance::active(s, id);
-    if open && glance::linked(s) != Some(id) {
+    if (columns(s).iter().any(|c| c.contains(&id)) || glance::active(s, id))
+        && glance::linked(s) != Some(id)
+    {
         key.child(open_tab(k))
     } else {
         key
     }
 }
 
-fn tab_close() -> Spring {
-    Spring::from_motion(0.21, 0.08)
-}
-
-// The usage card is anchored to the expanded tab. Keep it still while the pointer
-// is over the card, even after the tab's own hover has ended.
 fn expanded_tab(s: &State) -> Option<&str> {
     s.island_dock
         .flyout
@@ -2000,20 +1966,23 @@ fn expanded_tab(s: &State) -> Option<&str> {
         .or((s.usage.peek && s.panel.is_none()).then_some("usage-entry"))
 }
 
-// Match only the glyph. The workbench, hit targets and native content remain
-// in their own layers. Rune uses the final scrolled slot and the window zoom.
-fn return_key(s: &State, id: &str) -> String {
-    let group = glance::group(s, id);
+fn return_key(s: &State, id: &str, snap: Option<&RailSnapshot<'_>>) -> String {
+    let g = snap.map_or_else(|| glance::group(s, id), |sn| sn.group(id));
     format!(
         "return-{:?}-{}-{}",
         s.backend_session,
-        group.is_some(),
-        group.unwrap_or(id)
+        g.is_some(),
+        g.unwrap_or(id)
     )
 }
 
-fn return_origin(s: &State, id: &str, preview: bool) -> Option<El> {
-    if s.motion.reduced_motion() || !glance::return_origin_visible(s, id, preview) {
+fn return_origin(
+    s: &State,
+    id: &str,
+    preview: bool,
+    snap: Option<&RailSnapshot<'_>>,
+) -> Option<El> {
+    if s.motion.reduced_motion() || !glance::return_origin_visible_in(s, id, preview, snap) {
         return None;
     }
     Some(
@@ -2023,12 +1992,12 @@ fn return_origin(s: &State, id: &str, preview: bool) -> Option<El> {
             .inert()
             .a11y_hidden()
             .transition(Transition::none())
-            .matched(return_key(s, id))
+            .matched(return_key(s, id, snap))
             .matched_motion(rune::Anim::INSTANT),
     )
 }
 
-fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
+fn returning(s: &State, id: &str, mark: El, open: bool, snap: Option<&RailSnapshot<'_>>) -> El {
     if s.motion.reduced_motion() {
         return mark;
     }
@@ -2041,14 +2010,14 @@ fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
             .child(mark);
     }
     let mark = if island(s, id)
-        .is_some_and(|p| p["kind"] == "mail" || super::connector_widget::kind(p).is_some())
+        .is_some_and(|p| p["kind"] == "mail" || connector_widget::kind(p).is_some())
     {
         mark.key(format!("return-slot-{id}"))
     } else {
         mark
     };
     mark.transition(Transition::none())
-        .matched(return_key(s, id))
+        .matched(return_key(s, id, snap))
         .matched_motion(rune::Curve::tween(
             0.34,
             rune::Easing::cubic(0.25, 0.74, 0.24, 1.0),
@@ -2056,13 +2025,9 @@ fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
 }
 
 fn preview_allowed(s: &State, tx: &rune::Tx) -> bool {
-    !tx.pressing()
-        && !super::popout::covers_main(s)
-        && !popup_open(s)
-        && s.island_dock.carry.is_none()
+    !tx.pressing() && !popout::covers_main(s) && !popup_open(s) && s.island_dock.carry.is_none()
 }
 
-/// Keep the hit target independent of the spring, including at the tip of a moving tab.
 pub(super) fn rail_key(
     s: &State,
     k: &Kit,
@@ -2078,28 +2043,25 @@ pub(super) fn rail_key(
         _ => None,
     };
     let mark = if let Some(id) = shortcut {
-        returning(s, id, mark, is_shown(s, id) || glance::fixed(s, id))
+        returning(s, id, mark, is_shown(s, id) || glance::fixed(s, id), None)
     } else {
         mark
     };
     let active = expanded_tab(s);
-    // An open preview or list has its own caption, and its rows lie where a name opens.
     let expanded = active == Some(key) && (narrow(s) || !glance::shown(s));
     let style = font(k, 12.0, 500.0);
-    // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
-        let (label, _) = rune::text::measure(name, &[], style, None);
-        label.ceil().min(MAX_LABEL) + 2.0 * LABEL_PAD
+        measure_width(s, name, style).ceil().min(MAX_LABEL) + 2.0 * LABEL_PAD
     } else {
         0.0
     };
-    let rail = rail_width(s);
-    let compact = rail == STEP;
-    let width = rail + reach;
-    let open = Spring::from_motion(0.29, 0.4);
-    let close = tab_close();
-    let reduced = s.motion.reduced_motion();
-    // Hover styling responds immediately, independent of the title's dwell time.
+    let (rail, open, close, reduced) = (
+        rail_width(s),
+        Spring::from_motion(0.29, 0.4),
+        Spring::from_motion(0.21, 0.08),
+        s.motion.reduced_motion(),
+    );
+    let (compact, width) = (rail == STEP, rail + reach);
     let spring = if expanded {
         open
     } else if active.is_none() {
@@ -2112,21 +2074,18 @@ pub(super) fn rail_key(
     } else {
         spring.into()
     };
-    // A lifted bookmark already has its own floating surface.
-    let joined = expanded && !s.island_dock.carry.as_ref().is_some_and(|drag| drag.moved);
+    let joined = expanded && !s.island_dock.carry.as_ref().is_some_and(|d| d.moved);
     let slide = if reduced {
         Transition::none()
     } else {
-        // Entry inherits the workbench scale. Exit travels in window coordinates.
         Transition::asymmetric(
             Transition::offset(-reach, 0.0),
-            Transition::offset(-reach * crate::theme::zoom(s), 0.0),
+            Transition::offset(-reach * theme::zoom(s), 0.0),
         )
         .fade_last(0.01)
         .springs(rune::SpringPair::new(open, close))
     };
-    // The lens melts the tab into the rail; the outline it gets without one would run across it.
-    let join = if crate::theme::system_opaque(s) {
+    let join = if theme::system_opaque(s) {
         rail
     } else {
         rail - TAB_OVERLAP
@@ -2137,19 +2096,15 @@ pub(super) fn rail_key(
         .size(width, STEP)
         .animated_changes()
         .motion(spring)
-        // Only the tongue of the glass travels between rows. Keep it behind
-        // the icons and hand its on-screen position to the compositor.
         .child(
-            el().key("track")
-                .absolute(join, 0.0)
-                .size(TAB_REACH + TAB_OVERLAP, STEP)
+            abs_el("track", [join, 0.0, TAB_REACH + TAB_OVERLAP, STEP])
                 .clip_x()
                 .inert()
                 .a11y_hidden()
                 .children(joined.then(|| {
-                    crate::theme::tab_sheet(el().key("extension"), s, k)
+                    theme::tab_sheet(el().key("extension"), s, k)
                         .size(width - join, STEP)
-                        .radius(crate::theme::glass_radius(s))
+                        .radius(theme::glass_radius(s))
                         .matched("island-shelf-tab")
                         .matched_in_place()
                         .matched_motion(TAB_GLIDE)
@@ -2157,22 +2112,21 @@ pub(super) fn rail_key(
                 })),
         )
         .child(
-            el().key("glyph")
-                .absolute(0.0, 0.0)
-                .size(if compact { rail } else { COLUMN }, STEP)
-                .pl(if compact { 0. } else { 4. })
-                .center()
-                .child(
-                    mark.group_scale(1.25)
-                        .group_focus_within(key)
-                        .group_motion(Spring::from_motion(0.19, 0.38), close),
-                )
-                .children(corner),
+            abs_el(
+                "glyph",
+                [0.0, 0.0, if compact { rail } else { COLUMN }, STEP],
+            )
+            .pl(if compact { 0. } else { 4. })
+            .center()
+            .child(
+                mark.group_scale(1.25)
+                    .group_focus_within(key)
+                    .group_motion(Spring::from_motion(0.19, 0.38), close),
+            )
+            .children(corner),
         )
         .children((!compact).then(|| {
-            el().key("marker")
-                .absolute(COLUMN, 0.0)
-                .size(COLUMN, STEP)
+            abs_el("marker", [COLUMN, 0.0, COLUMN, STEP])
                 .center()
                 .children(markers)
         }))
@@ -2180,20 +2134,14 @@ pub(super) fn rail_key(
             row()
                 .key("caption")
                 .frame_motion(contents)
-                // Keep the reveal inside the rounded tip, even mid-spring.
                 .absolute(rail, 0.0)
                 .size((reach - LABEL_PAD).max(0.0), STEP)
                 .center_y()
                 .clip_x()
                 .children(expanded.then(|| {
-                    let title = text(name.to_owned())
+                    let title = grow_text(name.to_owned(), style, k.c.text_base)
                         .key("title")
-                        .ml(LABEL_PAD)
-                        .font(style)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate();
+                        .ml(LABEL_PAD);
                     if reduced {
                         title.transition(Transition::none())
                     } else {
@@ -2204,26 +2152,25 @@ pub(super) fn rail_key(
                     }
                 })),
         );
-    let hover = key.to_owned();
-    let focus = key.to_owned();
-    let dwell = if glance::passing(s) {
-        PASS_DWELL
-    } else {
-        TAB_DWELL
-    };
+    let (hover, focus) = (key.to_owned(), key.to_owned());
     let button = row()
         .key(key.to_owned())
         .role("button")
         .focusable(true)
         .help_when_descendant_truncated("face/caption/title", name, None)
         .hover_group()
-        // Match leave and enter so adjacent tabs can hand off the same glass.
-        .hover_delays(dwell, TAB_DWELL)
+        .hover_delays(
+            if glance::passing(s) {
+                PASS_DWELL
+            } else {
+                TAB_DWELL
+            },
+            TAB_DWELL,
+        )
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 glance::rest(s, &hover, tx);
                 s.island_dock.flyout = Some(hover.clone());
-                // A name opens in full, also where the edge of the rail cut its bookmark off.
                 tx.scroll_into_view(format!("{hover}/face/caption/title"));
                 if !narrow(s)
                     && preview_allowed(s, tx)
@@ -2238,8 +2185,6 @@ pub(super) fn rail_key(
         })
         .on_focus_change(move |s: &mut State, focused, tx| {
             if focused && tx.focus_visible() {
-                // Tab takes over from a parked pointer. Cancel only the rail's
-                // idle hover, leaving a live press or drag alone.
                 if tx.is_hovered("island-shelf")
                     && !tx.is_hovered(&focus)
                     && !tx.pressing()
@@ -2258,20 +2203,19 @@ pub(super) fn rail_key(
         .self_start()
         .size(width, STEP)
         .frame_motion(rune::Anim::INSTANT)
-        .radius(crate::theme::radius::MD)
+        .radius(radius::MD)
         .press(k.c.pressed)
-        .child(face);
-    let button = if shortcut.is_some() && glance::linked(s) == shortcut {
-        button.child(linked_tab(k, rail))
-    } else {
-        button
-    };
-    let button = super::icon_key::keeps_typing(button, super::quota::PHONE);
-    crate::theme::focus_ring(k, button, crate::theme::radius::MD)
+        .child(face)
+        .children(
+            (shortcut.is_some() && glance::linked(s) == shortcut).then(|| linked_tab(k, rail)),
+        );
+    theme::focus_ring(
+        k,
+        super::icon_key::keeps_typing(button, super::quota::PHONE),
+        radius::MD,
+    )
 }
 
-/// A press on a key of the rail that is no bookmark. The first press of a double-click on a
-/// bookmark can move the rail and bring this key under the pointer.
 pub(super) fn once(press: impl Fn(&mut State) + 'static) -> impl Fn(&mut State, &mut rune::Tx) {
     move |s, tx| {
         if !glance::second_press(s, tx) {
@@ -2281,23 +2225,17 @@ pub(super) fn once(press: impl Fn(&mut State) + 'static) -> impl Fn(&mut State, 
 }
 
 fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
-    let hold = id.to_owned();
-    let space = id.to_owned();
+    let (hold, space) = (id.to_owned(), id.to_owned());
     key.on_long_press(move |s: &mut State, _, tx| {
         preview(s, &hold);
         tx.animated();
     })
-    // However long a mouse waits, its press stays a click or a drag.
     .long_press_pointer_kinds([rune::PointerKind::Touch])
-    .on_key(move |s: &mut State, event, tx| {
-        if matches!(&event.key, rune::Key::Text(t) if t == " ")
-            && event.mods == rune::Mods::default()
-        {
-            // On the bookmark of an open list, `preview` alone would close it.
+    .on_key(move |s: &mut State, ev, tx| {
+        if matches!(&ev.key, rune::Key::Text(t) if t == " ") && ev.mods == rune::Mods::default() {
             glance::escape(s);
             preview(s, &space);
             if let Some(first) = glance::first_key(s) {
-                // A list that was open already can be scrolled down.
                 tx.scroll_into_view(first.clone());
                 tx.focus(first, true);
             }
@@ -2328,23 +2266,19 @@ fn usage_scroll(key: El) -> El {
     })
 }
 
-/// Light up the bookmark of a pane that made room for another, once, so that the eye finds it.
-fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
+fn gave_way(s: &State, k: &Kit, id: &str, snap: Option<&RailSnapshot<'_>>) -> Option<El> {
     const FADE: &[rune::Beat] = &[rune::Beat::new(0.0), rune::Beat::new(0.9).opacity(0.0)];
     let (panes, until) = s.island_dock.gave_way.as_ref()?;
-    // Past its time the light must not return when the rail is built again.
     if s.motion.reduced_motion() || std::time::Instant::now() >= *until {
         return None;
     }
-    let slot = return_key(s, id);
+    let slot = return_key(s, id, snap);
     panes
         .iter()
-        .any(|pane| return_key(s, pane) == slot)
+        .any(|p| return_key(s, p, snap) == slot)
         .then(|| {
-            el().key("gave-way")
-                .absolute(0.0, 0.0)
-                .size(rail_width(s), STEP)
-                .radius(crate::theme::radius::MD)
+            abs_el("gave-way", [0.0, 0.0, rail_width(s), STEP])
+                .radius(radius::MD)
                 .fill(k.c.bg_accent.alpha(0.3))
                 .paint_order(-1)
                 .inert()
@@ -2353,13 +2287,20 @@ fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
         })
 }
 
-/// Built-in bookmarks retain drag and keyboard support beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
+    bookmark_button_in(s, k, key, id, None)
+}
+
+fn bookmark_button_in(
+    s: &State,
+    k: &Kit,
+    key: El,
+    id: &str,
+    snap: Option<&RailSnapshot<'_>>,
+) -> El {
     let open = id.to_owned();
     let mut key = key
-        // A menu closed with the mouse would hand its bookmark a focus that nobody sees.
         .keyboard_focus_only()
-        // A list opens over a chat without stopping the typing. A phone folds its keyboard.
         .preserve_focus_on_press(!super::quota::PHONE)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if gesture::ends_drag(s, &open, tx) || glance::repeated(s, &open, tx) {
@@ -2369,13 +2310,14 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
             let focused = tx.focus_visible() && tx.focus_within(&bookmark);
             glance::press(s, &open);
             if focused {
-                // A page has its own bookmarks. The list of the Bots takes its bookmark away.
-                let key = if open == BOT {
-                    "sidebar-minimize".to_owned()
-                } else {
-                    bookmark
-                };
-                tx.focus(key, true);
+                tx.focus(
+                    if open == BOT {
+                        "sidebar-minimize".into()
+                    } else {
+                        bookmark
+                    },
+                    true,
+                );
             }
         })
         .press_on_return();
@@ -2390,15 +2332,15 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         let target = id.to_owned();
         key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
     }
-    let shows = glance::opened(s, id);
+    let (shows, grouped) = (
+        glance::opened_in(s, id, snap),
+        snap.map_or_else(|| glance::group(s, id), |sn| sn.group(id)),
+    );
     key = if !windows::SUPPORTED {
-        // Phones do not say `expanded` next to a value.
         key.a11y_selected(shows)
-    } else if !narrow(s) || glance::group(s, id).is_some() {
-        // Another press closes it again.
+    } else if !narrow(s) || grouped.is_some() {
         key.expanded(shows)
     } else if shows {
-        // On Windows a reader cannot press a button that is `selected`.
         key.current(rune::Current::True)
     } else {
         key
@@ -2406,46 +2348,38 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if narrow(s) {
         return key;
     }
-    let key = key.children(gave_way(s, k, id));
-    // The Bot list's bookmark comes and goes above the others. Without a key they
-    // would trade places, and each icon would fly in from its neighbour's slot.
+    let key = key.children(gave_way(s, k, id, snap));
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
-    // The wrapper shares the button's hit area as its caption grows. Rune
-    // cancels this dwell on exit, including a sweep across adjacent icons.
-    let slot = |key| {
-        let slot = frame().child(key);
+    let tab = gesture::bind(s, key, id, true);
+    if !gesture::carried(s, id) {
+        let slot = frame().child(tab);
         if id == BOT {
             return slot;
         }
         let id = id.to_owned();
-        slot.hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
+        return slot
+            .hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
                     && preview_allowed(s, tx)
-                    && s.island_dock.flyout.as_deref().is_some_and(|key| {
-                        key.strip_prefix("island-bookmark-") == Some(id.as_str())
-                            || (key == "space-entry" && id == SPACE)
-                            || (key == "usage-entry" && id == USAGE)
+                    && s.island_dock.flyout.as_deref().is_some_and(|k| {
+                        k.strip_prefix("island-bookmark-") == Some(id.as_str())
+                            || (k == "space-entry" && id == SPACE)
+                            || (k == "usage-entry" && id == USAGE)
                     })
                 {
                     glance::enter(s, &id, false);
                     tx.animated();
                 }
-            })
-    };
-    let tab = gesture::bind(s, key, id, true);
-    if !gesture::carried(s, id) {
-        return slot(tab);
+            });
     }
-    let tab = tab.fill(crate::theme::sheet(s, k));
-    // One level deeper than at rest. On release the icon then counts as new in
-    // its slot and flies there from the pointer.
     row().self_start().child(
         frame().child(gesture::lift(
             s,
             id,
             true,
-            tab.scale(1.06)
+            tab.fill(theme::sheet(s, k))
+                .scale(1.06)
                 .rotate(-2f32.to_radians())
                 .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
         )),
@@ -2466,66 +2400,57 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             },
         )
         .focus_return("island-shelf")
-        // The key that hid them all is hidden too. Nothing else would take the focus.
         .on_mount(|_: &mut State, tx| {
             if tx.focus_visible() && tx.focused().is_none() {
                 tx.focus("island-restore-all", true);
             }
         })
         .help(tr("恢复挂件"));
-        // The bookmarks of the Bots and the group chats are hidden too. Their marks stay on the
-        // one key that is left, in the same two columns as on the rail.
-        if let Some((words, marks)) = super::sidebar::hidden_news(s, k) {
-            restore = restore.a11y_value(words).w(RAIL).pr(COLUMN - 4.0).child(
-                el().key("marker")
-                    .absolute(COLUMN, 0.0)
-                    .size(COLUMN, STEP)
-                    .child(marks),
-            );
+        if let Some((words, marks)) = sidebar::hidden_news(s, k) {
+            restore = restore
+                .a11y_value(words)
+                .w(RAIL)
+                .pr(COLUMN - 4.0)
+                .child(abs_el("marker", [COLUMN, 0.0, COLUMN, STEP]).child(marks));
         }
-        return crate::theme::surface(restore, s, k, 200);
+        return theme::surface(restore, s, k, 200);
     }
-    // Resolve the visible panes once for the entire shelf, not once per bookmark.
-    let rail = rail_width(s);
-    let shown = columns(s);
-    let tucked = !narrow && !shown.is_empty();
-    let visible = shelf_bookmarks(s, narrow, &shown);
-    // Keep neighbouring widgets reachable when the phone strip is crowded.
+    let (rail, snap) = (rail_width(s), RailSnapshot::build(s));
+    let (tucked, visible) = (
+        !narrow && !snap.columns.is_empty(),
+        snap.visible_leaders(narrow),
+    );
     let compact_names = narrow && (visible.len() > 4 || window_width(s) < 360.);
     let mut initials = if narrow {
         HashMap::new()
     } else {
-        bookmark_initials(&visible)
+        bookmark_initials(visible.iter().copied())
     };
     let shortcuts = if narrow {
         Vec::new()
     } else {
-        super::sidebar::owner_keys(s, k)
+        sidebar::owner_keys(s, k)
     };
-    // Keep Add and the account controls reachable while bookmarks scroll.
-    // An unusually short window can still scroll the entire strip.
-    let footer_height = (shortcuts.len() + 1) as f32 * STEP + 5.0 + 4.0;
-    let natural_height = visible.len() as f32 * STEP + 4.0 + footer_height;
-    let scrolling = !narrow && natural_height > height;
-    // Half a bookmark at the edge shows that there are more.
-    let rows = ((height - footer_height - 4.0) / STEP - 0.5).floor() + 0.5;
+    let footer_h = (shortcuts.len() + 1) as f32 * STEP + 9.0;
+    let natural_h = visible.len() as f32 * STEP + 4.0 + footer_h;
+    let scrolling = !narrow && natural_h > height;
+    let rows = ((height - footer_h - 4.0) / STEP - 0.5).floor() + 0.5;
     let scroll_all = scrolling && rows < 1.0;
     let mut list = if narrow {
         row().gap(4.0)
     } else {
         col().key("island-bookmarks").pt(4.0)
     }
-    // What closes can hand the focus to a bookmark out of sight.
     .on_focus_within_change(|_: &mut State, inside, tx| {
         if inside
             && tx.focus_visible()
-            && let Some(bookmark) = tx.focused_path().map(str::to_owned)
+            && let Some(b) = tx.focused_path().map(str::to_owned)
         {
-            tx.scroll_into_view(bookmark);
+            tx.scroll_into_view(b);
         }
     });
-    let linked = if narrow { None } else { glance::linked(s) };
-    for item in &visible {
+    let linked = (!narrow).then(|| glance::linked(s)).flatten();
+    for &item in &visible {
         let id = item.id.to_owned();
         let key_name = if id == BOT {
             "sidebar-restore".into()
@@ -2534,66 +2459,65 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         };
         let team = item
             .connector
-            .and_then(|kind| super::connector_widget::team_icon(kind, k));
-        let is_open = |id: &str| shown.iter().any(|column| column.contains(&id));
-        let grouped = glance::group(s, &id);
-        let members = grouped
-            .map(|kind| glance::group_ids(s, kind))
-            .unwrap_or_default();
+            .and_then(|kind| connector_widget::team_icon(kind, k));
+        let grouped = snap.group(&id);
+        let members = snap.members(&id);
         let badge = if grouped == Some("mail") {
-            // Filter shortcuts must never count their mailbox twice.
             mail_badge(
                 k,
                 &id,
                 !narrow,
                 members
                     .iter()
-                    .filter(|id| glance::link(s, id).is_none())
-                    .map(|id| mail_unread_count(s, id))
+                    .filter(|m| glance::link(s, m.id).is_none())
+                    .map(|m| mail_unread_count(s, m.id))
                     .sum(),
             )
         } else {
-            shelf_badge(s, &id, k, false)
-        };
-        // A count or an alert says more than the word.
-        let new = badge.is_none() && s.island_dock.fresh.contains(&id);
-        let badge = badge.or_else(|| {
-            new.then(|| super::badge::bookmark_new(!narrow, k).key(format!("island-badge-{id}")))
+            shelf_badge(s, &id, k, BadgeStyle::Rail)
+        }
+        .or_else(|| {
+            s.island_dock
+                .fresh
+                .contains(&id)
+                .then(|| super::badge::bookmark_new(!narrow, k).key(format!("island-badge-{id}")))
         });
-        let open = is_open(&id)
-            || glance::active(s, &id)
-            || members.iter().any(|v| is_open(v) || glance::active(s, v));
-        let away = is_open(&id)
-            || glance::fixed(s, &id)
-            || members.iter().any(|v| is_open(v) || glance::fixed(s, v));
+        let any_state = |f: fn(&State, &str) -> bool| {
+            snap.is_open(&id)
+                || f(s, &id)
+                || members.iter().any(|m| snap.is_open(m.id) || f(s, m.id))
+        };
+        let (open, away) = (any_state(glance::active), any_state(glance::fixed));
         let value = [
             if id == BOT {
-                // The frame around its two marks has no words of its own.
-                super::sidebar::news_words(s)
+                sidebar::news_words(s)
             } else {
                 badge.as_ref().and_then(|b| b.label_ref()).map(Into::into)
             },
-            grouped.map(|_| {
-                genmubot_client_core::i18n::t("{0} 个书签", &[&members.len().to_string()])
-            }),
+            grouped.map(|_| t("{0} 个书签", &[&members.len().to_string()])),
         ]
         .into_iter()
         .flatten()
-        .reduce(|badge, stack| format!("{badge}, {stack}"));
+        .reduce(|a, b| format!("{a}, {b}"));
         let mut key = if narrow {
-            // A horizontal scroller uses the unbounded text width for its hit area
-            // even when max_w clips the label. Give both the same shaped width.
-            let style = font(k, 12.0, 500.0);
-            let natural = rune::text::measure(&item.name, &[], style, None).0.ceil();
-            // Keep ordinary translated names intact. Only a long custom
-            // label needs a shorter hit area to reveal its next neighbour.
-            let width = if natural <= 10.0 * style.size {
-                natural
+            let (icon_only, style) = (
+                compact_names && matches!(item.id, COLLAB | SPACE),
+                font(k, 12.0, 500.0),
+            );
+            let (natural, w) = if icon_only {
+                (0.0, 0.0)
             } else {
-                (window_width(s) * 0.17).clamp(44.0, 10.0 * style.size)
+                let nat = measure_width(s, &item.name, style).ceil();
+                (
+                    nat,
+                    if nat <= 10.0 * style.size {
+                        nat
+                    } else {
+                        (window_width(s) * 0.17).clamp(44.0, 10.0 * style.size)
+                    },
+                )
             };
-            let icon_only = compact_names && matches!(item.id, COLLAB | SPACE);
-            let button = row()
+            let btn = row()
                 .key(key_name)
                 .role("button")
                 .focusable(true)
@@ -2602,26 +2526,28 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .gap(4.0)
                 .center_y()
                 .min_w(0.0)
-                .radius(crate::theme::radius::MD)
+                .radius(radius::MD)
                 .hover_group()
-                .hover(crate::theme::hover_fill(k))
+                .hover(theme::hover_fill(k))
                 .press(k.c.pressed)
-                .child(returning(s, &id, bookmark_mark(s, k, item, 16.0), away))
-                .children((!icon_only).then(|| {
-                    text(item.name.clone())
-                        .font(style)
-                        .w(width)
-                        .truncate()
-                        .color(k.c.text_base)
-                }))
+                .child(returning(
+                    s,
+                    &id,
+                    bookmark_mark(s, k, item, 16.0),
+                    away,
+                    Some(&snap),
+                ))
+                .children(
+                    (!icon_only).then(|| clipped(item.name.clone(), style, k.c.text_base).w(w)),
+                )
                 .children(team)
                 .children(badge);
-            let button = if !open && (icon_only || width < natural) {
-                button.help(item.name.clone())
+            let btn = if !open && (icon_only || w < natural) {
+                btn.help(item.name.clone())
             } else {
-                button
+                btn
             };
-            crate::theme::focus_ring(k, button, crate::theme::radius::MD)
+            theme::focus_ring(k, btn, radius::MD)
         } else {
             let scope = team.or_else(|| {
                 item.connector.map(|_| {
@@ -2632,7 +2558,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             });
             let badge = badge.map(|b| {
                 if scope.is_some() {
-                    // A connector can have both a scope and a notification.
                     super::badge::bookmark_dot(b)
                 } else {
                     b
@@ -2644,7 +2569,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 k,
                 &key_name,
                 &item.name,
-                returning(s, &id, mark, away),
+                returning(s, &id, mark, away, Some(&snap)),
                 corner,
                 scope
                     .map(|m| m.color(k.c.text_muted))
@@ -2653,70 +2578,66 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             )
         }
         .label(item.name.clone());
-        if let Some(value) = value {
-            key = key.a11y_value(value);
+        if let Some(v) = value {
+            key = key.a11y_value(v);
         }
-        if !narrow
-            && linked
-                .is_some_and(|front| front == id || members.iter().any(|member| member == front))
-        {
+        if !narrow && linked.is_some_and(|f| f == id || members.iter().any(|m| m.id == f)) {
             key = key.child(linked_tab(k, rail));
         } else if open {
-            if narrow {
-                key = key.fill(k.c.bg_accent.alpha(0.12));
+            key = if narrow {
+                key.fill(k.c.bg_accent.alpha(0.12))
             } else {
-                key = key.child(open_tab(k));
-            }
+                key.child(open_tab(k))
+            };
         }
         if grouped.is_some() {
             key = key.child(
-                el().key("stack-mark")
-                    .absolute(if rail == STEP { 9.5 } else { 5.0 }, STEP - 4.0)
-                    .size(13.0, 2.0)
-                    .radius(crate::theme::radius::PILL)
-                    .fill(k.c.text_muted)
-                    .inert(),
+                abs_el(
+                    "stack-mark",
+                    [if rail == STEP { 9.5 } else { 5.0 }, STEP - 4.0, 13.0, 2.0],
+                )
+                .radius(radius::PILL)
+                .fill(k.c.text_muted)
+                .inert(),
             );
         }
         if !narrow || !matches!(item.id, BOT | SPACE) {
-            let context = id.clone();
-            key = key
-                .on_secondary_press(move |s: &mut State, at, _| open_menu(s, &context, Some(at)));
+            let ctx = id.clone();
+            key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &ctx, Some(at)));
         }
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        list = list.child(bookmark_button(s, k, key, &id));
+        list = list.child(bookmark_button_in(s, k, key, &id, Some(&snap)));
     }
     if narrow {
-        let add = icon_button(
-            "island-add",
-            tr("新建挂件"),
-            &icons::PLUS,
-            STEP,
-            k,
-            open_new_widget,
-        );
-        let strip = row()
-            .key("island-shelf")
-            .role("toolbar")
-            .label(tr("挂件"))
-            .h(height)
-            .w_full()
-            .center_y()
-            .gap(4.0)
-            .child(
-                row()
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .scroll_x()
-                    .scroll_edge_fade(12.0)
-                    .scroll_margin(12.0)
-                    .child(list)
+        let strip = ends_preview(
+            flex_row("island-shelf", 4.0)
+                .role("toolbar")
+                .label(tr("挂件"))
+                .h(height)
+                .child(
+                    row()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .scroll_x()
+                        .scroll_edge_fade(12.0)
+                        .scroll_margin(12.0)
+                        .child(list)
+                        .instant_entrances(),
+                )
+                .child(
+                    icon_button(
+                        "island-add",
+                        tr("新建挂件"),
+                        &icons::PLUS,
+                        STEP,
+                        k,
+                        open_new_widget,
+                    )
                     .instant_entrances(),
-            )
-            .child(add.instant_entrances());
-        let strip = ends_preview(strip);
+                ),
+        );
         return if s.motion.reduced_motion() {
             strip
         } else {
@@ -2726,7 +2647,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .matched_motion(glance::FLOW)
         };
     }
-
     let add = rail_key(
         s,
         k,
@@ -2745,7 +2665,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .label(tr("新建挂件"))
     .on_press(once(open_new_widget))
     .on_secondary_press(|s, _, _| open_layouts(s));
-    let divider_inset = if rail == STEP { 6. } else { 10. };
+    let div = if rail == STEP { 6. } else { 10. };
     let mut footer = Some(
         col()
             .key("island-shortcuts")
@@ -2757,8 +2677,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 add.wheel_passes_below()
             })
             .child(
-                el().size(rail - 2. * divider_inset, 1.0)
-                    .ml(divider_inset)
+                el().size(rail - 2. * div, 1.0)
+                    .ml(div)
                     .my(2.0)
                     .fill(k.c.border_base),
             )
@@ -2774,21 +2694,18 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         list = list.children(footer.take());
         height.max(STEP)
     } else if scrolling {
-        rows * STEP + 4.0 + footer_height
+        rows * STEP + 4.0 + footer_h
     } else {
-        natural_height
+        natural_h
     };
-    // The glass shader uses a uniform corner radius. Tuck its left corners
-    // under the panel, clipping only the background, never the buttons.
-    let inset = if tucked {
-        crate::theme::glass_radius(s)
-    } else {
-        0.0
-    };
-    let glass = crate::theme::surface(el().key("island-shelf-glass"), s, k, 199)
-        .absolute(-inset, 0.0)
-        .size(rail + inset, h)
-        .wheel_passes_below();
+    let inset = if tucked { theme::glass_radius(s) } else { 0.0 };
+    let glass = theme::surface(
+        abs_el("island-shelf-glass", [-inset, 0.0, rail + inset, h]),
+        s,
+        k,
+        199,
+    )
+    .wheel_passes_below();
     let glass = if tucked {
         el().absolute(0.0, 0.0)
             .size(rail + TAB_REACH + 18.0, h)
@@ -2798,55 +2715,42 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         glass
     };
     if scrolling {
-        // A vertical scroll viewport clips both axes. Size it to the widest
-        // visible button so a short tab doesn't take wheel events from chat.
-        // Keep the rounded tip inside the clip while a long tab shortens or closes.
         let (slack, motion): (f32, rune::Anim) = if expanded_tab(s).is_some() {
             (BOUNCE, TAB_GLIDE.into())
         } else {
-            (0.0, tab_close().into())
+            (0.0, Spring::from_motion(0.21, 0.08).into())
         };
-        // Keep the scrollbar's entire hit strip beyond the clickable row.
         use rune_kit::ScrollBar;
         let mut bar = super::parts::bare_style(k).scroll_only();
         if expanded_tab(s).is_some() {
-            // Past an open name it would lie over the chat.
             bar = bar.thumb(Color::TRANSPARENT);
         }
         list = list
             .self_start()
             .pr(slack + bar.strip())
-            .h(if scroll_all { h } else { h - footer_height })
+            .h(if scroll_all { h } else { h - footer_h })
             .frame_motion(motion)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
+            .scroll(TOP_SCROLL)
             .scroll_edge_fade(12.0)
-            // Room for the focus ring, but no more than a row has around its name: revealing
-            // the name must not bring the next bookmark under the pointer.
             .scroll_margin((STEP - font(k, 12.0, 500.0).line_height) / 2.0)
             .scroll_bar_styled(bar)
-            // The room for names and the bar is not the rail: a preview closes there.
             .hover_passes_below();
-    } else if !narrow {
-        // The layer that the scroll bar adds. Without it every icon would count as new once
-        // one more bookmark makes the rail scroll, and fly there while the rail moves.
+    } else {
         list = col().key("island-bookmarks-scroll-area").child(list);
     }
-    let rail = col()
-        .key("island-shelf")
-        .role("toolbar")
-        .label(tr("挂件"))
-        .size(rail, h)
-        .frame_motion(glance::FLOW)
-        .child(glass)
-        .child(list)
-        .children(footer);
-    ends_preview(rail)
+    ends_preview(
+        col()
+            .key("island-shelf")
+            .role("toolbar")
+            .label(tr("挂件"))
+            .size(rail, h)
+            .frame_motion(glance::FLOW)
+            .child(glass)
+            .child(list)
+            .children(footer),
+    )
 }
 
-/// A passing preview ends when the pointer leaves the bookmarks. A window can turn narrow under
-/// a resting pointer: the strip then takes the place of the rail and has to notice it as well.
 fn ends_preview(bookmarks: El) -> El {
     bookmarks
         .hover_delays(Duration::ZERO, TAB_DWELL)
@@ -2867,115 +2771,195 @@ enum GithubAttention {
     Urgent,
 }
 
-fn status_dot(fill: Color, label: String) -> El {
-    el().size(8.0, 8.0)
-        .radius(crate::theme::radius::PILL)
-        .fill(fill)
-        .role("status")
-        .label(label)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeStyle {
+    Rail,
+    Island,
+    Dot,
 }
 
 fn mail_unread_count(s: &State, id: &str) -> usize {
     s.mail.boxes.get(id).map_or(0, |b| b.unread_count())
 }
 
-fn label_matches(label: &str, zh: &str) -> bool {
-    label == zh || label == genmubot_client_core::i18n::t_server(zh)
+fn label_is(label: &str, zh: &str) -> bool {
+    label == zh || label == t_server(zh)
 }
 
 fn github_attention(s: &State, kind: &str) -> GithubAttention {
-    let Some(feed) = super::connector_widget::updates_path(s, kind)
-        .and_then(|path| s.panel_cache.get(&path))
-        .filter(|feed| feed["error"].is_null())
-    else {
+    let Some(path) = connector_widget::updates_path(s, kind) else {
         return GithubAttention::None;
     };
-    let mut review = false;
-    for project in feed.list("projects") {
+    let Some(feed) = s.panel_cache.get(&path).filter(|f| f["error"].is_null()) else {
+        return GithubAttention::None;
+    };
+    let rev = s.panel_cache.revision(&path);
+    if let Some((r, lang, att)) = s.island_dock.caches.borrow().github.get(&path)
+        && *r == rev
+        && *lang == s.language
+    {
+        return *att;
+    }
+    let mut att = GithubAttention::None;
+    'scan: for project in feed.list("projects") {
         for pr in project.list("updates") {
-            let labels: Vec<&str> = pr
-                .list("labels")
-                .iter()
-                .filter_map(|entry| entry["label"].as_str())
-                .collect();
-            if labels
-                .iter()
-                .any(|label| label_matches(label, "已合并") || label_matches(label, "已关闭"))
-            {
-                continue;
+            let (mut closed, mut urgent, mut review) = (false, false, false);
+            for l in pr.list("labels").iter().filter_map(|e| e["label"].as_str()) {
+                if label_is(l, "已合并") || label_is(l, "已关闭") {
+                    closed = true;
+                    break;
+                }
+                if label_is(l, "检查失败") || label_is(l, "有合并冲突") || label_is(l, "要求修改")
+                {
+                    urgent = true;
+                } else if label_is(l, "待审阅") {
+                    review = true;
+                }
             }
-            if labels.iter().any(|label| {
-                label_matches(label, "检查失败")
-                    || label_matches(label, "有合并冲突")
-                    || label_matches(label, "要求修改")
-            }) {
-                return GithubAttention::Urgent;
+            if !closed && urgent {
+                att = GithubAttention::Urgent;
+                break 'scan;
             }
-            if labels.iter().any(|label| label_matches(label, "待审阅")) {
-                review = true;
+            if !closed && review {
+                att = GithubAttention::Review;
             }
         }
     }
-    if review {
-        GithubAttention::Review
-    } else {
-        GithubAttention::None
-    }
+    cache_put(
+        &mut s.island_dock.caches.borrow_mut().github,
+        8,
+        path,
+        (rev, s.language.clone(), att),
+    );
+    att
 }
 
+fn with_calendar_events<R>(
+    s: &State,
+    kind: &str,
+    f: impl FnOnce(&[CachedMeeting]) -> R,
+) -> Option<R> {
+    let path = connector_widget::calendar_week_path(s, kind, 0);
+    let value = s.panel_cache.get(&path).filter(|v| v["error"].is_null())?;
+    let rev = Some(s.panel_cache.revision(&path));
+    if !s
+        .island_dock
+        .caches
+        .borrow()
+        .calendar
+        .get(&path)
+        .is_some_and(|(r, _)| *r == rev)
+    {
+        let parse_ts = |v: &Value| {
+            v.as_str()
+                .and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+                .map(|d| d.with_timezone(&chrono::Utc))
+        };
+        let parsed: Vec<_> = value
+            .list("events")
+            .iter()
+            .filter(|e| e["all_day"] != true && e["self_status"] != "declined")
+            .filter_map(|e| {
+                Some(CachedMeeting {
+                    start: parse_ts(&e["start"])?,
+                    end: parse_ts(&e["end"]),
+                    title: e["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                })
+            })
+            .collect();
+        cache_put(
+            &mut s.island_dock.caches.borrow_mut().calendar,
+            8,
+            path.clone(),
+            (rev, parsed),
+        );
+    }
+    s.island_dock
+        .caches
+        .borrow()
+        .calendar
+        .get(&path)
+        .map(|(_, ev)| f(ev))
+}
+
+#[cfg(test)]
 fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     announced_meeting(s, kind, now).is_some()
 }
 
-/// The event to announce, and the minutes until it starts, negative once it is under way. One
-/// about to start comes before those under way, and the earliest first.
-fn announced_meeting<'a>(
-    s: &'a State,
+fn announced_meeting(
+    s: &State,
     kind: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<(i64, &'a Value)> {
-    // Only the selected calendar's current week can signal an event. The cache
-    // also holds other calendars and the weeks the reader has browsed.
-    let path = super::connector_widget::calendar_week_path(s, kind, 0);
-    let value = s.panel_cache.get(&path).filter(|v| v["error"].is_null())?;
-    let mut next = None;
+) -> Option<(i64, String)> {
     let window = chrono::Duration::minutes(15);
-    for event in value.list("events") {
-        if event["all_day"] == true || event["self_status"] == "declined" {
-            continue;
+    with_calendar_events(s, kind, |events| {
+        let mut next: Option<(bool, chrono::DateTime<chrono::Utc>, &str)> = None;
+        for ev in events {
+            let ongoing = ev.start <= now && ev.end.is_some_and(|end| now < end);
+            let soon = ev.start >= now && (ev.start - now) <= window;
+            if (soon || ongoing)
+                && next.is_none_or(|(b, first, _)| (ongoing, ev.start) < (b, first))
+            {
+                next = Some((ongoing, ev.start, ev.title.as_str()));
+            }
         }
-        let Some(start) = event["start"]
-            .as_str()
-            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-        else {
-            continue;
-        };
-        let end = event["end"]
-            .as_str()
-            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
-        let ongoing = start <= now && end.is_some_and(|end| now < end);
-        let soon = start >= now && (start - now) <= window;
-        if (soon || ongoing)
-            && next.is_none_or(|(behind, first, _)| (ongoing, start) < (behind, first))
-        {
-            next = Some((ongoing, start, event));
-        }
-    }
-    let (_, start, event) = next?;
-    let minutes = ((start - now).num_milliseconds() + 59999) / 60000;
-    Some((minutes, event))
+        let (_, start, title) = next?;
+        Some((
+            ((start - now).num_milliseconds() + 59999) / 60000,
+            title.to_owned(),
+        ))
+    })
+    .flatten()
 }
 
-fn meeting_line((minutes, event): (i64, &Value)) -> String {
+fn next_calendar_boundary(
+    s: &State,
+    kind: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    with_calendar_events(s, kind, |events| next_boundary_for(events, now)).flatten()
+}
+
+fn next_boundary_for(
+    events: &[CachedMeeting],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let window = chrono::Duration::minutes(15);
+    let mut best_ms: Option<i64> = None;
+    let mut consider = |ms: i64| {
+        if ms > 0 {
+            best_ms = Some(best_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+    };
+    for ev in events {
+        if ev.start > now {
+            let rem = ev.start - now;
+            consider(if rem > window {
+                (rem - window).num_milliseconds() + 10
+            } else {
+                ((rem.num_milliseconds() - 1) % 60_000) + 11
+            });
+        } else if let Some(end) = ev.end
+            && end > now
+        {
+            consider((end - now).num_milliseconds() + 10);
+        }
+    }
+    best_ms.map(|ms| Duration::from_millis(ms.max(50) as u64))
+}
+
+fn meeting_line((minutes, title): (i64, String)) -> String {
     let time = if minutes <= 0 {
         tr("进行中")
     } else {
-        genmubot_client_core::i18n::t("{0} 分钟后", &[&minutes.to_string()])
+        t("{0} 分钟后", &[&minutes.to_string()])
     };
-    let title = event["title"].as_str().unwrap_or_default();
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         time
     } else {
@@ -2987,87 +2971,101 @@ fn mail_badge(k: &Kit, id: &str, rail: bool, unread: usize) -> Option<El> {
     (unread > 0).then(|| {
         super::badge::bookmark_count(unread as u64, rail, k)
             .key(format!("island-badge-{id}"))
-            .label(genmubot_client_core::i18n::t(
-                "{0} 封未读邮件",
-                &[&unread.to_string()],
-            ))
+            .label(t("{0} 封未读邮件", &[&unread.to_string()]))
     })
 }
 
-/// Subtle micro-badges on minimized first-party widget bookmarks.
-fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
+fn shelf_badge(s: &State, id: &str, k: &Kit, style: BadgeStyle) -> Option<El> {
     if id == BOT {
-        return super::sidebar::news_marks(s, k, island_mode);
+        return if style == BadgeStyle::Dot {
+            sidebar::news_dot(s, k)
+        } else {
+            sidebar::news_marks(s, k, style == BadgeStyle::Island)
+        };
     }
     if id == COLLAB {
-        return super::sidebar::collaboration_marks(s, k, island_mode);
+        return if style == BadgeStyle::Dot {
+            sidebar::collaboration_dot(s, k)
+        } else {
+            sidebar::collaboration_marks(s, k, style == BadgeStyle::Island)
+        };
     }
-    let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
+    let kind = island(s, id).and_then(|i| i["kind"].as_str())?;
     match kind {
-        "mail" => mail_badge(k, id, !island_mode && !narrow(s), mail_unread_count(s, id)),
-        "github" | "team-github" => match github_attention(s, kind) {
-            GithubAttention::Urgent => Some(
-                status_dot(
-                    crate::theme::status(k.dark, crate::theme::Kind::Danger).fill,
-                    tr("有 PR 需要处理"),
-                )
-                .key(format!("island-badge-{id}")),
-            ),
-            GithubAttention::Review => Some(
-                status_dot(
-                    crate::theme::status(k.dark, crate::theme::Kind::Warning).fill,
-                    tr("有 PR 待审阅"),
-                )
-                .key(format!("island-badge-{id}")),
-            ),
-            GithubAttention::None => None,
-        },
-        "calendar" | "team-calendar" => calendar_upcoming(s, kind, chrono::Utc::now())
+        "mail" => {
+            let unread = mail_unread_count(s, id);
+            if style == BadgeStyle::Dot {
+                (unread > 0)
+                    .then(|| super::badge::dot(t("{0} 封未读邮件", &[&unread.to_string()]), k))
+            } else {
+                mail_badge(k, id, style == BadgeStyle::Rail && !narrow(s), unread)
+            }
+        }
+        "github" | "team-github" => {
+            let (tone, lbl) = match github_attention(s, kind) {
+                GithubAttention::Urgent => (theme::Kind::Danger, "有 PR 需要处理"),
+                GithubAttention::Review => (theme::Kind::Warning, "有 PR 待审阅"),
+                GithubAttention::None => return None,
+            };
+            Some(
+                el().key(format!("island-badge-{id}"))
+                    .size(8.0, 8.0)
+                    .radius(radius::PILL)
+                    .fill(theme::status(k.dark, tone).fill)
+                    .role("status")
+                    .label(tr(lbl)),
+            )
+        }
+        "calendar" | "team-calendar" => announced_meeting(s, kind, chrono::Utc::now())
+            .is_some()
             .then(|| super::badge::dot(tr("即将有日程"), k).key(format!("island-badge-{id}"))),
         _ => None,
     }
 }
 
-/// Whether a Dynamic Island can say more than the widget's name: a badge above, or the quota left.
 fn has_status(s: &State, id: &str) -> bool {
-    let kind = island(s, id).and_then(|item| item["kind"].as_str());
     matches!(id, BOT | COLLAB | USAGE)
         || matches!(
-            kind.map(super::connector_widget::app),
+            island(s, id)
+                .and_then(|i| i["kind"].as_str())
+                .map(connector_widget::app),
             Some("mail" | "github" | "calendar")
         )
 }
 
 fn edit(s: &mut State, id: &str, menu: Menu) {
-    let Some(item) = island(s, id) else { return };
-    if super::connector_widget::read_only(item) {
+    let Some(item) = island(s, id) else {
+        return;
+    };
+    if connector_widget::read_only(item) {
         return close_popup(s);
     }
-    s.island_dock.input = if menu == Menu::Icon {
-        TextEdit::new(item["emoji"].as_str().unwrap_or(""))
+    s.island_dock.input = TextEdit::new(if menu == Menu::Icon {
+        item["emoji"].as_str().unwrap_or("").into()
     } else {
-        TextEdit::new(super::connector_widget::name(item).unwrap_or_default())
-    };
-    // The rename form takes focus as it opens.
+        connector_widget::name(item).unwrap_or_default()
+    });
     s.island_dock.input.focused = menu == Menu::Rename;
-    if let Some(Popup::Bookmark { menu: value, .. }) = &mut s.island_dock.popup {
-        *value = menu;
+    if let Some(Popup::Bookmark { menu: v, .. }) = &mut s.island_dock.popup {
+        *v = menu;
     }
 }
 
 pub fn close_popup(s: &mut State) {
-    super::popout::end_menu(s, MENU);
-    s.island_dock.popup = None;
-    s.island_dock.pending_prompt = None;
-    s.island_dock.server_error = false;
+    popout::end_menu(s, MENU);
+    (
+        s.island_dock.popup,
+        s.island_dock.pending_prompt,
+        s.island_dock.server_error,
+    ) = (None, None, false);
 }
 
 fn edit_owner<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    let widget = island(s, id).filter(|widget| widget["kind"].is_null())?;
-    widget["bot_id"]
+    let w = island(s, id).filter(|w| w["kind"].is_null())?;
+    w["bot_id"]
         .as_str()
-        .and_then(|owner| s.bots.iter().find(|bot| bot["id"] == owner))
-        .or_else(|| s.bots.iter().find(|bot| bot["main"] == true))?["id"]
+        .and_then(|o| s.bots.iter().find(|b| b["id"] == o))
+        .or_else(|| s.bots.iter().find(|b| b["main"] == true))?["id"]
         .as_str()
 }
 
@@ -3079,7 +3077,7 @@ fn begin_edit(s: &mut State, id: &str) {
         return;
     };
     let name = island(s, id)
-        .and_then(|widget| widget["name"].as_str())
+        .and_then(|w| w["name"].as_str())
         .unwrap_or("")
         .to_owned();
     if s.selected.as_deref() != Some(owner.as_str()) {
@@ -3096,17 +3094,16 @@ fn begin_edit(s: &mut State, id: &str) {
         name: Some(name),
         text: tr("改这个挂件"),
     };
-    if let Err(error) = s.composition.set_reply(scope.conversation, Some(reply)) {
-        s.error = Some(error);
+    if let Err(err) = s.composition.set_reply(scope.conversation, Some(reply)) {
+        s.error = Some(err);
     }
 }
 
 fn open_ask(s: &mut State, id: &str) {
-    if island(s, id).is_some_and(|item| item["kind"].is_null()) {
+    if island(s, id).is_some_and(|i| i["kind"].is_null()) {
         let from_header = menu_widget(s) == Some(id);
         close_popup(s);
         s.error = None;
-        s.island_dock.server_error = false;
         s.island_dock.input = TextEdit::new("");
         s.island_dock.input.focused = true;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -3118,9 +3115,6 @@ fn open_ask(s: &mut State, id: &str) {
     }
 }
 
-/// "Ask AI to fix" under a widget's error or schedule warning: switches to the owning Bot and
-/// sends a structured diagnostic prompt with widget id, name, error, and top-level data/kept key
-/// names.
 pub(super) fn ask_fix(s: &mut State, id: &str, error: &str, source: &str) {
     let (data_keys, kept_keys) = super::widget::diagnostic_keys(s, id);
     prompts::send_fix(s, id, error, source, &data_keys, &kept_keys);
@@ -3143,16 +3137,14 @@ pub(crate) fn prompt_failed(s: &mut State, key: &str, error: &str) {
 }
 
 fn clear_is_open(s: &State, id: &str) -> bool {
-    matches!(&s.island_dock.popup,
-        Some(Popup::Bookmark { id: open, session, menu: Menu::Clear, .. })
-            if open == id && *session == s.backend_session)
+    matches!(&s.island_dock.popup, Some(Popup::Bookmark { id: o, session, menu: Menu::Clear, .. }) if o == id && *session == s.backend_session)
 }
 
 fn clear(s: &mut State, id: &str) {
     if !clear_is_open(s, id)
         || !s.ready
         || s.busy
-        || !island(s, id).is_some_and(|item| item["kind"].is_null())
+        || !island(s, id).is_some_and(|i| i["kind"].is_null())
     {
         return;
     }
@@ -3185,22 +3177,20 @@ fn popup_dismissible(s: &State) -> bool {
 }
 
 fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
-    let current = matches!(&s.island_dock.popup,
-        Some(Popup::Bookmark { id: selected, session, menu, .. })
-            if selected == id && *session == s.backend_session && *menu == expected);
-    if current
-        && s.ready
-        && !s.busy
-        && let Some(pin) = s.replies.pins.iter_mut().find(|p| p["id"] == id)
-    {
+    let current = matches!(&s.island_dock.popup, Some(Popup::Bookmark { id: sel, session, menu, .. })
+        if sel == id && *session == s.backend_session && *menu == expected);
+    if !current || !s.ready || s.busy {
+        return;
+    }
+    if let Some(pin) = s.replies.pins.iter_mut().find(|p| p["id"] == id) {
         match action {
             Action::EditIsland {
                 id: target,
                 changes,
             } if target == id => {
-                for field in ["name", "emoji", "pinned"] {
-                    if let Some(value) = changes.get(field) {
-                        pin[field] = value.clone();
+                for f in ["name", "emoji", "pinned"] {
+                    if let Some(v) = changes.get(f) {
+                        pin[f] = v.clone();
                     }
                 }
             }
@@ -3217,29 +3207,31 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
         sync(s);
         return;
     }
-    let allowed = island(s, id).is_some_and(|item| {
-        !super::connector_widget::read_only(item)
+    if island(s, id).is_some_and(|i| {
+        !connector_widget::read_only(i)
             && (!matches!(action, Action::DeleteIsland(_))
-                || item["kind"].is_null()
-                || super::connector_widget::kind(item).is_some())
-    });
-    if current && s.ready && !s.busy && allowed {
+                || i["kind"].is_null()
+                || connector_widget::kind(i).is_some())
+    }) {
         edit(s, id, Menu::Actions);
         s.dispatch(action);
     }
 }
 
 pub(super) fn choose_icon(s: &mut State, id: &str, emoji: &str) {
-    if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id: open, session, menu: Menu::Icon, .. })
-        if open == id && *session == s.backend_session)
+    if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id: o, session, menu: Menu::Icon, .. }) if o == id && *session == s.backend_session)
         && s.ready
         && !s.busy
     {
-        let action = Action::EditIsland {
-            id: id.to_owned(),
-            changes: serde_json::json!({"emoji": emoji}),
-        };
-        mutate(s, id, Menu::Icon, action);
+        mutate(
+            s,
+            id,
+            Menu::Icon,
+            Action::EditIsland {
+                id: id.to_owned(),
+                changes: serde_json::json!({"emoji": emoji}),
+            },
+        );
         close_popup(s);
     }
 }
@@ -3247,28 +3239,37 @@ pub(super) fn choose_icon(s: &mut State, id: &str, emoji: &str) {
 const ADD_ROW: f32 = 36.0;
 
 fn add_choices(s: &State) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> + '_ {
-    use super::connector_widget as connector;
-    connector::KINDS.into_iter().filter(|(kind, _, _)| {
-        if connector::team(kind) {
-            connector::addable(s, kind)
+    connector_widget::KINDS.into_iter().filter(|(kind, _, _)| {
+        if connector_widget::team(kind) {
+            connector_widget::addable(s, kind)
         } else {
-            (*kind != "github" || s.developer)
-                && !s.islands.iter().any(|item| item["kind"] == *kind)
+            (*kind != "github" || s.developer) && !s.islands.iter().any(|i| i["kind"] == *kind)
         }
     })
 }
 
 fn add_height(lines: usize, mobile: bool) -> f32 {
-    // Header, form insets, template heading and prompt, then the desktop actions.
     154.0 + (ADD_ROW + 1.0) * lines as f32 + if mobile { 0.0 } else { 45.0 }
 }
 
-/// Show what each tap does. A connector that needs setup opens its own connection
-/// page, while a template starts a conversation with the main Bot.
+fn dialog(
+    (s, k): (&State, &Kit),
+    (key, title): (&str, &str),
+    body: El,
+    buttons: Vec<El>,
+    close: Option<fn(&mut State)>,
+    (w, h): (Option<f32>, f32),
+    view: [f32; 2],
+) -> El {
+    let sheet = panels::dialog_sheet(s, k, key, title, body, buttons, close);
+    match w {
+        Some(w) => panels::stacked_w(s, k, sheet, w, h, view, dismiss),
+        None => panels::stacked(s, k, sheet, h, view, dismiss),
+    }
+}
+
 fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
-    use super::connector_widget as connector;
-    // Sheet insets, scrollbar and group padding leave 52pt outside the rows.
-    let room = if super::popout::in_prompt(s) {
+    let room = if popout::in_prompt(s) {
         width
     } else {
         400.0_f32.min(width - 40.0)
@@ -3281,7 +3282,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             .center_y()
             .px(6.0)
             .gap(8.0)
-            .radius(crate::theme::radius::MD)
+            .radius(radius::MD)
             .role("button")
             .focusable(enabled);
         if enabled {
@@ -3291,67 +3292,62 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
         }
     };
     let entry = |key, mark: El, name: String, brief: &str, verb: &str, enabled| {
-        let label = tr(verb);
+        let (label, small, ink) = (
+            tr(verb),
+            font(k, 12.0, 550.0),
+            if enabled {
+                k.c.text_accent
+            } else {
+                k.c.text_muted
+            },
+        );
         let hint = format!("{name}, {label}");
-        let small = font(k, 12.0, 550.0);
-        let ink = if enabled {
-            k.c.text_accent
-        } else {
-            k.c.text_muted
-        };
         let fits = room >= 210.0
-            && rune::text::measure(&name, &[], face, None).0
-                + rune::text::measure(&label, &[], small, None).0
-                + 48.0
-                <= room;
+            && measure_width(s, &name, face) + measure_width(s, &label, small) + 48.0 <= room;
         let trailing = if fits {
             text(label).font(small).color(ink)
         } else {
-            let icon = match verb {
-                "添加" => &icons::PLUS,
-                "去连接" => &icons::CHEVRON_RIGHT,
-                _ => &icons::CIRCLE_ALERT,
-            };
-            rune::icon(icon, 14.0).color(ink)
+            rune::icon(
+                match verb {
+                    "添加" => &icons::PLUS,
+                    "去连接" => &icons::CHEVRON_RIGHT,
+                    _ => &icons::CIRCLE_ALERT,
+                },
+                14.0,
+            )
+            .color(ink)
         };
         action(key, enabled)
             .w_full()
             .label(hint.clone())
             .help(if fits { tr(brief) } else { hint })
             .child(mark)
-            .child(
-                text(name)
-                    .font(face)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
+            .child(grow_text(name, face, k.c.text_base))
             .child(trailing)
     };
-    let mail_ready = s.ready && !s.mail.busy && s.mail.session.is_some();
+    let (mail_ok, enabled, no_mail) = (
+        s.ready && !s.mail.busy && s.mail.session.is_some(),
+        s.ready && !s.busy,
+        s.mail.session.is_none(),
+    );
     let mut rows = vec![
         entry(
             "island-add-mail".into(),
             super::icons::hover_glyph(
-                &super::panels::icons::MAIL,
+                &panels::icons::MAIL,
                 20.0,
                 1.8,
                 [k.c.icon_base, k.c.text_accent],
                 false,
             ),
             tr("邮箱"),
-            if s.mail.session.is_none() {
+            if no_mail {
                 "当前环境暂不可用"
             } else {
                 "收信和回信"
             },
-            if s.mail.session.is_none() {
-                "不可用"
-            } else {
-                "添加"
-            },
-            mail_ready,
+            if no_mail { "不可用" } else { "添加" },
+            mail_ok,
         )
         .on_press(|s: &mut State| {
             if s.ready && !s.mail.busy && s.mail.session.is_some() {
@@ -3363,16 +3359,15 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     ];
     let mut setup = Vec::new();
     for (kind, name, brief) in add_choices(s) {
-        let app = connector::app(kind);
-        let enabled = s.ready && !s.busy;
-        let mark = || super::panels::connections::brand_mark_sized(app, 20.0, k);
+        let app = connector_widget::app(kind);
+        let mark = panels::connections::brand_mark_sized(app, 20.0, k);
         let name = if room < 210.0 && app == "calendar" {
             tr("日历")
         } else {
-            genmubot_client_core::i18n::t_server(name)
+            t_server(name)
         };
-        if connector::team(kind) || connector::addable(s, kind) {
-            let name = if connector::team(kind) {
+        if connector_widget::team(kind) || connector_widget::addable(s, kind) {
+            let name = if connector_widget::team(kind) {
                 format!("{}\u{2003}{name}", tr("团队"))
             } else {
                 name
@@ -3380,7 +3375,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             rows.push(
                 entry(
                     format!("island-add-{kind}"),
-                    mark(),
+                    mark,
                     name,
                     brief,
                     "添加",
@@ -3388,24 +3383,22 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 )
                 .on_press(move |s: &mut State| {
                     close_popup(s);
-                    connector::add(s, kind);
+                    connector_widget::add(s, kind);
                 }),
             );
         } else if phone {
-            // The app's page has no sign-in to offer here either. A phone shows no tooltip, so
-            // the reason keeps a line of its own, and only the icon fades.
             let note = tr("在电脑上连接");
             setup.push(
                 action(format!("island-connect-{kind}"), false)
                     .opacity(1.0)
                     .w_full()
                     .label(format!("{name}, {note}"))
-                    .child(mark().opacity(0.55))
+                    .child(mark.opacity(0.55))
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(text(name).font(face).color(k.c.text_muted).truncate())
+                            .child(clipped(name, face, k.c.text_muted))
                             .child(
                                 text(note)
                                     .font(font(k, 12.0, 400.0))
@@ -3418,7 +3411,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             setup.push(
                 entry(
                     format!("island-connect-{kind}"),
-                    mark(),
+                    mark,
                     name,
                     brief,
                     "去连接",
@@ -3427,55 +3420,45 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 .on_press(move |s: &mut State| {
                     if s.ready && !s.busy {
                         close_popup(s);
-                        super::panels::connections::connect_widget(s, kind);
+                        panels::connections::connect_widget(s, kind);
                     }
                 }),
             );
         }
     }
     rows.extend(setup);
-    // Keep the label before the decoration. Very long translations get a row
-    // of their own on the narrowest phones.
     let widest = prompts::TEMPLATES
         .iter()
-        .map(|item| rune::text::measure(&tr(item.name), &[], face, None).0)
+        .map(|i| measure_width(s, &tr(i.name), face))
         .fold(0.0_f32, f32::max);
-    let columns = if room >= (widest + 12.0) * 2.0 + 1.0 {
+    let cols = if room >= (widest + 12.0) * 2.0 + 1.0 {
         2
     } else {
         1
     };
-    let icons_fit = columns == 1 || room >= (widest + 36.0) * 2.0 + 1.0;
-    let templates = prompts::TEMPLATES
-        .chunks(columns)
+    let icons_fit = cols == 1 || room >= (widest + 36.0) * 2.0 + 1.0;
+    let templates: Vec<_> = prompts::TEMPLATES
+        .chunks(cols)
         .enumerate()
         .map(|(i, pair)| {
             let mut line = row().w_full();
-            for (j, template) in pair.iter().enumerate() {
+            for (j, tpl) in pair.iter().enumerate() {
                 if j > 0 {
-                    line = line.child(crate::theme::column_rule(k, 0.0));
+                    line = line.child(theme::column_rule(k, 0.0));
                 }
-                let glyph = match template.name {
-                    "比赛" => &icons::TROPHY,
-                    "待办" => &icons::LIST_CHECKS,
-                    "日程" => &icons::CALENDAR_DAYS,
-                    "行情" => &icons::TRENDING_UP,
-                    "资讯" => &icons::NEWSPAPER,
-                    _ => &icons::REPEAT,
-                };
-                let name = tr(template.name);
+                let name = tr(tpl.name);
                 let key = action(
-                    format!("island-template-{}", i * columns + j),
+                    format!("island-template-{}", i * cols + j),
                     prompts::available(s),
                 )
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .label(name.clone())
-                .help(tr(template.brief));
+                .help(tr(tpl.brief));
                 let key = if icons_fit {
                     key.child(super::icons::hover_glyph(
-                        glyph,
+                        tpl.glyph,
                         16.0,
                         1.8,
                         [k.c.icon_base, k.c.text_accent],
@@ -3484,26 +3467,19 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                 } else {
                     key.center()
                 };
-                line = line.child(
-                    key.child(
-                        text(name)
-                            .font(face)
-                            .color(k.c.text_base)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .on_press(move |s: &mut State| {
+                line = line.child(key.child(clipped(name, face, k.c.text_base)).on_press(
+                    move |s: &mut State| {
                         if prompts::available(s) {
-                            prompts::send(s, Some(template))
+                            prompts::send(s, Some(tpl));
                         }
-                    }),
-                );
+                    },
+                ));
             }
             line
         })
-        .collect::<Vec<_>>();
-    let preferred_height = add_height(rows.len() + templates.len(), narrow(s));
-    let mut body = col()
+        .collect();
+    let pref_h = add_height(rows.len() + templates.len(), narrow(s));
+    let body = col()
         .w_full()
         .gap(8.0)
         .child(super::grouped(k, rows))
@@ -3515,33 +3491,56 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             ),
         )
         .child(super::grouped(k, templates))
-        .child(prompts::ask(s, k, "想要什么挂件？"));
-    if let Some(error) = &s.error {
-        body = body.child(if s.island_dock.server_error {
-            super::notice::danger(k, error.as_str())
-        } else {
-            super::notice::validation(k, error.as_str())
-        });
-    }
-    let sheet = super::panels::dialog_sheet(
-        s,
-        k,
-        "island-popup",
-        &tr("新建挂件"),
+        .child(prompts::ask(s, k, "想要什么挂件？"))
+        .children(error_notice(s, k));
+    let buttons = if narrow(s) {
+        Vec::new()
+    } else {
+        let editing = !s.island_dock.input.text.is_empty() || s.island_dock.has_active_preedit();
+        vec![
+            panels::small_action(k, "island-layouts", "挂件布局", editing, open_layouts),
+            panels::small_action(k, "island-collapse-all", "收起全部挂件", editing, collapse),
+        ]
+    };
+    dialog(
+        (s, k),
+        ("island-popup", &tr("新建挂件")),
         body,
-        if narrow(s) {
-            Vec::new()
-        } else {
-            let editing =
-                !s.island_dock.input.text.is_empty() || s.island_dock.has_active_preedit();
-            vec![
-                panels::small_action(k, "island-layouts", "挂件布局", editing, open_layouts),
-                panels::small_action(k, "island-collapse-all", "收起全部挂件", editing, collapse),
-            ]
-        },
+        buttons,
         Some(dismiss),
-    );
-    super::panels::stacked(s, k, sheet, preferred_height, [width, height], dismiss)
+        (None, pref_h),
+        [width, height],
+    )
+}
+
+fn error_notice(s: &State, k: &Kit) -> Option<El> {
+    s.error.as_deref().map(|e| {
+        if s.island_dock.server_error {
+            super::notice::danger(k, e)
+        } else {
+            super::notice::validation(k, e)
+        }
+    })
+}
+
+fn text_field_well(
+    k: &Kit,
+    input: &TextEdit,
+    key: &'static str,
+    label: String,
+    placeholder: Option<String>,
+    on_submit: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut field = TextInput::new(input)
+        .label(label)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.island_dock.input)
+        .on_submit(move |s: &mut State, _| on_submit(s))
+        .plain();
+    if let Some(p) = placeholder {
+        field = field.placeholder(p);
+    }
+    theme::well(k, field.build(k), input.focused).key(key)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -3558,13 +3557,12 @@ pub(super) fn parked(s: &State, id: &str) -> bool {
             .columns
             .iter()
             .flatten()
-            .any(|open| open == id)
+            .any(|o| o == id)
 }
 
 pub(super) fn collapse(s: &mut State) {
     close_popup(s);
     glance::escape(s);
-    // The rail is built anew when it returns, which would play the light again.
     s.island_dock.gave_way = None;
     s.island_dock.collapsed = true;
 }
@@ -3575,98 +3573,87 @@ fn open_layouts(s: &mut State) {
     s.island_dock.popup = Some(Popup::Layouts);
 }
 
-// Keep only pane IDs and geometry. Content, connector bindings and grants belong to this session.
 fn snapshot(layout: &Layout, panel: PanelBox) -> Value {
     serde_json::json!({"columns":layout.columns,"second":layout.second,"heights":layout.heights,"panel":panel})
 }
 
-fn read_layout(value: &Value) -> (Layout, PanelBox) {
-    let mut layout = Layout::restore(&value["columns"]);
-    layout.restore_sizes(&value["second"], &value["heights"]);
-    (layout, PanelBox::restore(&value["panel"]))
+fn read_layout(v: &Value) -> (Layout, PanelBox) {
+    let mut layout = Layout::restore(&v["columns"]);
+    layout.restore_sizes(&v["second"], &v["heights"]);
+    (layout, PanelBox::restore(&v["panel"]))
 }
 
 fn can_save_layout(s: &State) -> bool {
-    let dock = &s.island_dock;
-    let name = dock.input.text.trim();
+    let d = &s.island_dock;
+    let name = d.input.text.trim();
     s.ready
-        && matches!(dock.popup, Some(Popup::Layouts))
-        && !dock.has_active_preedit()
+        && matches!(d.popup, Some(Popup::Layouts))
+        && !d.has_active_preedit()
         && valid_name(name)
-        && !dock.layouts.contains_key(name)
+        && !d.layouts.contains_key(name)
 }
 
 fn save_layout(s: &mut State) {
     if !can_save_layout(s) {
         return;
     }
-    let dock = &mut s.island_dock;
-    dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
-    dock.layouts.insert(
-        dock.input.text.trim().to_owned(),
-        snapshot(&dock.layout, dock.panel),
-    );
-    dock.input = TextEdit::new("");
+    let d = &mut s.island_dock;
+    d.bump_layouts();
+    d.layouts
+        .insert(d.input.text.trim().to_owned(), snapshot(&d.layout, d.panel));
+    d.input = TextEdit::new("");
 }
 
 fn apply_layout(s: &mut State, name: &str) {
     if !s.ready || !matches!(s.island_dock.popup, Some(Popup::Layouts)) {
         return;
     }
-    let Some(value) = s.island_dock.layouts.get(name) else {
+    let Some(v) = s.island_dock.layouts.get(name) else {
         return;
     };
-    let (mut layout, panel) = read_layout(value);
+    let (mut layout, panel) = read_layout(v);
     layout.retain(|id| visible_pane(s, id));
-    let docked_ids: Vec<String> = layout.columns.iter().flatten().cloned().collect();
-    for id in &docked_ids {
+    let ids: Vec<String> = layout.columns.iter().flatten().cloned().collect();
+    for id in &ids {
         windows::remove(s, id);
     }
-    if docked_ids.iter().any(|id| id == USAGE) {
-        super::panels::usage::open_widget(s);
+    if ids.iter().any(|id| id == USAGE) {
+        panels::usage::open_widget(s);
     }
-    s.island_dock.panel = panel;
-    s.island_dock.layout = layout;
-    s.island_dock.collapsed = false;
+    (
+        s.island_dock.panel,
+        s.island_dock.layout,
+        s.island_dock.collapsed,
+    ) = (panel, layout, false);
     close_popup(s);
     sync(s);
 }
 
 fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
-    let dock = &s.island_dock;
-    let count = dock.layouts.len();
-    let mut body = col().w_full().gap(6.0);
-    let name = dock.input.text.trim();
-    body = body.child(
-        crate::theme::well(
-            k,
-            TextInput::new(&dock.input)
-                .label(tr("布局名称"))
-                .placeholder(tr("布局名称"))
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.island_dock.input)
-                .on_submit(|s: &mut State, _| save_layout(s))
-                .plain()
-                .build(k),
-            dock.input.focused,
-        )
-        .key("island-layout-name"),
-    );
-    if dock.layouts.contains_key(name) || name.chars().count() > 30 {
+    let d = &s.island_dock;
+    let (count, name, label) = (d.layouts.len(), d.input.text.trim(), tr("布局名称"));
+    let mut body = col().w_full().gap(6.0).child(text_field_well(
+        k,
+        &d.input,
+        "island-layout-name",
+        label.clone(),
+        Some(label),
+        save_layout,
+    ));
+    if d.layouts.contains_key(name) || name.chars().count() > 30 {
+        let msg = if d.layouts.contains_key(name) {
+            "已经有同名的了"
+        } else {
+            "名称不能超过 30 个字符"
+        };
         body = body.child(
-            text(tr(if dock.layouts.contains_key(name) {
-                "已经有同名的了"
-            } else {
-                "名称不能超过 30 个字符"
-            }))
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted),
+            text(tr(msg))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted),
         );
     }
-
-    for (i, name) in dock.layouts.keys().enumerate() {
-        let target = name.clone();
-        let deleted = name.clone();
+    for (i, name) in d.layouts.keys().enumerate() {
+        let (target, deleted) = (name.clone(), name.clone());
         body = body.child(
             row()
                 .w_full()
@@ -3680,13 +3667,8 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                         .min_h(36.0)
                         .label(name.clone())
                         .child(
-                            text(name.clone())
-                                .font(font(k, 13.0, 500.0))
-                                .color(k.c.text_base)
-                                .max_lines(1)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                            grow_text(name.clone(), font(k, 13.0, 500.0), k.c.text_base)
+                                .max_lines(1),
                         )
                         .child(
                             text(tr("切换"))
@@ -3697,21 +3679,19 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                 )
                 .child(icon_button(
                     format!("island-layout-remove-{i}"),
-                    genmubot_client_core::i18n::t("删除 {0}", &[name]),
+                    t("删除 {0}", &[name]),
                     &icons::TRASH_2,
                     28.0,
                     k,
                     move |s| {
                         if matches!(s.island_dock.popup, Some(Popup::Layouts)) {
-                            let dock = &mut s.island_dock;
-                            dock.layouts.remove(&deleted);
-                            dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+                            s.island_dock.layouts.remove(&deleted);
+                            s.island_dock.bump_layouts();
                         }
                     },
                 )),
         );
     }
-
     let buttons = vec![panels::small_primary(
         k,
         "island-layout-save",
@@ -3719,27 +3699,17 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
         !can_save_layout(s),
         save_layout,
     )];
-    let title = tr("挂件布局");
-    let sheet = panels::dialog_sheet(
-        s,
-        k,
-        "island-layout-popup",
-        &title,
+    dialog(
+        (s, k),
+        ("island-layout-popup", &tr("挂件布局")),
         body,
         buttons,
         Some(dismiss),
-    );
-    panels::stacked(
-        s,
-        k,
-        sheet,
-        176.0 + count as f32 * 42.0,
+        (None, 176.0 + count as f32 * 42.0),
         [width, height],
-        dismiss,
     )
 }
 
-// Two title lines at most in the target row, with the regular confirmation footer.
 const UNPIN_SIZE: [f32; 2] = [360., 164.];
 
 pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
@@ -3767,7 +3737,7 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
                 Menu::Ask => ("widget-ask", [360., 220.]),
-                Menu::Rename => ("widget-rename", [360., 150.]),
+                Menu::Rename => ("widget-rename", [360., 160.]),
                 Menu::Delete if unpins => ("widget-unpin", UNPIN_SIZE),
                 Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
             }
@@ -3782,8 +3752,10 @@ pub(super) fn dismiss(s: &mut State) {
 }
 
 fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, title: &str) -> El {
-    let clearing = menu == Menu::Clear;
-    let page = island(s, id).is_some_and(|item| item["kind"].is_null());
+    let (clearing, page) = (
+        menu == Menu::Clear,
+        island(s, id).is_some_and(|i| i["kind"].is_null()),
+    );
     let details = tr(if clearing {
         "页面保留，里面存的内容会清掉，无法恢复。"
     } else if page {
@@ -3792,16 +3764,18 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
     let id = id.to_owned();
-    let confirm_label = tr(if clearing { "清空" } else { "删除" });
-    let confirm_key = if clearing {
-        "island-clear-confirm"
-    } else {
-        "island-delete-confirm"
-    };
+    let (label, key) = (
+        tr(if clearing { "清空" } else { "删除" }),
+        if clearing {
+            "island-clear-confirm"
+        } else {
+            "island-delete-confirm"
+        },
+    );
     super::confirm_dialog::Confirm::ask(
         k,
-        (title, &details, &confirm_label),
-        ("island-popup-close", confirm_key),
+        (title, &details, &label),
+        ("island-popup-close", key),
         (true, s.busy, !s.ready),
     )
     .overlay(
@@ -3819,16 +3793,10 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
                 mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
             }
         },
-        |s: &mut State| {
-            if popup_dismissible(s) {
-                close_popup(s);
-            }
-        },
+        dismiss,
     )
 }
 
-/// Only the local pin or the saved bookmark goes away. Keep its name out of the prompt title and
-/// reserve destructive styling for operations that delete data.
 fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
     let saved = glance::saved_name(s, &id).is_some();
     let target = panels::settings_line()
@@ -3846,14 +3814,17 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
                 .max_lines(2),
         )
         .help_when_descendant_truncated("name", name, None);
-    let body = panels::list(k, vec![target]).key("island-unpin-target");
     let action = tr(if saved {
         "移除书签"
     } else {
         "取消固定"
     });
     let dialog = super::confirm_dialog::Confirm::body(
-        (&action, body, &action),
+        (
+            &action,
+            panels::list(k, vec![target]).key("island-unpin-target"),
+            &action,
+        ),
         ("island-popup-close", "island-delete-confirm"),
         (false, s.busy, !s.ready),
     )
@@ -3870,13 +3841,9 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
 }
 
 pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
-    let popup = s.island_dock.popup.as_ref()?;
-    let mut page = col().gap(10.0).padding(16.0);
-    let action_title;
-    let mut footer_override: Option<El> = None;
-    match popup {
-        Popup::Add => return Some(add_dialog(s, k, width, height, super::quota::PHONE)),
-        Popup::Layouts => return Some(layouts_dialog(s, k, width, height)),
+    match s.island_dock.popup.as_ref()? {
+        Popup::Add => Some(add_dialog(s, k, width, height, super::quota::PHONE)),
+        Popup::Layouts => Some(layouts_dialog(s, k, width, height)),
         Popup::Bookmark { id, menu, .. } => {
             let menu = *menu;
             if menu == Menu::Delete
@@ -3885,209 +3852,120 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                 return Some(unpin(s, k, [width, height], id.clone(), &name));
             }
             let item = island(s, id)?;
-            let id = id.clone();
-            let title = super::connector_widget::name(item).unwrap_or_else(|| tr("挂件"));
+            let (id, title, blocked) = (
+                id.clone(),
+                connector_widget::name(item).unwrap_or_else(|| tr("挂件")),
+                s.busy || !s.ready,
+            );
             let name = title.as_str();
-            let blocked = s.busy || !s.ready;
-            let confirm_title = if menu == Menu::Clear {
-                genmubot_client_core::i18n::t("清空「{0}」？", &[name])
-            } else if menu == Menu::Delete && item["kind"] == "reply" {
+            if menu == Menu::Delete && item["kind"] == "reply" {
                 return Some(unpin(s, k, [width, height], id, name));
-            } else if menu == Menu::Delete {
-                genmubot_client_core::i18n::t("删除「{0}」挂件？", &[name])
-            } else {
-                name.to_owned()
-            };
-            if matches!(menu, Menu::Clear | Menu::Delete) {
-                return Some(confirm(s, k, width, height, &id, menu, &confirm_title));
             }
-            action_title = match menu {
+            if matches!(menu, Menu::Clear | Menu::Delete) {
+                let prompt = t(
+                    if menu == Menu::Clear {
+                        "清空「{0}」？"
+                    } else {
+                        "删除「{0}」挂件？"
+                    },
+                    &[name],
+                );
+                return Some(confirm(s, k, width, height, &id, menu, &prompt));
+            }
+            let (action_title, dw, dh) = match menu {
                 Menu::Actions => return None,
-                Menu::Rename => tr("重命名挂件"),
-                Menu::Icon => tr("更换图标"),
-                Menu::Ask => tr("让 AI 改"),
-                Menu::Clear | Menu::Delete => unreachable!("drawn by confirm"),
+                Menu::Rename => (tr("重命名挂件"), 360.0, 180.0),
+                Menu::Icon => (tr("更换图标"), 344.0, 480.0),
+                Menu::Ask => (tr("让 AI 改"), 360.0, 220.0),
+                Menu::Clear | Menu::Delete => unreachable!(),
             };
-            page = page.child({
-                let title = text(action_title.clone())
-                    .font(font(k, 15.0, 600.0))
-                    .color(k.c.text_base)
-                    .max_lines(1);
-                let title = if name.is_empty() {
-                    title
-                } else {
-                    crate::view::titled(k, title, name, k.c.text_muted)
-                };
-                row().w_full().child(title)
-            });
+            let mut body = col().w_full().gap(10.0).children(
+                (!name.is_empty())
+                    .then(|| clipped(name, font(k, 12.0, 400.0), k.c.text_muted).max_lines(1)),
+            );
+            let mut buttons = vec![ghost_off(
+                "island-popup-close",
+                tr("取消"),
+                k,
+                !popup_dismissible(s),
+                close_popup,
+            )];
             match menu {
-                Menu::Actions => return None,
                 Menu::Icon => {
-                    page = page.child(super::emoji_picker::embedded(
+                    body = body.child(super::emoji_picker::embedded(
                         s,
                         k,
                         super::emoji_picker::Target::Widget(id.clone()),
                         item["emoji"].as_str().unwrap_or(""),
                         (width.min(360.0) - 44.0).max(0.0),
                         blocked,
-                    ));
+                    ))
                 }
                 Menu::Rename => {
-                    let field = "name";
-                    let label = tr("挂件名称");
-                    let value = s.island_dock.input.text.trim();
-                    let save = {
-                        let id = id.clone();
-                        std::rc::Rc::new(move |s: &mut State| {
-                            if s.busy || !s.ready || s.island_dock.input.preedit().is_some() {
-                                return;
-                            }
-                            let value = s.island_dock.input.text.trim().to_owned();
-                            // An unchanged localized title must not become a permanent rename.
-                            if value == title {
-                                return close_popup(s);
-                            }
-                            if !value.is_empty() {
-                                mutate(
-                                    s,
-                                    &id,
-                                    menu,
-                                    Action::EditIsland {
-                                        id: id.clone(),
-                                        changes: serde_json::json!({(field): value}),
-                                    },
-                                );
-                                close_popup(s);
-                            }
-                        })
-                    };
+                    let empty = s.island_dock.input.text.trim().is_empty();
+                    let save = std::rc::Rc::new(move |s: &mut State| {
+                        if s.busy || !s.ready || s.island_dock.input.preedit().is_some() {
+                            return;
+                        }
+                        let value = s.island_dock.input.text.trim().to_owned();
+                        if value == title {
+                            return close_popup(s);
+                        }
+                        if !value.is_empty() {
+                            mutate(
+                                s,
+                                &id,
+                                menu,
+                                Action::EditIsland {
+                                    id: id.clone(),
+                                    changes: serde_json::json!({"name": value}),
+                                },
+                            );
+                            close_popup(s);
+                        }
+                    });
                     let enter = save.clone();
-                    page = page.child(
-                        crate::theme::well(
-                            k,
-                            TextInput::new(&s.island_dock.input)
-                                .label(label)
-                                .width(None)
-                                .on_edit(|s: &mut State| &mut s.island_dock.input)
-                                .on_submit(move |s: &mut State, _| enter(s))
-                                .plain()
-                                .build(k),
-                            s.island_dock.input.focused,
-                        )
-                        .key("island-edit-input"),
-                    );
-                    footer_override = Some(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .justify_end()
-                            .child(ghost_off(
-                                "island-popup-close",
-                                tr("取消"),
-                                k,
-                                !popup_dismissible(s),
-                                close_popup,
-                            ))
-                            .child(
-                                crate::theme::Button::new(tr("保存"))
-                                    .variant(rune_kit::ButtonVariant::Submit)
-                                    .disabled(blocked || value.is_empty())
-                                    .on_press(move |s| save(s))
-                                    .build(k)
-                                    .key("island-edit-save"),
-                            ),
+                    body = body.child(text_field_well(
+                        k,
+                        &s.island_dock.input,
+                        "island-edit-input",
+                        tr("挂件名称"),
+                        None,
+                        move |s| enter(s),
+                    ));
+                    buttons.push(
+                        theme::Button::new(tr("保存"))
+                            .variant(rune_kit::ButtonVariant::Submit)
+                            .disabled(blocked || empty)
+                            .on_press(move |s| save(s))
+                            .build(k)
+                            .key("island-edit-save"),
                     );
                 }
-                Menu::Ask => {
-                    page = page.child(prompts::ask(s, k, "想怎么改"));
-                }
-                Menu::Clear | Menu::Delete => unreachable!("drawn by confirm"),
+                Menu::Ask => body = body.child(prompts::ask(s, k, "想怎么改")),
+                Menu::Actions | Menu::Clear | Menu::Delete => unreachable!(),
             }
-        }
-    }
-    if let Some(error) = &s.error {
-        page = page.child(if s.island_dock.server_error {
-            super::notice::danger(k, error.as_str())
-        } else {
-            super::notice::validation(k, error.as_str())
-        });
-    }
-    let footer = footer_override.unwrap_or_else(|| {
-        row().w_full().justify_end().child(ghost_off(
-            "island-popup-close",
-            tr("取消"),
-            k,
-            !popup_dismissible(s),
-            close_popup,
-        ))
-    });
-    if super::popout::in_prompt(s) {
-        let mut contents = page.child(footer).w_full();
-        if matches!(
-            popup,
-            Popup::Bookmark {
-                menu: Menu::Rename,
-                ..
+            body = body.children(error_notice(s, k));
+            if menu == Menu::Rename && popout::in_prompt(s) {
+                let zoom = theme::zoom(s);
+                body = body.on_layout_tx(move |_: &mut State, [_, _, _, body_h], tx| {
+                    if body_h + 104.0 > height + 1.0 {
+                        tx.resize_window_instant((width * zoom, (body_h + 104.0).ceil() * zoom));
+                    }
+                    tx.live_only();
+                });
             }
-        ) {
-            let zoom = crate::theme::zoom(s);
-            contents = contents.on_layout_tx(move |_: &mut State, [_, _, _, need], tx| {
-                if need > height + 1. {
-                    tx.resize_window_instant((width * zoom, need.ceil() * zoom));
-                }
-                tx.live_only();
-            });
+            Some(dialog(
+                (s, k),
+                ("island-popup", &action_title),
+                body,
+                buttons,
+                None,
+                (Some(dw), dh),
+                [width, height],
+            ))
         }
-        return Some(
-            super::parts::bare_dialog_scroll(
-                k,
-                col()
-                    .w_full()
-                    .h_full()
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(contents.shrink_by(0.)),
-            )
-            .key("island-popup")
-            .role("dialog")
-            .label(action_title)
-            .window_drag(),
-        );
     }
-    let icon = matches!(
-        popup,
-        Popup::Bookmark {
-            menu: Menu::Icon,
-            ..
-        }
-    );
-    let w = (width.min(360.0) - 24.0).max(1.0);
-    let popup_height = if icon { 480.0 } else { 220.0 };
-    let body = super::parts::bare_dialog_scroll(
-        k,
-        page.child(footer)
-            .max_h((height - 32.0).max(1.0))
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            }),
-    );
-    Some(super::panels::modal_overlay(
-        s,
-        k,
-        body,
-        super::panels::ModalShell {
-            shade_key: Some("island-popup-shade"),
-            sheet_key: "island-popup",
-            role: "dialog",
-            label: action_title,
-            width: w,
-            height: popup_height,
-            fixed_height: false,
-        },
-        [width, height],
-        dismiss,
-    ))
 }
 
 #[cfg(test)]
@@ -4095,6 +3973,101 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn calendar_meeting_cache_and_wakeup_boundary_are_exact() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+
+        // No upcoming or ongoing events: no periodic wakeup needed.
+        assert_eq!(
+            next_boundary_for(
+                &[CachedMeeting {
+                    start: at(-3600),
+                    end: Some(at(-1800)),
+                    title: "Past".into(),
+                }],
+                base,
+            ),
+            None
+        );
+
+        // Event 42 minutes away: wakes right when entering the 15-minute window (27m + 10ms).
+        let far = next_boundary_for(
+            &[CachedMeeting {
+                start: at(42 * 60),
+                end: Some(at(72 * 60)),
+                title: "Standup".into(),
+            }],
+            base,
+        )
+        .unwrap();
+        assert_eq!(far, Duration::from_millis(27 * 60 * 1000 + 10));
+
+        // Event 7m 23s away: wakes at 23s + 10ms when countdown flips from 8m to 7m.
+        let soon = next_boundary_for(
+            &[CachedMeeting {
+                start: at(7 * 60 + 23),
+                end: Some(at(37 * 60)),
+                title: "Review".into(),
+            }],
+            base,
+        )
+        .unwrap();
+        assert_eq!(soon, Duration::from_millis(23_010));
+
+        // Ongoing event ending in 12m: wakes at 12m + 10ms.
+        let ongoing = next_boundary_for(
+            &[CachedMeeting {
+                start: at(-300),
+                end: Some(at(12 * 60)),
+                title: "Design".into(),
+            }],
+            base,
+        )
+        .unwrap();
+        assert_eq!(ongoing, Duration::from_millis(12 * 60 * 1000 + 10));
+
+        // Cache parses once per panel_cache revision and invalidates immediately on update.
+        let mut s = workbench();
+        let path = super::connector_widget::calendar_week_path(&s, "calendar", 0);
+        s.panel_cache.insert(
+            path.clone(),
+            json!({
+                "events": [{
+                    "title": "  Sync   call ",
+                    "start": at(600).to_rfc3339(),
+                    "end": at(2400).to_rfc3339(),
+                }]
+            }),
+        );
+        assert_eq!(
+            announced_meeting(&s, "calendar", base),
+            Some((10, "Sync call".into()))
+        );
+        assert_eq!(s.island_dock.caches.borrow().calendar.len(), 1);
+        assert_eq!(
+            announced_meeting(&s, "calendar", at(120)),
+            Some((8, "Sync call".into()))
+        );
+
+        s.panel_cache.insert(
+            path,
+            json!({
+                "events": [{
+                    "title": "Demo",
+                    "start": at(300).to_rfc3339(),
+                    "end": at(1800).to_rfc3339(),
+                }]
+            }),
+        );
+        assert_eq!(
+            announced_meeting(&s, "calendar", base),
+            Some((5, "Demo".into()))
+        );
+    }
 
     fn workbench() -> State {
         State {

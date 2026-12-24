@@ -139,7 +139,7 @@ pub(crate) struct WidgetState {
     query: [rune::TextEdit; 2],
     searched: [Option<String>; 2],
     /// Live PR filter search box per scope (personal = 0, team = 1).
-    pr_query: [rune::TextEdit; 2],
+    pub(crate) pr_query: [rune::TextEdit; 2],
     pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
     calendar_cards: [std::cell::RefCell<Option<PrCards>>; 2],
     notion_cards: [std::cell::RefCell<Option<PrCards>>; 2],

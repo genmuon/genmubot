@@ -140,13 +140,13 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
         ]);
     });
     settle(&mut rt);
-    let rows = edge_rows(&rt.state, COLLAB);
+    let rows = cached_rows(&rt.state, COLLAB, 3);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].title, "Plan");
     assert!(rows[0].detail.contains("Draft"));
     assert_eq!(rows[1].title, "Chat");
     assert!(
-        edge_rows(&rt.state, BOT)
+        cached_rows(&rt.state, BOT, 3)
             .iter()
             .all(|r| !matches!(r.title.as_str(), "Chat" | "Plan"))
     );
@@ -165,7 +165,7 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
     assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
     rt.update(|s, _| {
         s.bots[0]["hidden"] = true.into();
-        rows[1].open(s, COLLAB);
+        rows[1].visit(s, COLLAB);
     });
     assert_eq!(rt.state.selected.as_deref(), Some("plan"));
 }
@@ -2882,6 +2882,30 @@ fn previewing_mail_keeps_the_unrelated_mailbox_and_never_requests_a_message_body
     assert!(s.mail.actions.iter().any(
         |a| matches!(a,crate::mail_operations::MailAction::ToChat{scope,..} if scope.island==MAIL)
     ));
+}
+
+#[test]
+fn kept_mail_rows_follow_the_mailbox_when_its_view_changes() {
+    let mut s = bench();
+    let folder = s.mail.boxes[MAIL].folder.clone();
+    links::add(
+        &mut s,
+        Destination::Mail {
+            pane: MAIL.into(),
+            folder,
+            filter: Filter::Unread,
+        },
+    );
+    let id = s.island_dock.glance.saved.links[0].id.clone();
+    let usable = |s: &State| {
+        let rows = rows::cached(s, &id, 3);
+        assert!(!rows.is_empty());
+        rows.iter().all(|r| r.item.as_ref().unwrap().available(s))
+    };
+    assert!(usable(&s));
+    // The same letters after another folder, filter or search was opened and closed.
+    s.mail.boxes.get_mut(MAIL).unwrap().revision += 1;
+    assert!(usable(&s));
 }
 
 #[test]

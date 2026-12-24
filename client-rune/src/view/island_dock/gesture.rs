@@ -1,4 +1,4 @@
-//! Desktop shelf and panel placement; native content remains in the existing restricted slots.
+//! Desktop shelf and panel placement; native content remains in its restricted slots.
 use super::*;
 use layout::Placement;
 
@@ -7,14 +7,11 @@ const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
     id: String,
-    /// A saved bookmark or a stack is no pane of its own: it moves alone and stays on the rail.
     stays: bool,
     preview: Option<windows::Preview>,
     pub(super) moved: bool,
-    /// Where a shelf sort would put it: a 2pt accent line between two keys.
     sort: Option<[f32; 4]>,
     start: [f32; 2],
-    /// How far the pointer has carried it, in layout points: the piece follows the pointer.
     shift: rune::Live<[f32; 2]>,
     opacity: rune::Live<f32>,
     over: Option<Drop>,
@@ -23,9 +20,8 @@ pub(super) struct Carry {
 }
 
 pub(super) fn preview_id<'a>(s: &'a State, key: Option<&str>) -> Option<&'a String> {
-    let carry = s.island_dock.carry.as_ref()?;
-    (carry.session == s.backend_session && carry.preview.as_ref()?.follows(key?))
-        .then_some(&carry.id)
+    let c = s.island_dock.carry.as_ref()?;
+    (c.session == s.backend_session && c.preview.as_ref()?.follows(key?)).then_some(&c.id)
 }
 
 #[derive(PartialEq)]
@@ -35,90 +31,66 @@ enum Drop {
         side: Placement,
         marker: [f32; 4],
     },
-    /// An app's own widget is not a Bot's to change: what it shows is quoted.
-    Quote {
-        marker: [f32; 4],
-    },
-    Edit {
-        marker: [f32; 4],
-    },
-    /// Back on the rail, an open pane goes away.
-    Rail {
-        marker: [f32; 4],
-    },
+    Quote([f32; 4]),
+    Edit([f32; 4]),
+    Rail([f32; 4]),
 }
 
 pub(super) fn contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
     (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
 }
 
-fn stripe([x, y, w, h]: [f32; 4], side: Placement) -> [f32; 4] {
-    match side {
-        Placement::Top => [x, y - 2.0, w, 4.0],
-        Placement::Bottom => [x, y + h - 2.0, w, 4.0],
-        Placement::Left => [x - 2.0, y, 4.0, h],
-        Placement::Right => [x + w - 2.0, y, 4.0, h],
-    }
-}
-
-fn dockable(s: &State, id: &str) -> bool {
-    matches!(id, BOT | COLLAB | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
+pub(super) fn contains_open([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
 }
 
 fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
-    let from = carry.id.as_str();
-    let space = s.island_dock.space.get();
-    // The new-column target extends past the rail, under floating cards.
-    if !dockable(s, from) || super::super::stage::covers(s, point) {
+    let (from, space) = (carry.id.as_str(), s.island_dock.space.get());
+    let ok = matches!(from, BOT | COLLAB | SPACE | USAGE)
+        || island(s, from).is_some_and(super::dockable);
+    if !ok || super::super::stage::covers(s, point) {
         return None;
     }
-    if glance::over_rail(s, point) && lanes.iter().flatten().any(|pane| pane.id == from) {
-        let marker = s.motion.anchor("island-shelf")?;
-        return (!s.mail.busy_for(from)).then(|| Drop::Rail {
-            marker: marker.map(|v| v / crate::theme::zoom(s)),
-        });
+    if glance::over_rail(s, point) && lanes.iter().flatten().any(|p| p.id == from) {
+        let m = s.motion.anchor("island-shelf")?;
+        return (!s.mail.busy_for(from)).then(|| Drop::Rail(m.map(|v| v / theme::zoom(s))));
     }
     let right = lanes
         .last()
-        .and_then(|lane| lane.last())
+        .and_then(|l| l.last())
         .map_or(space.panel.left, |p| p.box_.right);
-    let remaining = lanes
+    let rem = lanes
         .iter()
-        .filter(|column| column.iter().any(|p| p.id != from))
+        .filter(|c| c.iter().any(|p| p.id != from))
         .count();
-    let across = space.beside > 0 && remaining < 2 && space.width - right >= NEEDS_BESIDE;
-    let drop = |pane: &Pane<'_>, side| {
-        (pane.id != from).then(|| Drop::Place {
-            to: pane.id.into(),
+    let across = space.beside > 0 && rem < 2 && space.width - right >= NEEDS_BESIDE;
+    let rect = |p: &Pane<'_>| [p.box_.left, p.box_.top, p.box_.width(), p.height(space)];
+    let drop = |p: &Pane<'_>, side| {
+        let [x, y, w, h] = rect(p);
+        let marker = match side {
+            Placement::Top => [x, y - 2., w, 4.],
+            Placement::Bottom => [x, y + h - 2., w, 4.],
+            Placement::Left => [x - 2., y, 4., h],
+            Placement::Right => [x + w - 2., y, 4., h],
+        };
+        (p.id != from).then(|| Drop::Place {
+            to: p.id.into(),
             side,
-            marker: stripe(
-                [
-                    pane.box_.left,
-                    pane.box_.top,
-                    pane.box_.width(),
-                    pane.height(space),
-                ],
-                side,
-            ),
+            marker,
         })
     };
     for lane in lanes {
         for pane in lane {
-            let rect = [
-                pane.box_.left,
-                pane.box_.top,
-                pane.box_.width(),
-                pane.height(space),
-            ];
-            if pane.id == from || !contains(rect, point) {
+            let r = rect(pane);
+            if pane.id == from || !contains(r, point) {
                 continue;
             }
-            let along = (point[0] - rect[0]) / rect[2];
+            let along = (point[0] - r[0]) / r[2];
             let side = if across && along < 0.25 {
                 Placement::Left
             } else if across && along > 0.75 {
                 Placement::Right
-            } else if point[1] < rect[1] + rect[3] / 2.0 {
+            } else if point[1] < r[1] + r[3] / 2.0 {
                 Placement::Top
             } else {
                 Placement::Bottom
@@ -155,26 +127,22 @@ fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) ->
     }
     let [x, y, w, h] = chat_target(s, point, right)?;
     let marker = [x + RAIL, y, w - RAIL, h];
-    // Nothing would take the drop under a card or without a connection.
-    if s.panel.is_some() && super::super::popout::covers_main(s)
-        || s.backend_session.is_none() && !s.fixture
+    if (s.panel.is_some() && popout::covers_main(s)) || (s.backend_session.is_none() && !s.fixture)
     {
         return None;
     }
-    let widget = island(s, from)?;
-    let archived = super::super::conversation::archived(s);
-    if let Some(kind) = super::super::connector_widget::kind(widget) {
-        let chat = s.selected.is_some() || s.bots.iter().any(|bot| bot["main"] == true);
+    let (widget, archived) = (island(s, from)?, super::super::conversation::archived(s));
+    if let Some(kind) = connector_widget::kind(widget) {
+        let chat = s.selected.is_some() || s.bots.iter().any(|b| b["main"] == true);
         return (chat
             && !archived
-            && !super::super::connector_widget::read_only(widget)
-            && super::super::connector_widget::quotable(s, kind))
-        .then_some(Drop::Quote { marker });
+            && !connector_widget::read_only(widget)
+            && connector_widget::quotable(s, kind))
+        .then_some(Drop::Quote(marker));
     }
     let owner = edit_owner(s, from)?;
-    // Another Bot's own chat opens in place of the archived one.
     (carry.owner.as_deref() == Some(owner) && !(archived && s.selected.as_deref() == Some(owner)))
-        .then_some(Drop::Edit { marker })
+        .then_some(Drop::Edit(marker))
 }
 
 pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
@@ -197,16 +165,16 @@ fn bind_source(
     shelf: bool,
     pin: Option<std::sync::Arc<Value>>,
 ) -> El {
-    if s.island_dock.space.get().narrow {
+    if narrow(s) {
         return element;
     }
-    let id = id.to_owned();
-    let zoom = crate::theme::zoom(s);
-    // Only the bookmark sort marker needs another row's drawn bounds.
+    let (id, zoom) = (id.to_owned(), theme::zoom(s));
     let element = if shelf {
-        let measured = id.clone();
+        let m = id.clone();
         element.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.island_dock.drag_rects.insert(measured.clone(), rect);
+            if s.island_dock.drag_rects.get(&m) != Some(&rect) {
+                s.island_dock.drag_rects.insert(m.clone(), rect);
+            }
             tx.live_only();
         })
     } else {
@@ -220,13 +188,12 @@ fn bind_source(
         })
         .on_drag(move |s: &mut State, drag, tx| {
             if drag.phase == Phase::Down {
-                s.replies.preview = None;
-                s.island_dock.dropped = None;
+                (s.replies.preview, s.island_dock.dropped) = (None, None);
                 drag.set_data_xy([drag.start_x, drag.w]);
                 s.island_dock.carry = Some(Carry {
                     id: id.clone(),
                     stays: glance::link(s, &id).is_some()
-                        || shelf && glance::group(s, &id).is_some(),
+                        || (shelf && glance::group(s, &id).is_some()),
                     preview: None,
                     moved: false,
                     sort: None,
@@ -255,32 +222,21 @@ fn bind_source(
                 tx.live_only();
                 return;
             }
-            if moved
-                && !carry.moved
-                && let Some(pin) = &pin
-            {
-                s.replies.preview = Some(pin.clone());
-            }
-            if shelf && moved && !carry.moved {
-                // A lifted bookmark leaves the row whose hover would have closed this.
-                glance::escape(s);
+            if moved && !carry.moved {
+                if let Some(pin) = &pin {
+                    s.replies.preview = Some(pin.clone());
+                }
+                if shelf {
+                    glance::escape(s);
+                }
             }
             let can_detach = moved && !carry.stays && windows::allowed(s, &id);
-            // A maximized window may fill the display. Accept the last few
-            // points at the edge too, without previewing a conflicting dock drop.
-            let [x, y] = drag.window_point();
-            let space = s.island_dock.space.get();
-            let viewport = [space.width * zoom, space.height * zoom];
-            let at_edge = |margin: f32| {
-                x < margin || y < margin || x >= viewport[0] - margin || y >= viewport[1] - margin
-            };
+            let ([x, y], space) = (drag.window_point(), s.island_dock.space.get());
+            let vp = [space.width * zoom, space.height * zoom];
+            let at_edge = |m: f32| x < m || y < m || x >= vp[0] - m || y >= vp[1] - m;
             let detach = can_detach && at_edge(SLOP);
-            // The lifted tab moves under the pointer. Its local coordinates
-            // change each frame, but travel from the original press does not.
             let [start_x, width] = drag.data_xy();
             let offset = (drag.dy / (zoom * STEP)).round() as isize;
-            // A return to the original slot cancels a drop. The rail sits over
-            // the right-hand dock target, which would otherwise open the widget.
             let on_rail =
                 !detach && shelf && (-12.0..=width + 12.0).contains(&(start_x + drag.dx / zoom));
             let sorting = on_rail && offset != 0;
@@ -289,10 +245,9 @@ fn bind_source(
                     .then(|| sort_to(s, &id, offset))
                     .flatten()
                     .and_then(|(to, after)| {
-                        let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
-                        Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
+                        let [rx, ry, rw, rh] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
+                        Some([rx, if after { ry + rh + 2.0 } else { ry - 4.0 }, rw, 2.0])
                     });
-            // Measure once for both the drop target and the initial grab offset.
             let lanes = if moved && !on_rail && !carry.stays && (!detach || carry.preview.is_none())
             {
                 positioned(s, &columns(s))
@@ -300,43 +255,32 @@ fn bind_source(
                 Vec::new()
             };
             let pane = lanes.iter().flatten().find(|p| p.id == id);
-            let preview_point = drag
+            let pv_pt = drag
                 .screen_point()
                 .filter(|_| can_detach && !on_rail && !detached(s, &id));
-            // For a closed bookmark or reply pin, showing a window commits the
-            // same drop on release. An open pane can cross the edge ahead of its pointer.
-            let detach =
-                detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
-            let over = if moved && !on_rail && !detach && !carry.stays {
-                target(s, &carry, [x / zoom, y / zoom], &lanes)
-            } else {
-                None
-            };
-            let only_position = carry.over == over && carry.sort == sort && (!shelf || carry.moved);
-            carry.moved |= moved;
-            carry.sort = sort;
-            if let Some(point) = preview_point {
-                let wants_preview = if pane.is_some() {
-                    detach
-                        || carry
+            let detach = detach || (pane.is_none() && pv_pt.is_some() && at_edge(28.0 * zoom));
+            let over = (moved && !on_rail && !detach && !carry.stays)
+                .then(|| target(s, &carry, [x / zoom, y / zoom], &lanes))
+                .flatten();
+            let only_pos = carry.over == over && carry.sort == sort && (!shelf || carry.moved);
+            (carry.moved, carry.sort) = (carry.moved | moved, sort);
+            let wants_pv = pv_pt.is_some_and(|pt| {
+                detach
+                    || (pane.is_some()
+                        && (carry
                             .preview
                             .as_ref()
-                            .is_some_and(|p| p.reaches_edge([x, y], viewport))
-                        || windows::Preview::begin(s, pane, carry.start, point, tx.scale())
-                            .reaches_edge([x, y], viewport)
-                } else {
-                    detach
-                };
-                if wants_preview {
-                    let preview = carry.preview.get_or_insert_with(|| {
-                        windows::Preview::begin(s, pane, carry.start, point, tx.scale())
-                    });
-                    preview.follow(point, tx.scale());
-                    if !preview.live() && drag.phase == Phase::Move {
-                        preview.show(s, &id, tx);
-                    }
-                } else {
-                    carry.preview = None;
+                            .is_some_and(|p| p.reaches_edge([x, y], vp))
+                            || windows::Preview::begin(s, pane, carry.start, pt, tx.scale())
+                                .reaches_edge([x, y], vp)))
+            });
+            if let Some(pt) = pv_pt.filter(|_| wants_pv) {
+                let pv = carry.preview.get_or_insert_with(|| {
+                    windows::Preview::begin(s, pane, carry.start, pt, tx.scale())
+                });
+                pv.follow(pt, tx.scale());
+                if !pv.live() && drag.phase == Phase::Move {
+                    pv.show(s, &id, tx);
                 }
             } else {
                 carry.preview = None;
@@ -344,14 +288,11 @@ fn bind_source(
             carry.over = over;
             if drag.phase == Phase::Move {
                 let [mut dx, mut dy] = [drag.dx / zoom, drag.dy / zoom];
-                // Wayland controls global placement. Keep the pane intact at the
-                // edge while the actual pointer continues to decide the drop.
                 if carry.preview.is_none()
                     && let Some(p) = pane
                 {
-                    let b = p.box_;
-                    dx = dx.clamp(-b.left, (space.width - b.right).max(-b.left));
-                    dy = dy.clamp(-b.top, b.bottom.max(-b.top));
+                    dx = dx.clamp(-p.box_.left, (space.width - p.box_.right).max(-p.box_.left));
+                    dy = dy.clamp(-p.box_.top, p.box_.bottom.max(-p.box_.top));
                 }
                 carry.shift.set([dx, dy]);
                 carry.opacity.set(
@@ -362,18 +303,14 @@ fn bind_source(
                     },
                 );
                 s.island_dock.carry = Some(carry);
-                // Neither a live offset nor a native move requires rebuilding the workbench.
-                if only_position {
+                if only_pos {
                     tx.live_only();
                 } else {
-                    // The marker and the lifted pane belong to the workbench.
                     tx.local_only();
                     tx.instant();
                 }
                 return;
             }
-            // Let go: the piece glides from under the pointer into its new place (or back home),
-            // and the panes it displaced slide aside, instead of everything snapping.
             tx.animated();
             if carry.moved {
                 s.island_dock.dropped = Some(id.clone());
@@ -391,107 +328,95 @@ fn bind_source(
                 windows::tear_off(s, &id, carry.preview, tx);
             } else if moved && sorting {
                 move_bookmark(s, &id, offset);
-            } else if let Some(destination) = carry.over {
-                match destination {
+            } else if let Some(dest) = carry.over {
+                match dest {
                     Drop::Place { to, side, .. } => {
                         super::free_hidden_slots(s);
-                        let dock = &mut s.island_dock;
-                        if dock.layout.place(&id, &to, side, dock.space.get())
-                            && dock.windows.contains_key(&id)
+                        let d = &mut s.island_dock;
+                        if d.layout.place(&id, &to, side, d.space.get())
+                            && d.windows.contains_key(&id)
                         {
                             windows::dock(s, &id);
                         }
                     }
-                    Drop::Quote { .. } => super::super::connector_widget::quote(s, &id),
-                    Drop::Edit { .. } => begin_edit(s, &id),
-                    Drop::Rail { .. } => glance::put_away(s, &id),
+                    Drop::Quote(_) => connector_widget::quote(s, &id),
+                    Drop::Edit(_) => begin_edit(s, &id),
+                    Drop::Rail(_) => glance::put_away(s, &id),
                 }
             }
         })
 }
 
-/// While carried, the piece rides on the pointer above everything else.
 pub(super) fn lift(s: &State, id: &str, shelf: bool, element: El) -> El {
-    let carry = s.island_dock.carry.as_ref();
-    let Some(carry) = carry.filter(|carry| carry.id == id && (shelf || !carry.stays)) else {
+    let Some(c) = s
+        .island_dock
+        .carry
+        .as_ref()
+        .filter(|c| c.id == id && (shelf || !c.stays))
+    else {
         return element;
     };
-    // Bind once on press. Keep pointer capture on the original header even
-    // when the native preview takes over and this surface becomes invisible.
     element
-        .live_offset(&carry.shift)
-        .live_opacity(&carry.opacity)
+        .live_offset(&c.shift)
+        .live_opacity(&c.opacity)
         .raise()
         .cursor(rune::Cursor::Grabbing)
 }
 
-/// A keyboard or accessibility press never belongs to an earlier pointer drag.
 pub(in crate::view) fn ends_drag(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
     tx.press_point().is_some()
         && (carried(s, id) || s.island_dock.dropped.take().as_deref() == Some(id))
 }
 
-/// Whether this bookmark is being carried by the pointer.
 pub(super) fn carried(s: &State, id: &str) -> bool {
     s.island_dock
         .carry
         .as_ref()
-        .is_some_and(|carry| carry.moved && carry.id == id)
+        .is_some_and(|c| c.moved && c.id == id)
 }
 
 pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
-    let carry = s.island_dock.carry.as_ref()?;
-    if let Some([x, y, width, height]) = carry.sort {
+    let c = s.island_dock.carry.as_ref()?;
+    if let Some(rect) = c.sort {
         return Some(
-            el().key("dock-sort-indicator")
-                .absolute(x, y)
-                .size(width, height)
-                .radius(crate::theme::radius::XS)
+            abs_el("dock-sort-indicator", rect)
+                .radius(radius::XS)
                 .fill(k.c.bg_accent)
                 .a11y_hidden(),
         );
     }
-    let destination = carry.over.as_ref()?;
-    let (marker, words) = match destination {
-        Drop::Place { marker, .. } | Drop::Rail { marker } => (*marker, None),
-        Drop::Quote { marker } => (*marker, Some(tr("引用到对话"))),
-        Drop::Edit { marker } => {
-            let mut words = tr("让 AI 改");
-            // The drop opens the chat of the widget's own Bot.
-            if s.selected != carry.owner
+    let dest = c.over.as_ref()?;
+    let (rect, words) = match dest {
+        Drop::Place { marker, .. } | Drop::Rail(marker) => (*marker, None),
+        Drop::Quote(marker) => (*marker, Some(tr("引用到对话"))),
+        Drop::Edit(marker) => {
+            let mut w = tr("让 AI 改");
+            if s.selected != c.owner
                 && let Some(bot) = s
                     .bots
                     .iter()
-                    .find(|bot| bot["id"].as_str() == carry.owner.as_deref())
+                    .find(|b| b["id"].as_str() == c.owner.as_deref())
             {
-                words += &format!("\u{2003}{}", bot["name"].as_str().unwrap_or_default());
+                w += &format!("\u{2003}{}", bot["name"].as_str().unwrap_or_default());
             }
-            (*marker, Some(words))
+            (*marker, Some(w))
         }
     };
-    let [x, y, width, height] = marker;
-    let indicator = el()
-        .key("dock-drop-indicator")
-        .absolute(x, y)
-        .size(width, height)
-        .radius(crate::theme::radius::XS)
+    let ind = abs_el("dock-drop-indicator", rect)
+        .radius(radius::XS)
         .a11y_hidden();
-    Some(if let Drop::Place { .. } = destination {
-        indicator.fill(k.c.bg_accent)
+    Some(if matches!(dest, Drop::Place { .. }) {
+        ind.fill(k.c.bg_accent)
     } else {
-        indicator
-            .fill(k.c.bg_accent.alpha(0.06))
-            // Dragged over: a 2pt accent outline, also around the pane under the pointer.
+        ind.fill(k.c.bg_accent.alpha(0.06))
             .border(2.0, k.c.bg_accent)
             .raise()
-            // At the top. The pane hangs from the pointer, often in a window of its own,
-            // and would cover the middle.
             .justify_center()
             .items_start()
             .pt(12.0)
-            .children(words.map(|words| {
-                super::super::conversation::drop_hint(k, words)
-                    .max_w(width - 24.0)
+            .children(words.map(|w| {
+                super::super::conversation::drop_hint(k, w)
+                    .max_w(rect[2] - 24.0)
                     .border(1.0, k.c.bg_accent)
             }))
     })
