@@ -140,6 +140,10 @@ struct Desktop {
     updater: updater::Updater,
     #[cfg(updates)]
     next_update: Instant,
+    /// The start found tasks an earlier run left going: it neither waits for the update check
+    /// nor installs, which would stop them. The update follows once nothing runs.
+    #[cfg(updates)]
+    left_working: bool,
     /// Started in the tray at login: the updated app reopens there too.
     #[cfg(updates)]
     background: bool,
@@ -158,6 +162,9 @@ struct Tray {
     icon: tray_icon::TrayIcon,
     open: tray_icon::menu::MenuItem,
     quit: tray_icon::menu::MenuItem,
+    /// In the menu only while tasks run: quitting alone lets them finish.
+    stop: tray_icon::menu::MenuItem,
+    working: bool,
     #[cfg(updates)]
     update: Option<tray_icon::menu::MenuItem>,
     #[cfg(updates)]
@@ -302,14 +309,18 @@ pub fn init(handle: AppHandle<State>, config: &configuration::Configuration) -> 
         click_handle.activate(token);
         click_handle.update(move |state, _| go_to(state, target));
     });
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let accounts = accounts::Accounts::open(config);
     DESKTOP.with(|slot| {
         *slot.borrow_mut() = Some(Desktop {
+            #[cfg(updates)]
+            left_working: accounts.left_working(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             tray,
             _handle: handle,
             autostart,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            accounts: accounts::Accounts::open(config),
+            accounts,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             arriving: false,
             #[cfg(updates)]
@@ -581,10 +592,15 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     .tray
                     .open
                     .set_text(genmubot_client_core::i18n::t("打开 Genmubot", &[]));
-                desktop
-                    .tray
-                    .quit
-                    .set_text(genmubot_client_core::i18n::t("退出 Genmubot", &[]));
+                desktop.tray.set_quit_text();
+            }
+            // Known limit: only the window's own account is looked at, so with tasks in another
+            // account alone the menu does not say that quitting leaves them running.
+            let working = crate::view::tasks_running(state);
+            if desktop.tray.working != working {
+                desktop.tray.working = working;
+                desktop.tray.set_quit_text();
+                desktop.tray.set_menu();
             }
             let finished = finished_jobs(&state.boot);
             if desktop.finished_jobs != finished {
@@ -640,6 +656,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     }
                 }
                 if state.startup_update
+                    && !desktop.left_working
                     && matches!(desktop.updater.phase(), updater::Phase::Ready(_))
                 {
                     desktop.updater.request_install(desktop.background);
@@ -694,6 +711,8 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                         && !notifications::native::app_focused()
                 }) {
                     NEXT_INSTALL.with(|slot| *slot.borrow_mut() = Some(request));
+                    // The backend's program is about to be replaced.
+                    genmubot_client_core::server::stop_work_with_app();
                     crate::controller::flush_preferences(state);
                     window_size::save();
                     tx.quit();
@@ -754,7 +773,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 if take_backend_start(
                     &mut desktop.pending_start,
                     &mut state.startup_update,
-                    update_current,
+                    update_current || desktop.left_working,
                 )
                 .is_some()
                 {
@@ -1558,6 +1577,12 @@ fn make_tray(
         true,
         None,
     );
+    let stop = MenuItem::with_id(
+        format!("{identity}-stop"),
+        t("停止任务并退出", &[]),
+        true,
+        None,
+    );
     #[cfg(updates)]
     let update = _update_enabled
         .then(|| MenuItem::with_id(format!("{identity}-update"), t("检查更新", &[]), true, None));
@@ -1581,6 +1606,7 @@ fn make_tray(
         .map_err(|error| error.to_string())?;
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
+    let stop_id = stop.id().clone();
     #[cfg(updates)]
     let update_id = update.as_ref().map(|item| item.id().clone());
     let menu_handle = handle.clone();
@@ -1590,7 +1616,10 @@ fn make_tray(
         }
         if event.id == open_id {
             menu_handle.open();
-        } else if event.id == quit_id {
+        } else if event.id == quit_id || event.id == stop_id {
+            if event.id == stop_id {
+                genmubot_client_core::server::stop_work_with_app();
+            }
             menu_handle.update(|state, tx| {
                 crate::controller::flush_preferences(state);
                 window_size::save();
@@ -1626,6 +1655,8 @@ fn make_tray(
         icon: tray,
         open,
         quit,
+        stop,
+        working: false,
         #[cfg(updates)]
         update,
         #[cfg(updates)]
@@ -1642,6 +1673,31 @@ impl Tray {
             return;
         }
         self.usage = board.clone();
+        self.set_menu();
+        let tip = edge::account_tip(board, &board["bars"][0]);
+        let tooltip: String = tip
+            .as_deref()
+            .or_else(|| board["empty"].as_str())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Genmubot")
+            .chars()
+            .take(127)
+            .collect();
+        let _ = self.icon.set_tooltip(Some(tooltip));
+    }
+
+    fn set_quit_text(&self) {
+        use genmubot_client_core::i18n::t;
+        self.quit.set_text(if self.working {
+            t("退出，任务继续做完", &[])
+        } else {
+            t("退出 Genmubot", &[])
+        });
+        self.stop.set_text(t("停止任务并退出", &[]));
+    }
+
+    fn set_menu(&self) {
+        let board = &self.usage;
         use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
         let menu = Menu::new();
         if let Some(groups) = board["groups"]
@@ -1673,17 +1729,10 @@ impl Tray {
             let _ = menu.append(update);
         }
         let _ = menu.append(&self.quit);
+        if self.working {
+            let _ = menu.append(&self.stop);
+        }
         self.icon.set_menu(Some(Box::new(menu)));
-        let tip = edge::account_tip(board, &board["bars"][0]);
-        let tooltip: String = tip
-            .as_deref()
-            .or_else(|| board["empty"].as_str())
-            .filter(|text| !text.is_empty())
-            .unwrap_or("Genmubot")
-            .chars()
-            .take(127)
-            .collect();
-        let _ = self.icon.set_tooltip(Some(tooltip));
     }
 
     #[cfg(updates)]

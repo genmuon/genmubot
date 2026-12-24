@@ -46,6 +46,7 @@ pub mod mcp;
 pub mod memory;
 pub mod node;
 pub mod oauth_html;
+pub mod outlive;
 #[allow(dead_code)]
 #[path = "../../shared/packed.rs"]
 pub mod packed;
@@ -248,6 +249,8 @@ pub struct App {
     #[cfg(test)]
     pub catalog_override: Option<Value>,
     pub shutting_down: Arc<AtomicBool>,
+    /// The desktop app that started this backend is gone (`outlive`).
+    pub outlived: Arc<AtomicBool>,
     pub storage_failed: Arc<AtomicBool>,
     pub workers_done: Arc<tokio::sync::Notify>,
     pub worker_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,

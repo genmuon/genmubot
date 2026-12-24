@@ -153,6 +153,15 @@ impl Accounts {
         }
     }
 
+    /// Whether an earlier run of the app left any account's work going. An update that installs
+    /// before the backends start would leave the app talking to an older one.
+    #[cfg(updates)]
+    pub fn left_working(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|account| genmubot_client_core::server::working_on(&account.profile))
+    }
+
     /// The folder of the account the window is on.
     pub fn profile(&self) -> &Path {
         &self.accounts[self.current].profile
@@ -391,7 +400,7 @@ impl Accounts {
 }
 
 /// The app is closing. The workers the window left finish saving what they were handed, then
-/// every account's backend stops, so nothing of theirs is running when the process goes.
+/// every account's backend stops, or finishes the work it has under way first.
 impl Drop for Accounts {
     fn drop(&mut self) {
         for account in &mut self.accounts {
@@ -399,7 +408,7 @@ impl Drop for Accounts {
                 let _ = worker.join();
             }
             if let Some(backend) = account.backend.take() {
-                backend.quit();
+                backend.leave();
             }
         }
     }
