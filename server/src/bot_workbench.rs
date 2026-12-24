@@ -12,6 +12,7 @@ mod messages;
 pub mod preview;
 pub mod receipts;
 pub mod threads;
+pub(crate) mod titles;
 
 #[cfg(unix)]
 pub use execution::ephemeral_cli;
@@ -55,6 +56,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     intro::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
+    titles::init(c)?;
     Ok(())
 }
 /// A completed run's reply is in its final messages, so the deltas that streamed it are only
