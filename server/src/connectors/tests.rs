@@ -1125,6 +1125,19 @@ async fn notion_sidebar_caches_missing_optional_tools_but_not_failed_calls() {
     }
 }
 
+/// Notion renamed the tools that list pages, and the widget said the owner had no pages.
+#[tokio::test]
+async fn a_notion_sidebar_nothing_can_list_is_not_an_empty_one() {
+    use axum::extract::{Query, State};
+
+    let a = crate::solo_app();
+    signed_in(&a.connectors, "notion");
+    mock(&a.connectors, listing(json!([{"name":"notion-search"}]))).await;
+    let asked = Query(serde_json::from_value(json!({})).unwrap());
+    let refusal = crate::connector_widgets::notion(State(a.clone()), asked).await;
+    assert_eq!(refusal.unwrap_err().1, "Notion 没有提供这项操作。");
+}
+
 #[tokio::test]
 async fn notion_sse_returns_the_matching_reply_without_waiting_for_eof() {
     use axum::{body::Body, response::IntoResponse, Json, Router};

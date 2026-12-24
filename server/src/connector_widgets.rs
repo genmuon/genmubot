@@ -511,14 +511,16 @@ fn notion_linked(a: &App) -> bool {
         .is_ok_and(|status| status["status"] != "disconnected" && status["error"].is_null())
 }
 
-/// A section of Notion's sidebar that lists pages: Notion's id for it, the tool whose name ends
-/// so, and what the widget calls it.
-const SHELVES: [(&str, &str, &str); 4] = [
-    ("favorites", "list-favorite-pages", "收藏"),
-    ("private", "list-private-pages", "私人"),
-    ("shared", "list-shared-pages", "共享"),
-    ("recents", "list-recent-pages", "最近"),
+/// A section of Notion's sidebar that lists pages: Notion's id for it, what [`LIST`] calls it,
+/// the end of the name of the tool that listed only it before, and what the widget calls it.
+const SHELVES: [(&str, &str, &str, &str); 4] = [
+    ("favorites", "favorites", "list-favorite-pages", "收藏"),
+    ("private", "private", "list-private-pages", "私人"),
+    ("shared", "shared", "list-shared-pages", "共享"),
+    ("recents", "recent", "list-recent-pages", "最近"),
 ];
+/// The one tool that lists any of them, by its `source`.
+const LIST: &str = "list-pages";
 /// What Notion's sidebar holds until its owner rearranges it.
 const USUAL: [&str; 4] = ["favorites", "teamspaces", "shared", "private"];
 /// One teamspace as a section: this and its id. `teamspaces` is all the owner has joined.
@@ -584,6 +586,10 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
         wanted = USUAL.map(str::to_owned).to_vec();
     }
     let reads = queue(&wanted, &teams, &names);
+    // Notion renamed its tools once: a section nothing can list is not an empty one.
+    if reads.is_empty() && wanted.iter().any(|id| SHELVES.iter().any(|s| s.0 == id)) {
+        return Err(bad("Notion 没有提供这项操作。"));
+    }
     // Every call opens a session of its own, so they go out together.
     let asked = reads.iter().map(|(_, tool, body)| call(tool, body.clone()));
     let found = futures_util::future::join_all(asked).await;
@@ -626,8 +632,10 @@ fn queue<'a>(
     let tool = |end: &str| names.iter().find(|name| name.ends_with(end)).copied();
     let mut reads: Vec<(&str, &str, Value)> = Vec::new();
     for section in wanted {
-        if let Some((_, end, label)) = SHELVES.iter().find(|(id, ..)| id == section) {
-            reads.extend(tool(end).map(|tool| (*label, tool, json!({"limit": SHELF}))));
+        if let Some((_, source, end, label)) = SHELVES.iter().find(|(id, ..)| id == section) {
+            let any = tool(LIST).map(|tool| (tool, json!({"source": source, "limit": SHELF})));
+            let own = || tool(end).map(|tool| (tool, json!({"limit": SHELF})));
+            reads.extend(any.or_else(own).map(|(tool, body)| (*label, tool, body)));
         } else if let Some(search) = search_tool(names) {
             // A teamspace has no list of its own: a search for nothing, kept to what is in it.
             let only = section.strip_prefix(TEAM);
@@ -1312,6 +1320,19 @@ mod tests {
     }
 
     #[test]
+    fn one_tool_lists_every_section_by_its_source() {
+        let wanted = SHELVES.map(|(id, ..)| id.to_owned());
+        // Its own tool is only asked where Notion has no tool for all of them.
+        let names = ["notion-list-private-pages", "notion-list-pages"];
+        let asked = queue(&wanted, &[], &names);
+        assert!(asked.iter().all(|(_, tool, _)| *tool == names[1]));
+        let sources: Vec<_> = asked.iter().map(|(.., body)| &body["source"]).collect();
+        assert_eq!(sources, ["favorites", "private", "shared", "recent"]);
+        let own = queue(&wanted, &[], &names[..1]);
+        assert_eq!(own, [("私人", names[0], json!({"limit": SHELF}))]);
+    }
+
+    #[test]
     fn joined_teamspaces_come_with_their_names() {
         let reply = text(
             json!({"joinedTeams":[{"type":"team","id":"3f00-5e62","name":"HQ","role":"owner"}],
@@ -1606,7 +1627,7 @@ mod tests {
                         "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
                             {"name":"notion-get-sidebar-tabs"},
                             {"name":"notion-get-teams"},
-                            {"name":"notion-list-private-pages"},
+                            {"name":"notion-list-pages"},
                             {"name":"notion-search"},
                             {"name":"notion-update-page"},
                             {"name":"notion-create-pages"},
@@ -1619,7 +1640,7 @@ mod tests {
                             let reply_json = match name.as_str() {
                                 "notion-get-sidebar-tabs" => json!({"config":{"tabs":[{"sections":["private"]}]}}),
                                 "notion-get-teams" => json!({"joinedTeams":[{"id":"team-1","name":"Engineering"}]}),
-                                "notion-list-private-pages" => {
+                                "notion-list-pages" => {
                                     list_count.fetch_add(1, Ordering::SeqCst);
                                     json!({"results":[{"title":"Doc","url":"https://app.notion.com/p/0123456789abcdef0123456789abcdef"}]})
                                 }
