@@ -211,10 +211,10 @@ fn draw(book: &mut Book, op: &Op) -> Option<Op> {
         }
         Op::Styles { sheet, cells } => {
             let i = at(sheet)?;
-            let held = &book.sheets[i].cells;
+            let held = &book.sheets[i];
             let before = cells
                 .iter()
-                .map(|&(r, c, _)| (r, c, held.get(&(r, c)).map_or(0, |cell| cell.style)))
+                .map(|&(r, c, _)| (r, c, held.style_at(r, c)))
                 .collect();
             book.set_styles(i, cells);
             Some(Op::Styles {
@@ -394,12 +394,8 @@ pub(super) fn toggle(s: &mut State, key: &str, italic: bool) {
 }
 
 fn chosen(book: &Book, doc: &Doc) -> Option<sheet::Style> {
-    let style = book
-        .sheets
-        .get(doc.at)?
-        .cells
-        .get(&doc.cursor)
-        .map_or(0, |cell| cell.style);
+    let (row, col) = doc.cursor;
+    let style = book.sheets.get(doc.at)?.style_at(row, col);
     Some(book.styles.get(style).cloned().unwrap_or_default())
 }
 

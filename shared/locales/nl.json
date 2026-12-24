@@ -4380,7 +4380,7 @@
     "这个地址返回了 {0}": "Deze URL gaf {0} terug",
     "这个地址返回的不是模型列表": "Deze URL gaf geen modellijst terug",
     "这个工作表不能改": "Dit werkblad kan niet worden bewerkt",
-    "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列": "Dit blad heeft opmerkingen, een draaitabel of een filter. Voeg rijen en kolommen toe of verwijder ze in Excel",
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列": "Opmerkingen, een draaitabel, formulierbesturingselementen, voorwaardelijke opmaak of een filter gebruiken deze cellen. Voeg rijen en kolommen toe of verwijder ze in Excel",
     "这个应用没有专属挂件。": "Deze app heeft geen eigen widget.",
     "这个挂件刚被改过，重新看一下再允许": "Deze widget is zojuist veranderd. Bekijk hem opnieuw voordat je hem toestaat",
     "这个操作不能修改": "Deze actie kan niet worden bewerkt",

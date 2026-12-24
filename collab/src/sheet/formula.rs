@@ -1,13 +1,12 @@
 //! Formulas: how their references follow rows and columns that move, and what the common ones
 //! come to, so a changed number shows in its totals without Excel.
 // Known limit: no array formulas, defined names, structured references or functions beyond
-// `call`'s; a cell holding one keeps the result the file stored.
-use std::collections::{BTreeSet, HashMap};
+// `call`'s; a cell holding one keeps the result the file stored until something it reads changes.
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{column_name, format, Book, Kind, MAX_COL, MAX_ROW};
+use super::{column_name, format, Book, Cell, Holds, Kind, MAX_COL, MAX_ROW};
 
-/// The most cells one working-out reads. Past it the rest keep the results they have.
-const READ_LIMIT: usize = 2_000_000;
 const LOST: &str = "#REF!";
 
 /// One corner of a reference, each part with whether `$` holds it. `A:C` has no row, `1:3` no
@@ -292,8 +291,14 @@ fn tokens(formula: &str) -> Vec<(Token, usize, usize)> {
                         end = word_end(end + 1);
                     }
                     at = end;
+                    // Excel drops the digits past its fifteen, so more of them are not read here.
+                    let digits = formula[from..at].split(['e', 'E']).next();
+                    let digits = digits.unwrap_or_default().trim_start_matches(['0', '.']);
+                    let digits = digits.bytes().filter(u8::is_ascii_digit).count();
                     let token = formula[from..at]
                         .parse()
+                        .ok()
+                        .filter(|n: &f64| digits <= 15 && n.is_finite())
                         .map_or(Token::Other, Token::Number);
                     out.push((token, from, at));
                     continue;
@@ -354,6 +359,14 @@ pub(super) fn filled(formula: &str, rows: i64, cols: i64) -> String {
             Some(Area { from, to })
         });
         Some(moved.map_or_else(|| LOST.to_owned(), |area| area.write()))
+    })
+}
+
+/// Whether `formula`, written on sheet `home`, points at `sheet`.
+pub(super) fn reaches(formula: &str, home: &str, sheet: &str) -> bool {
+    tokens(formula).iter().any(|(token, ..)| {
+        matches!(token, Token::Area(named, _)
+            if named.as_deref().unwrap_or(home).eq_ignore_ascii_case(sheet))
     })
 }
 
@@ -435,6 +448,46 @@ impl Move {
         }
     }
 
+    /// Whether an area has more or less in it after this, rather than the same cells elsewhere.
+    fn cuts(&self, area: &Area) -> bool {
+        let part = |c: Corner| if self.rows { c.row } else { c.col };
+        let Some((from, _)) = part(area.from) else {
+            // Whole columns stay where they are while the rows in them move.
+            return true;
+        };
+        let to = area.to.and_then(part).map_or(from, |(to, _)| to);
+        let (from, to) = (from.min(to), from.max(to));
+        if self.insert {
+            from < self.at && self.at <= to
+        } else {
+            from < self.at.saturating_add(self.count) && self.at <= to
+        }
+    }
+
+    /// Whether `formula` may come to something else after this. `named` says so of a name.
+    pub fn stirs(
+        &self,
+        formula: &str,
+        home: &str,
+        sheet: &str,
+        named: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        tokens(formula).iter().any(|(token, from, to)| match token {
+            Token::Area(at, area) => {
+                at.as_deref().unwrap_or(home).eq_ignore_ascii_case(sheet) && self.cuts(area)
+            }
+            Token::Name(name) => named(&name.to_lowercase()),
+            Token::Function(name) => {
+                roams(name)
+                    || matches!(name.as_str(), "ROW" | "COLUMN" | "CELL" | "FORMULATEXT")
+                    || named(&name.to_lowercase())
+            }
+            Token::Error(what) => what == "#",
+            Token::Other => formula[*from..*to].starts_with(':'),
+            _ => false,
+        })
+    }
+
     /// `formula`, written on sheet `home`, after this happened on `sheet`.
     pub fn formula(&self, formula: &str, home: &str, sheet: &str) -> String {
         replaced(formula, |named, area| {
@@ -447,6 +500,19 @@ impl Move {
 }
 
 // ---- Working out ----
+//
+// A result is Excel's own or there is none. Whatever depends on a function this module does not
+// have, on rounding or sorting it cannot be sure Excel does the same way, or on how a region
+// writes dates and money is `Unknown`, and the cell goes without a result until Excel opens it.
+// Known limit: numbers read and write with a decimal point, as English and East Asian Excel do.
+
+/// How deep parentheses, signs and functions nest, and how tall a formula's tree grows: a long
+/// `1+1+…` leans left without nesting. Both are walked by recursion.
+const NEST: usize = 64;
+const TALL: usize = 256;
+/// The most characters (UTF-16 units) a cell holds, and a formula.
+const CELL_TEXT: usize = 32_767;
+const FORMULA_TEXT: usize = 8_192;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Value {
@@ -457,20 +523,32 @@ pub(super) enum Value {
     Error(String),
 }
 
-/// Something this module does not work out: the cell keeps what it had.
+/// Something this module does not work out.
 #[derive(Debug)]
 struct Unknown;
 
 type Known<T> = Result<T, Unknown>;
+/// The inner error is one of Excel's: what a function given it comes to.
+type Checked<T> = Known<Result<T, Value>>;
 
 fn error(what: &str) -> Value {
     Value::Error(what.to_owned())
 }
 
+type Bounds = (u32, u32, u32, u32);
+
 #[derive(Clone, Copy, Debug)]
 struct Cells {
     sheet: usize,
-    bounds: (u32, u32, u32, u32),
+    bounds: Bounds,
+}
+
+impl Cells {
+    /// Rows and columns, less one.
+    fn size(&self) -> (u32, u32) {
+        let (r0, c0, r1, c1) = self.bounds;
+        (r1 - r0, c1 - c0)
+    }
 }
 
 #[derive(Debug)]
@@ -493,6 +571,29 @@ struct Parser<'a> {
     depth: usize,
 }
 
+fn parse(book: &Book, home: usize, formula: &str) -> Option<Node> {
+    if formula.len() > FORMULA_TEXT && formula.chars().count() > FORMULA_TEXT {
+        return None;
+    }
+    let mut parser = Parser {
+        book,
+        home,
+        tokens: tokens(formula).into_iter().map(|(t, ..)| t).collect(),
+        at: 0,
+        depth: 0,
+    };
+    let (node, _) = parser.pair(1).ok()?;
+    (parser.at == parser.tokens.len()).then_some(node)
+}
+
+fn taller(height: usize) -> Known<usize> {
+    if height < TALL {
+        Ok(height + 1)
+    } else {
+        Err(Unknown)
+    }
+}
+
 impl Parser<'_> {
     fn take(&mut self, wanted: &Token) -> bool {
         let here = self.tokens.get(self.at) == Some(wanted);
@@ -500,12 +601,19 @@ impl Parser<'_> {
         here
     }
 
-    fn pair(&mut self, least: u8) -> Known<Node> {
+    fn deeper(&mut self) -> Known<()> {
         self.depth += 1;
-        if self.depth > 64 {
-            return Err(Unknown);
+        if self.depth > NEST {
+            Err(Unknown)
+        } else {
+            Ok(())
         }
-        let mut left = self.one()?;
+    }
+
+    /// A tree and its height.
+    fn pair(&mut self, least: u8) -> Known<(Node, usize)> {
+        self.deeper()?;
+        let (mut left, mut height) = self.one()?;
         while let Some(Token::Sign(sign)) = self.tokens.get(self.at) {
             let sign = *sign;
             let level = match sign {
@@ -520,27 +628,30 @@ impl Parser<'_> {
                 break;
             }
             self.at += 1;
-            let right = self.pair(level + 1)?;
+            let (right, other) = self.pair(level + 1)?;
+            height = taller(height.max(other))?;
             left = Node::Pair(sign, Box::new(left), Box::new(right));
         }
         self.depth -= 1;
-        Ok(left)
+        Ok((left, height))
     }
 
-    fn one(&mut self) -> Known<Node> {
+    fn one(&mut self) -> Known<(Node, usize)> {
         let token = self.tokens.get(self.at).cloned().ok_or(Unknown)?;
         self.at += 1;
+        let mut height = 1;
         let mut node = match token {
-            Token::Sign("-") => {
-                self.depth += 1;
-                if self.depth > 64 {
-                    return Err(Unknown);
-                }
-                let node = Node::Minus(Box::new(self.one()?));
+            Token::Sign(sign @ ("-" | "+")) => {
+                self.deeper()?;
+                let (node, tall) = self.one()?;
                 self.depth -= 1;
-                node
+                height = taller(tall)?;
+                if sign == "-" {
+                    Node::Minus(Box::new(node))
+                } else {
+                    node
+                }
             }
-            Token::Sign("+") => self.one()?,
             Token::Number(n) => Node::Value(Value::Number(n)),
             Token::Text(words) => Node::Value(Value::Text(words)),
             Token::Error(what) => Node::Value(Value::Error(what)),
@@ -550,26 +661,16 @@ impl Parser<'_> {
             Token::Name(name) if name.eq_ignore_ascii_case("false") => {
                 Node::Value(Value::Bool(false))
             }
-            Token::Area(sheet, area) => {
-                let sheet = match sheet {
-                    Some(name) => self
-                        .book
-                        .sheets
-                        .iter()
-                        .position(|s| s.name.eq_ignore_ascii_case(&name))
-                        .ok_or(Unknown)?,
-                    None => self.home,
-                };
-                Node::Cells(Cells {
-                    sheet,
-                    bounds: area.bounds(),
-                })
-            }
+            Token::Area(sheet, area) => Node::Cells(Cells {
+                sheet: sheet_at(self.book, self.home, sheet.as_deref()).ok_or(Unknown)?,
+                bounds: area.bounds(),
+            }),
             Token::Open => {
-                let node = self.pair(1)?;
+                let (node, tall) = self.pair(1)?;
                 if !self.take(&Token::Close) {
                     return Err(Unknown);
                 }
+                height = tall;
                 node
             }
             Token::Function(name) => {
@@ -579,7 +680,11 @@ impl Parser<'_> {
                     loop {
                         match self.tokens.get(self.at) {
                             Some(Token::Comma | Token::Close) => args.push(Node::Missing),
-                            _ => args.push(self.pair(1)?),
+                            _ => {
+                                let (arg, tall) = self.pair(1)?;
+                                height = height.max(taller(tall)?);
+                                args.push(arg);
+                            }
                         }
                         if self.take(&Token::Close) {
                             break;
@@ -589,160 +694,563 @@ impl Parser<'_> {
                         }
                     }
                 }
+                // What is summed is as large as what is tested, whatever the formula says.
+                if matches!(name.as_str(), "SUMIF" | "AVERAGEIF") {
+                    if let [Node::Cells(tested), _, Node::Cells(summed)] = &mut args[..] {
+                        let (rows, cols) = tested.size();
+                        let (r0, c0, ..) = summed.bounds;
+                        if r0 + rows >= MAX_ROW || c0 + cols >= MAX_COL {
+                            return Err(Unknown);
+                        }
+                        summed.bounds = (r0, c0, r0 + rows, c0 + cols);
+                    }
+                }
                 Node::Call(name, args)
             }
             _ => return Err(Unknown),
         };
         while self.take(&Token::Sign("%")) {
+            height = taller(height)?;
             node = Node::Percent(Box::new(node));
         }
-        Ok(node)
+        Ok((node, height))
+    }
+}
+
+fn sheet_at(book: &Book, home: usize, name: Option<&str>) -> Option<usize> {
+    match name {
+        Some(name) => book
+            .every_sheet()
+            .position(|sheet| sheet.name.eq_ignore_ascii_case(name)),
+        None => Some(home),
     }
 }
 
 type At = (usize, u32, u32);
 
-struct Work<'a> {
-    book: &'a Book,
-    done: HashMap<At, Value>,
-    read: std::cell::Cell<usize>,
+/// The fifteen digits Excel compares numbers by and writes them with.
+fn fifteen(n: f64) -> f64 {
+    format!("{n:.14e}").parse().unwrap_or(n)
 }
 
-fn number_in(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let (text, scale) = match text.strip_suffix('%') {
-        Some(text) => (text, 0.01),
+/// The number a text reads as. `Unknown` when Excel may read one this module does not: a date, a
+/// time, an amount of money, more digits than it keeps.
+fn number_in(text: &str) -> Known<Option<f64>> {
+    let text = text.trim_matches(' ');
+    if !text.contains(char::is_numeric) {
+        return Ok(None);
+    }
+    let (body, scale) = match text.strip_suffix('%') {
+        Some(body) => (body, 100.0),
         None => (text, 1.0),
     };
-    let plain = text.replace(',', "");
-    plain
+    let plain = body
         .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
-        .then(|| plain.parse::<f64>().ok())
-        .flatten()
-        .map(|n| n * scale)
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'));
+    if let Some(n) = body.parse::<f64>().ok().filter(|_| plain) {
+        let digits = body.split(['e', 'E']).next().unwrap_or_default();
+        let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+        return if digits <= 15 && n.is_finite() {
+            Ok(Some(n / scale))
+        } else {
+            Err(Unknown)
+        };
+    }
+    // `Q1` and `PO-12` are words. `5 May`, `1:30 PM` and their like in Chinese or Japanese may be dates.
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let counted = text.starts_with(|c: char| c.is_numeric() || matches!(c, '.' | '-' | '+'));
+    let parted = text.matches(['/', '.', '-']).count() > 1;
+    let dated = |word: &str| match word {
+        "a" | "p" | "am" | "pm" | "e" => counted,
+        // Japanese eras: `R6.1.1`.
+        "r" | "h" | "s" | "t" | "m" => parted,
+        _ => {
+            word.len() > 2 && MONTHS.iter().any(|month| month.starts_with(word))
+                || word
+                    .chars()
+                    .all(|c| "年月日时時分秒上下午前後令和平成昭大正明治元".contains(c))
+        }
+    };
+    let lower = text.to_lowercase();
+    let mut words = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty());
+    if words.all(dated) {
+        Err(Unknown)
+    } else {
+        Ok(None)
+    }
 }
 
-fn as_number(value: &Value) -> Result<f64, Value> {
-    match value {
+fn as_number(value: &Value) -> Checked<f64> {
+    Ok(match value {
         Value::Empty => Ok(0.0),
         Value::Number(n) => Ok(*n),
         Value::Bool(b) => Ok(f64::from(u8::from(*b))),
-        Value::Text(text) => number_in(text).ok_or_else(|| error("#VALUE!")),
+        Value::Text(text) => number_in(text)?.ok_or_else(|| error("#VALUE!")),
         Value::Error(_) => Err(value.clone()),
-    }
+    })
 }
 
-fn as_text(value: &Value) -> Result<String, Value> {
-    match value {
+fn as_text(value: &Value) -> Checked<String> {
+    Ok(match value {
         Value::Empty => Ok(String::new()),
-        Value::Number(n) => Ok(format::general(*n)),
+        Value::Number(n) => {
+            let n = fifteen(*n);
+            // Outside these Excel turns to 1E+15 at points this module does not know.
+            if n != 0.0 && !(1e-4..1e15).contains(&n.abs()) {
+                return Err(Unknown);
+            }
+            Ok(n.to_string())
+        }
         Value::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.to_owned()),
         Value::Text(text) => Ok(text.clone()),
         Value::Error(_) => Err(value.clone()),
+    })
+}
+
+fn truth_in(text: &str) -> bool {
+    text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false")
+}
+
+fn as_bool(value: &Value) -> Checked<bool> {
+    match value {
+        Value::Text(text) if truth_in(text) || number_in(text)?.is_some() => Err(Unknown),
+        Value::Text(_) => Ok(Err(error("#VALUE!"))),
+        other => Ok(as_number(other)?.map(|n| n != 0.0)),
     }
 }
 
-fn as_bool(value: &Value) -> Result<bool, Value> {
-    match value {
-        Value::Text(text) if text.eq_ignore_ascii_case("true") => Ok(true),
-        Value::Text(text) if text.eq_ignore_ascii_case("false") => Ok(false),
-        Value::Text(_) => Err(error("#VALUE!")),
-        other => as_number(other).map(|n| n != 0.0),
+/// Signs compare fifteen digits, look-ups and criteria (`exact`) every bit. Where the two could
+/// tell a pair apart, only what is sure either way is said.
+fn number_order(a: f64, b: f64, exact: bool) -> Known<Ordering> {
+    let apart = (a - b).abs() / a.abs().max(b.abs());
+    // Writing the digits out is slow, and further apart than this they differ.
+    let alike = a == b || (apart < 1e-13 && fifteen(a) == fifteen(b));
+    if a == b || (!exact && alike && apart < 5e-16) {
+        Ok(Ordering::Equal)
+    } else if alike || apart < 9e-16 {
+        Err(Unknown)
+    } else {
+        Ok(a.total_cmp(&b))
+    }
+}
+
+/// Full-width letters as plain ones and hiragana as katakana: texts only this makes alike are
+/// ones Excel may or may not tell apart.
+fn loosely(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            c => c,
+        })
+        .collect()
+}
+
+/// Half-width kana, and accents written on their own.
+fn composed(text: &str) -> bool {
+    text.contains(
+        |c| matches!(c, '\u{ff61}'..='\u{ff9f}' | '\u{300}'..='\u{36f}' | '\u{3099}'..='\u{309a}'),
+    )
+}
+
+fn same_text(a: &str, b: &str) -> Known<bool> {
+    if a.is_ascii() && b.is_ascii() {
+        Ok(a.eq_ignore_ascii_case(b))
+    } else if a.to_lowercase() == b.to_lowercase() {
+        Ok(true)
+    } else if loosely(a) == loosely(b)
+        || (!a.is_ascii() && !b.is_ascii() && (composed(a) || composed(b)))
+    {
+        Err(Unknown)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Excel sorts by the rules of a language: sure only for plain letters, digits and spaces.
+fn text_order(a: &str, b: &str) -> Known<Ordering> {
+    let simple = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ');
+    if a.is_empty() || b.is_empty() || (simple(a) && simple(b)) {
+        Ok(a.to_lowercase().cmp(&b.to_lowercase()))
+    } else if same_text(a, b)? {
+        Ok(Ordering::Equal)
+    } else {
+        Err(Unknown)
+    }
+}
+
+/// What an empty cell counts as beside `other`.
+fn blank(other: &Value) -> Value {
+    match other {
+        Value::Text(_) => Value::Text(String::new()),
+        Value::Bool(_) => Value::Bool(false),
+        _ => Value::Number(0.0),
+    }
+}
+
+fn equal(a: &Value, b: &Value, exact: bool) -> Known<bool> {
+    match (a, b) {
+        (Value::Empty, _) => equal(&blank(b), b, exact),
+        (_, Value::Empty) => equal(a, &blank(a), exact),
+        (Value::Number(a), Value::Number(b)) => Ok(number_order(*a, *b, exact)?.is_eq()),
+        (Value::Text(a), Value::Text(b)) => same_text(a, b),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+        (Value::Error(_), _) | (_, Value::Error(_)) => Err(Unknown),
+        _ => Ok(false),
     }
 }
 
 /// Excel's order: numbers, then text without regard to case, then FALSE and TRUE.
-fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+fn compare(a: &Value, b: &Value, exact: bool) -> Known<Ordering> {
     let rank = |v: &Value| match v {
         Value::Text(_) => 1,
         Value::Bool(_) => 2,
         _ => 0,
     };
     match (a, b) {
-        (Value::Empty, Value::Text(t)) => "".cmp(t.as_str()),
-        (Value::Text(t), Value::Empty) => t.as_str().cmp(""),
-        (Value::Empty, Value::Bool(b)) => false.cmp(b),
-        (Value::Bool(a), Value::Empty) => a.cmp(&false),
-        (Value::Text(a), Value::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        _ if rank(a) != rank(b) => rank(a).cmp(&rank(b)),
-        _ => as_number(a)
-            .unwrap_or(0.0)
-            .total_cmp(&as_number(b).unwrap_or(0.0)),
+        (Value::Empty, Value::Empty) => Ok(Ordering::Equal),
+        (Value::Empty, _) => compare(&blank(b), b, exact),
+        (_, Value::Empty) => compare(a, &blank(a), exact),
+        (Value::Number(a), Value::Number(b)) => number_order(*a, *b, exact),
+        (Value::Text(a), Value::Text(b)) => text_order(a, b),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
+        (Value::Error(_), _) | (_, Value::Error(_)) => Err(Unknown),
+        _ => Ok(rank(a).cmp(&rank(b))),
     }
 }
 
 fn close(value: f64) -> Value {
-    if value.is_finite() {
-        // The last bit of 0.1+0.2 is not something anyone typed: fifteen digits, as Excel keeps.
-        let tidy: f64 = format!("{value:.14e}").parse().unwrap_or(value);
-        Value::Number(if tidy == 0.0 { 0.0 } else { tidy })
-    } else {
+    if !value.is_finite() {
         error("#NUM!")
+    } else if value.is_normal() {
+        Value::Number(value)
+    } else {
+        Value::Number(0.0)
     }
 }
 
-/// `*` and `?` as Excel's criteria read them, `~` before one meaning itself.
-fn like(pattern: &[char], text: &[char]) -> bool {
-    match pattern.first() {
-        None => text.is_empty(),
-        Some('*') => (0..=text.len()).any(|i| like(&pattern[1..], &text[i..])),
-        Some('?') => !text.is_empty() && like(&pattern[1..], &text[1..]),
-        Some('~') if matches!(pattern.get(1), Some('*' | '?' | '~')) => {
-            text.first() == pattern.get(1) && like(&pattern[2..], &text[1..])
+/// A sum, unless it cancels down to what may be rounding alone: Excel calls some of those 0.
+fn total(numbers: impl IntoIterator<Item = f64>) -> Known<Value> {
+    let (mut sum, mut most) = (0.0f64, 0.0f64);
+    for n in numbers {
+        sum += n;
+        most = most.max(n.abs()).max(sum.abs());
+    }
+    if sum != 0.0 && sum.abs() < most * 1e-14 {
+        Err(Unknown)
+    } else {
+        Ok(close(sum))
+    }
+}
+
+fn power(a: f64, b: f64) -> Value {
+    match (a == 0.0, b) {
+        (true, 0.0) => error("#NUM!"),
+        (true, b) if b < 0.0 => error("#DIV/0!"),
+        _ => close(a.powf(b)),
+    }
+}
+
+/// The whole number below, when a last digit off could not make it another.
+fn floor(n: f64) -> Known<f64> {
+    if n == n.floor() || fifteen(n).floor() == n.floor() {
+        Ok(n.floor())
+    } else {
+        Err(Unknown)
+    }
+}
+
+/// `n` at `places` decimals, from its decimal digits as Excel does: 1.005 is a half there and
+/// not in binary. `up` says from what is cut off, out of how much, whether the last digit grows.
+fn rounded(n: f64, places: f64, up: fn(u128, u128) -> bool) -> Known<f64> {
+    if places.fract() != 0.0 || places.abs() > 300.0 {
+        return Err(Unknown);
+    }
+    let places = places as i32;
+    let cut = |text: String| -> Option<f64> {
+        let (digits, exponent) = text.split_once('e')?;
+        let decimals = digits.split_once('.').map_or(0, |(_, d)| d.len() as i32);
+        let digits: u128 = digits.replace('.', "").parse().ok()?;
+        let drop = decimals - exponent.parse::<i32>().ok()? - places;
+        if drop <= 0 {
+            return text.parse().ok();
         }
-        Some(c) => text.first() == Some(c) && like(&pattern[1..], &text[1..]),
+        let step = 10u128.pow(drop.min(20) as u32);
+        let whole = digits / step + u128::from(up(digits % step, step));
+        format!("{whole}e{}", -places).parse().ok()
+    };
+    // All its digits, and the fifteen Excel goes by.
+    let one = cut(format!("{:e}", n.abs())).ok_or(Unknown)?;
+    let other = cut(format!("{:.14e}", n.abs())).ok_or(Unknown)?;
+    if one == other {
+        Ok(one * n.signum())
+    } else {
+        Err(Unknown)
     }
 }
 
-/// Whether a cell meets a criterion: `>=10`, `<>done`, `app*`, or a value it equals.
-fn meets(value: &Value, wanted: &Value) -> bool {
-    let words = match wanted {
-        Value::Text(words) => words.as_str(),
-        other => return compare(value, other).is_eq() && !matches!(value, Value::Empty),
+const HALF_UP: fn(u128, u128) -> bool = |rest, step| rest * 2 >= step;
+
+/// What TEXT says: the plain number formats and the dates every region writes alike.
+fn written(n: f64, code: &str, date1904: bool) -> Known<String> {
+    if code == "@" || code.eq_ignore_ascii_case("general") {
+        return as_text(&Value::Number(n))?.map_err(|_| Unknown);
+    }
+    let (body, percent) = match code.strip_suffix('%') {
+        Some(body) => (body, 2),
+        None => (code, 0),
     };
-    let (sign, rest) = ["<>", "<=", ">=", "<", ">", "="]
-        .iter()
-        .find_map(|sign| Some((*sign, words.strip_prefix(sign)?)))
-        .unwrap_or(("=", words));
-    if let Some(n) = number_in(rest) {
-        let here = match value {
-            Value::Number(here) => *here,
-            Value::Text(text) if matches!(sign, "=" | "<>") => match number_in(text) {
-                Some(here) => here,
-                None => return sign == "<>",
+    let (whole, decimals) = body.split_once('.').unwrap_or((body, "0"));
+    let zeros = |text: &str| !text.is_empty() && text.bytes().all(|b| b == b'0');
+    if (whole == "#,##0" || zeros(whole)) && zeros(decimals) {
+        let places = body.split_once('.').map_or(0, |(_, d)| d.len()) as i32 + percent;
+        // Past fifteen digits Excel writes zeros.
+        if places > 15 || n.abs() * 10f64.powi(places) >= 1e15 {
+            return Err(Unknown);
+        }
+        let n = rounded(n, f64::from(places), HALF_UP)?;
+        if n == 0.0 && n.is_sign_negative() {
+            return Err(Unknown);
+        }
+        return Ok(format::show(n, code));
+    }
+    let (mut time, mut quoted) = (false, false);
+    let chars: Vec<char> = code.to_lowercase().chars().collect();
+    for run in chars.chunk_by(|a, b| a == b) {
+        let known = match (run[0], run.len()) {
+            ('"', n) => {
+                quoted ^= n % 2 == 1;
+                n < 3
+            }
+            _ if quoted => true,
+            ('h' | 's', n) => {
+                time = true;
+                n < 3
+            }
+            ('y', n) => n == 2 || n == 4,
+            ('m' | 'd', n) => n < 5,
+            (c, _) => " /-:.年月日".contains(c),
+        };
+        if !known {
+            return Err(Unknown);
+        }
+    }
+    // Before March 1900 Excel's days are one off the calendar's.
+    if quoted
+        || (time && code.contains('"'))
+        || date1904
+        || !(61.0..2_958_466.0).contains(&n)
+        || !format::is_date(code)
+    {
+        return Err(Unknown);
+    }
+    let day = floor(n)?;
+    if !time {
+        return Ok(format::show(day, code));
+    }
+    // A part of a second is cut off by some formats and rounded by others.
+    let seconds = (n - day) * 86_400.0;
+    if (seconds - seconds.round()).abs() > 1e-3 || seconds.round() >= 86_400.0 {
+        return Err(Unknown);
+    }
+    Ok(format::show(n, code))
+}
+
+/// A pattern with `*` and `?` as Excel reads them, `~` before one meaning itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Star,
+    Any,
+    Is(char),
+}
+
+fn pattern(text: &str) -> Option<Vec<Part>> {
+    if !text.contains(['*', '?', '~']) {
+        return None;
+    }
+    let mut chars = text.chars().peekable();
+    let mut out = Vec::new();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '*' => Part::Star,
+            '?' => Part::Any,
+            '~' => Part::Is(
+                chars
+                    .next_if(|c| matches!(c, '*' | '?' | '~'))
+                    .unwrap_or('~'),
+            ),
+            c => Part::Is(c),
+        });
+    }
+    Some(out)
+}
+
+/// Only the last star is ever tried again, so this never takes more steps than one text's length
+/// times the other's.
+fn like(pattern: &[Part], text: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(Part::Star) => {
+                star = Some((p, t));
+                p += 1;
+                continue;
+            }
+            Some(Part::Any) => {}
+            Some(Part::Is(c)) if *c == text[t] => {}
+            _ => {
+                let Some((at, from)) = star else { return false };
+                star = Some((at, from + 1));
+                (p, t) = (at + 1, from + 1);
+                continue;
+            }
+        }
+        (p, t) = (p + 1, t + 1);
+    }
+    pattern[p..].iter().all(|part| *part == Part::Star)
+}
+
+/// Text to look for, as it is or with stars.
+struct Wanted {
+    text: String,
+    pattern: Option<(Vec<Part>, Vec<Part>)>,
+}
+
+impl Wanted {
+    fn new(text: &str, stars: bool) -> Known<Wanted> {
+        // Longer than this Excel gives up on it.
+        if text.chars().count() > 255 {
+            return Err(Unknown);
+        }
+        let parts = stars.then(|| pattern(&text.to_lowercase())).flatten();
+        Ok(Wanted {
+            text: text.to_owned(),
+            pattern: parts.zip(pattern(&loosely(text))),
+        })
+    }
+
+    fn is(&self, text: &str) -> Known<bool> {
+        let Some((parts, loose)) = &self.pattern else {
+            return same_text(&self.text, text);
+        };
+        if like(parts, &text.to_lowercase()) {
+            Ok(true)
+        } else if !text.is_ascii() && (composed(text) || like(loose, &loosely(text))) {
+            Err(Unknown)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Steps a look at `text` takes at worst.
+    fn cost(&self, text: &str) -> usize {
+        match &self.pattern {
+            Some((parts, _)) => parts.len() * text.len() / 32,
+            None => text.len() / 32,
+        }
+    }
+}
+
+/// What COUNTIF and its kin test for: `>=10`, `app*`, or a value.
+enum Criterion {
+    Number(&'static str, f64),
+    Bool(bool),
+    Words(Wanted),
+    Order(&'static str, String),
+    /// `<>` alone: any cell with something in it.
+    Held,
+}
+
+impl Criterion {
+    fn new(wanted: &Value) -> Known<Criterion> {
+        let text = match wanted {
+            Value::Empty => return Ok(Criterion::Number("=", 0.0)),
+            Value::Number(n) => return Ok(Criterion::Number("=", *n)),
+            Value::Bool(b) => return Ok(Criterion::Bool(*b)),
+            Value::Error(_) => return Err(Unknown),
+            Value::Text(text) => text,
+        };
+        let (sign, rest) = ["<>", "<=", ">=", "<", ">", "="]
+            .iter()
+            .find_map(|sign| Some((*sign, text.strip_prefix(sign)?)))
+            .unwrap_or(("=", text));
+        match sign {
+            "<>" if rest.is_empty() => return Ok(Criterion::Held),
+            // Empty cells meet these, the ones the file does not have too.
+            "<>" => return Err(Unknown),
+            _ if rest.is_empty() || rest.starts_with('#') => return Err(Unknown),
+            _ => {}
+        }
+        if rest.contains(['*', '?', '~']) {
+            return if sign == "=" {
+                Ok(Criterion::Words(Wanted::new(rest, true)?))
+            } else {
+                Err(Unknown)
+            };
+        }
+        if let Some(n) = number_in(rest)? {
+            return Ok(Criterion::Number(sign, n));
+        }
+        match (truth_in(rest), sign) {
+            (true, "=") => Ok(Criterion::Bool(rest.eq_ignore_ascii_case("true"))),
+            (true, _) => Err(Unknown),
+            (false, "=") => Ok(Criterion::Words(Wanted::new(rest, false)?)),
+            (false, _) => Ok(Criterion::Order(sign, rest.to_owned())),
+        }
+    }
+
+    /// Whether a cell that holds something meets it.
+    fn met(&self, value: &Value) -> Known<bool> {
+        match (self, value) {
+            (Criterion::Number(sign, n), Value::Number(here)) => {
+                Ok(holds(sign, number_order(*here, *n, true)?))
+            }
+            (Criterion::Number("=", n), Value::Text(text)) => match number_in(text)? {
+                Some(here) => Ok(number_order(here, *n, true)?.is_eq()),
+                None => Ok(false),
             },
-            _ => return sign == "<>",
-        };
-        return match sign {
-            "=" => here == n,
-            "<>" => here != n,
-            "<" => here < n,
-            ">" => here > n,
-            "<=" => here <= n,
-            _ => here >= n,
-        };
-    }
-    let text = match value {
-        Value::Text(text) => text.to_lowercase(),
-        Value::Empty => String::new(),
-        Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        _ => return sign == "<>",
-    };
-    let rest = rest.to_lowercase();
-    match sign {
-        "=" | "<>" => {
-            let (rest, text): (Vec<char>, Vec<char>) =
-                (rest.chars().collect(), text.chars().collect());
-            // A run of stars would be tried every way there is.
-            let simple = rest.iter().filter(|c| **c == '*').count() <= 4;
-            (simple && like(&rest, &text)) == (sign == "=")
+            (Criterion::Bool(wanted), Value::Bool(here)) => Ok(wanted == here),
+            (Criterion::Bool(_), Value::Text(text)) if truth_in(text) => Err(Unknown),
+            (Criterion::Words(wanted), Value::Text(text)) => wanted.is(text),
+            (Criterion::Order(sign, wanted), Value::Text(text)) if !text.is_empty() => {
+                Ok(holds(sign, text_order(text, wanted)?))
+            }
+            (Criterion::Order(..), Value::Text(_)) => Err(Unknown),
+            (Criterion::Held, Value::Error(_)) => Err(Unknown),
+            (Criterion::Held, Value::Text(text)) if text.is_empty() => Err(Unknown),
+            (Criterion::Held, _) => Ok(true),
+            _ => Ok(false),
         }
-        "<" => text < rest,
-        ">" => text > rest,
-        "<=" => text <= rest,
-        _ => text >= rest,
+    }
+}
+
+fn holds(sign: &str, order: Ordering) -> bool {
+    match sign {
+        "=" => order.is_eq(),
+        "<>" => order.is_ne(),
+        "<" => order.is_lt(),
+        ">" => order.is_gt(),
+        "<=" => order.is_le(),
+        _ => order.is_ge(),
     }
 }
 
@@ -756,148 +1264,244 @@ macro_rules! ok {
     };
 }
 
+struct Work<'a> {
+    book: &'a Book,
+    /// The formulas to work out again, and those worked out so far; `None` when one cannot be.
+    stale: &'a BTreeSet<At>,
+    done: HashMap<At, Option<Value>>,
+    /// Formulas whose stored result was right when the file was saved and need not be now.
+    aged: &'a BTreeSet<At>,
+    spent: std::cell::Cell<usize>,
+}
+
 impl Work<'_> {
-    fn spend(&self, cells: usize) -> Known<()> {
-        self.read.set(self.read.get() + cells);
-        if self.read.get() > READ_LIMIT {
+    fn spend(&self, steps: usize) -> Known<()> {
+        self.spent.set(self.spent.get() + steps);
+        if self.over() {
             Err(Unknown)
         } else {
             Ok(())
         }
     }
 
-    /// What a cell says, a formula's once it is worked out.
-    fn cell(&self, at: At) -> Value {
-        if let Some(value) = self.done.get(&at) {
-            return value.clone();
-        }
-        stored(self.book, at)
+    fn over(&self) -> bool {
+        self.spent.get() > WORK_LIMIT
     }
 
-    /// The cells of a block that hold something, in order.
-    fn held(&self, cells: &Cells) -> Known<Vec<(u32, u32)>> {
-        let sheet = &self.book.sheets[cells.sheet];
+    fn value(&self, at: At, cell: &Cell) -> Known<Value> {
+        if cell.formula || cell.locked {
+            if let Some(value) = self.done.get(&at) {
+                return value.clone().ok_or(Unknown);
+            }
+            // One still to come here waits for itself, round a circle.
+            if self.stale.contains(&at) || self.aged.contains(&at) {
+                return Err(Unknown);
+            }
+        }
+        stored(cell)
+    }
+
+    fn cell(&self, (sheet, r, c): At) -> Known<Value> {
+        let cell = self.book.sheet(sheet).cells.get(&(r, c));
+        self.spend(1 + cell.map_or(0, |cell| cell.text.len() / 64))?;
+        cell.map_or(Ok(Value::Empty), |cell| self.value((sheet, r, c), cell))
+    }
+
+    /// Goes through the cells of a block the sheet has, in order, until `f` has seen enough. It
+    /// jumps from one the sheet has to the next: a block may be a million rows with two in it.
+    fn walk(&self, cells: &Cells, mut f: impl FnMut(At, &Cell) -> Known<bool>) -> Known<()> {
+        let sheet = self.book.sheet(cells.sheet);
         let (r0, c0, r1, c1) = cells.bounds;
-        let mut out = Vec::new();
-        for r in r0..=r1.min(sheet.rows.saturating_sub(1)) {
-            out.extend(sheet.cells.range((r, c0)..=(r, c1)).map(|(at, _)| *at));
+        let mut run = sheet.cells.range((r0, c0)..=(r1, c1));
+        while let Some((&(r, c), cell)) = run.next() {
+            self.spend(1)?;
+            if c < c0 {
+                run = sheet.cells.range((r, c0)..=(r1, c1));
+            } else if c > c1 {
+                if r == r1 {
+                    break;
+                }
+                run = sheet.cells.range((r + 1, c0)..=(r1, c1));
+            } else if !f((cells.sheet, r, c), cell)? {
+                break;
+            }
         }
-        self.spend(out.len() + 1)?;
-        Ok(out)
+        Ok(())
     }
 
-    fn eval(&self, node: &Node) -> Known<Value> {
-        Ok(match node {
-            Node::Value(value) => value.clone(),
-            Node::Missing => Value::Empty,
-            Node::Cells(cells) => {
-                let (r0, c0, r1, c1) = cells.bounds;
-                if (r0, c0) != (r1, c1) {
-                    return Err(Unknown);
-                }
-                self.spend(1)?;
-                self.cell((cells.sheet, r0, c0))
+    /// What the cells of a block hold and where, counted from its corner, leaving out empty ones.
+    fn each(
+        &self,
+        cells: &Cells,
+        mut f: impl FnMut((u32, u32), Value) -> Known<bool>,
+    ) -> Known<()> {
+        let (r0, c0, ..) = cells.bounds;
+        self.walk(cells, |at, cell| {
+            self.spend(cell.text.len() / 64)?;
+            match self.value(at, cell)? {
+                Value::Empty => Ok(true),
+                value => f((at.1 - r0, at.2 - c0), value),
             }
-            Node::Minus(one) => close(-ok!(as_number(&self.eval(one)?))),
-            Node::Percent(one) => close(ok!(as_number(&self.eval(one)?)) / 100.0),
-            Node::Pair(sign, a, b) => {
-                let (a, b) = (self.eval(a)?, self.eval(b)?);
-                match *sign {
-                    "&" => Value::Text(ok!(as_text(&a)) + &ok!(as_text(&b))),
-                    "+" | "-" | "*" | "/" | "^" => {
-                        let (a, b) = (ok!(as_number(&a)), ok!(as_number(&b)));
-                        match *sign {
-                            "+" => close(a + b),
-                            "-" => close(a - b),
-                            "*" => close(a * b),
-                            "/" if b == 0.0 => error("#DIV/0!"),
-                            "/" => close(a / b),
-                            _ => close(a.powf(b)),
-                        }
-                    }
-                    _ => {
-                        for side in [&a, &b] {
-                            if matches!(side, Value::Error(_)) {
-                                return Ok(side.clone());
-                            }
-                        }
-                        let order = compare(&a, &b);
-                        Value::Bool(match *sign {
-                            "=" => order.is_eq(),
-                            "<>" => order.is_ne(),
-                            "<" => order.is_lt(),
-                            ">" => order.is_gt(),
-                            "<=" => order.is_le(),
-                            _ => order.is_ge(),
-                        })
-                    }
-                }
-            }
-            Node::Call(name, args) => self.call(name, args)?,
         })
     }
 
-    /// The numbers a total counts: every number in a block, and what is written in place.
-    fn numbers(&self, args: &[Node]) -> Known<Result<Vec<f64>, Value>> {
-        let mut out = Vec::new();
-        for arg in args {
-            if let Node::Cells(cells) = arg {
-                for (r, c) in self.held(cells)? {
-                    match self.cell((cells.sheet, r, c)) {
-                        Value::Number(n) => out.push(n),
-                        error @ Value::Error(_) => return Ok(Err(error)),
-                        _ => {}
-                    }
+    fn eval(&self, node: &Node) -> Known<Value> {
+        self.spend(1)?;
+        Ok(match node {
+            Node::Value(value) => value.clone(),
+            Node::Missing => return Err(Unknown),
+            Node::Cells(cells) => {
+                let (r0, c0, ..) = cells.bounds;
+                if cells.size() != (0, 0) {
+                    return Err(Unknown);
                 }
-            } else {
-                match as_number(&self.eval(arg)?) {
-                    Ok(n) => out.push(n),
-                    Err(error) => return Ok(Err(error)),
-                }
+                self.cell((cells.sheet, r0, c0))?
             }
-        }
-        Ok(Ok(out))
+            Node::Minus(one) => close(-ok!(as_number(&self.eval(one)?)?)),
+            Node::Percent(one) => close(ok!(as_number(&self.eval(one)?)?) / 100.0),
+            Node::Pair(sign, a, b) => {
+                let (a, b) = (self.eval(a)?, self.eval(b)?);
+                return self.paired(sign, &a, &b);
+            }
+            Node::Call(name, args) => return self.call(name, args),
+        })
     }
 
-    /// What every argument holds, empty cells left out.
-    fn values(&self, args: &[Node]) -> Known<Vec<Value>> {
+    fn paired(&self, sign: &str, a: &Value, b: &Value) -> Known<Value> {
+        Ok(match sign {
+            "&" => {
+                let (a, b) = (ok!(as_text(a)?), ok!(as_text(b)?));
+                self.joined([a.as_str(), &b], "")?
+            }
+            "+" | "-" | "*" | "/" | "^" => {
+                let (a, b) = (ok!(as_number(a)?), ok!(as_number(b)?));
+                match sign {
+                    "+" => total([a, b])?,
+                    "-" => total([a, -b])?,
+                    "*" => close(a * b),
+                    "/" if b == 0.0 => error("#DIV/0!"),
+                    "/" => close(a / b),
+                    _ => power(a, b),
+                }
+            }
+            _ => {
+                for side in [a, b] {
+                    if matches!(side, Value::Error(_)) {
+                        return Ok(side.clone());
+                    }
+                }
+                Value::Bool(match sign {
+                    "=" => equal(a, b, false)?,
+                    "<>" => !equal(a, b, false)?,
+                    _ => holds(sign, compare(a, b, false)?),
+                })
+            }
+        })
+    }
+
+    /// Pieces put together, when a cell can hold them.
+    fn joined<'t>(&self, pieces: impl IntoIterator<Item = &'t str>, between: &str) -> Known<Value> {
+        let mut out = String::new();
+        for (i, piece) in pieces.into_iter().enumerate() {
+            if i > 0 {
+                out += between;
+            }
+            out += piece;
+            if out.len() > CELL_TEXT * 4 {
+                return Err(Unknown);
+            }
+        }
+        self.spend(out.len() / 16)?;
+        if out.encode_utf16().count() > CELL_TEXT {
+            return Err(Unknown);
+        }
+        Ok(Value::Text(out))
+    }
+
+    /// The numbers a total counts: every number in a block, and what is written in place.
+    fn numbers(&self, args: &[Node]) -> Checked<Vec<f64>> {
+        let mut out = Vec::new();
+        let mut failed: Option<Value> = None;
+        // Which of two different errors Excel comes to first is not sure.
+        let fail = |failed: &mut Option<Value>, error: Value| match failed {
+            Some(other) if *other != error => Err(Unknown),
+            _ => {
+                *failed = Some(error);
+                Ok(())
+            }
+        };
+        for arg in args {
+            match arg {
+                Node::Missing => out.push(0.0),
+                Node::Cells(cells) => self.each(cells, |_, value| {
+                    match value {
+                        Value::Number(n) => out.push(n),
+                        Value::Error(_) => fail(&mut failed, value)?,
+                        _ => {}
+                    }
+                    Ok(true)
+                })?,
+                _ => {
+                    let value = self.eval(arg)?;
+                    // These hand on the cell itself, and a cell's text is not counted.
+                    let refers = matches!(arg, Node::Call(name, _)
+                        if matches!(name.as_str(), "IF" | "IFS" | "INDEX" | "XLOOKUP"));
+                    if refers && !matches!(value, Value::Number(_) | Value::Error(_)) {
+                        return Err(Unknown);
+                    }
+                    match as_number(&value)? {
+                        Ok(n) => out.push(n),
+                        Err(error) => fail(&mut failed, error)?,
+                    }
+                }
+            }
+        }
+        Ok(failed.map_or(Ok(out), Err))
+    }
+
+    /// What every argument holds, empty cells left out, and whether it is a block's.
+    fn values(&self, args: &[Node]) -> Known<Vec<(Value, bool)>> {
         let mut out = Vec::new();
         for arg in args {
             if let Node::Cells(cells) = arg {
-                for (r, c) in self.held(cells)? {
-                    out.push(self.cell((cells.sheet, r, c)));
-                }
+                self.each(cells, |_, value| {
+                    out.push((value, true));
+                    Ok(true)
+                })?;
             } else {
-                out.push(self.eval(arg)?);
+                out.push((self.eval(arg)?, false));
             }
         }
-        out.retain(|value| *value != Value::Empty);
         Ok(out)
     }
 
     /// The cells, counted from their block's corner, that meet every range and criterion pair.
-    fn picked(&self, pairs: &[Node]) -> Known<Vec<(u32, u32)>> {
+    fn picked(&self, pairs: &[Node], size: Option<(u32, u32)>) -> Known<Vec<(u32, u32)>> {
+        let mut size = size;
         let mut out: Option<Vec<(u32, u32)>> = None;
         for pair in pairs.chunks(2) {
             let [Node::Cells(cells), wanted] = pair else {
                 return Err(Unknown);
             };
-            let wanted = self.eval(wanted)?;
-            // A criterion an empty cell meets would have to count the cells that are not there.
-            if meets(&Value::Empty, &wanted) {
+            if *size.get_or_insert(cells.size()) != cells.size() {
                 return Err(Unknown);
             }
-            let (r0, c0, ..) = cells.bounds;
-            let here: BTreeSet<(u32, u32)> = self
-                .held(cells)?
-                .into_iter()
-                .filter(|&(r, c)| meets(&self.cell((cells.sheet, r, c)), &wanted))
-                .map(|(r, c)| (r - r0, c - c0))
-                .collect();
+            let wanted = Criterion::new(&self.eval(wanted)?)?;
+            let mut here = Vec::new();
+            self.each(cells, |at, value| {
+                if let (Criterion::Words(wanted), Value::Text(text)) = (&wanted, &value) {
+                    self.spend(wanted.cost(text))?;
+                }
+                if wanted.met(&value)? {
+                    here.push(at);
+                }
+                Ok(true)
+            })?;
             out = Some(match out {
-                None => here.into_iter().collect(),
+                None => here,
+                // Both in order.
                 Some(mut out) => {
-                    out.retain(|at| here.contains(at));
+                    out.retain(|at| here.binary_search(at).is_ok());
                     out
                 }
             });
@@ -906,111 +1510,128 @@ impl Work<'_> {
     }
 
     /// The numbers of `from` at these places.
-    fn at_places(&self, from: &Node, places: &[(u32, u32)]) -> Known<Vec<f64>> {
+    fn at_places(&self, from: &Node, places: &[(u32, u32)]) -> Checked<Vec<f64>> {
         let Node::Cells(cells) = from else {
             return Err(Unknown);
         };
-        self.spend(places.len())?;
-        Ok(places
-            .iter()
-            .filter_map(|(r, c)| {
-                match self.cell((cells.sheet, cells.bounds.0 + r, cells.bounds.1 + c)) {
-                    Value::Number(n) => Some(n),
-                    _ => None,
-                }
-            })
-            .collect())
+        let mut out = Vec::new();
+        for (r, c) in places {
+            match self.cell((cells.sheet, cells.bounds.0 + r, cells.bounds.1 + c))? {
+                Value::Number(n) => out.push(n),
+                error @ Value::Error(_) => return Ok(Err(error)),
+                _ => {}
+            }
+        }
+        Ok(Ok(out))
     }
 
     /// Where `wanted` is along a single row or column, from 0: the same value, or with `near`
     /// the last one no greater in a sorted run.
-    fn found(&self, wanted: &Value, cells: &Cells, near: bool) -> Known<Option<u32>> {
-        let (r0, c0, r1, c1) = cells.bounds;
-        if r0 != r1 && c0 != c1 {
+    fn found(&self, wanted: &Value, cells: &Cells, near: bool, stars: bool) -> Known<Option<u32>> {
+        if cells.size().0 != 0 && cells.size().1 != 0 {
             return Err(Unknown);
         }
-        let pattern: Option<Vec<char>> = match wanted {
-            Value::Text(words) if !near && words.contains(['*', '?', '~']) => {
-                Some(words.to_lowercase().chars().collect())
-            }
+        let zero = Value::Number(0.0);
+        let wanted = match wanted {
+            Value::Empty if near => return Err(Unknown),
+            Value::Empty => &zero,
+            other => other,
+        };
+        let words = match wanted {
+            Value::Text(text) => Some(Wanted::new(text, stars && !near)?),
             _ => None,
         };
         let mut last = None;
-        for (r, c) in self.held(cells)? {
-            let value = self.cell((cells.sheet, r, c));
-            let at = (r - r0) + (c - c0);
-            let kind = |v: &Value| std::mem::discriminant(v);
-            if kind(&value) != kind(wanted) {
-                continue;
+        let mut before: Option<Value> = None;
+        self.each(cells, |(r, c), value| {
+            // A cell of another kind never matches, an empty one included.
+            if std::mem::discriminant(&value) != std::mem::discriminant(wanted) {
+                return Ok(true);
             }
-            let order = compare(&value, wanted);
-            let same = match (&pattern, &value) {
-                (Some(pattern), Value::Text(text)) => {
-                    let text: Vec<char> = text.to_lowercase().chars().collect();
-                    like(pattern, &text)
-                }
-                _ => order.is_eq(),
-            };
             if near {
-                if order.is_gt() {
-                    break;
+                // Excel halves its way to it, so in a run out of order it lands anywhere.
+                if let Some(before) = &before {
+                    if compare(before, &value, true)?.is_gt() {
+                        return Err(Unknown);
+                    }
                 }
-                last = Some(at);
-            } else if same {
-                return Ok(Some(at));
+                if compare(&value, wanted, true)?.is_le() {
+                    last = Some(r + c);
+                }
+                before = Some(value);
+                return Ok(true);
             }
-        }
+            let same = match (&words, &value) {
+                (Some(words), Value::Text(text)) => {
+                    self.spend(words.cost(text))?;
+                    words.is(text)?
+                }
+                _ => equal(&value, wanted, true)?,
+            };
+            if same {
+                last = Some(r + c);
+            }
+            Ok(!same)
+        })?;
         Ok(last)
     }
 
     fn call(&self, name: &str, args: &[Node]) -> Known<Value> {
-        let value = |i: usize| -> Known<Value> { self.eval(args.get(i).ok_or(Unknown)?) };
-        let number = |i: usize| -> Known<Result<f64, Value>> { Ok(as_number(&value(i)?)) };
-        let number_or = |i: usize, other: f64| -> Known<Result<f64, Value>> {
-            match args.get(i) {
-                None | Some(Node::Missing) => Ok(Ok(other)),
-                Some(node) => Ok(as_number(&self.eval(node)?)),
-            }
-        };
-        let words = |i: usize| -> Known<Result<String, Value>> { Ok(as_text(&value(i)?)) };
-        let cells = |i: usize| match args.get(i) {
-            Some(Node::Cells(cells)) => Ok(cells),
-            _ => Err(Unknown),
-        };
-        let average = |numbers: Vec<f64>| {
-            if numbers.is_empty() {
-                error("#DIV/0!")
-            } else {
-                close(numbers.iter().sum::<f64>() / numbers.len() as f64)
-            }
-        };
-        // Halves away from zero at `places` decimals, from the shortest writing of the number.
-        let round = |n: f64, places: f64, way: fn(f64) -> f64| {
-            let scale = 10f64.powi(places.clamp(-15.0, 15.0) as i32);
-            let scaled: f64 = format!("{:.12e}", n.abs() * scale).parse().unwrap_or(n);
-            close(way(scaled) / scale * n.signum())
+        match name {
+            "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "INDEX" | "MATCH" => self.look_up(name, args),
+            "IF" | "IFS" | "IFERROR" | "IFNA" | "AND" | "OR" | "NOT" | "ISBLANK" | "ISNUMBER"
+            | "ISTEXT" | "ISERROR" => self.choose(name, args),
+            "CONCATENATE" | "CONCAT" | "TEXTJOIN" | "LEN" | "LEFT" | "RIGHT" | "MID" | "TRIM"
+            | "UPPER" | "LOWER" | "SUBSTITUTE" | "VALUE" | "TEXT" => self.spell(name, args),
+            _ => self.count(name, args),
+        }
+    }
+
+    fn arg(&self, args: &[Node], i: usize) -> Known<Value> {
+        self.eval(args.get(i).ok_or(Unknown)?)
+    }
+
+    fn number(&self, args: &[Node], i: usize) -> Checked<f64> {
+        as_number(&self.arg(args, i)?)
+    }
+
+    /// A number that may be left out.
+    fn number_or(&self, args: &[Node], i: usize, other: f64) -> Checked<f64> {
+        match args.get(i) {
+            None => Ok(Ok(other)),
+            Some(Node::Missing) => Ok(Ok(0.0)),
+            Some(_) => self.number(args, i),
+        }
+    }
+
+    fn count(&self, name: &str, args: &[Node]) -> Known<Value> {
+        let average = |numbers: Vec<f64>| match (numbers.len(), total(numbers)?) {
+            (0, _) => Ok(error("#DIV/0!")),
+            (n, Value::Number(sum)) => Ok(close(sum / n as f64)),
+            (_, error) => Ok(error),
         };
         Ok(match name {
-            "SUM" => close(ok!(self.numbers(args)?).iter().sum()),
-            "PRODUCT" => close(ok!(self.numbers(args)?).iter().product()),
-            "AVERAGE" => average(ok!(self.numbers(args)?)),
-            "MIN" => close(
-                ok!(self.numbers(args)?)
-                    .into_iter()
-                    .reduce(f64::min)
-                    .unwrap_or(0.0),
-            ),
-            "MAX" => close(
-                ok!(self.numbers(args)?)
-                    .into_iter()
-                    .reduce(f64::max)
-                    .unwrap_or(0.0),
-            ),
+            "SUM" => total(ok!(self.numbers(args)?))?,
+            "AVERAGE" => average(ok!(self.numbers(args)?))?,
+            "PRODUCT" => {
+                let all = ok!(self.numbers(args)?);
+                close(if all.is_empty() {
+                    0.0
+                } else {
+                    all.iter().product()
+                })
+            }
+            "MIN" | "MAX" => {
+                let all = ok!(self.numbers(args)?).into_iter();
+                let one = all.reduce(if name == "MIN" { f64::min } else { f64::max });
+                close(one.unwrap_or(0.0))
+            }
             "MEDIAN" | "LARGE" | "SMALL" => {
                 let (from, rank) = if name == "MEDIAN" {
                     (args, None)
                 } else {
-                    (args.get(..1).ok_or(Unknown)?, Some(ok!(number(1)?)))
+                    let from = args.get(..1).ok_or(Unknown)?;
+                    (from, Some(ok!(self.number(args, 1)?)))
                 };
                 let mut all = ok!(self.numbers(from)?);
                 all.sort_by(f64::total_cmp);
@@ -1018,92 +1639,216 @@ impl Work<'_> {
                 match rank {
                     _ if n == 0 => error("#NUM!"),
                     None => close((all[(n - 1) / 2] + all[n / 2]) / 2.0),
+                    Some(rank) if rank.fract() != 0.0 => return Err(Unknown),
                     Some(rank) if !(1.0..=n as f64).contains(&rank) => error("#NUM!"),
                     Some(rank) if name == "SMALL" => close(all[rank as usize - 1]),
                     Some(rank) => close(all[n - rank as usize]),
                 }
             }
             "RANK" | "RANK.EQ" => {
-                let n = ok!(number(0)?);
-                let up = ok!(number_or(2, 0.0)?) != 0.0;
-                let all = ok!(self.numbers(args.get(1..2).ok_or(Unknown)?)?);
-                if all.contains(&n) {
-                    let ahead = all
-                        .iter()
-                        .filter(|&&x| if up { x < n } else { x > n })
-                        .count();
-                    close(ahead as f64 + 1.0)
+                let n = ok!(self.number(args, 0)?);
+                let up = ok!(self.number_or(args, 2, 0.0)?) != 0.0;
+                let from @ [Node::Cells(_)] = args.get(1..2).ok_or(Unknown)? else {
+                    return Err(Unknown);
+                };
+                let (mut here, mut ahead) = (false, 0.0);
+                for x in ok!(self.numbers(from)?) {
+                    match number_order(x, n, true)? {
+                        Ordering::Equal => here = true,
+                        Ordering::Less if up => ahead += 1.0,
+                        Ordering::Greater if !up => ahead += 1.0,
+                        _ => {}
+                    }
+                }
+                if here {
+                    close(ahead + 1.0)
                 } else {
                     error("#N/A")
                 }
             }
-            "COUNT" => close(
-                self.values(args)?
-                    .iter()
-                    .filter(|v| matches!(v, Value::Number(_)))
-                    .count() as f64,
-            ),
-            "COUNTA" => close(self.values(args)?.len() as f64),
+            "COUNT" | "COUNTA" => {
+                let mut n = 0.0;
+                for (value, block) in self.values(args)? {
+                    match value {
+                        Value::Number(_) => n += 1.0,
+                        // Written in place, some texts count as numbers.
+                        Value::Empty => return Err(Unknown),
+                        Value::Text(_) | Value::Bool(_) if name == "COUNT" && !block => {
+                            return Err(Unknown)
+                        }
+                        _ if name == "COUNTA" => n += 1.0,
+                        _ => {}
+                    }
+                }
+                close(n)
+            }
             "COUNTBLANK" => {
-                let block = cells(0)?;
-                let (r0, c0, r1, c1) = block.bounds;
-                let all = f64::from(r1 - r0 + 1) * f64::from(c1 - c0 + 1);
-                let held = self.values(args)?;
-                close(
-                    all - held
-                        .iter()
-                        .filter(|v| **v != Value::Text(String::new()))
-                        .count() as f64,
-                )
+                let [Node::Cells(cells)] = args else {
+                    return Err(Unknown);
+                };
+                let (rows, cols) = cells.size();
+                let mut left = f64::from(rows + 1) * f64::from(cols + 1);
+                self.each(cells, |_, value| {
+                    if value != Value::Text(String::new()) {
+                        left -= 1.0;
+                    }
+                    Ok(true)
+                })?;
+                close(left)
             }
             "SUMPRODUCT" => {
-                let mut total: Option<Vec<((u32, u32), f64)>> = None;
+                let mut size = None;
+                let mut failed = None;
+                let mut products: Option<BTreeMap<(u32, u32), f64>> = None;
                 for arg in args {
-                    let Node::Cells(block) = arg else {
+                    let Node::Cells(cells) = arg else {
                         return Err(Unknown);
                     };
-                    let (r0, c0, ..) = block.bounds;
-                    let mut here = HashMap::new();
-                    for (r, c) in self.held(block)? {
-                        match self.cell((block.sheet, r, c)) {
+                    if *size.get_or_insert(cells.size()) != cells.size() {
+                        return Err(Unknown);
+                    }
+                    let mut here = BTreeMap::new();
+                    self.each(cells, |at, value| {
+                        match value {
                             Value::Number(n) => {
-                                here.insert((r - r0, c - c0), n);
+                                here.insert(at, n);
                             }
-                            error @ Value::Error(_) => return Ok(error),
+                            Value::Error(_) if failed.as_ref().is_some_and(|e| *e != value) => {
+                                return Err(Unknown)
+                            }
+                            Value::Error(_) => failed = Some(value),
                             _ => {}
                         }
-                    }
-                    total = Some(match total {
-                        None => here.into_iter().collect(),
-                        Some(total) => total
+                        Ok(true)
+                    })?;
+                    products = Some(match products {
+                        None => here,
+                        Some(products) => products
                             .into_iter()
                             .filter_map(|(at, n)| Some((at, n * here.get(&at)?)))
                             .collect(),
                     });
                 }
-                close(total.ok_or(Unknown)?.iter().map(|(_, n)| n).sum())
+                match failed {
+                    Some(error) => error,
+                    None => total(products.ok_or(Unknown)?.into_values())?,
+                }
             }
-            "COUNTIF" | "COUNTIFS" => close(self.picked(args)?.len() as f64),
+            "COUNTIF" | "COUNTIFS" => close(self.picked(args, None)?.len() as f64),
             "SUMIF" | "AVERAGEIF" => {
-                let places = self.picked(args.get(..2).ok_or(Unknown)?)?;
-                let numbers = self.at_places(args.get(2).unwrap_or(&args[0]), &places)?;
+                let places = self.picked(args.get(..2).ok_or(Unknown)?, None)?;
+                let numbers = ok!(self.at_places(args.get(2).unwrap_or(&args[0]), &places)?);
                 if name == "SUMIF" {
-                    close(numbers.iter().sum())
+                    total(numbers)?
                 } else {
-                    average(numbers)
+                    average(numbers)?
                 }
             }
             "SUMIFS" | "AVERAGEIFS" => {
-                let places = self.picked(args.get(1..).ok_or(Unknown)?)?;
-                let numbers = self.at_places(&args[0], &places)?;
+                let Some(Node::Cells(from)) = args.first() else {
+                    return Err(Unknown);
+                };
+                let places = self.picked(&args[1..], Some(from.size()))?;
+                let numbers = ok!(self.at_places(&args[0], &places)?);
                 if name == "SUMIFS" {
-                    close(numbers.iter().sum())
+                    total(numbers)?
                 } else {
-                    average(numbers)
+                    average(numbers)?
                 }
             }
+            "ABS" => close(ok!(self.number(args, 0)?).abs()),
+            "INT" => close(floor(ok!(self.number(args, 0)?))?),
+            "SQRT" => close(ok!(self.number(args, 0)?).sqrt()),
+            "POWER" => {
+                let a = ok!(self.number(args, 0)?);
+                power(a, ok!(self.number(args, 1)?))
+            }
+            "MOD" => {
+                let (a, b) = (ok!(self.number(args, 0)?), ok!(self.number(args, 1)?));
+                if b == 0.0 {
+                    return Ok(error("#DIV/0!"));
+                }
+                // The remainder itself, and by the sum Excel does: they part at the last digit.
+                let rest = a % b;
+                let rest = if rest != 0.0 && (rest < 0.0) != (b < 0.0) {
+                    rest + b
+                } else {
+                    rest
+                };
+                if (a / b).abs() > 1e12 || rest != a - b * (a / b).floor() {
+                    return Err(Unknown);
+                }
+                close(rest)
+            }
+            "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+                let n = ok!(self.number(args, 0)?);
+                let up: fn(u128, u128) -> bool = match name {
+                    "ROUND" => HALF_UP,
+                    "ROUNDUP" => |rest, _| rest > 0,
+                    _ => |_, _| false,
+                };
+                close(rounded(n, ok!(self.number_or(args, 1, 0.0)?), up)?)
+            }
+            // Dates counted from 1904 differ by four years.
+            "DATE" | "YEAR" | "MONTH" | "DAY" if self.book.date1904 => return Err(Unknown),
+            "DATE" => {
+                let year = ok!(self.number(args, 0)?);
+                let month = ok!(self.number(args, 1)?);
+                let day = ok!(self.number(args, 2)?);
+                if [year, month, day].iter().any(|n| n.fract() != 0.0)
+                    || month.abs() > 1e5
+                    || day.abs() > 1e7
+                {
+                    return Err(Unknown);
+                }
+                let year = if (0.0..1900.0).contains(&year) {
+                    year + 1900.0
+                } else {
+                    year
+                };
+                if !(1900.0..=9999.0).contains(&year) {
+                    return Ok(error("#NUM!"));
+                }
+                let months = year as i64 * 12 + month as i64 - 1;
+                let first =
+                    format::serial(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1);
+                match first + day - 1.0 {
+                    // Before March 1900 Excel's days are one off the calendar's.
+                    n if n < 61.0 => return Err(Unknown),
+                    n if n > 2_958_465.0 => error("#NUM!"),
+                    n => close(n),
+                }
+            }
+            "YEAR" | "MONTH" | "DAY" => {
+                let n = floor(ok!(self.number(args, 0)?))?;
+                if !(0.0..=2_958_465.0).contains(&n) {
+                    return Ok(error("#NUM!"));
+                }
+                // Excel's calendar has a day 0 and a 29 February 1900.
+                let (year, month, day) = match n as u32 {
+                    0 => (1900, 1, 0),
+                    60 => (1900, 2, 29),
+                    n => {
+                        let (year, month, day, ..) =
+                            format::civil(f64::from(n + u32::from(n < 60)));
+                        (year, month, day)
+                    }
+                };
+                close(match name {
+                    "YEAR" => year as f64,
+                    "MONTH" => f64::from(month),
+                    _ => f64::from(day),
+                })
+            }
+            _ => return Err(Unknown),
+        })
+    }
+
+    fn choose(&self, name: &str, args: &[Node]) -> Known<Value> {
+        let value = |i: usize| self.arg(args, i);
+        Ok(match name {
             "IF" => {
-                if ok!(as_bool(&value(0)?)) {
+                if ok!(as_bool(&value(0)?)?) {
                     value(1)?
                 } else if args.len() > 2 {
                     value(2)?
@@ -1116,77 +1861,87 @@ impl Work<'_> {
                     let [when, then] = pair else {
                         return Err(Unknown);
                     };
-                    if ok!(as_bool(&self.eval(when)?)) {
+                    if ok!(as_bool(&self.eval(when)?)?) {
                         return self.eval(then);
                     }
                 }
                 error("#N/A")
             }
-            "IFERROR" => match value(0)? {
-                Value::Error(_) => value(1)?,
-                other => other,
-            },
-            "IFNA" => match value(0)? {
-                Value::Error(e) if e == "#N/A" => value(1)?,
+            "IFERROR" | "IFNA" => match value(0)? {
+                Value::Error(e) if name == "IFERROR" || e == "#N/A" => value(1)?,
+                Value::Empty => return Err(Unknown),
                 other => other,
             },
             "AND" | "OR" => {
                 let mut said = Vec::new();
-                for one in self.values(args)? {
-                    said.push(ok!(as_bool(&one)));
+                for (one, block) in self.values(args)? {
+                    match one {
+                        // A block's words are passed over.
+                        Value::Text(_) if block => {}
+                        Value::Text(_) | Value::Empty => return Err(Unknown),
+                        other => said.push(ok!(as_bool(&other)?)),
+                    }
                 }
-                Value::Bool(if name == "AND" {
-                    said.iter().all(|b| *b)
+                if said.is_empty() {
+                    error("#VALUE!")
+                } else if name == "AND" {
+                    Value::Bool(said.iter().all(|b| *b))
                 } else {
-                    said.contains(&true)
-                })
+                    Value::Bool(said.contains(&true))
+                }
             }
-            "NOT" => Value::Bool(!ok!(as_bool(&value(0)?))),
-            "ISBLANK" => Value::Bool(value(0)? == Value::Empty),
+            "NOT" => Value::Bool(!ok!(as_bool(&value(0)?)?)),
+            "ISBLANK" => match (value(0)?, args.first()) {
+                (Value::Empty, Some(Node::Cells(_))) => Value::Bool(true),
+                (Value::Empty, _) => return Err(Unknown),
+                _ => Value::Bool(false),
+            },
             "ISNUMBER" => Value::Bool(matches!(value(0)?, Value::Number(_))),
             "ISTEXT" => Value::Bool(matches!(value(0)?, Value::Text(_))),
             "ISERROR" => Value::Bool(matches!(value(0)?, Value::Error(_))),
-            "ABS" => close(ok!(number(0)?).abs()),
-            "INT" => close(ok!(number(0)?).floor()),
-            "SQRT" => close(ok!(number(0)?).sqrt()),
-            "POWER" => close(ok!(number(0)?).powf(ok!(number(1)?))),
-            "MOD" => {
-                let (a, b) = (ok!(number(0)?), ok!(number(1)?));
-                if b == 0.0 {
-                    error("#DIV/0!")
-                } else {
-                    close(a - b * (a / b).floor())
-                }
-            }
-            "ROUND" => round(ok!(number(0)?), ok!(number_or(1, 0.0)?), f64::round),
-            "ROUNDUP" => round(ok!(number(0)?), ok!(number_or(1, 0.0)?), f64::ceil),
-            "ROUNDDOWN" | "TRUNC" => round(ok!(number(0)?), ok!(number_or(1, 0.0)?), f64::floor),
+            _ => return Err(Unknown),
+        })
+    }
+
+    fn spell(&self, name: &str, args: &[Node]) -> Known<Value> {
+        let words = |i: usize| as_text(&self.arg(args, i)?);
+        Ok(match name {
             "CONCATENATE" | "CONCAT" => {
-                let mut out = String::new();
-                for one in self.values(args)? {
-                    out += &ok!(as_text(&one));
-                }
-                Value::Text(out)
-            }
-            "TEXTJOIN" => {
-                let between = ok!(words(0)?);
-                if !ok!(as_bool(&value(1)?)) {
+                let wide = |arg: &Node| matches!(arg, Node::Cells(c) if c.size() != (0, 0));
+                if name == "CONCATENATE" && args.iter().any(wide) {
                     return Err(Unknown);
                 }
                 let mut out = Vec::new();
-                for one in self.values(args.get(2..).ok_or(Unknown)?)? {
-                    out.push(ok!(as_text(&one)));
+                for (one, _) in self.values(args)? {
+                    out.push(ok!(as_text(&one)?));
                 }
-                out.retain(|words| !words.is_empty());
-                Value::Text(out.join(&between))
+                self.joined(out.iter().map(String::as_str), "")?
             }
-            "LEN" => close(ok!(words(0)?).encode_utf16().count() as f64),
-            "LEFT" | "RIGHT" | "MID" => {
+            "TEXTJOIN" => {
+                let between = ok!(words(0)?);
+                if !ok!(as_bool(&self.arg(args, 1)?)?) {
+                    return Err(Unknown);
+                }
+                let mut out = Vec::new();
+                for (one, _) in self.values(args.get(2..).ok_or(Unknown)?)? {
+                    out.push(ok!(as_text(&one)?));
+                }
+                let out = out.iter().map(String::as_str);
+                self.joined(out.filter(|words| !words.is_empty()), &between)?
+            }
+            "LEN" | "LEFT" | "RIGHT" | "MID" => {
                 let text: Vec<char> = ok!(words(0)?).chars().collect();
+                // Newer Excels count an emoji as one, older ones as two.
+                if text.iter().any(|c| c.len_utf16() > 1) {
+                    return Err(Unknown);
+                }
+                if name == "LEN" {
+                    return Ok(close(text.len() as f64));
+                }
                 let (from, count) = if name == "MID" {
-                    (ok!(number(1)?), ok!(number(2)?))
+                    (ok!(self.number(args, 1)?), ok!(self.number(args, 2)?))
                 } else {
-                    (1.0, ok!(number_or(1, 1.0)?))
+                    (1.0, ok!(self.number_or(args, 1, 1.0)?))
                 };
                 if from < 1.0 || count < 0.0 {
                     return Ok(error("#VALUE!"));
@@ -1199,67 +1954,53 @@ impl Work<'_> {
                 };
                 Value::Text(text[from..(from + count).min(text.len())].iter().collect())
             }
-            "TRIM" => Value::Text(
-                ok!(words(0)?)
-                    .split(' ')
-                    .filter(|w| !w.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            "UPPER" => Value::Text(ok!(words(0)?).to_uppercase()),
-            "LOWER" => Value::Text(ok!(words(0)?).to_lowercase()),
-            "SUBSTITUTE" if args.len() == 3 => {
-                let (text, old, new) = (ok!(words(0)?), ok!(words(1)?), ok!(words(2)?));
-                Value::Text(if old.is_empty() {
-                    text
-                } else {
-                    text.replace(&old, &new)
-                })
+            "TRIM" => {
+                let text = ok!(words(0)?);
+                self.joined(text.split(' ').filter(|word| !word.is_empty()), " ")?
             }
-            "VALUE" => close(ok!(number(0)?)),
-            "TEXT" => {
-                let n = ok!(number(0)?);
-                Value::Text(format::show(n, &ok!(words(1)?)))
-            }
-            // Dates counted from 1904 differ by four years; those workbooks keep their results.
-            "DATE" | "YEAR" | "MONTH" | "DAY" if self.book.date1904 => return Err(Unknown),
-            "DATE" => {
-                let (year, month, day) = (ok!(number(0)?), ok!(number(1)?), ok!(number(2)?));
-                if !(1900.0..=9999.0).contains(&year) || month.abs() > 1e5 || day.abs() > 1e7 {
-                    return Ok(error("#NUM!"));
-                }
-                let months = year as i64 * 12 + month as i64 - 1;
-                let first =
-                    format::serial(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1);
-                close(first + day.trunc() - 1.0)
-            }
-            "YEAR" | "MONTH" | "DAY" => {
-                let n = match value(0)? {
-                    Value::Text(text) => match format::typed(&text) {
-                        Some(n) => n,
-                        None => return Ok(error("#VALUE!")),
-                    },
-                    other => ok!(as_number(&other)),
-                };
-                let (year, month, day, ..) = format::civil(n);
-                close(match name {
-                    "YEAR" => year as f64,
-                    "MONTH" => f64::from(month),
-                    _ => f64::from(day),
-                })
-            }
-            "MATCH" => {
-                let near = ok!(number_or(2, 1.0)?);
-                if near < 0.0 {
+            "UPPER" | "LOWER" => {
+                let text = ok!(words(0)?);
+                // `ß` and the Greek sigma turn into something else here than in Excel.
+                if text.contains(|c: char| {
+                    matches!(c, 'Σ' | 'σ' | 'ς')
+                        || c.to_uppercase().len() + c.to_lowercase().len() > 2
+                }) {
                     return Err(Unknown);
                 }
-                let wanted = value(0)?;
-                match self.found(&wanted, cells(1)?, near > 0.0)? {
-                    Some(at) => close(f64::from(at) + 1.0),
-                    None => error("#N/A"),
+                Value::Text(if name == "UPPER" {
+                    text.to_uppercase()
+                } else {
+                    text.to_lowercase()
+                })
+            }
+            "SUBSTITUTE" if args.len() == 3 => {
+                let (text, old, new) = (ok!(words(0)?), ok!(words(1)?), ok!(words(2)?));
+                if old.is_empty() {
+                    Value::Text(text)
+                } else {
+                    self.joined(text.split(&old), &new)?
                 }
             }
-            "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "INDEX" => return self.look_up(name, args),
+            "VALUE" => match self.arg(args, 0)? {
+                Value::Bool(_) => return Err(Unknown),
+                value => close(ok!(as_number(&value)?)),
+            },
+            "TEXT" => {
+                let (value, code) = (self.arg(args, 0)?, ok!(words(1)?));
+                // Words come back as they are, but for the parts of a code made for them.
+                if matches!(&value, Value::Text(text) if number_in(text)?.is_none()) {
+                    return if code.contains(['@', ';']) || code.is_empty() {
+                        Err(Unknown)
+                    } else {
+                        Ok(value)
+                    };
+                }
+                if matches!(value, Value::Bool(_)) {
+                    return Err(Unknown);
+                }
+                let n = ok!(as_number(&value)?);
+                Value::Text(written(n, &code, self.book.date1904)?)
+            }
             _ => return Err(Unknown),
         })
     }
@@ -1269,59 +2010,64 @@ impl Work<'_> {
             Some(Node::Cells(cells)) => Ok(*cells),
             _ => Err(Unknown),
         };
-        let number = |i: usize, other: f64| match args.get(i) {
-            None | Some(Node::Missing) => Ok(Ok(other)),
-            Some(node) => Ok(as_number(&self.eval(node)?)),
-        };
         if name == "INDEX" {
             let block = cells(0)?;
-            let (r0, c0, r1, c1) = block.bounds;
-            let (mut row, mut col) = (ok!(number(1, 0.0)?), ok!(number(2, 0.0)?));
-            if args.len() < 3 && r0 == r1 {
+            let (r0, c0, ..) = block.bounds;
+            let (rows, cols) = block.size();
+            let mut row = ok!(self.number_or(args, 1, 0.0)?);
+            let mut col = ok!(self.number_or(args, 2, 0.0)?);
+            if args.len() < 3 && rows == 0 {
                 (row, col) = (1.0, row);
             }
-            if r0 == r1 && row == 0.0 {
+            if rows == 0 && row == 0.0 {
                 row = 1.0
             }
-            if c0 == c1 && col == 0.0 {
+            if cols == 0 && col == 0.0 {
                 col = 1.0
             }
-            if row < 1.0 || col < 1.0 {
+            if row < 1.0 || col < 1.0 || args.len() > 3 {
                 return Err(Unknown);
             }
-            if row > f64::from(r1 - r0 + 1) || col > f64::from(c1 - c0 + 1) {
+            if row >= f64::from(rows) + 2.0 || col >= f64::from(cols) + 2.0 {
                 return Ok(error(LOST));
             }
-            return Ok(self.cell((block.sheet, r0 + row as u32 - 1, c0 + col as u32 - 1)));
+            return self.cell((block.sheet, r0 + row as u32 - 1, c0 + col as u32 - 1));
         }
-        let wanted = self.eval(args.first().ok_or(Unknown)?)?;
+        let wanted = self.arg(args, 0)?;
         if matches!(wanted, Value::Error(_)) {
             return Ok(wanted);
         }
         let block = cells(1)?;
         let (r0, c0, r1, c1) = block.bounds;
-        if name == "XLOOKUP" {
-            if args.len() > 4 {
+        if name == "MATCH" {
+            let near = ok!(self.number_or(args, 2, 1.0)?);
+            if near < 0.0 {
                 return Err(Unknown);
             }
-            let from = cells(2)?;
-            return Ok(match self.found(&wanted, &block, false)? {
-                Some(at) if c0 == c1 && from.bounds.1 == from.bounds.3 => {
-                    self.cell((from.sheet, from.bounds.0 + at, from.bounds.1))
-                }
-                Some(at) if r0 == r1 && from.bounds.0 == from.bounds.2 => {
-                    self.cell((from.sheet, from.bounds.0, from.bounds.1 + at))
-                }
-                Some(_) => return Err(Unknown),
-                None if args.len() > 3 => self.eval(&args[3])?,
+            return Ok(match self.found(&wanted, &block, near > 0.0, true)? {
+                Some(at) => close(f64::from(at) + 1.0),
                 None => error("#N/A"),
             });
         }
+        if name == "XLOOKUP" {
+            let from = cells(2)?;
+            // An empty cell looks for an empty one here, and it can hand on a whole row.
+            if args.len() > 4 || wanted == Value::Empty || from.size() != block.size() {
+                return Err(Unknown);
+            }
+            return match self.found(&wanted, &block, false, false)? {
+                Some(at) if c0 == c1 => self.cell((from.sheet, from.bounds.0 + at, from.bounds.1)),
+                Some(at) => self.cell((from.sheet, from.bounds.0, from.bounds.1 + at)),
+                None if args.len() > 3 => self.eval(&args[3]),
+                None => Ok(error("#N/A")),
+            };
+        }
         let down = name == "VLOOKUP";
-        let nth = ok!(number(2, 0.0)?);
+        let nth = ok!(self.number(args, 2)?);
         let near = match args.get(3) {
             None => true,
-            Some(node) => ok!(as_bool(&self.eval(node)?)),
+            Some(Node::Missing) => false,
+            Some(node) => ok!(as_bool(&self.eval(node)?)?),
         };
         let (key, wide) = if down {
             ((r0, c0, r1, c0), c1 - c0 + 1)
@@ -1331,7 +2077,7 @@ impl Work<'_> {
         if nth < 1.0 {
             return Ok(error("#VALUE!"));
         }
-        if nth > f64::from(wide) {
+        if nth >= f64::from(wide) + 1.0 {
             return Ok(error(LOST));
         }
         let nth = nth as u32 - 1;
@@ -1339,181 +2085,427 @@ impl Work<'_> {
             sheet: block.sheet,
             bounds: key,
         };
-        Ok(match self.found(&wanted, &key, near)? {
+        match self.found(&wanted, &key, near, true)? {
             Some(at) if down => self.cell((block.sheet, r0 + at, c0 + nth)),
             Some(at) => self.cell((block.sheet, r0 + nth, c0 + at)),
-            None => error("#N/A"),
-        })
+            None => Ok(error("#N/A")),
+        }
     }
+}
+
+/// Whether a file can carry a text both ways: `_x000D_` in one stands for a character.
+fn carried(text: &str) -> bool {
+    !text.contains("_x") && !text.contains(|c: char| c < ' ' && !matches!(c, '\t' | '\n'))
 }
 
 /// What the file (or someone typing) put in a cell, a formula's stored result included.
-fn stored(book: &Book, (sheet, r, c): At) -> Value {
-    let Some(cell) = book.sheets[sheet].cells.get(&(r, c)) else {
-        return Value::Empty;
-    };
-    match cell.raw {
-        Some(n) => Value::Number(n),
-        None if cell.text.is_empty() => Value::Empty,
-        None if cell.text == "TRUE" => Value::Bool(true),
-        None if cell.text == "FALSE" => Value::Bool(false),
-        None if cell.text.starts_with('#') && cell.text.ends_with(['!', '?', 'A']) => {
-            Value::Error(cell.text.clone())
+fn stored(cell: &Cell) -> Known<Value> {
+    Ok(match cell.holds {
+        Holds::Nothing => Value::Empty,
+        Holds::Number => Value::Number(cell.raw.ok_or(Unknown)?),
+        Holds::Words if carried(&cell.text) => Value::Text(cell.text.clone()),
+        Holds::Truth => Value::Bool(cell.text == "TRUE"),
+        Holds::Error => Value::Error(cell.text.clone()),
+        Holds::Words | Holds::Unsaid => return Err(Unknown),
+    })
+}
+
+// ---- What feeds what ----
+
+/// The most steps finding what a change reaches takes, and the most working it out does: a
+/// second or two at worst. Past either no result is kept that the change may have reached.
+const REACH_LIMIT: usize = 50_000_000;
+const WORK_LIMIT: usize = 20_000_000;
+
+/// What a formula reads, going by its words, so also for one this module does not work out.
+#[derive(Clone, Default)]
+struct Reach {
+    cells: Vec<Cells>,
+    /// Cells its words do not name: INDIRECT and the like.
+    anywhere: bool,
+    /// The time, or chance.
+    clock: bool,
+}
+
+/// Functions that find cells by where they are or how they are written.
+fn roams(function: &str) -> bool {
+    matches!(function, "INDIRECT" | "OFFSET" | "ANCHORARRAY")
+}
+
+/// Whether something this module does not read ties a formula to cells it does not name. Another
+/// workbook, an array's braces and a table's column do not (a table goes by its name).
+fn ties(words: &str, after_table: bool) -> bool {
+    match words.chars().next() {
+        Some('[') => {
+            let inside = words.trim_matches(['[', ']']);
+            !after_table && !inside.contains(".xl") && !inside.bytes().all(|b| b.is_ascii_digit())
         }
-        None => Value::Text(cell.text.clone()),
+        Some(c) => !(c.is_alphanumeric() || matches!(c, '$' | '{' | '}' | ';' | '@' | '_')),
+        None => false,
     }
 }
 
-/// Which formulas to work out again.
-pub(super) enum Stale<'a> {
-    /// The ones the file holds no result for.
-    Unsaid,
-    /// Those too, and every one these cells (by sheet) feed.
-    After(&'a BTreeSet<At>),
-    All,
+/// `names` says what each defined name and table reads; without it this is such a definition,
+/// whose own names are not followed.
+fn reach(book: &Book, home: usize, formula: &str, names: Option<&HashMap<String, Reach>>) -> Reach {
+    let mut out = Reach::default();
+    let mut resized = false;
+    let mut table = false;
+    for (token, from, to) in tokens(formula) {
+        let after_table = std::mem::take(&mut table);
+        match token {
+            Token::Area(sheet, area) => {
+                let held = |c: Corner| c.row.is_none_or(|r| r.1) && c.col.is_none_or(|c| c.1);
+                // In a definition a reference without `$` is counted from the cell using it.
+                out.anywhere |= names.is_none() && !(held(area.from) && area.to.is_none_or(held));
+                if names.is_none() && sheet.is_none() {
+                    out.anywhere = true;
+                } else if let Some(sheet) = sheet_at(book, home, sheet.as_deref()) {
+                    out.cells.push(Cells {
+                        sheet,
+                        bounds: area.bounds(),
+                    });
+                }
+            }
+            Token::Name(name) | Token::Function(name)
+                if book.names.contains_key(&name.to_lowercase()) =>
+            {
+                match names.and_then(|names| names.get(&name.to_lowercase())) {
+                    Some(reach) => {
+                        out.cells.extend(&reach.cells);
+                        out.anywhere |= reach.anywhere;
+                        out.clock |= reach.clock;
+                    }
+                    None => out.anywhere = true,
+                }
+                table = true;
+            }
+            Token::Function(name) => match name.as_str() {
+                "SUMIF" | "AVERAGEIF" => resized = true,
+                "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "INFO" | "CELL" => {
+                    out.clock = true
+                }
+                name => out.anywhere |= roams(name),
+            },
+            Token::Error(what) => out.anywhere |= what == "#",
+            Token::Other => out.anywhere |= ties(&formula[from..to], after_table),
+            _ => {}
+        }
+    }
+    if resized {
+        match names.and_then(|_| parse(book, home, formula)) {
+            Some(node) => gather(&node, &mut out.cells),
+            None => out.anywhere = true,
+        }
+    }
+    out
 }
 
-/// Works out the stale formulas in `book` and returns the cells whose result changed.
-pub(super) fn work_out(book: &mut Book, stale: &Stale) -> Vec<At> {
+/// Where to look for the blocks a cell is in: those of a few rows by each of their rows, tall ones
+/// of a few columns by those, the rest by their sheet. Row totals and running totals come by the
+/// ten thousand, and going through all of them for each cell would take minutes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Row(usize, u32),
+    Column(usize, u32),
+    Sheet(usize),
+}
+
+/// Who reads each cell and each block.
+struct Readers<'a> {
+    book: &'a Book,
+    one: HashMap<At, Vec<At>>,
+    blocks: Vec<(Bounds, Vec<At>)>,
+    lanes: HashMap<Lane, Vec<usize>>,
+    anywhere: Vec<At>,
+    clock: Vec<At>,
+    /// Array formulas and data tables, by the corner their formula is in.
+    spread: HashMap<At, Cells>,
+}
+
+impl<'a> Readers<'a> {
+    fn new(book: &'a Book, formulas: &BTreeSet<At>) -> Option<Readers<'a>> {
+        let names: HashMap<String, Reach> = book
+            .names
+            .iter()
+            .map(|(name, words)| (name.clone(), reach(book, usize::MAX, words, None)))
+            .collect();
+        let mut known: HashMap<(usize, Bounds), usize> = HashMap::new();
+        let mut out = Readers {
+            book,
+            one: HashMap::new(),
+            blocks: Vec::new(),
+            lanes: HashMap::new(),
+            anywhere: Vec::new(),
+            clock: Vec::new(),
+            spread: HashMap::new(),
+        };
+        for (sheet, each) in book.every_sheet().enumerate() {
+            for &bounds in &each.locked_ranges {
+                let at = (sheet, bounds.0, bounds.1);
+                out.spread.insert(at, Cells { sheet, bounds });
+            }
+        }
+        let mut steps = 0;
+        let mut filled = BTreeSet::new();
+        for (at, cells) in &out.spread {
+            for one in out.inside(cells) {
+                steps += 1;
+                if one != *at {
+                    filled.insert(one);
+                }
+            }
+            if steps > REACH_LIMIT {
+                return None;
+            }
+        }
+        for &at in formulas {
+            let cell = &book.sheet(at.0).cells[&(at.1, at.2)];
+            if !cell.formula {
+                // A data table, or a cell the file says shares a formula it does not have.
+                if !filled.contains(&at) {
+                    out.anywhere.push(at);
+                }
+                continue;
+            }
+            let reach = reach(book, at.0, words(cell), Some(&names));
+            steps += reach.cells.len();
+            if steps > REACH_LIMIT {
+                return None;
+            }
+            for cells in &reach.cells {
+                let (sheet, (r0, c0, r1, c1)) = (cells.sheet, cells.bounds);
+                if cells.size() == (0, 0) {
+                    out.one.entry((sheet, r0, c0)).or_default().push(at);
+                    continue;
+                }
+                let i = *known.entry((sheet, cells.bounds)).or_insert_with(|| {
+                    let lanes: Vec<Lane> = match cells.size() {
+                        (rows, _) if rows < 16 => (r0..=r1).map(|r| Lane::Row(sheet, r)).collect(),
+                        (_, cols) if cols < 16 => {
+                            (c0..=c1).map(|c| Lane::Column(sheet, c)).collect()
+                        }
+                        _ => vec![Lane::Sheet(sheet)],
+                    };
+                    for lane in lanes {
+                        out.lanes.entry(lane).or_default().push(out.blocks.len());
+                    }
+                    out.blocks.push((cells.bounds, Vec::new()));
+                    out.blocks.len() - 1
+                });
+                out.blocks[i].1.push(at);
+            }
+            if reach.anywhere {
+                out.anywhere.push(at);
+            }
+            if reach.clock {
+                out.clock.push(at);
+            }
+        }
+        Some(out)
+    }
+
+    fn inside(&self, cells: &Cells) -> impl Iterator<Item = At> + 'a {
+        let (sheet, (r0, c0, r1, c1)) = (cells.sheet, cells.bounds);
+        let all = self.book.sheet(sheet).cells.range((r0, c0)..=(r1, c1));
+        all.map(move |(&(r, c), _)| (sheet, r, c))
+            .filter(move |(.., c)| (c0..=c1).contains(c))
+    }
+
+    /// `roots` and every formula they feed, straight or through others.
+    fn fed(&self, roots: impl IntoIterator<Item = At>) -> Option<BTreeSet<At>> {
+        let mut seen = BTreeSet::new();
+        let mut next: Vec<At> = roots.into_iter().collect();
+        // A block's readers are told once.
+        let mut lanes = self.lanes.clone();
+        let mut steps = 0;
+        while let Some(at) = next.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            next.extend(self.one.get(&at).into_iter().flatten());
+            for lane in [
+                Lane::Row(at.0, at.1),
+                Lane::Column(at.0, at.2),
+                Lane::Sheet(at.0),
+            ] {
+                let Some(blocks) = lanes.get_mut(&lane) else {
+                    continue;
+                };
+                steps += blocks.len();
+                if steps > REACH_LIMIT {
+                    return None;
+                }
+                blocks.retain(|&i| {
+                    let ((r0, c0, r1, c1), readers) = &self.blocks[i];
+                    let inside = (r0..=r1).contains(&&at.1) && (c0..=c1).contains(&&at.2);
+                    if inside {
+                        next.extend(readers);
+                    }
+                    !inside
+                });
+            }
+            if let Some(cells) = self.spread.get(&at) {
+                next.extend(self.inside(cells));
+            }
+        }
+        Some(seen)
+    }
+}
+
+fn words(cell: &Cell) -> &str {
+    cell.input.strip_prefix('=').unwrap_or(&cell.input)
+}
+
+/// Works out the formulas the file has no result for and those they feed; with `touched`, also
+/// every one these cells feed. Returns the cells whose result changed. One that cannot be worked
+/// out is left without a result (`Holds::Unsaid`): what it had is not what Excel would say now.
+pub(super) fn work_out(book: &mut Book, touched: Option<&BTreeSet<At>>) -> Vec<At> {
     if book.kind != Kind::Excel {
         return Vec::new();
     }
-    let formulas: BTreeSet<At> = book
-        .sheets
-        .iter()
-        .enumerate()
-        .flat_map(|(i, sheet)| {
-            sheet
-                .cells
-                .iter()
-                .filter(|(_, cell)| cell.formula)
-                .map(move |(&(r, c), _)| (i, r, c))
-        })
-        .collect();
-    let unsaid = |book: &Book, (i, r, c): At| {
-        let cell = &book.sheets[i].cells[&(r, c)];
-        cell.raw.is_none() && cell.text.is_empty()
-    };
-    let nothing = match stale {
-        Stale::Unsaid => !formulas.iter().any(|at| unsaid(book, *at)),
-        Stale::After(_) | Stale::All => formulas.is_empty(),
-    };
-    if nothing {
-        return Vec::new();
-    }
-    let mut work = Work {
-        book,
-        done: HashMap::new(),
-        read: std::cell::Cell::new(0),
-    };
-    // Each formula after the ones it reads, without recursion: a running balance is a chain as
-    // long as its column. `true` when it is worked out again.
-    let mut settled: HashMap<At, bool> = HashMap::new();
-    let mut open: BTreeSet<At> = BTreeSet::new();
-    'each: for &first in &formulas {
-        let mut stack = vec![(first, None::<(Option<Node>, bool, Vec<At>)>)];
-        while let Some((at, read)) = stack.pop() {
-            if settled.contains_key(&at) {
-                continue;
-            }
-            let (node, touched, feeds) = match read {
-                Some(read) => read,
-                None => {
-                    open.insert(at);
-                    let input = &work.book.sheets[at.0].cells[&(at.1, at.2)].input;
-                    let parts: Vec<Token> = tokens(input.strip_prefix('=').unwrap_or(input))
-                        .into_iter()
-                        .map(|(token, ..)| token)
-                        .collect();
-                    let mut parser = Parser {
-                        book: work.book,
-                        home: at.0,
-                        tokens: parts,
-                        at: 0,
-                        depth: 0,
-                    };
-                    let node = parser
-                        .pair(1)
-                        .ok()
-                        .filter(|_| parser.at == parser.tokens.len());
-                    let mut touched = match stale {
-                        Stale::All => true,
-                        Stale::After(cells) => cells.contains(&at) || unsaid(work.book, at),
-                        Stale::Unsaid => unsaid(work.book, at),
-                    };
-                    let mut feeds = Vec::new();
-                    let mut areas = Vec::new();
-                    if let Some(node) = &node {
-                        gather(node, &mut areas);
-                    }
-                    for area in &areas {
-                        let Ok(held) = work.held(area) else {
-                            break 'each;
-                        };
-                        for (r, c) in held {
-                            let one = (area.sheet, r, c);
-                            if formulas.contains(&one) {
-                                feeds.push(one);
-                            }
-                        }
-                        // Emptied cells are not among those held.
-                        if let Stale::After(cells) = stale {
-                            let (r0, c0, r1, c1) = area.bounds;
-                            touched |= cells
-                                .range((area.sheet, r0, 0)..=(area.sheet, r1, MAX_COL))
-                                .any(|(.., c)| (c0..=c1).contains(c));
-                        }
-                    }
-                    let waits: Vec<At> = feeds
-                        .iter()
-                        .copied()
-                        .filter(|one| !settled.contains_key(one) && !open.contains(one))
-                        .collect();
-                    stack.push((at, Some((node, touched, feeds))));
-                    stack.extend(waits.into_iter().map(|one| (one, None)));
-                    continue;
+    let mut formulas = BTreeSet::new();
+    let mut unsaid = Vec::new();
+    for (i, sheet) in book.every_sheet().enumerate() {
+        for (&(r, c), cell) in &sheet.cells {
+            if cell.formula || cell.locked {
+                formulas.insert((i, r, c));
+                if cell.holds == Holds::Unsaid {
+                    unsaid.push((i, r, c));
                 }
-            };
-            open.remove(&at);
-            // One that reads itself round a circle keeps what it had.
-            let round = feeds.iter().any(|one| !settled.contains_key(one));
-            let stale = touched || feeds.iter().any(|one| settled.get(one) == Some(&true));
-            let value = match &node {
-                Some(node) if stale && !round => work.eval(node).ok(),
-                _ => None,
-            };
-            settled.insert(at, value.is_some());
-            if let Some(value) = value {
-                // A formula that points at an empty cell says 0.
-                let value = if value == Value::Empty {
-                    Value::Number(0.0)
-                } else {
-                    value
-                };
-                work.done.insert(at, value);
             }
         }
     }
-    let mut done: Vec<(At, Value)> = work.done.into_iter().collect();
-    done.sort_by_key(|(at, _)| *at);
     let mut changed = Vec::new();
-    for (at, value) in done {
-        if stored(book, at) == value && !unsaid(book, at) {
-            continue;
-        }
-        let style = book.sheets[at.0].cells[&(at.1, at.2)].style;
-        let (text, raw) = match value {
-            Value::Number(n) => (book.shown(n, style), Some(n)),
-            Value::Bool(b) => (if b { "TRUE" } else { "FALSE" }.to_owned(), None),
-            Value::Text(text) | Value::Error(text) => (text, None),
-            Value::Empty => (String::new(), None),
+    if !formulas.is_empty() && (touched.is_some() || !unsaid.is_empty()) {
+        let results = again(book, &formulas, &unsaid, touched);
+        // Only looked at, a file that cannot be worked out stays as it is.
+        let results = match results {
+            Ok(results) => results,
+            Err(_) if touched.is_none() => Vec::new(),
+            // Some totals new and some old would be worse than none.
+            Err(lost) => lost.into_iter().map(|at| (at, None)).collect(),
         };
-        if let Some(cell) = book.sheets[at.0].cells.get_mut(&(at.1, at.2)) {
-            (cell.text, cell.raw, cell.number) = (text, raw, raw.is_some());
+        for (at, value) in results {
+            if settle(book, at, value) {
+                changed.push(at);
+            }
         }
-        changed.push(at);
+    }
+    for (i, r, c) in unsaid.iter().chain(&changed) {
+        if let Some(cell) = book.sheet_mut(*i).cells.get_mut(&(*r, *c)) {
+            if cell.holds == Holds::Unsaid && cell.formula {
+                cell.text.clone_from(&cell.input);
+            }
+        }
     }
     changed
+}
+
+/// Puts a result in its cell, or takes away the one there. Whether that changed it.
+fn settle(book: &mut Book, (i, r, c): At, value: Option<Value>) -> bool {
+    let cell = &book.sheet(i).cells[&(r, c)];
+    // A formula that points at an empty cell says 0.
+    let value = match value {
+        Some(Value::Empty) => Some(Value::Number(0.0)),
+        Some(Value::Text(text)) if !carried(&text) => None,
+        value => value,
+    };
+    if stored(cell).ok() == value && (cell.holds != Holds::Words || value.is_some()) {
+        return false;
+    }
+    let (holds, text, raw) = match value {
+        None | Some(Value::Empty) => (Holds::Unsaid, String::new(), None),
+        Some(Value::Number(n)) => (Holds::Number, book.shown(n, cell.style), Some(n)),
+        Some(Value::Bool(b)) => {
+            let text = if b { "TRUE" } else { "FALSE" };
+            (Holds::Truth, text.to_owned(), None)
+        }
+        Some(Value::Error(text)) => (Holds::Error, text, None),
+        Some(Value::Text(text)) => (Holds::Words, text, None),
+    };
+    if let Some(cell) = book.sheet_mut(i).cells.get_mut(&(r, c)) {
+        (cell.holds, cell.text, cell.raw, cell.number) = (holds, text, raw, raw.is_some());
+    }
+    true
+}
+
+/// What each formula that may say something else now comes to. When finding that out takes too
+/// long, or a sheet was not read whole, all that may.
+fn again(
+    book: &Book,
+    formulas: &BTreeSet<At>,
+    unsaid: &[At],
+    touched: Option<&BTreeSet<At>>,
+) -> Result<Vec<(At, Option<Value>)>, BTreeSet<At>> {
+    let everything = || formulas.clone();
+    let readers = Readers::new(book, formulas).ok_or_else(everything)?;
+    let anywhere = readers.anywhere.iter().filter(|_| touched.is_some());
+    let roots = unsaid
+        .iter()
+        .chain(anywhere)
+        .chain(touched.into_iter().flatten());
+    let mut stale = readers.fed(roots.copied()).ok_or_else(everything)?;
+    stale.retain(|at| formulas.contains(at));
+    // A total over half a sheet is no total.
+    if book.every_sheet().any(|sheet| sheet.cut) {
+        return Err(stale);
+    }
+    let clock = readers.clock.iter().copied();
+    let aged = readers.fed(clock).ok_or_else(everything)?;
+    let mut work = Work {
+        book,
+        stale: &stale,
+        done: HashMap::new(),
+        aged: &aged,
+        spent: std::cell::Cell::new(0),
+    };
+    // Each formula after the ones it reads, without recursion: a running balance is a chain as
+    // long as its column.
+    let mut open: BTreeSet<At> = BTreeSet::new();
+    for &first in &stale {
+        let mut stack = vec![(first, None::<Option<Node>>)];
+        while let Some((at, node)) = stack.pop() {
+            if work.done.contains_key(&at) {
+                continue;
+            }
+            if let Some(node) = node {
+                let value = node.and_then(|node| work.eval(&node).ok());
+                if work.over() {
+                    return Err(stale);
+                }
+                work.done.insert(at, value);
+                continue;
+            }
+            if !open.insert(at) {
+                continue;
+            }
+            let cell = &book.sheet(at.0).cells[&(at.1, at.2)];
+            // Precision as displayed changes every number on its way.
+            let node = (!cell.locked && !book.as_shown)
+                .then(|| parse(book, at.0, words(cell)))
+                .flatten();
+            let mut areas = Vec::new();
+            if let Some(node) = &node {
+                gather(node, &mut areas);
+            }
+            stack.push((at, Some(node)));
+            let _ = work.spend(1 + cell.input.len() / 16);
+            for area in &areas {
+                let _ = work.walk(area, |one, cell| {
+                    if (cell.formula || cell.locked)
+                        && stale.contains(&one)
+                        && !work.done.contains_key(&one)
+                        && !open.contains(&one)
+                    {
+                        stack.push((one, None));
+                    }
+                    Ok(true)
+                });
+            }
+        }
+    }
+    Ok(work.done.into_iter().collect())
 }
 
 fn gather(node: &Node, out: &mut Vec<Cells>) {

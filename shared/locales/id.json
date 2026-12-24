@@ -4380,7 +4380,7 @@
     "这个地址返回了 {0}": "URL ini mengembalikan {0}",
     "这个地址返回的不是模型列表": "URL ini tidak mengembalikan daftar model",
     "这个工作表不能改": "Lembar kerja ini tidak dapat diedit",
-    "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列": "Lembar ini punya komentar, tabel pivot, atau filter. Tambah atau hapus baris dan kolom di Excel",
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列": "Komentar, tabel pivot, kontrol formulir, format bersyarat, atau filter memakai sel ini. Tambah atau hapus baris dan kolom di Excel",
     "这个应用没有专属挂件。": "Aplikasi ini tidak punya widget sendiri.",
     "这个挂件刚被改过，重新看一下再允许": "Widget ini baru saja berubah. Periksa lagi sebelum mengizinkan",
     "这个操作不能修改": "Tindakan ini tidak dapat diedit",

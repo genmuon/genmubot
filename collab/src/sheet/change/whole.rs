@@ -197,7 +197,7 @@ pub fn put_back(
         *new = out.into_bytes();
     }
     let bytes = finish(&zip, parts)?;
-    refreshed(Cow::Owned(bytes), Some(&edits.iter().collect::<Vec<_>>()))
+    refreshed(Cow::Owned(bytes), &asked.keys().copied().collect())
 }
 
 #[cfg(test)]

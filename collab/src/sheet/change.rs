@@ -5,24 +5,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use super::formula::{self, Move, Stale};
+use super::formula::{self, Move};
 use super::{
-    cell_ref, column_name, date1904, escape, flag, format, formula_ranges, in_ranges, kid, kids,
-    parsed, prefix_of, sheet_parts, spread, start_tag, styles, xml, Align, Book, Cell, Edit, Put,
-    Sheet, Style, Writing, MAX_COL, MAX_ROW, TEXT_LIMIT,
+    cell_ref, column_name, column_style, column_styles, date1904, escape, flag, format,
+    formula_ranges, in_ranges, kid, kids, names, parsed, prefix_of, rel_targets, sheet_parts,
+    spread, start_tag, styles, xml, Align, Book, Edit, Holds, Put, Style, Writing, CELL_LIMIT,
+    MAX_COL, MAX_ROW, TEXT_LIMIT,
 };
-use crate::ooxml::{attr, parse_rels};
+use crate::ooxml::{attr, rel_id};
 use crate::zip::Zip;
 
 pub(super) mod whole;
 
 /// The most cells one change of look covers.
 pub const CHANGE_LIMIT: usize = 20_000;
+/// The most operations one save carries: each goes through the whole sheet.
+pub(super) const OP_LIMIT: usize = 50;
 /// A [`Look`]'s fill or ink that takes the colour away.
 pub const NO_COLOR: u32 = u32::MAX;
 
 const NOT_HERE: &str = "这个工作表不能改";
-const ELSEWHERE: &str = "这个工作表有批注、透视表或筛选区域，在 Excel 里增删行列";
+const ELSEWHERE: &str =
+    "批注、透视表、表单控件、条件格式或筛选区域用着这些格子，在 Excel 里增删行列";
 
 /// What is different about how cells look; `None` leaves that part as it is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -171,6 +175,34 @@ impl Splices {
         let end = range.start + text[range.clone()].rfind("</").unwrap_or(range.len());
         self.put(end..end, items.concat());
     }
+
+    /// A formula's result put in its cell with its `t`, or the one there taken out: an absent
+    /// `<v>` is how a file says Excel has yet to work it out.
+    fn result(&mut self, text: &str, cell: roxmltree::Node, result: Option<(&str, &str)>) {
+        let own = |name| cell.attributes().find(move |a| a.name() == name);
+        match (own("t"), result.map_or("", |(kind, _)| kind)) {
+            (Some(a), "") => self.put(a.range(), ""),
+            (Some(a), kind) => self.put(a.range_value(), kind),
+            (None, "") => {}
+            (None, kind) => self.attribute(text, cell, "t", kind),
+        }
+        // What the old value was besides, and a value kept the other way.
+        if let Some(a) = own("vm") {
+            self.put(a.range(), "");
+        }
+        if let Some(is) = kid(cell, "is") {
+            self.put(is.range(), "");
+        }
+        let p = prefix_of(text, cell);
+        let value = result.map_or_else(String::new, |(_, value)| {
+            format!("<{p}v>{}</{p}v>", escape(value))
+        });
+        match (kid(cell, "v"), kid(cell, "f")) {
+            (Some(v), _) => self.put(v.range(), value),
+            (None, Some(f)) => self.put(f.range().end..f.range().end, value),
+            (None, None) => {}
+        }
+    }
 }
 
 /// Where an element's name ends in its start tag.
@@ -186,6 +218,8 @@ type Parts = Vec<(String, Option<Vec<u8>>)>;
 
 pub(super) fn excel(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, String> {
     let mut bytes = Cow::Borrowed(bytes);
+    // The cells typed over, where they are by now; `None` while no result can have changed.
+    let mut touched: Option<BTreeSet<(&str, u32, u32)>> = None;
     let mut at = 0;
     while at < changes.len() {
         let next = match &changes[at] {
@@ -198,6 +232,9 @@ pub(super) fn excel(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, String>
                     })
                     .collect();
                 at += edits.len();
+                touched
+                    .get_or_insert_default()
+                    .extend(edits.iter().map(|e| (e.sheet.as_str(), e.row, e.col)));
                 let cells = edits
                     .iter()
                     .map(|e| (e.sheet.as_str(), (e.row, e.col), Put::Value(&e.value)));
@@ -207,31 +244,51 @@ pub(super) fn excel(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>, String>
             }
             Change::Op(op) => {
                 at += 1;
+                if let (Some(to), Op::Insert { sheet, .. } | Op::Remove { sheet, .. }) =
+                    (Move::of(op), op)
+                {
+                    let cells = touched.take().unwrap_or_default().into_iter();
+                    let cells = cells.filter_map(|(name, r, c)| {
+                        if name != sheet {
+                            return Some((name, r, c));
+                        }
+                        to.block((r, c, r, c)).map(|(r, c, ..)| (name, r, c))
+                    });
+                    touched = Some(cells.collect());
+                }
                 one(&bytes, op)?
             }
         };
         bytes = Cow::Owned(next);
     }
-    let moved = |remove: bool| {
-        changes.iter().any(|change| match change {
-            Change::Op(Op::Remove { .. }) => true,
-            Change::Op(Op::Insert { .. }) => !remove,
-            _ => false,
+    match touched {
+        Some(touched) => refreshed(bytes, &touched),
+        None => Ok(bytes.into_owned()),
+    }
+}
+
+impl Move {
+    pub(super) fn of(op: &Op) -> Option<Move> {
+        let (Op::Insert {
+            rows, at, count, ..
+        }
+        | Op::Remove {
+            rows, at, count, ..
+        }) = op
+        else {
+            return None;
+        };
+        Some(Move {
+            rows: *rows,
+            at: *at,
+            count: *count,
+            insert: matches!(op, Op::Insert { .. }),
         })
-    };
-    let cells: Vec<&Edit> = changes
-        .iter()
-        .filter_map(|change| match change {
-            Change::Cell(edit) => Some(edit),
-            Change::Op(_) => None,
-        })
-        .collect();
-    if moved(true) || (moved(false) && !cells.is_empty()) {
-        refreshed(bytes, None)
-    } else if !cells.is_empty() {
-        refreshed(bytes, Some(&cells))
-    } else {
-        Ok(bytes.into_owned())
+    }
+
+    pub(super) fn fits(&self) -> bool {
+        let end = if self.rows { MAX_ROW } else { MAX_COL };
+        (1..=10_000).contains(&self.count) && self.at.saturating_add(self.count) <= end
     }
 }
 
@@ -272,18 +329,20 @@ fn one(bytes: &[u8], op: &Op) -> Result<Vec<u8>, String> {
             let text = part_text(&zip, &part)?;
             let doc = xml(&text)?;
             let data = kid(doc.root_element(), "sheetData").ok_or(NOT_HERE)?;
-            let mut now: HashMap<(u32, u32), usize> = HashMap::new();
+            // A cell the file does not have looks like its row, or else its column.
+            let columns = column_styles(doc.root_element());
+            let mut now: HashMap<(u32, u32), usize> = (r0..=r1)
+                .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
+                .map(|(r, c)| ((r, c), column_style(&columns, c)))
+                .collect();
             for (row, r) in placed_rows(data) {
                 if !(r0..=r1).contains(&r) {
                     continue;
                 }
-                let own = if flag(row, "customFormat") {
-                    style_of(row)
-                } else {
-                    0
-                };
-                for c in c0..=c1 {
-                    now.insert((r, c), own);
+                if let Some(own) = row_style(row) {
+                    for c in c0..=c1 {
+                        now.insert((r, c), own);
+                    }
                 }
                 for (cell, c) in placed_cells(row) {
                     if (c0..=c1).contains(&c) {
@@ -291,14 +350,12 @@ fn one(bytes: &[u8], op: &Op) -> Result<Vec<u8>, String> {
                     }
                 }
             }
-            let used: BTreeSet<usize> = now.values().copied().chain([0]).collect();
+            let used: BTreeSet<usize> = now.values().copied().collect();
             let styles = part_text(&zip, "xl/styles.xml")?;
             let (styles, new) = derived(&styles, look, &used)?;
-            let cells = (r0..=r1).flat_map(|r| (c0..=c1).map(move |c| (r, c)));
-            let cells = cells.map(|at| {
-                let style = new[&now.get(&at).copied().unwrap_or(0)];
-                (sheet.as_str(), at, Put::Style(style))
-            });
+            let cells = now
+                .iter()
+                .map(|(&at, style)| (sheet.as_str(), at, Put::Style(new[style])));
             let mut parts = put(&zip, cells)?;
             parts.push(("xl/styles.xml".into(), Some(styles.into_bytes())));
             finish(&zip, parts)
@@ -317,28 +374,8 @@ fn one(bytes: &[u8], op: &Op) -> Result<Vec<u8>, String> {
             let parts = put(&zip, cells)?;
             finish(&zip, parts)
         }
-        Op::Insert {
-            sheet,
-            rows,
-            at,
-            count,
-        }
-        | Op::Remove {
-            sheet,
-            rows,
-            at,
-            count,
-        } => {
-            let to = Move {
-                rows: *rows,
-                at: *at,
-                count: *count,
-                insert: matches!(op, Op::Insert { .. }),
-            };
-            let end = if to.rows { MAX_ROW } else { MAX_COL };
-            if to.count == 0 || to.count > 10_000 || to.at.saturating_add(to.count) > end {
-                return Err("超出了表格的范围".into());
-            }
+        Op::Insert { sheet, .. } | Op::Remove { sheet, .. } => {
+            let to = Move::of(op).filter(Move::fits).ok_or("超出了表格的范围")?;
             let parts = moved(&zip, sheet, &to)?;
             finish(&zip, parts)
         }
@@ -354,8 +391,22 @@ fn one(bytes: &[u8], op: &Op) -> Result<Vec<u8>, String> {
             let part = part_of(&zip, sheet)?;
             let text = part_text(&zip, &part)?;
             let doc = xml(&text)?;
+            let chars = (width.clamp(12.0, 1800.0) - 5.0) / 7.0;
+            // A column's style and its group are not its width's. A hidden one given a width shows,
+            // as in Excel.
+            let wide = |mut rest: Vec<(String, String)>| {
+                rest.retain(|(name, _)| {
+                    !matches!(&name[..], "width" | "customWidth" | "bestFit" | "hidden")
+                });
+                rest.push(("width".into(), format!("{chars:.2}")));
+                rest.push(("customWidth".into(), "1".into()));
+                rest
+            };
+            let mut old = column_runs(doc.root_element());
+            old.sort_by_key(|run| run.from);
             let mut runs = Vec::new();
-            for run in column_runs(doc.root_element()) {
+            let mut next = *from;
+            for run in old {
                 // What is left of it on either side of the columns changed.
                 if run.from < *from {
                     runs.push(Run {
@@ -366,19 +417,33 @@ fn one(bytes: &[u8], op: &Op) -> Result<Vec<u8>, String> {
                 if run.to > *to {
                     runs.push(Run {
                         from: run.from.max(to + 1),
-                        ..run
+                        ..run.clone()
                     });
                 }
+                let (first, last) = (run.from.max(next), run.to.min(*to));
+                if first <= last {
+                    if next < first {
+                        runs.push(Run {
+                            from: next,
+                            to: first - 1,
+                            rest: wide(Vec::new()),
+                        });
+                    }
+                    runs.push(Run {
+                        from: first,
+                        to: last,
+                        rest: wide(run.rest),
+                    });
+                    next = last + 1;
+                }
             }
-            let chars = (width.clamp(12.0, 1800.0) - 5.0) / 7.0;
-            runs.push(Run {
-                from: *from,
-                to: *to,
-                rest: vec![
-                    ("width".into(), format!("{chars:.2}")),
-                    ("customWidth".into(), "1".into()),
-                ],
-            });
+            if next <= *to {
+                runs.push(Run {
+                    from: next,
+                    to: *to,
+                    rest: wide(Vec::new()),
+                });
+            }
             let mut splices = Splices::default();
             write_runs(&text, doc.root_element(), runs, &mut splices)?;
             let out = splices.apply(&text);
@@ -416,6 +481,11 @@ fn placed_cells<'a, 'i>(
 
 fn style_of(node: roxmltree::Node) -> usize {
     attr(node, "s").and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// The style a row gives the cells it does not have.
+pub(super) fn row_style(row: roxmltree::Node) -> Option<usize> {
+    flag(row, "customFormat").then(|| style_of(row))
 }
 
 // ---- Looks ----
@@ -659,11 +729,7 @@ impl Book {
         let mut new: HashMap<usize, usize> = HashMap::new();
         for r in r0..=r1 {
             for c in c0..=c1 {
-                let Some(style) = self
-                    .sheets
-                    .get(sheet)
-                    .map(|s| s.cells.get(&(r, c)).map_or(0, |cell| cell.style))
-                else {
+                let Some(style) = self.sheets.get(sheet).map(|s| s.style_at(r, c)) else {
                     return before;
                 };
                 before.push((r, c, style));
@@ -716,6 +782,7 @@ fn unshared(text: &str) -> Result<Option<String>, String> {
     };
     let mut from: HashMap<&str, (u32, u32, &str)> = HashMap::new();
     let mut splices = Splices::default();
+    let mut size = 0;
     for (row, r) in placed_rows(data) {
         for (cell, c) in placed_cells(row) {
             let Some(f) = kid(cell, "f").filter(|f| attr(*f, "t") == Some("shared")) else {
@@ -746,6 +813,10 @@ fn unshared(text: &str) -> Result<Option<String>, String> {
                     i64::from(c) - i64::from(c0)
                 },
             );
+            size += words.len();
+            if size > TEXT_LIMIT {
+                return Err("表格太大，不能在这里改".into());
+            }
             let p = prefix_of(text, f);
             splices.put(f.range(), format!("<{p}f>{}</{p}f>", escape(&words)));
         }
@@ -816,6 +887,13 @@ fn put<'a>(
             shift,
         };
         let p = &writing.prefix;
+        // A cell the sheet does not have looks like its row, or else its column.
+        let columns = column_styles(root);
+        let added = |r: u32, c: u32, own: Option<usize>, put: &Put| {
+            let style = own.unwrap_or_else(|| column_style(&columns, c));
+            let style = (style != 0).then(|| style.to_string());
+            writing.added(r, c, style.as_deref(), put, format_of(style.as_deref()))
+        };
         // Splices into the text, as (start, end, replacement), applied from the back.
         let mut splices = Splices::default();
         let mut pending: BTreeMap<u32, BTreeMap<u32, &Put>> = BTreeMap::new();
@@ -885,12 +963,11 @@ fn put<'a>(
                     }
                 }
             }
-            // Cells the row did not have; the row's own style carries over as Excel does.
-            let row_style = flag(row, "customFormat").then(|| attr(row, "s")).flatten();
-            let row_format = format_of(row_style);
+            // Cells the row did not have.
+            let own = row_style(row);
             for (&col, put) in &cols {
                 if let std::collections::btree_map::Entry::Vacant(e) = cells.entry(col) {
-                    if let Some(xml) = writing.added(r, col, row_style, put, row_format) {
+                    if let Some(xml) = added(r, col, own, put) {
                         e.insert(xml);
                     }
                 }
@@ -905,11 +982,10 @@ fn put<'a>(
                 ),
             );
         }
-        let default_format = format_of(None);
         for (row, cols) in pending {
             let cells: String = cols
                 .iter()
-                .filter_map(|(&col, put)| writing.added(row, col, None, put, default_format))
+                .filter_map(|(&col, put)| added(row, col, None, put))
                 .collect();
             if !cells.is_empty() {
                 new_rows.push((row, format!("<{p}row r=\"{}\">{cells}</{p}row>", row + 1)));
@@ -1167,13 +1243,28 @@ fn moved_list(list: &str, to: &Move) -> Option<String> {
 fn moved(zip: &Zip, sheet: &str, to: &Move) -> Result<Parts, String> {
     let mut parts = Parts::new();
     let own = part_of(zip, sheet)?;
+    // What a pivot table or a form control reads is in parts of its own.
+    let bound = |name: &str| {
+        name.starts_with("xl/pivotCache/pivotCacheDefinition") || name.starts_with("xl/ctrlProps/")
+    };
+    for part in zip.entry_names_normalized() {
+        if bound(&part) && holds_on(xml(&part_text(zip, &part)?)?.root(), sheet, to) {
+            return Err(ELSEWHERE.into());
+        }
+    }
+    // The names that come to something else once this has moved.
+    let mut names = names(zip);
+    let known: BTreeSet<String> = names.keys().cloned().collect();
+    names.retain(|_, words| to.stirs(words, "", sheet, &|name| known.contains(name)));
     for (name, part, _) in sheet_parts(zip, false)? {
         let Some(mut text) = zip.text(&part) else {
             continue;
         };
         let here = part == own;
         let doc = xml(&text)?;
-        let reached = |words: &str| to.formula(words, &name, sheet) != words;
+        let stirs = |words: &str| to.stirs(words, &name, sheet, &|name| names.contains_key(name));
+        // The cells sharing a formula may point across what moves when its first does not.
+        let reached = |words: &str| formula::reaches(words, &name, sheet) || stirs(words);
         let shared = doc
             .descendants()
             .filter(|n| n.tag_name().name() == "f" && attr(*n, "t") == Some("shared"))
@@ -1182,10 +1273,24 @@ fn moved(zip: &Zip, sheet: &str, to: &Move) -> Result<Parts, String> {
             text = unshared(&text)?.unwrap_or(text);
         }
         let doc = xml(&text)?;
+        let root = doc.root_element();
+        let stands = |n: roxmltree::Node| {
+            matches!(n.tag_name().name(), "controls" | "oleObjects" | "scenarios")
+        };
+        if (here && root.descendants().any(stands)) || holds_on(root, sheet, to) {
+            return Err(ELSEWHERE.into());
+        }
         let mut splices = Splices::default();
-        moved_formulas(&text, &doc, &name, sheet, to, &mut splices);
+        moved_formulas(&text, &doc, &name, sheet, to, &mut splices)?;
+        // Its old result is taken out, so that it and all it feeds are worked out again.
+        for f in root.descendants().filter(|n| n.tag_name().name() == "f") {
+            let cell = f.parent().filter(|n| n.tag_name().name() == "c");
+            if let Some(cell) = cell.filter(|_| f.text().is_some_and(stirs)) {
+                splices.result(&text, cell, None);
+            }
+        }
         if here {
-            moved_sheet(&text, doc.root_element(), to, &mut splices)?;
+            moved_sheet(&text, root, to, &mut splices)?;
         }
         if shared || !splices.0.is_empty() {
             let out = splices.apply(&text);
@@ -1194,30 +1299,32 @@ fn moved(zip: &Zip, sheet: &str, to: &Move) -> Result<Parts, String> {
         }
     }
     // What hangs off the sheet.
-    let (folder, file) = own.rsplit_once('/').unwrap_or(("", &own));
-    if let Some(rels) = zip.text(&format!("{folder}/_rels/{file}.rels")) {
-        let mut targets: Vec<String> = parse_rels(&rels, folder).into_values().collect();
-        targets.sort();
-        for target in targets {
-            let low = target.to_lowercase();
-            if low.contains("comment") || low.contains("pivot") || low.contains("/slicers/") {
-                return Err(ELSEWHERE.into());
-            }
-            let table = low.contains("/tables/");
-            if !table && !(low.contains("/drawings/") && low.ends_with(".xml")) {
-                continue;
-            }
-            let text = part_text(zip, &target)?;
-            let doc = xml(&text)?;
-            let mut splices = Splices::default();
-            if table {
-                moved_table(&text, &doc, sheet, to, &mut splices)?;
-            } else {
-                moved_drawing(&doc, to, &mut splices);
-            }
-            if !splices.0.is_empty() {
-                parts.push((target, Some(splices.apply(&text).into_bytes())));
-            }
+    for target in rel_targets(zip, &own) {
+        let low = target.to_lowercase();
+        if ["comment", "pivot", "/slicers/", "/ctrlprops/", "/activex/"]
+            .iter()
+            .any(|kind| low.contains(kind))
+        {
+            return Err(ELSEWHERE.into());
+        }
+        // Older form controls are only here; a header's picture is too, and stands on no cell.
+        if low.ends_with(".vml") && part_text(zip, &target)?.contains("ObjectType=") {
+            return Err(ELSEWHERE.into());
+        }
+        let table = low.contains("/tables/");
+        if !table && !(low.contains("/drawings/") && low.ends_with(".xml")) {
+            continue;
+        }
+        let text = part_text(zip, &target)?;
+        let doc = xml(&text)?;
+        let mut splices = Splices::default();
+        if table {
+            moved_table(&text, &doc, sheet, to, &mut splices)?;
+        } else {
+            moved_drawing(&doc, to, &mut splices);
+        }
+        if !splices.0.is_empty() {
+            parts.push((target, Some(splices.apply(&text).into_bytes())));
         }
     }
     let others = zip
@@ -1231,12 +1338,68 @@ fn moved(zip: &Zip, sheet: &str, to: &Move) -> Result<Parts, String> {
         };
         let doc = xml(&text)?;
         let mut splices = Splices::default();
-        moved_formulas(&text, &doc, "", sheet, to, &mut splices);
+        moved_formulas(&text, &doc, "", sheet, to, &mut splices)?;
         if !splices.0.is_empty() {
             parts.push((part, Some(splices.apply(&text).into_bytes())));
         }
     }
     Ok(parts)
+}
+
+/// Whether a pivot table's source or a control's cells, which this module does not move, would be
+/// others after this.
+fn holds_on(node: roxmltree::Node, sheet: &str, to: &Move) -> bool {
+    node.descendants().any(|n| match n.tag_name().name() {
+        "worksheetSource" | "rangeSet" => {
+            let block = attr(n, "ref").and_then(block_of);
+            rel_id(n).is_none()
+                && attr(n, "sheet").is_some_and(|name| name.eq_ignore_ascii_case(sheet))
+                && (block.is_none() || block.and_then(|block| to.block(block)) != block)
+        }
+        "formControlPr" | "controlPr" => n.attributes().any(|a| {
+            let cells =
+                a.name().starts_with("fmla") || matches!(a.name(), "linkedCell" | "listFillRange");
+            cells && to.formula(a.value(), "", sheet) != a.value()
+        }),
+        _ => false,
+    })
+}
+
+/// The formulas of a rule over blocks of cells are written for their corner. When that is taken
+/// out the first cell left takes its place: how far down and across it is. Which corner counts
+/// for several blocks, the first one's or that of all together, is not sure, so both are given.
+fn corner_steps(list: &str, to: &Move) -> [(i64, i64); 2] {
+    let blocks: Vec<_> = list.split_whitespace().filter_map(block_of).collect();
+    let first = |at: u32, moves: bool| {
+        if moves && !to.insert && to.place(at).is_none() {
+            to.at + to.count
+        } else {
+            at
+        }
+    };
+    let old: Vec<(u32, u32)> = blocks.iter().map(|b| (b.0, b.1)).collect();
+    let left: Vec<(u32, u32)> = blocks
+        .iter()
+        .filter(|b| to.block(**b).is_some())
+        .map(|b| (first(b.0, to.rows), first(b.1, !to.rows)))
+        .collect();
+    let all = |cells: &[(u32, u32)]| {
+        cells
+            .iter()
+            .copied()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    };
+    let step = |from: Option<(u32, u32)>, to: Option<(u32, u32)>| match (from, to) {
+        (Some(from), Some(to)) => (
+            i64::from(to.0) - i64::from(from.0),
+            i64::from(to.1) - i64::from(from.1),
+        ),
+        _ => (0, 0),
+    };
+    [
+        step(old.first().copied(), left.first().copied()),
+        step(all(&old), all(&left)),
+    ]
 }
 
 /// Every formula in a part, whatever holds it.
@@ -1247,23 +1410,59 @@ fn moved_formulas(
     sheet: &str,
     to: &Move,
     splices: &mut Splices,
-) {
+) -> Result<(), String> {
     for node in doc.descendants() {
-        if !matches!(
-            node.tag_name().name(),
-            "f" | "formula" | "formula1" | "formula2" | "definedName" | "calculatedColumnFormula"
-        ) {
+        let name = node.tag_name().name();
+        let value = node.attributes().find(|a| a.name() == "val");
+        let value = value.filter(|_| name == "cfvo");
+        if value.is_none()
+            && !matches!(
+                name,
+                "f" | "formula"
+                    | "formula1"
+                    | "formula2"
+                    | "definedName"
+                    | "calculatedColumnFormula"
+            )
+        {
             continue;
         }
-        let Some(words) = node.text() else { continue };
-        let new = to.formula(words, home, sheet);
-        if new != words {
-            let (open, _) = start_tag(text, node);
-            let from = node.range().start + open.len();
-            let end = node.range().start + text[node.range()].rfind("</").unwrap_or(open.len());
-            splices.put(from..end, escape(&new));
+        let Some(words) = value.map_or(node.text(), |a| Some(a.value())) else {
+            continue;
+        };
+        let rule = node.ancestors().find(|n| {
+            matches!(
+                n.tag_name().name(),
+                "conditionalFormatting" | "dataValidation"
+            )
+        });
+        let blocks = rule.filter(|_| home == sheet).and_then(|rule| {
+            attr(rule, "sqref").or_else(|| kid(rule, "sqref").and_then(|list| list.text()))
+        });
+        let mut new = Cow::Borrowed(words);
+        if let Some(blocks) = blocks {
+            let [one, other] = corner_steps(blocks, to);
+            let own = formula::filled(words, one.0, one.1);
+            if one != other && own != formula::filled(words, other.0, other.1) {
+                return Err(ELSEWHERE.into());
+            }
+            new = Cow::Owned(own);
+        }
+        let new = to.formula(&new, home, sheet);
+        if new == words {
+            continue;
+        }
+        match value {
+            Some(value) => splices.put(value.range_value(), escape(&new)),
+            None => {
+                let (open, _) = start_tag(text, node);
+                let from = node.range().start + open.len();
+                let end = node.range().start + text[node.range()].rfind("</").unwrap_or(open.len());
+                splices.put(from..end, escape(&new));
+            }
         }
     }
+    Ok(())
 }
 
 /// The sheet's own rows, cells, widths and the blocks its other parts name.
@@ -1282,6 +1481,41 @@ fn moved_sheet(
             return Err("这里有数组公式，在 Excel 里增删行列".into());
         }
     }
+    // A data table names the cells it fills in by attributes of its own.
+    let tables = data
+        .descendants()
+        .filter(|f| attr(*f, "t") == Some("dataTable"));
+    for part in tables.flat_map(|f| ["ref", "r1", "r2"].map(|name| attr(f, name))) {
+        let block = part.and_then(block_of);
+        if block.and_then(|block| to.block(block)) != block {
+            return Err("这里有数组公式，在 Excel 里增删行列".into());
+        }
+    }
+    let breaks = if to.rows { "rowBreaks" } else { "colBreaks" };
+    for list in root.descendants().filter(|n| n.tag_name().name() == breaks) {
+        let (mut all, mut typed) = (0, 0);
+        for one in kids(list, "brk") {
+            let at = attr(one, "id").and_then(|id| id.parse().ok()).unwrap_or(0);
+            // It is above the row it names, counted from 0.
+            match to.place(at).filter(|at| *at > 0) {
+                Some(new) => {
+                    all += 1;
+                    typed += u32::from(flag(one, "man"));
+                    if new != at {
+                        splices.attribute(text, one, "id", &new.to_string());
+                    }
+                }
+                None => splices.put(one.range(), ""),
+            }
+        }
+        if all == 0 {
+            splices.put(list.range(), "");
+        } else {
+            splices.attribute(text, list, "count", &all.to_string());
+            splices.attribute(text, list, "manualBreakCount", &typed.to_string());
+        }
+    }
+    let mut added = 0;
     let mut last = 0;
     for (row, r) in placed_rows(data) {
         if attr(row, "r").is_none() || kids(row, "c").any(|c| attr(c, "r").is_none()) {
@@ -1327,6 +1561,10 @@ fn moved_sheet(
             if to.rows {
                 styled += &format!("{} {style};", column_name(c));
             } else if c + 1 == to.at {
+                added += to.count as usize;
+                if added > CELL_LIMIT {
+                    return Err("超出了表格的范围".into());
+                }
                 let end = cell.range().end;
                 let new: String = (0..to.count)
                     .map(|i| {
@@ -1346,6 +1584,9 @@ fn moved_sheet(
             } else {
                 String::new()
             };
+            if styled.matches(';').count() * to.count as usize > CELL_LIMIT {
+                return Err("超出了表格的范围".into());
+            }
             if !styled.is_empty() || !own.is_empty() {
                 let end = row.range().end;
                 let new: String = (0..to.count)
@@ -1471,7 +1712,7 @@ fn moved_table(
     if !whole || width(new) != width(block) || new.2 - new.0 < heads + totals {
         return Err(ELSEWHERE.into());
     }
-    moved_formulas(text, doc, sheet, sheet, to, splices);
+    moved_formulas(text, doc, sheet, sheet, to, splices)?;
     for node in doc.descendants().filter(|n| n.is_element()) {
         if let Some(place) = node.attributes().find(|a| a.name() == "ref") {
             let new = moved_list(place.value(), to).ok_or(ELSEWHERE)?;
@@ -1503,9 +1744,10 @@ fn moved_drawing(doc: &roxmltree::Document, to: &Move, splices: &mut Splices) {
     }
 }
 
-/// The file with the results of the formulas `cells` feed (or of all of them) worked out, so
-/// what reads the file without Excel, a Bot included, reads them right.
-fn refreshed(bytes: Cow<[u8]>, cells: Option<&[&Edit]>) -> Result<Vec<u8>, String> {
+/// The file with the results of the formulas these cells feed worked out, so what reads it without
+/// Excel, a Bot included, reads them right. One this module cannot work out is left without a
+/// result: the old one is wrong now, and Excel fills it in when it opens the file.
+fn refreshed(bytes: Cow<[u8]>, touched: &BTreeSet<(&str, u32, u32)>) -> Result<Vec<u8>, String> {
     let zip = open(&bytes)?;
     let holds = |text: &str| {
         ["<f>", "<f ", ":f>", ":f "]
@@ -1519,52 +1761,36 @@ fn refreshed(bytes: Cow<[u8]>, cells: Option<&[&Edit]>) -> Result<Vec<u8>, Strin
         return Ok(bytes.into_owned());
     }
     let mut book = parsed(&bytes, None, TEXT_LIMIT, false)?;
-    let touched: BTreeSet<(usize, u32, u32)> = cells
-        .unwrap_or_default()
+    let touched: BTreeSet<(usize, u32, u32)> = touched
         .iter()
-        .filter_map(|e| {
-            let i = book.sheets.iter().position(|s| s.name == e.sheet)?;
-            Some((i, e.row, e.col))
-        })
+        .filter_map(|&(name, r, c)| Some((book.every_sheet().position(|s| s.name == name)?, r, c)))
         .collect();
-    let stale = if cells.is_some() {
-        Stale::After(&touched)
-    } else {
-        Stale::All
-    };
     let mut by_sheet: BTreeMap<usize, BTreeSet<(u32, u32)>> = BTreeMap::new();
-    for (sheet, r, c) in formula::work_out(&mut book, &stale) {
+    for (sheet, r, c) in formula::work_out(&mut book, Some(&touched)) {
         by_sheet.entry(sheet).or_default().insert((r, c));
     }
     let mut parts = Parts::new();
     for (i, changed) in by_sheet {
-        let sheet = &book.sheets[i];
+        let sheet = book.sheet(i);
         let text = part_text(&zip, &sheet.part)?;
         let doc = xml(&text)?;
         let data = kid(doc.root_element(), "sheetData").ok_or(NOT_HERE)?;
         let mut splices = Splices::default();
         for (row, r) in placed_rows(data) {
             for (node, c) in placed_cells(row) {
-                let (true, Some(cell), Some(f)) = (
-                    changed.contains(&(r, c)),
-                    sheet.cells.get(&(r, c)),
-                    kid(node, "f"),
-                ) else {
+                let (true, Some(cell)) = (changed.contains(&(r, c)), sheet.cells.get(&(r, c)))
+                else {
                     continue;
                 };
-                let (kind, value) = result(cell);
-                match (node.attributes().find(|a| a.name() == "t"), kind) {
-                    (Some(a), Some(kind)) => splices.put(a.range_value(), kind),
-                    (Some(a), None) => splices.put(a.range(), ""),
-                    (None, Some(kind)) => splices.attribute(&text, node, "t", kind),
-                    (None, None) => {}
-                }
-                let p = prefix_of(&text, node);
-                let value = format!("<{p}v>{}</{p}v>", escape(&value));
-                match kid(node, "v") {
-                    Some(v) => splices.put(v.range(), value),
-                    None => splices.put(f.range().end..f.range().end, value),
-                }
+                let number = cell.raw.unwrap_or_default().to_string();
+                let result = match cell.holds {
+                    Holds::Number => Some(("", number.as_str())),
+                    Holds::Words => Some(("str", cell.text.as_str())),
+                    Holds::Truth => Some(("b", if cell.text == "TRUE" { "1" } else { "0" })),
+                    Holds::Error => Some(("e", cell.text.as_str())),
+                    Holds::Nothing | Holds::Unsaid => None,
+                };
+                splices.result(&text, node, result);
             }
         }
         let out = splices.apply(&text);
@@ -1575,80 +1801,4 @@ fn refreshed(bytes: Cow<[u8]>, cells: Option<&[&Edit]>) -> Result<Vec<u8>, Strin
         return Ok(bytes.into_owned());
     }
     Ok(zip.rewrite(&parts))
-}
-
-/// A formula's result as the file writes it: its `t` and its `<v>`.
-fn result(cell: &Cell) -> (Option<&'static str>, String) {
-    match cell.raw {
-        Some(n) => (None, n.to_string()),
-        None if matches!(cell.text.as_str(), "TRUE" | "FALSE") => {
-            (Some("b"), u8::from(cell.text == "TRUE").to_string())
-        }
-        None if cell.text.starts_with('#') => (Some("e"), cell.text.clone()),
-        None => (Some("str"), cell.text.clone()),
-    }
-}
-
-/// A change to a CSV, which has rows and columns and no looks.
-pub(super) fn plain(sheet: &mut Sheet, op: &Op) -> Result<(), String> {
-    let (Op::Insert {
-        rows, at, count, ..
-    }
-    | Op::Remove {
-        rows, at, count, ..
-    }) = op
-    else {
-        return Err("CSV 不能存格式".into());
-    };
-    let to = Move {
-        rows: *rows,
-        at: *at,
-        count: *count,
-        insert: matches!(op, Op::Insert { .. }),
-    };
-    let (end, used) = if to.rows {
-        (MAX_ROW, sheet.rows)
-    } else {
-        (MAX_COL, sheet.cols)
-    };
-    if to.count == 0
-        || to.count > 10_000
-        || to.at.saturating_add(to.count) > end
-        || used.saturating_add(to.count) > end
-    {
-        return Err("超出了表格的范围".into());
-    }
-    let cells = std::mem::take(&mut sheet.cells);
-    sheet.cells = cells
-        .into_iter()
-        .filter_map(|((r, c), cell)| {
-            let (r, c, ..) = to.block((r, c, r, c))?;
-            Some(((r, c), cell))
-        })
-        .collect();
-    let len = |n: u32| match to.insert {
-        true if to.at < n => n + to.count,
-        true => n,
-        false => n - n.saturating_sub(to.at).min(to.count),
-    };
-    if to.rows {
-        let at = to.at as usize;
-        if at < sheet.fields.len() {
-            if to.insert {
-                // As wide as the rows around it, or a program reading the file trips over it.
-                let wide = sheet.fields[at.saturating_sub(1)];
-                sheet.fields.splice(at..at, vec![wide; to.count as usize]);
-            } else {
-                let end = (at + to.count as usize).min(sheet.fields.len());
-                sheet.fields.drain(at..end);
-            }
-        }
-        sheet.rows = len(sheet.rows);
-    } else {
-        for wide in &mut sheet.fields {
-            *wide = len(*wide);
-        }
-        sheet.cols = len(sheet.cols);
-    }
-    Ok(())
 }

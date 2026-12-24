@@ -44,7 +44,8 @@ struct Trail {
     over: VecDeque<(String, Whole)>,
 }
 
-/// The most states and saves kept for one file.
+/// The most states and saves kept for one file. Those saves also hold no more cells in all than
+/// one save may change.
 const STATES: usize = 1000;
 const OVER: usize = 200;
 
@@ -231,7 +232,14 @@ pub fn save_at(
     while trail.states.len() > STATES {
         trail.states.pop_front();
     }
-    while trail.over.len() > OVER {
+    while trail.over.len() > OVER
+        || trail
+            .over
+            .iter()
+            .map(|(_, whole)| whole.len())
+            .sum::<usize>()
+            > EDIT_LIMIT
+    {
         trail.over.pop_front();
     }
     Ok(saved)
