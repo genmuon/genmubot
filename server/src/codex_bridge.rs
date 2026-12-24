@@ -1280,7 +1280,7 @@ impl WarmCodex {
         })
     }
 
-    #[cfg(test)]
+    /// On Unix also its process group.
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
     }

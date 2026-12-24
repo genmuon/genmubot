@@ -72,6 +72,8 @@ fn everyone() -> Vec<Process> {
     let me = unsafe { libc::getuid() }.to_string();
     std::process::Command::new("lsof")
         .args(["-a", "-d", "cwd", "-u", &me, "-Fpcn"])
+        // An app opened from Finder has no locale, and then non-ASCII bytes come out escaped.
+        .env("LC_ALL", "en_US.UTF-8")
         .output()
         .map(|out| parse_lsof(&String::from_utf8_lossy(&out.stdout)))
         .unwrap_or_default()
@@ -86,6 +88,7 @@ fn left_behind(all: Vec<Process>, workspace: &FsPath) -> Vec<Process> {
 fn command_line(p: Process) -> Process {
     let said = std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &p.pid.to_string()])
+        .env("LC_ALL", "en_US.UTF-8")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default();
@@ -112,6 +115,23 @@ fn busy_in(a: &App, c: &Connection, workspace: &FsPath) -> rusqlite::Result<bool
         p.starts_with(workspace) || workspace.starts_with(&p)
     }))
 }
+/// An engine kept warm for the next message is Genmubot's, not something the bot left.
+fn kept_warm(a: &App, p: &Process) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: getpgid takes no pointers; a pid that is gone gives -1.
+        let group = unsafe { libc::getpgid(p.pid as i32) };
+        a.warm_pool
+            .groups()
+            .iter()
+            .any(|warm| *warm as i32 == group)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, p);
+        false
+    }
+}
 /// Nothing while anything runs there.
 fn of_bot(a: &App, bot: &str) -> Result<Vec<Process>, ApiError> {
     let workspace = {
@@ -126,6 +146,7 @@ fn of_bot(a: &App, bot: &str) -> Result<Vec<Process>, ApiError> {
     Ok(workspace.map_or_else(Vec::new, |w| {
         left_behind(everyone(), &w)
             .into_iter()
+            .filter(|p| !kept_warm(a, p))
             .map(command_line)
             .collect()
     }))
@@ -191,7 +212,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("b");
+        let workspace = root.path().join("机器 人");
         std::fs::create_dir(&workspace).unwrap();
         let workspace = workspace.canonicalize().unwrap();
         let c = Connection::open_in_memory().unwrap();
@@ -209,7 +230,7 @@ mod tests {
         let mut a = app(c);
         a.workspace_root = Arc::new(root.path().canonicalize().unwrap());
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; printf 'ready\\n'; read line"])
+            .args(["-c", "trap '' TERM; printf 'ready\\n'; read line", "机器"])
             .current_dir(&workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -221,6 +242,8 @@ mod tests {
             .unwrap();
         assert_eq!(ready, "ready\n");
         let pid = child.id();
+        let warm = a.warm_pool.seed_for_test(&workspace).await;
+        assert!(everyone().iter().any(|p| p.pid == warm));
         let response = stop(State(a.clone()), Path(("b".into(), pid)))
             .await
             .unwrap();
@@ -230,12 +253,11 @@ mod tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         assert_eq!(response.0, json!({ "signalled": pid }));
-        assert!(current
-            .0
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["pid"] == pid));
+        let current = current.0.as_array().unwrap();
+        // Only what the bot left, not the Codex kept warm for it.
+        assert_eq!(current.len(), 1, "{current:?}");
+        assert_eq!(current[0]["pid"], pid);
+        assert!(current[0]["command"].as_str().unwrap().ends_with("机器"));
     }
     #[test]
     fn only_what_runs_in_the_bots_workspace_is_its_own() {
