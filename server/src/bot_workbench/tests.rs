@@ -2788,7 +2788,10 @@ fn settled_silent_checks_never_push_real_turns_out_of_the_handoff() {
             "one new mail"
         };
         event(&c, &task, "output", said(reply)).unwrap();
-        assert_eq!(crate::routines::settle(&c, &task, "codex"), i < 120);
+        assert_eq!(
+            crate::routines::settle(&c, &task, "codex").unwrap(),
+            i < 120
+        );
     }
     let text = handoff(&c, "b", "none").unwrap().unwrap();
     assert!(
@@ -7878,8 +7881,25 @@ async fn personal_receipts_clear_empty_manual_and_legacy_dots_and_skip_silent_or
         crate::finish_task(&a, &c, &stopped, Err(crate::runner::STOPPED.into())).unwrap();
         let quiet = insert_from(&a, &c, "b", "check", "check", "check", "{}", "quiet").unwrap();
         event(&c, &quiet, "output", json!({"type":"item.completed","item":{"type":"agent_message","text":routines::SILENT}})).unwrap();
+        let left = || -> (String, i64, i64, i64) {
+            c.query_row(
+                "SELECT status,(SELECT count(*) FROM bot_chat_entries WHERE task_id=t.id),
+                    (SELECT count(*) FROM personal_unread_entries),
+                    (SELECT count(*) FROM forgotten_turns WHERE task_id=t.id) FROM tasks t WHERE id=?1",
+                [&quiet],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let before = left();
+        // A failed write leaves the turn as it was, with nothing half taken out.
+        c.execute_batch("CREATE TRIGGER locked BEFORE INSERT ON forgotten_turns BEGIN SELECT RAISE(ABORT,'locked'); END;").unwrap();
+        assert!(crate::finish_task(&a, &c, &quiet, Ok(())).is_err());
+        c.execute_batch("DROP TRIGGER locked").unwrap();
+        assert_eq!(left(), before);
+        // The commit that ends the check also takes it out of the chat.
         crate::finish_task(&a, &c, &quiet, Ok(())).unwrap();
-        assert!(routines::settle(&c, &quiet, "codex"));
+        assert_eq!(left(), ("completed".into(), 0, 0, 1));
     }
     assert_eq!(
         personal_receipt_request(&a, "/api/bots", None).await.1["bots"][0]["unread"],

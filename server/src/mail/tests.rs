@@ -2104,7 +2104,7 @@ async fn personal_mail_watch_runs_in_dedicated_tab_and_forgets_silent_checks() {
             [&watch_task_1],
         )
         .unwrap();
-        assert!(routines::settle(&c, &watch_task_1, "codex"));
+        assert!(routines::settle(&c, &watch_task_1, "codex").unwrap());
     }
 
     // Main chat user session still resumes natively without interruption!

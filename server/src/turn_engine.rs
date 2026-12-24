@@ -831,6 +831,11 @@ pub(crate) fn finish_task_with_fallback(
     routines::finish(&tx, id, status, &mut data)?;
     let deliver = matches!(status, "completed" | "failed") && data["routine_alert"] != false;
     event(&tx, id, status, data)?;
+    if status == "completed" {
+        if let Ok((provider, _, _)) = task_context::get(&tx, id) {
+            routines::settle(&tx, id, &provider)?;
+        }
+    }
     if deliver {
         bot_workbench::receipts::delivered(a, &tx, id)?;
     }
@@ -3188,7 +3193,6 @@ pub async fn settle_turn(
     if a.hooks.telemetry().enabled(a) {
         record_turn_telemetry(a, &c, id, provider);
     }
-    routines::settle(&c, id, provider);
     if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
         eprintln!("could not trim the finished run: {e}");
     }

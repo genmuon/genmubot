@@ -557,7 +557,7 @@ async fn only_a_successful_quiet_sentinel_hides_a_run() {
             params![task, status],
         )
         .unwrap();
-        assert_eq!(settle(&c, &task, "codex"), *silent);
+        assert_eq!(settle(&c, &task, "codex").unwrap(), *silent);
         let count: i64 = c
             .query_row(
                 "SELECT count(*) FROM bot_chat_entries WHERE task_id=?1",
@@ -2198,7 +2198,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &t1, "codex"));
+        assert!(settle(&c, &t1, "codex").unwrap());
     }
     assert_eq!(
         count(
@@ -2226,7 +2226,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":"Disk usage reached 96%"}}),
         )
         .unwrap();
-        assert!(!settle(&c, &t2, "codex"));
+        assert!(!settle(&c, &t2, "codex").unwrap());
     }
     let t3 = fired(&a, &id, 300);
     assert_eq!(
@@ -2253,7 +2253,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &t3, "codex"));
+        assert!(settle(&c, &t3, "codex").unwrap());
     }
     let t4 = fired(&a, &id, 400);
     let plan4 = plan_of(&a, &t4);
@@ -2295,7 +2295,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &room_task, "codex"));
+        assert!(settle(&c, &room_task, "codex").unwrap());
         let room_forgotten: i64 = c
             .query_row(
                 "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
@@ -2369,7 +2369,7 @@ async fn quiet_routines_with_urls_keep_every_due_slot_even_after_a_silent_run() 
         )
         .unwrap();
         finish_task(&a, &c, &task, Ok(())).unwrap();
-        assert_eq!(settle(&c, &task, "codex"), reply == SILENT);
+        assert_eq!(settle(&c, &task, "codex").unwrap(), reply == SILENT);
         let next = get(&c, id).unwrap()["next_run_at"].as_i64().unwrap();
         assert!(next > at);
         at = next;
