@@ -1226,6 +1226,24 @@ fn antigravity_takes_back_the_config_a_crashed_run_left_before_a_hot_update() {
     drop(config);
     assert!(!path.exists());
 }
+#[cfg(unix)]
+#[test]
+fn antigravity_takes_back_the_config_another_team_run_left() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("bot");
+    std::fs::create_dir(&project).unwrap();
+    let exe = Path::new("/opt/genmubot");
+    let lease = |user: &str, run: &str| {
+        let runs = fixture.path().join(user).join("runs");
+        runs.join(run).join("in/lease.json")
+    };
+    std::mem::forget(
+        antigravity_mcp_config(&project, exe, &lease("alice", "killed"), true).unwrap(),
+    );
+    assert!(antigravity_mcp_config(&project, exe, &lease("bob", "next"), true).is_err());
+    assert!(antigravity_mcp_config(&project, exe, &lease("alice", "next"), false).is_err());
+    antigravity_mcp_config(&project, exe, &lease("alice", "next"), true).unwrap();
+}
 #[test]
 fn final_replies_come_from_each_providers_terminal_shape() {
     assert_eq!(
@@ -2864,6 +2882,20 @@ fn permission_prompt_flag_requires_both_asking_tier_and_lease_tool() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() {
+    let done = r#"{"type":"result","subtype":"success","result":"done"}"#;
+    assert_eq!(run_leaving_a_background_shell(done).await, Ok(()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_turn_ends_though_its_background_shell_does_not() {
+    let failed = r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#;
+    assert!(run_leaving_a_background_shell(failed).await.is_err());
+}
+
+/// The outcome of a synthetic Claude Code that prints `result` and waits for its shell.
+#[cfg(unix)]
+async fn run_leaving_a_background_shell(result: &str) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
@@ -2872,11 +2904,12 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
         .args([
             "-c",
             r#"sleep 600 & echo $! > "$1"
-            echo '{"type":"result","subtype":"success","result":"done"}'
+            echo "$2"
             wait"#,
             "synthetic-claude",
         ])
         .arg(&pid_file)
+        .arg(result)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2904,7 +2937,6 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
     )
     .await
     .expect("the run ends after the model's result");
-    assert_eq!(outcome, Ok(()));
     let shell: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
@@ -2925,6 +2957,7 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
                 .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).starts_with('Z'))
     });
     assert!(gone, "the background shell was killed");
+    outcome
 }
 
 #[tokio::test]

@@ -1189,7 +1189,8 @@ impl Sink {
                 line = value.to_string().into_bytes();
             }
             self.summary.observe(&self.provider, value);
-            if self.summary.terminal_success {
+            // A failed result ends the turn too. An `error` alone may be a reconnect notice.
+            if self.summary.terminal_success || value["type"] == "result" {
                 if let Some(ended) = &self.ended {
                     ended.notify_one();
                 }
