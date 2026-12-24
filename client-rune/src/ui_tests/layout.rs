@@ -1993,13 +1993,20 @@ fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
 #[test]
 fn no_scene_cuts_the_ring_of_a_field() {
     let spec = crate::app_spec::workbench(|_, _, _| false);
-    for (_, build) in spec.scenes {
-        for size in [(1280.0, 860.0), (420.0, 820.0)] {
-            let mut s = State::default();
-            build(&mut s);
-            runtime(s, size);
+    // Four windows at once.
+    std::thread::scope(|threads| {
+        for scenes in spec.scenes.chunks(spec.scenes.len().div_ceil(4)) {
+            threads.spawn(move || {
+                for (_, build) in scenes {
+                    for size in [(1280.0, 860.0), (420.0, 820.0)] {
+                        let mut s = State::default();
+                        build(&mut s);
+                        runtime(s, size);
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]
