@@ -579,13 +579,14 @@ fn starter_template_card(
                             text(tr(name))
                                 .font(crate::theme::font(k, 13.0, 600.0))
                                 .color(k.c.text_base)
-                                .max_lines(1),
+                                .max_lines(2),
                         )
                         .child(
                             text(tr(summary))
                                 .font(crate::theme::font(k, 12.0, 400.0))
                                 .color(k.c.text_muted)
-                                .max_lines(2),
+                                // A phone's card is narrow and has no other place to read it.
+                                .max_lines(4),
                         ),
                 ),
         )
@@ -653,7 +654,7 @@ fn skills(s: &State, k: &Kit) -> El {
         .key("skill-list")
         .w_full()
         .gap(16.0)
-        .child(shared_skills_section(s, k, &shared_found));
+        .child(shared_skills_section(s, k, &shared_found).pt(4.0));
     if found.is_empty() {
         if shared_found.is_empty() {
             out = out.child(
@@ -759,28 +760,14 @@ fn matches_skill(skill: &Value, query: &str) -> bool {
 fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
     let creating = s.edits.contains_key(SHARED_SKILL_DRAFT);
     let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
-        row()
-            .key("shared-skills-header")
-            .w_full()
-            .min_h(24.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                text(tr("共享技能"))
-                    .role("heading")
-                    .font(crate::theme::font(k, 13.0, 600.0))
-                    .color(k.c.text_base),
-            )
-            .child(el().grow(1.0))
-            .child(
+        super::super::panels::heading_with(
+            k,
+            "共享技能",
+            Some(
                 super::super::panels::small_action(
                     k,
                     "shared-skill-new",
-                    if creating {
-                        "取消"
-                    } else {
-                        "新建共享技能"
-                    },
+                    if creating { "取消" } else { "新建" },
                     s.busy,
                     move |s| {
                         s.error = None;
@@ -798,6 +785,8 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
                 )
                 .help(tr("所有 Bot 都会加载已启用的共享技能")),
             ),
+        )
+        .key("shared-skills-header"),
     );
     if creating {
         section = section.child(shared_skill_form(s, k));
@@ -885,7 +874,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
         )
 }
 
-fn skill_lead(k: &Kit, title: String, description: &str, enabled: bool) -> (El, El) {
+fn skill_lead(s: &State, k: &Kit, title: String, description: &str, enabled: bool) -> (El, El) {
     let icon_box = el()
         .size(32.0, 32.0)
         .radius(crate::theme::radius::MD)
@@ -915,7 +904,12 @@ fn skill_lead(k: &Kit, title: String, description: &str, enabled: bool) -> (El, 
                 k.c.text_muted
             })
             .max_lines(1);
-        crate::view::titled_with(k, title, description, words)
+        // Beside a phone row's keys there is no room for both: what it does goes under its name.
+        if super::super::island_dock::narrow(s) {
+            crate::view::titled_or_under(title, words)
+        } else {
+            crate::view::titled_with(k, title, description, words)
+        }
     };
     (icon_box, body)
 }
@@ -1034,7 +1028,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     .key(format!("shared-skill-delete-confirm-{name}")),
             )
     });
-    let (icon_box, body) = skill_lead(k, title, description, enabled);
+    let (icon_box, body) = skill_lead(s, k, title, description, enabled);
     crate::theme::card(k)
         .key(format!("shared-skill-{name}"))
         .grow(1.0)
@@ -1074,7 +1068,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let enabled = skill["enabled"].as_bool().unwrap_or(true);
     let can_mutate = !s.busy && !bot.is_empty() && !stem.is_empty();
     let open_path = path.clone();
-    let (icon_box, body) = skill_lead(k, name.clone(), description, enabled);
+    let (icon_box, body) = skill_lead(s, k, name.clone(), description, enabled);
     let open = crate::view::list_row::pressable(k, false)
         .key(format!("skill-open-{path}"))
         .role("button")
@@ -1095,24 +1089,26 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
         });
     let share = can_share.then(|| {
         let (share_bot, share_stem) = (bot.clone(), stem.clone());
-        super::super::panels::small_action(
-            k,
-            &format!("skill-share-{path}"),
-            "设为共享",
-            !can_mutate,
-            move |s| {
-                s.error = None;
-                s.dispatch(Action::Team {
-                    path: format!(
-                        "/bots/{}/skills/{}/share",
-                        crate::model::segment(&share_bot),
-                        crate::model::segment(&share_stem)
-                    ),
-                    change: TeamChange::Post(serde_json::json!({})),
-                    reply: TeamReply::Inline(SKILL_CHANGED.into()),
-                });
-            },
-        )
+        let key = format!("skill-share-{path}");
+        let press = move |s: &mut State| {
+            s.error = None;
+            s.dispatch(Action::Team {
+                path: format!(
+                    "/bots/{}/skills/{}/share",
+                    crate::model::segment(&share_bot),
+                    crate::model::segment(&share_stem)
+                ),
+                change: TeamChange::Post(serde_json::json!({})),
+                reply: TeamReply::Inline(SKILL_CHANGED.into()),
+            });
+        };
+        // A phone's row keeps its room for the skill's name.
+        if super::super::island_dock::narrow(s) {
+            let glyph = &super::super::panels::icons::USERS_GROUP;
+            super::super::icon_button_off(key, tr("设为共享"), glyph, 28.0, k, !can_mutate, press)
+        } else {
+            super::super::panels::small_action(k, &key, "设为共享", !can_mutate, press)
+        }
     });
     let (toggle_bot, toggle_stem) = (bot, stem);
     row()

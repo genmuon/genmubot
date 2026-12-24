@@ -705,6 +705,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .mt(16.0)
         .gap(8.0)
         .justify_between()
+        .flex_wrap()
         .center_y()
         .child(
             crate::theme::Button::new(tr("查看完整更新日志"))

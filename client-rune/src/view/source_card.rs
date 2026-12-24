@@ -166,7 +166,11 @@ fn compact(
 ) -> El {
     let button = super::icon_key::keeps_typing(button, super::quota::PHONE)
         .role("button")
-        .label(format!("{title}, {detail}"))
+        .label(if detail.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}, {detail}")
+        })
         .focusable(true)
         .focus_halo(k, crate::theme::radius::MD)
         .min_w(0.0)
@@ -227,7 +231,10 @@ pub(super) fn mail_card(s: &State, file: &Value, k: &Kit, width: f32, trailing: 
         sender = tr("邮件");
     }
     let date = mail::when(meta["date"].as_str(), &s.language, false);
-    let detail = if date.is_empty() {
+    // Two side by side on a phone have room for their titles only.
+    let detail = if trailing.is_some() && width < 300.0 {
+        String::new()
+    } else if date.is_empty() {
         sender
     } else {
         format!("{sender}\u{2003}{date}")
@@ -332,11 +339,14 @@ pub(super) fn describe(kind: &str, node: &Value, name: &str) -> WidgetCard {
     card
 }
 
+/// `brief` leaves the title alone on the card, where two of them share a phone's row.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn widget_card(
     s: &State,
     quote: &MessageReply,
     card: &WidgetCard,
     draft: bool,
+    brief: bool,
     index: usize,
     k: &Kit,
 ) -> El {
@@ -407,7 +417,7 @@ pub(super) fn widget_card(
         k,
         mark,
         &card.title,
-        detail,
+        if brief { "" } else { detail },
         if draft { 300.0 } else { 320.0 },
         button,
         remove,
