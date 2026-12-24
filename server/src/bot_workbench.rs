@@ -700,7 +700,6 @@ async fn chat_for(
                                         .unwrap_or(&[]));
                                 }
                             }
-                            answers::attach(&c, &mut entries)?;
                         }
                         let task_threads = threads::threads_of_batch(&c, &id_list)?;
                         for task in &mut tasks {
@@ -909,7 +908,6 @@ async fn chat_for(
                 json!(task_attachments.get(tid).map(Vec::as_slice).unwrap_or(&[]));
         }
     }
-    answers::attach(&c, &mut entries)?;
     let next_cursor = entries
         .last()
         .and_then(|v| v["cursor"].as_i64())
@@ -1008,6 +1006,7 @@ async fn chat_for(
     }
     out["team_read"] = read_point(next_cursor)?;
     out["bot"] = bot;
+    out["answers"] = json!(answers::offered(&c, &id, &q.thread)?);
     out["actions"] = Value::Array(actions);
     out["reactions"] = reactions::for_bot(
         &c,
@@ -1115,19 +1114,35 @@ use widget_card::WidgetCard;
 pub async fn forget(
     State(a): State<App>,
     Path((bot, task)): Path<(String, String)>,
+    Query(forget): Query<Forget>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
     changeable(&a, &c, &headers, &bot, &task)?;
+    let thread = threads::thread_of(&c, &task)?;
     let tx = c.unchecked_transaction()?;
-    unretry(&tx, &execution::retry_sources(&tx, &task)?)?;
-    leave_chat(&tx, &bot, &task)?;
-    crate::memory::unshare(&tx, &task)?;
-    answers::delete(&tx, &task)?;
+    delete_turn(&tx, &bot, &task)?;
+    if forget.all {
+        answers::delete(&tx, &task)?;
+    } else {
+        answers::gone(&tx, &bot, &thread, &task)?;
+    }
     tx.commit()?;
     a.sync.bump_chat(&bot);
     a.sync.bump_bots();
     Ok(Json(json!({ "task_id": task })))
+}
+#[derive(Default, Deserialize)]
+pub struct Forget {
+    /// Edit: the message goes with every answer to it. Without this, deleting a turn that did not
+    /// finish brings back the answer it was to replace (`answers::gone`).
+    #[serde(default)]
+    all: bool,
+}
+fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
+    unretry(c, &execution::retry_sources(c, task)?)?;
+    leave_chat(c, bot, task)?;
+    crate::memory::unshare(c, task)
 }
 /// Whether this person may take `task` out of the chat now: it is shown, theirs to change and over.
 fn changeable(

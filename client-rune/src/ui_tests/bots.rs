@@ -1548,14 +1548,6 @@ fn the_newest_reply_switches_between_its_answers() {
     rt.clear();
     rt.tap_key("message-answer-previous");
     assert!(rt.state.actions.is_empty());
-    // The new answer failed before it said anything: the old ones stay in reach.
-    rt.upd(|s| {
-        s.messages[0]["task_status"] = json!("failed");
-        s.messages[1] = json!({"id":"ending:b","role":"assistant","text":"执行没有完成","task_id":"b","failed":true,"notice":true,"retryable":true});
-    });
-    rt.clear();
-    rt.tap_key("message-answer-next");
-    assert!(matches!(last_act(&rt), Some(Action::ShowAnswer(_))));
     for only in [json!(["b"]), Value::Null] {
         rt.upd(|s| s.messages[0]["answers"] = only);
         assert!(!rt.has("message-answers"));
@@ -1565,6 +1557,81 @@ fn the_newest_reply_switches_between_its_answers() {
         s.running = true;
     });
     assert!(!rt.has("message-answers"));
+}
+
+/// The arrows stand once under the newest turn however it ended, on the rows the app makes of it,
+/// and only while the server offers its versions.
+#[test]
+fn an_unfinished_new_answer_keeps_the_old_one_in_reach() {
+    let entry = |id: i64, kind: &str, event: Value| {
+        json!({"id":id,"cursor":id,"kind":kind,"origin":"user","task_id":"b","content":"Ask",
+            "event":event,"created_at":"2026-12-24T00:00:00Z"})
+    };
+    let event = |id: i64, kind: &str, data: Value| {
+        let event = json!({"id":id,"task_id":"b","kind":kind,"data":data});
+        entry(id, "task_event", event)
+    };
+    let words = json!({"type":"item.completed","item":{"type":"agent_message","text":"words"}});
+    for status in ["completed", "failed", "stopped", "interrupted"] {
+        for (started, said, offered) in [
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let mut entries = vec![entry(1, "user_message", Value::Null)];
+            if started {
+                entries.push(event(2, "running", json!({"provider":"codex"})));
+            }
+            if said {
+                entries.push(event(3, "output", words.clone()));
+            }
+            entries.push(event(4, status, json!({"message":"why"})));
+            let tasks = [(
+                "b".to_owned(),
+                json!({"id":"b","bot_id":"alpha","status":status}),
+            )];
+            let answers = if offered {
+                json!(["a", "b"])
+            } else {
+                json!([])
+            };
+            let mut s = state();
+            s.messages = crate::controller::prepare_chat_from_parts(
+                &entries,
+                Vec::new(),
+                Some(&tasks.into()),
+                json!({"answers":answers}),
+                Some((false, Vec::new())),
+                false,
+                4,
+            )
+            .messages;
+            let sent = crate::composition::SendSnapshot::retry(
+                crate::composition::Scope::new(0, "alpha", None),
+                &json!({"id":1,"kind":"user_message","content":"Ask"}),
+            )
+            .unwrap();
+            s.retry_sources.insert("b".into(), sent);
+            let mut rt = runtime(s, (1180.0, 800.0));
+            let case = format!(
+                "{status}, started {started}, said {said}: {:?}",
+                rt.state.messages
+            );
+            assert_eq!(rt.has("message-answers"), offered, "{case}");
+            if offered {
+                rt.clear();
+                rt.tap_key("message-answer-previous");
+                assert!(
+                    matches!(
+                        last_act(&rt),
+                        Some(Action::ShowAnswer(show)) if show.task == "b" && show.answer == "a"
+                    ),
+                    "{case}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

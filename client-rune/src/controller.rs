@@ -5030,8 +5030,8 @@ pub(super) fn prepare_chat_from_parts(
                 message["mentions"] = mentions.value();
             }
             message["widgets_removed"] = (entry["widgets_removed"] == true).into();
-            if entry["answers"].is_array() {
-                message["answers"] = entry["answers"].clone();
+            if user && body.list("answers").contains(&entry["task_id"]) {
+                message["answers"] = body["answers"].clone();
             }
         }
     }

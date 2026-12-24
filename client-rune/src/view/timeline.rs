@@ -823,6 +823,20 @@ impl TimelineIndex {
         }
     }
 
+    /// The row that ends the newest turn: its last visible reply, or its message when it has none
+    /// (stopped before it started).
+    fn last_shown(&self, s: &State, task: &str) -> Option<usize> {
+        self.visible_rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| {
+                let m = &s.messages[i];
+                m["role"] == "assistant" && m["task_id"] == task
+            })
+            .or(self.last_user)
+    }
+
     pub(super) fn has_other_author(s: &State, task: &str) -> bool {
         if s.chat_ui_fingerprint.is_none() {
             return s
@@ -1404,10 +1418,9 @@ pub(super) fn message_row_indexed(
         .map(|u| &s.messages[u])
         .filter(|user| user["task_id"] == m["task_id"])
         .and_then(|user| latest_turn_for(s, user));
-    // A turn that did not finish may have no reply to hold the keys.
-    if m["notice"] == true {
-        content = content.children(answer_keys(s, m, latest, k));
-    }
+    let mut answers = latest
+        .filter(|task| idx.last_shown(s, task) == Some(i))
+        .and_then(|task| answer_keys(s, task, k));
     if role == "assistant"
         && m["notice"] != true
         && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
@@ -1512,7 +1525,6 @@ pub(super) fn message_row_indexed(
                 }
             })
         });
-        let answers = answer_keys(s, m, latest, k);
         let edit = editable_turn(s, m, latest).map(|task| {
             let task = task.to_owned();
             tool_key(
@@ -1552,7 +1564,7 @@ pub(super) fn message_row_indexed(
                 })
             }))
             .children(regenerate)
-            .children(answers)
+            .children(answers.take_if(|_| prose))
             .child(
                 tool_key(format!("message-react-{id}"), "贴表情", &icons::SMILE, k)
                     .on_press(move |s: &mut State| open_reactions(s, id)),
@@ -1692,6 +1704,14 @@ pub(super) fn message_row_indexed(
         if has_marks {
             bubble = bubble.child(marks);
         }
+    }
+    // No row of reply keys to stand in: nothing was said, or only an emoji.
+    if let Some(answers) = answers {
+        bubble = bubble.child(if user {
+            answers.self_end()
+        } else {
+            answers.self_start()
+        });
     }
     // A hover group only counts its own box, so it reaches up over the bar: on the way to the
     // bar the pointer would otherwise leave the bubble and the bar fade before it is pressed.
@@ -2272,21 +2292,15 @@ fn regenerable_turn<'a>(message: &Value, latest: Option<&'a str>) -> Option<&'a 
     })
 }
 
-/// "‹ 1/2 ›" under the newest reply, or under the notice that it did not finish, once its message
-/// has been answered more than once: shows the other answers, and the Bot goes on from the one
-/// shown.
-fn answer_keys(s: &State, message: &Value, latest: Option<&str>, k: &Kit) -> Option<El> {
-    let task =
-        latest.filter(|task| message["role"] == "assistant" && message["task_id"] == *task)?;
+/// "‹ 1/2 ›" under the newest turn `task`, finished or not, once its message has been answered more
+/// than once: shows the other answers, and the Bot goes on from the one shown.
+fn answer_keys(s: &State, task: &str, k: &Kit) -> Option<El> {
     let asked = s
         .messages
         .iter()
         .rev()
         .find(|m| m["role"] == "user" && m["task_id"] == task)?;
-    let finished = asked["task_status"] == "completed";
-    let answers = asked["answers"]
-        .as_array()
-        .filter(|_| finished != (message["notice"] == true))?;
+    let answers = asked["answers"].as_array()?;
     let shown = answers.iter().position(|answer| answer == task)?;
     if answers.len() < 2 {
         return None;

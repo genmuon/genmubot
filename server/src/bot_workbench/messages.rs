@@ -634,8 +634,13 @@ fn enqueue_message(
 /// keeps its session going (`execution::plan`), so the Bot knows how far it had got, until that
 /// message is deleted, withdrawn while it waits or its tab closed (`super::unretry`). A turn that
 /// was answered is deleted by the app (Edit) or replaced (`answers::replace`), and one already
-/// deleted stays deleted.
-pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rusqlite::Result<()> {
+/// deleted stays deleted. Returns whether `old` was marked.
+pub(super) fn retried(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    old: &str,
+) -> rusqlite::Result<bool> {
     let marked = c.execute(
         &format!(
             "UPDATE bot_messages SET payload=json_set(payload,'$.retried',json('true'))
@@ -649,7 +654,7 @@ pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rus
     if marked == 1 {
         super::leave_chat(c, bot, old)?;
     }
-    Ok(())
+    Ok(marked == 1)
 }
 // Server-added delivery state isn't part of the original request. Explicit queue
 // choices, by contrast, distinguish two requests with the same id.
@@ -1178,8 +1183,9 @@ async fn send_as(
             .as_deref()
             .filter(|_| !room && m.attachment_ids.is_empty())
         {
-            retried(&tx, &bot_id, &m.thread, old)?;
-            super::answers::join(&tx, old, &task)?;
+            if retried(&tx, &bot_id, &m.thread, old)? {
+                super::answers::join(&tx, old, &task)?;
+            }
         }
         if let Some(old) = m
             .answer_of
@@ -1653,7 +1659,7 @@ pub async fn cancel_queued(
             "INSERT INTO forgotten_turns(task_id,bot_id) VALUES(?1,?2)",
             params![task, bot],
         )?;
-        super::answers::withdrawn(&tx, &bot, &scope.thread, &task)?;
+        super::answers::gone(&tx, &bot, &scope.thread, &task)?;
         halt(&a, &tx, &task)?;
         tx.commit()?;
     }

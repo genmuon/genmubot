@@ -574,21 +574,26 @@ pub fn share_again(c: &Connection, task: &str) -> rusqlite::Result<()> {
     }
     Ok(())
 }
-/// Takes a turn's lines out of shared memory while another answer is shown in its place.
+/// Takes a turn's lines out of shared memory while another answer is shown in its place. Only the
+/// ones still there are kept for [`share_again`]: the owner deleted or changed the others.
 pub fn withhold(c: &Connection, task: &str) -> rusqlite::Result<()> {
     let Some(lines) = setting(c, &shared_by(task))? else {
         return Ok(());
     };
     let saved = shared_text(c)?;
     let mut kept: Vec<&str> = saved.lines().collect();
+    let mut removed = String::new();
     for line in lines.lines() {
         if let Some(at) = kept.iter().rposition(|saved| *saved == line) {
             kept.remove(at);
+            removed.push_str(&format!("{line}\n"));
         }
     }
-    if kept.len() < saved.lines().count() {
-        settings::set(c, SHARED, &kept.join("\n"))?;
+    if removed.is_empty() {
+        return drop_shared(c, task);
     }
+    settings::set(c, SHARED, &kept.join("\n"))?;
+    settings::set(c, &shared_by(task), &removed)?;
     Ok(())
 }
 /// Where the company folders are and what is at their top, or nothing when there are none.

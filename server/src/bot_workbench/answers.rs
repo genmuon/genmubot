@@ -41,41 +41,66 @@ pub(super) fn earlier_shown(c: &Connection, task: &str) -> rusqlite::Result<bool
     .query_row([task], |r| r.get(0))
 }
 
-/// Tells the app which versions a message has. The list is right when the entry is read: a new
-/// version, or another one shown, comes with new entries.
-pub(super) fn attach(c: &Connection, entries: &mut [Value]) -> rusqlite::Result<()> {
-    for entry in entries {
-        if entry["kind"] == "user_message" && entry["event"].is_null() {
-            let found = versions(c, entry["task_id"].as_str().unwrap_or_default())?;
-            if !found.is_empty() {
-                entry["answers"] = json!(found);
-            }
+/// The versions the tab's newest turn can be exchanged for and itself, as the app is told them.
+pub(super) fn offered(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Vec<String>> {
+    let Some(task) = newest(c, bot, thread, "", false)? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for id in versions(c, &task)? {
+        if id == task || !moved_on(c, bot, thread, &task, &id)? {
+            ids.push(id);
         }
     }
-    Ok(())
+    Ok(if ids.len() > 1 { ids } else { Vec::new() })
 }
 
-/// The newest turn of a tab, as the app counts it; `besides` leaves out one just sent.
+/// The newest turn of a tab, or the newest one the owner sent. `besides` leaves out one just sent,
+/// and a remark is no turn: the Bot never hears of it.
 fn newest(
     c: &Connection,
     bot: &str,
     thread: &str,
     besides: &str,
+    sent: bool,
 ) -> rusqlite::Result<Option<String>> {
     c.prepare_cached(&format!(
-        "SELECT t.id FROM tasks t WHERE t.bot_id=?1 AND t.id<>?3 AND t.status<>'usage' AND {}=?2
-         AND NOT EXISTS(SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
-                 AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+        "SELECT t.id FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
+         WHERE t.bot_id=?1 AND t.id<>?3 AND t.status<>'usage' AND {}=?2
+         AND m.origin IS NOT 'notice' AND (m.origin IS 'user' OR NOT ?4)
+         AND NOT (t.status='queued' AND json_extract(m.payload,'$.queue') IS 1)
          AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
          ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
         threads::of("t.id")
     ))?
-    .query_row(params![bot, thread, besides], |r| r.get(0))
+    .query_row(params![bot, thread, besides, sent], |r| r.get(0))
     .optional()
 }
 
-/// `new` was just sent to answer again what `old`, the tab's newest turn, answered: `old` leaves
-/// the chat in the same transaction and stays a version of the message.
+/// Whether the tab went on after `version`, other than with `task`: `version` was not planned with
+/// those turns in the chat, so it cannot take the place of `task`.
+fn moved_on(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    task: &str,
+    version: &str,
+) -> rusqlite::Result<bool> {
+    let Some(newest) = newest(c, bot, thread, task, false)? else {
+        return Ok(false);
+    };
+    c.query_row(
+        "SELECT (n.created_at,n.rowid)>(t.created_at,t.rowid) FROM tasks n,tasks t
+         WHERE n.id=?1 AND t.id=?2",
+        [&newest, version],
+        |r| r.get(0),
+    )
+}
+
+/// `new` was just sent to answer again what `old`, the newest turn the owner sent in the tab,
+/// answered: `old` leaves the chat in the same transaction and stays a version of the message.
+/// After a later turn of the Bot's own (a compaction, a routine) it could not come back, so it is
+/// deleted.
 pub(super) fn replace(
     c: &Connection,
     bot: &str,
@@ -89,8 +114,12 @@ pub(super) fn replace(
         params![old, bot],
         |r| r.get(0),
     )?;
-    if !answered || newest(c, bot, thread, new)?.as_deref() != Some(old) {
+    if !answered || newest(c, bot, thread, new, true)?.as_deref() != Some(old) {
         return Err(conflict("要重试的原消息已变更或不可用。"));
+    }
+    if newest(c, bot, thread, new, false)?.as_deref() != Some(old) {
+        delete_turn(c, bot, old)?;
+        return Ok(delete(c, old)?);
     }
     c.execute(
         "INSERT OR IGNORE INTO answer_versions(task_id,question) VALUES(?1,?1)",
@@ -121,18 +150,25 @@ pub(super) fn join(c: &Connection, old: &str, new: &str) -> rusqlite::Result<()>
 
 /// The shown version is deleted, and the others with it: none can be reached any more.
 pub(super) fn delete(c: &Connection, task: &str) -> rusqlite::Result<()> {
-    for id in versions(c, task)? {
+    let all: Vec<String> = c
+        .prepare_cached(
+            "DELETE FROM answer_versions
+             WHERE question=(SELECT question FROM answer_versions WHERE task_id=?1)
+             RETURNING task_id",
+        )?
+        .query_map([task], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in all {
         crate::memory::drop_shared(c, &id)?;
     }
-    c.execute(
-        "DELETE FROM answer_versions WHERE question=(SELECT question FROM answer_versions WHERE task_id=?1)",
-        [task],
-    )?;
     Ok(())
 }
 
-fn bring_back(c: &Connection, task: &str) -> rusqlite::Result<()> {
-    c.execute("DELETE FROM forgotten_turns WHERE task_id=?1", [task])?;
+/// Puts a hidden version back in the chat; false, and nothing changes, when it is not out of it.
+fn bring_back(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    if c.execute("DELETE FROM forgotten_turns WHERE task_id=?1", [task])? == 0 {
+        return Ok(false);
+    }
     let events: Vec<i64> = c
         .prepare_cached("SELECT id FROM events WHERE task_id=?1 ORDER BY id")?
         .query_map([task], |r| r.get(0))?
@@ -140,34 +176,27 @@ fn bring_back(c: &Connection, task: &str) -> rusqlite::Result<()> {
     for event in events {
         record(c, task, event)?;
     }
-    crate::memory::share_again(c, task)
+    crate::memory::share_again(c, task)?;
+    Ok(true)
 }
 
-/// `task`, already in `forgotten_turns`, was withdrawn before it ran: the newest answer it was to
-/// replace comes back, unless the tab went on meanwhile.
-pub(super) fn withdrawn(
-    c: &Connection,
-    bot: &str,
-    thread: &str,
-    task: &str,
-) -> rusqlite::Result<()> {
-    let Some(last) = versions(c, task)?.into_iter().rev().find(|id| id != task) else {
-        return Ok(());
-    };
-    let moved_on = match newest(c, bot, thread, task)? {
-        Some(newest) => c.query_row(
-            "SELECT (n.created_at,n.rowid)>(t.created_at,t.rowid) FROM tasks n,tasks t
-             WHERE n.id=?1 AND t.id=?2",
-            [&newest, &last],
-            |r| r.get(0),
-        )?,
-        None => false,
-    };
-    c.execute("DELETE FROM answer_versions WHERE task_id=?1", [task])?;
-    if !moved_on {
-        bring_back(c, &last)?;
+/// `task`, already in `forgotten_turns`, was deleted or withdrawn. If it never answered, the newest
+/// answer it was to replace comes back, unless the tab went on meanwhile. Otherwise all go.
+pub(super) fn gone(c: &Connection, bot: &str, thread: &str, task: &str) -> rusqlite::Result<()> {
+    let answered: bool = c.query_row(
+        "SELECT status='completed' FROM tasks WHERE id=?1",
+        [task],
+        |r| r.get(0),
+    )?;
+    let last = versions(c, task)?.into_iter().rev().find(|id| id != task);
+    match last {
+        Some(last) if !answered && !moved_on(c, bot, thread, task, &last)? => {
+            c.execute("DELETE FROM answer_versions WHERE task_id=?1", [task])?;
+            bring_back(c, &last)?;
+            Ok(())
+        }
+        _ => delete(c, task),
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -186,16 +215,28 @@ pub async fn show(
     let c = a.db.lock().unwrap();
     changeable(&a, &c, &headers, &bot, &task)?;
     let thread = threads::thread_of(&c, &task)?;
-    if pick.answer == task
-        || !versions(&c, &task)?.contains(&pick.answer)
-        || newest(&c, &bot, &thread, "")?.as_deref() != Some(&task)
+    let changed = || conflict("要重试的原消息已变更或不可用。");
+    let running: bool = c.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.bot_id=?1 AND t.status='running' AND {}=?2)",
+            threads::of("t.id")
+        ),
+        [&bot, &thread],
+        |r| r.get(0),
+    )?;
+    let offered = offered(&c, &bot, &thread)?;
+    if running
+        || pick.answer == task
+        || ![&task, &pick.answer].iter().all(|id| offered.contains(id))
     {
-        return Err(conflict("要重试的原消息已变更或不可用。"));
+        return Err(changed());
     }
     let tx = c.unchecked_transaction()?;
     // First out, then in: `forgotten_turns` rowids date deletions and must only grow.
     step_aside(&tx, &bot, &task)?;
-    bring_back(&tx, &pick.answer)?;
+    if !bring_back(&tx, &pick.answer)? {
+        return Err(changed());
+    }
     tx.commit()?;
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     a.sync.bump_bots();

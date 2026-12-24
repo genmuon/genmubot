@@ -579,6 +579,7 @@ impl Chat {
                 "follow_up",
                 "background",
                 "reactions",
+                "answers",
                 "has_more",
                 "bot",
                 "forgotten",
@@ -1671,10 +1672,10 @@ fn forget_replaced_turn(
     task: &str,
 ) -> Result<(), String> {
     let forget = crate::composition::ForgetTurn::confirmed(scope.clone(), task, None)?;
-    forget.accepted(&composition_request(
-        client,
-        forget.request(&forget.scope)?,
-    )?)?;
+    let mut request = forget.request(&forget.scope)?;
+    // With every answer to the message: none comes back beside the one sent in its place.
+    request.path.push_str("?all=true");
+    forget.accepted(&composition_request(client, request)?)?;
     emit(Event::TurnForgot {
         scope: forget.scope,
         task: forget.task,
@@ -6621,12 +6622,13 @@ mod etag_tests {
     fn an_answer_shown_again_is_drawn_once() {
         let mut chat = Chat::default();
         let turn = |task: &str, id: i64| {
-            json!([{"id":id,"kind":"user_message","task_id":task,"content":"Ask","answers":["a","b"]},
+            json!([{"id":id,"kind":"user_message","task_id":task,"content":"Ask"},
                    {"id":id+1,"kind":"event","task_id":task,"event":{"kind":"output","data":
                        {"type":"item.completed","item":{"type":"agent_message","text":task}}}}])
         };
         let page = |task: &str, id: i64, gone: Value| {
             json!({"entries":turn(task, id),"next_cursor":id+1,"has_more":false,"forgotten":gone,
+                   "answers":["a","b"],
                    "tasks":[{"id":task,"bot_id":"alpha","status":"completed"}]})
         };
         chat.merge(page("b", 1, json!(["a"])), false).unwrap();
@@ -6638,6 +6640,12 @@ mod etag_tests {
         chat.merge(page("a", 9, json!(["b"])), false).unwrap();
         let shown = chat.prepare("alpha", None, false).messages;
         assert!(shown.iter().all(|m| m["task_id"] == "a") && shown.len() == 2);
+        // A silent turn of the Bot's own settled the choice: nothing else in the page is new.
+        let settled =
+            json!({"entries":[],"next_cursor":10,"has_more":false,"forgotten":["b"],"answers":[]});
+        assert!(chat.accept(settled, false).unwrap());
+        let shown = chat.prepare("alpha", None, false).messages;
+        assert!(shown.iter().all(|m| m["answers"].is_null()));
     }
 
     #[test]
