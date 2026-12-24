@@ -403,8 +403,14 @@ pub async fn run_shell_command(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to execute command: {e}"))?;
+    // Dropped at every end, a cancelled job included, it takes down what the command started.
     #[cfg(unix)]
-    let mut pg_guard = crate::runner::ProcessGroupGuard(child.id());
+    let tree = crate::runner::ProcessTreeGuard(crate::runner::ProcessGroupGuard(child.id()));
+    // Without a job the command still runs, and its end reaches only `cmd`.
+    #[cfg(windows)]
+    let tree =
+        crate::runner::windows::attach_kill_on_close_job(&child, "Missing command process handle")
+            .ok();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut out_task = tokio::spawn(async move {
@@ -430,8 +436,7 @@ pub async fn run_shell_command(
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            #[cfg(unix)]
-            pg_guard.terminate();
+            drop(tree);
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
@@ -439,8 +444,7 @@ pub async fn run_shell_command(
             return Err(format!("Failed to wait for command: {e}"));
         }
         Err(_) => {
-            #[cfg(unix)]
-            pg_guard.terminate();
+            drop(tree);
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
@@ -464,11 +468,10 @@ pub async fn run_shell_command(
     })
     .await
     .is_ok();
-    #[cfg(unix)]
-    pg_guard.terminate();
+    drop(tree);
     if !drain_ok {
         // A background grandchild kept stdout/stderr open after the shell exited.
-        // Wait briefly after terminating the process group so buffered pipe bytes
+        // Wait briefly after terminating the process tree so buffered pipe bytes
         // written before exit drain to EOF instead of being silently discarded.
         let _ = tokio::time::timeout(Duration::from_millis(250), async {
             let out_fut = async {
