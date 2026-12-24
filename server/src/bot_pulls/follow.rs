@@ -528,7 +528,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
         .central_main_thread(a, bot)
         .map_err(|e| e.to_string())?;
     let (candidates, marks) = {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         let marks: Marks = c
             .prepare("SELECT pull,mark FROM bot_pull_marks WHERE bot_id=?1")
             .and_then(|mut q| {
@@ -623,7 +623,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
     }
     let mut sent = false;
     {
-        let mut c = a.db.lock().unwrap();
+        let mut c = a.db();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         // Turned off, admission paused or a repository taken away while GitHub was being asked.
         if !on(&tx, bot)
@@ -711,7 +711,7 @@ pub fn spawn(a: App) {
             if !a.starting_work() || !a.hooks.policy().connector_allowed(&a, "github") {
                 continue;
             }
-            let bots = following(&a.db.lock().unwrap()).unwrap_or_default();
+            let bots = following(&a.db()).unwrap_or_default();
             for bot in bots {
                 match tokio::time::timeout(Duration::from_secs(60), look(&a, &bot)).await {
                     Ok(Ok(true)) => bot_workbench::drain(&a, &bot),

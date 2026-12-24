@@ -1350,7 +1350,7 @@ async fn run_schedule(a: &App, id: &str, s: Stored) -> Result<ScheduleOutcome, S
         _ = a.hooks.policy().policy_changed(a, policy.clone()) => return Ok(ScheduleOutcome::Deferred),
         effects = schedule_effects(a, id, &s, policy.as_ref()) => effects,
     };
-    let c = a.db.lock().unwrap();
+    let c = a.db();
     a.hooks
         .policy()
         .with_policy(a, policy.as_ref(), || {

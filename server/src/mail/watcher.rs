@@ -241,7 +241,7 @@ pub(super) fn save_watch(
 ) -> Result<(), String> {
     let mut enqueued = false;
     let saved = {
-        let mut c = a.db.lock().unwrap();
+        let mut c = a.db();
         a.connectors.store.update_existing(&key(island), |entry| {
             if !a.accepting_work()
                 || !a.hooks.policy().connector_allowed(a, CONNECTOR)
@@ -357,7 +357,7 @@ pub(super) async fn watch(a: &App, island: &str) -> Result<(), String> {
         return Ok(());
     }
     {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         let busy: bool = c
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.bot_id=?1 AND m.request_id LIKE ?2 AND t.status IN ('queued','running'))",
@@ -393,7 +393,7 @@ pub(super) async fn watch(a: &App, island: &str) -> Result<(), String> {
     let fingerprint = watch_fingerprint(&account);
     let request_prefix = format!("mail:{island}:{validity}:{fingerprint}");
     let last = saved
-        .map(|uid| last_reminded_uid(&a.db.lock().unwrap(), &binding.bot, &request_prefix, uid))
+        .map(|uid| last_reminded_uid(&a.db(), &binding.bot, &request_prefix, uid))
         .transpose()
         .map_err(|e| e.to_string())?;
     let found = match last {

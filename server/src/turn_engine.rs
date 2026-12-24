@@ -91,7 +91,7 @@ pub fn launch(a: App, id: String) -> bool {
     let bot = {
         // Register cancellation under the same lock used by stop: a stop
         // arriving between queue commit and worker registration must win.
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         if a.shutting_down.load(Ordering::SeqCst)
             || a.hooks.execution().export_only_reason(&a).is_some()
         {
@@ -249,7 +249,7 @@ pub async fn turn_tools(
 #[cfg(unix)]
 pub fn resume_runs(a: &App) {
     let rows: Vec<(String, String, i64, i64, Option<String>)> = {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         let rows = c
             .prepare(
                 "SELECT r.task_id,r.run,r.kept_out,r.kept_err,r.caps FROM runs r
@@ -266,7 +266,7 @@ pub fn resume_runs(a: &App) {
     for (id, run, out, err, caps) in rows {
         let (stop_tx, stop_rx) = watch::channel(false);
         let bot: String = {
-            let c = a.db.lock().unwrap();
+            let c = a.db();
             let Ok(bot) = c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [&id], |r| r.get(0))
             else {
                 continue;
@@ -312,7 +312,7 @@ async fn resume_run(
     stop_rx: watch::Receiver<bool>,
 ) {
     let context = {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         (|| -> rusqlite::Result<_> {
             let (provider, project, _) = task_context::get(&c, id)?;
             let (access, connectors, computer_use) = c.query_row(
@@ -427,8 +427,7 @@ pub(crate) async fn sandbox_lease(
         .create(dir.join(hooks::TEAM_RUN_IN))
         .map_err(|_| "Cannot make the run's folder")?;
     if let Some(id) = record {
-        a.db.lock()
-            .unwrap()
+        a.db()
             .execute(
                 "INSERT INTO runs(task_id,run,node,caps) VALUES(?1,?2,?3,?4)",
                 params![id, run, node::SERVER, a.hooks.policy().started_policy(a)],
@@ -453,10 +452,7 @@ pub(crate) async fn end_sandbox(a: &App, id: Option<&str>, run: &str) {
         }
     }
     if let Some(id) = id {
-        let _ =
-            a.db.lock()
-                .unwrap()
-                .execute("DELETE FROM runs WHERE task_id=?1", [id]);
+        let _ = a.db().execute("DELETE FROM runs WHERE task_id=?1", [id]);
     }
 }
 /// Where a turn's output goes to be saved.
@@ -543,7 +539,7 @@ pub async fn persist_output(
         }
         let batch_was_stream = batch.iter().any(is_coalescible_stream_delta);
         let (bot, room, thread, remote, preview_changed, preview_non_delta) = {
-            let c = a.db.lock().unwrap();
+            let c = a.db();
             let tx = c.unchecked_transaction()?;
             let mut preview_event = None;
             let mut preview_non_delta = false;
@@ -684,7 +680,7 @@ pub async fn persist_output(
             if let Some(bot) = &bot {
                 if let Err(e) = attachments::share(a, bot, id, &path).await {
                     {
-                        let c = a.db.lock().unwrap();
+                        let c = a.db();
                         event(&c, id, "warning", json!({ "text": e }))?;
                     }
                     sync_hub::bump_chat_for_thread(a, bot, &thread);
@@ -1872,7 +1868,7 @@ pub(crate) fn claim_and_plan_turn(
     } else {
         None
     };
-    let c = a.db.lock().unwrap();
+    let c = a.db();
     if a.shutting_down.load(Ordering::SeqCst) || *stop_rx.borrow() || !a.hooks.policy().ready(a) {
         return None;
     }
@@ -3178,7 +3174,7 @@ pub async fn settle_turn(
     }
     let thread = bot_workbench::thread_of(&a.read_db(), id).unwrap_or_default();
     let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
-    let mut c = a.db.lock().unwrap();
+    let mut c = a.db();
     let _ = memory::settle(&c, bot, &thread);
     let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
         Ok(Some((_, recipient))) => recipient,

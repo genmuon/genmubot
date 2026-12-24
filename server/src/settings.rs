@@ -34,7 +34,7 @@ pub fn spawn_stay_online(a: App) {
     tokio::spawn(async move {
         let mut held: Option<std::process::Child> = None;
         loop {
-            let want = stay_online(&a.db.lock().unwrap());
+            let want = stay_online(&a.db());
             let running = held
                 .as_mut()
                 .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
@@ -395,7 +395,7 @@ pub fn rates(a: &App, c: &Connection) -> Value {
                 Some(rates) => json!({"at": now, "rates": rates}),
                 None => json!({"at": now - 86_400 + 3_600, "rates": stale}),
             };
-            if set(&a.db.lock().unwrap(), "rates", &kept.to_string()).is_ok() {
+            if set(&a.db(), "rates", &kept.to_string()).is_ok() {
                 a.sync.bump_boot();
             }
             a.rates_refreshing
