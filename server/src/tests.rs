@@ -1,4 +1,22 @@
 use super::*;
+
+/// SQLite counts its memory use under one process-wide lock. Hundreds of tests fill in-memory
+/// databases at once, and most of their processor time went into waiting for that lock. Nothing
+/// reads the count. SQLite only takes the setting before its first use, so this runs before `main`.
+/// Known limit: on any other platform the count stays on and the tests are slower.
+#[used]
+#[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[cfg_attr(windows, link_section = ".CRT$XCU")]
+static WITHOUT_SQLITE_MEMORY_COUNT: extern "C" fn() = {
+    extern "C" fn configure() {
+        use rusqlite::ffi;
+        // SAFETY: no other thread is running and SQLite is not in use yet.
+        unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
+    }
+    configure
+};
+
 #[tokio::test]
 async fn refusals_the_client_acts_on_carry_a_code_beside_their_words() {
     let body = |error: ApiError| async move {

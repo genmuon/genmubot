@@ -8,6 +8,7 @@ pub(super) const RESPONSE_LIMIT: usize = 256 * 1024;
 pub(super) const MCP_LIMIT: usize = 4 * RESPONSE_LIMIT;
 const GITHUB_PAGE_SIZE: usize = 100;
 const TOOLS_SECONDS: u64 = 600;
+const SESSION_SECONDS: u64 = 600;
 /// About 8k tokens of tool list; past it a Bot gets the short list.
 const TOOLS_FOR_BOT: usize = 32 * 1024;
 /// A tool may think for a while. The run's bridge gives each call 120 seconds, so stay inside it.
@@ -257,6 +258,16 @@ fn hostinger_operation(arguments: &serde_json::Map<String, Value>) -> Option<&st
         .filter(|name| !name.trim().is_empty())
 }
 
+/// An MCP session that later calls with the same token may use.
+pub(super) struct McpSession {
+    token: String,
+    /// None where the vendor keeps no sessions: there is only the handshake to save.
+    id: Option<String>,
+    /// JSON-RPC ids are not repeated within a session.
+    next: u64,
+    until: Instant,
+}
+
 /// MCP servers may keep sending events after the requested reply. Count all bytes,
 /// including unrelated events, but stop as soon as the matching response is complete.
 async fn mcp_event(mut response: reqwest::Response, id: &Value) -> Result<Option<Value>, String> {
@@ -343,7 +354,6 @@ impl Hub {
         };
         Ok((reply.unwrap_or(Value::Null), session))
     }
-    // Known limit: a new MCP session per call; keep the session id if the extra round trips ever show.
     pub(super) async fn mcp(
         &self,
         a: &crate::App,
@@ -449,6 +459,83 @@ impl Hub {
         params: Value,
         token: &str,
     ) -> Result<Value, String> {
+        let call = |id: u64| json!({"jsonrpc":"2.0","id":id,"method":method,"params":&params});
+        // Known limit: only Notion's session is kept. A session may hold state, and what one Bot
+        // does with another vendor must not reach the next.
+        let mut reply = if c.id == "notion" {
+            let (mut session, mut id, kept) = self.notion_session(test_mode, c, token).await?;
+            let mut sent = self
+                .mcp_send(test_mode, c, token, session.as_deref(), call(id))
+                .await;
+            if let Err(error) = &sent {
+                let ended = *error == format!("{} answered HTTP 404", c.name);
+                self.drop_notion_session(&session).await;
+                // The vendor ended the session, so nothing ran: ask once more in a new one.
+                if kept && ended {
+                    (session, id, _) = self.notion_session(test_mode, c, token).await?;
+                    sent = self
+                        .mcp_send(test_mode, c, token, session.as_deref(), call(id))
+                        .await;
+                }
+            }
+            let (reply, _) = sent?;
+            if !reply["error"].is_null() {
+                self.drop_notion_session(&session).await;
+            }
+            reply
+        } else {
+            let session = self.mcp_hello(test_mode, c, token).await?;
+            self.mcp_send(test_mode, c, token, session.as_deref(), call(2))
+                .await?
+                .0
+        };
+        redact(&mut reply, token);
+        if let Some(message) = reply["error"]["message"].as_str() {
+            return Err(format!("{}: {message}", c.name));
+        }
+        reply
+            .get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| format!("{} returned an unreadable answer", c.name))
+    }
+    /// The session to call Notion in, the call's id there, and whether it was already open.
+    async fn notion_session(
+        &self,
+        test_mode: bool,
+        c: &Connector,
+        token: &str,
+    ) -> Result<(Option<String>, u64, bool), String> {
+        let mut held = self.notion_session.lock().await;
+        if let Some(open) = held
+            .as_mut()
+            .filter(|open| open.token == token && Instant::now() < open.until)
+        {
+            open.next += 1;
+            return Ok((open.id.clone(), open.next, true));
+        }
+        *held = None;
+        let id = self.mcp_hello(test_mode, c, token).await?;
+        *held = Some(McpSession {
+            token: token.to_owned(),
+            id: id.clone(),
+            next: 2,
+            until: Instant::now() + Duration::from_secs(SESSION_SECONDS),
+        });
+        Ok((id, 2, false))
+    }
+    async fn drop_notion_session(&self, id: &Option<String>) {
+        self.notion_session
+            .lock()
+            .await
+            .take_if(|open| open.id == *id);
+    }
+    /// The handshake that opens an MCP session; the vendor's id for it, if it keeps one.
+    async fn mcp_hello(
+        &self,
+        test_mode: bool,
+        c: &Connector,
+        token: &str,
+    ) -> Result<Option<String>, String> {
         let hello = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"genmubot","version":env!("CARGO_PKG_VERSION")}});
         let (_, session) = self
             .mcp_send(
@@ -459,32 +546,15 @@ impl Hub {
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":hello}),
             )
             .await?;
-        let session = session.as_deref();
         self.mcp_send(
             test_mode,
             c,
             token,
-            session,
+            session.as_deref(),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         )
         .await?;
-        let (mut reply, _) = self
-            .mcp_send(
-                test_mode,
-                c,
-                token,
-                session,
-                json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
-            )
-            .await?;
-        redact(&mut reply, token);
-        if let Some(message) = reply["error"]["message"].as_str() {
-            return Err(format!("{}: {message}", c.name));
-        }
-        reply
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or_else(|| format!("{} returned an unreadable answer", c.name))
+        Ok(session)
     }
     pub(super) async fn list_tools(
         &self,

@@ -458,6 +458,8 @@ pub struct Hub {
     /// A late result must only end the desktop wait that started that exact attempt.
     failed: TimedStateMap<&'static str>,
     tools: Mutex<HashMap<&'static str, (ToolCatalog, Instant)>>,
+    /// Notion's open MCP session. Held while one opens, so reads sent together share it.
+    notion_session: tokio::sync::Mutex<Option<requests::McpSession>>,
     /// Concurrent widget reads may share one lookup. The hub never keeps a completed grant.
     github_listing: Mutex<std::sync::Weak<requests::GitHubListing>>,
     /// The servers this owner added, from this hub's vault only.
@@ -509,6 +511,7 @@ impl Hub {
             flows: Default::default(),
             failed: Default::default(),
             tools: Default::default(),
+            notion_session: Default::default(),
             github_listing: Default::default(),
             added: std::sync::RwLock::new(added),
             op_install: Default::default(),
