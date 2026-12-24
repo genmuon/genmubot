@@ -3985,7 +3985,7 @@ fn historical_call_mcp_tool_and_answered_connector_action_render_cleanly() {
 }
 
 #[test]
-fn single_pass_collector_matches_individual_extractors_across_engines() {
+fn one_pass_reads_the_plan_thinking_steps_and_results_of_a_run() {
     let entries = vec![
         json!({"id": 1, "task_id": "t1", "kind": "user_message", "content": "check repo"}),
         event(2, "t1", "running", json!({})),
@@ -4000,14 +4000,20 @@ fn single_pass_collector_matches_individual_extractors_across_engines() {
                         {"type": "thinking", "thinking": "inspecting workspace"},
                         {"type": "tool_use", "id": "p1", "name": "TodoWrite", "input": {
                             "todos": [{"content": "run tests", "status": "in_progress"}]
-                        }},
-                        {"type": "tool_use", "id": "c1", "name": "Bash", "brief": "cargo test", "result_check": "cargo test"}
+                        }}
                     ]
                 }
             }),
         ),
         output(
             4,
+            "t1",
+            json!({"type": "assistant", "message": {"id": "m1", "content": [
+                {"type": "tool_use", "id": "c1", "name": "Bash", "brief": "cargo test", "result_check": "cargo test"}
+            ]}}),
+        ),
+        output(
+            5,
             "t1",
             json!({
                 "type": "user",
@@ -4017,7 +4023,7 @@ fn single_pass_collector_matches_individual_extractors_across_engines() {
             }),
         ),
         output(
-            5,
+            6,
             "t1",
             json!({
                 "type": "item.completed",
@@ -4036,7 +4042,7 @@ fn single_pass_collector_matches_individual_extractors_across_engines() {
             }),
         ),
         output(
-            6,
+            7,
             "t1",
             json!({
                 "type": "assistant",
@@ -4051,8 +4057,8 @@ fn single_pass_collector_matches_individual_extractors_across_engines() {
                 }
             }),
         ),
-        event(7, "t1", "completed", json!({})),
-        json!({"id": 8, "task_id": "t2", "kind": "user_message", "content": "other task"}),
+        event(8, "t1", "completed", json!({})),
+        json!({"id": 9, "task_id": "t2", "kind": "user_message", "content": "other task"}),
     ];
 
     let refs: Vec<&Value> = entries.iter().filter(|e| e["task_id"] == "t1").collect();
@@ -4062,14 +4068,55 @@ fn single_pass_collector_matches_individual_extractors_across_engines() {
         | web_rules::WANT_RESULTS;
     let combined = web_rules::collect_task_artifacts(refs.iter().copied(), all_flags);
 
-    assert_eq!(combined.plan, web_rules::plan(&entries, "t1"));
-    assert_eq!(combined.thinking, web_rules::turn_thinking(&entries, "t1"));
-    assert_eq!(combined.run_steps, web_rules::run_steps(&entries, "t1"));
+    assert_eq!(
+        combined.plan,
+        [(
+            "run tests".into(),
+            "completed".into(),
+            0,
+            vec!["command".into()]
+        )]
+    );
+    assert_eq!(combined.thinking.as_deref(), Some("inspecting workspace"));
+    assert_eq!(
+        json!(combined.run_steps),
+        json!([
+            {"id": "c1", "kind": "command", "status": "done", "text": "cargo test"},
+            {"id": "cmd-1", "kind": "command", "status": "done", "text": "git push"}
+        ])
+    );
     assert_eq!(
         results::build_result(combined.checks, combined.pulls, Vec::new(), &[]),
-        results::collect(&refs, Vec::new(), &[])
+        json!({
+            "checks": [
+                {"command": "cargo test", "passed": true},
+                {"command": "pytest", "passed": true, "exit_code": 0}
+            ],
+            "pulls": [{"url": "https://github.com/acme/repo/pull/42"}],
+            "delivered": []
+        })
     );
     assert_eq!(combined.last_terminal, "completed");
     assert!(combined.has_user_origin);
     assert!(!combined.has_ending_signal);
+}
+
+#[test]
+fn replies_under_one_prompt_keep_the_order_they_began_in() {
+    // The follow-up joined "t1" while it ran, then also got a reply of its own.
+    let mut rows = vec![json!({"id": 1, "role": "user", "task_id": "t1", "content": "first"})];
+    rows.push(json!({"id": 2, "role": "assistant", "task_id": "t1", "content": "one"}));
+    rows.push(json!({
+        "id": 3, "role": "user", "task_id": "t2", "follow_up_to": "t1", "content": "second"
+    }));
+    rows.push(json!({"id": 4, "role": "assistant", "task_id": "t2", "content": "two"}));
+    // A map's order differs from one call to the next.
+    for _ in 0..32 {
+        let shown = reply_bubbles(rows.clone(), &[], &ReplyModels::new());
+        let ids: Vec<_> = shown.iter().map(|row| row["id"].clone()).collect();
+        assert_eq!(
+            ids,
+            [json!(1), json!(3), json!("reply:t1:0"), json!("reply:t2:0")]
+        );
+    }
 }

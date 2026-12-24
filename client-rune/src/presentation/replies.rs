@@ -56,6 +56,19 @@ struct Reply<'a> {
 }
 
 impl Reply<'_> {
+    fn began(&self) -> Option<usize> {
+        let parts = self
+            .phases
+            .values()
+            .flatten()
+            .chain(&self.plan)
+            .chain(&self.ending);
+        parts
+            .map(|(index, _)| *index)
+            .chain(self.live.map(|(index, _)| index))
+            .min()
+    }
+
     fn append(
         mut self,
         task: &str,
@@ -252,6 +265,9 @@ pub fn reply_bubbles(
         }
         shown.push((index, 0, row));
     }
+    // Two replies can stand under one prompt, so the one that began first is added first.
+    let mut replies: Vec<_> = replies.into_iter().collect();
+    replies.sort_by_key(|(_, reply)| reply.began());
     for (task, reply) in replies {
         reply.append(&task, models.get(&task), &mut shown);
     }

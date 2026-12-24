@@ -542,6 +542,15 @@ pub(super) struct VisibleRow {
     pub(super) compaction: bool,
 }
 
+/// The engine compacted its own context: Claude Code's `compact_boundary` or a finished Codex
+/// `context_compaction` item, the markers `turn_engine::compacted_since_last_turn` reads.
+/// Known limit: the built-in HTTP runners compact without a marker, and Cursor, Antigravity,
+/// OpenCode and `codex exec` report none. A `/compact` the owner sent reads as automatic, since
+/// the chat drops `compact_metadata`, and a room's divider does not name the member. A marker on
+/// a page not loaded yet shows when it loads, and one past the save budget is never saved.
+/// Stdout redaction (`runner/stream.rs`) loses a marker when a secret the run redacts is part
+/// of its `compact_boundary` value (1-16 characters), or of the Codex item's `type` key (1-4)
+/// or `context_compaction` value (1-18), none of which it keeps fixed.
 fn compaction_value(value: &Value) -> bool {
     value["type"] == "system" && value["subtype"] == "compact_boundary"
         || value["type"] == "item.completed"
@@ -725,11 +734,19 @@ const NETWORK_NEEDLES: &[&str] = &[
 
 /// `vendor`: the run went through a model vendor (an API key, often a relay), not the CLI's sign-in.
 fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
+    // Saved failures from clients that could persist a Gemini choice without a vendor.
     if http_status.is_none()
         && text == "A Gemini run requires a configured Google or Vertex AI vendor"
     {
         return t(crate::composition::models::GEMINI_SOURCE_REQUIRED, &[]);
     }
+    // Compacting fixes a full context whatever status came with it: the server's
+    // `is_context_length_error` words, plus Claude Code's and Codex's own notices.
+    // Known limit: the stderr fallback in `ending` reads its lines through here too, so on a run
+    // that failed with no stated reason, a warning that merely mentions these words names a full
+    // context. The spend, limit, network and output-limit words below share this; a warning that
+    // only names `CLAUDE_CODE_MAX_OUTPUT_TOKENS` reads as the output limit. Cursor, OpenCode and
+    // Antigravity output-limit wordings are unknown.
     let said = text.to_lowercase();
     for &(needles, cause) in PRIORITY_CAUSES {
         if needles.iter().any(|words| said.contains(words)) {
@@ -825,6 +842,8 @@ fn http_status_from_prefix(text: &str) -> Option<u16> {
         .filter(|code| (400..600).contains(code))
 }
 
+/// Pass a parsed HTTP status to `plain_cause` (which suppresses raw body text) for vendor runs or
+/// whenever the status code itself maps to a localized cause.
 fn status_for_plain_cause(vendor: bool, status: Option<u16>) -> Option<u16> {
     status.filter(|&code| vendor || matches!(code, 401 | 403 | 429 | 500..=599))
 }
@@ -875,6 +894,7 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
         });
     let alternatives = [
         errors.as_str(),
+        // Claude's catch-all codes name no cause; the words that come with them do.
         error
             .as_str()
             .filter(|code| !matches!(*code, "unknown" | "invalid_request"))
@@ -908,6 +928,9 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
         .take(300)
         .collect();
     let shown = genmubot_client_core::i18n::t_server(&first);
+    // The server writes its own lines in Chinese, and the dictionary translates the ones it
+    // knows. Anything else is an engine's or a CLI's own words: details, not the reason.
+    // Known limit: a foreign line that quotes Chinese, such as a path, still reads as a reason.
     let chinese = first
         .chars()
         .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch));
@@ -930,12 +953,18 @@ pub struct FallbackNotice {
 }
 
 pub struct Ending {
+    /// Details of the last automatic fallback during this turn, if any.
     pub fallback: Option<FallbackNotice>,
     pub reasons: Vec<String>,
+    /// Failure lines an engine or CLI wrote in its own words, kept out of `reasons`.
     pub detail: Vec<String>,
+    /// Genmubot stopped or restarted under the run (the server's `interrupted` event).
     pub interrupted: bool,
+    /// Someone stopped the run after it had started.
     pub stopped: bool,
+    /// The run succeeded, but its final answer stopped at the output limit.
     pub cut: bool,
+    /// The built-in runner's round cap ended the run.
     pub capped: bool,
 }
 
@@ -952,13 +981,20 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         }
     });
     let after = &records[switched.map_or(0, |index| index + 1)..];
+    // The model the run was last on: the `running` event, or the switch it made.
     let vendor = records
         .iter()
         .rev()
         .find(|entry| matches!(kind(entry), "running" | "fallback"))
         .is_some_and(|entry| entry["event"]["data"].str_nonempty("vendor").is_some());
+    // Only the server says a run failed, in the `failed` event it ends on. A tool call that
+    // failed, a reconnect or a retry is a step of a run that carries on; once the run has
+    // failed, those steps say why.
     let ended_failed = after.iter().any(|entry| kind(entry) == "failed");
     let interrupted = !ended_failed && after.iter().any(|entry| kind(entry) == "interrupted");
+    // A run stopped while still queued never started: all it has is its `queued` event and what
+    // Stop wrote, which marks every run it halts `delegation_stopped`, queued ones included. Any
+    // other event says the run started, even when its `running` event is on an older page.
     let stopped = !ended_failed
         && !interrupted
         && after.iter().any(|entry| kind(entry) == "stopped")
@@ -968,6 +1004,11 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
                 "" | "queued" | "delegation_stopped" | "stopped"
             )
         });
+    // The runner marked the final answer as cut at its output limit; the run still succeeded.
+    // Known limit: only the built-in API and Gemini runners mark it (Claude Code and Codex fail
+    // instead, see `OUTPUT_LIMIT`). Stdout redaction (`runner/stream.rs`) loses the mark when a
+    // secret the run redacts is part of the `stop_reason` key (1-11 characters) or its
+    // `max_tokens` value (1-10), neither of which it keeps fixed.
     let cut = !ended_failed
         && after
             .iter()
@@ -1000,6 +1041,9 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
             .find_map(http_status_from_prefix)
             .filter(|&code| vendor || matches!(code, 401 | 403));
     }
+    // The runner also emits its generic limit marker for failover, and Claude's full-context
+    // notice reads to it like a spent plan. Prefer the API detail, the full context or the
+    // output limit.
     if [SPEND_LIMIT, RATE_LIMIT, CONTEXT_FULL, OUTPUT_LIMIT]
         .iter()
         .any(|cause| reasons.contains(&t(cause, &[])))
@@ -1007,6 +1051,7 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         let generic = t(LIMIT_UNKNOWN, &[]);
         reasons.retain(|reason| reason != &generic);
     }
+    // A CLI may emit a generic authentication_failed before the actual denial.
     if !vendor && http_status == Some(403) {
         let login = t(CLI_AUTH_FAILED, &[]);
         reasons.retain(|reason| reason != &login);
@@ -1039,6 +1084,11 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     })
 }
 
+// toolStep and runningStep: the tool a running task started and hasn't
+// heard back from. Claude says so in tool_use blocks and tool_result replies; Codex in
+// item.started and item.completed. A connector call is named by its connector (github,
+// notion, ...); any other tool by what it does. None for a connector call whose input hasn't
+// said which connector yet, as when Claude's stream opens the block.
 fn tool_kind(name: &str, input: &Value) -> Option<String> {
     let short = short_tool_name(name);
     if matches!(
@@ -1051,6 +1101,7 @@ fn tool_kind(name: &str, input: &Value) -> Option<String> {
             .map(str::to_owned);
     }
     Some(
+        // Genmubot's own tools for another of the owner's computers read as the engine's own.
         match short.to_ascii_lowercase().as_str() {
             "bash"
             | "powershell"
@@ -1105,6 +1156,8 @@ fn browser_fallback_text(tool: &str, input: &Value) -> String {
     }
 }
 
+/// What a step of the run's list is: a built-in kind (see tool_kind), a connector call, or one
+/// of Genmubot's own tools that the owner would recognise.
 fn step_kind(name: &str, input: &Value) -> &'static str {
     let short = short_tool_name(name);
     match short {
@@ -1833,15 +1886,22 @@ fn collect_for_task(entries: &[Value], task: &str, flags: u8) -> TaskArtifacts {
 }
 
 #[allow(dead_code)]
+/// Extracted reasoning / thinking text for an assistant turn, kept strictly separate from
+/// `dialogue()` so main reply text, copy actions, and Markdown rendering stay clean.
 pub fn turn_thinking(entries: &[Value], task: &str) -> Option<String> {
     collect_for_task(entries, task, WANT_THINKING).thinking
 }
 
 #[allow(dead_code)]
+/// Everything a run did, in order, for the step list under its reply: each tool call as
+/// {id, kind, text, status: running / done / failed, error}, and each approval it waited on.
+/// The server keeps only `brief` (what a call worked on) and `failure` (why it failed).
 pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
     collect_for_task(entries, task, WANT_RUN_STEPS).run_steps
 }
 
+/// The kinds of tool every engine has; any other kind `tool_kind` gives is a connected app's
+/// id, whose logo marks the step in the task list.
 pub const BUILT_IN: [&str; 7] = [
     "command", "read", "edit", "search", "web", "subtask", "tool",
 ];
@@ -1850,6 +1910,9 @@ fn plan_tool(name: &str) -> bool {
     matches!(short_tool_name(name), "task_plan" | "TodoWrite")
 }
 
+/// A step of a task list: its text, pending / in_progress / completed, for a finished step
+/// the seconds it took (0 when unknown), and the kinds of tool it called (see tool_kind), in
+/// the order first called.
 pub type Step = (String, String, u64, Vec<String>);
 
 /// When an entry was written: the engine's event time, else the entry's.
@@ -1866,6 +1929,7 @@ pub(super) fn event_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>>
         .ok()
 }
 
+/// One write of a task list, as (text, status).
 fn written(list: &Value) -> Vec<(String, String)> {
     list.as_list()
         .iter()
@@ -1873,6 +1937,7 @@ fn written(list: &Value) -> Vec<(String, String)> {
             let text = step["text"].as_str().or(step["content"].as_str())?.trim();
             let status = match step["status"].as_str() {
                 Some(status @ ("in_progress" | "completed")) => status,
+                // Codex's exec says only whether a step is done.
                 _ if step["completed"] == true => "completed",
                 _ => "pending",
             };
@@ -1881,6 +1946,11 @@ fn written(list: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The task list a task last wrote: Genmubot's task_plan tool from any engine, Claude's
+/// TodoWrite, or Codex's own plan. Each write carries the whole list, so the last one is the
+/// list; a finished step's time runs from when it started (or the step before it finished)
+/// to the write that first marked it done. A tool call counts toward the step in progress,
+/// else the first one not done.
 pub fn plan(entries: &[Value], task: &str) -> Vec<Step> {
     collect_for_task(entries, task, WANT_PLAN).plan
 }

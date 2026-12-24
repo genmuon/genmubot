@@ -262,6 +262,8 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
             text = text.replace(secret, "[redacted]");
         }
     }
+    // Errors sometimes quote a transport header or URL. Preserve the useful explanation,
+    // while refusing these explicit credential-bearing forms even without a separate field.
     if text.len() < 6 {
         return text;
     }
@@ -531,23 +533,30 @@ pub fn can_keep_grant(action: &Value) -> bool {
 fn gmail_html(page: &str) -> Option<String> {
     let mut document = dom_query::Document::from(page);
     if !document.errors.borrow().is_empty() {
+        // Mail bodies commonly omit a document declaration. Other parse errors stay blocked.
         document = dom_query::Document::from(format!("<!doctype html>{page}"));
         if !document.errors.borrow().is_empty() {
             return None;
         }
     }
+    // These can carry content that a text-only card cannot faithfully describe. CSS may
+    // supply images or generated words too; the owner needs a simpler letter before approving.
     if !document.select("img,picture,svg,math,video,audio,object,embed,iframe,frame,canvas,form,input,button,select,textarea,area,meter,progress,style,link,base,script,template,noscript,[style],[background],[http-equiv]").is_empty() {
         return None;
     }
     document.select("head").remove();
     for link in document.select("a[href]").iter() {
         let destination = link.attr("href")?;
+        // Relative links depend on a context absent from this text preview.
         url::Url::parse(&destination).ok()?;
         link.set_text(&format!("{}（{destination}）", link.text()));
     }
     Some(document.formatted_text().trim().to_owned())
 }
 
+/// A Gmail letter read out of its source for the approval card. Every text is redacted after
+/// MIME decoding, so an encoded subject or a base64 body hides nothing from the filter. `body`
+/// is null when the card could not say faithfully what the letter says.
 fn gmail_letter(source: &[u8], secrets: &[String]) -> Value {
     let letter = mail_parser::MessageParser::default().parse(source);
     let letter = letter.as_ref();
@@ -647,6 +656,7 @@ pub(crate) fn clear_gmail_preview_cache() {
 
 #[cfg(test)]
 thread_local! {
+    // Only count parses initiated by this test, even during parallel UI runs.
     static GMAIL_PREVIEW_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -665,6 +675,8 @@ fn gmail_preview_digest(raw: &str, secrets: &[String]) -> [u8; 32] {
 }
 
 fn gmail_preview_cached(action: &Value, request: &Value, secrets: &[String]) -> Option<Value> {
+    // The connector input travels through the MCP 2 MiB line limit. Decode only the stored
+    // request; the letter is read and redacted before any of it reaches the UI.
     let raw = request["body"]["raw"]
         .as_str()
         .filter(|raw| !raw.is_empty() && raw.len() <= 2 * 1024 * 1024)?;
@@ -698,6 +710,7 @@ fn company_form(form: &Value, secrets: &[String]) -> Option<Value> {
                 .as_array()?
                 .iter()
                 .filter_map(|field| {
+                    // Form keys name business fields. Ordinary request keys remain redacted.
                     let key = company_form_key(field)?;
                     let mut row = Map::new();
                     row.insert("key".into(), json!(key));
@@ -754,6 +767,8 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
         ],
         secrets,
     );
+    // These opaque identifiers authorize a decision against the *stored* payload. Never
+    // regenerate the hash from our redacted preview or send the preview as an operation.
     shown.insert("id".into(), action["id"].clone());
     shown.insert("payload_hash".into(), action["payload_hash"].clone());
     let request = &action["request"];
@@ -800,6 +815,7 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
                 let fields = question.get("secret_fields");
                 q.insert("secret".into(), json!(secret || fields.is_some()));
                 if let Some(fields) = fields {
+                    // Never turn a malformed form into a plain answer or a single key.
                     let mut names: Vec<String> =
                         serde::Deserialize::deserialize(fields).unwrap_or_default();
                     if !secret || !crate::vault_templates::valid_field_names(&names) {
@@ -812,10 +828,14 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
             .collect();
         details.insert("body".into(), json!({"questions": questions}));
     }
+    // The server takes keys and home folders out of a report before storing it, and the card
+    // promises all that goes: hiding a word here would send it unseen.
     if action["connector"] == "report" {
         details.insert("body".into(), request["body"].clone());
     }
     shown.insert("request".into(), Value::Object(details));
+    // Results can include complete remote responses/keys. A small owner-facing error is
+    // sufficient here; successful payloads stay in the controlled tool record.
     if matches!(string(action, "status"), "failed" | "unknown")
         && let Some(error) = action["result"]["error"].as_str()
     {
@@ -824,10 +844,13 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
     Value::Object(shown)
 }
 
+/// The Bot list's approval cards: each stored action as a chat would show it, with `home`, the
+/// Bot whose row it sits under.
 pub fn waiting(actions: &Value) -> Vec<Value> {
     waiting_rows(actions, false)
 }
 
+/// Only personal workbenches return questions. Their answer controls stay in the conversation.
 pub fn waiting_questions(actions: &Value) -> Vec<Value> {
     waiting_rows(actions, true)
 }
@@ -841,6 +864,8 @@ fn waiting_rows(actions: &Value, questions: bool) -> Vec<Value> {
             action_snapshot(action).is_some()
                 && action["request"].is_object()
                 && (action["connector"] == "question") == questions
+                // A read-only approval still explains the policy in its conversation.
+                // Only the sidebar filters who has an action to take.
                 && (!questions || action["status"].as_str().is_none_or(|st| st == "pending"))
         })
         .map(|action| {
@@ -907,6 +932,7 @@ fn card(entry: &Value, action: &Value, secrets: &[String]) -> Value {
     row
 }
 
+/// A run's changed files as the chat keeps them.
 fn changed_files(files: &Value, secrets: &[String]) -> Value {
     const FIELDS: &[&str] = &[
         "path", "added", "removed", "diff", "binary", "before", "after", "change",
@@ -1053,6 +1079,7 @@ fn project_user_message(entry: &Value, secrets: &[String]) -> Value {
                 safe_value(&reply["card"], secrets, 0),
             )
         {
+            // A redacted URL must never turn into a different click target.
             let quote = visible.get("text").and_then(Value::as_str).unwrap_or("");
             if reply["card"]["target"] != card.target || !card.matches_row(quote) {
                 card.target.clear();
@@ -1104,6 +1131,7 @@ fn project_user_message(entry: &Value, secrets: &[String]) -> Value {
     if entry["widgets_removed"] == true {
         row["widgets_removed"] = json!(true);
     }
+    // Who wrote it in a department's shared workbench.
     if entry["author"].is_object() {
         row["author"] = Value::Object(copy_fields(&entry["author"], &["user", "name"], secrets));
     }
@@ -1200,6 +1228,8 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
     let active_bots = task
         .and_then(|task| task["active_descendants"].as_u64())
         .unwrap_or_default();
+    // A delta may retain a parent snapshot while a report task finishes. Once every
+    // named child has reported, its stages give us a better bound than that count.
     let finished =
         terminal && (active_bots == 0 || bots.iter().all(|(_, _, status)| *status != "delegated"));
     let elapsed = started.zip(ended).and_then(|(start, end)| {
@@ -1381,6 +1411,8 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 continue;
             }
         }
+        // Secret answers are intentionally not ordinary chat, even if an adapter accidentally
+        // hands us its outgoing payload. Never copy arbitrary extra entry fields into rows.
         if input
             .get("secret")
             .is_some_and(|value| !value.is_null() && value != &json!(false))
@@ -1396,6 +1428,7 @@ pub(crate) fn dialogue_with_models_and_tasks(
         if let Some(object) = entry.as_object_mut() {
             object.remove("assistantText");
         }
+        // Proper chat entries have persistent ids. Missing ids must not share a dedup key.
         if entry["id"].is_null() {
             entry["id"] = json!(format!("entry:{position}"));
         }
@@ -1488,6 +1521,7 @@ pub(crate) fn dialogue_with_models_and_tasks(
             continue;
         }
         if entry["kind"] == "user_message" {
+            // Sign-ins live in settings; older chats may still hold their notices.
             if entry["origin"] == "notice"
                 && task_entries.get(task).is_some_and(|records| {
                     records.iter().any(|r| r["event"]["kind"] == "cli_login")
@@ -1756,6 +1790,8 @@ pub(crate) fn dialogue_with_models_and_tasks(
 
     let mut rows = buf.rows;
     rows.sort_by_key(|(position, after, _)| (*position, *after));
+    // Only a running task's newest reply is still being written; its earlier ones are done
+    // and don't carry the live progress and task list.
     let mut newest = HashSet::new();
     for (_, _, row) in rows.iter_mut().rev() {
         if row["streaming"] == true && !newest.insert(string(row, "task_id").to_owned()) {
