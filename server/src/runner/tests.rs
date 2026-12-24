@@ -2948,22 +2948,76 @@ async fn run_leaving_a_background_shell(result: &str) -> Result<(), String> {
         .trim()
         .parse()
         .unwrap();
-    // Killed with its group, though maybe not yet reaped by the init process.
-    let gone = (0..50).any(|_| {
+    assert!(gone(shell), "the background shell was killed");
+    outcome
+}
+
+/// Whether a process was killed, though maybe not yet reaped by the init process.
+#[cfg(unix)]
+fn gone(pid: i32) -> bool {
+    (0..50).any(|_| {
         // SAFETY: kill with signal 0 only checks whether the pid exists; it sends nothing and touches
         // no memory.
-        let alive = unsafe { libc::kill(shell, 0) } == 0;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
         if alive {
             std::thread::sleep(Duration::from_millis(100));
         }
         !alive
             || std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &shell.to_string()])
+                .args(["-o", "stat=", "-p", &pid.to_string()])
                 .output()
                 .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).starts_with('Z'))
-    });
-    assert!(gone, "the background shell was killed");
-    outcome
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runs_end_reaches_commands_that_left_its_process_group() {
+    use std::os::unix::process::CommandExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // One command in a session and one in a group of its own, under a member of the leader's
+    // group, with the leader still there or already gone.
+    for (end, leader_stays) in [("wait", true), ("exit 0", false)] {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!(
+                    r#"python3 -c 'import os, subprocess
+for own in ({{"start_new_session": True}}, {{"preexec_fn": lambda: os.setpgid(0, 0)}}):
+    print(subprocess.Popen(["sleep", "60"], **own).pid, flush=True)
+os.wait()' &
+{end}"#
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        command.as_std_mut().process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = ProcessTreeGuard(ProcessGroupGuard(child.id()));
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut own = Vec::new();
+        for _ in 0..2 {
+            own.push(lines.next_line().await.unwrap().unwrap().parse().unwrap());
+        }
+        if !leader_stays {
+            child.wait().await.unwrap();
+        }
+        drop(tree);
+        for pid in own {
+            assert!(gone(pid), "left running with the leader {end}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_signal_reaches_everyone_or_the_servers_own_group() {
+    // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
+    let own = unsafe { libc::getpgrp() };
+    assert!([-1, 0, 1, own].into_iter().all(|group| !may_signal(group)));
+    assert_eq!(ProcessGroupGuard(Some(u32::MAX)).leader(), 0);
 }
 
 #[tokio::test]
