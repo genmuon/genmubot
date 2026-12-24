@@ -30,7 +30,6 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
-use uuid::Uuid;
 
 /// 3-minute idle timeout before the shared headless browser process is automatically terminated.
 pub const IDLE_BROWSER_SECS: u64 = 180;
@@ -1576,19 +1575,12 @@ fn load_bot_storage(profile_dir: &Path) -> Result<Option<BotStorageSnapshot>, Su
 fn save_bot_storage(profile_dir: &Path, snapshot: &BotStorageSnapshot) -> Result<(), SurfaceError> {
     ensure_private_dir(profile_dir)?;
     let bytes = serde_json::to_vec_pretty(snapshot).map_err(|e| SurfaceError::Io(e.to_string()))?;
-    let part = profile_dir.join(format!(".storage.part.{}", Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&part)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&part, profile_dir.join(STORAGE_FILE_NAME))?;
+    // Readable by its owner only, and gone again if any step fails.
+    let mut part = tempfile::NamedTempFile::new_in(profile_dir)?;
+    part.write_all(&bytes)?;
+    part.as_file().sync_all()?;
+    part.persist(profile_dir.join(STORAGE_FILE_NAME))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 

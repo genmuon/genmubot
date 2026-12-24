@@ -141,19 +141,28 @@ fn object(store: &Path, hash: &str) -> PathBuf {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    #[cfg(not(unix))]
-    let _ = mode;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    replace(path, bytes, mode)
+}
+
+/// A failure at any step leaves no partial file beside `path`. With `mode` 0 it gets the default
+/// permissions.
+fn replace(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    if mode != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    (|| {
+        std::fs::write(&tmp, bytes)?;
+        #[cfg(unix)]
+        if mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        std::fs::rename(&tmp, path)
+    })()
+    .inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -189,11 +198,7 @@ fn write_object_atomic(
             .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(());
     }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    replace(&path, bytes, 0)
 }
 
 /// The workspace now. `None` when it is past the limits or cannot be read.

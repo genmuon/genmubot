@@ -1693,3 +1693,13 @@ async fn cumulative_rollback_in_a_team_group_reaches_its_members_turns_and_refre
     let chats: Vec<&str> = chats.iter().map(|(chat, _)| chat.as_str()).collect();
     assert_eq!(chats, ["b", "g", "other"]);
 }
+
+#[test]
+fn a_failed_write_leaves_no_partial_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::create_dir_all(target.join("not empty")).unwrap();
+    assert!(write_atomic(&target, b"text", 0o644).is_err());
+    let left = std::fs::read_dir(dir.path()).unwrap();
+    assert_eq!(left.count(), 1, "only the folder in the way");
+}
