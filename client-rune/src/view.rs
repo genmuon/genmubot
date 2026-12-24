@@ -308,6 +308,7 @@ pub(crate) fn clear_render_caches() {
     code_block::clear_cache();
     lens::clear_cache();
     connector_widget::notion::clear_cache();
+    connector_widget::pull::clear_cache();
     mail::clear_cache();
     space::page::clear_cache();
     space::grid::clear_cache();

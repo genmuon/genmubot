@@ -1,7 +1,7 @@
 //! A reply uses plain data, even when it contains controls. Never evaluate its contents as
 //! a widget program. Both the desktop and history readers use this same bounded projection.
 use serde_json::{json, Map, Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet, ops::Range};
 
 /// A fenced block in a Bot's reply with this language is drawn as a card of widget parts.
 pub const REPLY_CARD: &str = "genmubot-card";
@@ -16,19 +16,45 @@ const SHOWN: &[&str] = &[
     "spread", "grid", "spacer", "bars", "line", "ring", "progress", "empty", "diff", "draw",
 ];
 const FIELDS: &[&str] = &["slider", "check", "toggle", "input", "filter", "details"];
+const TONES: &[&str] = &[
+    "accent", "success", "warning", "danger", "info", "muted", "iris", "strong",
+];
+const GEOMETRY: &[&str] = &["rect", "circle", "arc", "line", "polygon", "label"];
+const TEXT_PROPS: &[&str] = &[
+    "title",
+    "hero",
+    "source",
+    "label",
+    "meta",
+    "tag",
+    "center",
+    "placeholder",
+    "caption",
+    "alt",
+];
+const STRIPPED_PROPS: &[&str] = &[
+    "press", "open", "fold", "folded", "cover", "logo", "image", "selected", "change", "submit",
+    "move", "url", "src", "$h",
+];
+const DRAW_COLORS: &[&str] = &[
+    "text", "muted", "accent", "surface", "success", "warning", "danger", "iris",
+];
 pub const REPLY_PARTS: usize = 400;
 pub const REPLY_DEPTH: usize = 12;
 pub const MAX_FIELDS: usize = 64;
 pub const INPUT_BYTES: usize = 4096;
+/// Keep the same per-card memory budget as a widget program, including incomplete replies.
+pub const MAX_BYTES: usize = crate::CODE_LIMIT;
+pub const RECENT_CARDS: usize = 5;
 
-fn decolor_str(s: String) -> String {
+fn decolor(s: String) -> String {
     match toneless(Cow::Borrowed(&s)) {
         Cow::Borrowed(_) => s,
         Cow::Owned(clean) => clean,
     }
 }
 
-fn clean_display_value(v: &mut Value) {
+fn clean_val(v: &mut Value) {
     if v.is_number() {
         *v = Value::String(words(v));
     } else if let Some(s) = v.as_str() {
@@ -38,93 +64,72 @@ fn clean_display_value(v: &mut Value) {
     }
 }
 
-fn normalize_note_tone(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if matches!(
-        trimmed.as_str(),
-        "success" | "warning" | "danger" | "iris" | "muted" | "strong" | "accent" | "info"
-    ) {
-        trimmed
-    } else {
-        String::new()
-    }
+fn find_tone(raw: &str) -> Option<&'static str> {
+    let t = raw.trim();
+    TONES.iter().copied().find(|n| n.eq_ignore_ascii_case(t))
 }
 
-fn normalize_row_note(item: &Value) -> Option<Value> {
-    match item {
-        Value::String(s) => Some(json!([decolor_str(s.clone()), ""])),
-        Value::Number(_) => Some(json!([words(item), ""])),
-        Value::Array(pair) => {
-            let first = pair.first().filter(|v| v.is_string() || v.is_number())?;
-            let text = decolor_str(words(first));
-            let tone = pair
-                .get(1)
-                .and_then(Value::as_str)
-                .map(normalize_note_tone)
-                .unwrap_or_default();
-            Some(json!([text, tone]))
-        }
-        Value::Object(obj) => {
-            let first = obj.get("text").filter(|v| v.is_string() || v.is_number())?;
-            let text = decolor_str(words(first));
-            let tone = obj
-                .get("tone")
-                .and_then(Value::as_str)
-                .map(normalize_note_tone)
-                .unwrap_or_default();
-            Some(json!([text, tone]))
-        }
-        _ => None,
-    }
+#[derive(Default)]
+struct ParseCtx {
+    seen_keys: HashSet<String>,
+    field_keys: HashSet<String>,
+    when_fields: HashSet<String>,
+    buttons: u8,
+    has_when: bool,
+    has_check: bool,
 }
 
-/// Keep native parts, local controls and host commands. Never propagate a script handler.
-pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Value> {
+fn sanitize(
+    node: &Value,
+    depth: usize,
+    left: &mut usize,
+    mut ctx: Option<&mut ParseCtx>,
+) -> Option<Value> {
     if depth > REPLY_DEPTH || *left == 0 {
         return None;
     }
     *left -= 1;
     if node.is_string() || node.is_number() {
-        return Some(json!({"t":"text","p":{"value":decolor_str(words(node))}}));
+        return Some(json!({"t":"text","p":{"value":decolor(words(node))}}));
     }
     let kind = node["t"].as_str()?;
     let mut props = node["p"].as_object().cloned().unwrap_or_default();
-    // JSON has numbers where a part shows text: 42 reads the same as "42".
-    // Tone links inside card string fields are stripped to clean display text.
-    for name in [
-        "title",
-        "hero",
-        "source",
-        "label",
-        "meta",
-        "tag",
-        "center",
-        "placeholder",
-        "caption",
-        "alt",
-    ] {
+    let clean_val_prop = matches!(kind, "stat" | "text" | "badge" | "row" | "empty");
+    for &name in TEXT_PROPS.iter().chain(clean_val_prop.then_some(&"value")) {
         if let Some(v) = props.get_mut(name) {
-            clean_display_value(v);
+            clean_val(v);
         }
     }
-    if matches!(kind, "stat" | "text" | "badge" | "row" | "empty") {
-        if let Some(v) = props.get_mut("value") {
-            clean_display_value(v);
-        }
-    }
-    if let Some(suffix) = props
-        .get_mut("value")
-        .and_then(Value::as_object_mut)
-        .and_then(|spec| spec.get_mut("suffix"))
-    {
-        clean_display_value(suffix);
+    if let Some(s) = props.get_mut("value").and_then(|v| v.get_mut("suffix")) {
+        clean_val(s);
     }
     if kind == "row" {
-        if props.get("notes").is_some_and(|v| !v.is_array()) {
-            props.remove("notes");
-        } else if let Some(items) = props.get_mut("notes").and_then(Value::as_array_mut) {
-            items.truncate(128);
-            *items = items.iter().filter_map(normalize_row_note).collect();
+        match props.get_mut("notes").and_then(Value::as_array_mut) {
+            Some(items) => {
+                items.truncate(128);
+                *items = items
+                    .iter()
+                    .filter_map(|item| {
+                        let (first, tone) = match item {
+                            Value::String(_) | Value::Number(_) => (item, None),
+                            Value::Array(a) => (a.first()?, a.get(1).and_then(Value::as_str)),
+                            Value::Object(o) => {
+                                (o.get("text")?, o.get("tone").and_then(Value::as_str))
+                            }
+                            _ => return None,
+                        };
+                        (first.is_string() || first.is_number()).then(|| {
+                            json!([
+                                decolor(words(first)),
+                                tone.and_then(find_tone).unwrap_or("")
+                            ])
+                        })
+                    })
+                    .collect();
+            }
+            None => {
+                props.remove("notes");
+            }
         }
     }
     for name in ["pairs", "items", "labels"] {
@@ -132,71 +137,77 @@ pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Valu
             items.truncate(128);
             for item in items {
                 match item.as_array_mut() {
-                    Some(pair) => pair.iter_mut().for_each(clean_display_value),
-                    None => clean_display_value(item),
+                    Some(pair) => pair.iter_mut().for_each(clean_val),
+                    None => clean_val(item),
                 }
             }
         }
     }
     if kind == "draw" {
-        if let Some(shapes) = props.get_mut("shapes").and_then(Value::as_array_mut) {
-            for shape in shapes {
-                if let Some(label) = shape.get_mut("label").and_then(Value::as_array_mut) {
-                    if let Some(words) = label.get_mut(2) {
-                        clean_display_value(words);
-                    }
-                }
+        for shape in props
+            .get_mut("shapes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(w) = shape.get_mut("label").and_then(|l| l.get_mut(2)) {
+                clean_val(w);
             }
         }
     }
-    // A disclosure reads like layout, so its key is easy to forget. Its place in the
-    // card names it: the parts before it never change while the card arrives.
     if kind == "details" && !props.get("key").is_some_and(field_key) {
-        let place = format!("_details_{}", REPLY_PARTS.saturating_sub(*left));
-        props.insert("key".into(), Value::String(place));
+        props.insert(
+            "key".into(),
+            format!("_details_{}", REPLY_PARTS.saturating_sub(*left)).into(),
+        );
     }
-    if !SHOWN.contains(&kind) && !control(kind, &mut props) {
-        return None;
-    }
-    if kind == "draw" && !valid_drawing(&Value::Object(props.clone())) {
-        return None;
-    }
-    if kind == "diff"
+    let bad_diff = kind == "diff"
         && node["p"]["patch"]
             .as_str()
-            .is_none_or(|s| s.len() > 32768 || s.lines().count() > 400)
+            .is_none_or(|s| s.len() > 32768 || s.lines().count() > 400);
+    if (!SHOWN.contains(&kind) && !control(kind, &mut props))
+        || (kind == "draw" && !valid_drawing(&props))
+        || bad_diff
     {
         return None;
     }
-    props.retain(|key, value| {
-        !matches!(
-            key.as_str(),
-            "press"
-                | "open"
-                | "fold"
-                | "folded"
-                | "cover"
-                | "logo"
-                | "image"
-                | "selected"
-                | "change"
-                | "submit"
-                | "move"
-                | "url"
-                | "src"
-                | "$h"
-        ) && value.get("$h").is_none()
-    });
+    props.retain(|k, v| !STRIPPED_PROPS.contains(&k.as_str()) && v.get("$h").is_none());
     if !props.get("key").is_some_and(field_key) {
         props.remove("key");
     }
-    let parts: Vec<Value> = node["c"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| display_only(part, depth + 1, left))
+    if let Some(c) = ctx.as_deref_mut() {
+        if kind == "button" {
+            if c.buttons >= 2 {
+                return None;
+            }
+            props.insert("secondary".into(), Value::Bool(c.buttons > 0));
+            c.buttons += 1;
+        }
+        if let Some(key) = props.get("key").and_then(Value::as_str) {
+            if c.seen_keys.len() >= MAX_FIELDS || !c.seen_keys.insert(key.to_owned()) {
+                return None;
+            }
+            if FIELDS.contains(&kind) {
+                c.field_keys.insert(key.to_owned());
+            }
+        }
+        c.has_check |= kind == "check";
+        if let Some(when) = props.get("when") {
+            c.has_when = true;
+            c.when_fields
+                .extend(when["field"].as_str().map(str::to_owned));
+        }
+    }
+    let parts: Vec<Value> = list(&node["c"])
+        .iter()
+        .filter_map(|p| sanitize(p, depth + 1, left, ctx.as_deref_mut()))
         .collect();
-    Some(json!({"t":kind,"p":props,"c":parts}))
+    Some(json!({"t": kind, "p": props, "c": parts}))
+}
+
+/// Keep native parts, local controls and host commands. Never propagate a script handler.
+pub fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Value> {
+    sanitize(node, depth, left, None)
 }
 
 /// A line without its line break, and the same without up to its leading spaces, and how many.
@@ -225,21 +236,17 @@ pub fn fence_closes(line: &str, (marker, count): (char, usize)) -> bool {
     indent <= 3 && closing >= count && start[closing..].trim().is_empty()
 }
 
-fn row_note_text(note: &Value) -> Option<&str> {
-    note.as_str()
-        .or_else(|| note.get(0).and_then(Value::as_str))
-        .or_else(|| note.get("text").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-}
-
 fn list(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn non_empty<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v[key].as_str().filter(|s| !s.is_empty())
 }
 
 fn words(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        // 5.0 is how a float prints, not what a person wrote.
         Value::Number(n) => match n.as_f64() {
             Some(f) if n.is_f64() && f.fract() == 0. && f.abs() < 1e15 => format!("{f:.0}"),
             _ => n.to_string(),
@@ -255,15 +262,13 @@ pub fn markdown(node: &Value) -> String {
     lines.join("\n")
 }
 
-/// History keeps every branch of a choice. `choices` says which one each belongs to, on a
-/// line of its own so a list, a heading or a fence under it still starts its line.
 fn md(node: &Value, out: &mut Vec<String>, choices: bool) {
     let start = out.len();
     md_part(node, out, choices);
     let when = &node["p"]["when"];
     let choice = match (&when["eq"], when["field"].as_str()) {
-        (Value::Bool(false), Some(field)) => format!("{field} ✗"),
-        (Value::Null | Value::Bool(true), Some(field)) => format!("{field} ✓"),
+        (Value::Bool(false), Some(f)) => format!("{f} ✗"),
+        (Value::Null | Value::Bool(true), Some(f)) => format!("{f} ✓"),
         (eq, _) => words(eq),
     };
     if choices && !choice.is_empty() && out.len() > start {
@@ -273,18 +278,15 @@ fn md(node: &Value, out: &mut Vec<String>, choices: bool) {
 
 fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
     let p = &node["p"];
-    let s = |key: &str| p[key].as_str().filter(|s| !s.is_empty());
-    let kids = |out: &mut Vec<String>| {
-        for child in list(&node["c"]) {
-            md(child, out, choices);
-        }
-    };
+    let s = |k: &str| non_empty(p, k);
+    let kids = |out: &mut Vec<String>| list(&node["c"]).iter().for_each(|c| md(c, out, choices));
+    let pre = |k: &str| s(k).map_or(String::new(), |l| format!("{l}: "));
     match node["t"].as_str().unwrap_or_default() {
         "card" => {
             out.extend(
                 s("cover")
-                    .filter(|src| src.starts_with("https://"))
-                    .map(|src| format!("![]({src})")),
+                    .filter(|u| u.starts_with("https://"))
+                    .map(|u| format!("![]({u})")),
             );
             out.extend(s("source").map(str::to_owned));
             out.extend(s("title").map(|t| format!("**{t}**")));
@@ -292,19 +294,23 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
             kids(out);
         }
         "text" | "badge" | "empty" => out.extend(s("value").map(str::to_owned)),
+        "draw" => out.extend(s("label").map(str::to_owned)),
+        "details" => {
+            out.extend(s("label").map(|v| format!("**{v}**")));
+            kids(out);
+        }
         "bars" | "line" => {
             out.extend(
                 s("label")
                     .or_else(|| s("title"))
                     .map(|t| format!("**{t}**")),
             );
-            let labels = list(&p["labels"]);
-            let values = list(&p["values"]);
-            let series = values.first().is_some_and(Value::is_array);
+            let (labels, raw) = (list(&p["labels"]), list(&p["values"]));
+            let series = raw.first().is_some_and(Value::is_array);
             let values = if series {
-                &values[..values.len().min(8)]
+                &raw[..raw.len().min(8)]
             } else {
-                values
+                raw
             };
             let count = if series {
                 values.iter().map(|v| list(v).len()).max().unwrap_or(0)
@@ -315,7 +321,7 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
                 let name = labels
                     .get(i)
                     .and_then(Value::as_str)
-                    .map_or(String::new(), |name| format!("{name}: "));
+                    .map_or(String::new(), |n| format!("{n}: "));
                 let nums = if series {
                     values
                         .iter()
@@ -331,24 +337,23 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
         }
         "row" => {
             let title = s("title").unwrap_or_default();
-            let mut line = match s("open") {
-                Some(url) => format!("- [{title}]({url})"),
-                None => format!("- {title}"),
-            };
-            let notes = list(&p["notes"]).iter();
-            for words in s("tag")
-                .into_iter()
-                .chain(s("meta"))
-                .chain(notes.filter_map(row_note_text))
-            {
-                line.push_str(&format!(" · {words}"));
+            let mut line =
+                s("open").map_or_else(|| format!("- {title}"), |u| format!("- [{title}]({u})"));
+            let notes = list(&p["notes"]).iter().filter_map(|n| {
+                n.as_str()
+                    .or_else(|| n.get(0).and_then(Value::as_str))
+                    .or_else(|| n.get("text").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty())
+            });
+            for w in s("tag").into_iter().chain(s("meta")).chain(notes) {
+                line.push_str(&format!(" · {w}"));
             }
-            let ends = list(&node["c"]).iter();
-            for value in s("value")
-                .into_iter()
-                .chain(ends.filter_map(|c| c["p"]["value"].as_str()))
-            {
-                line.push_str(&format!(" — {value}"));
+            for v in s("value").into_iter().chain(
+                list(&node["c"])
+                    .iter()
+                    .filter_map(|c| c["p"]["value"].as_str()),
+            ) {
+                line.push_str(&format!(" — {v}"));
             }
             out.push(line);
         }
@@ -367,60 +372,53 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
             }
         }
         "steps" => {
-            let current = p["current"].as_u64().unwrap_or(0) as usize;
-            let items: Vec<String> = list(&p["items"])
+            let cur = p["current"].as_u64().unwrap_or(0) as usize;
+            let items: Vec<_> = list(&p["items"])
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    let name = v.as_str().unwrap_or_default();
-                    if i == current {
-                        format!("**{name}**")
+                    let n = v.as_str().unwrap_or_default();
+                    if i == cur {
+                        format!("**{n}**")
                     } else {
-                        name.to_owned()
+                        n.to_owned()
                     }
                 })
                 .collect();
             out.push(items.join(" → "));
         }
-        "stat" => out.push(format!(
-            "{}{}",
-            s("label").map(|l| format!("{l}: ")).unwrap_or_default(),
-            words(&p["value"])
-        )),
-        "ring" | "progress" => out.push(format!(
-            "{}{}/{}",
-            s("label").map(|l| format!("{l}: ")).unwrap_or_default(),
-            p["value"].as_f64().map_or("0".into(), |n| amount(n, None)),
-            p["max"].as_f64().unwrap_or(100.0)
-        )),
+        "stat" => out.push(format!("{}{}", pre("label"), words(&p["value"]))),
+        "ring" | "progress" => {
+            let val = p["value"].as_f64().map_or("0".into(), |n| amount(n, None));
+            out.push(format!(
+                "{}{val}/{}",
+                pre("label"),
+                p["max"].as_f64().unwrap_or(100.0)
+            ));
+        }
+        "slider" | "input" | "filter" => {
+            let lbl = s("label")
+                .or_else(|| s("placeholder"))
+                .or_else(|| s("key"))
+                .unwrap_or_default();
+            out.push(format!("{lbl}: {}", words(&p["value"])));
+        }
         "link" => {
             let url = s("url").unwrap_or_default();
             out.push(format!("[{}]({url})", s("label").unwrap_or(url)));
         }
         "image" => {
-            if let Some(src) = s("src").filter(|src| src.starts_with("https://")) {
-                out.push(format!("![{}]({src})", s("alt").unwrap_or_default()));
-            }
+            out.extend(
+                s("src")
+                    .filter(|u| u.starts_with("https://"))
+                    .map(|u| format!("![{}]({u})", s("alt").unwrap_or_default())),
+            );
             out.extend(s("caption").map(str::to_owned));
         }
-        "slider" | "input" | "filter" => out.push(format!(
-            "{}: {}",
-            s("label")
-                .or_else(|| s("placeholder"))
-                .or_else(|| s("key"))
-                .unwrap_or_default(),
-            words(&p["value"])
-        )),
-        "details" => {
-            out.extend(s("label").map(|v| format!("**{v}**")));
-            kids(out);
-        }
-        // Unfenced, the lines of a patch turn into lists and headings.
         "diff" => out.extend(s("patch").map(|patch| {
-            let fence = if patch.contains("```") { "~~~~" } else { "```" };
-            format!("{fence}diff\n{}\n{fence}", patch.trim_end())
+            let f = if patch.contains("```") { "~~~~" } else { "```" };
+            format!("{f}diff\n{}\n{f}", patch.trim_end())
         })),
-        "draw" => out.extend(s("label").map(str::to_owned)),
         "toggle" | "check" => out.push(format!(
             "- [{}] {}",
             if p["value"] == true { "x" } else { " " },
@@ -430,33 +428,24 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
     }
 }
 
-/// Keep the same per-card memory budget as a widget program, including incomplete replies.
-pub const MAX_BYTES: usize = crate::CODE_LIMIT;
-
-/// Find the end of the last complete immediate child, ignoring punctuation inside JSON
-/// strings. Only close the outer container(s); serde still has to accept the entire prefix.
-/// In particular no partially received number, string or control becomes actionable.
+/// Find the end of the last complete immediate child, ignoring punctuation inside JSON strings.
 fn prefix(source: &str) -> Option<Value> {
     let source = source.trim_start();
     let array = source.starts_with('[');
     if !array && !source.starts_with('{') {
         return None;
     }
-    let mut depth = 0usize;
-    let mut string = false;
-    let mut escape = false;
-    let mut children = false;
-    let mut last = None;
+    let (mut depth, mut string, mut esc, mut kids, mut last) = (0usize, false, false, false, None);
     let target = if array { 1 } else { 2 };
     for (i, b) in source.bytes().enumerate() {
         if string {
-            if escape {
-                escape = false;
+            if esc {
+                esc = false;
             } else if b == b'\\' {
-                escape = true;
+                esc = true;
             } else if b == b'"' {
                 string = false;
-                if children && depth == target {
+                if kids && depth == target {
                     last = Some(i + 1);
                 }
             }
@@ -474,34 +463,60 @@ fn prefix(source: &str) -> Option<Value> {
                                 .strip_suffix(':')
                                 .is_some_and(|p| p.trim_end().ends_with("\"c\""))))
                 {
-                    children = true;
+                    kids = true;
                     last = Some(i + 1);
                 }
                 depth += 1;
             }
             b']' | b'}' => {
                 depth = depth.checked_sub(1)?;
-                // The list of parts closed, perhaps after a stray comma: keep up to it.
-                if children && depth < target {
+                if kids && depth < target {
                     break;
                 }
                 if depth == 0 {
                     return None;
                 }
-                if children && depth == target {
+                if kids && depth == target {
                     last = Some(i + 1);
                 }
             }
-            b',' if children && depth == target => last = Some(i),
+            b',' if kids && depth == target => last = Some(i),
             _ => {}
         }
     }
     let mut json = source[..last?].to_owned();
-    json.push(']');
-    if !array {
-        json.push('}');
-    }
+    json.push_str(if array { "]" } else { "]}" });
     serde_json::from_str(&json).ok()
+}
+
+/// Second pass of [`parse`]: adopt orphan `when` branches once whole, and mark `check.option`.
+fn finalize_tree(
+    node: &mut Value,
+    whole: bool,
+    field_keys: &HashSet<String>,
+    when_fields: &HashSet<String>,
+) {
+    if whole
+        && !node["p"]["when"]["field"]
+            .as_str()
+            .is_some_and(|f| field_keys.contains(f))
+    {
+        if let Some(p) = node["p"].as_object_mut() {
+            p.remove("when");
+        }
+    }
+    if node["t"] == "check" {
+        node["p"]["option"] = Value::Bool(
+            node["p"]["key"]
+                .as_str()
+                .is_some_and(|k| when_fields.contains(k)),
+        );
+    }
+    if let Some(parts) = node["c"].as_array_mut() {
+        parts
+            .iter_mut()
+            .for_each(|c| finalize_tree(c, whole, field_keys, when_fields));
+    }
 }
 
 /// A card that is still arriving, was stopped or cut short, or ends in a stray comma keeps
@@ -510,9 +525,6 @@ pub fn parse(source: &str) -> Option<Value> {
     if source.len() > MAX_BYTES {
         return None;
     }
-    // Only the first value is the card: a bracket too many does not lose it.
-    // More parts written after it were lost, and the card says it is incomplete.
-    // Loose words that only begin like a value are not a card.
     let mut values = serde_json::Deserializer::from_str(source).into_iter::<Value>();
     let spare = |c: char| c.is_whitespace() || matches!(c, ']' | '}' | ',' | '`' | '~');
     let (node, whole) = match values.next() {
@@ -526,94 +538,29 @@ pub fn parse(source: &str) -> Option<Value> {
         _ => (prefix(source)?, false),
     };
     let node = match node {
-        Value::Array(parts) => json!({"t":"stack","c":parts}),
+        Value::Array(parts) => json!({"t": "stack", "c": parts}),
         node => node,
     };
-    let mut remaining = REPLY_PARTS;
-    let mut tree = display_only(&node, 0, &mut remaining)?;
-    let mut keys = std::collections::HashSet::new();
-    let mut buttons = 0;
-    // Ambiguous controls share neither state nor input focus. Assign styles here so that
-    // the first action is primary regardless of how the model grouped its children.
-    fn unique(
-        node: &mut Value,
-        keys: &mut std::collections::HashSet<String>,
-        buttons: &mut u8,
-    ) -> bool {
-        if node["t"] == "button" {
-            if *buttons >= 2 {
-                return false;
-            }
-            node["p"]["secondary"] = json!(*buttons > 0);
-            *buttons += 1;
-        }
-        if let Some(key) = node["p"]["key"].as_str() {
-            if keys.len() >= MAX_FIELDS || !keys.insert(key.to_owned()) {
-                return false;
-            }
-        }
-        if let Some(parts) = node["c"].as_array_mut() {
-            parts.retain_mut(|c| unique(c, keys, buttons));
-        }
-        true
+    let (mut remaining, mut ctx) = (REPLY_PARTS, ParseCtx::default());
+    let mut tree = sanitize(&node, 0, &mut remaining, Some(&mut ctx))?;
+    if (whole && ctx.has_when) || ctx.has_check {
+        finalize_tree(&mut tree, whole, &ctx.field_keys, &ctx.when_fields);
     }
-    unique(&mut tree, &mut keys, &mut buttons);
-    // A branch waits for its control only while the card can still bring one. In a whole
-    // card a branch whose control is missing or was refused is shown, not lost.
-    fn controls(node: &Value, keys: &mut std::collections::HashSet<String>) {
-        if FIELDS.contains(&node["t"].as_str().unwrap_or_default()) {
-            keys.extend(node["p"]["key"].as_str().map(str::to_owned));
-        }
-        list(&node["c"]).iter().for_each(|c| controls(c, keys));
-    }
-    fn adopt(node: &mut Value, keys: &std::collections::HashSet<String>) {
-        if !node["p"]["when"]["field"]
-            .as_str()
-            .is_some_and(|field| keys.contains(field))
-        {
-            node["p"].as_object_mut().map(|p| p.remove("when"));
-        }
-        if let Some(parts) = node["c"].as_array_mut() {
-            parts.iter_mut().for_each(|c| adopt(c, keys));
-        }
-    }
-    if whole {
-        keys.clear();
-        controls(&tree, &mut keys);
-        adopt(&mut tree, &keys);
-    }
-    // A tick that shows or hides another part is an option that is on, not an item done.
-    fn asked(node: &Value, fields: &mut std::collections::HashSet<String>) {
-        fields.extend(node["p"]["when"]["field"].as_str().map(str::to_owned));
-        list(&node["c"]).iter().for_each(|c| asked(c, fields));
-    }
-    fn options(node: &mut Value, fields: &std::collections::HashSet<String>) {
-        if node["t"] == "check" {
-            let option = node["p"]["key"]
-                .as_str()
-                .is_some_and(|key| fields.contains(key));
-            node["p"]["option"] = Value::Bool(option);
-        }
-        if let Some(parts) = node["c"].as_array_mut() {
-            parts.iter_mut().for_each(|c| options(c, fields));
-        }
-    }
-    keys.clear();
-    asked(&tree, &mut keys);
-    options(&mut tree, &keys);
     if let Some(p) = tree["p"].as_object_mut() {
         p.remove("partial");
         if !whole {
             p.insert("partial".into(), Value::Bool(true));
         }
     }
-    if matches!(
+    let container = matches!(
         tree["t"].as_str(),
         Some("stack" | "card" | "grid" | "columns" | "rows" | "spread")
-    ) && list(&tree["c"]).is_empty()
-        && !["title", "hero", "source"]
+    );
+    if container
+        && list(&tree["c"]).is_empty()
+        && ["title", "hero", "source"]
             .iter()
-            .any(|k| tree["p"][k].as_str().is_some_and(|v| !v.is_empty()))
+            .all(|k| non_empty(&tree["p"], k).is_none())
     {
         return None;
     }
@@ -630,17 +577,16 @@ pub fn fallback(source: &str) -> Option<String> {
         .next()
         .and_then(Result::ok)
         .or_else(|| prefix(source))?;
-    let result = [
+    for v in [
         &node["fallback"],
         &node["p"]["summary"],
         &node["p"]["title"],
-    ]
-    .into_iter()
-    .filter_map(|v| v.as_str())
-    .map(str::trim)
-    .find(|s| !s.is_empty())
-    .map(str::to_owned);
-    result
+    ] {
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
 }
 
 /// Project only Bot-written card fences. Keep ordinary Markdown, literal examples in other
@@ -653,50 +599,20 @@ pub fn readable(text: &str) -> Cow<'_, str> {
 /// knows no tones still shows the words.
 #[derive(Debug, PartialEq)]
 pub struct Tone<'a> {
-    pub whole: std::ops::Range<usize>,
-    pub words: std::ops::Range<usize>,
+    pub whole: Range<usize>,
+    pub words: Range<usize>,
     pub name: &'a str,
 }
 
 const TONE: &str = "](tone:";
 
-fn canonical_tone_name(trimmed: &str) -> &str {
-    if trimmed.eq_ignore_ascii_case("accent") {
-        "accent"
-    } else if trimmed.eq_ignore_ascii_case("success") {
-        "success"
-    } else if trimmed.eq_ignore_ascii_case("warning") {
-        "warning"
-    } else if trimmed.eq_ignore_ascii_case("danger") {
-        "danger"
-    } else if trimmed.eq_ignore_ascii_case("info") {
-        "info"
-    } else if trimmed.eq_ignore_ascii_case("muted") {
-        "muted"
-    } else if trimmed.eq_ignore_ascii_case("iris") {
-        "iris"
-    } else if trimmed.eq_ignore_ascii_case("strong") {
-        "strong"
-    } else {
-        trimmed
-    }
-}
-
-/// The coloured words of a reply, in order. What is written in code is not one.
-pub fn tones(text: &str) -> Vec<Tone<'_>> {
-    let mut found = Vec::new();
-    if !text
-        .as_bytes()
-        .windows(TONE.len())
-        .any(|w| w.eq_ignore_ascii_case(TONE.as_bytes()))
-    {
-        return found;
-    }
-    let bytes = text.as_bytes();
-    let mut fence = None;
-    let mut open: Vec<usize> = Vec::new();
-    let mut at = 0; // Up to here is read: a code span may run past its line.
-    let mut line_start = 0;
+fn scan_brackets(
+    text: &str,
+    skip_images: bool,
+    mut on_close: impl FnMut(usize, usize) -> Option<usize>,
+) {
+    let (bytes, mut fence, mut open, mut at, mut line_start) =
+        (text.as_bytes(), None, Vec::new(), 0, 0);
     for line in text.split_inclusive('\n') {
         let line_end = line_start + line.len();
         if at <= line_start {
@@ -718,11 +634,10 @@ pub fn tones(text: &str) -> Vec<Tone<'_>> {
             match bytes[at] {
                 b'\\' => at += 1,
                 b'`' => {
-                    let run =
-                        |from: usize| bytes[from..].iter().take_while(|b| **b == b'`').count();
+                    let run = |i: usize| bytes[i..].iter().take_while(|b| **b == b'`').count();
                     let count = run(at);
                     at += count;
-                    let end = text[at..].find("\n\n").map_or(text.len(), |end| at + end);
+                    let end = text[at..].find("\n\n").map_or(text.len(), |e| at + e);
                     let mut close = at;
                     while close < end {
                         let ticks = run(close);
@@ -734,25 +649,20 @@ pub fn tones(text: &str) -> Vec<Tone<'_>> {
                     }
                     continue;
                 }
-                b'[' => open.push(at),
+                b'[' if !(skip_images
+                    && at > 0
+                    && bytes[at - 1] == b'!'
+                    && (at < 2 || bytes[at - 2] != b'\\')) =>
+                {
+                    open.push(at);
+                }
                 b']' => {
-                    let parsed = text
-                        .get(at..at + TONE.len())
-                        .filter(|prefix| prefix.eq_ignore_ascii_case(TONE))
-                        .and_then(|_| {
-                            let rest = &text[at + TONE.len()..];
-                            let raw_name = rest.split_once(')')?.0;
-                            let trimmed = raw_name.trim_matches([' ', '\t']);
-                            (!trimmed.is_empty()
-                                && trimmed.bytes().all(|b| b.is_ascii_alphabetic()))
-                            .then_some((raw_name.len(), canonical_tone_name(trimmed)))
-                        });
-                    let start = open.pop().filter(|start| start + 1 < at);
-                    if let (Some(start), Some((raw_len, name))) = (start, parsed) {
-                        let whole = start..at + TONE.len() + raw_len + 1;
-                        let words = start + 1..at;
-                        at = whole.end;
-                        found.push(Tone { whole, words, name });
+                    if let Some(next) = open
+                        .pop()
+                        .filter(|s| s + 1 < at)
+                        .and_then(|s| on_close(s, at))
+                    {
+                        at = next;
                         continue;
                     }
                 }
@@ -762,29 +672,71 @@ pub fn tones(text: &str) -> Vec<Tone<'_>> {
         }
         line_start = line_end;
     }
+}
+
+/// The coloured words of a reply, in order. What is written in code is not one.
+pub fn tones(text: &str) -> Vec<Tone<'_>> {
+    let mut found = Vec::new();
+    if !text
+        .as_bytes()
+        .windows(TONE.len())
+        .any(|w| w.eq_ignore_ascii_case(TONE.as_bytes()))
+    {
+        return found;
+    }
+    scan_brackets(text, false, |start, at| {
+        let prefix = text.get(at..at + TONE.len())?;
+        if !prefix.eq_ignore_ascii_case(TONE) {
+            return None;
+        }
+        let raw = text[at + TONE.len()..].split_once(')')?.0;
+        let trimmed = raw.trim_matches([' ', '\t']);
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let end = at + TONE.len() + raw.len() + 1;
+        found.push(Tone {
+            whole: start..end,
+            words: start + 1..at,
+            name: find_tone(trimmed).unwrap_or(trimmed),
+        });
+        Some(end)
+    });
     found
 }
 
-/// A reply without its colours, for a place that keeps or shows it as text.
-pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
-    let marks = tones(&text);
-    if marks.is_empty() {
+fn replace_ranges<'a, S: AsRef<str>>(
+    text: Cow<'a, str>,
+    ranges: impl IntoIterator<Item = (Range<usize>, S)>,
+) -> Cow<'a, str> {
+    let mut iter = ranges.into_iter().peekable();
+    if iter.peek().is_none() {
         return text;
     }
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for Tone { whole, words, .. } in marks {
+    let (mut out, mut from) = (String::with_capacity(text.len()), 0);
+    for (whole, replacement) in iter {
+        // One mark inside another: the inner one comes first and the outer stays as written.
+        if whole.start < from {
+            continue;
+        }
         out.push_str(&text[from..whole.start]);
-        out.push_str(&text[words]);
+        out.push_str(replacement.as_ref());
         from = whole.end;
     }
     out.push_str(&text[from..]);
     Cow::Owned(out)
 }
 
-/// For a place with no card and no notice to stand in for one, such as a connected channel:
-/// projects valid cards, strips internal action/plan fences, unwraps internal/workspace links,
-/// and keeps a card that could not be read as written, without reverting the others to raw JSON.
+/// A reply without its colours, for a place that keeps or shows it as text.
+pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
+    let spans: Vec<_> = tones(&text)
+        .into_iter()
+        .map(|t| (t.whole, text[t.words].to_owned()))
+        .collect();
+    replace_ranges(text, spans)
+}
+
+/// Projects valid cards, strips internal fences, and unwraps internal/workspace links.
 pub fn sendable(text: &str) -> Cow<'_, str> {
     unwrap_internal_links(noted(text))
 }
@@ -815,15 +767,14 @@ fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
     if blocks.is_empty() {
         return Cow::Borrowed(text);
     }
-    let mut out = String::new();
-    let mut copied = 0;
+    let (mut out, mut copied) = (String::new(), 0);
     for (kind, range, source) in blocks {
         if range.start < copied {
             continue;
         }
+        out.push_str(&text[copied..range.start]);
         match kind {
             SpecialFence::Card => {
-                out.push_str(&text[copied..range.start]);
                 if let Some(words) = plain(source) {
                     out.push_str(&words);
                 } else if for_send && !matches!(source.trim(), "" | "{}") {
@@ -831,24 +782,20 @@ fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
                 }
                 copied = range.end;
             }
+            SpecialFence::Stripped if text[range.end..].trim().is_empty() => {
+                out.truncate(out.trim_end_matches([' ', '\t', '\r', '\n']).len());
+                copied = text.len();
+            }
             SpecialFence::Stripped => {
-                out.push_str(&text[copied..range.start]);
-                let after = &text[range.end..];
-                if after.trim().is_empty() {
-                    let trimmed = out.trim_end_matches([' ', '\t', '\r', '\n']).len();
-                    out.truncate(trimmed);
-                    copied = text.len();
-                } else {
-                    let mut next = range.end;
-                    if out.ends_with("\n\n") {
-                        while next < text.len() && matches!(text.as_bytes()[next], b'\r' | b'\n') {
-                            next += 1;
-                        }
-                    } else if out.ends_with('\n') && text[next..].starts_with('\n') {
+                let mut next = range.end;
+                if out.ends_with("\n\n") {
+                    while next < text.len() && matches!(text.as_bytes()[next], b'\r' | b'\n') {
                         next += 1;
                     }
-                    copied = next;
+                } else if out.ends_with('\n') && text[next..].starts_with('\n') {
+                    next += 1;
                 }
+                copied = next;
             }
         }
     }
@@ -856,11 +803,8 @@ fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn special_blocks(text: &str) -> Vec<(SpecialFence, std::ops::Range<usize>, &str)> {
-    let mut blocks = Vec::new();
-    let mut open = None;
-    let mut special = None;
-    let mut pos = 0;
+fn special_blocks(text: &str) -> Vec<(SpecialFence, Range<usize>, &str)> {
+    let (mut blocks, mut open, mut special, mut pos) = (Vec::new(), None, None, 0);
     for line in text.split_inclusive('\n') {
         let end = pos + line.len();
         if let Some(fence) = open {
@@ -876,14 +820,11 @@ fn special_blocks(text: &str) -> Vec<(SpecialFence, std::ops::Range<usize>, &str
             }
         } else if let Some(fence) = fence_opens(line) {
             open = Some(fence);
-            let kind = match spaced(line).0[fence.1..].split_whitespace().next() {
-                Some(REPLY_CARD) => Some(SpecialFence::Card),
-                Some(CAT_ACTIONS | PLAN_FENCE) => Some(SpecialFence::Stripped),
+            special = match spaced(line).0[fence.1..].split_whitespace().next() {
+                Some(REPLY_CARD) => Some((SpecialFence::Card, pos, end)),
+                Some(CAT_ACTIONS | PLAN_FENCE) => Some((SpecialFence::Stripped, pos, end)),
                 _ => None,
             };
-            if let Some(kind) = kind {
-                special = Some((kind, pos, end));
-            }
         }
         pos = end;
     }
@@ -893,65 +834,54 @@ fn special_blocks(text: &str) -> Vec<(SpecialFence, std::ops::Range<usize>, &str
     blocks
 }
 
+fn parse_title_close(rest: &str) -> Option<usize> {
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    let lead = rest.len() - trimmed.len();
+    if trimmed.starts_with(')') {
+        return Some(lead + 1);
+    }
+    let rb = trimmed.as_bytes();
+    let quote = *rb.first().filter(|b| matches!(b, b'"' | b'\''))?;
+    let mut j = 1;
+    while j < rb.len() {
+        match rb[j] {
+            b'\\' => j += 2,
+            b'\n' | b'\r' => return None,
+            b if b == quote => {
+                let tail = trimmed[j + 1..].trim_start_matches([' ', '\t']);
+                return tail
+                    .starts_with(')')
+                    .then(|| lead + (trimmed.len() - tail.len()) + 1);
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 fn parse_link_destination(after_bracket: &str) -> Option<(&str, usize, bool)> {
     let inner = after_bracket.strip_prefix('(')?;
     let trimmed = inner.trim_start_matches([' ', '\t']);
     let lead_ws = inner.len() - trimmed.len();
     if let Some(after_lt) = trimmed.strip_prefix('<') {
-        let bytes = after_lt.as_bytes();
-        let mut i = 0;
+        let (bytes, mut i) = (after_lt.as_bytes(), 0);
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' => i += 2,
                 b'\n' | b'\r' | b'<' => return None,
                 b'>' => {
-                    let target = &after_lt[..i];
-                    let rest = &after_lt[i + 1..];
-                    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
-                    let mid_ws = rest.len() - rest_trimmed.len();
-                    let close_offset = if let Some(after_close) = rest_trimmed.strip_prefix(')') {
-                        let _ = after_close;
-                        0
-                    } else if rest_trimmed.starts_with('"') || rest_trimmed.starts_with('\'') {
-                        let quote = rest_trimmed.as_bytes()[0];
-                        let mut j = 1;
-                        let rb = rest_trimmed.as_bytes();
-                        let mut end_quote = None;
-                        while j < rb.len() {
-                            if rb[j] == b'\\' {
-                                j += 2;
-                                continue;
-                            }
-                            if rb[j] == b'\n' || rb[j] == b'\r' {
-                                return None;
-                            }
-                            if rb[j] == quote {
-                                end_quote = Some(j + 1);
-                                break;
-                            }
-                            j += 1;
-                        }
-                        let end_quote = end_quote?;
-                        let tail = rest_trimmed[end_quote..].trim_start_matches([' ', '\t']);
-                        if !tail.starts_with(')') {
-                            return None;
-                        }
-                        rest_trimmed.len() - tail.len()
-                    } else {
-                        return None;
-                    };
-                    let consumed = 1 + lead_ws + 1 + i + 1 + mid_ws + close_offset + 1;
-                    return Some((target, consumed, true));
+                    return Some((
+                        &after_lt[..i],
+                        2 + lead_ws + i + 1 + parse_title_close(&after_lt[i + 1..])?,
+                        true,
+                    ))
                 }
                 _ => i += 1,
             }
         }
         return None;
     }
-
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    let mut depth = 1usize;
+    let (bytes, mut i, mut depth) = (trimmed.as_bytes(), 0, 1usize);
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
@@ -963,48 +893,16 @@ fn parse_link_destination(after_bracket: &str) -> Option<(&str, usize, bool)> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    let target = &trimmed[..i];
-                    let consumed = 1 + lead_ws + i + 1;
-                    return Some((target, consumed, false));
+                    return Some((&trimmed[..i], 1 + lead_ws + i + 1, false));
                 }
                 i += 1;
             }
             b' ' | b'\t' if depth == 1 => {
-                let rest = trimmed[i..].trim_start_matches([' ', '\t']);
-                if rest.starts_with(')') {
-                    let ws = trimmed[i..].len() - rest.len();
-                    let target = &trimmed[..i];
-                    return Some((target, 1 + lead_ws + i + ws + 1, false));
-                }
-                if rest.starts_with('"') || rest.starts_with('\'') {
-                    let quote = rest.as_bytes()[0];
-                    let rb = rest.as_bytes();
-                    let mut j = 1;
-                    let mut end_quote = None;
-                    while j < rb.len() {
-                        if rb[j] == b'\\' {
-                            j += 2;
-                            continue;
-                        }
-                        if rb[j] == b'\n' || rb[j] == b'\r' {
-                            return None;
-                        }
-                        if rb[j] == quote {
-                            end_quote = Some(j + 1);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    let end_quote = end_quote?;
-                    let tail = rest[end_quote..].trim_start_matches([' ', '\t']);
-                    if !tail.starts_with(')') {
-                        return None;
-                    }
-                    let total_rest = trimmed[i..].len() - tail.len();
-                    let target = &trimmed[..i];
-                    return Some((target, 1 + lead_ws + i + total_rest + 1, false));
-                }
-                return None;
+                return Some((
+                    &trimmed[..i],
+                    1 + lead_ws + i + parse_title_close(&trimmed[i..])?,
+                    false,
+                ))
             }
             b' ' | b'\t' => return None,
             _ => i += 1,
@@ -1013,9 +911,10 @@ fn parse_link_destination(after_bracket: &str) -> Option<(&str, usize, bool)> {
     None
 }
 
-/// Whether a target without a scheme is a web page: a lower-case host under a common top-level
-/// domain, then a path. `src/main.rs:12`, `outputs/plan.md` and `conf.d/a.conf` are files.
-// Known limit: a host under a domain not listed here reads as a file, and its address is lost.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_web_host(target: &str) -> bool {
     const DOMAINS: &[&str] = &[
         "com", "org", "net", "edu", "gov", "io", "dev", "app", "ai", "co", "me", "jp", "cn", "tw",
@@ -1024,39 +923,31 @@ fn is_web_host(target: &str) -> bool {
     let (host, page) = target.split_once('/').unwrap_or((target, ""));
     let name = host
         .rsplit_once(':')
-        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(host, |(name, _)| name);
+        .filter(|(_, p)| is_digits(p))
+        .map_or(host, |(n, _)| n);
     let Some((site, domain)) = name.rsplit_once('.') else {
         return false;
     };
-    let plain = |label: &str| {
-        !label.is_empty()
-            && label
-                .bytes()
+    let plain = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
-    // `logo.ai` and `notes.org` alone are files, and `a.com/x.rs:12` names a line in one.
-    let line = page
-        .rsplit_once(':')
-        .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()));
     site.split('.').all(plain)
         && DOMAINS.contains(&domain)
         && (target.len() > host.len()
             || site.starts_with("www.")
             || matches!(domain, "com" | "net"))
-        && !line
+        && !page.rsplit_once(':').is_some_and(|(_, l)| is_digits(l))
 }
 
 fn is_internal_link_target(target: &str, angle_bracketed: bool) -> bool {
     let t = target.trim();
-    if t.is_empty() {
-        return false;
-    }
     let lower = t.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
+    if t.is_empty()
+        || ["http://", "https://", "mailto:", "tel:"]
+            .iter()
+            .any(|p| lower.starts_with(p))
     {
         return false;
     }
@@ -1070,194 +961,73 @@ fn is_internal_link_target(target: &str, angle_bracketed: bool) -> bool {
         return true;
     }
     let mut path = t.split('#').next().unwrap_or(t);
-    while let Some((head, tail)) = path.rsplit_once(':') {
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            path = head;
-        } else {
-            break;
-        }
+    while let Some((head, _)) = path.rsplit_once(':').filter(|(_, tail)| is_digits(tail)) {
+        path = head;
     }
-    if path.is_empty() {
-        return false;
-    }
-    if path.contains('/') || path.contains('\\') {
-        return true;
-    }
-    if let Some((stem, ext)) = path.rsplit_once('.') {
-        !stem.is_empty()
-            && (1..=12).contains(&ext.len())
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    } else {
-        false
-    }
+    !path.is_empty()
+        && (path.contains(['/', '\\'])
+            || path.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && (1..=12).contains(&ext.len())
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            }))
 }
 
-/// Links only the app can open leave their words. A web page's gets the scheme a channel needs to
-/// show its address.
 fn unwrap_internal_links(text: Cow<'_, str>) -> Cow<'_, str> {
     if !text.contains("](") {
         return text;
     }
-    let bytes = text.as_bytes();
-    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut fence = None;
-    let mut open: Vec<usize> = Vec::new();
-    let mut at = 0;
-    let mut line_start = 0;
-    for line in text.split_inclusive('\n') {
-        let line_end = line_start + line.len();
-        if at <= line_start {
-            at = line_start;
-            if let Some(opened) = fence {
-                if fence_closes(line, opened) {
-                    fence = None;
-                }
-                at = line_end;
-            } else if let Some(opened) = fence_opens(line) {
-                fence = Some(opened);
-                at = line_end;
-            }
-            if fence.is_some() || line.trim().is_empty() {
-                open.clear();
-            }
-        }
-        while at < line_end {
-            match bytes[at] {
-                b'\\' => at += 1,
-                b'`' => {
-                    let run =
-                        |from: usize| bytes[from..].iter().take_while(|b| **b == b'`').count();
-                    let count = run(at);
-                    at += count;
-                    let end = text[at..].find("\n\n").map_or(text.len(), |end| at + end);
-                    let mut close = at;
-                    while close < end {
-                        let ticks = run(close);
-                        if ticks == count {
-                            at = close + ticks;
-                            break;
-                        }
-                        close += ticks.max(1);
-                    }
-                    continue;
-                }
-                b'[' => {
-                    let is_image =
-                        at > 0 && bytes[at - 1] == b'!' && (at < 2 || bytes[at - 2] != b'\\');
-                    if !is_image {
-                        open.push(at);
-                    }
-                }
-                b']' => {
-                    let start = open.pop().filter(|start| start + 1 < at);
-                    if let Some(start) = start {
-                        if let Some((target, consumed, angle)) =
-                            parse_link_destination(&text[at + 1..])
-                        {
-                            let words = &text[start + 1..at];
-                            let shown = if is_web_host(target) {
-                                Some(format!("[{words}](https://{target})"))
-                            } else {
-                                is_internal_link_target(target, angle).then(|| words.to_owned())
-                            };
-                            if let Some(shown) = shown {
-                                let whole = start..at + 1 + consumed;
-                                at = whole.end;
-                                replacements.push((whole, shown));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            at += 1;
-        }
-        line_start = line_end;
-    }
-    if replacements.is_empty() {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for (whole, shown) in replacements {
-        out.push_str(&text[from..whole.start]);
-        out.push_str(&shown);
-        from = whole.end;
-    }
-    out.push_str(&text[from..]);
-    Cow::Owned(out)
-}
-
-/// Keep fence ordinals, even for an unreadable block. A literal example inside a
-/// longer code fence is never a card. The closing line break belongs to the prose.
-fn card_blocks(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
-    let mut blocks = Vec::new();
-    let mut open = None;
-    let mut card = None;
-    let mut pos = 0;
-    for line in text.split_inclusive('\n') {
-        let end = pos + line.len();
-        if let Some(fence) = open {
-            if fence_closes(line, fence) {
-                open = None;
-                if let Some((start, body)) = card.take() {
-                    blocks.push((
-                        start..end - usize::from(line.ends_with('\n')),
-                        &text[body..pos],
-                    ));
-                }
-            }
-        } else if let Some(fence) = fence_opens(line) {
-            open = Some(fence);
-            if spaced(line).0[fence.1..].split_whitespace().next() == Some(REPLY_CARD) {
-                card = Some((pos, end));
-            }
-        }
-        pos = end;
-    }
-    if let Some((start, body)) = card {
-        blocks.push((start..text.len(), &text[body..]));
-    }
-    blocks
+    let mut reps = Vec::new();
+    scan_brackets(&text, true, |start, at| {
+        let (target, consumed, angle) = parse_link_destination(&text[at + 1..])?;
+        let words = &text[start + 1..at];
+        let shown = if is_web_host(target) {
+            format!("[{words}](https://{target})")
+        } else if is_internal_link_target(target, angle) {
+            words.to_owned()
+        } else {
+            return None;
+        };
+        let end = at + 1 + consumed;
+        reps.push((start..end, shown));
+        Some(end)
+    });
+    replace_ranges(text, reps)
 }
 
 /// The overview and pinned snapshots identify the same card without using local edits.
 pub fn card_name(root: &Value) -> String {
     fn first(node: &Value) -> Option<String> {
         let p = &node["p"];
-        if let Some(label) = ["title", "label", "placeholder", "hero"]
+        if let Some(lbl) = ["title", "label", "placeholder", "hero"]
             .iter()
-            .find_map(|key| p[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .find_map(|k| p[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
         {
-            return Some(label.to_owned());
+            return Some(lbl.to_owned());
         }
-        let children = list(&node["c"]);
-        if !children.is_empty() {
-            return children.iter().find_map(first);
+        let kids = list(&node["c"]);
+        if !kids.is_empty() {
+            return kids.iter().find_map(first);
         }
-        // The Markdown fallback also contains field values and raw link targets.
-        // A shortcut without a label can use the next readable part instead.
         let kind = node["t"].as_str().unwrap_or_default();
         if FIELDS.contains(&kind) || matches!(kind, "link" | "image") {
             return None;
         }
         markdown(node)
             .lines()
-            .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
-            .map(|line| {
-                // Strip only marks written by the projection, never a minus sign.
+            .filter(|l| !l.starts_with("```") && !l.starts_with("~~~"))
+            .map(|l| {
                 ["- [x] ", "- [ ] ", "- ", "# "]
                     .iter()
-                    .find_map(|mark| line.strip_prefix(mark))
-                    .unwrap_or(line)
+                    .find_map(|m| l.strip_prefix(m))
+                    .unwrap_or(l)
                     .trim()
             })
-            .find(|line| !line.is_empty())
+            .find(|l| !l.is_empty())
             .map(str::to_owned)
     }
-    let title = first(root).unwrap_or_default();
-    title
+    first(root)
+        .unwrap_or_default()
         .replace("**", "")
         .chars()
         .filter(|c| !c.is_control())
@@ -1265,22 +1035,19 @@ pub fn card_name(root: &Value) -> String {
         .collect()
 }
 
-pub const RECENT_CARDS: usize = 5;
-
-/// Latest first within one Bot message. The ordinal addresses the original
-/// interactive card, even when adjacent forms have the same title.
+/// Latest first within one Bot message. The ordinal addresses the original interactive card.
 pub fn card_titles(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
-    card_blocks(text)
+    let mut blocks = special_blocks(text);
+    blocks.retain(|(kind, _, _)| *kind == SpecialFence::Card);
+    blocks
         .into_iter()
         .enumerate()
         .rev()
-        .filter_map(|(index, (_, source))| {
-            let root = parse(source.strip_suffix('\n').unwrap_or(source))?;
-            Some((index, card_name(&root)))
+        .filter_map(|(i, (_, _, src))| {
+            Some((i, card_name(&parse(src.strip_suffix('\n').unwrap_or(src))?)))
         })
 }
 
-/// `None` when the card could be neither read nor summarized.
 fn plain(source: &str) -> Option<String> {
     let card = parse(source);
     let read = card.is_some();
@@ -1299,12 +1066,12 @@ pub fn field_key(key: &Value) -> bool {
         !s.is_empty()
             && s.len() <= 64
             && s.chars()
-                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
     })
 }
 
 fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
-    let get = |key: &str| p.get(key).unwrap_or(&Value::Null);
+    let get = |k: &str| p.get(k).unwrap_or(&Value::Null);
     if kind == "button" {
         let named = |k: &str| {
             get(k).as_str().is_some_and(|s| {
@@ -1314,9 +1081,9 @@ fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
         return match get("action").as_str() {
             Some("copy" | "reset") => true,
             Some("github") => named("repo") && get("number").as_u64().is_some_and(|n| n > 0),
-            Some("mail" | "reply") => {
-                named("mailbox") && named("address") && named("folder") && named("id")
-            }
+            Some("mail" | "reply") => ["mailbox", "address", "folder", "id"]
+                .into_iter()
+                .all(named),
             Some("widget") => named("widget"),
             _ => false,
         };
@@ -1327,9 +1094,11 @@ fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
     let value = get("value");
     let initial = match kind {
         "slider" => {
-            let min = get("min").as_f64().unwrap_or(0.0);
-            let max = get("max").as_f64().unwrap_or(100.0);
-            let step = get("step").as_f64().unwrap_or(1.0);
+            let (min, max, step) = (
+                get("min").as_f64().unwrap_or(0.0),
+                get("max").as_f64().unwrap_or(100.0),
+                get("step").as_f64().unwrap_or(1.0),
+            );
             if min < -1e9
                 || max > 1e9
                 || min >= max
@@ -1357,14 +1126,12 @@ fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
             }
         }
         "input" => {
+            let text = words(value);
             if !matches!(
                 get("kind").as_str(),
                 None | Some("text" | "number" | "multiline")
-            ) {
-                return false;
-            }
-            let text = words(value);
-            if text.len() > INPUT_BYTES {
+            ) || text.len() > INPUT_BYTES
+            {
                 return false;
             }
             Value::String(text)
@@ -1375,11 +1142,8 @@ fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
     true
 }
 
-// Revalidate old edits when a streamed or regenerated card changes a field's type or
-// choices. A branch can arrive before its control. Never show both choices meanwhile.
 fn fields(node: &Value, edits: &Value, values: &mut Map<String, Value>) -> bool {
-    let p = &node["p"];
-    let kind = node["t"].as_str().unwrap_or_default();
+    let (p, kind) = (&node["p"], node["t"].as_str().unwrap_or_default());
     let mut dynamic = p.get("when").is_some()
         || p["value"].is_object()
         || kind == "draw"
@@ -1399,44 +1163,38 @@ fn fields(node: &Value, edits: &Value, values: &mut Map<String, Value>) -> bool 
             "slider" => false,
             _ => edit.is_boolean(),
         };
-        // The track counts in single precision: its 0.3 is 0.30000001. Put a dragged value
-        // back on its step, so the end stop holds and a result has no noise.
         let stop = edit.as_f64().filter(|_| kind == "slider").and_then(|n| {
-            let min = p["min"].as_f64().unwrap_or(0.);
-            let max = p["max"].as_f64().unwrap_or(100.);
-            let step = p["step"].as_f64().unwrap_or(1.);
+            let (min, max, step) = (
+                p["min"].as_f64().unwrap_or(0.),
+                p["max"].as_f64().unwrap_or(100.),
+                p["step"].as_f64().unwrap_or(1.),
+            );
             (min - step / 2.0..=max + step / 2.0).contains(&n).then(|| {
                 let n = (min + ((n - min) / step).round() * step).clamp(min, max);
-                // Adding zero turns a negative zero into zero.
                 json!((n * 1e4).round() / 1e4 + 0.0)
             })
         });
-        let value = stop.unwrap_or_else(|| if valid { edit } else { &p["value"] }.clone());
-        values.insert(key.into(), value);
+        values.insert(
+            key.into(),
+            stop.unwrap_or_else(|| if valid { edit } else { &p["value"] }.clone()),
+        );
         dynamic = true;
     }
-    for child in list(&node["c"]) {
-        dynamic |= fields(child, edits, values);
-    }
-    dynamic
+    list(&node["c"])
+        .iter()
+        .fold(dynamic, |d, c| d | fields(c, edits, values))
 }
 
-// A deliberately small numeric expression for projections. No string interpolation into
-// actions or resource IDs, no recursion into the user's values, no script engine.
 fn calculate(value: &Value, fields: &Map<String, Value>) -> Option<f64> {
     let number = |v: &Value| v.as_f64().or_else(|| typed(v.as_str()?));
-    let n = number(fields.get(value["field"].as_str()?)?)?;
-    // A number, or the name of another field. One it cannot read gives no result at all:
-    // a total that silently leaves a term out is worse than a dash.
-    let term = |key: &str, absent: f64| match value.get(key) {
-        None | Some(Value::Null) => Some(absent),
+    let term = |k: &str, d: f64| match value.get(k) {
+        None | Some(Value::Null) => Some(d),
         Some(v) => v.as_f64().or_else(|| number(fields.get(v.as_str()?)?)),
     };
-    let n = n * term("mul", 1.)? + term("add", 0.)?;
+    let n = number(fields.get(value["field"].as_str()?)?)? * term("mul", 1.)? + term("add", 0.)?;
     (n.abs() <= 1e12).then_some(n)
 }
 
-/// A number as people type one: 1,000 and full-width digits count; "1,5" does not.
 fn typed(text: &str) -> Option<f64> {
     let text: String = text
         .trim()
@@ -1450,42 +1208,41 @@ fn typed(text: &str) -> Option<f64> {
         })
         .collect();
     let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
-    let grouped = whole
+    let ok = whole
         .split(',')
         .skip(1)
-        .all(|group| group.len() == 3 && group.bytes().all(|b| b.is_ascii_digit()));
-    if !grouped || part.contains(',') {
-        return None;
-    }
-    text.replace(',', "")
-        .parse()
-        .ok()
-        .filter(|n: &f64| n.is_finite())
+        .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+    (ok && !part.contains(','))
+        .then(|| {
+            text.replace(',', "")
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+        })
+        .flatten()
 }
 
-/// A computed number as a person writes it: thousands grouped, with the decimals the card
-/// asks for, or at most two when it names none (3.2 stays 3.2, 150 stays 150).
 fn amount(n: f64, digits: Option<usize>) -> String {
     let text = match digits {
-        Some(digits) => format!("{n:.digits$}"),
+        Some(d) => format!("{n:.d$}"),
         None => format!("{n:.2}")
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_owned(),
     };
-    let (sign, text) = match text.strip_prefix('-') {
-        // What rounds to zero has no sign.
+    let (sign, body) = match text.strip_prefix('-') {
         Some(rest) if rest.bytes().any(|b| b.is_ascii_digit() && b != b'0') => ("-", rest),
         Some(rest) => ("", rest),
         None => ("", text.as_str()),
     };
-    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
-    let mut out = String::from(sign);
-    for (i, digit) in whole.bytes().enumerate() {
+    let (whole, part) = body.split_once('.').unwrap_or((body, ""));
+    let mut out = String::with_capacity(sign.len() + body.len() + whole.len() / 3);
+    out.push_str(sign);
+    for (i, d) in whole.bytes().enumerate() {
         if i > 0 && (whole.len() - i) % 3 == 0 {
             out.push(',');
         }
-        out.push(digit as char);
+        out.push(d as char);
     }
     if !part.is_empty() {
         out.push('.');
@@ -1494,83 +1251,64 @@ fn amount(n: f64, digits: Option<usize>) -> String {
     out
 }
 
-const GEOMETRY: &[&str] = &["rect", "circle", "arc", "line", "polygon", "label"];
-
-fn valid_drawing(p: &Value) -> bool {
-    let width = p["width"].as_f64().unwrap_or(100.);
-    let height = p["height"].as_f64().unwrap_or(100.);
-    let shapes = list(&p["shapes"]);
-    if !(1.0..=4096.).contains(&width)
-        || !(1.0..=4096.).contains(&height)
-        || !(0.05..=2.0).contains(&(height / width))
+fn valid_drawing(p: &Map<String, Value>) -> bool {
+    let get = |k: &str| p.get(k).unwrap_or(&Value::Null);
+    let (w, h, shapes) = (
+        get("width").as_f64().unwrap_or(100.),
+        get("height").as_f64().unwrap_or(100.),
+        list(get("shapes")),
+    );
+    if !(1.0..=4096.).contains(&w)
+        || !(1.0..=4096.).contains(&h)
+        || !(0.05..=2.0).contains(&(h / w))
         || !(1..=128).contains(&shapes.len())
-        || p["label"].as_str().is_none_or(|s| s.trim().is_empty())
+        || get("label").as_str().is_none_or(|s| s.trim().is_empty())
     {
         return false;
     }
     let mut points = 0;
-    let coordinate =
-        |v: &Value| v.as_f64().is_some_and(|n| n.abs() <= 10000.) || field_key(&v["field"]);
+    let coord = |v: &Value| v.as_f64().is_some_and(|n| n.abs() <= 10000.) || field_key(&v["field"]);
     shapes.iter().all(|item| {
-        if ["fill", "stroke"].iter().any(|k| {
-            item.get(k).is_some()
-                && !matches!(
-                    item[k].as_str(),
-                    Some(
-                        "text"
-                            | "muted"
-                            | "accent"
-                            | "surface"
-                            | "success"
-                            | "warning"
-                            | "danger"
-                            | "iris"
-                    )
-                )
-        }) {
-            return false;
-        }
-        if ["radius", "width", "size"].iter().any(|k| {
+        let ok = ["fill", "stroke"].into_iter().all(|k| {
             item.get(k)
-                .is_some_and(|v| v.as_f64().is_none_or(|n| !(0.0..=128.).contains(&n)))
-        }) {
-            return false;
-        }
-        let Some(key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) else {
+                .is_none_or(|v| v.as_str().is_some_and(|c| DRAW_COLORS.contains(&c)))
+        }) && ["radius", "width", "size"].into_iter().all(|k| {
+            item.get(k)
+                .is_none_or(|v| v.as_f64().is_some_and(|n| (0.0..=128.).contains(&n)))
+        });
+        let Some(&key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) else {
             return false;
         };
         let a = list(&item[key]);
-        match *key {
+        ok && match key {
             "label" => {
                 a.len() == 3
                     && a[2].as_str().is_some_and(|v| v.len() <= 128)
-                    && a[..2].iter().all(coordinate)
+                    && a[..2].iter().all(coord)
             }
             "line" | "polygon" => {
                 points += a.len();
                 points <= 512
                     && a.len() >= 2
                     && a.iter()
-                        .all(|p| list(p).len() == 2 && list(p).iter().all(coordinate))
+                        .all(|pt| list(pt).len() == 2 && list(pt).iter().all(coord))
             }
-            kind => {
-                a.len()
-                    == match kind {
-                        "circle" => 3,
-                        "rect" => 4,
-                        _ => 5,
-                    }
-                    && a.iter().all(coordinate)
+            "circle" | "rect" | "arc" => {
+                let want = match key {
+                    "circle" => 3,
+                    "rect" => 4,
+                    _ => 5,
+                };
+                a.len() == want && a.iter().all(coord)
             }
+            _ => false,
         }
     })
 }
 
 fn project_numbers(v: &mut Value, fields: &Map<String, Value>, limit: f64) {
     if let Some(a) = v.as_array_mut() {
-        for n in a {
-            project_numbers(n, fields, limit);
-        }
+        a.iter_mut().for_each(|n| project_numbers(n, fields, limit));
     } else if v.is_object() {
         *v = json!(calculate(v, fields).unwrap_or(0.).clamp(-limit, limit));
     }
@@ -1580,31 +1318,31 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
     let Some(kind) = node["t"].as_str() else {
         return;
     };
-    let control = FIELDS.contains(&kind);
-    let numeric = matches!(kind, "progress" | "ring");
-    let display = matches!(kind, "stat" | "text" | "badge" | "row");
-    let detail = kind == "details";
-    let draw = kind == "draw";
-    let chart = matches!(kind, "bars" | "line");
+    let (ctrl, numeric, display, detail, draw, chart) = (
+        FIELDS.contains(&kind),
+        matches!(kind, "progress" | "ring"),
+        matches!(kind, "stat" | "text" | "badge" | "row"),
+        kind == "details",
+        kind == "draw",
+        matches!(kind, "bars" | "line"),
+    );
     let p = &mut node["p"];
-    if control {
-        if let Some(value) = p["key"].as_str().and_then(|key| fields.get(key)) {
-            p["value"] = value.clone();
+    if ctrl {
+        if let Some(v) = p["key"].as_str().and_then(|k| fields.get(k)) {
+            p["value"] = v.clone();
         }
     } else if draw {
-        if let Some(shapes) = p["shapes"].as_array_mut() {
-            for item in shapes {
-                if let Some(key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) {
-                    project_numbers(&mut item[key], fields, 10000.);
-                    let sizes = match *key {
-                        "rect" => 2,
-                        "circle" | "arc" => 1,
-                        _ => 0,
-                    };
-                    for i in 2..2 + sizes {
-                        if item[key][i].as_f64().is_some_and(|n| n < 0.) {
-                            item[key][i] = json!(0);
-                        }
+        for item in p["shapes"].as_array_mut().into_iter().flatten() {
+            if let Some(&key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) {
+                project_numbers(&mut item[key], fields, 10000.);
+                let sizes = match key {
+                    "rect" => 2,
+                    "circle" | "arc" => 1,
+                    _ => 0,
+                };
+                for i in 2..2 + sizes {
+                    if item[key][i].as_f64().is_some_and(|n| n < 0.) {
+                        item[key][i] = json!(0);
                     }
                 }
             }
@@ -1612,13 +1350,12 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
     } else if chart {
         project_numbers(&mut p["values"], fields, 1e12);
     } else if (display || numeric) && p["value"].is_object() {
-        let spec = &p["value"];
-        let n = calculate(spec, fields);
+        let n = calculate(&p["value"], fields);
         p["value"] = if numeric {
             json!(n.unwrap_or_default())
         } else {
-            let digits = spec["digits"].as_u64().map(|d| d.min(6) as usize);
-            let suffix = spec["suffix"].as_str().unwrap_or_default();
+            let digits = p["value"]["digits"].as_u64().map(|d| d.min(6) as usize);
+            let suffix = p["value"]["suffix"].as_str().unwrap_or_default();
             Value::String(
                 n.map_or_else(|| "—".into(), |n| format!("{}{suffix}", amount(n, digits))),
             )
@@ -1632,14 +1369,13 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
         children.retain_mut(|child| {
             let when = &child["p"]["when"];
             if !history && !when.is_null() {
-                // No `eq` asks whether a switch is on. "7" chosen in a filter is 7.
                 let chosen = |v: &Value| match when.get("eq") {
                     None => v == true,
                     Some(eq) => v == eq || (!words(eq).is_empty() && words(v) == words(eq)),
                 };
                 if !when["field"]
                     .as_str()
-                    .and_then(|key| fields.get(key))
+                    .and_then(|k| fields.get(k))
                     .is_some_and(chosen)
                 {
                     return false;
@@ -1651,8 +1387,7 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
     }
 }
 
-/// Skip materializing a second tree for static cards. A history reader includes every
-/// branch and the author's initial values, never the owner's local edits.
+/// Skip materializing a second tree for static cards.
 pub fn resolve<'a>(root: &'a Value, edits: Option<&Value>, history: bool) -> Cow<'a, Value> {
     let mut defaults = Map::new();
     if !fields(
@@ -1970,7 +1705,7 @@ mod tests {
     fn interactive_drawings_are_bounded_and_have_a_text_alternative() {
         let mut p = json!({"label":"Utilization","width":100,"height":20,
             "shapes":[{"rect":[0,0,{"field":"used"},20],"fill":"accent"}]});
-        assert!(valid_drawing(&p));
+        assert!(valid_drawing(p.as_object().unwrap()));
         let raw = json!([{"t":"slider","p":{"key":"used","min":-10,"max":100}},{"t":"draw","p":p}]);
         let tree = parse(&raw.to_string()).unwrap();
         assert_eq!(
@@ -1984,12 +1719,54 @@ mod tests {
         );
         assert!(markdown(&tree).contains("Utilization"));
         p["shapes"][0]["fill"] = json!("#111111");
-        assert!(!valid_drawing(&p));
+        assert!(!valid_drawing(p.as_object().unwrap()));
         p["shapes"] = json!([{"line":vec![json!([0,1]);513]}]);
-        assert!(!valid_drawing(&p));
+        assert!(!valid_drawing(p.as_object().unwrap()));
         p["shapes"] = json!([{"circle":[0,0,10]}]);
         p["label"] = json!("");
-        assert!(!valid_drawing(&p));
+        assert!(!valid_drawing(p.as_object().unwrap()));
+    }
+
+    #[test]
+    fn two_pass_parse_handles_complex_cards_streaming_and_non_field_key_collisions() {
+        // A non-field node claiming key "k" prevents a later check with key "k" from surviving,
+        // so a `when` referencing "k" is adopted once the card is whole, while waiting while partial.
+        let body = r#"{"t":"card","p":{"title":"Complex","key":"k"},"c":[
+            {"t":"check","p":{"key":"k","label":"Shadowed"}},
+            {"t":"check","p":{"key":"real","label":"Real option"}},
+            {"t":"text","p":{"value":"Adopted","when":{"field":"k"}}},
+            {"t":"text","p":{"value":"Guarded","when":{"field":"real"}}},
+            {"t":"draw","p":{"label":"Meter","width":100,"height":20,"shapes":[{"rect":[0,0,40,20],"fill":"accent"}]}},
+            {"t":"button","p":{"action":"copy"}},
+            {"t":"button","p":{"action":"reset"}},
+            {"t":"button","p":{"action":"copy"}}
+        ]}"#;
+        let full = parse(body).unwrap();
+        let kids = list(&full["c"]);
+        // Shadowed check and 3rd button dropped; 6 children survive.
+        assert_eq!(kids.len(), 6, "{kids:?}");
+        assert_eq!(kids[0]["t"], "check");
+        assert_eq!(kids[0]["p"]["key"], "real");
+        assert_eq!(kids[0]["p"]["option"], true);
+        // Orphan `when` on "k" was adopted (removed) in whole card.
+        assert!(kids[1]["p"].get("when").is_none());
+        // Valid `when` on "real" kept.
+        assert_eq!(kids[2]["p"]["when"]["field"], "real");
+        // Valid drawing accepted without cloning props.
+        assert_eq!(kids[3]["t"], "draw");
+        assert_eq!(kids[4]["p"]["secondary"], false);
+        assert_eq!(kids[5]["p"]["secondary"], true);
+
+        // Streaming prefix before the real check arrives keeps `when` pending (not adopted).
+        let cut = body.find(r#"{"t":"draw""#).unwrap();
+        let partial = parse(&body[..cut]).unwrap();
+        assert_eq!(partial["p"]["partial"], true);
+        let pkids = list(&partial["c"]);
+        assert_eq!(pkids[1]["p"]["when"]["field"], "k");
+        assert_eq!(
+            markdown(&resolve(&partial, None, false)),
+            "**Complex**\n- [ ] Real option"
+        );
     }
 
     #[test]

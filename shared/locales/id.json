@@ -1709,6 +1709,7 @@
     "挂件已不存在，内容未清空。": "Widget sudah tidak ada, jadi tidak ada yang dibersihkan.",
     "挂件已经移除，请重新读取列表。": "Widget dihapus. Muat ulang daftar.",
     "挂件布局": "Tata letak widget",
+    "挂件数据同步失败：{0}": "Data widget tidak bisa disinkronkan: {0}",
     "挂件菜单": "Menu widget",
     "挂件要替你操作：": "Widget ingin melakukan ini untuk Anda:",
     "挂件速览": "Pratinjau widget",

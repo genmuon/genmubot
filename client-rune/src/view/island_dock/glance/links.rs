@@ -71,12 +71,11 @@ impl Destination {
             }
             Self::Repository { repo, .. } => island(s, pane)
                 .and_then(connector_widget::kind)
-                .is_some_and(|kind| connector_widget::has_project(s, kind, repo)),
-            Self::Mail { .. } => island(s, pane).is_some_and(|item| item["kind"] == "mail"),
+                .is_some_and(|k| connector_widget::has_project(s, k, repo)),
+            Self::Mail { .. } => island(s, pane).is_some_and(|i| i["kind"] == "mail"),
         }
     }
 
-    /// Its pane, if open, lists exactly this.
     fn listed(&self, s: &State) -> bool {
         match self {
             Self::Folder { path } => s.space.lists(path),
@@ -97,7 +96,7 @@ impl Destination {
         match self {
             Self::Folder { path } => space::trail_of(s, path)
                 .pop()
-                .map(|(_, name)| name)
+                .map(|(_, n)| n)
                 .unwrap_or_else(|| tr("资料空间")),
             Self::Repository { repo, .. } => repo.clone(),
             Self::Mail {
@@ -107,13 +106,8 @@ impl Destination {
             } => {
                 let mailbox = pane_bookmark(s, pane).map(|p| p.name).unwrap_or_default();
                 let label = match filter {
-                    Filter::All => {
-                        if folder.eq_ignore_ascii_case("inbox") {
-                            tr("收件箱")
-                        } else {
-                            folder.clone()
-                        }
-                    }
+                    Filter::All if folder.eq_ignore_ascii_case("inbox") => tr("收件箱"),
+                    Filter::All => folder.clone(),
                     Filter::Read => tr("已读"),
                     Filter::Unread => tr("未读"),
                     Filter::Starred => tr("星标"),
@@ -150,34 +144,35 @@ impl Destination {
 }
 
 pub(in crate::view::island_dock) fn link<'a>(s: &'a State, id: &str) -> Option<&'a Link> {
-    if !id.starts_with("link-") || island(s, id).is_some() {
-        return None;
-    }
-    s.island_dock.glance.saved.links.iter().find(|l| l.id == id)
+    (id.starts_with("link-") && island(s, id).is_none())
+        .then(|| s.island_dock.glance.saved.links.iter().find(|l| l.id == id))
+        .flatten()
 }
 
 pub(super) fn target<'a>(s: &'a State, id: &'a str) -> &'a str {
     link(s, id).map_or(id, |l| l.target.pane())
 }
 
-/// What this bookmark opens inside its widget. A widget's own keeps the view it was left with,
-/// unless that is the filter of a saved bookmark: then it shows everything again.
 pub(super) fn destination(s: &State, id: &str) -> Option<Destination> {
     if let Some(l) = link(s, id) {
         return Some(l.target.clone());
     }
-    let mut saved = s.island_dock.glance.saved.links.iter().map(|l| &l.target);
-    let filter = saved.find(|target| target.pane() == id && target.listed(s))?;
+    let filter = s
+        .island_dock
+        .glance
+        .saved
+        .links
+        .iter()
+        .map(|l| &l.target)
+        .find(|t| t.pane() == id && t.listed(s))?;
     let pane = id.to_owned();
     let whole = match filter {
-        // A place, not a filter.
         Destination::Folder { .. } => return None,
         Destination::Repository { .. } => Destination::Repository {
             pane,
             repo: String::new(),
         },
         Destination::Mail { .. } => {
-            // An open letter stays.
             let b = s.mail.boxes.get(id).filter(|b| b.letter.is_none())?;
             Destination::Mail {
                 pane,
@@ -193,11 +188,13 @@ pub(super) fn destination(s: &State, id: &str) -> Option<Destination> {
     (!whole.listed(s) && !detached(s, id)).then_some(whole)
 }
 
-/// An open pane already shows what this bookmark opens.
-pub(super) fn showing(s: &State, id: &str) -> bool {
+pub(super) fn showing_in(s: &State, id: &str, open_columns: &[Vec<&str>]) -> bool {
     let pane = target(s, id);
-    columns(s).into_iter().flatten().any(|shown| shown == pane)
-        && destination(s, id).is_none_or(|target| target.listed(s))
+    open_columns.iter().any(|c| c.contains(&pane)) && destination(s, id).is_none_or(|t| t.listed(s))
+}
+
+pub(super) fn showing(s: &State, id: &str) -> bool {
+    showing_in(s, id, &columns(s))
 }
 
 pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
@@ -206,17 +203,14 @@ pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
             return None;
         }
         let mut b = pane_bookmark(s, l.target.pane())?;
-        b.id = &l.id;
-        b.name = l.target.name(s);
-        b.pinned = false;
+        (b.id, b.name, b.pinned) = (&l.id, l.target.name(s), false);
         return Some(b);
     }
     pane_bookmark(s, id)
 }
 
-pub(super) fn family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
+pub(in crate::view::island_dock) fn family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
     if pinned_space(s, item.id) {
-        // The owner's Space button must still go straight to the root.
         None
     } else if item.mail {
         Some("mail")
@@ -227,16 +221,8 @@ pub(super) fn family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
     }
 }
 
-pub(super) fn members<'a>(s: &'a State, family_id: &str) -> Vec<Bookmark<'a>> {
-    all(s)
-        .into_iter()
-        .filter(|b| family(s, b) == Some(family_id))
-        .collect()
-}
-
-fn all(s: &State) -> Vec<Bookmark<'_>> {
-    let mut rows = items(s);
-    rows.retain(|b| !pinned_space(s, b.id) && !pinned_usage(s, b.id));
+pub(in crate::view::island_dock) fn all(s: &State) -> Vec<Bookmark<'_>> {
+    let mut rows = items_unsorted(s, true);
     rows.extend(
         s.island_dock
             .glance
@@ -245,51 +231,38 @@ fn all(s: &State) -> Vec<Bookmark<'_>> {
             .iter()
             .filter_map(|l| entry(s, &l.id)),
     );
-    rows.sort_by_key(|item| {
-        (
-            !item.pinned,
-            s.island_dock
-                .order
-                .iter()
-                .position(|id| id == item.id)
-                .unwrap_or(usize::MAX),
-        )
-    });
+    sort_by_order(s, &mut rows);
     rows
 }
 
-pub(in crate::view::island_dock) fn group(s: &State, id: &str) -> Option<&'static str> {
-    if s.island_dock.glance.saved.stacks.is_empty() {
-        return None;
-    }
-    let kind = family(s, &entry(s, id)?)?;
-    (s.island_dock.glance.saved.stacks.contains(kind) && members(s, kind).len() > 1).then_some(kind)
-}
-
-fn stacked_family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
-    family(s, item).filter(|kind| s.island_dock.glance.saved.stacks.contains(*kind))
-}
-
-pub(in crate::view::island_dock) fn bookmarks(s: &State) -> Vec<Bookmark<'_>> {
-    sort_groups(s)
+pub(super) fn members<'a>(s: &'a State, family_id: &str) -> Vec<Bookmark<'a>> {
+    all(s)
         .into_iter()
-        .filter_map(|mut group| (!group.is_empty()).then(|| group.swap_remove(0)))
+        .filter(|b| family(s, b) == Some(family_id))
         .collect()
 }
 
-// Only a committed move needs the hidden members behind each visible bookmark.
-// A real widget always leads its stack even when a saved shortcut was ordered ahead of it.
+pub(in crate::view::island_dock) fn group(s: &State, id: &str) -> Option<&'static str> {
+    let stacks = &s.island_dock.glance.saved.stacks;
+    if stacks.is_empty() {
+        return None;
+    }
+    let kind = family(s, &entry(s, id)?)?;
+    (stacks.contains(kind) && members(s, kind).len() > 1).then_some(kind)
+}
+
 pub(in crate::view::island_dock) fn sort_groups(s: &State) -> Vec<Vec<Bookmark<'_>>> {
-    let mut slots = HashMap::new();
+    let stacks = &s.island_dock.glance.saved.stacks;
+    let mut slots: HashMap<&'static str, usize> = HashMap::new();
     let mut groups: Vec<Vec<Bookmark<'_>>> = Vec::new();
     for item in all(s) {
-        if let Some(kind) = stacked_family(s, &item) {
+        if let Some(kind) = family(s, &item).filter(|k| stacks.contains(*k)) {
             let slot = *slots.entry(kind).or_insert(groups.len());
-            if let Some(group) = groups.get_mut(slot) {
-                if group[0].id.starts_with("link-") && !item.id.starts_with("link-") {
-                    group.insert(0, item);
+            if let Some(g) = groups.get_mut(slot) {
+                if g[0].id.starts_with("link-") && !item.id.starts_with("link-") {
+                    g.insert(0, item);
                 } else {
-                    group.push(item);
+                    g.push(item);
                 }
                 continue;
             }
@@ -297,6 +270,13 @@ pub(in crate::view::island_dock) fn sort_groups(s: &State) -> Vec<Vec<Bookmark<'
         groups.push(vec![item]);
     }
     groups
+}
+
+pub(in crate::view::island_dock) fn bookmarks(s: &State) -> Vec<Bookmark<'_>> {
+    sort_groups(s)
+        .into_iter()
+        .filter_map(|mut g| (!g.is_empty()).then(|| g.swap_remove(0)))
+        .collect()
 }
 
 pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
@@ -310,14 +290,13 @@ pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
     if !split {
         g.saved.stacks.insert(kind.into());
         if stay {
-            g.stack = Some(kind.into());
-            g.held = true;
+            (g.stack, g.held) = (Some(kind.into()), true);
         }
     } else if stay {
         enter(s, id, true);
     }
     s.island_dock.flyout = None;
-    changed(s);
+    s.island_dock.bump_layouts();
 }
 
 pub(super) fn add(s: &mut State, target: Destination) {
@@ -336,17 +315,15 @@ pub(super) fn add(s: &mut State, target: Destination) {
         id: format!("link-{}", genmubot_client_core::Api::request_id()),
         target,
     });
-    changed(s);
+    s.island_dock.bump_layouts();
 }
 
-/// What a saved bookmark is called while its destination is there.
 pub(in crate::view::island_dock) fn saved_name(s: &State, id: &str) -> Option<String> {
     link(s, id).and_then(|l| entry(s, &l.id)).map(|b| b.name)
 }
 
 pub(super) fn ask_remove(s: &mut State, id: &str) {
     if passing(s) {
-        // Without the pointer nothing would close the list after the answer.
         s.island_dock.glance.dismiss();
     }
     s.island_dock.popup = Some(Popup::Bookmark {
@@ -358,11 +335,10 @@ pub(super) fn ask_remove(s: &mut State, id: &str) {
 }
 
 pub(in crate::view::island_dock) fn remove(s: &mut State, id: &str) {
-    let g = &mut s.island_dock.glance;
-    g.saved.links.retain(|l| l.id != id);
-    g.dismiss();
+    s.island_dock.glance.saved.links.retain(|l| l.id != id);
+    s.island_dock.glance.dismiss();
     s.island_dock.flyout = None;
-    changed(s);
+    s.island_dock.bump_layouts();
 }
 
 pub(in crate::view) fn drop_folder(s: &mut State, path: &str, at: [f32; 2]) {
@@ -382,17 +358,17 @@ pub(in crate::view) fn drop_repository(
     repo: &str,
     at: [f32; 2],
 ) -> bool {
-    if !over_rail(s, at) {
-        return false;
+    let ok = over_rail(s, at);
+    if ok {
+        add(
+            s,
+            Destination::Repository {
+                pane: pane.into(),
+                repo: repo.into(),
+            },
+        );
     }
-    add(
-        s,
-        Destination::Repository {
-            pane: pane.into(),
-            repo: repo.into(),
-        },
-    );
-    true
+    ok
 }
 
 pub(in crate::view) struct DragLink {
@@ -403,14 +379,39 @@ pub(in crate::view) struct DragLink {
 }
 
 pub(in crate::view::island_dock) fn over_rail(s: &State, p: [f32; 2]) -> bool {
-    if narrow(s) || s.island_dock.collapsed {
-        return false;
+    !narrow(s)
+        && !s.island_dock.collapsed
+        && s.motion
+            .anchor("island-shelf")
+            .is_some_and(|r| gesture::contains_open(r, p.map(|v| v * crate::theme::zoom(s))))
+}
+
+fn link_state(s: &State, target: &Destination) -> (Option<String>, String) {
+    let id = s
+        .island_dock
+        .glance
+        .saved
+        .links
+        .iter()
+        .find(|l| l.target == *target)
+        .map(|l| l.id.clone());
+    let label = tr(if id.is_some() {
+        "移除书签"
+    } else {
+        "添加书签"
+    });
+    (id, label)
+}
+
+fn toggle_saved_link(s: &mut State, session: Option<u32>, id: Option<&str>, target: &Destination) {
+    if session != s.backend_session {
+        return;
     }
-    let Some([left, top, w, h]) = s.motion.anchor("island-shelf") else {
-        return false;
-    };
-    let [x, y] = p.map(|v| v * crate::theme::zoom(s));
-    (left..left + w).contains(&x) && (top..top + h).contains(&y)
+    if let Some(id) = id {
+        remove(s, id);
+    } else {
+        add(s, target.clone());
+    }
 }
 
 pub(in crate::view) fn folder_menu(
@@ -419,80 +420,38 @@ pub(in crate::view) fn folder_menu(
     path: String,
 ) -> crate::view::menu::Menu {
     let target = Destination::Folder { path };
-    let id = s
-        .island_dock
-        .glance
-        .saved
-        .links
-        .iter()
-        .find(|l| l.target == target)
-        .map(|l| l.id.clone());
-    let label = if id.is_some() {
-        tr("移除书签")
-    } else {
-        tr("添加书签")
-    };
-    let session = s.backend_session;
+    let ((id, label), session) = (link_state(s, &target), s.backend_session);
     menu.item("space-bookmark-folder", label, move |s| {
         crate::view::panels::close(s);
-        if session != s.backend_session {
-            return;
-        }
-        if let Some(id) = &id {
-            remove(s, id);
-        } else {
-            add(s, target.clone());
-        }
+        toggle_saved_link(s, session, id.as_deref(), &target);
     })
 }
 
 pub(in crate::view) fn pin_button(s: &State, k: &Kit, key: &str, target: Destination) -> El {
-    let id = s
-        .island_dock
-        .glance
-        .saved
-        .links
-        .iter()
-        .find(|l| l.target == target)
-        .map(|l| l.id.clone());
+    let ((id, label), drag, session) = (link_state(s, &target), target.clone(), s.backend_session);
     let saved = id.is_some();
-    let label = if saved {
-        tr("移除书签")
-    } else {
-        tr("添加书签")
-    };
-    let drag = target.clone();
-    let session = s.backend_session;
-    let mut key = icon_button(
+    let mut btn = icon_button(
         key.to_owned(),
         label.clone(),
         &icons::BOOKMARK,
         28.0,
         k,
         move |s| {
-            if s.backend_session != session {
-                return;
-            }
-            if let Some(id) = &id {
-                remove(s, id)
-            } else {
-                add(s, target.clone());
-            }
+            toggle_saved_link(s, session, id.as_deref(), &target);
         },
     )
     .help(label);
     if saved {
-        key = key.fill(k.c.bg_accent.alpha(0.14));
+        btn = btn.fill(k.c.bg_accent.alpha(0.14));
     }
     if narrow(s) {
-        return key;
+        return btn;
     }
-    key.on_drag(move |s: &mut State, d, tx| {
+    btn.on_drag(move |s: &mut State, d, tx| {
         let loc = chat_drop::locate(s, d, tx);
         match d.phase {
             Phase::Move if d.dx.hypot(d.dy) >= 6.0 || s.island_dock.glance.dragging.is_some() => {
-                // Crossing the window boundary must also repaint the old chip owner.
-                if tx.window_key().is_none_or(|key| key == "main")
+                if tx.window_key().is_none_or(|k| k == "main")
                     || (loc.owner != "main" && s.carry_window.as_deref() != Some("main"))
                 {
                     tx.local_only();

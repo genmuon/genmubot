@@ -1709,6 +1709,7 @@
     "挂件已不存在，内容未清空。": "Il widget non esiste più, quindi non è stato cancellato nulla.",
     "挂件已经移除，请重新读取列表。": "Il widget è stato rimosso. Ricarica l'elenco.",
     "挂件布局": "Layout dei widget",
+    "挂件数据同步失败：{0}": "Impossibile sincronizzare i dati del widget: {0}",
     "挂件菜单": "Menu del widget",
     "挂件要替你操作：": "Il widget vuole fare questo per te:",
     "挂件速览": "Anteprima widget",

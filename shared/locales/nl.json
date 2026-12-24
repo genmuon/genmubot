@@ -1709,6 +1709,7 @@
     "挂件已不存在，内容未清空。": "De widget bestaat niet meer, dus er is niets gewist.",
     "挂件已经移除，请重新读取列表。": "De widget is verwijderd. Laad de lijst opnieuw.",
     "挂件布局": "Widgetindelingen",
+    "挂件数据同步失败：{0}": "De gegevens van de widget konden niet worden gesynchroniseerd: {0}",
     "挂件菜单": "Widgetmenu",
     "挂件要替你操作：": "De widget wil dit voor je doen:",
     "挂件速览": "Widgetvoorbeeld",

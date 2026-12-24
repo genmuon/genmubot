@@ -1691,6 +1691,14 @@ async fn manifest_validation_and_fetch_block_undeclared_secrets_and_malformed_so
         );
     }
 
+    // An address no client can use is refused when saved.
+    for url in ["https://a.test:99999/", "https://a^b/x", "https://[::1/x"] {
+        assert!(
+            validate_manifest(&json!({"needs": [], "sources": {"a": {"get": url}}})).is_err(),
+            "{url}"
+        );
+    }
+
     // Valid manifest passes.
     assert!(validate_manifest(&json!({
         "needs": ["secret:kuro", "schedule"],
@@ -1985,4 +1993,73 @@ async fn shared_mode_own_read_must_not_leak_private_thread_grants_or_attachments
             "/bots/a/attachments leaked private u-* attachments: {reply}"
         );
     }
+}
+
+#[tokio::test]
+async fn cached_own_router_reuses_routes_reflects_mutations_and_rebuilds_when_hooks_change() {
+    struct SharedHooks;
+    impl crate::hooks::PolicyHooks for SharedHooks {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ServerHooks for SharedHooks {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(SharedHooks)
+        }
+    }
+
+    let mut a = fixture();
+    // Repeated reads and writes hit the cached router and still observe live DB mutations.
+    for currency in ["JPY", "USD", "CNY", "JPY"] {
+        let updated = own::write(
+            &a,
+            "a",
+            &HeaderMap::new(),
+            &connectors::Request {
+                connector: own::CONNECTOR.into(),
+                method: "PATCH".into(),
+                path: "/settings".into(),
+                query: Default::default(),
+                body: Some(json!({"currency": currency})),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["currency"], currency);
+        let read = own::read(&a, "a", "/settings").await.unwrap();
+        assert_eq!(read["currency"], currency);
+    }
+
+    // Replacing hooks invalidates the router cache and enforces shared-mode isolation immediately.
+    a.hooks = std::sync::Arc::new(SharedHooks);
+    let err = own::read(&a, "a", "/settings").await.unwrap_err();
+    assert_eq!(err.0, StatusCode::FORBIDDEN);
+    assert!(own::read(&a, "a", "/bots/a").await.is_ok());
+    assert_eq!(
+        own::read(&a, "a", "/bots/b").await.unwrap_err().0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Zero-source try_out succeeds via single-load path and produces the expected outline.
+    let report = try_out(&a, "a", "快速", COUNTER).await.unwrap();
+    assert!(
+        report["preview"].as_str().unwrap().contains("card · 0"),
+        "{report}"
+    );
 }
