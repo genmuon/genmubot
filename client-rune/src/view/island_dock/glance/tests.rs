@@ -140,13 +140,13 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
         ]);
     });
     settle(&mut rt);
-    let rows = edge_rows(&rt.state, COLLAB);
+    let rows = cached_rows(&rt.state, COLLAB, 3);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].title, "Plan");
     assert!(rows[0].detail.contains("Draft"));
     assert_eq!(rows[1].title, "Chat");
     assert!(
-        edge_rows(&rt.state, BOT)
+        cached_rows(&rt.state, BOT, 3)
             .iter()
             .all(|r| !matches!(r.title.as_str(), "Chat" | "Plan"))
     );
@@ -165,7 +165,7 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
     assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
     rt.update(|s, _| {
         s.bots[0]["hidden"] = true.into();
-        rows[1].open(s, COLLAB);
+        rows[1].visit(s, COLLAB);
     });
     assert_eq!(rt.state.selected.as_deref(), Some("plan"));
 }

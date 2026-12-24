@@ -24,8 +24,8 @@ pub(super) struct Space {
 }
 
 impl Space {
-    pub fn new(width: f32, height: f32, top: f32, narrow: bool) -> Self {
-        Self::measured(width, height, top, narrow, PanelBox::default(), None)
+    pub fn new(w: f32, h: f32, top: f32, narrow: bool) -> Self {
+        Self::measured(w, h, top, narrow, PanelBox::default(), None)
     }
 
     pub fn measured(
@@ -39,12 +39,11 @@ impl Space {
         let panel = preferred.fit(width, height, min_top, false);
         let primary = panel.width();
         let room = width - CHAT_WIDTH - panel.right - 3.0 * PANEL_GAP;
-        let bottom = if narrow { TAB_FLOOR } else { PANEL_FLOOR };
-        let available_height = (height - panel.top - bottom + PANEL_GAP).max(0.0);
+        let avail_h = (height - panel.top - if narrow { TAB_FLOOR } else { PANEL_FLOOR }
+            + PANEL_GAP)
+            .max(0.0);
         let beside = if !narrow && room >= MIN_WIDTH {
-            (available_height / (2.0 * MIN_HEIGHT + PANEL_GAP))
-                .floor()
-                .max(1.0) as usize
+            (avail_h / (2.0 * MIN_HEIGHT + PANEL_GAP)).floor().max(1.0) as usize
         } else {
             0
         };
@@ -61,9 +60,7 @@ impl Space {
             beside,
             narrow,
             rail: super::STEP,
-            rows: (available_height / (MIN_HEIGHT + PANEL_GAP))
-                .floor()
-                .max(1.0) as usize,
+            rows: (avail_h / (MIN_HEIGHT + PANEL_GAP)).floor().max(1.0) as usize,
         }
     }
 
@@ -75,10 +72,6 @@ impl Space {
         width
             .min(self.width - CHAT_WIDTH - self.panel.right - 3.0 * PANEL_GAP)
             .clamp(MIN_WIDTH, MAX_WIDTH)
-    }
-
-    fn single_height(self) -> f32 {
-        self.height - self.panel.top - self.panel.bottom
     }
 }
 
@@ -92,8 +85,6 @@ pub(crate) struct Layout {
     pub(crate) columns: Vec<Vec<String>>,
     pub(crate) second: Option<f32>,
     pub(crate) heights: HashMap<String, f32>,
-    /// The one pane a narrow window shows. The rest is shared by the owner's devices; this
-    /// stays on the device that turned to it, and is never saved.
     page: Option<String>,
 }
 
@@ -114,8 +105,8 @@ impl Layout {
             return Self::default();
         };
         let mut seen = HashSet::new();
-        if columns.len() <= 2
-            && columns.iter().all(|column| !column.is_empty())
+        let ok = columns.len() <= 2
+            && columns.iter().all(|c| !c.is_empty())
             && columns.iter().flatten().all(|id| {
                 !id.is_empty()
                     && id.len() <= 200
@@ -124,8 +115,8 @@ impl Layout {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                     && seen.insert(id)
             })
-            && seen.len() <= 25
-        {
+            && seen.len() <= 25;
+        if ok {
             Self {
                 columns,
                 ..Self::default()
@@ -138,23 +129,19 @@ impl Layout {
     pub(crate) fn restore_sizes(&mut self, width: &Value, heights: &Value) {
         self.second = width
             .as_f64()
-            .map(|width| width as f32)
-            .filter(|width| (MIN_WIDTH..=MAX_WIDTH).contains(width));
+            .map(|w| w as f32)
+            .filter(|w| (MIN_WIDTH..=MAX_WIDTH).contains(w));
         self.heights = self
             .columns
             .iter()
             .flatten()
             .filter_map(|id| {
-                let height = heights[id].as_f64()? as f32;
-                (height.is_finite() && height >= MIN_HEIGHT).then(|| (id.clone(), height))
+                let h = heights[id].as_f64()? as f32;
+                (h.is_finite() && h >= MIN_HEIGHT).then(|| (id.clone(), h))
             })
             .collect();
     }
 
-    /// Keep geometry untouched when the window contracts. A narrow window shows its own page,
-    /// or else the last open pane that was opened here while the window was wide; never one that
-    /// only another device opened. Without room beside the chat, equal priorities keep the most
-    /// recent pane.
     pub(super) fn shown(
         &self,
         space: Space,
@@ -171,7 +158,6 @@ impl Layout {
             return self
                 .page
                 .as_deref()
-                // The Bot list is turned to even while it has a window of its own.
                 .filter(|id| *id == BOT || available(id))
                 .or_else(|| open.rfind(|id| priority(id) > 0))
                 .filter(|id| available(id))
@@ -186,8 +172,8 @@ impl Layout {
         }
         self.columns
             .iter()
-            .filter_map(|column| {
-                let mut ids: Vec<_> = column
+            .filter_map(|col| {
+                let mut ids: Vec<_> = col
                     .iter()
                     .map(String::as_str)
                     .filter(|id| available(id))
@@ -203,16 +189,14 @@ impl Layout {
 
     pub(super) fn show(&mut self, id: &str, space: Space) {
         self.page = Some(id.into());
-        if space.narrow || self.columns.iter().flatten().any(|open| open == id) {
+        if space.narrow || self.columns.iter().flatten().any(|o| o == id) {
             return;
         }
-        // Without room beside the first column one pane still opens, in front of it.
         let fits = space.beside.max(1);
         if self.columns.is_empty() {
             self.heights.clear();
             self.columns = vec![vec![id.into()]];
         } else if id == BOT {
-            // The Bot list opens on the left, where it is never the one to make room.
             let mut beside = self.columns.concat();
             let extra = beside.len().saturating_sub(fits);
             if self.columns.len() > 1 || extra > 0 {
@@ -235,71 +219,70 @@ impl Layout {
     }
 
     pub(super) fn remove(&mut self, id: &str) {
-        self.page.take_if(|page| *page == id);
-        self.retain(|open| open != id);
+        self.page.take_if(|p| *p == id);
+        self.retain(|o| o != id);
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        for column in &mut self.columns {
-            column.retain(|id| keep(id));
+        for col in &mut self.columns {
+            col.retain(|id| keep(id));
         }
-        self.columns.retain(|column| !column.is_empty());
+        self.columns.retain(|col| !col.is_empty());
         self.heights
-            .retain(|id, _| self.columns.iter().flatten().any(|open| open == id));
+            .retain(|id, _| self.columns.iter().flatten().any(|o| o == id));
     }
 
     pub(super) fn place(&mut self, from: &str, to: &str, side: Placement, space: Space) -> bool {
         if from == to || space.narrow {
             return false;
         }
-        let mut columns: Vec<Vec<String>> = self
+        let mut cols: Vec<Vec<String>> = self
             .columns
             .iter()
-            .map(|column| {
-                column
-                    .iter()
+            .map(|c| {
+                c.iter()
                     .filter(|id| id.as_str() != from)
                     .cloned()
                     .collect::<Vec<_>>()
             })
-            .filter(|column| !column.is_empty())
+            .filter(|c| !c.is_empty())
             .collect();
-        let Some(lane) = columns
-            .iter()
-            .position(|column| column.iter().any(|id| id == to))
-        else {
+        let Some(lane) = cols.iter().position(|c| c.iter().any(|id| id == to)) else {
             return false;
         };
         match side {
-            Placement::Left | Placement::Right if columns.len() == 1 && space.beside > 0 => {
-                columns.insert(usize::from(side == Placement::Right), vec![from.into()]);
+            Placement::Left | Placement::Right if cols.len() == 1 && space.beside > 0 => {
+                cols.insert(usize::from(side == Placement::Right), vec![from.into()]);
             }
-            Placement::Top | Placement::Bottom if columns[lane].len() < space.rows => {
-                let at = columns[lane].iter().position(|id| id == to).unwrap();
-                columns[lane].insert(at + usize::from(side == Placement::Bottom), from.into());
+            Placement::Top | Placement::Bottom if cols[lane].len() < space.rows => {
+                let at = cols[lane].iter().position(|id| id == to).unwrap();
+                cols[lane].insert(at + usize::from(side == Placement::Bottom), from.into());
             }
             _ => return false,
         }
-        if columns == self.columns {
+        if cols == self.columns {
             return false;
         }
         self.heights.retain(|id, _| {
             id != from
-                && columns.iter().any(|column| {
-                    column.contains(id)
-                        && self.columns.iter().any(|old| {
-                            old.len() == column.len() && old.iter().all(|id| column.contains(id))
-                        })
+                && cols.iter().any(|c| {
+                    c.contains(id)
+                        && self
+                            .columns
+                            .iter()
+                            .any(|o| o.len() == c.len() && o.iter().all(|x| c.contains(x)))
                 })
         });
         if side == Placement::Bottom
             && self.columns.iter().flatten().count() == 1
             && space.panel.bottom > PANEL_FLOOR
         {
-            self.heights
-                .insert(to.into(), space.single_height().max(MIN_HEIGHT));
+            self.heights.insert(
+                to.into(),
+                (space.height - space.panel.top - space.panel.bottom).max(MIN_HEIGHT),
+            );
         }
-        self.columns = columns;
+        self.columns = cols;
         self.page = Some(from.into());
         true
     }
@@ -313,38 +296,29 @@ pub(super) enum Placement {
     Right,
 }
 
-/// Fixed cells keep their preferred heights while they fit. Unsized cells share the rest.
-/// When space shrinks, only the height above the common minimum is reduced. A column of only
-/// fixed cells still reaches the floor: they grow and shrink with the window, in proportion.
 pub(super) fn row_heights(
     ids: &[&str],
     room: f32,
     preferred: impl Fn(&str) -> Option<f32>,
 ) -> Vec<f32> {
-    let count = ids.len();
-    let available =
-        (room - (count.saturating_sub(1) as f32) * PANEL_GAP - count as f32 * MIN_HEIGHT).max(0.0);
+    let n = ids.len();
+    let avail = (room - n.saturating_sub(1) as f32 * PANEL_GAP - n as f32 * MIN_HEIGHT).max(0.0);
     let extra: Vec<_> = ids
         .iter()
-        .map(|id| preferred(id).map(|height| (height - MIN_HEIGHT).max(0.0)))
+        .map(|id| preferred(id).map(|h| (h - MIN_HEIGHT).max(0.0)))
         .collect();
-    let fixed = extra.iter().flatten().sum::<f32>();
-    // Sizes all at the minimum say nothing about proportion: share the room evenly.
-    let extra = if fixed > 0.0 {
-        extra
-    } else {
-        vec![None; count]
-    };
-    let auto = extra.iter().filter(|size| size.is_none()).count();
-    let share = (available - fixed).max(0.0) / auto.max(1) as f32;
-    let scale = if fixed > available || (auto == 0 && fixed > 0.0) {
-        available / fixed
+    let fixed: f32 = extra.iter().flatten().sum();
+    let extra = if fixed > 0.0 { extra } else { vec![None; n] };
+    let auto = extra.iter().filter(|s| s.is_none()).count();
+    let share = (avail - fixed).max(0.0) / auto.max(1) as f32;
+    let scale = if fixed > avail || (auto == 0 && fixed > 0.0) {
+        avail / fixed
     } else {
         1.0
     };
     extra
         .into_iter()
-        .map(|height| MIN_HEIGHT + height.map_or(share, |height| height * scale))
+        .map(|h| MIN_HEIGHT + h.map_or(share, |h| h * scale))
         .collect()
 }
 
