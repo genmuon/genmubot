@@ -1999,21 +1999,25 @@ pub(crate) fn compact_surface(content: El, s: &crate::model::State, k: &Kit, rad
 
 /// A dialog defocuses its parent without changing the material of the dialog itself.
 pub(crate) fn shade(e: El, s: &crate::model::State, k: &Kit) -> El {
-    e.backdrop_blur(8.0)
+    // The appearance page changes the look of what is behind it, so that stays in focus: glass
+    // made clearer has to be seen getting clearer.
+    let blur = if s.panel.as_deref() == Some("appearance") {
+        0.0
+    } else {
+        8.0
+    };
+    e.backdrop_blur(blur)
         .fill(scrim(s, k))
         .transition(crate::view::motion::backdrop_fade(s))
 }
 
-pub fn scrim(s: &crate::model::State, k: &Kit) -> Color {
-    let tint = if uses_glass(s) {
-        (s.glass_tint / 100.0).clamp(0.0, 1.0)
-    } else {
-        0.3
-    };
+/// The same under every dialog: it is not glass, and one that deepened with the glass opacity
+/// made that setting read as a dimmer.
+pub fn scrim(_: &crate::model::State, k: &Kit) -> Color {
     if k.dark {
-        Color::BLACK.alpha(0.20 + 0.12 * tint)
+        Color::BLACK.alpha(0.236)
     } else {
-        base_ink(false).alpha(0.09 + 0.08 * tint)
+        base_ink(false).alpha(0.114)
     }
 }
 
