@@ -678,6 +678,8 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .child(
                     crate::theme::Button::new(tr(if !choosing && (!editing || room.needs_lead) {
                         "下一步"
+                    } else if editing && choosing && !room.needs_lead {
+                        "选择"
                     } else if editing {
                         "保存"
                     } else {

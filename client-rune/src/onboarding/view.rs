@@ -2492,10 +2492,12 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
                         .key("onboarding-team-code")
                         .font(crate::theme::font(k, 32.0, 600.0))
                         .color(k.c.text_base)
-                        .selectable(true)
-                        .help(tr("把上面的数字告诉管理员，批准后这里会自动继续")),
+                        .selectable(true),
                 )
-                .child(label(k, &tr("等待授权…")).align(rune::Align::Center)),
+                .child(
+                    label(k, &tr("把上面的数字告诉管理员，批准后这里会自动继续"))
+                        .align(rune::Align::Center),
+                ),
         );
     }
     let hooks = crate::hooks::default_hooks();

@@ -1747,6 +1747,41 @@ pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
     )
 }
 
+fn vendor_steps(item: &Value) -> impl Iterator<Item = &str> {
+    item.list("steps").iter().filter_map(Value::as_str)
+}
+
+/// What has to be done on the vendor's own pages: the scopes to tick, the switch to turn on. An app
+/// that only needs a sign-in or a pasted key has none; its button and its form say that already.
+fn step_list(item: &Value) -> Vec<String> {
+    if item["needs_setup"] == true && item["auth"] == "google" {
+        return [
+            "在 Google Cloud 新建「网页应用」OAuth 客户端",
+            match item["id"].as_str() {
+                Some("google_ads") => "启用 Google Ads API",
+                Some("google_play") => "启用 Android Publisher 接口",
+                _ => "启用 Gmail、Drive 和 Calendar 接口",
+            },
+            "把下面的重定向地址加进客户端",
+            "发布状态设为正式",
+        ]
+        .into_iter()
+        .map(tr)
+        .collect();
+    }
+    match item["auth"].as_str() {
+        Some("apple") => vec![
+            tr("打开 App Store Connect，生成一个 API 密钥"),
+            tr("团队密钥填 Issuer ID，个人密钥留空"),
+        ],
+        Some("1password") => vec![
+            tr("在 1Password 设置 → 开发者里打开「与 1Password CLI 集成」"),
+            tr("在这台 Mac 上批准"),
+        ],
+        _ => vendor_steps(item).map(t_server).collect(),
+    }
+}
+
 fn editor<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
     let public = item(s).is_some_and(|item| {
         credential_fields(item)
@@ -2250,7 +2285,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     {
         body = body.child(crate::view::notice::danger(k, error));
     }
-    let help = ((keyed && !connected) || editing_oauth)
+    let mut help = ((keyed && !connected) || editing_oauth)
         .then(|| item["help"].as_str().and_then(https))
         .flatten();
     if let Some(auth) = &state.authorization {
@@ -2297,8 +2332,55 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                     })),
             ),
         );
+    } else if !stdio
+        && item["status"] != "connected"
+        && (keyed || !PHONE)
+        && let steps = step_list(item)
+        && !steps.is_empty()
+    {
+        // A phone cannot start a sign-in and its button says so; steps to press it would not.
+        let ink = |line: String, color| {
+            text(line)
+                .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
+                .color(color)
+        };
+        let mut help = help.take();
+        let steps = steps.into_iter().enumerate().map(|(index, step)| {
+            let line = row()
+                .w_full()
+                .min_h(32.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .child(ink((index + 1).to_string(), k.c.text_muted).w(10.0))
+                .child(
+                    ink(step.clone(), k.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            // The steps begin at the vendor's page, so the first one opens it.
+            let Some(url) = help.take() else { return line };
+            let line = line
+                .key("connection-help")
+                .role("link")
+                .label(step)
+                .focusable(true)
+                .child(
+                    rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
+                        .color(k.c.icon_base)
+                        .a11y_hidden(),
+                );
+            crate::view::list_row::states(k, line, false)
+                .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.to_string())))
+        });
+        body = body.child(
+            list(k, steps.collect())
+                .key("connection-steps")
+                .role("list"),
+        );
     }
-    // The page the credentials come from is a row of its own.
+    // No steps to carry it: the page the credentials come from is a row of its own.
     if let Some(url) = help {
         let label = if google {
             "打开 Google Cloud 凭据页".to_owned()

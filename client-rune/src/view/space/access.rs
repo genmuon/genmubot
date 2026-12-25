@@ -174,6 +174,13 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         if all.is_empty() {
             page = page.child(crate::view::empty_note(k, "还没有部门"));
         } else {
+            // Nothing is saved until a department is ticked: say the folder is still open to all.
+            if picking {
+                page = page.child(crate::view::empty_note(
+                    k,
+                    "勾选部门后生效，未勾选前仍保持全公司可见。",
+                ));
+            }
             let chosen = read.as_deref().unwrap_or(&[]);
             let (p, w, b) = (path.to_owned(), write.clone(), base.clone());
             page = page.child(picker(

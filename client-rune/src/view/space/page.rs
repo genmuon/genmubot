@@ -1947,7 +1947,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .shrink()
                     .max_lines(1),
             );
-        if !cap.persona {
+        if !cap.persona && cap.near_limit {
             meter_row = meter_row.help(tr(if cap.over_prompt_limit {
                 "记忆已超过 8 KB，新对话将只加载前 8 KB，建议让 AI 整理去重。"
             } else {

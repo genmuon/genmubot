@@ -539,7 +539,10 @@ fn phones_paste_hidden_keys_and_desktops_choose_files() {
             .find("connection-field-private_key/#0/scroll/input")
             .is_none()
     );
-    assert!(desktop.find("connection-steps").is_none());
+    assert!(
+        step_list(item(&desktop.state).unwrap())
+            .contains(&tr("团队密钥填 Issuer ID，个人密钥留空"))
+    );
 
     let mut phone = Runtime::new(
         state("apple"),
@@ -554,7 +557,6 @@ fn phones_paste_hidden_keys_and_desktops_choose_files() {
             .find("connection-field-private_key/#0/scroll/input")
             .is_some()
     );
-    assert!(phone.find("connection-steps").is_none());
     fill(
         &mut phone,
         "connection-field-private_key/#0/scroll/input",
@@ -835,6 +837,9 @@ fn developer_oauth_setup_shows_each_providers_fields_and_trusted_login() {
         select(&mut s, Some(id.into()));
         let row = item(&s).unwrap();
         assert!(oauth_client(row));
+        let steps = step_list(row);
+        assert!(steps.contains(&tr(provider_step)));
+        assert!(!steps.iter().any(|step| step.contains("Gmail")));
         assert!(!editor(&mut s, "client_id").is_secure());
         assert!(editor(&mut s, "client_secret").is_secure());
         if id == "google_play" {

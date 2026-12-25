@@ -2428,19 +2428,26 @@ fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
     s.boot["connectors"] =
         json!([{"id":"github","name":"GitHub","status":"disconnected","auth":"github"}]);
     assert!(runtime(s, (1280.0, 860.0)).no("connection-steps"));
-    // A keyed vendor exposes its token page directly on a link row without a step tutorial card.
+    // A vendor whose key takes more than a page says how, the first step opening that page.
     let slack = || {
         let mut s = state();
         fixtures::github_connector(&mut s);
         s.boot["connectors"] = json!([{"id":"slack","name":"Slack","status":"disconnected",
             "auth":"token","help":"https://api.slack.com/apps",
-            "fields":[{"key":"token","label":"Token"}]}]);
+            "steps":["打开 Slack API","点 Create New App 建一个应用"]}]);
         super::panels::connections::select(&mut s, Some("slack".into()));
         s
     };
-    let rt = runtime(slack(), (1280.0, 860.0));
-    assert!(rt.no("connection-steps"));
-    let all = rt.elements();
+    inside(
+        slack(),
+        "connection-steps",
+        &["点 Create New App 建一个应用"],
+    );
+    let all = runtime(slack(), (1280.0, 860.0)).elements();
+    let opens = all
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("打开 Slack API"));
+    assert_eq!(opens.count(), 1, "the step itself opens the page");
     let step = all
         .iter()
         .find(|e| e.key.as_deref() == Some("connection-help"));

@@ -1524,27 +1524,30 @@ fn extra_fields(
     )
 }
 
+/// The first field whose value cannot be saved as it is.
+fn template_invalid(s: &State, t: Template) -> Option<&'static str> {
+    t.fields().iter().map(|&(key, _)| key).find(|key| {
+        !s.edits.contains_key(&removal_key(key))
+            && entered(s, key).is_some_and(|value| {
+                let value = if t.sensitive(key) {
+                    value
+                } else {
+                    value.trim()
+                };
+                !vault_templates::valid(key, value)
+            })
+    })
+}
+
 fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str> {
-    for &(key, _) in t.fields() {
-        if s.edits.contains_key(&removal_key(key)) {
-            continue;
-        }
-        if let Some(value) = entered(s, key) {
-            let value = if t.sensitive(key) {
-                value
-            } else {
-                value.trim()
-            };
-            if !vault_templates::valid(key, value) {
-                return Some(match key {
-                    "address" => "邮箱地址不对。",
-                    "port" | "in_port" | "out_port" => "端口须为 1–65535 的数字",
-                    "in_host" | "out_host" | "host" | "base_url" => "服务器地址无效。",
-                    "private_key" => "这不是密钥文件",
-                    _ => "保险箱项目字段格式无效",
-                });
-            }
-        }
+    if let Some(key) = template_invalid(s, t) {
+        return Some(match key {
+            "address" => "邮箱地址不对。",
+            "port" | "in_port" | "out_port" => "端口须为 1–65535 的数字",
+            "in_host" | "out_host" | "host" | "base_url" => "服务器地址无效。",
+            "private_key" => "这不是密钥文件",
+            _ => "保险箱项目字段格式无效",
+        });
     }
     template_blank(s, t, existing)
         .map(|_| "")
@@ -1833,7 +1836,11 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let problem_field = template.and_then(|t| {
         problem
             .is_some_and(|msg| !msg.is_empty())
-            .then(|| t.fields().first().map(|&(field, _)| input_key(field)))
+            .then(|| {
+                template_invalid(s, t)
+                    .or_else(|| t.fields().first().map(|&(field, _)| field))
+                    .map(input_key)
+            })
             .flatten()
     });
     let target = scope.owned();
@@ -1919,7 +1926,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let delete_button = draft.existing.then(|| {
         let confirm = s.edits.contains_key(DELETE);
         let del_draft = draft.clone();
-        theme::Button::new(tr("删除"))
+        theme::Button::new(tr(if confirm { "确认删除" } else { "删除" }))
             .control_size(ControlSize::Small)
             .variant(if confirm {
                 ButtonVariant::Danger
