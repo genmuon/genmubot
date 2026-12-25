@@ -3275,7 +3275,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     // In the replies' column: past the Bot's face, short of the owner's, no wider than a reply.
     col()
         .w_full()
-        .max_w(REPLY_WIDTH)
+        .max_w(REPLY_WIDTH + owner_gutter(s))
         .pr(owner_gutter(s))
         .child(if is_landed(s, m) {
             card.build(k)
@@ -3779,35 +3779,25 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
     genmubot_client_core::i18n::bundled_t("遇到这个报错，该怎么办？\n\n{0}", &[&summary])
 }
 
+/// The same key as the one that tries again beside it, with the Cat's mark before its words.
 fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
-    super::icon_key::keeps_typing(row(), super::quota::PHONE)
-        .key(key)
-        .role("button")
-        .label(tr("问小猫"))
-        .focusable(true)
-        .focus_halo(k, crate::theme::radius::PILL)
-        .h(28.0)
-        .px(10.0)
-        .gap(5.0)
-        .center_y()
-        .radius(crate::theme::radius::PILL)
-        .fill(crate::theme::face_fill(k))
-        .border(0.5, k.c.border_base)
-        .hover(crate::theme::key_hover(k))
-        .press(k.c.pressed)
-        .press_scale(0.96)
-        .child(
-            rune::icon(&icons::PAW, 13.0)
-                .color(k.c.icon_base)
-                .a11y_hidden(),
-        )
-        .child(
-            text(tr("问小猫"))
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .max_lines(1),
-        )
+    crate::theme::Button::new(tr("问小猫"))
+        .label_with(|style, ink| {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(&icons::PAW, 16.0).color(ink).a11y_hidden())
+                .child(
+                    text(tr("问小猫"))
+                        .font(style)
+                        .color(ink)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
+        })
         .on_press(move |s: &mut State| super::sidebar::ask_cat(s, Some(prompt.clone())))
+        .build_keeps_typing(k)
+        .key(key)
 }
 
 #[cfg(test)]

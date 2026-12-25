@@ -212,6 +212,12 @@ pub(super) fn counts(k: &Kit, added: i64, removed: i64) -> El {
     )
 }
 
+/// Whether all of `patch` is drawn, and not only its first lines.
+pub(super) fn fits(patch: &str) -> bool {
+    patch.len() <= DIFF_KEY_PREFIX_MAX_BYTES
+        && patch.lines().take(MAX_LINES + 1).count() <= MAX_LINES
+}
+
 pub(super) fn render_body(
     k: &Kit,
     patch: &str,

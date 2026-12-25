@@ -1369,6 +1369,29 @@ pub fn card(k: &Kit) -> El {
     group.w_full().radius(crate::theme::radius::MD)
 }
 
+/// A block inside a bubble or another card (a reply's figures, form, table, chart or code, an
+/// answer to press): a little of the accent, so it parts from what it stands on in the theme's
+/// own colour. A second coat marks its head.
+pub fn inset_fill(k: &Kit) -> Color {
+    k.c.bg_accent.alpha(if k.dark { 0.1 } else { 0.07 })
+}
+
+/// [`inset_fill`] on a bubble's face as one opaque colour, for what must cover a line under it.
+pub fn inset_paper(k: &Kit) -> Color {
+    over(raised_fill(k).alpha(1.0), inset_fill(k))
+}
+
+pub fn inset(k: &Kit) -> El {
+    let block = rune::col()
+        .w_full()
+        .radius(crate::theme::radius::MD)
+        .fill(inset_fill(k));
+    match contrast_edge(k, k.c.border_base) {
+        Some(edge) => block.box_shadow(edge),
+        None => block,
+    }
+}
+
 /// --gm-separator: the ink at 10%.
 pub fn separator(k: &Kit) -> Color {
     if k.is_increased_contrast() {
@@ -1452,7 +1475,7 @@ fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
 }
 
 /// `wash` laid over an opaque `ground`.
-fn over(ground: Color, wash: Color) -> Color {
+pub(crate) fn over(ground: Color, wash: Color) -> Color {
     mix_srgb(ground, wash.alpha(1.0), wash.a)
 }
 
@@ -1484,7 +1507,10 @@ fn legible_on_washes(k: &mut Kit, sheet: Color) {
         }
         mix_for_contrast(color, deep, 0.0, 4.6, washed, washed)
     };
-    let mut washes = vec![hover_fill(k), well_fill(k)];
+    let coat = inset_fill(k);
+    // A block's head wears two coats of it.
+    let head = coat.alpha(coat.a * (2.0 - coat.a));
+    let mut washes = vec![hover_fill(k), well_fill(k), coat, head];
     k.c.text_muted = text(k.c.text_muted, ink, &washes);
     k.c.text_faint = k.c.text_muted;
     let glyph = text(k.c.icon_base, ink, &washes);
@@ -2795,7 +2821,13 @@ mod tests {
                     let ratio = contrast(fg, over(ground, wash));
                     assert!(ratio >= 4.5, "{look} {name} {ratio}");
                 };
-                for wash in [Color::TRANSPARENT, well_fill(&k), hover_fill(&k)] {
+                for wash in [
+                    Color::TRANSPARENT,
+                    well_fill(&k),
+                    hover_fill(&k),
+                    inset_fill(&k),
+                    inset_fill(&k).alpha(inset_fill(&k).a * 1.9),
+                ] {
                     check("muted", c.text_muted, wash);
                     check("secondary", c.text_weak, wash);
                     check("warning", c.warning.fg, wash);

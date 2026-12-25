@@ -305,7 +305,7 @@ fn a_widget_request_waits_for_the_owner_and_its_reply_reaches_done() {
     // In words, with what it carries: no method, no path as written in code.
     assert_shows(
         &rt,
-        &["github\u{2003}提交", "repos › o › r › issues", "title"],
+        &["github\u{2003}提交", "repos › o › r › issues", "标题"],
     );
     assert!(!rt.shows("POST"));
     assert!(
@@ -1093,7 +1093,7 @@ fn zooming_a_long_chat_keeps_the_reading_row_and_draft() {
 fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
     let mut s = state();
     let body = format!(
-        "# First\n\n{}\n\n```txt\n# Literal\n```\n\n## Second\n\n{}",
+        "# First ($)\n\n{}\n\n```txt\n# Literal\n```\n\n## Second\n\n{}",
         "Example text. ".repeat(250),
         "More text. ".repeat(250)
     );
@@ -1112,6 +1112,9 @@ fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
     let (x, y) = rt.find("jump-section-message-101-1").unwrap();
     assert!((page[1]..page[1] + page[3]).contains(&y));
     assert!(rt.no("jump-section-message-101-2"));
+    // Once in the contents and once over its section.
+    let first = |e: &rune::ElementInfo| e.text.as_deref() == Some("First ($)");
+    assert_eq!(rt.elements().iter().filter(|e| first(e)).count(), 2);
     tap(&mut rt, x, y);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -2760,9 +2763,9 @@ fn reply_row_keeps_notes_dates_and_totals_separate() {
         let entries: Vec<_> = rt
             .elements()
             .into_iter()
-            .filter(|e| e.path.contains("/widget-row-") && e.text.is_some())
+            .filter(|e| e.path.contains("/reply-table-") && e.text.is_some())
             .collect();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 4);
         for (i, first) in entries.iter().enumerate() {
             let [x, y, w, h] = first.rect;
             assert!(!first.text_cut);
@@ -2842,7 +2845,7 @@ fn reply_card_long_labels_and_sources_remain_readable() {
 }
 
 #[test]
-fn reply_card_summary_rows_follow_the_settings_list() {
+fn reply_card_summaries_start_every_cell_at_the_left_of_its_column() {
     let card = json!({"t":"card","p":{"title":"Overview"},"c":[
         {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}},
         {"t":"grid","c":[
@@ -2854,20 +2857,21 @@ fn reply_card_summary_rows_follow_the_settings_list() {
         s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
         let rt = runtime(s, (width, 950.));
         let [x, _, w, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
-        let mut last = 0.;
-        for (label, value) in [
-            ("Count", "2"),
-            ("Range", "Two weeks"),
-            ("Current", "240"),
-            ("Target", "300"),
-        ] {
+        let [name, content] = ["名称", "内容"].map(|n| words_rect(&rt, n));
+        assert!((name[0] - x - 14.).abs() < 0.5, "{name:?} {x}");
+        let mut last = name[1];
+        for (label, value) in [("Count", "2"), ("Range", "Two weeks")] {
             let a = words_rect(&rt, label);
             let b = words_rect(&rt, value);
-            assert!((a[0] - x - 10.).abs() < 0.5, "{label} {a:?} {x}");
+            assert!((a[0] - name[0]).abs() < 0.5, "{label} {a:?}");
+            assert!((b[0] - content[0]).abs() < 0.5, "{value} {b:?}");
+            assert!(b[0] + b[2] <= x + w - 13.5, "{value} {b:?}");
             assert!(a[1] >= last + 31.5, "{label} {a:?}");
-            assert!((b[0] + b[2] - x - w + 10.).abs() < 0.5, "{value} {b:?}");
             assert!((a[1] + a[3] * 0.5 - b[1] - b[3] * 0.5).abs() < 0.5);
             last = a[1];
+        }
+        for word in ["Current", "240", "Target", "300"] {
+            assert!(words_rect(&rt, word)[1] > last, "{word}");
         }
     }
 }
@@ -2921,12 +2925,16 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
     let mut rt = runtime(s, (320., 800.));
     let key = answer_key(&rt, "widget-line-");
     let [x, y, w, _] = rect(&rt, &key);
+    let dot = rect(&rt, &format!("{key}-sample-1"));
+    // The plot starts beside the figures of its axis.
+    assert!(dot[0] > x + 8.0 && dot[2] == dot[3] && dot[2] > 0.);
+    let (x, w) = (dot[0], x + w - dot[0]);
     for (frac, values) in [
         (0.1, "A: 0.0001, -0.0004, 0.0006"),
         (0.7, "B: 0.0002, 0.0005"),
         (0.9, "C: 0.0003"),
     ] {
-        rt.pointer_move(x + frac * w, y + 12.);
+        rt.pointer_move(x + frac * w, y + 20.);
         settle_rt(&mut rt);
         assert!(
             rt.elements()
@@ -2935,8 +2943,6 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
             "{values}"
         );
     }
-    let dot = rect(&rt, &format!("{key}-sample-1"));
-    assert!((dot[0] - x).abs() < 0.5 && dot[2] == dot[3] && dot[2] > 0.);
 }
 
 #[test]
@@ -3041,8 +3047,8 @@ fn reply_card_reads_top_down_as_one_form() {
         assert!(restore[0] - pin[0] - pin[2] >= 7.5);
         let copy = rect(&rt, &answer_key(&rt, "widget-button-"));
         assert!(copy[1] > field[1] && copy[1] < source[1]);
-        // One width whatever the sentence above it, and never wider than the screen.
-        assert!(card[2] <= 520.5 && card[0] + card[2] <= w + 0.5, "{card:?}");
+        // Never wider than the screen.
+        assert!(card[0] + card[2] <= w + 0.5, "{card:?}");
         // A tick that shows another part is an option, not a finished task.
         let check = answer_key(&rt, "widget-check-");
         rt.tap_key(&check);
@@ -3050,16 +3056,19 @@ fn reply_card_reads_top_down_as_one_form() {
         rt.tap_key(&reset);
         assert!(!rt.shows("Tax included"));
     }
-    // One width whatever the sentence above it.
+    // As wide as the bubble's words, whatever the sentence above it.
     let width = |sentence: &str| {
         let mut s = state();
         s.messages[0]["text"] = json!(format!("{sentence}\n```genmubot-card\n{card}\n```"));
         let rt = runtime(s, (1280., 900.));
-        rect(&rt, &answer_key(&rt, "widget-card-reply-"))[2]
+        let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"))[2];
+        (card, rt.state.widgets.reply_room.get())
     };
     let long = "A sentence that runs well past the width of the card under it. ".repeat(4);
-    assert!((width("Short.") - 520.).abs() < 0.5, "{}", width("Short."));
-    assert!((width(&long) - 520.).abs() < 0.5, "{}", width(&long));
+    for sentence in ["Short.", &long] {
+        let (card, words) = width(sentence);
+        assert!(words > 700. && (card - words).abs() < 0.5, "{card} {words}");
+    }
 }
 
 #[test]
@@ -3409,15 +3418,21 @@ fn reply_card_tracks_fit_the_bubble_with_and_without_an_open_dock() {
         assert_eq!((group[0], group[2]), (x, width));
         let week = words_rect(&rt, "3,500 USD");
         let month = words_rect(&rt, "15,000 USD");
-        assert!((month[1] - week[1] - 33.).abs() < 0.5, "{week:?} {month:?}");
+        // Side by side as two big figures, or one under the other in a column.
+        let glance = (month[1] - week[1]).abs() < 0.5;
+        assert!(
+            glance || (month[0] - week[0]).abs() < 0.5,
+            "{week:?} {month:?}"
+        );
         for (label, value) in [("7 天", week), ("30 天", month)] {
             let [left, top, _, height] = words_rect(&rt, label);
-            assert!((left - x - 10.).abs() < 0.5);
-            assert!(
-                (value[0] + value[2] - x - width + 10.).abs() < 0.5,
-                "{w}: {value:?}"
-            );
-            assert!((top + height / 2. - value[1] - value[3] / 2.).abs() < 0.5);
+            assert!(value[0] + value[2] <= x + width - 13.5, "{w}: {value:?}");
+            if glance {
+                assert!((left - value[0]).abs() < 0.5 && top + height <= value[1] + 0.5);
+            } else {
+                assert!((left - x - 14.).abs() < 0.5);
+                assert!((top + height / 2. - value[1] - value[3] / 2.).abs() < 0.5);
+            }
         }
         let slider = answer_key(&rt, "widget-slider-");
         let key = format!("{}-control", slider.trim_end_matches("-control"));

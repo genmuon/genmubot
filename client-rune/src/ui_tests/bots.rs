@@ -1871,11 +1871,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         crate::model::ChatSideTab::Context
     );
     assert!(unknown_max.has("chat-side-context"));
-    assert!(unknown_max.has_text(&genmubot_client_core::i18n::t(
-        "上下文已用 {0}",
-        &[&genmubot_client_core::i18n::t("{0} 轮", &["3"])],
-    )));
-    assert!(unknown_max.has_text(&tr("还不知道这个模型的上下文上限，先按对话轮数显示。")));
+    assert!(unknown_max.has_text(&genmubot_client_core::i18n::t("上下文已用 {0}", &["12k"])));
     assert!(!unknown_max.elements().iter().any(|e| {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))

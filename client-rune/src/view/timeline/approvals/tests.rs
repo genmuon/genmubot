@@ -47,6 +47,12 @@ fn decoded(raw: &str) -> Value {
     crate::fixtures::gmail_preview(raw)
 }
 
+/// What stands beside the name of the fact keyed `key`.
+fn fact_value(rt: &Runtime<State>, key: &str) -> Option<String> {
+    rt.find(key)?;
+    words(rt, key).into_iter().nth(1)
+}
+
 /// Every piece of text inside the element keyed `key`, top to bottom.
 fn words(rt: &Runtime<State>, key: &str) -> Vec<String> {
     let all = rt.elements();
@@ -295,7 +301,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
                 "v1 › pages",
                 "notify",
                 "是",
-                "page id",
+                "上级页面",
                 "甲",
                 "乙",
                 "第一段",
@@ -304,7 +310,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
         (
             json!({"id":"a","connector":"notion","status":"pending","payload_hash":"h",
                 "request":{"method":"TOOL","path":"/patch_page","body":{"page_id":"fixture"}}}),
-            vec!["使用工具 patch page", "fixture"],
+            vec!["编辑页面", "fixture"],
         ),
         (
             json!({"id":"a","connector":"gmail","status":"pending","payload_hash":"h",
@@ -313,9 +319,14 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
             vec![
                 "发邮件",
                 "合成信件",
-                "发给 to@example.invalid，抄送 cc@example.invalid",
-                "发件人\u{2003}me@example.invalid",
-                "回信地址\u{2003}back@example.invalid",
+                "收件人",
+                "to@example.invalid",
+                "抄送",
+                "cc@example.invalid",
+                "发件人",
+                "me@example.invalid",
+                "回信地址",
+                "back@example.invalid",
                 "正文",
             ],
         ),
@@ -460,33 +471,31 @@ fn decorator_approval_card_formats_gates_readiness_and_binds_payload_hash() {
 
 #[test]
 fn approval_rows_distinguish_empty_values_and_list_boundaries() {
-    let mut shown = Vec::new();
-    for value in [json!(null), json!(""), json!([]), json!({})] {
-        rows("value", &value, 0, &mut shown);
-    }
-    assert_eq!(
+    let facts = |name: &str, value: Value| {
+        let mut shown = Vec::new();
+        read(name, &value, &mut shown);
         shown
-            .iter()
-            .map(|(_, _, said)| said.as_str())
-            .collect::<Vec<_>>(),
-        ["空值", "空文字", "空列表", "空对象"]
-    );
-    let mut listed = Vec::new();
-    rows("tags", &json!(["甲、乙", "丙"]), 0, &mut listed);
+    };
+    for (value, said) in [
+        (json!(null), "空值"),
+        (json!(""), "空文字"),
+        (json!([]), "空列表"),
+        (json!({}), "空对象"),
+    ] {
+        assert_eq!(facts("value", value), [Fact::new("value", said)]);
+    }
+    let listed = facts("tags", json!(["甲、乙", "丙"]));
+    assert_eq!(listed.len(), 1);
     assert_eq!(
-        listed,
-        vec![
-            (0, "tags".into(), "列表".into()),
-            (1, "1".into(), "甲、乙".into()),
-            (1, "2".into(), "丙".into()),
-        ]
+        listed[0]
+            .said
+            .iter()
+            .map(|one| one.words.as_str())
+            .collect::<Vec<_>>(),
+        ["甲、乙", "丙"]
     );
-    let mut one = Vec::new();
-    rows("tags", &json!(["甲", "乙、丙"]), 0, &mut one);
-    assert_ne!(listed, one);
-    let mut object = Vec::new();
-    rows("tags", &json!({"1":"甲、乙","2":"丙"}), 0, &mut object);
-    assert_ne!(listed, object);
+    assert_ne!(listed, facts("tags", json!(["甲", "乙、丙"])));
+    assert_ne!(listed, facts("tags", json!({"1":"甲、乙","2":"丙"})));
     // A present empty body/query is not silently treated as an absent one.
     for (value, expected) in [
         (json!(null), "空值"),
@@ -503,6 +512,247 @@ fn approval_rows_distinguish_empty_values_and_list_boundaries() {
 }
 
 #[test]
+fn nested_fields_read_as_facts_and_every_value_is_said() {
+    let body = json!({
+        "parent": {"type": "page_id", "page_id": "p-1"},
+        "properties": {"title": {"title": [{"text": {"content": "订位记录"}}]}},
+        "children": [
+            {"object": "block", "type": "paragraph", "paragraph":
+                {"rich_text": [{"type": "text", "text": {"content": "第一段", "link": null}}]}},
+            {"object": "block", "type": "divider", "divider": {}},
+        ],
+        "start": {"dateTime": "19:00", "timeZone": "Asia/Tokyo"},
+        "archived": false,
+    });
+    let mut shown = Vec::new();
+    read("", &body, &mut shown);
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|fact| {
+            let said = fact.said.iter().map(|one| {
+                let more = one
+                    .more
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value}"));
+                format!("{}|{}", one.words, more.collect::<Vec<_>>().join(", "))
+            });
+            (fact.name.as_str(), said.collect::<Vec<_>>())
+        })
+        .collect();
+    let one = |said: &str| vec![format!("{said}|")];
+    assert_eq!(shown[0], ("上级页面", one("p-1")));
+    assert_eq!(shown[1], ("标题", one("订位记录")));
+    // A paragraph leads with its text; its kind and what else it carries follow.
+    let (name, said) = &shown[2];
+    assert_eq!((*name, said.len()), ("内容", 2));
+    assert!(said[0].starts_with("第一段|"), "{said:?}");
+    for part in ["段落", "空值"] {
+        assert!(said[0].contains(part), "{part}: {said:?}");
+    }
+    assert!(
+        said[1].contains("分隔线") && said[1].contains("空对象"),
+        "{said:?}"
+    );
+    assert_eq!(shown[3], ("开始时间", one("19:00")));
+    assert_eq!(shown[4], ("开始时间时区", one("Asia/Tokyo")));
+    assert_eq!(shown[5], ("archived", one("否")));
+}
+
+fn asks(connector: &str, path: &str, body: Value) -> Vec<String> {
+    let rt = runtime(
+        json!({"id":"a","connector":connector,"status":"pending","payload_hash":"h",
+        "request":{"method":"POST","path":path,"body":body}}),
+    );
+    words(&rt, "action-a")
+}
+
+#[test]
+fn an_item_of_a_list_says_what_is_done_with_its_words() {
+    let said = |body: Value| asks("notion", "/v1/x", body);
+    let shown = said(json!({"operations":[{"insert":{"text":"甲"}},{"delete":{"text":"乙"}}]}));
+    for (name, value) in [("insert", "甲"), ("delete", "乙")] {
+        let at = shown.iter().position(|one| one == name);
+        let at = at.unwrap_or_else(|| panic!("{name}: {shown:?}"));
+        assert_eq!(shown[at + 1], value, "{shown:?}");
+    }
+    let shown = said(json!({"moves":[{"from":{"name":"甲"},"to":{"name":"乙"}}]}));
+    for (name, value) in [("from 名称", "甲"), ("to 名称", "乙")] {
+        let at = shown.iter().position(|one| one == name);
+        let at = at.unwrap_or_else(|| panic!("{name}: {shown:?}"));
+        assert_eq!(shown[at + 1], value, "{shown:?}");
+    }
+    // One field may lead without its name, a second one may not.
+    let one = item(&json!({"title":"甲","content":"乙"}));
+    assert_eq!(one.words, "甲");
+    assert_eq!(one.more, [("内容".to_owned(), "乙".to_owned())]);
+    // A value stays in a piece of its own, whatever it is made to look like.
+    let fake = "y\u{2003}notify\u{2002}no";
+    let shown = said(json!({"updates":[{"old":"x","new":fake}]}));
+    assert!(shown.iter().any(|one| one == fake), "{shown:?}");
+    // What holds nothing else is still something that is sent.
+    for body in [
+        json!({"part":{"object":"block"}}),
+        json!([{"object":"block"}]),
+    ] {
+        assert!(said(body).iter().any(|one| one == "block"));
+    }
+    let shown = said(json!({"unpublish":{"publish":true}}));
+    assert!(
+        shown.iter().any(|one| one == "unpublish publish"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn only_a_letter_that_is_shown_goes_without_its_path() {
+    let shown = asks("custom", "/users/me/messages/send", json!({"x":"1"}));
+    assert!(
+        shown
+            .iter()
+            .any(|one| one == "users › me › messages › send"),
+        "{shown:?}"
+    );
+}
+
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Names that only hold a value, which the card may leave out.
+    const HOLDS: [&str; 6] = [
+        "content",
+        "text",
+        "rich_text",
+        "properties",
+        "dateTime",
+        "date_time",
+    ];
+    const LEADS: [&str; 3] = ["title", "name", "email"];
+
+    fn request() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(json!("")),
+            any::<bool>().prop_map(Value::Bool),
+            Just(json!(0)),
+        ];
+        // `own` becomes a name found nowhere else, so its absence shows.
+        let key = prop::sample::select(
+            [
+                &HOLDS[..],
+                &LEADS,
+                &[
+                    "own", "own a", "own b", "to", "from", "status", "type", "object", "", "_",
+                ],
+            ]
+            .concat(),
+        );
+        leaf.prop_recursive(5, 40, 4, move |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::vec((key.clone(), inner), 0..4)
+                    .prop_map(|all| all.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+            ]
+        })
+        .prop_map(|value| json!({"items":[value.clone()],"rest":value}))
+    }
+
+    /// What the card must say: a value, and the names it must stand under.
+    type Must = Vec<(Vec<String>, String)>;
+
+    /// Gives every value and every `own` name words of its own, and lists what the card must say.
+    fn expect(value: Value, way: &[String], item: bool, n: &mut usize, must: &mut Must) -> Value {
+        let next = |n: &mut usize, what: &str| {
+            *n += 1;
+            format!("{what}{n}z")
+        };
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                let mut fields: Vec<_> = fields
+                    .into_iter()
+                    .map(|(key, value)| match key.starts_with("own") {
+                        true => (next(n, "own"), value),
+                        false => (key, value),
+                    })
+                    .collect();
+                // A kind names the field beside it, or is one the card has words for.
+                let beside = fields.iter().map(|(key, _)| key).find(|key| *key != "type");
+                let kind = beside.cloned().unwrap_or_else(|| "paragraph".into());
+                let mut kinds = false;
+                for (key, value) in &mut fields {
+                    if key == "type" {
+                        *value = json!(kind);
+                        kinds = true;
+                    }
+                }
+                if kinds && field_name(&kind) == kind.replace('_', " ") {
+                    must.push((way.to_vec(), kind.clone()));
+                }
+                let walk = |(key, value): (String, Value)| {
+                    if key == "type" {
+                        return (key, value);
+                    }
+                    let holds = HOLDS.contains(&key.as_str())
+                        || kinds && key == kind
+                        || item && LEADS.contains(&key.as_str()) && value.is_string();
+                    let mut way = way.to_vec();
+                    way.extend((!holds).then(|| field_name(&key)));
+                    let value = expect(value, &way, false, n, must);
+                    (key, value)
+                };
+                Value::Object(fields.into_iter().map(walk).collect())
+            }
+            Value::Array(items) if !items.is_empty() => items
+                .into_iter()
+                .map(|value| expect(value, way, true, n, must))
+                .collect(),
+            value => {
+                *n += 1;
+                let value = match value {
+                    Value::String(_) => json!(format!("said{n}z")),
+                    Value::Number(_) => json!(7_000_000 + *n),
+                    other => other,
+                };
+                must.push((way.to_vec(), plain(&value)));
+                value
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn every_value_stands_under_every_name_that_changes_it(body in request()) {
+            let mut must = Vec::new();
+            let body = expect(body, &[], false, &mut 0, &mut must);
+            let mut facts = Vec::new();
+            read("", &body, &mut facts);
+            // Each piece of the card under all the names it is drawn beside.
+            let mut shown = Vec::new();
+            for Fact { name, said } in facts {
+                for Said { words, more } in said {
+                    shown.extend(more.into_iter().map(|(own, value)| (format!("{name} {own}"), value)));
+                    shown.push((name.clone(), words));
+                }
+            }
+            for (way, value) in must {
+                // In a list, a page's part is said in words.
+                let part = part_kind("type", &json!(value)).unwrap_or_default();
+                let part = if part.is_empty() { &value } else { &part };
+                let said = shown.iter().any(|(name, said)| {
+                    said.lines().any(|line| line == value || line == part) && way.iter().all(|key| name.contains(key))
+                });
+                prop_assert!(said, "{way:?} {value}: {body} {shown:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_gmail_send_keeps_the_actual_account_place_and_query() {
     let mut rt = runtime(json!({"id":"a","connector":"gmail","status":"pending",
             "connector_account":"owner@example.invalid",
@@ -514,7 +764,8 @@ fn a_gmail_send_keeps_the_actual_account_place_and_query() {
     let card = words(&rt, "action-a");
     for said in [
         "发邮件",
-        "账号\u{2003}owner@example.invalid",
+        "账号",
+        "owner@example.invalid",
         "周五聚餐",
         "七点见",
         "位置",
@@ -889,11 +1140,8 @@ fn connector_target_and_mail_delete_render_before_decision() {
             .and_then(|item| item.text)
     };
     assert_eq!(shown(&mcp, "approval-title").as_deref(), Some("Notion"));
-    assert_eq!(
-        shown(&mcp, "approval-target").as_deref(),
-        Some("使用工具 patch page")
-    );
-    assert_eq!(words(&mcp, "approval-payload"), ["page id", "fixture"]);
+    assert_eq!(shown(&mcp, "approval-target").as_deref(), Some("编辑页面"));
+    assert_eq!(words(&mcp, "approval-payload"), ["页面", "fixture"]);
     let delete = runtime(
         json!({"id":"d","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"DELETE","path":"/a42c77a1-5963/messages/44","query":{"folder":"INBOX"}}}),
@@ -909,12 +1157,7 @@ fn connector_target_and_mail_delete_render_before_decision() {
 
 #[test]
 fn forwarded_mail_and_primary_files_render_before_decision() {
-    let shown = |rt: &Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|item| item.key.as_deref() == Some(key))
-            .and_then(|item| item.text)
-    };
+    let shown = fact_value;
     let forward = runtime(
         json!({"id":"f","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"POST","path":"/box/send","body":{"to":["to@example.invalid"],
@@ -942,6 +1185,21 @@ fn forwarded_mail_and_primary_files_render_before_decision() {
                 "files":["/Users/me/报价.pdf"]}}}),
     );
     assert!(files.find("edit-letter-p").is_none());
+    // A file whose name could not be read is still named as one that goes along.
+    let unnamed = runtime(
+        json!({"id":"g","connector":"gmail","status":"pending","payload_hash":"h",
+            "gmail_preview":{"to":"to@example.invalid","files":["a.pdf",null],
+                "body":{"plain":"see it"}},
+            "request":{"method":"POST","path":"/users/me/messages/send","body":{"raw":"RnJvbTo"}}}),
+    );
+    assert_eq!(
+        shown(&unnamed, "approval-mail-file-0").as_deref(),
+        Some("a.pdf")
+    );
+    assert_eq!(
+        shown(&unnamed, "approval-mail-file-1").as_deref(),
+        Some("未命名")
+    );
     assert!(files.find("approval-mail-change").is_none());
 }
 
@@ -983,28 +1241,17 @@ fn outgoing_mail_approval_names_the_sender_and_targets_before_decision() {
                 "subject":"合成信件","text":"正文","draft":"7","reply_to":"19",
                 "in_reply_to":"<unused@example.invalid>"}}}),
     );
-    let shown = |key: &str| {
-        mail.elements()
-            .into_iter()
-            .find(|item| item.key.as_deref() == Some(key))
-            .and_then(|item| item.text)
-            .unwrap_or_else(|| panic!("missing {key}"))
-    };
+    let shown = |key: &str| fact_value(&mail, key).unwrap_or_else(|| panic!("missing {key}"));
     assert_eq!(shown("approval-mail-subject"), "合成信件");
-    assert!(shown("approval-mail-recipients").contains("cc@example.invalid"));
+    assert_eq!(shown("approval-mail-recipients"), "to@example.invalid");
+    assert_eq!(shown("approval-mail-cc"), "cc@example.invalid");
     for (key, expected) in [
-        (
-            "approval-mail-sender",
-            "发件人\u{2003}sender@example.invalid",
-        ),
+        ("approval-mail-sender", "sender@example.invalid"),
         (
             "approval-mail-reply-target",
-            "回复\u{2003}Work\u{2003}#19\u{2003}原信主题",
+            "Work\u{2003}#19\u{2003}原信主题",
         ),
-        (
-            "approval-mail-draft-target",
-            "替换草稿\u{2003}草稿箱\u{2003}#7",
-        ),
+        ("approval-mail-draft-target", "草稿箱\u{2003}#7"),
     ] {
         assert_eq!(shown(key), expected);
     }
@@ -1054,15 +1301,10 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
             Some(MailAction::ReadApproval { scope, ids: None })
                 if scope.session == 7 && scope.island == "unopened" && scope.address.is_none()
         ));
-        let shown = |mail: &Runtime<State>, key: &str| {
-            mail.elements()
-                .into_iter()
-                .find(|item| item.key.as_deref() == Some(key))
-                .and_then(|item| item.text)
-        };
+        let shown = fact_value;
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人\u{2003}正在读取")
+            Some("正在读取")
         );
         mail.update(|state, _| {
             let b = state.mail.boxes.get_mut("unopened").unwrap();
@@ -1075,11 +1317,11 @@ fn outgoing_mail_approval_reads_an_unopened_mailbox_and_shows_a_stored_reply() {
         mail.frame(0.0);
         assert_eq!(
             shown(&mail, "approval-mail-sender").as_deref(),
-            Some("发件人\u{2003}sender@example.invalid")
+            Some("sender@example.invalid")
         );
         assert_eq!(
             shown(&mail, "approval-mail-reply-target").as_deref(),
-            Some("回复\u{2003}<original@example.invalid>")
+            Some("<original@example.invalid>")
         );
         assert!(mail.find("approval-mail-draft-target").is_none());
         assert!(mail.find("approval-payload").is_none());
@@ -1110,7 +1352,7 @@ fn a_write_changes_in_place_and_runs_as_changed() {
             .unwrap_or_else(|| panic!("{word} in {said:?}"))
     };
     assert!(
-        at("head") < at("title") && at("base") < at("title"),
+        at("head") < at("标题") && at("base") < at("标题"),
         "{said:?}"
     );
     edit(&mut rt, "p");

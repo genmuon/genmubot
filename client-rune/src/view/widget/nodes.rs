@@ -12,6 +12,7 @@ const SELECT_PREFIX: &str = "widget-select:";
 const GAP: f32 = 8.0;
 const SIDE: f32 = 14.0;
 const CHART: f32 = 64.0;
+const DRAWN: f32 = 360.0;
 const BAR_GAP: f32 = 4.0;
 const MAX_BARS: usize = 64;
 const MAX_LINE_POINTS: usize = 512;
@@ -68,6 +69,17 @@ impl<'a> Cx<'a> {
     }
     fn is_reply(&self) -> bool {
         self.reply.is_some()
+    }
+    /// What a group of parts stands on: a card, or a tinted block when a bubble is around it.
+    fn block(&self) -> El {
+        if self.in_bubble() {
+            T::inset(self.k)
+        } else {
+            T::card(self.k)
+        }
+    }
+    fn in_bubble(&self) -> bool {
+        self.is_reply() && !self.pane
     }
     fn with_room(&self, room: f32) -> Self {
         Self { room, ..*self }
@@ -247,7 +259,7 @@ pub(super) fn answer(
         } else if field_row(node) {
             let mut rows = Vec::new();
             push_fields(&mut rows, cx, node, &root);
-            let list = panels::list(k, rows);
+            let list = panels::list_rows(k, cx.block(), rows);
             if matches!(kind, "pairs" | "rows" | "spread") {
                 list.key(format!("widget-{kind}-{root}"))
             } else {
@@ -349,9 +361,10 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
     if is_group(kind)
         && let Some(groups) = pair_groups(cells)
     {
+        let columns = field_columns(&inset, node, &groups);
         groups
             .into_iter()
-            .for_each(|(n, items)| push_pairs(rows, &inset, n, items));
+            .for_each(|g| push_pairs(rows, &inset, g, &columns));
         return;
     }
     if rows.is_empty()
@@ -392,8 +405,8 @@ fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
         }
         return;
     }
-    if let Some((name, items)) = named_pairs(node) {
-        push_pairs(rows, &inset, name, items);
+    if let Some(group) = named_pairs(node) {
+        push_pairs(rows, &inset, group, &field_columns(&inset, node, &[group]));
         return;
     }
     let line = match kind {
@@ -433,29 +446,209 @@ impl<'a> PairRow<'a> {
         }
     }
 
-    fn render(self, cx: &Cx, over: bool) -> El {
+    /// `reach` is the space above and below the row, which the lines between columns cross.
+    fn render(self, cx: &Cx, columns: &Columns, reach: f32) -> El {
         let (k, room) = (cx.k, cx.room - self.dot_w);
-        let line = if over || self.value_w + self.label_w + GAP > room {
-            let note = note_words(k, &[&self.notes], room).concat();
+        let note = self.notes.join(" / ");
+        let name = wmuted(k, 13.0, self.label.to_owned());
+        if columns.name > 0.0 && !columns.over {
+            let after = if columns.note { "" } else { &note };
+            let value = if columns.words && after.is_empty() {
+                wtxt(k, 13.0, 400.0, k.c.text_base, self.value)
+            } else {
+                amount(k, self.value, after, 13.0)
+            };
+            let name = match self.tone {
+                Some(ink) => row()
+                    .gap(GAP)
+                    .items_start()
+                    .child(dot(8.0, ink).mt(5.0))
+                    .child(name.shrink()),
+                None => name,
+            };
+            return columns.line(k, name, value, || note_text(k, note), reach);
+        }
+        let line = if columns.over || self.value_w + self.label_w + GAP > room {
             vcol(2.0)
-                .children((!self.label.is_empty()).then(|| wmuted(k, 13.0, self.label.to_owned())))
-                .child(figure(k, self.value, note, true).w_full())
+                .children((!self.label.is_empty()).then_some(name))
+                .child(amount(k, self.value, &note, 13.0).w_full())
         } else {
-            let left = room - self.label_w - GAP;
-            let note = note_words(k, &[&self.notes], left).concat();
-            let noted = note
-                .lines()
-                .map(|l| text_width_ceil(l, tnum_font(k, 12.0, 400.0)))
-                .fold(self.value_w, f32::max);
-            hrow(GAP)
-                .child(wmuted(k, 13.0, self.label.to_owned()).grow(1.0).shrink())
-                .child(figure(k, self.value, note, false).w(noted.min(left)))
+            let wide = self.value_w + note_width(k, &note);
+            hrow(GAP).child(name.grow(1.0).shrink()).child(
+                amount(k, self.value, &note, 13.0)
+                    .w(wide.min(room - self.label_w - GAP))
+                    .align(Align::End),
+            )
         };
         match self.tone {
             Some(ink) => hrow(GAP).child(dot(8.0, ink)).child(flex(line)),
             None => line,
         }
     }
+}
+
+/// How a table of names and values lays its rows out, and what its columns are called. A note
+/// stands in a column of its own, never as small print under its figure; `note` is off when there
+/// is none, or no room, and it follows the figure on the figure's own line. The default is a
+/// plain list of facts, without columns.
+#[derive(Clone, Default)]
+struct Columns {
+    names: [String; 3],
+    over: bool,
+    /// The values are words rather than figures.
+    words: bool,
+    /// 0 for a list without columns. The last column takes what is left.
+    name: f32,
+    value: f32,
+    note: bool,
+}
+
+/// The space `ruled` puts between two columns: a line with room on each side.
+const COLUMN_GAP: f32 = 2.0 * GAP * 1.5 + 1.0;
+
+impl Columns {
+    /// The same columns for every list, so the lines of two tables one above the other meet.
+    /// Every cell and every name starts at the left of its column, figures too.
+    fn of(cx: &Cx, lists: &[Group], names: [String; 3]) -> Self {
+        let rows: Vec<_> = lists.iter().flat_map(|l| pair_rows(cx.k, l.1)).collect();
+        let most =
+            |of: fn(&PairRow, &Kit) -> f32| rows.iter().map(|r| of(r, cx.k)).fold(0.0, f32::max);
+        let head = |name: &str| text_width_ceil(name, font(cx.k, 13.0, 600.0));
+        let room = cx.room;
+        let value = most(|r, _| r.value_w).max(head(&names[1]));
+        let noted = most(|r, k| note_width(k, &r.notes.join(" / ")));
+        let figures = rows.iter().filter(|r| plain_figure(&r.value)).count();
+        // A name is whole while the others leave it the room, and a third of the table if not.
+        let named = most(|r, _| r.label_w + r.dot_w).max(head(&names[0]));
+        let name = |rest: f32| {
+            let free = (room - rest).max(room / 3.0);
+            named.max(room * 0.28).min(free)
+        };
+        let columns = Self {
+            words: figures * 2 < rows.len(),
+            value,
+            ..Self::default()
+        };
+        let least = noted.min(96.0).max(head(&names[2]));
+        let first = name(value + noted.max(least) + 2.0 * COLUMN_GAP);
+        if noted > 0.0 && room - first - value - 2.0 * COLUMN_GAP >= least {
+            return Self {
+                names,
+                name: first,
+                note: true,
+                ..columns
+            };
+        }
+        let [first, mut second, third] = names;
+        if noted > 0.0 {
+            // Both are in the one column, so it is called after both.
+            second = format!("{second} / {third}");
+        }
+        let whole = most(|r, k| r.value_w + note_width(k, &r.notes.join(" / "))).max(head(&second));
+        let name = name(whole + COLUMN_GAP);
+        Self {
+            over: room - name - COLUMN_GAP < whole.min(96.0),
+            names: [first, second, third],
+            name,
+            ..columns
+        }
+    }
+
+    /// Without the notes' column when none of these rows has a note.
+    fn for_rows(&self, k: &Kit, items: &[Value]) -> Self {
+        let noted = pair_rows(k, items).iter().any(|r| !r.notes.is_empty());
+        Self {
+            note: self.note && noted,
+            ..self.clone()
+        }
+    }
+
+    fn line(&self, k: &Kit, name: El, value: El, note: impl FnOnce() -> El, reach: f32) -> El {
+        let value = if self.note {
+            value.w(self.value)
+        } else {
+            flex(value)
+        };
+        let note = self.note.then(|| flex(note()));
+        let cells = [name.w(self.name), value].into_iter().chain(note);
+        ruled(k, row().w_full(), cells, [reach; 2])
+    }
+
+    /// The columns' names, over the columns.
+    fn head(&self, k: &Kit) -> Option<El> {
+        let [name, value, note] = &self.names;
+        (self.name > 0.0 && !self.over).then(|| {
+            let (name, value) = (group_name(k, name), group_name(k, value));
+            self.line(k, name, value, || group_name(k, note), 8.0)
+        })
+    }
+}
+
+/// The names a Bot gave a table's columns.
+fn given_names(node: &Value) -> Option<&Value> {
+    let own = &props(node)["heads"];
+    if own.is_null() {
+        node.list("c").iter().find_map(given_names)
+    } else {
+        Some(own)
+    }
+}
+
+/// What to call a column of values nobody named: true of every value in it.
+fn value_name<'a>(values: impl Iterator<Item = &'a str> + Clone) -> String {
+    let money = |v: &str| {
+        v.trim_start_matches(['+', '-', '−', ' '])
+            .starts_with(['$', '¥', '￥', '€', '£', '₩', '₹'])
+    };
+    tr(if values.clone().all(money) {
+        "金额"
+    } else if values.clone().all(plain_figure) {
+        "数值"
+    } else {
+        "内容"
+    })
+}
+
+fn plain_figure(value: &str) -> bool {
+    let num = value.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', ' ']);
+    num.starts_with(|c: char| c.is_ascii_digit())
+        && !num.contains(['-', ':', '：', '年', '月'])
+        && !num.replace(" / ", "").contains('/')
+}
+
+fn pair_names(node: &Value, groups: &[Group]) -> [String; 3] {
+    let given = given_names(node);
+    let named = |i: usize| Some(given?.get(i)?.as_nonempty_str()?.to_owned());
+    let values: Vec<_> = groups
+        .iter()
+        .flat_map(|g| g.1)
+        .map(|p| figure_note(s_or(&p[1])).0)
+        .collect();
+    [
+        named(0).unwrap_or_else(|| tr("名称")),
+        named(1).unwrap_or_else(|| value_name(values.iter().map(String::as_str))),
+        named(2).unwrap_or_else(|| tr("说明")),
+    ]
+}
+
+/// Facts among a form's fields are a plain list; with notes or names they are a table there too.
+fn field_columns(cx: &Cx, node: &Value, groups: &[Group]) -> Columns {
+    let noted = groups
+        .iter()
+        .flat_map(|g| pair_rows(cx.k, g.1))
+        .any(|r| !r.notes.is_empty());
+    if noted || given_names(node).is_some() {
+        Columns::of(cx, groups, pair_names(node, groups))
+    } else {
+        Columns::default()
+    }
+}
+
+fn pair_rows<'a>(k: &Kit, items: &'a [Value]) -> Vec<PairRow<'a>> {
+    items
+        .iter()
+        .map(|p| PairRow::new(k, s_or(&p[0]), s_or(&p[1]), color(k, p[2].as_str()), 0.0))
+        .collect()
 }
 
 fn named_pairs(node: &Value) -> Option<Group<'_>> {
@@ -492,22 +685,19 @@ fn group_name(k: &Kit, name: &str) -> El {
     wtxt(k, 13.0, 600.0, k.c.text_base, name.to_owned())
 }
 
-fn push_pairs(rows: &mut Vec<El>, cx: &Cx, name: Option<&str>, items: &[Value]) {
+fn push_pairs(rows: &mut Vec<El>, cx: &Cx, (name, items): Group, columns: &Columns) {
     rows.extend(name.map(|n| {
         panels::settings_line()
             .py(8.0)
             .child(group_name(cx.k, n).role("heading"))
     }));
-    rows.extend(items.iter().map(|p| {
-        let row = PairRow::new(
-            cx.k,
-            s_or(&p[0]),
-            s_or(&p[1]),
-            color(cx.k, p[2].as_str()),
-            0.0,
-        );
-        panels::settings_line().py(8.0).child(row.render(cx, false))
-    }));
+    let columns = columns.for_rows(cx.k, items);
+    let head = columns.head(cx.k);
+    rows.extend(
+        head.into_iter()
+            .chain(pair_lines(cx, items, &columns, 8.0))
+            .map(|l| panels::settings_line().py(8.0).child(l)),
+    );
 }
 
 fn aside(value: &str) -> Option<(String, Vec<String>)> {
@@ -539,19 +729,14 @@ fn figure_note(value: &str) -> (String, Vec<String>) {
 }
 
 fn note_text(k: &Kit, note: String) -> El {
-    ntxt(k, 12.0, 400.0, k.c.text_muted, note).wrap_anywhere()
+    ntxt(k, 13.0, 400.0, k.c.text_muted, note).wrap_anywhere()
 }
 
-fn note_words(k: &Kit, notes: &[&[String]], room: f32) -> Vec<String> {
-    let joined: Vec<String> = notes.iter().map(|n| n.join(" / ")).collect();
-    if joined
-        .iter()
-        .any(|l| !l.is_empty() && text_width_ceil(l, tnum_font(k, 12.0, 400.0)) > room)
-    {
-        joined.into_iter().map(|s| s.replace(" / ", "\n")).collect()
-    } else {
-        joined
+fn note_width(k: &Kit, note: &str) -> f32 {
+    if note.is_empty() {
+        return 0.0;
     }
+    text_width_ceil(&format!("\u{2002}{note}"), tnum_font(k, 13.0, 400.0))
 }
 
 fn amount_rest(k: &Kit, value: &str, size: f32) -> Vec<rune::text::Span> {
@@ -591,20 +776,22 @@ fn amount_width(k: &Kit, value: &str, size: f32) -> f32 {
     .ceil()
 }
 
-fn amount(k: &Kit, value: String, size: f32) -> El {
-    let rest = amount_rest(k, &value, size);
+/// A figure, and its `note` after it on the same line.
+fn amount(k: &Kit, mut value: String, note: &str, size: f32) -> El {
+    let mut rest = amount_rest(k, &value, size);
+    if !note.is_empty() {
+        let at = value.len();
+        value.push('\u{2002}');
+        value.push_str(note);
+        let mut said = rune::text::Span::new(at, value.len())
+            .weight(400.0)
+            .color(k.c.text_muted);
+        said.size = Some(T::line(k, 13.0));
+        rest.push(said);
+    }
     ntxt(k, size, 600.0, k.c.text_base, value)
         .wrap_anywhere()
         .spans(rest)
-}
-
-fn figure(k: &Kit, value: String, note: String, start: bool) -> El {
-    let a = if start { Align::Start } else { Align::End };
-    col()
-        .min_w(0.0)
-        .gap(2.0)
-        .child(amount(k, value, 13.0).w_full().align(a))
-        .children((!note.is_empty()).then(|| note_text(k, note).w_full().align(a)))
 }
 
 fn compared(node: &Value) -> bool {
@@ -617,45 +804,83 @@ fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: [f32; 2]
     })
 }
 
-fn frame(k: &Kit, head: Option<El>, lines: Vec<El>) -> El {
-    intersperse(T::card(k).w_full().children(head), lines, || T::hairline(k))
+fn frame(cx: &Cx, head: Option<El>, lines: Vec<El>) -> El {
+    intersperse(cx.block().children(head), lines, || T::hairline(cx.k))
 }
 
-fn band(k: &Kit) -> El {
-    row()
+/// The tinted top of a table: what it is about, then the names of its columns.
+fn band(cx: &Cx, lines: impl IntoIterator<Item = El>) -> Option<El> {
+    let mut lines = lines
+        .into_iter()
+        .map(|l| row().w_full().px(SIDE).py(8.0).child(l))
+        .peekable();
+    lines.peek()?;
+    let top = col()
         .w_full()
-        .px(SIDE)
-        .py(8.0)
         .corners([R::MD, R::MD, 0.0, 0.0])
-        .fill(T::well_fill(k))
+        .fill(if cx.in_bubble() {
+            T::inset_fill(cx.k)
+        } else {
+            T::well_fill(cx.k)
+        });
+    Some(intersperse(top, lines, || T::hairline(cx.k)))
 }
 
 fn board(cx: &Cx, node: &Value) -> Option<El> {
-    let list = |(name, items): &Group| {
-        let inset = cx.with_room((cx.room - 2.0 * SIDE).max(0.0));
-        let head = name.map(|n| band(cx.k).child(group_name(cx.k, n).role("heading")));
-        let lines = glance(cx, items, SIDE).map_or_else(
+    let inset = cx.with_room((cx.room - 2.0 * SIDE).max(0.0));
+    // Tables that belong together are drawn alike: only one on its own shows large figures.
+    let list = |(name, items): &Group, columns: &Columns, alone: bool| {
+        let large = alone.then(|| glance(cx, items, SIDE)).flatten();
+        let columns = if items.len() > 1 {
+            columns.for_rows(cx.k, items)
+        } else {
+            Columns::default()
+        };
+        let named = if large.is_none() {
+            columns.head(cx.k)
+        } else {
+            None
+        };
+        let head = band(
+            cx,
+            name.map(|n| group_name(cx.k, n).role("heading"))
+                .into_iter()
+                .chain(named),
+        );
+        let lines = large.map_or_else(
             || {
-                pair_lines(&inset, items)
+                pair_lines(&inset, items, &columns, 10.0)
                     .into_iter()
                     .map(|l| row().w_full().px(SIDE).py(10.0).child(l))
                     .collect()
             },
             |f| vec![f],
         );
-        frame(cx.k, head, lines)
+        frame(cx, head, lines)
     };
     if compared(node) {
         let groups = pair_groups(node.list("c"))?;
-        return Some(compare(cx, &groups).unwrap_or_else(|| {
-            vcol(if cx.is_reply() { GAP * 1.5 } else { GAP }).children(groups.iter().map(list))
+        let names = pair_names(node, &groups);
+        return Some(compare(cx, &groups, &names).unwrap_or_else(|| {
+            let columns = Columns::of(&inset, &groups, names);
+            vcol(if cx.is_reply() { GAP * 1.5 } else { GAP })
+                .children(groups.iter().map(|g| list(g, &columns, false)))
         }));
     }
     if let Some(figs) = stat_pairs(node) {
-        return glance(cx, &figs, SIDE).map(|f| frame(cx.k, None, vec![f]));
+        let group = (None, figs.as_slice());
+        let names = pair_names(node, &[group]);
+        return (figs.len() > 1).then(|| list(&group, &Columns::of(&inset, &[group], names), true));
+    }
+    if listed(node) && node.list("c").len() > 1 {
+        return Some(roster(cx, &[node]));
+    }
+    if gauges(node).len() > 1 {
+        return Some(meters(cx, &[node]));
     }
     let group = named_pairs(node)?;
-    (!group.1.is_empty()).then(|| list(&group))
+    let names = pair_names(node, &[group]);
+    (!group.1.is_empty()).then(|| list(&group, &Columns::of(&inset, &[group], names), true))
 }
 
 fn stat_pairs(node: &Value) -> Option<Vec<Value>> {
@@ -687,34 +912,29 @@ fn glance(cx: &Cx, items: &[Value], side: f32) -> Option<El> {
         let (name, mut notes) = strip_aside(s_or(&pair[0]));
         let (value, more) = figure_note(s_or(&pair[1]));
         notes.extend(more);
-        let num = value.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', ' ']);
-        let plain = num.starts_with(|c: char| c.is_ascii_digit())
-            && !num.contains(['-', ':', '：', '/', '年', '月']);
-        if !plain || amount_width(k, &value, 20.0) > room {
+        let note = notes.join(" / ");
+        if !plain_figure(&value)
+            || value.contains(" / ")
+            || amount_width(k, &value, 20.0) + note_width(k, &note) > room
+        {
             return None;
         }
-        cells.push((name, value, notes, color(k, pair[2].as_str())));
+        cells.push((name, value, note, color(k, pair[2].as_str())));
     }
-    let slices: Vec<_> = cells.iter().map(|c| c.2.as_slice()).collect();
-    let notes = note_words(k, &slices, room);
-    let built = cells
-        .into_iter()
-        .zip(notes)
-        .map(|((name, value, _, mark), note)| {
-            let head = row()
-                .gap(6.0)
-                .center_y()
-                .children(mark.map(|c| dot(8.0, c)))
-                .child(wmuted(k, 13.0, name.clone()).shrink());
-            flex(col())
-                .px(side)
-                .gap(4.0)
-                .role("group")
-                .label(format!("{name}: {value} {note}").trim_end().to_owned())
-                .child(head)
-                .child(amount(k, value, 20.0))
-                .children((!note.is_empty()).then(|| note_text(k, note)))
-        });
+    let built = cells.into_iter().map(|(name, value, note, mark)| {
+        let head = row()
+            .gap(6.0)
+            .center_y()
+            .children(mark.map(|c| dot(8.0, c)))
+            .child(wmuted(k, 13.0, name.clone()).shrink());
+        flex(col())
+            .px(side)
+            .gap(4.0)
+            .role("group")
+            .label(format!("{name}: {value} {note}").trim_end().to_owned())
+            .child(head)
+            .child(amount(k, value, &note, 20.0))
+    });
     Some(intersperse(
         row().w_full().py(12.0).items_start(),
         built,
@@ -722,8 +942,8 @@ fn glance(cx: &Cx, items: &[Value], side: f32) -> Option<El> {
     ))
 }
 
-fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
-    let k = cx.k;
+fn compare(cx: &Cx, groups: &[Group], names_of: &[String; 3]) -> Option<El> {
+    let (k, [first, value_head, note_head]) = (cx.k, names_of);
     type Cell<'a> = (&'a Value, Vec<String>);
     let mut rows: Vec<(String, Vec<Option<Cell<'_>>>)> = Vec::new();
     for (ci, (_, items)) in groups.iter().enumerate() {
@@ -777,62 +997,90 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
                     }
                 })
                 .collect();
-            (
-                name,
-                whole,
-                if same {
-                    first.join(" / ")
-                } else {
-                    String::new()
-                },
-                built,
-            )
+            (whole, built)
         })
         .collect();
-    let (gap, count, room) = (
-        2.0 * GAP * 1.5 + 1.0,
-        groups.len() as f32,
-        cx.room - 2.0 * SIDE,
-    );
+    let (gap, count, room) = (COLUMN_GAP, groups.len() as f32, cx.room - 2.0 * SIDE);
     let names = lines
         .iter()
-        .map(|(n, _, a, _)| {
-            text_width_ceil(n, font(k, 13.0, 400.0))
-                .max(text_width_ceil(a, tnum_font(k, 12.0, 400.0)))
-        })
-        .fold(0f32, f32::max)
+        .map(|(n, _)| text_width_ceil(n, font(k, 13.0, 400.0)))
+        .fold(text_width_ceil(first, font(k, 13.0, 600.0)), f32::max)
         .min(room / (count + 1.0));
-    let figures = lines
-        .iter()
-        .flat_map(|r| &r.3)
-        .map(|(v, _, m)| amount_width(k, v, 13.0) + if m.is_some() { 8.0 + GAP } else { 0.0 })
-        .fold(72f32, f32::max);
-    let (beside, under) = (
-        (room - names - gap * count) / count,
-        (room - gap * (count - 1.0)) / count,
-    );
-    let (cell, over) = if figures <= beside {
-        (beside, false)
+    let head_w = |name: &str| text_width_ceil(name, font(k, 13.0, 600.0));
+    // Each group's figures, and the notes that stand beside them in a column of their own.
+    let mut parts: Vec<(f32, f32)> = (0..groups.len())
+        .map(|i| {
+            let cells = lines.iter().map(|r| &r.1[i]);
+            cells.fold((0f32, 0f32), |(v, n), (val, notes, mark)| {
+                let dot = if mark.is_some() { 8.0 + GAP } else { 0.0 };
+                (
+                    v.max(amount_width(k, val, 13.0) + dot),
+                    n.max(note_width(k, &notes.join(" / "))),
+                )
+            })
+        })
+        .collect();
+    let noted = parts.iter().any(|p| p.1 > 0.0);
+    let figures = parts.iter().map(|p| p.0).fold(72f32, f32::max);
+    let beside = room - names - gap * count;
+    let under = (room - gap * (count - 1.0)) / count;
+    let (widths, over): (Vec<f32>, _) = if noted {
+        let mut asked = 0.0;
+        for (figure, note) in &mut parts {
+            *figure = figure.max(head_w(value_head));
+            if *note > 0.0 {
+                *note = note.max(head_w(note_head));
+                asked += gap;
+            }
+            asked += *figure + *note;
+        }
+        // Without room for the notes' columns, each group is a table of its own.
+        if asked > beside {
+            return None;
+        }
+        let spare = (beside - asked) / count;
+        for (figure, note) in &mut parts {
+            *(if *note > 0.0 { note } else { figure }) += spare;
+        }
+        let whole = |(v, n): &(f32, f32)| if *n > 0.0 { v + gap + n } else { *v };
+        (parts.iter().map(whole).collect(), false)
+    } else if figures <= beside / count {
+        (vec![beside / count; groups.len()], false)
     } else if figures <= under {
-        (under, true)
+        (vec![under; groups.len()], true)
     } else {
         return None;
     };
-    let head = groups.iter().any(|(n, _)| n.is_some()).then(|| {
-        let a = if over { Align::Start } else { Align::End };
+    let named = groups.iter().any(|(n, _)| n.is_some());
+    let head = named.then(|| {
         let heads = groups
             .iter()
-            .map(|(n, _)| group_name(k, n.unwrap_or_default()).w(cell).align(a));
+            .zip(&widths)
+            .map(|((n, _), w)| group_name(k, n.unwrap_or_default()).w(*w));
         ruled(
             k,
-            band(k),
-            (!over).then(|| el().w(names)).into_iter().chain(heads),
+            row().w_full(),
+            (!over)
+                .then(|| group_name(k, if noted { "" } else { first }).w(names))
+                .into_iter()
+                .chain(heads),
             [8.0; 2],
         )
     });
+    // Two columns under each name need names of their own.
+    let below = noted.then(|| {
+        let cells = parts.iter().flat_map(|(figure, note)| {
+            let value = group_name(k, value_head).w(*figure);
+            let note = (*note > 0.0).then(|| group_name(k, note_head).w(*note));
+            std::iter::once(value).chain(note)
+        });
+        let cells = std::iter::once(group_name(k, first).w(names)).chain(cells);
+        ruled(k, row().w_full(), cells, [8.0; 2])
+    });
+    let head = band(cx, head.into_iter().chain(below));
     let built = lines
         .into_iter()
-        .map(|(name, whole, row_aside, cells)| {
+        .map(|(name, cells)| {
             let mut said = String::new();
             for (i, ((cn, _), (val, notes, _))) in groups.iter().zip(&cells).enumerate() {
                 if i > 0 {
@@ -847,37 +1095,30 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
                     }
                 }
             }
-            let dot_w = if cells.iter().any(|c| c.2.is_some()) {
-                8.0 + GAP
-            } else {
-                0.0
-            };
-            let slices: Vec<_> = cells.iter().map(|c| c.1.as_slice()).collect();
-            let notes = note_words(k, &slices, cell - dot_w);
             let line_box = row()
                 .w_full()
                 .px(SIDE)
                 .py(10.0)
-                .label(format!("{whole}: {said}"));
-            let named = col()
-                .gap(2.0)
-                .child(wmuted(k, 13.0, name))
-                .children((!row_aside.is_empty()).then(|| note_text(k, row_aside)));
-            let cells = cells.into_iter().zip(notes).map(|((val, _, mark), note)| {
-                let e = figure(k, val, note, over);
-                match mark {
-                    Some(ink) => {
-                        let r = row().w(cell).gap(GAP).items_start();
-                        (if over { r } else { r.justify_end() })
+                .label(format!("{name}: {said}"));
+            let named = wmuted(k, 13.0, name);
+            let cells = cells.into_iter().zip(&parts).zip(&widths).flat_map(
+                |(((val, notes, mark), (figure, note)), w)| {
+                    let e = amount(k, val, "", 13.0);
+                    let e = match mark {
+                        Some(ink) => row()
+                            .gap(GAP)
+                            .items_start()
                             .child(dot(8.0, ink).mt(5.0))
-                            .child(e.shrink())
-                    }
-                    None => e.w(cell),
-                }
-            });
+                            .child(e.shrink()),
+                        None => e,
+                    };
+                    let said = (*note > 0.0).then(|| note_text(k, notes.join(" / ")).w(*note));
+                    std::iter::once(e.w(if noted { *figure } else { *w })).chain(said)
+                },
+            );
             if over {
-                let name_row = std::iter::once(named.w(cell).pb(4.0))
-                    .chain((1..groups.len()).map(|_| el().w(cell)));
+                let name_row = std::iter::once(named.w(widths[0]).pb(4.0))
+                    .chain(widths[1..].iter().map(|w| el().w(*w)));
                 line_box.child(
                     col()
                         .w_full()
@@ -894,35 +1135,345 @@ fn compare(cx: &Cx, groups: &[Group]) -> Option<El> {
             }
         })
         .collect();
-    Some(frame(k, head, built))
+    Some(frame(cx, head, built))
 }
 
-fn pair_lines(cx: &Cx, items: &[Value]) -> Vec<El> {
-    let rows: Vec<_> = items
-        .iter()
-        .map(|p| {
-            PairRow::new(
-                cx.k,
-                s_or(&p[0]),
-                s_or(&p[1]),
-                color(cx.k, p[2].as_str()),
-                0.0,
-            )
+fn pair_lines(cx: &Cx, items: &[Value], columns: &Columns, reach: f32) -> Vec<El> {
+    pair_rows(cx.k, items)
+        .into_iter()
+        .map(|r| r.render(cx, columns, reach))
+        .collect()
+}
+
+/// Rows that only say something make a table. One with a control of its own is a setting.
+fn listed(node: &Value) -> bool {
+    let plain = |r: &Value| tag(r) == "row" && r.list("c").iter().all(|c| tag(c) == "badge");
+    match tag(node) {
+        "rows" => !node.list("c").is_empty() && node.list("c").iter().all(plain),
+        _ => plain(node),
+    }
+}
+
+/// What a row says: its name, its state, what there is to say of it, how much.
+fn row_said(r: &Value) -> [String; 4] {
+    let states = str_of(r, "tag")
+        .into_iter()
+        .chain(r.list("c").iter().filter_map(|c| str_of(c, "value")));
+    let notes = props(r).list("notes").iter();
+    let said = notes
+        .filter_map(|n| n[0].as_nonempty_str())
+        .chain(str_of(r, "meta"));
+    [
+        str_of(r, "title").unwrap_or_default().to_owned(),
+        states.collect::<Vec<_>>().join(" / "),
+        said.collect::<Vec<_>>().join(" / "),
+        str_of(r, "value").unwrap_or_default().to_owned(),
+    ]
+}
+
+/// The rows of a run of lists, and the names the Bot gave their columns.
+fn listed_rows<'a>(nodes: &[&'a Value]) -> (Vec<&'a Value>, Option<&'a Value>) {
+    let rows = nodes.iter().flat_map(|n| match tag(n) {
+        "rows" => n.list("c").iter().collect(),
+        _ => vec![*n],
+    });
+    (rows.collect(), nodes.iter().find_map(|n| given_names(n)))
+}
+
+/// How far a thing has come, in the shapes of `steps`: an open ring is still to do, a half-filled
+/// one is under way, a barred one is stuck, a full one with a tick is done.
+fn state_mark(k: &Kit, tone: Option<&str>) -> El {
+    const D: f32 = 18.0;
+    let ink = ink(k, tone).unwrap_or(k.c.text_muted);
+    if tone == Some("success") {
+        return row()
+            .size(D, D)
+            .radius(R::PILL)
+            .center()
+            .fill(ink)
+            .child(ico(k.glyph.check, 13.0, k.c.knob_on));
+    }
+    let circle = |r: f32, to: f32| arc(D / 2.0, D / 2.0, r, -FRAC_PI_2, -FRAC_PI_2 + to);
+    let mut shape =
+        Shape::new()
+            .view_box(D, D)
+            .stroke_with(circle(7.5, TAU), true, 1.75, LineCap::Round, ink);
+    shape = match tone {
+        None | Some("muted" | "text") => shape,
+        Some("danger") => shape.stroke(vec![[6.0, D / 2.0], [D - 6.0, D / 2.0]], 1.75, ink),
+        _ => shape.fill(circle(4.5, PI), ink),
+    };
+    canvas(shape).size(D, D)
+}
+
+/// Things under way, gathered by how they stand: the state once, with its mark, and under it a
+/// line for each thing. It is a progress report and not a table, so it has no columns to name.
+/// None for a list whose rows have no states, or nearly as many states as rows to tell apart.
+fn progress_list(cx: &Cx, nodes: &[&Value]) -> Option<El> {
+    const INDENT: f32 = 18.0 + GAP;
+    const SPACE: f32 = 16.0;
+    let (k, room) = (cx.k, cx.room - 2.0 * SIDE - INDENT);
+    let (rows, given) = listed_rows(nodes);
+    let said: Vec<_> = rows.iter().map(|r| row_said(r)).collect();
+    let mut states: Vec<&str> = Vec::new();
+    for s in &said {
+        if !states.contains(&s[1].as_str()) {
+            states.push(&s[1]);
+        }
+    }
+    if rows.len() < 2 || states.contains(&"") || states.len() > 4 {
+        return None;
+    }
+    // The figure says what it is: nothing above it does.
+    let unit = given.and_then(|g| g["value"].as_nonempty_str());
+    let unit_w = unit.map_or(0.0, |u| text_width_ceil(u, font(k, 13.0, 400.0)) + 6.0);
+    let most = |i: usize, face: TextStyle| {
+        said.iter()
+            .map(|s| text_width_ceil(&s[i], face))
+            .fold(0.0, f32::max)
+    };
+    let name = most(0, font(k, 13.0, 500.0));
+    let note = most(2, font(k, 13.0, 400.0));
+    let figure = Some(most(3, tnum_font(k, 13.0, 600.0)))
+        .filter(|w| *w > 0.0)
+        .map_or(0.0, |w| (w + unit_w).min(room / 2.0));
+    let gap = |w: f32| if w > 0.0 { SPACE } else { 0.0 };
+    // In one line while the names are whole; if not, what is said of a thing goes under its name.
+    let wide = name + gap(note) + note.min(160.0) + gap(figure) + figure <= room;
+    let line = |node: &Value, s: &[String; 4]| {
+        let title = wtxt(k, 13.0, 500.0, k.c.text_base, s[0].clone()).wrap_anywhere();
+        let title = match str_of(node, "icon").and_then(glyph) {
+            Some(g) => row()
+                .gap(6.0)
+                .items_start()
+                .child(ico(g, 16.0, k.c.icon_base))
+                .child(title.shrink()),
+            None => title,
+        };
+        let says = wmuted(k, 13.0, s[2].clone()).wrap_anywhere();
+        let much = (!s[3].is_empty()).then(|| {
+            hrow(6.0)
+                .children(unit.map(|u| wmuted(k, 13.0, u.to_owned())))
+                .child(amount(k, s[3].clone(), "", 13.0).shrink())
+        });
+        let facts = s[1..].iter().filter(|s| !s.is_empty()).cloned();
+        let label = format!("{}: {}", s[0], facts.collect::<Vec<_>>().join(", "));
+        let body = row().w_full().gap(SPACE).items_start();
+        if wide {
+            body.child(title.w(name))
+                .child(flex(says))
+                .children(much.map(|m| m.w(figure)))
+                .label(label)
+        } else {
+            let under = (!s[2].is_empty() || much.is_some()).then(|| {
+                body.children((!s[2].is_empty()).then(|| flex(says)))
+                    .children(much.map(|m| m.w(figure)))
+            });
+            vcol(2.0).child(title).children(under).label(label)
+        }
+    };
+    let groups = states.iter().map(|state| {
+        let mine: Vec<_> = (rows.iter().zip(&said))
+            .filter(|(_, s)| s[1] == *state)
+            .collect();
+        let tone = mine.iter().find_map(|(n, _)| props(n)["tone"].as_str());
+        let head = hrow(GAP).child(state_mark(k, tone)).child(wtxt(
+            k,
+            13.0,
+            600.0,
+            ink(k, tone).unwrap_or(k.c.text_muted),
+            (*state).to_owned(),
+        ));
+        let lines = mine.iter().map(|(n, s)| line(n, s).role("listitem"));
+        col()
+            .w_full()
+            .px(SIDE)
+            .py(12.0)
+            .gap(8.0)
+            .child(head.role("heading"))
+            .child(vcol(10.0).pl(INDENT).children(lines))
+    });
+    Some(frame(cx, None, groups.collect()).role("list"))
+}
+
+/// A list as a table: what it is, how it stands, what there is to say, how much. Every cell is
+/// one size, and a state is a word in its colour rather than a pill.
+fn roster(cx: &Cx, nodes: &[&Value]) -> El {
+    let (k, room) = (cx.k, cx.room - 2.0 * SIDE);
+    let (rows, given) = listed_rows(nodes);
+    let cells: Vec<[String; 4]> = rows.iter().map(|r| row_said(r)).collect();
+    let face = |i: usize| match i {
+        0 => font(k, 13.0, 500.0),
+        3 => tnum_font(k, 13.0, 500.0),
+        _ => font(k, 13.0, 400.0),
+    };
+    let has = |i: usize| cells.iter().any(|c| !c[i].is_empty());
+    let name = |i: usize| {
+        let own = given.and_then(|g| g[["title", "tag", "meta", "value"][i]].as_nonempty_str());
+        own.map(str::to_owned).unwrap_or_else(|| match i {
+            0 => tr("名称"),
+            1 => tr("状态"),
+            2 => tr("说明"),
+            _ => value_name(
+                cells
+                    .iter()
+                    .map(|c| c[3].as_str())
+                    .filter(|v| !v.is_empty()),
+            ),
         })
-        .collect();
-    let over = rows
+    };
+    let marks = if rows.iter().any(|r| str_of(r, "icon").is_some()) {
+        16.0 + GAP
+    } else {
+        0.0
+    };
+    let wants: [f32; 4] = std::array::from_fn(|i| {
+        let words = cells.iter().map(|c| text_width_ceil(&c[i], face(i)));
+        let own = if i == 0 { marks } else { 0.0 };
+        words.fold(text_width_ceil(&name(i), font(k, 13.0, 600.0)), f32::max) + own
+    });
+    let mut shown: Vec<usize> = (0..4).filter(|i| *i == 0 || has(*i)).collect();
+    let mut widths = wants;
+    widths[1] = wants[1].min(120.0);
+    widths[3] = wants[3].min(room / 3.0);
+    let gaps = COLUMN_GAP * (shown.len() - 1) as f32;
+    let fixed: f32 = [1, 3].iter().filter(|i| has(**i)).map(|i| widths[*i]).sum();
+    // The name and the note share what the state and the figure leave.
+    let free = room - gaps - fixed;
+    let least = [
+        wants[0].min(96.0),
+        if has(2) { wants[2].min(96.0) } else { 0.0 },
+    ];
+    let over = shown.len() > 1 && free < least[0] + least[1];
+    if over {
+        // Without room for that, a name has a line of the table to itself.
+        shown.remove(0);
+        let rest: f32 = shown.iter().filter(|i| **i != 2).map(|i| widths[*i]).sum();
+        let grows = if has(2) { 2 } else { shown[0] };
+        let own = if grows == 2 { 0.0 } else { widths[grows] };
+        widths[grows] = room - gaps + COLUMN_GAP - rest + own;
+    } else if has(2) {
+        let share = free * wants[0] / (wants[0] + wants[2]);
+        widths[0] = if wants[0] + wants[2] <= free {
+            wants[0]
+        } else {
+            share
+                .clamp(least[0], (free - least[1]).max(least[0]))
+                .min(wants[0])
+        };
+        widths[2] = free - widths[0];
+    } else {
+        // The last column takes what the name leaves.
+        widths[0] = wants[0].max(room * 0.28).min(free);
+        widths[shown[shown.len() - 1]] += free - widths[0];
+    }
+    let mut names = Vec::new();
+    if rows.len() > 1 && (shown.len() > 1 || over || given.is_some()) {
+        names.extend(over.then(|| group_name(k, &name(0))));
+        let heads = shown.iter().map(|i| group_name(k, &name(*i)).w(widths[*i]));
+        names.push(ruled(k, row().w_full(), heads, [8.0; 2]));
+    }
+    let lines = rows.iter().zip(&cells).map(|(node, said)| {
+        let tone = ink(k, props(node)["tone"].as_str());
+        let cell = |i: usize| {
+            let color = match i {
+                0 => k.c.text_base,
+                1 => tone.unwrap_or(k.c.text_muted),
+                3 if said[1].is_empty() => tone.unwrap_or(k.c.text_base),
+                3 => k.c.text_base,
+                _ => k.c.text_muted,
+            };
+            let words = stxt(face(i), color, said[i].clone()).wrap_anywhere();
+            match str_of(node, "icon").and_then(glyph).filter(|_| i == 0) {
+                Some(g) => row()
+                    .gap(GAP)
+                    .items_start()
+                    .child(ico(g, 16.0, k.c.icon_base))
+                    .child(words.shrink()),
+                None => words,
+            }
+        };
+        let facts = said[1..].iter().filter(|s| !s.is_empty()).cloned();
+        let label = format!("{}: {}", said[0], facts.collect::<Vec<_>>().join(", "));
+        let line = row().w_full().px(SIDE).py(10.0);
+        let cols = shown.iter().map(|i| cell(*i).w(widths[*i]));
+        let line = ruled(k, line, cols, [10.0; 2]);
+        if over {
+            let named = row().w_full().px(SIDE).py(10.0);
+            col()
+                .w_full()
+                .label(label)
+                .child(named.child(cell(0).shrink()))
+                .child(T::hairline(k))
+                .child(line)
+        } else {
+            line.label(label)
+        }
+    });
+    let lines = lines.collect();
+    frame(cx, band(cx, names), lines)
+}
+
+/// The rings and bars in a part that holds nothing else.
+fn gauges(node: &Value) -> Vec<&Value> {
+    let one = |n: &Value| matches!(tag(n), "ring" | "progress");
+    let cells = node.list("c");
+    match tag(node) {
+        t if is_group(t) && cells.iter().all(one) => cells.iter().collect(),
+        _ if one(node) => vec![node],
+        _ => Vec::new(),
+    }
+}
+
+/// Every share of a whole, whether it was sent as a ring or as a bar: a block that fills up, with
+/// its name and its figure on it.
+fn meters(cx: &Cx, nodes: &[&Value]) -> El {
+    let (k, room) = (cx.k, cx.room - 2.0 * SIDE);
+    let items: Vec<&Value> = nodes.iter().flat_map(|n| gauges(n)).collect();
+    let name = items
         .iter()
-        .any(|r| r.value_w + r.label_w + GAP > cx.room - r.dot_w);
-    rows.into_iter().map(|r| r.render(cx, over)).collect()
+        .map(|n| text_width_ceil(str_of(n, "label").unwrap_or_default(), font(k, 13.0, 500.0)));
+    let name = name.fold(0.0, f32::max).min(room * 0.5);
+    col().w_full().gap(6.0).children(items.iter().map(|n| {
+        let (label, said) = (str_of(n, "label"), share_figure(n));
+        let tone = series_color(k, props(n)["tone"].as_str());
+        let filled = el()
+            .absolute(0.0, 0.0)
+            .w_frac(share_percent(props(n)).0)
+            .h_full()
+            .fill(tone.alpha(if k.dark { 0.3 } else { 0.22 }))
+            .a11y_hidden();
+        let words = label.map(|l| {
+            wtxt(k, 13.0, 500.0, k.c.text_base, l.to_owned())
+                .wrap_anywhere()
+                .w(name)
+        });
+        let line = row().w_full().gap(16.0).px(SIDE).py(10.0).items_start();
+        cx.block()
+            .clip_rounded(R::MD)
+            .child(filled)
+            .child(
+                line.children(words)
+                    .child(flex(amount(k, said.clone(), "", 13.0))),
+            )
+            .role("progressbar")
+            .label(progress_a11y_label(cx, label, &said))
+    }))
 }
 
 fn pairs(cx: &Cx, node: &Value) -> El {
     let k = cx.k;
     if cx.is_reply() {
         let mut rows = Vec::new();
-        if let Some((name, items)) = named_pairs(node) {
+        if let Some(group @ (name, items)) = named_pairs(node) {
+            let columns = field_columns(cx, node, &[group]);
             rows.extend(name.map(|n| group_name(k, n).role("heading")));
-            rows.extend(pair_lines(cx, items).into_iter().map(|l| l.min_h(32.0)));
+            let head = columns.head(k);
+            rows.extend(
+                head.into_iter()
+                    .chain(pair_lines(cx, items, &columns, 6.0))
+                    .map(|l| row().w_full().min_h(32.0).py(6.0).center_y().child(l)),
+            );
         }
         return panels::list_rows(k, col().w_full(), rows);
     }
@@ -955,7 +1506,11 @@ fn pairs(cx: &Cx, node: &Value) -> El {
 
 fn readout(cx: &Cx, label: &str, value: String, reserve: f32) -> El {
     if cx.is_reply() {
-        return PairRow::new(cx.k, label, &value, None, reserve).render(cx, false);
+        return PairRow::new(cx.k, label, &value, None, reserve).render(
+            cx,
+            &Columns::default(),
+            0.0,
+        );
     }
     let k = cx.k;
     hrow(GAP)
@@ -995,13 +1550,43 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 && !(btn_row && tag(p) == "spacer")
         })
         .peekable();
+    // A table of its own: a comparison, a list of figures or of things, or how far they are.
+    let apart = |n: &Value| {
+        let figures = || {
+            named_pairs(n).is_some_and(|g| g.1.len() > 1)
+                || stat_pairs(n).is_some_and(|figs| figs.len() > 1)
+        };
+        compared(n) || !nested && (figures() || listed(n) || !gauges(n).is_empty())
+    };
     while let Some((i, child)) = parts.next() {
+        if vertical && reply && !nested && (listed(child) || !gauges(child).is_empty()) {
+            let list = listed(child);
+            let same = |n: &Value| {
+                if list {
+                    listed(n)
+                } else {
+                    !gauges(n).is_empty()
+                }
+            };
+            let mut run = vec![child];
+            // Columns with other names are another table.
+            let names = given_names(child);
+            let named = |n: &Value| given_names(n).is_none_or(|own| Some(own) == names);
+            while let Some((_, next)) = parts.next_if(|(_, n)| same(n) && named(n)) {
+                run.push(next);
+            }
+            let table = if list {
+                progress_list(cx, &run).unwrap_or_else(|| roster(cx, &run))
+            } else {
+                meters(cx, &run)
+            };
+            items.push(table.key(format!("reply-table-{path}-{i}")));
+            continue;
+        }
         if vertical && reply && field_row(child) {
-            let leads = parts
-                .peek()
-                .is_some_and(|(_, n)| field_row(n) && !compared(n));
+            let leads = parts.peek().is_some_and(|(_, n)| field_row(n) && !apart(n));
             if !nested
-                && (compared(child) || !leads)
+                && (apart(child) || !leads)
                 && let Some(b) = board(cx, child)
             {
                 items.push(b.key(format!("reply-fields-{path}-{i}")));
@@ -1016,14 +1601,14 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 },
             );
             push_fields(&mut rows, &group, child, &child_path(path, i, child));
-            while let Some((j, next)) = parts.next_if(|(_, n)| field_row(n) && !compared(n)) {
+            while let Some((j, next)) = parts.next_if(|(_, n)| field_row(n) && !apart(n)) {
                 push_fields(&mut rows, &group, next, &child_path(path, j, next));
             }
             if !rows.is_empty() {
                 let list = if nested {
                     panels::list_rows(cx.k, col().self_stretch().mr(-10.0), rows)
                 } else {
-                    panels::list(cx.k, rows)
+                    panels::list_rows(cx.k, cx.block(), rows)
                 };
                 items.push(list.key(format!("reply-fields-{path}-{i}")));
             }
@@ -1152,9 +1737,14 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                 true,
                 |_, _, _, e| (e, Vec::new()),
             );
-            crate::view::diff::wrap_card(k, diff, true)
+            if cx.in_bubble() {
+                cx.block().clip_rounded(R::MD).min_w(0.0).child(diff)
+            } else {
+                crate::view::diff::wrap_card(k, diff, true)
+            }
         }
         "text" => words(cx, node),
+        "rows" if reply && listed(node) => roster(cx, &[node]),
         "rows" => rows_part(cx, node, path, &key),
         "row" => list_row(cx, node, path),
         "pairs" => pairs(cx, node),
@@ -1180,7 +1770,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "columns" | "spread"
             if kind == "columns" || (kind == "spread" && reply && icon_caption(node)) =>
         {
-            let inside = cx.with_room(each_of(cx, node.list("c").len().max(1)));
+            let cells = node.list("c");
+            let inside = cx.with_room(each_of(cx, cells.len().max(1)));
             row().w_full().gap(GAP).children(
                 node.list("c")
                     .iter()
@@ -1243,7 +1834,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "empty" => {
             let msg = wmuted(k, 13.0, prop_str(node, "value"));
             if reply {
-                msg
+                cx.block().px(SIDE).py(10.0).child(msg)
             } else {
                 col()
                     .w_full()
@@ -1310,10 +1901,10 @@ fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
 }
 
 fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
-    let (k, face, items) = (cx.k, font(cx.k, 12.0, 500.0), node.list("c"));
+    let (k, face, items) = (cx.k, font(cx.k, 13.0, 500.0), node.list("c"));
     let width = items
         .iter()
-        .map(|i| text_width(str_of(i, "value").unwrap_or_default(), face) + 13.0)
+        .map(|i| text_width(str_of(i, "value").unwrap_or_default(), face) + 25.0)
         .fold(64.0, f32::max);
     let fit = ((cx.room + GAP) / (width + GAP)) as usize;
     let cols = if fit >= items.len()
@@ -1323,17 +1914,23 @@ fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
     } else {
         fit.clamp(1, 2)
     };
-    el().w_full()
-        .gaps(3.0, GAP)
-        .equal_columns(cols)
-        .children(items.iter().enumerate().map(|(i, item)| {
-            status_line(
-                k,
-                str_of(item, "value").unwrap_or_default(),
-                str_of(item, "tone"),
-            )
-            .key(format!("widget-badge-{}", child_path(path, i, item)))
-        }))
+    let line =
+        el().w_full()
+            .gaps(3.0, GAP)
+            .equal_columns(cols)
+            .children(items.iter().enumerate().map(|(i, item)| {
+                status_line(
+                    k,
+                    str_of(item, "value").unwrap_or_default(),
+                    str_of(item, "tone"),
+                )
+                .key(format!("widget-badge-{}", child_path(path, i, item)))
+            }));
+    if cx.in_bubble() {
+        cx.block().px(10.0).py(8.0).child(line)
+    } else {
+        line
+    }
 }
 
 fn status(cx: &Cx, node: &Value, field: &str) -> El {
@@ -1341,22 +1938,14 @@ fn status(cx: &Cx, node: &Value, field: &str) -> El {
         str_of(node, field).unwrap_or_default(),
         str_of(node, "tone"),
     );
-    if !cx.is_reply() {
-        return badge(label, tone(color), cx.k);
-    }
-    let limit = if field == "tag" {
-        (cx.room - 24.0).min(104.0)
-    } else {
-        cx.room
-    };
-    let w = text_width(label, font(cx.k, 12.0, 600.0));
-    if w + 16.0 > limit {
+    if cx.is_reply() {
         status_line(cx.k, label, color)
     } else {
         badge(label, tone(color), cx.k)
     }
 }
 
+/// A state beside the mark a progress list gives it.
 fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
     row()
         .shrink()
@@ -1365,9 +1954,9 @@ fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
         .center_y()
         .role("status")
         .label(label.to_owned())
-        .child(dot(6.0, ink(k, color).unwrap_or(k.c.text_muted)).a11y_hidden())
+        .child(state_mark(k, color).a11y_hidden())
         .child(
-            wtxt(k, 12.0, 500.0, k.c.text_muted, label.to_owned())
+            wtxt(k, 13.0, 500.0, k.c.text_base, label.to_owned())
                 .shrink()
                 .a11y_hidden(),
         )
@@ -1621,9 +2210,11 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     let mark = str_of(node, "icon").and_then(glyph);
     if reply && (mark.is_some() || str_of(node, "source").is_some()) {
         body = body.child(
-            hrow(6.0)
-                .children(mark.map(|g| ico(g, 14.0, k.c.icon_base)))
-                .child(grow(wmuted(k, 12.0, prop_str(node, "source")))),
+            cx.block().px(SIDE).py(8.0).child(
+                hrow(6.0)
+                    .children(mark.map(|g| ico(g, 14.0, k.c.icon_base)))
+                    .child(grow(wmuted(k, 13.0, prop_str(node, "source")))),
+            ),
         );
     }
     let press = handler(node, "press");
@@ -1974,11 +2565,18 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         }
     }));
     let tag_str = str_of(node, "tag");
-    let tag_el = tag_str.map(|_| status(cx, node, "tag"));
+    let tag_el = tag_str.map(|t| {
+        if reply {
+            let color = ink(k, props(node)["tone"].as_str()).unwrap_or(k.c.text_muted);
+            wtxt(k, 13.0, 400.0, color, t.to_owned()).shrink()
+        } else {
+            status(cx, node, "tag")
+        }
+    });
     let (words, title_face, small) = (
         str_of(node, "title").unwrap_or_default(),
         font(k, 13.0, 500.0),
-        font(k, 12.0, 400.0),
+        font(k, if reply { 13.0 } else { 12.0 }, 400.0),
     );
     let mut asides: Vec<_> = props(node)
         .list("notes")
@@ -2027,11 +2625,20 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         asides.remove(1);
     }
     let apart = wide(&asides).min(cx.room * 0.38);
-    let under = reply && left < apart && cx.room - taken - apart < 120.0;
+    let least = text_width_ceil(words, title_face).min(120.0);
+    // Its facts fold into a narrow column of their own before they go under the title.
+    let narrow = apart.min(cx.room * 0.28);
+    let under = reply && left < apart && cx.room - taken - narrow < least;
     let title = cx.clamp_text(
         stxt(title_face, k.c.text_base, words.to_owned()).shrink(),
         if asides.is_empty() { 2 } else { 1 },
     );
+    // A short title stays in one piece; what stands beside it folds.
+    let title = if reply && !under {
+        title.min_w(least)
+    } else {
+        title
+    };
     let mut line = grow(if under {
         col().gap(2.0)
     } else {
@@ -2039,10 +2646,17 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     })
     .shrink()
     .child(title);
+    if reply && !under {
+        line = line.min_w(least + tag_w);
+    }
     let aside_text =
         |(w, face, c): (&str, TextStyle, Color)| stxt(face, c, w.to_owned()).shrink().min_w(0.0);
     let tag_el = if under {
-        let said = asides.drain(..).map(|i| aside_text(i).wrap_anywhere());
+        // The last resort, and even then no small print: the title's own size.
+        let said = asides.drain(..).map(|(w, face, c)| {
+            let size = title_face.size;
+            aside_text((w, TextStyle { size, ..face }, c)).wrap_anywhere()
+        });
         line = line.child(
             row()
                 .w_full()
@@ -2216,7 +2830,7 @@ fn reply_cell(cx: &Cx, node: &Value, min: f32) -> f32 {
         "input" => w.max(128.0).max(
             text_width_ceil(str_of(cell, "label").unwrap_or_default(), label_font(cx.k)).min(240.0),
         ),
-        "slider" | "filter" | "toggle" | "check" | "details" | "ring" | "progress" => w.max(128.0),
+        "slider" | "filter" | "toggle" | "check" | "details" | "progress" | "ring" => w.max(128.0),
         "line" | "bars" => w.max(160.0),
         _ => w,
     })
@@ -2483,6 +3097,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         let mut well = T::well(cx.k, built.w_full(), edit.focused);
         if multiline {
             well = well.px(10.0);
+        }
+        if cx.in_bubble() && !edit.focused {
+            // Paper on the tint: a grey well would look soiled on it.
+            well = well.fill(T::raised_fill(cx.k).alpha(1.0));
         }
         captioned(cx, str_of(node, "label"), well, 128.0)
     } else {
@@ -2790,8 +3408,14 @@ fn f32_clamped(p: &Value, k: &str, d: f32, lo: f32, hi: f32) -> f32 {
         .map_or(d, |v| (v as f32).clamp(lo, hi))
 }
 
-fn chart_height(node: &Value) -> f32 {
-    f32_clamped(props(node), "height", CHART, 48.0, 220.0)
+/// A reply's chart grows taller with its width, so its shape does not flatten.
+fn chart_height(cx: &Cx, node: &Value) -> f32 {
+    let usual = if cx.is_reply() {
+        (cx.room / 5.0).clamp(96.0, 136.0)
+    } else {
+        CHART
+    };
+    f32_clamped(props(node), "height", usual, 48.0, 220.0)
 }
 
 struct ChartScale {
@@ -2828,6 +3452,111 @@ impl ChartScale {
     }
 }
 
+/// The scale down the left of a reply's chart: round figures, a hairline across at each, and the
+/// line they stand on. A desktop widget is too small for one.
+struct Axis {
+    ticks: Vec<(f32, String)>,
+    gutter: f32,
+}
+
+/// Round steps from at or under `low` to at or over `top`, as many as `h` has room for.
+fn round_ticks(low: f32, top: f32, h: f32) -> Vec<f64> {
+    // Nothing to compare: the one figure is read against zero.
+    let (low, top) = if low == top {
+        (low.min(0.0), if top == 0.0 { 1.0 } else { top.max(0.0) })
+    } else {
+        (low, top)
+    };
+    let (low, top) = (f64::from(low), f64::from(top));
+    let raw = (top - low) / f64::from((h / 32.0).floor().clamp(1.0, 4.0));
+    let unit = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .iter()
+        .map(|n| n * unit)
+        .find(|step| *step >= raw * 0.999)
+        .unwrap_or(raw);
+    let (first, last) = (
+        (low / step + 1e-6).floor() as i64,
+        (top / step - 1e-6).ceil() as i64,
+    );
+    (first..=last).map(|i| i as f64 * step).collect()
+}
+
+impl Axis {
+    fn new(cx: &Cx, low: f32, top: f32, h: f32) -> Option<Self> {
+        if !cx.is_reply() || !(top - low).is_finite() {
+            return None;
+        }
+        let ticks = round_ticks(low, top, h);
+        let step = ticks.get(1)? - ticks[0];
+        let decimals = (0..6)
+            .find(|d| {
+                let shown = step * 10f64.powi(*d);
+                (shown - shown.round()).abs() < 1e-6 * shown
+            })
+            .unwrap_or(6) as usize;
+        let ticks: Vec<_> = ticks
+            .into_iter()
+            .map(|v| (v as f32, format_grouped_number(v as f32, Some(decimals))))
+            .collect();
+        let widest = ticks
+            .iter()
+            .map(|(_, words)| text_width_ceil(words, tnum_font(cx.k, 12.0, 400.0)))
+            .fold(0.0, f32::max);
+        let gutter = widest + 8.0;
+        (gutter <= cx.room * 0.4).then_some(Self { ticks, gutter })
+    }
+    fn scale(&self) -> ChartScale {
+        ChartScale::from_bounds(self.ticks[self.ticks.len() - 1].0, self.ticks[0].0)
+    }
+    /// The hairlines behind the plot, each where `y` puts its figure, and the axis itself.
+    fn rules(&self, k: &Kit, h: f32, y: impl Fn(f32) -> f32) -> Vec<El> {
+        let ink = T::separator(k);
+        let (low, top) = (self.ticks[0].0, self.ticks[self.ticks.len() - 1].0);
+        self.ticks
+            .iter()
+            .map(|(v, _)| {
+                el().absolute(0.0, (y(*v) - 0.5).clamp(0.0, h - 1.0))
+                    .w_full()
+                    .h(1.0)
+                    .fill(if *v == 0.0 { k.c.border_base } else { ink })
+            })
+            .chain([el()
+                .absolute(0.0, y(top))
+                .w(1.0)
+                .h(y(low) - y(top))
+                .fill(k.c.border_base)])
+            .collect()
+    }
+    /// `plot` with the figures beside it.
+    fn beside(&self, k: &Kit, h: f32, y: impl Fn(f32) -> f32, plot: El) -> El {
+        let line = T::line(k, 16.0);
+        row()
+            .w_full()
+            .items_start()
+            .pt(line / 2.0)
+            .child(
+                el().w(self.gutter)
+                    .h(h)
+                    .a11y_hidden()
+                    .children(self.ticks.iter().map(|(v, words)| {
+                        el().absolute(0.0, y(*v) - line / 2.0)
+                            .w(self.gutter - 8.0)
+                            .child(
+                                stxt(
+                                    tnum_font(k, 12.0, 400.0).lh(line),
+                                    k.c.text_muted,
+                                    words.clone(),
+                                )
+                                .w_full()
+                                .align(Align::End),
+                            )
+                    })),
+            )
+            .child(plot.grow(1.0).min_w(0.0))
+    }
+}
+
 fn series_color(k: &Kit, tone: Option<&str>) -> Color {
     color(k, tone).unwrap_or(k.c.bg_accent)
 }
@@ -2856,6 +3585,7 @@ fn bind_chart_hover(e: El, hk: String, idx: usize) -> El {
     })
 }
 
+/// The plot with the figure pointed at on it and its labels under it.
 fn chart_frame(
     cx: &Cx,
     node: &Value,
@@ -2903,11 +3633,7 @@ fn chart_frame(
         }
         None => plot,
     };
-    named_chart(
-        cx,
-        node,
-        vcol(4.0).child(wrap).children(labels(cx, node, bar_count)),
-    )
+    vcol(4.0).child(wrap).children(labels(cx, node, bar_count))
 }
 
 fn labels(cx: &Cx, node: &Value, bars: Option<usize>) -> Option<El> {
@@ -3039,12 +3765,30 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     if cx.is_reply() && values.len() <= 1 {
         return sample(cx, node, key, &values);
     }
-    let scale = ChartScale::from_bounds(
+    let (top, low) = (
         values.iter().copied().fold(0.0, f32::max),
         values.iter().copied().fold(0.0, f32::min),
     );
-    let flat = cx.is_reply() && scale.is_flat();
-    let bh = if flat { 40.0 } else { chart_height(node) };
+    let flat = cx.is_reply() && top == low;
+    let bh = if flat { 40.0 } else { chart_height(cx, node) };
+    let axis = Axis::new(cx, low, top, bh).filter(|_| !flat);
+    let scale = axis
+        .as_ref()
+        .map_or_else(|| ChartScale::from_bounds(top, low), Axis::scale);
+    let inner;
+    let cx = match &axis {
+        Some(axis) => {
+            inner = cx.with_room(cx.room - axis.gutter);
+            &inner
+        }
+        None => cx,
+    };
+    let y = |v: f32| (1.0 - scale.normalize(v)) * bh;
+    // With figures down the side a bar is as wide as reads well and no wider.
+    let slim = axis.as_ref().map(|_| {
+        let pitch = cx.room / values.len().max(1) as f32;
+        (pitch * 0.6).min(36.0)
+    });
     let (show_zeros, accent, hk) = (
         flat && cx.room >= 16.0 * values.len() as f32,
         k.c.bg_accent,
@@ -3054,12 +3798,25 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     let band = row()
         .w_full()
         .h(bh)
-        .gap(bar_gap(cx, values.len()))
+        .gap(if slim.is_some() {
+            0.0
+        } else {
+            bar_gap(cx, values.len())
+        })
         .role("img")
         .label(chart_label(cx, node, &values, values.len()))
         .children(values.iter().enumerate().map(|(i, v)| {
             let (h, y) = scale.bar_box(*v, bh, flat);
-            let active = hovered.map_or(i + 1 == values.len(), |h| h == i);
+            let fill = match hovered {
+                Some(at) if at == i => accent,
+                // Solid, so the hairlines do not run through it.
+                None if cx.is_reply() => T::over(T::inset_paper(k), accent.alpha(0.72)),
+                None if i + 1 == values.len() => accent,
+                _ => accent.alpha(0.38),
+            };
+            // Beside an axis nothing is drawn for nothing.
+            let h = if slim.is_some() && *v == 0.0 { 0.0 } else { h };
+            let bar = el().h(h).radius(R::XS).fill(fill);
             bind_chart_hover(
                 flex(el().key(format!("{key}-bar-{i}")).center_y())
                     .h(bh)
@@ -3070,31 +3827,35 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
                             .self_center()
                             .a11y_hidden()
                     }))
-                    .child(
-                        el().absolute(0.0, y)
+                    .child(match slim {
+                        Some(w) => row()
+                            .absolute(0.0, y)
                             .w_full()
-                            .h(h)
-                            .radius(R::XS)
-                            .fill(if active { accent } else { accent.alpha(0.38) }),
-                    ),
+                            .justify_center()
+                            .child(bar.w(w)),
+                        None => bar.absolute(0.0, y).w_full(),
+                    }),
                 hk.clone(),
                 i,
             )
         }));
     let ro = hovered.map(|i| (format_grouped_number(values[i], None), i));
-    chart_frame(
-        cx,
-        node,
-        key,
-        el().w_full().h(bh).child(band),
-        ro,
-        values.len(),
-        Some(values.len()),
-    )
+    let plot = el()
+        .w_full()
+        .h(bh)
+        .children(axis.iter().flat_map(|axis| axis.rules(k, bh, y)))
+        .child(band);
+    let count = values.len();
+    let plot = chart_frame(cx, node, key, plot, ro, count, Some(count));
+    let shown = match &axis {
+        Some(axis) => axis.beside(k, bh, y, plot),
+        None => plot,
+    };
+    named_chart(cx, node, shown)
 }
 
 fn line(cx: &Cx, node: &Value, key: &str) -> El {
-    let (k, bh, given) = (cx.k, chart_height(node), &props(node)["values"]);
+    let (k, bh, given) = (cx.k, chart_height(cx, node), &props(node)["values"]);
     let series: Vec<Vec<f32>> = match given.as_array() {
         Some(lists) if lists.first().is_some_and(Value::is_array) => lists
             .iter()
@@ -3114,10 +3875,28 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     }
     let hk = edit_key(cx, key);
     let hovered = chart_hovered(cx, &hk, max_len);
-    let scale = ChartScale::from_bounds(
+    let (top, low) = (
         series.iter().flatten().copied().fold(f32::MIN, f32::max),
         series.iter().flatten().copied().fold(f32::MAX, f32::min),
     );
+    // Figures that reach down half way to zero are read from zero, so a change keeps its size.
+    let from = if low > 0.0 && low < top / 2.0 {
+        0.0
+    } else {
+        low
+    };
+    let axis = Axis::new(cx, from, top, bh);
+    let scale = axis
+        .as_ref()
+        .map_or_else(|| ChartScale::from_bounds(top, low), Axis::scale);
+    let inner;
+    let cx = match &axis {
+        Some(axis) => {
+            inner = cx.with_room(cx.room - axis.gutter);
+            &inner
+        }
+        None => cx,
+    };
     let end = max_len.max(2) as f32 - 1.0;
     let (mut shape, mut dots) = (Shape::new().view_box(end, 1.0), Vec::new());
     let ord = |v: f32| {
@@ -3127,6 +3906,8 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             (1.0 - scale.normalize(v)) * 0.88 + 0.06
         }
     };
+    let y = |v: f32| ord(v) * bh;
+    let floor = axis.as_ref().map_or(1.0, |axis| ord(axis.ticks[0].0));
     for (i, values) in series.iter().enumerate().rev() {
         let ink = series_color(k, Some(LEGEND[i]));
         if values.len() < 2 {
@@ -3155,7 +3936,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .collect();
         if series.len() == 1 {
             let mut wash = pts.clone();
-            wash.extend([[end, 1.0], [0.0, 1.0]]);
+            wash.extend([[end, floor], [0.0, floor]]);
             shape = shape.fill(wash, ink.alpha(0.12));
         }
         shape = shape.stroke_with(pts, false, 2.0, LineCap::Round, ink);
@@ -3168,6 +3949,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     let mut plot = el()
         .w_full()
         .h(bh)
+        .children(axis.iter().flat_map(|axis| axis.rules(k, bh, y)))
         .child(canvas(shape).w_full().h(bh).role("img").label(said))
         .children(dots);
     if max_len > 0 {
@@ -3203,7 +3985,12 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .collect();
         (!vals.is_empty()).then(|| (vals.join(", "), i))
     });
-    chart_frame(cx, node, key, plot, ro, max_len, None)
+    let plot = chart_frame(cx, node, key, plot, ro, max_len, None);
+    let shown = match &axis {
+        Some(axis) => axis.beside(k, bh, y, plot),
+        None => plot,
+    };
+    named_chart(cx, node, shown)
 }
 
 fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
@@ -3234,12 +4021,12 @@ fn progress_a11y_label(cx: &Cx, caption: Option<&str>, value: &str) -> String {
 }
 
 fn ring(cx: &Cx, node: &Value) -> El {
+    if cx.is_reply() {
+        return progress(cx, node);
+    }
     let (k, p) = (cx.k, props(node));
     let (share, pct) = share_percent(p);
-    let mut size = f32_clamped(p, "size", 56.0, 44.0, 128.0);
-    if cx.is_reply() {
-        size = size.clamp(52.0, 56.0).min(cx.room.max(16.0));
-    }
+    let size = f32_clamped(p, "size", 56.0, 44.0, 128.0);
     let (stroke, half) = ((size * 6.0 / 56.0).clamp(4.5, 10.0), size / 2.0);
     let track = el()
         .absolute(1.0, 1.0)
@@ -3265,64 +4052,56 @@ fn ring(cx: &Cx, node: &Value) -> El {
     }
     let center = str_of(node, "center").unwrap_or(&pct).to_owned();
     let face = tnum_font(k, if size >= 84.0 { 15.0 } else { 12.0 }, 600.0);
-    let outside = cx.is_reply() && text_width(&center, face) > size - 2.0 * stroke - 4.0;
-    let value = stxt(face, k.c.text_base, center.clone());
     let circle = row()
         .size(size, size)
         .center()
         .child(track)
         .child(canvas(shape).absolute(0.0, 0.0).size(size, size))
-        .children((!outside).then(|| value.clone().max_lines(1)));
+        .child(stxt(face, k.c.text_base, center.clone()).max_lines(1));
     let caption = str_of(node, "label");
-    let e = if cx.is_reply() {
-        let words = col()
-            .gap(2.0)
-            .children(
-                caption.map(|l| stxt(label_font(k), k.c.text_base, l.to_owned()).wrap_anywhere()),
-            )
-            .children(outside.then(|| value.wrap_anywhere()));
-        if cx.room < size + 72.0 && (outside || caption.is_some()) {
-            vcol(4.0).child(words).child(circle.self_end())
-        } else {
-            hrow(GAP).child(grow(words)).child(circle)
-        }
-    } else {
-        row()
-            .gap(GAP)
-            .center_y()
-            .child(circle)
-            .children(caption.map(|l| {
-                muted(k, 13.0, l.to_owned())
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .shrink()
-            }))
-    };
-    e.role("progressbar")
+    row()
+        .gap(GAP)
+        .center_y()
+        .child(circle)
+        .children(caption.map(|l| {
+            muted(k, 13.0, l.to_owned())
+                .wrap_anywhere()
+                .grow(1.0)
+                .shrink()
+        }))
+        .role("progressbar")
         .label(progress_a11y_label(cx, caption, &center))
 }
 
-fn progress(cx: &Cx, node: &Value) -> El {
-    let (k, p) = (cx.k, props(node));
-    let ((share, fig), caption) = (share_percent(p), str_of(node, "label"));
-    let bar = T::groove(k, row())
+/// How far along something is, in the words that were sent with it or as a percentage.
+fn share_figure(node: &Value) -> String {
+    str_of(node, "center").map_or_else(|| share_percent(props(node)).1, str::to_owned)
+}
+
+fn share_bar(k: &Kit, node: &Value) -> El {
+    let p = props(node);
+    T::groove(k, row())
         .w_full()
         .h(6.0)
         .radius(R::PILL)
         .clip_rounded(R::PILL)
         .child(
             T::groove_fill(el(), series_color(k, p["tone"].as_str()))
-                .w_frac(share)
+                .w_frac(share_percent(p).0)
                 .h(6.0)
                 .radius(R::PILL),
-        );
+        )
+}
+
+fn progress(cx: &Cx, node: &Value) -> El {
+    let (fig, caption) = (share_figure(node), str_of(node, "label"));
     vcol(6.0)
         .children(
             caption
                 .or_else(|| cx.is_reply().then_some(""))
                 .map(|l| readout(cx, l, fig.clone(), 0.0)),
         )
-        .child(bar)
+        .child(share_bar(cx.k, node))
         .role("progressbar")
         .label(progress_a11y_label(cx, caption, &fig))
 }
@@ -3496,11 +4275,13 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         f32_prop(p, "height", 100.0).max(1.0),
         edit_key(cx, key),
     );
+    // A reply's drawing fills the bubble, but not the whole screen with it.
+    let drawn = (cx.room - 20.0).max(40.0).min(DRAWN * width / height);
     let scale = cx.s.widgets.cards.get(&mkey).copied().map_or(
         cx.s.widgets
             .live
             .get(cx.id)
-            .map_or(if cx.is_reply() { cx.room } else { width }, |l| {
+            .map_or(if cx.is_reply() { drawn } else { width }, |l| {
                 (l.width - 24.0).max(40.0)
             })
             / width,
@@ -3554,8 +4335,10 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
             .clip_rounded(R::MD),
         width * scale,
     );
+    // Words stay words at any width.
+    let letters = if cx.is_reply() { scale.min(1.5) } else { scale };
     for ([x, y], words, ink, size) in labels {
-        let sz = (size * scale).clamp(6.0, 96.0);
+        let sz = (size * letters).clamp(6.0, 96.0);
         e = e.child(
             row()
                 .absolute(x * scale - span, y * scale - sz)
@@ -3565,7 +4348,8 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         );
     }
     if cx.is_reply() {
-        return e.label(prop_str(node, "label"));
+        let e = e.max_w(drawn).label(prop_str(node, "label"));
+        return cx.block().padding(10.0).items_center().child(e);
     }
     e = e.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
         if s.widgets
@@ -3924,9 +4708,9 @@ mod tests {
             answer(&s, &k, (&Arc::new(card), ""), "", "r", 300., None).w(300.)
         }
         let long = "A measure with a name that needs the line";
-        for (second, over) in [("Rate", false), (long, true)] {
+        for second in ["Rate", long] {
             let items = json!([
-                ["Spend", "$1 (about 2)"],
+                ["Spend", "$1"],
                 [second, "$3"],
                 ["C", "4"],
                 ["D", "5"],
@@ -3938,12 +4722,14 @@ mod tests {
             let at = |words: &str| all.iter().find(|e| e.text.as_deref() == Some(words));
             for (name, figure) in [("Spend", "$1"), (second, "$3"), ("C", "4"), ("D", "5")] {
                 let (name, figure) = (at(name).unwrap().rect, at(figure).unwrap().rect);
-                assert_eq!(
-                    figure[1] >= name[1] + name[3],
-                    over,
-                    "{second}: {name:?} {figure:?}"
-                );
+                assert_eq!(figure[1], name[1], "{second}: {name:?} {figure:?}");
+                assert!(name[0] + name[2] <= figure[0], "{name:?} {figure:?}");
             }
+            // Every column is named, right over what it holds.
+            let (name, value) = (at("名称").unwrap().rect, at("数值").unwrap().rect);
+            let (first, figure) = (at("Spend").unwrap().rect, at("$3").unwrap().rect);
+            assert_eq!(name[0], first[0]);
+            assert_eq!(value[0] + value[2], figure[0] + figure[2]);
         }
     }
 
@@ -4002,34 +4788,48 @@ mod tests {
             ["Installs (live)", "1 (late)"],
             ["Rate", "0.91%"]
         ]);
+        // A figure's note is beside it, in the same size, and each table keeps it that way.
+        let beside = |all: &[(String, [f32; 4])], figure: &str, note: &str| {
+            let (figure, note) = (at(all, figure), at(all, note));
+            assert!((figure[1] - note[1]).abs() < 1., "{all:?}");
+            assert_eq!(figure[3], note[3]);
+            assert!(ends(figure) <= note[0], "{all:?}");
+        };
+        let bare = json!([{"t":"pairs","p":{"title":"A","items":[["Spend","$105.21"],["Rate","1%"]]}},
+            {"t":"pairs","p":{"title":"B","items":[["Spend","$51.48"],["Rate","2%"]]}}]);
+        let over = shown(bare, 200.);
+        joined(&over);
+        assert!(at(&over, "Spend")[1] < at(&over, "$105.21")[1]);
+        assert_eq!(at(&over, "$105.21")[1], at(&over, "$51.48")[1]);
+        assert_eq!(at(&over, "B")[0], at(&over, "$51.48")[0]);
+        assert!(over.iter().all(|e| ends(e.1) <= 200.5), "{over:?}");
         for named in [
             json!([{"t":"pairs","p":{"title":"Android","items":android}},{"t":"pairs","p":{"label":"iPhone","items":iphone}}]),
             json!([{"t":"card","p":{"title":"Android"},"c":[{"t":"pairs","p":{"items":android}}]},
                 {"t":"stack","p":{},"c":[{"t":"text","p":{"value":"iPhone"}},{"t":"pairs","p":{"items":iphone}}]}]),
         ] {
-            let table = shown(named.clone(), 520.);
+            let table = shown(named.clone(), 560.);
             for (name, figure, note) in [
                 ("Android", "$105.21", "about 16,991"),
                 ("iPhone", "1", "live / late"),
             ] {
-                let (name, figure, note) = (at(&table, name), at(&table, figure), at(&table, note));
-                assert!((ends(name) - ends(figure)).abs() < 1., "{table:?}");
-                assert!((ends(name) - ends(note)).abs() < 1.);
-                assert!(name[1] < figure[1] && figure[1] < note[1]);
+                assert!(at(&table, name)[1] < at(&table, figure)[1]);
+                beside(&table, figure, note);
             }
             assert_eq!(at(&table, "$105.21")[1], at(&table, "$51.48")[1]);
             joined(&table);
             assert_eq!(count(&table, "–"), 2);
-            let over = shown(named.clone(), 200.);
-            joined(&over);
-            let (spend, figure) = (at(&over, "Spend"), at(&over, "$105.21"));
-            assert!(spend[1] < figure[1]);
-            assert_eq!(figure[1], at(&over, "$51.48")[1]);
-            assert_eq!(at(&over, "iPhone")[0], at(&over, "$51.48")[0]);
-            assert!(over.iter().all(|e| ends(e.1) <= 200.5), "{over:?}");
+            // Without room for the notes' columns, two tables, their columns in line.
+            let apart = shown(named.clone(), 340.);
+            assert_eq!(count(&apart, "Spend"), 2);
+            beside(&apart, "$105.21", "about 16,991");
+            beside(&apart, "1", "late");
+            assert!((ends(at(&apart, "$105.21")) - ends(at(&apart, "$51.48"))).abs() < 1.);
+            assert!(apart.iter().all(|e| ends(e.1) <= 340.5), "{apart:?}");
             let narrow = shown(named, 160.);
             assert_eq!(count(&narrow, "Spend"), 2);
-            assert!(at(&narrow, "Android")[1] < at(&narrow, "$105.21")[1]);
+            // Not even room for that: on the figure's own line, in one piece of text.
+            assert_eq!(count(&narrow, "$105.21\u{2002}about 16,991"), 1);
             assert!(at(&narrow, "$2.02")[1] < at(&narrow, "iPhone")[1]);
             assert!(narrow.iter().all(|e| ends(e.1) <= 160.5), "{narrow:?}");
         }
@@ -4042,9 +4842,13 @@ mod tests {
             ])),
             520.,
         );
-        assert_eq!(at(&glance, "$156.69")[1], at(&glance, "53 次")[1]);
-        assert!(at(&glance, "Spend")[1] < at(&glance, "$156.69")[1]);
-        assert!(at(&glance, "$156.69")[1] < at(&glance, "about 25,305")[1]);
+        beside(&glance, "$156.69", "about 25,305");
+        assert!(at(&glance, "$156.69")[1] < at(&glance, "34.8%")[1]);
+        let pair = json!([["Spend", "$156.69 (about 25,305)"], ["Used", "34.8%"]]);
+        let glance = shown(pairs(pair), 520.);
+        let spend = at(&glance, "$156.69\u{2002}about 25,305");
+        assert!(at(&glance, "Spend")[1] < spend[1]);
+        assert_eq!(spend[1], at(&glance, "34.8%")[1]);
         let timed = shown(pairs(json!([["Starts", "15:00"], ["Seats", "12"]])), 520.);
         assert!(at(&timed, "15:00")[1] < at(&timed, "12")[1]);
         let tight = json!([["Spend", "$156.69"], ["Used", "34.8%"], ["Installs", "53"]]);
@@ -4257,10 +5061,24 @@ mod tests {
             .rect;
         assert!((ring_rect[3] - 96.0).abs() < 1.0, "{ring_rect:?}");
 
-        assert_eq!(chart_height(&json!({"p": {}})), 64.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 20}})), 48.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 140}})), 140.0);
-        assert_eq!(chart_height(&json!({"p": {"height": 500}})), 220.0);
+        let (s, k, root) = (
+            State::default(),
+            crate::theme::kit(false),
+            Arc::new(json!({})),
+        );
+        let widget = Cx::base(&s, &k, "w", 720.0);
+        let reply = |room| Cx {
+            reply: Some((&root, "o")),
+            ..Cx::base(&s, &k, "w", room)
+        };
+        let tall = |cx: &Cx, p: Value| chart_height(cx, &json!({ "p": p }));
+        assert_eq!(tall(&widget, json!({})), 64.0);
+        assert_eq!(tall(&widget, json!({"height": 20})), 48.0);
+        assert_eq!(tall(&widget, json!({"height": 140})), 140.0);
+        assert_eq!(tall(&widget, json!({"height": 500})), 220.0);
+        // A reply as wide as the bubble keeps a chart's shape; a phone's has room for an axis.
+        assert!(tall(&reply(720.0), json!({})) > 100.0);
+        assert_eq!(tall(&reply(320.0), json!({})), 96.0);
 
         fn bars_view(s: &State, _: &mut rune::Cx<State>) -> El {
             let node = json!({
@@ -4409,6 +5227,28 @@ mod tests {
     }
 
     #[test]
+    fn an_axis_counts_in_round_steps_around_every_value() {
+        for (low, top, h, ticks) in [
+            (
+                0.0,
+                8400.0,
+                130.0,
+                vec![0.0, 2500.0, 5000.0, 7500.0, 10000.0],
+            ),
+            (-3.0, 4.0, 130.0, vec![-4.0, -2.0, 0.0, 2.0, 4.0]),
+            (0.1, 0.3, 64.0, vec![0.1, 0.2, 0.3]),
+            (5.0, 5.0, 32.0, vec![0.0, 5.0]),
+            (0.0, 0.0, 32.0, vec![0.0, 1.0]),
+        ] {
+            let shown = round_ticks(low, top, h);
+            assert_eq!(shown.len(), ticks.len(), "{low}..{top}: {shown:?}");
+            for (a, b) in shown.iter().zip(&ticks) {
+                assert!((a - b).abs() < 1e-6, "{low}..{top}: {shown:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_reply_puts_a_subtitle_beside_its_title_and_names_its_charts() {
         struct App(Value, f32);
         let shown = |parts: Value, room: f32| -> Vec<(String, [f32; 4])> {
@@ -4433,7 +5273,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("{words}: {all:?}"))
                 .1
         };
-        let middle = |r: [f32; 4]| r[1] + r[3] / 2.;
         let long = "waiting for the lawyer to send back the marked copy with all of the changes";
         let rows = json!([{"t":"rows","p":{},"c":[
             {"t":"row","p":{"title":"Quote","meta":"today, before 18:00"}},
@@ -4443,9 +5282,91 @@ mod tests {
             let all = shown(rows.clone(), room);
             for (title, meta) in [("Quote", "today, before 18:00"), ("Contract", long)] {
                 let (title, meta) = (at(&all, title), at(&all, meta));
-                assert!((middle(title) - middle(meta)).abs() < 1., "{room}: {all:?}");
-                assert!(meta[0] >= title[0] + title[2], "{room}: {all:?}");
+                if room > 500. {
+                    assert_eq!(title[1], meta[1], "{all:?}");
+                    assert!(meta[0] >= title[0] + title[2], "{all:?}");
+                } else {
+                    assert!(meta[1] >= title[1] + title[3], "{all:?}");
+                }
                 assert!(meta[0] + meta[2] <= room, "{room}: {all:?}");
+                assert_eq!(title[3], at(&all, "Open")[3], "one size: {all:?}");
+            }
+            // Four columns, four names, in line with what they hold; no pill, no second size.
+            assert_eq!(at(&all, "名称")[0], at(&all, "Quote")[0]);
+            assert_eq!(at(&all, "状态")[0], at(&all, "Open")[0]);
+            assert_eq!(at(&all, "说明")[0], at(&all, long)[0]);
+            let end = |r: [f32; 4]| r[0] + r[2];
+            assert_eq!(end(at(&all, "金额")), end(at(&all, "$5")));
+        }
+        // Rows a card lists one by one are one table too, and the Bot's own names win.
+        let mut rows = rows[0]["c"].clone();
+        rows[0]["p"]["heads"] = json!({"title":"Task","meta":"Due"});
+        let all = shown(rows, 560.);
+        assert!(at(&all, "Task")[1] < at(&all, "Quote")[1]);
+        assert_eq!(at(&all, "Due")[0], at(&all, "today, before 18:00")[0]);
+        assert_eq!(all.iter().filter(|e| e.0 == "Task").count(), 1);
+
+        // Lists whose columns have other names stay two tables.
+        let list = |names: [&str; 2], title: &str| {
+            json!({"t":"rows","p":{"heads":{"title":names[0],"meta":names[1]}},"c":[
+            {"t":"row","p":{"title":title,"meta":"x"}}, {"t":"row","p":{"title":"other","meta":"y"}}]})
+        };
+        let two = json!([
+            list(["Task", "Due"], "Quote"),
+            list(["Person", "Role"], "Ann")
+        ]);
+        let all = shown(two, 560.);
+        let order = ["Task", "Quote", "Person", "Ann"].map(|w| at(&all, w)[1]);
+        assert!(order.is_sorted_by(|a, b| a < b), "{all:?}");
+
+        // Things with a state are a progress report: each state once, its things under it, and
+        // no names of columns. The figure says what it is by itself.
+        let row = |title: &str, tag: &str, tone: &str, meta: &str| json!({"t":"row","p":{"title":title,"tag":tag,"tone":tone,"meta":meta,"value":"$5"}});
+        let work = json!([{"t":"rows","p":{"heads":{"title":"Task","value":"Budget"}},"c":[
+            row("Login", "Doing", "warning", "by Monday"),
+            row("Export", "Done", "success", "shipped"),
+            row("Billing", "Doing", "warning", long),
+        ]}]);
+        for room in [300., 640.] {
+            let all = shown(work.clone(), room);
+            let count = |w: &str| all.iter().filter(|e| e.0 == w).count();
+            assert_eq!((count("Doing"), count("Done"), count("Task")), (1, 1, 0));
+            assert_eq!(count("Budget"), 3);
+            let order = ["Doing", "Login", "Billing", "Done", "Export"].map(|w| at(&all, w)[1]);
+            assert!(order.is_sorted_by(|a, b| a < b), "{room}: {all:?}");
+            for (title, meta) in [
+                ("Login", "by Monday"),
+                ("Billing", long),
+                ("Export", "shipped"),
+            ] {
+                let (title, meta) = (at(&all, title), at(&all, meta));
+                assert_eq!(title[0], at(&all, "Doing")[0]);
+                assert_eq!(room > 600., title[1] == meta[1], "{all:?}");
+                assert_eq!(room > 600., title[0] < meta[0], "{all:?}");
+                assert!(meta[0] + meta[2] <= room, "{all:?}");
+            }
+        }
+
+        // Rings and bars are one kind of block: the name and the figure stand on what fills it.
+        let shares = json!([
+            {"t":"columns","p":{},"c":[
+                {"t":"ring","p":{"label":"Budget","value":72,"max":100,"center":"7,200 / 10,000"}},
+                {"t":"ring","p":{"label":"Goal","value":40}},
+            ]},
+            {"t":"progress","p":{"label":"Daily","value":97}},
+        ]);
+        for room in [300., 560.] {
+            let all = shown(shares.clone(), room);
+            for (name, figure) in [
+                ("Budget", "7,200 / 10,000"),
+                ("Goal", "40%"),
+                ("Daily", "97%"),
+            ] {
+                let (name, figure) = (at(&all, name), at(&all, figure));
+                assert_eq!(name[1], figure[1], "{all:?}");
+                assert_eq!(name[0], at(&all, "Budget")[0]);
+                assert_eq!(figure[0], at(&all, "40%")[0]);
+                assert!(name[0] + name[2] <= figure[0], "{all:?}");
             }
         }
         let figures = json!([{"t":"grid","p":{},"c":[

@@ -47,7 +47,7 @@ pub mod island_dock;
 pub mod list_row;
 pub(crate) mod local_chats;
 pub mod mail;
-mod markdown;
+pub(crate) mod markdown;
 pub mod market;
 pub mod menu;
 pub mod money;

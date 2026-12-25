@@ -310,6 +310,17 @@ fn builtin_context_window(model: &str) -> Option<u64> {
     }
 }
 
+/// The catalog's names for the makers whose models the engines and vendors name bare.
+const MAKERS: [&str; 7] = [
+    "xai",
+    "gemini",
+    "deepseek",
+    "moonshot",
+    "zai",
+    "dashscope",
+    "minimax",
+];
+
 /// Returns the known context window (in tokens) for `model`, checking the loaded LiteLLM catalog
 /// first (with the same lowercase + `[...]` normalization used for pricing) and falling back to
 /// built-in limits for major model families when offline.
@@ -333,6 +344,12 @@ pub fn context_window_for_model(model: &str) -> Option<u64> {
         if let Some(short) = base.rsplit('/').next() {
             if let Some(&tokens) = catalog.get(short) {
                 return Some(tokens);
+            }
+            // Many models are listed only under their maker: `xai/grok-4.5`.
+            for maker in MAKERS {
+                if let Some(&tokens) = catalog.get(&format!("{maker}/{short}")) {
+                    return Some(tokens);
+                }
             }
         }
     }
@@ -2106,7 +2123,9 @@ mod context_window_tests {
             },
             "custom-test-model-beta": {
                 "max_tokens": 64000
-            }
+            },
+            "azure_ai/Custom-Test-Model-Gamma": {"max_input_tokens": 200000},
+            "xai/Custom-Test-Model-Gamma": {"max_input_tokens": 500000}
         });
         let windows = parse_context_windows(&doc);
         cache_context_windows(&windows);
@@ -2118,6 +2137,10 @@ mod context_window_tests {
         assert_eq!(
             context_window_for_model("provider/custom-test-model-beta"),
             Some(64_000)
+        );
+        assert_eq!(
+            context_window_for_model("custom-test-model-gamma"),
+            Some(500_000)
         );
         assert_eq!(
             context_window_for_model("claude-sonnet-4-6[1m]"),

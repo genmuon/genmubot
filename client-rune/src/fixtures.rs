@@ -691,21 +691,26 @@ pub fn reply_data(s: &mut State) {
         "表示 / クリック（率）",
     );
     let cost = t("单次转化成本", "Cost per install", "獲得単価");
+    let heads = json!([
+        t("指标", "Measure", "指標"),
+        t("数值", "Value", "数値"),
+        t("换算和说明", "Notes", "換算・補足"),
+    ]);
     let card = json!({"t":"card","p":{"title":t("今日广告数据","Today’s ads","本日の広告"),"source":t("示例数据 · 截至 16:00","Sample data, as of 16:00","サンプルデータ 16:00時点")},"c":[
-        {"t":"pairs","p":{"items":[
+        {"t":"pairs","p":{"heads":heads,"items":[
             [t("总花费","Total spend","費用合計"),t("$156.69（约 25,305 日元）","$156.69 (about ¥25,305)","$156.69（約25,305円）")],
             [used,t("34.8%（预算 $450 / 约 72,675 日元）","34.8% (budget $450, about ¥72,675)","34.8%（予算$450、約72,675円）")],
             [t("总转化（安装）","Installs","インストール数"),t("53 次","53","53件")]
         ]}},
         {"t":"columns","c":[
-            {"t":"pairs","p":{"title":t("安卓","Android","Android"),"items":[
+            {"t":"pairs","p":{"title":t("安卓","Android","Android"),"heads":heads,"items":[
                 [spend,t("$105.21（约 16,991 日元） / $300（约 48,450 日元）","$105.21 (about ¥16,991) / $300 (about ¥48,450)","$105.21（約16,991円） / $300（約48,450円）")],
                 [used,"35.1%"],
                 [clicks,"34,413 / 771（2.24%）"],
                 [t("转化","Installs","獲得数"),t("52 次","52","52件")],
                 [cost,t("$2.02（约 327 日元）","$2.02 (about ¥327)","$2.02（約327円）")]
             ]}},
-            {"t":"pairs","p":{"title":t("苹果","iPhone","iPhone"),"items":[
+            {"t":"pairs","p":{"title":t("苹果","iPhone","iPhone"),"heads":heads,"items":[
                 [spend,t("$51.48（约 8,313 日元） / $150（约 24,225 日元）","$51.48 (about ¥8,313) / $150 (about ¥24,225)","$51.48（約8,313円） / $150（約24,225円）")],
                 [used,"34.3%"],
                 [clicks,"23,303 / 213（0.91%）"],
@@ -2274,6 +2279,8 @@ pub fn chat_dev_corner(s: &mut State) {
     let bot = s.selected.clone().unwrap_or_default();
     let used = if full { 176_000 } else { 126_400 };
     let max_tok = 200_000;
+    // GENMUBOT_SCENE_NO_LIMIT: a model whose context limit nobody knows.
+    let known = std::env::var_os("GENMUBOT_SCENE_NO_LIMIT").is_none();
     let msg_tok = if full { 148_200 } else { 98_600 };
     let last_compacted_at = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
     s.put(
@@ -2283,8 +2290,8 @@ pub fn chat_dev_corner(s: &mut State) {
         "node":{"name":crate::theme::tr("主服务器"),"online":!full},
         "context":{
             "used_tokens": used,
-            "max_tokens": max_tok,
-            "free_tokens": max_tok - used,
+            "max_tokens": known.then_some(max_tok),
+            "free_tokens": known.then_some(max_tok - used),
             "turns": if full { 24 } else { 16 },
             "model": "claude-opus-5-5",
             "continuation": true,

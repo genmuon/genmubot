@@ -10,9 +10,9 @@ pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
 const PANEL_PAD: f32 = 8.0;
 const BODY_PAD: f32 = 4.0;
-/// Each section is one card; its rows stand close, `ROW_INSET` in from the card's edge.
+/// Each section is one card: a line between its rows, `ROW_INSET` in from the card's edge.
 const SECTION_GAP: f32 = 8.0;
-const TURN_GAP: f32 = 8.0;
+const TURN_GAP: f32 = 4.0;
 const ROW_INSET: f32 = 4.0;
 const ROW_GAP: f32 = 2.0;
 const MIN_WIDTH: f32 = 280.0;
@@ -533,9 +533,7 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
     if recent.is_empty() {
         return None;
     }
-    // Turns are told apart by the space between them, not by lines.
-    let turns = |turns: Vec<El>| col().w_full().min_w(0.).gap(TURN_GAP).children(turns);
-    let mut body = col().w_full().min_w(0.).gap(4.).child(turns(recent));
+    let mut turns = recent;
     if has_more || !older.is_empty() {
         let more =
             super::quiet_disclosure(k, "chat-side-history", tr("查看全部"), history_expanded)
@@ -543,11 +541,10 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
                     s.toggle_edit_flag("chat-side-history-folded");
                     tx.instant();
                 });
-        body = body.child(row().pt(TURN_GAP - 4.).child(more));
-        if history_expanded {
-            body = body.child(turns(older));
-        }
+        turns.push(row().child(more));
+        turns.extend(older);
     }
+    let body = super::panels::list_rows(k, col().w_full().min_w(0.).gap(TURN_GAP), turns);
     Some(group(k, "chat-side-activity", head, Some(body)))
 }
 
@@ -960,8 +957,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .child(remove_btn),
         );
     }
-    let rows = col().w_full().gap(ROW_GAP).children(rows);
-    Some(group(k, "chat-side-bookmarks", head, Some(rows)))
+    Some(group(k, "chat-side-bookmarks", head, Some(lined(k, rows))))
 }
 
 fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (El, bool) {
@@ -1021,7 +1017,7 @@ fn files_section(s: &State, k: &Kit) -> Option<El> {
         .into_iter()
         .map(|item| attachment(s, k, item, "chat-side-file"));
     let documents = documents.into_iter().map(|path| document(k, path));
-    let rows = col().w_full().gap(ROW_GAP).children(files.chain(documents));
+    let rows = lined(k, files.chain(documents).collect());
     Some(group(k, "chat-side-files", head, Some(rows)))
 }
 
@@ -1126,6 +1122,11 @@ fn group(k: &Kit, key: &str, head: El, rows: Option<El>) -> El {
         .children(rows.map(|rows| rows.px(ROW_INSET).pb(ROW_INSET)))
 }
 
+/// A section's rows with a line between each two.
+fn lined(k: &Kit, rows: Vec<El>) -> El {
+    super::panels::list_rows(k, col().w_full().gap(ROW_GAP), rows)
+}
+
 /// A section's heading that folds it away, and whether it is open.
 fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: bool) -> (El, bool) {
     let words = row()
@@ -1210,33 +1211,34 @@ fn format_context_pct(tokens: u64, max_tokens: u64) -> String {
     }
 }
 
+/// How full the context is, each kind in its own colour. While the model's limit is unknown the
+/// kinds share the whole bar.
 fn context_stacked_bar(
     k: &Kit,
     meter: &super::conversation::DevContextMeter,
-    max_tokens: u64,
-    pct: u64,
     fallback_ink: rune::Color,
-    show_segments: bool,
-) -> El {
+) -> Option<El> {
     let mut active = meter
         .breakdown
         .iter()
         .filter(|cat| cat.tokens > 0)
         .peekable();
-    if !show_segments || active.peek().is_none() {
-        return super::parts::progress(k, pct as f32 / 100.0, fallback_ink, tr("上下文"));
+    if active.peek().is_none() {
+        return meter
+            .pct
+            .map(|pct| super::parts::progress(k, pct as f32 / 100.0, fallback_ink, tr("上下文")));
     }
-    let mut bar = row()
-        .key("chat-side-context-bar")
-        .role("progressbar")
-        .label(tr("上下文"))
-        .range_value(pct as f64, 0.0, 100.0)
-        .w_full()
-        .h(8.0)
-        .gap(1.5)
-        .radius(crate::theme::radius::PILL)
-        .fill(crate::theme::well_fill(k))
-        .box_shadow(crate::theme::well_shade(k));
+    let bar = row().key("chat-side-context-bar").label(tr("上下文"));
+    let mut bar = match meter.pct {
+        Some(pct) => bar.role("progressbar").range_value(pct as f64, 0.0, 100.0),
+        None => bar.role("img"),
+    }
+    .w_full()
+    .h(8.0)
+    .gap(1.5)
+    .radius(crate::theme::radius::PILL)
+    .fill(crate::theme::well_fill(k))
+    .box_shadow(crate::theme::well_shade(k));
     for cat in active {
         let color = context_category_color(k, cat.key);
         bar = bar.child(
@@ -1249,11 +1251,13 @@ fn context_stacked_bar(
                 .a11y_hidden(),
         );
     }
-    let free = max_tokens.saturating_sub(meter.used_tokens);
+    let free = meter
+        .max_tokens
+        .map_or(0, |max| max.saturating_sub(meter.used_tokens));
     if free > 0 {
         bar = bar.child(el().grow(free as f32).min_w(0.0).h_full().a11y_hidden());
     }
-    bar
+    Some(bar)
 }
 
 fn context_totals(k: &Kit, headline: String, amount: Option<String>) -> El {
@@ -1361,7 +1365,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     };
 
     let breakdown_section = (s.developer && !meter.breakdown.is_empty()).then(|| {
-        let mut list = col().key("chat-side-context-breakdown").w_full().min_w(0.0);
+        let mut rows = Vec::with_capacity(meter.breakdown.len() + 1);
         for cat in &meter.breakdown {
             if cat.tokens == 0 && cat.items.is_empty() {
                 continue;
@@ -1381,12 +1385,12 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 false,
             );
             if cat.items.is_empty() {
-                list = list.child(head.pr(26.));
+                rows.push(head.pr(26.));
                 continue;
             }
             let toggle_key = format!("chat-side-context-open-{section_id}");
             let open = s.edits.contains_key(&toggle_key);
-            list = list.child(
+            let mut group = col().w_full().min_w(0.0).child(
                 super::icon_key::keeps_typing(head, super::quota::PHONE)
                     .key(format!("chat-side-context-section-{section_id}"))
                     .role("button")
@@ -1447,8 +1451,9 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                             ),
                     );
                 }
-                list = list.child(items_col);
+                group = group.child(items_col);
             }
+            rows.push(group);
         }
         if let Some(free) = meter.free_tokens {
             let free_swatch = el()
@@ -1457,7 +1462,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 .fill(k.c.text_muted.alpha(0.28))
                 .border(0.5, k.c.border_base)
                 .a11y_hidden();
-            list = list.child(
+            rows.push(
                 breakdown_row(
                     "chat-side-context-cat-free".into(),
                     free_swatch,
@@ -1468,7 +1473,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 .pr(26.),
             );
         }
-        list
+        lined(k, rows).key("chat-side-context-breakdown")
     });
 
     let summarizing = s.compact_running();
@@ -1494,20 +1499,35 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     } else {
         None
     };
-    let summarize = crate::theme::Button::new(if summarizing {
-        tr("正在压缩…")
-    } else {
-        tr("压缩上下文")
-    })
-    .control_size(rune_kit::ControlSize::Small)
-    .loading(summarizing)
-    .disabled(disabled)
-    .on_press(|s: &mut State| {
-        s.queue_handoff_thread();
-    })
-    .build(k)
-    .key("chat-side-context-handoff");
-    let summarize = super::icon_key::keeps_typing(summarize, super::quota::PHONE);
+    let summarize = super::icon_key::keeps_typing(row(), super::quota::PHONE)
+        .key("chat-side-context-handoff")
+        .role("button")
+        .focusable(true)
+        .disabled(disabled || summarizing)
+        .min_h(24.0)
+        .px(6.0)
+        .mr(-6.0)
+        .center_y()
+        .radius(crate::theme::radius::SM)
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::SM)
+        .child(
+            text(if summarizing {
+                tr("正在压缩…")
+            } else {
+                tr("压缩上下文")
+            })
+            .font(font(k, 12.0, 500.0))
+            .color(if disabled || summarizing {
+                k.c.text_muted
+            } else {
+                k.c.text_accent
+            })
+            .max_lines(1),
+        )
+        .on_press(|s: &mut State| {
+            s.queue_handoff_thread();
+        });
 
     let remaining_label = meter.free_tokens.and_then(|free| {
         let (label, color) = match meter.tone() {
@@ -1542,10 +1562,9 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 .key("chat-side-context-compacted")
                 .grow(1.)
                 .min_w(0.)
-                .truncate()
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
-                .max_lines(1)
+                .max_lines(2)
         });
 
     let (beside, below) = if remaining_label.is_some() {
@@ -1553,16 +1572,20 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     } else {
         (compacted_note, None)
     };
-    // The key stands with the figure it lowers, on the card's shelf.
-    let shelf = super::action_card::shelf(k)
+    // The key stands under the bar it empties, no louder than the words beside it.
+    let foot = row()
         .key("chat-side-context-footer")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
                 .children(beside.map(|words| row().child(words)))
-                .children(below)
+                .children(below.map(|words| row().child(words)))
                 .children(disabled_hint.map(|hint| {
                     text(hint)
                         .key("chat-side-context-hint")
@@ -1573,39 +1596,31 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
         )
         .child(summarize);
 
-    let used =
-        crate::theme::card(k)
-            .key("chat-side-context-used-section")
-            .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(8.0)
-                    .child(context_totals(k, headline, amount))
-                    .children(meter.max_tokens.zip(meter.pct).map(|(max, pct)| {
-                        context_stacked_bar(k, meter, max, pct, ink, s.developer)
-                    }))
-                    .children(meter.max_tokens.is_none().then(|| {
-                        text(tr("还不知道这个模型的上下文上限，先按对话轮数显示。"))
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                    }))
-                    .children(
-                        (breakdown_section.is_none() && !meter.breakdown.is_empty()).then(|| {
-                            super::text_link(
-                                k,
-                                "chat-side-context-enable-dev",
-                                &tr("开启开发者模式"),
-                                |s: &mut State| s.developer = true,
-                            )
-                            .self_start()
-                        }),
-                    ),
-            )
-            .child(crate::theme::hairline(k))
-            .child(shelf);
+    let used = crate::theme::card(k)
+        .key("chat-side-context-used-section")
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .pt(8.0)
+                .pb(4.0)
+                .gap(8.0)
+                .child(context_totals(k, headline, amount))
+                .children(context_stacked_bar(k, meter, ink))
+                .children(
+                    (breakdown_section.is_none() && !meter.breakdown.is_empty()).then(|| {
+                        super::text_link(
+                            k,
+                            "chat-side-context-enable-dev",
+                            &tr("开启开发者模式"),
+                            |s: &mut State| s.developer = true,
+                        )
+                        .self_start()
+                    }),
+                )
+                .child(foot),
+        );
     // What runs paid by the call cost, with the usage page's wording: paid tokens no price is
     // known for are counted apart, never shown as free.
     let unpriced = format_context_tokens(meter.api_unpriced);
@@ -1733,7 +1748,7 @@ fn changes_body(s: &State, k: &Kit) -> El {
                 col()
                     .w_full()
                     .child(crate::theme::hairline(k))
-                    .child(super::action_card::shelf(k).child(keys))
+                    .child(super::action_card::shelf().child(keys))
             })),
         );
     }

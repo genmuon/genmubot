@@ -25,6 +25,10 @@ screens that differ are brought over as they are next changed.
   two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
   template card. A subtitle that has to be read whole (a time, a path, a reason) goes under the title
   where the line has no room for both (`titled_or_under`).
+- No cell carries a second line in small type, in a table, a form, a list, an approval or any other
+  interactive card. What a value adds (a conversion, a kind, a reason) has a column of its own;
+  without room for one, the table splits or the row does; and only then does it follow the value on
+  the value's own line, in the same size. The name above a large figure is not such a line.
 - Every language fits a phone. A row whose parts do not fit side by side wraps, and its buttons
   move to the next line together; it never squeezes a word into a column. Prefer the shorter
   translation. `phone_language_tests.rs` checks every page in every language.
@@ -158,10 +162,31 @@ row is `view/list_row.rs`. In a Bot's reply a link to a file, or a named link to
 `APP_HOSTS` (`view/markdown.rs`, whole host names only), is a chip with that file's or app's
 icon; any other page, an address written out in full and a link in a table stay underlined
 words. A Bot colours words by what they mean, `[down 40%](tone:danger)`: `tone_ink` there names
-the tones, each a theme ink, and there is no way to ask for a colour of its own. A table is as
-wide as the reply's words, keeps short cells on one line and scrolls by itself when it cannot
-fit. A formula is a `latex` block with its preview. A dismiss key
-(Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
+the tones, each a theme ink, and there is no way to ask for a colour of its own. Everything in
+a reply that is not plain words (a table, a code block, a `genmubot-card`) is as wide as the
+reply's words, however short the sentence above it, and a table, a card, a formula or a diagram opens
+the reply to its whole width. A chart gains height with that width and has a vertical axis (`Axis`): round steps
+with their figures, a hairline at each, so it reads without pointing at it. Bars start at zero
+and are one colour; only the one pointed at is darker. A formula (`latex`, or `$...$` in a line)
+and a `mermaid` diagram are drawn at once; the source shows only when it cannot be drawn,
+as a formula with CJK words cannot: that one keeps the key that previews it. While a reply is
+still arriving, a formula that is not closed is held back. A drawing stops at 360pt tall and stands in the middle. Each of them, the answers to a question
+and the lists on an approval card stand on `theme::inset`: a flat block with a little of the
+theme's accent in it, so it parts from the bubble. A table's or code block's head wears a
+second coat, and a field on it is filled with paper. An approval card lists what will be
+written as names in one column and values right beside them (`approvals::facts`): where it
+goes, then its title and words, then the rest. What else an item of a list carries stands in
+a column to its right. An object or a list gets no line of its own, but
+every value in it is said, and its keys stand on the card without a grey strip. Mail uses the
+same list (From, To, Cc, Subject, Message), and the tool names and kinds of content that are
+known are in the reader's language (`tool_name`, `part_kind`). A table keeps
+short cells on one line, wraps the long ones, and scrolls by itself only when a column has no
+room for four characters. A reply's Markdown table looks as a card's does, and a `diff` block as
+a card's `diff` part does (`diff::render_body`), unless it is longer than that part shows. A quote, an empty state and a source line stand
+on `theme::inset` too: no words lie bare on the bubble. A task list and a state on its own wear
+the marks of the progress list below, not checkboxes or dots. Rows of a list on a card are
+parted by a hairline (`panels::list_rows`). A
+dismiss key (Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.
 
@@ -176,9 +201,31 @@ list (All, Keys and so on) are not page tabs: they stay above the list they filt
 
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
-and side by side, or one table with a column for each thing compared. A table of figures has a
-rule between its columns that runs unbroken from the names to the last line. Figures that open a
-card stand large; further down they are lines of its list. A row's subtitle stands beside its
-title, never under it, and a chart carries its own name. A Bot's question gives each answer a
+and side by side, or a table. Every table names all its columns. The names come from the Bot
+(`heads`), and without them they are general but always true (Name, Amount, Value, Content,
+Description). A table with one line, and the large figures, need no head. Every cell and every
+name starts at the left of its column, figures too, in cards, Markdown tables and the usage page
+alike; the last column takes the room that is left. A rule between columns runs unbroken from
+the names to the last line, and one kind of content is one table, in one size of type:
+
+- Figures (`Columns`): name, figure, and the note from the figure's brackets. Without room for
+  the note's column it follows the figure, and the head names both.
+- A comparison (`compare`): a first head line names the things compared, a second one the figure
+  and note columns of each. Without room, each thing is a table of its own, in line with the others.
+- A list (`roster`): name, description, amount. On a phone each name takes a line and the other
+  columns stand under it, their heads too.
+
+Progress is not a table and does not borrow its look: no columns, no head, no rules between
+columns.
+
+- Things with a state (`progress_list`) are gathered under it. The state stands once, with a mark
+  in the shapes of `steps`: an open ring is to do, half filled under way, barred stuck, full with
+  a tick done. Under it each thing has a line, with its figure named beside it (Budget $860). On
+  a phone what is said of a thing goes under its name, in the same size. A list whose rows have
+  no state, or more than four, stays a table.
+- A share (`meters`) is a block that fills up, with its name and figure on it. A ring in a reply
+  is drawn the same way; desktop widgets keep their rings.
+
+A row with a control of its own is a setting, not a line of a table. A chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track.

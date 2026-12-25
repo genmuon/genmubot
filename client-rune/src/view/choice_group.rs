@@ -242,7 +242,7 @@ impl ChoiceGroup {
             } else if apart {
                 option = option
                     .radius(option_corner)
-                    .fill(crate::theme::well_fill(k));
+                    .fill(crate::theme::inset_fill(k));
             }
             let can_lift = capsule && !self.multiple && !disabled;
             let lifted = can_lift && super::lens::lifted(&choice.key);
