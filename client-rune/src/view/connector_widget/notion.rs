@@ -6,7 +6,7 @@ use super::card;
 use super::*;
 use crate::theme::{self, radius};
 use crate::view::markdown;
-use crate::view::panels::{icons as picons, quiet_action, small_action, small_primary};
+use crate::view::panels::{icons as picons, quiet_action, small_primary};
 use blocks::{Block, Kind};
 use genmubot_client_core::i18n::t;
 use rune::{Mark, MarkRange, TextEdit};
@@ -388,9 +388,16 @@ fn save(s: &mut State) {
         .unwrap_or_default();
     let body = match &c.url {
         None => {
-            let Some(title) = &c.title else {
+            if c.title
+                .as_ref()
+                .is_none_or(|title| title.text.trim().is_empty())
+            {
+                super::super::field::ask_for(s, "notion-title", |s| {
+                    s.connector_widgets.notion.title.get_or_insert_default()
+                });
                 return;
-            };
+            }
+            let title = c.title.as_ref().unwrap();
             let mut body = json!({"title": title.text.trim(), "content": content});
             if let Some(pid) = c.parent_id.as_deref().filter(|id| !id.is_empty()) {
                 body["parent_id"] = json!(pid);
@@ -622,7 +629,8 @@ fn writer(s: &State, k: &Kit) -> El {
             .on_edit(|s: &mut State| s.connector_widgets.notion.title.get_or_insert_default())
             .plain()
             .build(k);
-        page = page.child(theme::well(k, input, title.focused).key("notion-title"));
+        let state = super::super::field::state(s, "notion-title", title).disabled(writing(s));
+        page = page.child(theme::well_state(k, input, state).key("notion-title"));
     }
     if c.url.is_none() {
         let parents = parent_candidates(s, c.kind);
@@ -654,7 +662,6 @@ fn writer(s: &State, k: &Kit) -> El {
             );
         }
     }
-    let empty = c.url.is_none() && c.title.as_ref().is_some_and(|t| t.text.trim().is_empty());
     let blocks = c.editing.as_deref().unwrap_or_default();
     let mut body = col().w_full().key("notion-text");
     let list = |b: &Block| matches!(b.kind, Kind::Bullet | Kind::Number);
@@ -670,26 +677,29 @@ fn writer(s: &State, k: &Kit) -> El {
             body = body.child(el.pt(if tight { 0.0 } else { 8.0 }));
         }
     }
-    page = page.child(body).child(row().w_full().child(small_action(
-        k,
-        "notion-add-paragraph",
-        "＋ 段落",
-        blocked,
-        add_paragraph,
-    )));
+    let add_label = tr("段落");
+    let add_btn = theme::Button::new(add_label.clone())
+        .control_size(rune_kit::ControlSize::Small)
+        .disabled(blocked)
+        .label_with(move |style, color| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(rune::icon(&icons::PLUS, 14.0).color(color).a11y_hidden())
+                .child(text(add_label).font(style).color(color))
+        })
+        .on_press(add_paragraph)
+        .build(k)
+        .key("notion-add-paragraph");
+    page = page.child(body).child(row().w_full().child(add_btn));
     card::v(10.0).child(card::sheet(k).child(page)).child(
         row()
             .w_full()
             .gap(8.0)
+            .flex_wrap()
             .justify_end()
             .child(quiet_action(k, "notion-cancel", "取消", writing(s), cancel))
-            .child(small_primary(
-                k,
-                "notion-save",
-                "保存",
-                blocked || empty,
-                save,
-            )),
+            .child(small_primary(k, "notion-save", "保存", blocked, save)),
     )
 }
 
@@ -745,12 +755,7 @@ fn block_el(s: &State, k: &Kit, i: usize, block: &Block, number: u64, only: bool
             .size(step, 24.0)
             .radius(radius::XS)
             .center()
-            .child(
-                text(if checked { "☑" } else { "☐" })
-                    .font(face)
-                    .color(if checked { k.c.text_accent } else { ink })
-                    .a11y_hidden(),
-            )
+            .child(super::super::checkbox::mark(k, checked).a11y_hidden())
             .on_press(move |s: &mut State| toggle_todo(s, i));
             row().w_full().center_y().child(toggle).child(field)
         }

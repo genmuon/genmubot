@@ -108,6 +108,22 @@ fn with_pull(s: &mut State, f: impl FnOnce(&mut Pull)) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn show_tab_for_test(s: &mut State, tab: PullTab) {
+    with_pull(s, |c| {
+        c.tab = tab;
+        if tab == PullTab::Files && c.files_pages == 0 {
+            c.files_pages = 1;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn active_paths_for_test(s: &State) -> Option<(String, String)> {
+    let p = s.connector_widgets.pull.as_ref()?;
+    Some((path(p), files_path(p.kind, &p.repo, p.number, 1)))
+}
+
 pub(super) fn reads(path: &str) -> bool {
     super::route(path).1.starts_with("/project-updates/pull?")
 }
@@ -438,6 +454,7 @@ fn submit_edit(
 ) {
     let body = s.edit(edit_key).text.trim().to_owned();
     if require_body && body.is_empty() {
+        super::super::field::ask_for(s, edit_key, |s| s.edit_mut(edit_key));
         return;
     }
     if !body.is_empty() {
@@ -847,15 +864,19 @@ fn handoff_button(
         s.panel.as_deref() == Some(BOT_MENU) && pull.handing.is_some_and(|(at, _)| at == key);
     s.motion.mark_mounted_anchor(key);
     Some(
-        small_primary(k, key, label, !s.ready, move |s| {
-            open_bot_menu(s, key, fix_checks)
-        })
-        .role("button")
-        .expanded(open)
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.motion.record_anchor(key, rect);
-            tx.live_only();
-        }),
+        theme::Button::new(tr(label))
+            .variant(rune_kit::ButtonVariant::Submit)
+            .control_size(rune_kit::ControlSize::Small)
+            .disabled(!s.ready)
+            .on_press(move |s| open_bot_menu(s, key, fix_checks))
+            .build_wrapped(k)
+            .key(key)
+            .role("button")
+            .expanded(open)
+            .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+                s.motion.record_anchor(key, rect);
+                tx.live_only();
+            }),
     )
 }
 
@@ -981,18 +1002,6 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
 }
 
 fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
-    let counted = |name: &str, n: usize| {
-        if n > 0 {
-            format!("{} ({n})", tr(name))
-        } else {
-            tr(name)
-        }
-    };
-    let files_label = counted(
-        "改动文件",
-        pull_data["files"].as_u64().unwrap_or(0) as usize,
-    );
-    let checks_label = counted("检查", pull_data.list("checks").len());
     const STRIP: &str = "pull-card-tabs";
     let win_w = crate::view::island_dock::window_width(s);
     let pane_w = s.popouts.width.get().unwrap_or_else(|| {
@@ -1011,13 +1020,13 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         (
             PullTab::Files,
             "pull-tab-files",
-            files_label,
+            tr("改动文件"),
             &picons::FILE_TEXT,
         ),
         (
             PullTab::Checks,
             "pull-tab-checks",
-            checks_label,
+            tr("检查"),
             &picons::SHIELD_CHECK,
         ),
     ] {
@@ -1045,24 +1054,32 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         ));
     }
     let fix_checks = pull.tab == PullTab::Checks && !failed_check_names(pull_data).is_empty();
-    card::h(8.0)
-        .pl(20.0)
-        .pr(16.0)
+    let (pl, pr) = if pane_w > 0.0 && pane_w < 480.0 {
+        (12.0, 12.0)
+    } else {
+        (20.0, 16.0)
+    };
+    row()
+        .w_full()
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .center_y()
+        .justify_between()
+        .pl(pl)
+        .pr(pr)
         .py(6.0)
         .child(strip.shrink())
-        .child(el().grow(1.0))
         .children(handoff_button(s, k, pull, ("pull-handoff-bot", fix_checks)))
 }
 
-fn review_state_badge(k: &Kit, state: &str) -> El {
-    let (label, tone) = match state {
-        "APPROVED" => (tr("已批准"), Tone::Success),
-        "CHANGES_REQUESTED" => (tr("要求修改"), Tone::Danger),
-        "COMMENTED" => (tr("评论"), Tone::Plain),
-        "DISMISSED" => (tr("已忽略"), Tone::Plain),
-        other => (other.to_owned(), Tone::Plain),
-    };
-    badge(label, tone, k)
+fn review_state_mark(k: &Kit, state: &str) -> Option<El> {
+    match state {
+        "CHANGES_REQUESTED" => Some(badge(tr("要求修改"), Tone::Danger, k)),
+        "APPROVED" => Some(muted(tr("已批准"), k)),
+        "DISMISSED" => Some(muted(tr("已忽略"), k)),
+        "COMMENTED" | "" => None,
+        other => Some(muted(other.to_owned(), k)),
+    }
 }
 
 fn thread_id_and_root(thread: &Value) -> Option<(String, u64)> {
@@ -1078,19 +1095,21 @@ fn thread_id_and_root(thread: &Value) -> Option<(String, u64)> {
 }
 
 fn composer(
+    s: &State,
     k: &Kit,
     (edit_key, el_key): (&'static str, &'static str),
     (label, placeholder): (&str, &str),
     max_lines: usize,
-    draft: &rune::TextEdit,
     disabled: bool,
     actions: impl IntoIterator<Item = El>,
 ) -> (El, El) {
-    let editor = rune_kit::TextArea::new(draft)
+    let draft = s.edit(edit_key);
+    let area = rune_kit::TextArea::new(&draft)
         .label(tr(label))
         .placeholder(tr(placeholder))
         .width(None)
         .auto_grow(2, max_lines)
+        .plain()
         .disabled(disabled)
         .on_edit(move |s: &mut State| s.edit_mut(edit_key))
         .on_key(move |s: &mut State, event, _| {
@@ -1101,6 +1120,10 @@ fn composer(
             true
         })
         .build(k)
+        .w_full();
+    let state = super::super::field::state(s, edit_key, &draft).disabled(disabled);
+    let editor = theme::well_state(k, area, state)
+        .px(8.0)
         .key(el_key)
         .w_full();
     (editor, card::wrap_row(8.0).children(actions))
@@ -1121,7 +1144,7 @@ fn send_review(s: &mut State, event: &str, require_body: bool, sha: Option<&str>
     );
 }
 
-fn thread_card(
+fn thread_body(
     s: &State,
     k: &Kit,
     pull: &Pull,
@@ -1137,15 +1160,16 @@ fn thread_card(
     let writable_root = can_write(s, pull)
         .then(|| thread_id_and_root(thread))
         .flatten();
-    let (st_label, st_tone) = if thread["resolved"] == true {
-        ("已解决", Tone::Success)
+    let status_badge = if thread["outdated"] == true {
+        Some(badge(tr("已过时"), Tone::Plain, k))
+    } else if thread["resolved"] != true {
+        Some(badge(tr("待解决"), Tone::Warning, k))
     } else {
-        ("待解决", Tone::Warning)
+        None
     };
     let head = card::wrap_row(6.0)
         .children(loc.map(|l| card::wrap_text(l, code_block::mono(k), k.c.text_base)))
-        .child(badge(tr(st_label), st_tone, k))
-        .children((thread["outdated"] == true).then(|| badge(tr("已过时"), Tone::Plain, k)))
+        .children(status_badge)
         .children(writable_root.as_ref().map(|(tid, rid)| {
             let (tid_toggle, rid_val) = (tid.clone(), *rid);
             small_action(
@@ -1162,7 +1186,7 @@ fn thread_card(
                 },
             )
         }));
-    let mut c = card::sheet(k).gap(6.0).child(head);
+    let mut c = card::v(6.0).child(head);
     for comment in thread.list("comments") {
         let body = shown_cached(comment["body"].as_str().unwrap_or(""));
         if !body.is_empty() {
@@ -1184,20 +1208,19 @@ fn thread_card(
         && pull.replying_thread.as_ref() == Some(&(tid, rid))
     {
         let blocked = !s.ready || writing(s);
-        let draft = s.edit(THREAD_REPLY_KEY);
         let (editor, buttons) = composer(
+            s,
             k,
             (THREAD_REPLY_KEY, "pull-thread-reply-input"),
             ("回复讨论", "写下回复内容…"),
             4,
-            &draft,
             writing(s),
             [
                 small_primary(
                     k,
                     "pull-thread-reply-send",
                     "发送回复",
-                    blocked || draft.text.trim().is_empty(),
+                    blocked,
                     move |s| {
                         submit_edit(
                             s,
@@ -1227,6 +1250,17 @@ fn thread_card(
     c
 }
 
+fn thread_card(
+    s: &State,
+    k: &Kit,
+    pull: &Pull,
+    pull_data: &Value,
+    thread: &Value,
+    show_path: bool,
+) -> El {
+    card::sheet(k).child(thread_body(s, k, pull, pull_data, thread, show_path))
+}
+
 fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let blocked = !s.ready || writing(s);
     let draft = s.edit(REVIEW_BODY_KEY);
@@ -1237,7 +1271,7 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let mut req_changes = theme::Button::new(tr("要求修改"))
         .control_size(rune_kit::ControlSize::Small)
         .variant(rune_kit::ButtonVariant::Danger)
-        .disabled(blocked || !has_text)
+        .disabled(blocked)
         .on_press(move |s| send_review(s, "REQUEST_CHANGES", true, s2.as_deref()))
         .build(k)
         .key("pull-action-request-changes");
@@ -1245,22 +1279,16 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         req_changes = req_changes.help(tr("请先填写修改意见"));
     }
     let mut action_els = vec![
-        small_action(
-            k,
-            "pull-action-comment",
-            "留言",
-            blocked || !has_text,
-            |s| {
-                submit_edit(
-                    s,
-                    REVIEW_BODY_KEY,
-                    WriteKind::Comment,
-                    "comment",
-                    true,
-                    json!({}),
-                );
-            },
-        ),
+        small_action(k, "pull-action-comment", "留言", blocked, |s| {
+            submit_edit(
+                s,
+                REVIEW_BODY_KEY,
+                WriteKind::Comment,
+                "comment",
+                true,
+                json!({}),
+            );
+        }),
         small_primary(k, "pull-action-approve", "批准", blocked, move |s| {
             send_review(s, "APPROVE", false, s1.as_deref())
         }),
@@ -1276,17 +1304,18 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         ));
     }
     let (editor, buttons) = composer(
+        s,
         k,
         (REVIEW_BODY_KEY, "pull-review-input"),
         ("审阅意见", "写下评论或审阅意见…"),
         6,
-        &draft,
         writing(s),
         action_els,
     );
     let mut box_el = card::sheet(k)
         .key("pull-actions-bar")
         .gap(10.0)
+        .child(card::heading(k, tr("审阅与操作")))
         .child(editor)
         .child(buttons);
     if can_merge && pull.confirm_merge {
@@ -1351,12 +1380,10 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     if writing(s) {
         box_el = box_el.child(muted(tr("正在提交…"), k));
     }
-    card::v(6.0)
-        .child(card::heading(k, tr("审阅与操作")).pt(2.0))
-        .child(box_el)
+    box_el
 }
 
-fn author_sheet(
+fn author_block(
     s: &State,
     k: &Kit,
     pull_data: &Value,
@@ -1380,11 +1407,21 @@ fn author_sheet(
             .child(badge_el),
         None => line,
     };
-    let mut c = card::sheet(k).gap(8.0).child(head);
+    let mut c = card::v(8.0).child(head);
     if !body.is_empty() {
         c = c.child(markdown::render(s, &body, false, 13.0, k));
     }
     Some(c)
+}
+
+fn author_sheet(
+    s: &State,
+    k: &Kit,
+    pull_data: &Value,
+    entry: &Value,
+    trailing: Option<El>,
+) -> Option<El> {
+    author_block(s, k, pull_data, entry, trailing).map(|c| card::sheet(k).child(c))
 }
 
 fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
@@ -1396,18 +1433,19 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let top = rune::memo("pull-discussion-top", base_ver, || {
         let said = |key: &str| pull_data[key].as_str().unwrap_or("").to_owned();
         let count = |key: &str| pull_data[key].as_u64().unwrap_or(0).to_string();
-        let labels = row().w_full().gaps(6.0, 6.0).flex_wrap().children(
-            pull_data.list("labels").iter().filter_map(|l| {
+        let status_pill = pull_data
+            .list("labels")
+            .iter()
+            .filter_map(|l| {
                 let label = l["label"].as_str().unwrap_or("");
-                let tone = match mark(label) {
-                    Mark::Unreported => return None,
-                    Mark::Open => Tone::Success,
-                    Mark::Wrong => Tone::Danger,
-                    _ => Tone::Plain,
-                };
-                Some(badge(t_server(label), tone, k))
-            }),
-        );
+                match mark(label) {
+                    Mark::Wrong => Some((0u8, label, Tone::Danger)),
+                    Mark::Merged | Mark::Closed | Mark::Draft => Some((1u8, label, Tone::Plain)),
+                    _ => None,
+                }
+            })
+            .min_by_key(|(prio, _, _)| *prio)
+            .map(|(_, label, tone)| badge(t_server(label), tone, k));
         let branch = match (said("head"), said("base")) {
             (h, b) if !h.is_empty() && !b.is_empty() => format!("{h} → {b}"),
             _ => String::new(),
@@ -1441,26 +1479,34 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
             }
         }
         let mut section = card::v(12.0)
-            .child(labels)
+            .children(status_pill.map(|pill| row().w_full().child(pill)))
             .child(super::super::grouped(k, rows).key("pull-facts"));
         let body = shown_cached(pull_data["body"].as_str().unwrap_or(""));
         if !body.is_empty() {
             section =
                 section.child(card::sheet(k).child(markdown::render(s, &body, false, 13.0, k)));
         }
-        let reviews = pull_data.list("reviews");
-        if !reviews.is_empty() {
-            section = section
-                .child(card::heading(k, tr("审阅记录")).pt(2.0))
-                .children(reviews.iter().filter_map(|r| {
-                    author_sheet(
-                        s,
-                        k,
-                        pull_data,
-                        r,
-                        Some(review_state_badge(k, r["state"].as_str().unwrap_or(""))),
-                    )
-                }));
+        let review_rows: Vec<El> = pull_data
+            .list("reviews")
+            .iter()
+            .filter_map(|r| {
+                author_block(
+                    s,
+                    k,
+                    pull_data,
+                    r,
+                    review_state_mark(k, r["state"].as_str().unwrap_or("")),
+                )
+            })
+            .collect();
+        if !review_rows.is_empty() {
+            section = section.child(card::hairlined(
+                k,
+                card::sheet(k)
+                    .gap(8.0)
+                    .child(card::heading(k, tr("审阅记录"))),
+                review_rows,
+            ));
         }
         section
     });
@@ -1469,21 +1515,27 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let reply_off = can_reply && (!s.ready || writing(s));
     let threads = pull_data.list("review_threads");
     if !threads.is_empty() {
-        page = page.child(card::heading(k, tr("行内讨论")).pt(2.0));
-        for (ti, thread) in threads.iter().enumerate() {
+        let items = threads.iter().enumerate().map(|(ti, thread)| {
             let replying = can_reply
                 && pull.replying_thread.is_some()
                 && thread_id_and_root(thread) == pull.replying_thread;
-            page = page.child(if replying {
-                thread_card(s, k, pull, pull_data, thread, true)
+            if replying {
+                thread_body(s, k, pull, pull_data, thread, true)
             } else {
                 rune::memo(
                     format!("pull-discussion-thread-{ti}"),
                     (base_ver, ti, can_reply, reply_off),
-                    || thread_card(s, k, pull, pull_data, thread, true),
+                    || thread_body(s, k, pull, pull_data, thread, true),
                 )
-            });
-        }
+            }
+        });
+        page = page.child(card::hairlined(
+            k,
+            card::sheet(k)
+                .gap(8.0)
+                .child(card::heading(k, tr("行内讨论"))),
+            items,
+        ));
     }
     let comments = pull_data.list("comments");
     if !comments.is_empty() || pull_data["more_comments"] == true {
@@ -1514,8 +1566,6 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
 
 fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &InlineTarget) -> El {
     let blocked = !s.ready || writing(s);
-    let draft = s.edit(INLINE_BODY_KEY);
-    let has_text = !draft.text.trim().is_empty();
     let head_sha = pull_data.str_nonempty("head_sha").map(str::to_owned);
     let writable = can_write(s, pull) && head_sha.is_some();
     let placeholder = if writable {
@@ -1561,7 +1611,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
             k,
             "pull-inline-submit",
             "提交行内评论",
-            blocked || !has_text,
+            blocked,
             move |s| {
                 submit_edit(
                     s,
@@ -1585,11 +1635,11 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         },
     ));
     let (editor, actions) = composer(
+        s,
         k,
         (INLINE_BODY_KEY, "pull-inline-input"),
         ("行内批注", placeholder),
         5,
-        &draft,
         writing(s),
         action_els,
     );
@@ -1614,15 +1664,15 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         .child(actions)
 }
 
-fn file_status_badge(k: &Kit, status: &str) -> El {
+fn file_status_badge(k: &Kit, status: &str) -> Option<El> {
     let (label, tone) = match status {
         "added" => ("新增", Tone::Success),
         "removed" => ("已删除", Tone::Danger),
         "renamed" => ("重命名", Tone::Iris),
         "copied" => ("复制", Tone::Iris),
-        _ => ("修改", Tone::Plain),
+        _ => return None,
     };
-    badge(tr(label), tone, k)
+    Some(badge(tr(label), tone, k))
 }
 
 fn diff_block(
@@ -1763,7 +1813,7 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
         truncated |= v["truncated"] == true;
     }
     if all_files.is_empty() {
-        return body.child(muted(tr("没有改动文件。"), k));
+        return body.child(card::sheet(k).child(muted(tr("没有改动文件。"), k)));
     }
     let mut threads_by_file: HashMap<&str, Vec<&Value>> = HashMap::new();
     for th in pull_data.list("review_threads") {
@@ -1788,8 +1838,41 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             .map(Vec::as_slice)
             .unwrap_or_default();
         let toggle_path = file_path.to_owned();
+        let thread_meta = (!file_threads.is_empty()).then(|| {
+            row()
+                .gap(3.0)
+                .center_y()
+                .child(
+                    rune::icon(&icons::REPLY, 13.0)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(file_threads.len().to_string())
+                        .font(theme::tnum(font(k, 12.0, 500.0)))
+                        .color(k.c.text_muted),
+                )
+        });
+        let meta = row()
+            .gap(6.0)
+            .center_y()
+            .children(file_status_badge(
+                k,
+                file["status"].as_str().unwrap_or("modified"),
+            ))
+            .child(diff::counts(
+                k,
+                file["additions"].as_u64().unwrap_or(0) as i64,
+                file["deletions"].as_u64().unwrap_or(0) as i64,
+            ))
+            .children(thread_meta);
         let head = card::interactive(
-            card::h(8.0)
+            row()
+                .w_full()
+                .gaps(4.0, 8.0)
+                .flex_wrap()
+                .center_y()
+                .justify_between()
                 .key(format!("pull-file-head-{idx}"))
                 .min_h(32.0)
                 .px(8.0)
@@ -1801,28 +1884,21 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             radius::MD,
         )
         .expanded(expanded)
-        .child(disclosure_chevron(k, expanded))
-        .child(card::wrap_text(
-            display_path,
-            code_block::mono(k),
-            k.c.text_base,
-        ))
-        .child(file_status_badge(
-            k,
-            file["status"].as_str().unwrap_or("modified"),
-        ))
-        .child(diff::counts(
-            k,
-            file["additions"].as_u64().unwrap_or(0) as i64,
-            file["deletions"].as_u64().unwrap_or(0) as i64,
-        ))
-        .children((!file_threads.is_empty()).then(|| {
-            badge(
-                t("{0} 条讨论", &[&file_threads.len().to_string()]),
-                Tone::Iris,
-                k,
-            )
-        }))
+        .child(
+            row()
+                .grow(1.0)
+                .flex_basis(140.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(disclosure_chevron(k, expanded))
+                .child(card::wrap_text(
+                    display_path,
+                    code_block::mono(k),
+                    k.c.text_base,
+                )),
+        )
+        .child(meta)
         .on_press(move |s: &mut State| {
             with_pull(s, |c| {
                 if !c.collapsed_files.remove(&toggle_path) {
@@ -1898,19 +1974,23 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             private,
         );
         body = body.child(
-            card::wrap_row(8.0)
-                .child(muted(tr("部分文件差异已截断。"), k))
-                .child(
-                    link_capsule(
-                        k,
-                        "pull-files-github-full",
-                        &tr("在 GitHub 查看完整改动"),
-                        k.c.text_accent,
-                        None,
-                    )
-                    .role("link")
-                    .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(files_url.clone()))),
-                ),
+            card::sheet(k).child(
+                card::wrap_row(8.0)
+                    .child(muted(tr("部分文件差异已截断。"), k))
+                    .child(
+                        link_capsule(
+                            k,
+                            "pull-files-github-full",
+                            &tr("在 GitHub 查看完整改动"),
+                            k.c.text_accent,
+                            None,
+                        )
+                        .role("link")
+                        .on_press(move |s: &mut State| {
+                            s.dispatch(Action::OpenUrl(files_url.clone()))
+                        }),
+                    ),
+            ),
         );
     }
     body
@@ -1939,12 +2019,20 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
     let warn = theme::status(k.dark, theme::Kind::Warning).ink;
     let items = checks.iter().enumerate().map(|(idx, check)| {
         let name = check["name"].as_str().unwrap_or("Check");
-        let (glyph, color, label, tone) = match check["status"].as_str().unwrap_or("unavailable") {
-            "passed" => (&icons::CHECK, k.c.success.fg, "通过", Tone::Success),
-            "failed" => (&icons::CIRCLE_ALERT, k.c.danger.fg, "失败", Tone::Danger),
-            "running" => (&icons::REPEAT, warn, "运行中", Tone::Warning),
-            "skipped" => (&icons::MINUS, k.c.text_muted, "跳过", Tone::Plain),
-            _ => (&icons::CIRCLE_ALERT, k.c.text_muted, "不可用", Tone::Plain),
+        let (glyph, color, exception) = match check["status"].as_str().unwrap_or("unavailable") {
+            "passed" => (&icons::CHECK, k.c.success.fg, None),
+            "failed" => (
+                &icons::CIRCLE_ALERT,
+                k.c.danger.fg,
+                Some(badge(tr("失败"), Tone::Danger, k)),
+            ),
+            "running" => (&icons::REPEAT, warn, Some(muted(tr("运行中"), k))),
+            "skipped" => (&icons::MINUS, k.c.text_muted, None),
+            _ => (
+                &icons::CIRCLE_ALERT,
+                k.c.text_muted,
+                Some(muted(tr("不可用"), k)),
+            ),
         };
         let line = card::h(8.0)
             .key(format!("pull-check-{idx}"))
@@ -1954,7 +2042,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
             .radius(radius::MD)
             .child(rune::icon(glyph, 14.0).color(color))
             .child(card::wrap_text(name, font(k, 13.0, 500.0), k.c.text_base))
-            .child(badge(tr(label), tone, k));
+            .children(exception);
         match card::https_url(check, "url").map(str::to_owned) {
             Some(url) => card::interactive(line, k, "link", name.to_owned(), true, radius::MD)
                 .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.icon_base))

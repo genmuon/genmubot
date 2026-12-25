@@ -157,17 +157,19 @@ pub(crate) fn reply_card_highlighted(
     let room = s.widgets.reply_room.get().max(120.);
     let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).w(room);
     let note = (!streaming && node["p"]["partial"] == true).then(|| {
-        pane_txt(
+        T::inset(k).px(12.).py(8.).child(pane_txt(
             k,
-            12.,
+            13.,
             400.,
             k.c.text_muted,
             tr("卡片没有写完，只显示已收到的部分"),
-        )
+        ))
     });
     let block = col().gap(6.).child(card).children(note);
     Some(if highlighted {
-        block.radius(R::MD).fill(k.c.bg_accent.alpha(0.16))
+        block
+            .radius(R::MD)
+            .fill(T::accent_wash(k, T::raised_fill(k)))
     } else {
         block
     })
@@ -1554,7 +1556,13 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
             .child(super::parts::spinner(k, 16.0)),
     });
     if let Some(note) = live.and_then(|l| l.note.as_deref()) {
-        page = page.child(pane_txt(k, 12.0, 400.0, k.c.text_muted, note).key("widget-note"));
+        page = page.child(
+            T::card(k)
+                .key("widget-note")
+                .px(10.0)
+                .py(8.0)
+                .child(pane_txt(k, 13.0, 400.0, k.c.text_muted, note)),
+        );
     }
     let (dark, themed_id, measured_id) = (k.dark, id.to_owned(), id.to_owned());
     let loaded = live.filter(|l| l.widget.is_some()).map(|l| l.run.serial);
@@ -1598,17 +1606,21 @@ fn btn(
         .disabled(off)
         .loading(matches!(kind, Btn::BusySubmit) && off)
         .on_press(on);
-    match kind {
+    let b = match kind {
         Btn::Submit | Btn::BusySubmit => b.variant(BV::Submit),
         Btn::Ghost => b.variant(BV::Ghost),
         Btn::Plain => b,
-    }
-    .build_keeps_typing(k)
-    .key(key.into())
+    };
+    super::icon_key::keeps_typing(b.build_wrapped(k), super::quota::PHONE).key(key.into())
 }
 
 fn btn_row(btns: impl IntoIterator<Item = El>) -> El {
-    row().w_full().gap(6.0).justify_end().children(btns)
+    row()
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .justify_end()
+        .children(btns)
 }
 
 fn notice(
@@ -1719,7 +1731,13 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
         &format!("widget-secret-card-{name}"),
         i18n::t("填写密钥「{0}」", &[name]),
         [],
-        row().w_full().gap(6.0).center_y().child(field).child(b),
+        row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(field.min_w(120.0))
+            .child(b),
     )
 }
 
@@ -1840,6 +1858,7 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
         .role("alert")
         .w_full()
         .gap(6.0)
+        .flex_wrap()
         .px(10.0)
         .py(6.0)
         .center_y()
@@ -1854,7 +1873,7 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
             pane_txt(k, 12.0, 400.0, ink, error.to_owned())
                 .max_lines(2)
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(120.0),
         )
         .child(fix)
 }

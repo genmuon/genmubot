@@ -148,8 +148,9 @@ impl ChoiceGroup {
                 .fill(crate::theme::well_fill(k))
                 .box_shadow(crate::theme::well_shade(k));
         }
-        // A Bot that numbered its answers itself is not numbered again.
-        let numbered = apart
+        // A Bot that numbered its answers itself is not numbered again; multi-select uses checkboxes.
+        let numbered = !self.multiple
+            && apart
             && self.choices.len() > 1
             && !self.choices.iter().enumerate().all(|(i, choice)| {
                 let rest = choice.label.strip_prefix(&(i + 1).to_string());
@@ -226,16 +227,22 @@ impl ChoiceGroup {
                 .justify_center()
                 .focus_halo(k, option_corner)
                 .child({
-                    // An empty checkbox makes multiple selection discoverable before the first tap.
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .children(
-                            (self.multiple && !capsule)
-                                .then(|| super::checkbox::mark(k, selected).a11y_hidden()),
-                        )
-                        .child(label_text)
-                        .children(choice.tag)
+                    // An empty checkbox makes multiple selection discoverable before the first tap;
+                    // pin it to the first line so wrapped multi-line options stay aligned.
+                    let with_mark = self.multiple && !capsule;
+                    let line = row().gap(if with_mark { 8.0 } else { 6.0 });
+                    let line = if with_mark {
+                        line.items_start()
+                    } else {
+                        line.center_y()
+                    };
+                    line.children(with_mark.then(|| {
+                        super::checkbox::mark(k, selected)
+                            .mt(crate::theme::line(k, 2.0))
+                            .a11y_hidden()
+                    }))
+                    .child(label_text)
+                    .children(choice.tag)
                 });
             if capsule {
                 option = option.items_center();
@@ -419,5 +426,49 @@ mod tests {
         assert_eq!((chosen.0, other.0), (None, None));
         assert_eq!((chosen.1, other.1), (0, 0));
         assert_eq!((chosen.2, other.2), (1, 0));
+    }
+
+    #[test]
+    fn apart_multiple_choices_omit_number_tiles_and_top_align_wrapped_lines() {
+        const LONG: &str =
+            "Automatische Synchronisierung fuer alle freigegebenen Teamkalender aktivieren";
+        let mut rt = Runtime::new(
+            State::default(),
+            |_, _| {
+                ChoiceGroup::new("multi-apart", "multi-apart")
+                    .apart()
+                    .multiple(true)
+                    .choice(Choice::new("opt-1", "Kurz", true, |_| {}))
+                    .choice(Choice::new("opt-2", LONG, false, |_| {}))
+                    .build(&crate::theme::kit(false))
+            },
+            (220.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let texts: Vec<_> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert_eq!(texts, ["Kurz", LONG]);
+
+        let top_offset = |opt: &str| {
+            let opt_rect = rt.presented(opt).unwrap().0;
+            let prefix = format!("/{opt}/");
+            let mark_rect = elements
+                .iter()
+                .find(|e| e.path.contains(&prefix) && e.key.as_deref() == Some("control"))
+                .expect("checkbox mark")
+                .rect;
+            (mark_rect[1] - opt_rect[1], opt_rect[3])
+        };
+        let (off_short, h_short) = top_offset("opt-1");
+        let (off_long, h_long) = top_offset("opt-2");
+        assert!(
+            h_long > h_short + 12.0,
+            "second option should wrap: {h_short} vs {h_long}"
+        );
+        assert!(
+            (off_short - off_long).abs() <= 1.0,
+            "checkbox must stay pinned to first line: {off_short} vs {off_long}"
+        );
     }
 }

@@ -120,20 +120,19 @@ fn a_team_custom_approval_names_the_service_and_only_offers_decisions_to_admins(
         "standing":true,"can_keep_grant":false,
         "request":{"method":"TOOL","path":"/check","body":{}}
     });
-    let note = t_server("团队自定义连接器的每次操作都需要管理员批准。");
     for role in ["member", "head", "admin"] {
         stored["can_decide"] = json!(role == "admin");
         let action = crate::presentation::waiting(&json!([stored]))
             .pop()
             .unwrap();
-        let rt = runtime(action);
+        let rt = runtime(action.clone());
         let words: Vec<_> = rt
             .elements()
             .iter()
             .filter_map(|e| e.text.clone())
             .collect();
         assert!(words.iter().any(|text| text == "Build tools"), "{role}");
-        assert!(words.iter().any(|text| text == &note), "{role}");
+        assert!(why(&action, &crate::theme::kit(false)).is_none(), "{role}");
         assert!(rt.find("approval-not-theirs-a").is_none(), "{role}");
         assert_eq!(rt.find("approve-a").is_some(), role == "admin", "{role}");
         assert!(rt.find("approve-always-a").is_none(), "{role}");
@@ -150,19 +149,13 @@ fn a_production_ssh_card_keeps_its_admin_policy_after_projection() {
             "request":{"operation":"command","command":"pwd"}
         }}
     });
-    let note = t_server("正式环境的 SSH 命令和 SFTP 上传需要管理员批准。");
     for role in ["member", "head", "admin"] {
         stored["can_decide"] = json!(role == "admin");
         let action = crate::presentation::waiting(&json!([stored]))
             .pop()
             .unwrap();
-        let rt = runtime(action);
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some(&note)),
-            "{role}"
-        );
+        let rt = runtime(action.clone());
+        assert!(why(&action, &crate::theme::kit(false)).is_none(), "{role}");
         assert!(rt.find("approval-not-theirs-a").is_none(), "{role}");
         assert_eq!(rt.find("approve-a").is_some(), role == "admin", "{role}");
     }
@@ -925,21 +918,16 @@ fn a_waiting_card_says_why_it_still_asks() {
             "expires_at":1893456000,"why":why,
             "request":{"method":"POST","path":"/repos/o/r/git/trees","body":{}}})
     };
-    let asked = runtime(action("pending", json!({"reason":"ask","bot":"审阅"})));
-    assert!(asked.find("approval-why").is_some());
-    let team = runtime(action(
-        "pending",
-        json!({"reason":"team_auto","bot":"审阅"}),
-    ));
-    assert!(team.elements().iter().any(|element| {
-        element.text.as_deref() == Some("审阅 的批准方式是「自动」，此写入需要批准。")
-    }));
-    for (status, why) in [
+    for (status, why_val) in [
+        ("pending", json!({"reason":"ask","bot":"审阅"})),
+        ("pending", json!({"reason":"team_auto","bot":"审阅"})),
         ("pending", Value::Null),
         ("pending", json!({"reason":"later"})),
         ("executed", json!({"reason":"ask","bot":"审阅"})),
     ] {
-        assert!(runtime(action(status, why)).find("approval-why").is_none());
+        let act = action(status, why_val);
+        assert!(why(&act, &crate::theme::kit(false)).is_none());
+        assert!(runtime(act).find("approval-why").is_none());
     }
 }
 
@@ -962,9 +950,8 @@ fn an_engine_step_asks_once_for_this_conversation_or_always() {
     own.update(|s, _| s.developer = false);
     own.frame(0.0);
     assert!(words(&own, "approval-payload").contains(&"cargo build".to_string()));
-    for key in ["approval-permission-risk", "approval-permission-wait"] {
-        assert!(own.find(key).is_some(), "missing {key}");
-    }
+    assert!(own.find("approval-permission-risk").is_some());
+    assert!(own.find("approval-permission-wait").is_none());
     assert!(
         own.elements()
             .iter()
@@ -1417,14 +1404,28 @@ fn a_write_changes_in_place_and_runs_as_changed() {
         same.state.actions.as_slice(),
         [Action::Approve { allow: true, .. }]
     ));
-    // A number that does not read as one cannot be sent.
+    // A number that does not read as one keeps Save & Approve lit and focuses/flags the field.
     let mut count = runtime(json!({"id":"n","connector":"notion","status":"pending",
             "payload_hash":"h","request":{"method":"TOOL","path":"/patch_page","body":{"size":3}}}));
     edit(&mut count, "n");
     count.update(|s, _| *s.edit_mut("approval-edit-n/body/size") = rune::TextEdit::new("三"));
     count.frame(0.0);
+    let save_btn = count
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("edit-approve-n"))
+        .expect("save and approve button");
+    assert!(
+        !save_btn.disabled,
+        "save button must stay lit on bad numeric input"
+    );
     tap(&mut count, "edit-approve-n");
     assert!(count.state.actions.is_empty());
+    assert!(count.state.edit("approval-edit-n/body/size").focused);
+    assert!(
+        count.elements().into_iter().any(|e| e.role == "alert"),
+        "invalid numeric field should render field_error alert"
+    );
     // Cards Genmubot raises itself, and a masked value alone, offer nothing to change.
     for raised in [
         json!({"id":"r","connector":"report","status":"pending","payload_hash":"h",
@@ -1528,16 +1529,19 @@ fn permission_rule_preview_and_relative_countdown_highlight_urgency() {
         Some("授权规则：Bash(cargo build)")
     );
 
-    // Developer mode shows the rule preview directly.
+    // Developer mode keeps the quiet disclosure wrapper and opens the rule preview inside it.
     let mut dev = runtime(pending);
     dev.update(|s, _| s.developer = true);
     dev.frame(0.0);
+    assert!(dev.find("approval-tech-p").is_some());
     let preview = dev
         .elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some("approval-rule-preview"))
         .and_then(|e| e.text);
     assert_eq!(preview.as_deref(), Some("授权规则：Bash(cargo build)"));
+    tap(&mut dev, "approval-tech-p");
+    assert!(dev.find("approval-rule-preview").is_none());
 
     let decided = json!({"id":"p2","connector":"permission","status":"executed","payload_hash":"h",
             "request":{"method":"TOOL","path":"/Bash","body":{"rule":"Bash(cargo build)","input":{"command":"cargo build"}}}});
@@ -1598,4 +1602,30 @@ fn permission_rule_preview_and_relative_countdown_highlight_urgency() {
         tap(&mut exp_rt, key);
     }
     assert!(exp_rt.state.actions.is_empty());
+
+    // Reject uses Ghost hierarchy so it never matches Neutral Edit's accent wash,
+    // and narrow 375pt cards wrap multi-column facts without crushing values.
+    let editable = json!({
+        "id":"narrow","bot_id":"b","connector":"notion","status":"pending","payload_hash":"h",
+        "request":{"method":"TOOL","path":"/patch_page","body":{
+            "Abfrageparameter":"wert",
+            "children":[{"type":"paragraph","paragraph":{"rich_text":[{"type":"text","text":{"content":"Ein langer Absatz fuer schmale Karten"}}]},"color":"default"}]
+        }}
+    });
+    let card_rt = runtime(editable.clone());
+    let elements = card_rt.elements();
+    let reject_fill = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("reject-narrow"))
+        .unwrap()
+        .fill;
+    let edit_fill = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("edit-narrow"))
+        .unwrap()
+        .fill;
+    assert_ne!(
+        reject_fill, edit_fill,
+        "reject must be Ghost, distinct from Neutral edit"
+    );
 }

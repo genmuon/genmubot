@@ -8,7 +8,6 @@ use crate::view::panels::{quiet_action, small_action, small_primary};
 use crate::view::reader;
 use crate::view::timeline::approvals::label as muted;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
-use genmubot_client_core::i18n::t;
 use rune::TextEdit;
 
 pub(crate) const CARD: &str = "calendar-card";
@@ -310,14 +309,13 @@ fn format_event_time(event: &Value) -> String {
     }
 }
 
-fn rsvp_badge(k: &Kit, status: &str) -> El {
+fn rsvp_badge(k: &Kit, status: &str) -> Option<El> {
     let (label, tone) = match status {
-        "accepted" => ("已接受", Tone::Success),
         "declined" => ("已拒绝", Tone::Danger),
         "tentative" => ("待定", Tone::Warning),
-        _ => ("未回复", Tone::Plain),
+        _ => return None,
     };
-    badge(tr(label), tone, k)
+    Some(badge(tr(label), tone, k))
 }
 
 pub(super) fn event_title(event: &Value) -> String {
@@ -470,21 +468,27 @@ fn edit_form(s: &mut State, f: fn(&mut CreateForm) -> &mut TextEdit) -> &mut Tex
     }
 }
 
-fn labeled(k: &Kit, label: &str, control: El) -> El {
-    super::super::field::field(k, tr(label), false, control)
+fn labeled(k: &Kit, label: &str, optional: bool, control: El) -> El {
+    super::super::field::field(k, tr(label), optional, control)
 }
 
 fn form_field(
     s: &State,
     k: &Kit,
     (key, label, placeholder): (&'static str, &str, &str),
+    optional: bool,
     edit: &TextEdit,
     blocked: bool,
     accessor: fn(&mut CreateForm) -> &mut TextEdit,
 ) -> El {
+    let placeholder_text = if placeholder.is_empty() {
+        String::new()
+    } else {
+        tr(placeholder)
+    };
     let input = TextInput::new(edit)
         .label(tr(label))
-        .placeholder(tr(placeholder))
+        .placeholder(placeholder_text)
         .width(None)
         .height(32.0)
         .disabled(blocked)
@@ -492,8 +496,13 @@ fn form_field(
         .on_submit(|s: &mut State, _| submit_create(s))
         .plain()
         .build(k);
-    let state = super::super::field::state(s, key, edit);
-    labeled(k, label, theme::well_state(k, input, state).key(key))
+    let state = super::super::field::state(s, key, edit).disabled(blocked);
+    labeled(
+        k,
+        label,
+        optional,
+        theme::well_state(k, input, state).key(key),
+    )
 }
 
 fn detail_body(s: &State, k: &Kit, c: &Card, event: &Value) -> El {
@@ -542,34 +551,59 @@ fn detail_body(s: &State, k: &Kit, c: &Card, event: &Value) -> El {
     if event.str_nonempty("id").is_some()
         && let Some(self_status) = event.str_nonempty("self_status")
     {
-        let strip = card::choice_strip(
-            k,
-            "calendar-rsvp-strip",
-            "回复邀请",
-            None,
-            [
-                ("accepted", "calendar-rsvp-accepted", "接受"),
-                ("tentative", "calendar-rsvp-tentative", "待定"),
-                ("declined", "calendar-rsvp-declined", "拒绝"),
-            ]
-            .into_iter()
-            .map(|(status, key, label)| {
-                (
-                    key.to_owned(),
-                    tr(label),
-                    self_status == status,
-                    blocked,
-                    move |s: &mut State| submit_rsvp(s, status),
-                )
-            }),
-        );
-        body = body.child(
+        let options = [
+            ("accepted", "calendar-rsvp-accepted", tr("接受")),
+            ("tentative", "calendar-rsvp-tentative", tr("待定")),
+            ("declined", "calendar-rsvp-declined", tr("拒绝")),
+        ];
+        let win_w = crate::view::island_dock::window_width(s);
+        let sheet_room = if win_w > 0.0 {
+            let side = if win_w < 480.0 { 12.0 } else { reader::SIDE };
+            (win_w.min(640.0) - 2.0 * side - 40.0).max(120.0)
+        } else {
+            360.0
+        };
+        let need = crate::view::tabs::text_width(k, options.iter().map(|(_, _, l)| l.as_str()));
+        let rsvp_sheet = if need > sheet_room {
+            use crate::view::choice_group::{Choice, ChoiceGroup};
+            let group = options.into_iter().fold(
+                ChoiceGroup::new("calendar-rsvp-strip", tr("回复邀请")).disabled(blocked),
+                |g, (status, key, label)| {
+                    g.choice(
+                        Choice::new(key, label, self_status == status, move |s| {
+                            submit_rsvp(s, status);
+                        })
+                        .disabled(blocked),
+                    )
+                },
+            );
+            card::sheet(k)
+                .gap(8.0)
+                .child(muted(tr("回复邀请"), k))
+                .child(group.build(k))
+        } else {
+            let strip = card::choice_strip(
+                k,
+                "calendar-rsvp-strip",
+                "回复邀请",
+                None,
+                options.into_iter().map(|(status, key, label)| {
+                    (
+                        key.to_owned(),
+                        label,
+                        self_status == status,
+                        blocked,
+                        move |s: &mut State| submit_rsvp(s, status),
+                    )
+                }),
+            );
             card::sheet(k).child(
                 card::wrap_row(8.0)
                     .child(muted(tr("回复邀请"), k))
                     .child(strip),
-            ),
-        );
+            )
+        };
+        body = body.child(rsvp_sheet);
     }
     let attendees = event.list("attendees");
     if !attendees.is_empty() {
@@ -589,19 +623,23 @@ fn detail_body(s: &State, k: &Kit, c: &Card, event: &Value) -> El {
                     font(k, 13.0, 400.0),
                     k.c.text_base,
                 ))
-                .child(rsvp_badge(k, a["status"].as_str().unwrap_or("needsAction")))
+                .children(rsvp_badge(k, a["status"].as_str().unwrap_or("needsAction")))
         });
-        body = body
-            .child(card::heading(
-                k,
-                t("参与者 ({0})", &[&attendees.len().to_string()]),
-            ))
-            .child(card::hairlined(k, card::sheet(k).gap(4.0), items));
+        body = body.child(card::hairlined(
+            k,
+            card::sheet(k)
+                .gap(4.0)
+                .child(card::heading(k, tr("参与者"))),
+            items,
+        ));
     }
     if let Some(desc) = event.str_nonempty("description") {
-        body = body
-            .child(card::heading(k, tr("日程说明")))
-            .child(card::sheet(k).child(super::super::markdown::render(s, desc, false, 13.0, k)));
+        body = body.child(
+            card::sheet(k)
+                .gap(6.0)
+                .child(card::heading(k, tr("日程说明")))
+                .child(super::super::markdown::render(s, desc, false, 13.0, k)),
+        );
     }
     body
 }
@@ -610,7 +648,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     let busy = writing(s);
     let blocked = busy || !s.ready;
     let c = &s.connector_widgets.calendar_card;
-    let field = |spec, edit, acc| form_field(s, k, spec, edit, busy, acc);
+    let field = |spec, optional, edit, acc| form_field(s, k, spec, optional, edit, busy, acc);
     let mut fields: Vec<El> = non_primary(c.calendar_id.as_deref())
         .map(|cid| {
             let name = s.connector_widgets.calendar_list[super::slot(c.kind)]
@@ -628,20 +666,21 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     fields.extend([
         field(
             ("calendar-create-title", "标题", "输入日程标题"),
+            false,
             &form.title,
             |f| &mut f.title,
         ),
         field(
             ("calendar-create-date", "日期", "YYYY-MM-DD"),
+            false,
             &form.date,
             |f| &mut f.date,
         ),
-        row()
-            .w_full()
-            .min_h(32.0)
-            .center_y()
-            .child(card::label(k, tr("全天"), 13.0, 500.0, k.c.text_base).grow(1.0))
-            .child(
+        labeled(
+            k,
+            "全天",
+            false,
+            row().w_full().min_h(32.0).center_y().child(
                 theme::Toggle::new(form.all_day)
                     .label(tr("全天"))
                     .hide_label()
@@ -654,16 +693,19 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                     .build(k)
                     .key("calendar-create-all-day"),
             ),
+        ),
     ]);
     if !form.all_day {
         fields.extend([
             field(
                 ("calendar-create-start", "开始时间", "HH:MM"),
+                false,
                 &form.start,
                 |f| &mut f.start,
             ),
             field(
                 ("calendar-create-end", "结束时间", "HH:MM"),
+                false,
                 &form.end,
                 |f| &mut f.end,
             ),
@@ -671,16 +713,18 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     }
     fields.extend([
         field(
-            ("calendar-create-place", "地点", "会议室或地点（可选）"),
+            ("calendar-create-place", "地点", ""),
+            true,
             &form.place,
             |f| &mut f.place,
         ),
         labeled(
             k,
             "说明",
+            true,
             crate::view::parts::Textarea::new(&form.description)
                 .label(tr("说明"))
-                .placeholder(tr("补充会议议程或备注（可选）"))
+                .placeholder(String::new())
                 .rows(2)
                 .disabled(busy)
                 .on_edit(|s: &mut State| edit_form(s, |f| &mut f.description))
