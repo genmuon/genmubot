@@ -336,10 +336,11 @@ impl Words {
             ui.extend(overlay_ui);
             server.extend(overlay_server);
         }
+        let uses_english_fallback = !matches!(language, "zh" | "zh-Hant" | "en");
         let mut hot_ui = HashMap::new();
         if let Some(pack) = pack {
             // A text update can introduce a key before the user's language has a translation.
-            if !matches!(language, "zh" | "zh-Hant" | "en" | "ja") {
+            if uses_english_fallback {
                 hot_ui.extend(lines(&pack["en"], "ui").filter(|(key, _)| !ui.contains_key(key)));
                 for (key, line) in lines(&pack["en"], "server") {
                     server.entry(key).or_insert(line);
@@ -347,6 +348,23 @@ impl Words {
             }
             server.extend(lines(&pack[language], "server"));
             hot_ui.extend(lines(&pack[language], "ui"));
+        }
+        if uses_english_fallback {
+            let (en_overlay_ui, en_overlay_server) = parse_locale_maps(builtin_overlay_json("en"));
+            for (key, line) in en_overlay_ui {
+                ui.entry(key).or_insert(line);
+            }
+            for (key, line) in en_overlay_server {
+                server.entry(key).or_insert(line);
+            }
+            let en_bundled = bundled_json("en");
+            let (en_ui, en_server) = parse_locale_maps(&en_bundled);
+            for (key, line) in en_ui {
+                ui.entry(key).or_insert(line);
+            }
+            for (key, line) in en_server {
+                server.entry(key).or_insert(line);
+            }
         }
         let merged_ui = if hot_ui.is_empty() {
             None
@@ -666,7 +684,226 @@ pub fn locale_for(language: &str) -> &'static str {
     }
 }
 
+type PrefixSuffixRule = (&'static str, &'static str, bool, &'static str, &'static str);
+type SuffixRule = (&'static str, &'static str);
+
+const EN_PREFIX_SUFFIX_RULES: &[PrefixSuffixRule] = &[
+    ("these ", " emails", false, "this ", " email"),
+    ("all ", " items", true, "", "1 item"),
+    ("all ", " lines", true, "", "1 line"),
+];
+
+const EN_SUFFIX_RULES: &[SuffixRule] = &[
+    (" unpriced tokens", " unpriced token"),
+    (" unread emails", " unread email"),
+    (" selected items", " selected item"),
+    (" memory files", " memory file"),
+    (" more disabled apps", " more disabled app"),
+    (" migration items", " migration item"),
+    (" MCP servers", " MCP server"),
+    (" import files", " import file"),
+    (" local chats", " local chat"),
+    (" local conversations", " local conversation"),
+    (" more skipped items", " more skipped item"),
+    (" binary files", " binary file"),
+    (" tokens", " token"),
+    (" bots", " bot"),
+    (" Bots", " Bot"),
+    (" owners", " owner"),
+    (" bookmarks", " bookmark"),
+    (" repositories", " repository"),
+    (" files", " file"),
+    (" characters", " character"),
+    (" emails", " email"),
+    (" threads", " thread"),
+    (" runs", " run"),
+    (" requests", " request"),
+    (" steps", " step"),
+    (" turns", " turn"),
+    (" changes", " change"),
+    (" checks", " check"),
+    (" items", " item"),
+    (" rows", " row"),
+    (" columns", " column"),
+    (" lines", " line"),
+    (" conversations", " conversation"),
+    (" minutes", " minute"),
+    (" times", " time"),
+    (" secrets", " secret"),
+    (" chats", " chat"),
+    (" hours", " hour"),
+    (" members", " member"),
+];
+
+const DE_PREFIX_SUFFIX_RULES: &[PrefixSuffixRule] = &[
+    ("Alle ", " Minuten", true, "", "Jede Minute"),
+    ("alle ", " Minuten", true, "", "jede Minute"),
+    ("Alle ", " Stunden", true, "", "Jede Stunde"),
+    ("alle ", " Stunden", true, "", "jede Stunde"),
+    ("Alle ", " Zeilen", true, "", "1 Zeile"),
+    ("Alle ", " Anfragen", true, "", "1 Anfrage"),
+    ("Die ersten ", " Zeilen", false, "Die erste ", " Zeile"),
+    ("die ", " neuesten wurden", true, "", "die neueste wurde"),
+];
+
+const DE_CLAUSE_START_RULES: &[SuffixRule] = &[
+    (" Erinnerungsdateien werden", " Erinnerungsdatei wird"),
+    (" Unterhaltungen werden", " Unterhaltung wird"),
+];
+
+const DE_SUFFIX_RULES: &[SuffixRule] = &[
+    (" Bots arbeiten", " Bot arbeitet"),
+    (" nicht bepreiste Token", " nicht bepreister Token"),
+    (" ungelesene E-Mails", " ungelesene E-Mail"),
+    (" ausgewählte Elemente", " ausgewähltes Element"),
+    (" weitere deaktivierte Apps", " weitere deaktivierte App"),
+    (" lokale Chats", " lokaler Chat"),
+    (" lokale Unterhaltungen", " lokale Unterhaltung"),
+    (
+        " weitere übersprungene Einträge",
+        " weiterer übersprungener Eintrag",
+    ),
+    (" importierbare Dateien", " importierbare Datei"),
+    (" Text-Regeldateien", " Text-Regeldatei"),
+    (" warten", " wartet"),
+    (" Tokens", " Token"),
+    (" Bots", " Bot"),
+    (" Repositorys", " Repository"),
+    (" Dateien", " Datei"),
+    (" E-Mails", " E-Mail"),
+    (" Threads", " Thread"),
+    (" Anfragen", " Anfrage"),
+    (" Ausführungen", " Ausführung"),
+    (" Schritte", " Schritt"),
+    (" Runden", " Runde"),
+    (" Änderungen", " Änderung"),
+    (" Prüfungen", " Prüfung"),
+    (" Zeilen", " Zeile"),
+    (" Spalten", " Spalte"),
+    (" Erinnerungsdateien", " Erinnerungsdatei"),
+    (" Unterhaltungen", " Unterhaltung"),
+    (" Migrationsdateien", " Migrationsdatei"),
+    (" Minuten", " Minute"),
+    (" Importdateien", " Importdatei"),
+    (" Geheimnisse", " Geheimnis"),
+    (" Vorgänge", " Vorgang"),
+    (" Stunden", " Stunde"),
+    (" Mitglieder", " Mitglied"),
+    (" Chats", " Chat"),
+    (" Einträgen", " Eintrag"),
+];
+
+#[inline]
+fn has_word_boundary(after: &str, matched_len: usize) -> bool {
+    after[matched_len..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_alphabetic())
+}
+
+fn try_singular_rules(
+    out: &mut String,
+    prefix: &str,
+    after: &str,
+    prefix_suffix_rules: &[PrefixSuffixRule],
+    clause_start_rules: &[SuffixRule],
+    suffix_rules: &[SuffixRule],
+) -> Option<usize> {
+    for &(p_end, a_start, omit_one, new_p_end, new_a_start) in prefix_suffix_rules {
+        if prefix.ends_with(p_end)
+            && after.starts_with(a_start)
+            && has_word_boundary(after, a_start.len())
+        {
+            out.push_str(&prefix[..prefix.len() - p_end.len()]);
+            out.push_str(new_p_end);
+            if !omit_one {
+                out.push('1');
+            }
+            out.push_str(new_a_start);
+            return Some(a_start.len());
+        }
+    }
+    if prefix.is_empty() {
+        for &(a_start, new_a_start) in clause_start_rules {
+            if after.starts_with(a_start) && has_word_boundary(after, a_start.len()) {
+                out.push('1');
+                out.push_str(new_a_start);
+                return Some(a_start.len());
+            }
+        }
+    }
+    for &(a_start, new_a_start) in suffix_rules {
+        if after.starts_with(a_start) && has_word_boundary(after, a_start.len()) {
+            out.push_str(prefix);
+            out.push('1');
+            out.push_str(new_a_start);
+            return Some(a_start.len());
+        }
+    }
+    None
+}
+
+fn push_singular_one(
+    language: Option<&str>,
+    out: &mut String,
+    prefix: &str,
+    after: &str,
+) -> Option<usize> {
+    match language {
+        Some("en") => try_singular_rules(
+            out,
+            prefix,
+            after,
+            EN_PREFIX_SUFFIX_RULES,
+            &[],
+            EN_SUFFIX_RULES,
+        ),
+        Some("de") => try_singular_rules(
+            out,
+            prefix,
+            after,
+            DE_PREFIX_SUFFIX_RULES,
+            DE_CLAUSE_START_RULES,
+            DE_SUFFIX_RULES,
+        )
+        .or_else(|| {
+            try_singular_rules(
+                out,
+                prefix,
+                after,
+                EN_PREFIX_SUFFIX_RULES,
+                &[],
+                EN_SUFFIX_RULES,
+            )
+        }),
+        None => try_singular_rules(
+            out,
+            prefix,
+            after,
+            EN_PREFIX_SUFFIX_RULES,
+            &[],
+            EN_SUFFIX_RULES,
+        )
+        .or_else(|| {
+            try_singular_rules(
+                out,
+                prefix,
+                after,
+                DE_PREFIX_SUFFIX_RULES,
+                DE_CLAUSE_START_RULES,
+                DE_SUFFIX_RULES,
+            )
+        }),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
 fn fill(line: &str, values: &[&str]) -> String {
+    fill_for(None, line, values)
+}
+
+fn fill_for(language: Option<&str>, line: &str, values: &[&str]) -> String {
     if values.is_empty() || !line.as_bytes().contains(&b'{') {
         return line.to_owned();
     }
@@ -694,7 +931,17 @@ fn fill(line: &str, values: &[&str]) -> String {
             }
             if !overflow && end > start && end < bytes.len() && bytes[end] == b'}' {
                 if let Some(value) = values.get(index) {
-                    out.push_str(&line[copied..pos]);
+                    let prefix = &line[copied..pos];
+                    let after = &line[end + 1..];
+                    if *value == "1" {
+                        if let Some(consumed) = push_singular_one(language, &mut out, prefix, after)
+                        {
+                            pos = end + 1 + consumed;
+                            copied = pos;
+                            continue;
+                        }
+                    }
+                    out.push_str(prefix);
                     out.push_str(value);
                     pos = end + 1;
                     copied = pos;
@@ -785,7 +1032,7 @@ pub fn t(text: &str, values: &[&str]) -> String {
         if values.is_empty() {
             line.to_owned()
         } else {
-            fill(line, values)
+            fill_for(words.map(|w| w.language), line, values)
         }
     })
 }
@@ -799,7 +1046,7 @@ pub fn bundled_t(text: &str, values: &[&str]) -> String {
         if values.is_empty() {
             line.to_owned()
         } else {
-            fill(line, values)
+            fill_for(words.map(|w| w.language), line, values)
         }
     })
 }
@@ -860,13 +1107,13 @@ fn server_text_changed(words: &Words, text: &str) -> Option<String> {
     if let Some(bucket) = words.templates_by_first.get(&first) {
         for tpl in bucket {
             if let Some(values) = tpl.match_values(text) {
-                return Some(fill(&tpl.translated, &values));
+                return Some(fill_for(Some(words.language), &tpl.translated, &values));
             }
         }
     }
     for tpl in &words.wildcard_templates {
         if let Some(values) = tpl.match_values(text) {
-            return Some(fill(&tpl.translated, &values));
+            return Some(fill_for(Some(words.language), &tpl.translated, &values));
         }
     }
     None
