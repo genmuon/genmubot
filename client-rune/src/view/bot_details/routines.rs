@@ -413,20 +413,21 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                             &bot_id,
                             routine,
                         ))
-                        .child(super::super::panels::line_action(
-                            k,
-                            &format!("{prefix}-retry-{rid}"),
-                            retry_label,
-                            disabled,
-                            move |s| {
-                                dispatch_routine(
-                                    s,
-                                    mode,
-                                    &retry_bot,
-                                    RoutineChange::Retry(retry_rid.clone()),
-                                );
-                            },
-                        )),
+                        .child(
+                            crate::theme::Button::new(tr(retry_label))
+                                .compact()
+                                .disabled(disabled)
+                                .on_press(move |s: &mut State| {
+                                    dispatch_routine(
+                                        s,
+                                        mode,
+                                        &retry_bot,
+                                        RoutineChange::Retry(retry_rid.clone()),
+                                    );
+                                })
+                                .build_beside_chat(s, k)
+                                .key(format!("{prefix}-retry-{rid}")),
+                        ),
                 ),
         );
     }
