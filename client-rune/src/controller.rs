@@ -1041,14 +1041,21 @@ impl MutationJob {
                     },
                 )
             }
-            Action::ShowAnswer(show) => Self::base(
-                MutationSlot::Blocking,
-                WorkerRefresh::LISTS_AND_CHAT,
-                move |ctx| {
-                    let _ = ctx.run_mutate(Action::ShowAnswer(show))?;
-                    Ok(UiApply::noop())
-                },
-            ),
+            Action::ShowAnswer(show) => {
+                let scope = show.scope.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::ShowAnswer(show))?;
+                        Ok(UiApply::for_session(scope.session, move |s| {
+                            s.invalidate_chat_shortcuts(&scope.conversation.bot);
+                            s.invalidate_dev_context(&scope.conversation.bot);
+                            true
+                        }))
+                    },
+                )
+            }
             Action::RevertTurn(rev) => {
                 let (dry_run, scope, task) = (rev.dry_run, rev.scope.clone(), rev.task.clone());
                 let (fail_bot, fail_task) = (scope.conversation.bot.clone(), task.clone());
@@ -1698,6 +1705,7 @@ pub(crate) enum Event {
     DocumentChanged,
     SearchPage {
         location: SearchLocation,
+        serial: u64,
         reply: Result<Option<Box<PreparedChat>>, String>,
     },
     Panel {
@@ -3377,7 +3385,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             | Action::AttachWorkspaceFile { .. }) => {
                 // These jobs never reserve the global mutation slot: Stop and chat polling
                 // remain available while a bounded file upload is in flight.
-                if bridge.commands.send(Command::Attachment(action)).is_err() {
+                if let Err(mpsc::SendError(Command::Attachment(failed))) =
+                    bridge.commands.send(Command::Attachment(action))
+                {
+                    clear_failed_upload(state, &failed);
                     state.ready = false;
                     state.error = Some("后台连接已结束，附件草稿仍保留在服务器中。".into());
                 }
@@ -3706,6 +3717,54 @@ pub(crate) fn fail_unconnected_mutation(state: &mut State, action: Action) -> bo
     )
 }
 
+fn clear_failed_upload(state: &mut State, action: &Action) -> bool {
+    let mut changed = false;
+    match action {
+        Action::UploadBytes { scope, key, .. } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| file.key != *key);
+                changed |= pending.len() != before;
+            }
+            if state
+                .long_send
+                .get(&scope.key)
+                .is_some_and(|(long, _)| long == key)
+            {
+                state.long_send.remove(&scope.key);
+                changed = true;
+            }
+        }
+        Action::UploadFiles { scope, files } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| !files.iter().any(|(key, _)| key == &file.key));
+                changed |= pending.len() != before;
+            }
+        }
+        Action::AttachWorkspaceFile { scope, key, .. } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| file.key != *key);
+                changed |= pending.len() != before;
+            }
+        }
+        Action::RemoveAttachment { scope, id } => {
+            if let Some(removing) = state.removing_attachments.get_mut(&scope.key) {
+                changed |= removing.remove(id);
+            }
+        }
+        Action::LoadMentionFiles { read, .. }
+            if state.mention_read == *read && state.mention_loading =>
+        {
+            state.mention_loading = false;
+            changed = true;
+        }
+        _ => {}
+    }
+    changed
+}
+
 fn rollback_unconnected_action(state: &mut State, action: Action, message: &str) -> bool {
     let inner = match action {
         Action::Scoped { action, .. } => *action,
@@ -3713,10 +3772,11 @@ fn rollback_unconnected_action(state: &mut State, action: Action, message: &str)
     };
     if inner.is_mutation() {
         MutationJob::from_action(Some(state), 0, inner).rollback(state, message)
-    } else if let Ok(mut job) = AsyncJob::try_from_action(0, inner) {
-        job.fail(state, message)
     } else {
-        state.rollback_pending_send(false)
+        match AsyncJob::try_from_action(0, inner) {
+            Ok(mut job) => job.fail(state, message),
+            Err(other) => clear_failed_upload(state, &other) | state.rollback_pending_send(false),
+        }
     }
 }
 
@@ -3736,7 +3796,7 @@ fn fail_stale_or_unconnected_action(
     let mut changed = match AsyncJob::try_from_action(0, inner) {
         Ok(mut job) => job.fail(state, message),
         Err(other) => {
-            let mut handled = false;
+            let mut handled = clear_failed_upload(state, &other);
             if matches!(other.as_ref(), Action::Ext(_)) {
                 handled |=
                     state.with_runtime(|rt, s| rt.on_action_dispatch_error(s, &other, message));
@@ -4214,20 +4274,42 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             true
         }
         Event::DocumentChanged => true,
-        Event::SearchPage { location, reply } => {
+        Event::SearchPage {
+            location,
+            serial,
+            reply,
+        } => {
             // The page belongs to the conversation, whichever match is wanted by now.
             if state.composition_scope().as_ref() != Some(&location.scope) {
                 return false;
             }
-            state.search.reading_history = false;
-            let wanted = state.search.location.is_some();
+            let current_request = state.search.page_serial == serial;
+            if current_request {
+                state.search.reading_history = false;
+            }
+            let same_target = current_request && state.search.location.as_ref() == Some(&location);
             match reply {
                 Ok(Some(prepared)) => {
                     let conv = location.scope.conversation;
                     let tab = (!conv.thread.is_empty()).then_some(conv.thread);
                     apply_prepared_chat(state, state.chat_view, conv.bot, tab, *prepared, tx)
                 }
-                _ if !wanted => false,
+                _ if !same_target => {
+                    if current_request
+                        && let Some(next) = state.search.location.clone()
+                        && state.older.is_some_and(|first| next.entry_id < first)
+                    {
+                        state.search.reading_history = true;
+                        state.search.page_serial = state.search.page_serial.wrapping_add(1);
+                        state.dispatch(Action::FindOlder {
+                            location: next,
+                            serial: state.search.page_serial,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Ok(None) => search::missing(state),
                 Err(error) => {
                     state.search.location = None;
@@ -4309,6 +4391,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 entries,
                 error,
             });
+            crate::view::sync_composer_mentions(state);
             true
         }
         Event::Unsent {
@@ -4566,8 +4649,24 @@ fn apply_sign_out_finished(state: &mut State, success: bool) -> bool {
 fn apply_session_reset(state: &mut State) -> bool {
     // Its upload is gone with the session; the words are still in the composer.
     state.long_send.clear();
-    state.rollback_pending_send(false);
-    state.editing_turn = None;
+    state.rollback_pending_send(true);
+    // So are those of a message being edited, ahead of the draft it had put aside.
+    if state.editing_current_turn()
+        && let Some(edit) = &mut state.editing_turn
+        && !state.composer.text.trim().is_empty()
+        && state
+            .retry_sources
+            .get(&edit.task)
+            .is_none_or(|sent| sent.original_text != state.composer.text)
+    {
+        let edited = state.composer.text.trim_end();
+        edit.saved_text = if edit.saved_text.trim().is_empty() {
+            edited.to_owned()
+        } else {
+            format!("{edited}\n\n{}", edit.saved_text)
+        };
+    }
+    state.cancel_edit_turn();
     quick_action::reset(state);
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
     retire_dictation(state);
@@ -6640,6 +6739,7 @@ pub(crate) fn apply_thread_closed(
     state.pending_composer_speeds.remove(&model_target);
     state.draft_attachments.remove(&key);
     state.uploads.remove(&key);
+    state.long_send.remove(&key);
     state.attachment_ready.remove(&key);
     state.attachment_errors.remove(&key);
     state.removing_attachments.remove(&key);
@@ -7115,6 +7215,8 @@ fn panel_accepts(state: &State, panel: Option<&str>, path: &str) -> bool {
 
 #[cfg(test)]
 mod attachment_state_tests;
+#[cfg(test)]
+mod chat_bug_tests;
 #[cfg(test)]
 mod composition_state_tests;
 #[cfg(test)]

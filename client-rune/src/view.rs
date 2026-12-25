@@ -89,6 +89,9 @@ use conversation::chat;
 pub(crate) use conversation::{
     CLOSE_THREAD_PANEL, dev_context_path, sync_dev_context, sync_side_reads,
 };
+pub(crate) fn sync_composer_mentions(s: &mut State) {
+    conversation::mentions::sync(s);
+}
 use sidebar::{owner_bar, sidebar, tab_bar};
 pub(crate) use timeline::message_search_target;
 
