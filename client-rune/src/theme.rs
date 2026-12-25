@@ -1988,19 +1988,26 @@ pub(crate) fn set_see_through(on: bool) {
 }
 
 /// Surface `id` is glass onto the desktop behind the window, not onto the page: the Bot list,
-/// which has nothing of the window's own passing under it.
+/// the owner bar (beside the list, 199, and on its own, 2) and the composer. Words that scroll
+/// under the composer stop at its edge.
 pub(crate) fn desktop_glass(s: &crate::model::State, id: u32) -> bool {
-    id == 1 && uses_glass(s) && s.desktop_glass.get()
+    matches!(id, 1 | 2 | 4 | 199) && uses_glass(s) && s.desktop_glass.get()
 }
 
 /// The first child of a desktop-glass surface: it cuts the page out from under the surface, as
 /// the system's material lies behind everything the window draws, then lays the sheet's veil
 /// and edge back over the opening.
-pub(crate) fn desktop_face(s: &crate::model::State, k: &Kit, id: u32) -> Option<El> {
+/// `round` is the surface's corner where it is not `corner(s, id)`.
+pub(crate) fn desktop_face(
+    s: &crate::model::State,
+    k: &Kit,
+    id: u32,
+    round: Option<f32>,
+) -> Option<El> {
     if !desktop_glass(s, id) {
         return None;
     }
-    let round = corner(s, id);
+    let round = round.unwrap_or_else(|| corner(s, id));
     let cover = || {
         rune::el()
             .absolute(0.0, 0.0)
@@ -2504,16 +2511,22 @@ mod tests {
             })
     }
 
-    /// The page is cut out only where a material lies behind it: under the Bot list, in a window
-    /// opened see-through, while the look is glass. A picture or a test has no desktop.
+    /// The page is cut out only where a material lies behind it: under the list, the owner bar
+    /// and the composer, in a window opened see-through, while the look is glass. A picture or a test has no desktop.
     #[test]
-    fn only_the_bot_list_opens_onto_the_desktop_and_only_in_a_see_through_window() {
+    fn the_list_the_owner_bar_and_the_composer_open_onto_the_desktop() {
         let k = with_system(&State::default(), false);
         let mut s = Box::<State>::default();
-        assert!(!desktop_glass(&s, 1) && desktop_face(&s, &k, 1).is_none());
+        assert!(!desktop_glass(&s, 1) && desktop_face(&s, &k, 1, None).is_none());
         s.desktop_glass.set(true);
-        assert!(desktop_glass(&s, 1) && desktop_face(&s, &k, 1).is_some());
-        for id in [2, 4, 10] {
+        for id in [1, 2, 4, 199] {
+            assert!(
+                desktop_glass(&s, id) && desktop_face(&s, &k, id, None).is_some(),
+                "surface {id}"
+            );
+        }
+        // A menu, a hover card and the panel beside the chat keep the page behind them.
+        for id in [9, 10, 18] {
             assert!(!desktop_glass(&s, id), "surface {id}");
         }
         s.reduced_transparency.set(true);
