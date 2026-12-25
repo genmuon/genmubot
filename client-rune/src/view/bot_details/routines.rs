@@ -300,6 +300,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         .build(k)
         .key(format!("{prefix}-enabled-{rid}"));
     let more = more_key(mode, &rid);
+    let more_open = super::super::select_open(s, &more);
     let more_trigger = super::super::icon_key::icon_key(
         format!("{more}-trigger"),
         tr("更多操作"),
@@ -309,6 +310,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         super::super::icon_key::Look::default(),
         move |s: &mut State| super::super::toggle_select(s, &more),
     )
+    .expanded(more_open)
     .help(tr("更多操作"));
 
     let (hx, hy) = if mode == CardMode::Center {
@@ -455,9 +457,14 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     s.routines.runs_errors.remove(&runs_cache);
                     return;
                 }
+                if !s.ready && !s.panel_cache.contains_key(&runs_cache) {
+                    return;
+                }
                 s.routines.runs.insert(runs_rid.clone());
                 s.routines.runs_errors.remove(&runs_cache);
-                s.dispatch(Action::ReadPanel(runs_req.clone()));
+                if s.ready {
+                    s.dispatch(Action::ReadPanel(runs_req.clone()));
+                }
             }),
     );
 
@@ -562,6 +569,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .children(reply.map(|text_body| copy(text_body, k)));
                 runs_body = runs_body.child(record);
             }
+        } else if !s.ready {
+            runs_body = runs_body.child(muted(tr("后台尚未连接。"), k));
         } else {
             runs_body = runs_body.child(crate::view::loading(k));
         }
@@ -651,7 +660,7 @@ pub(in crate::view) fn more_menu(
             }
             match mode {
                 CardMode::BotDetails => {
-                    s.bot_details.confirm = Some(Confirmation::DeleteRoutine(rid.clone()));
+                    start_confirm(s, Confirmation::DeleteRoutine(rid.clone()));
                 }
                 CardMode::Center => {
                     s.routines.confirm_delete = Some((rid.clone(), bot_id.clone(), name.clone()));
@@ -898,5 +907,52 @@ mod tests {
         assert_eq!(form.prompt.text, "汇总昨天的未读消息");
         assert_eq!(form.time.text, "09:00");
         assert!(form.quiet);
+    }
+
+    #[test]
+    fn offline_runs_toggle_does_not_open_spinner_and_more_trigger_tracks_expanded() {
+        let mut state = State {
+            ready: false,
+            panel: Some("bot-settings".into()),
+            bots: vec![json!({"id": "bot-1", "name": "Ops"})],
+            ..State::default()
+        };
+        state.bot_details.bot = Some("bot-1".into());
+        state.bot_details.tab = Some(Tab::Routines);
+        state.panel_cache.insert(
+            Resource::Routines("bot-1".into()).path(),
+            json!({"routines": [{"id": "r-1", "bot_id": "bot-1", "name": "Daily", "schedule": "0 9 * * *", "enabled": true}]}),
+        );
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                el().w_full()
+                    .h_full()
+                    .child(view(s, &k, &s.bots[0]))
+                    .children(menu(s, &k).into_iter().flatten())
+            },
+            (420.0, 480.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        crate::view::market::tests::tap(&mut rt, "bot-routine-runs-r-1");
+        assert!(!rt.state.routines.runs.contains("r-1"));
+        assert!(rt.find("reading").is_none());
+
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-routine-more-r-1-trigger"))
+            .unwrap();
+        assert_eq!(trigger.expanded, Some(false));
+        crate::view::market::tests::tap(&mut rt, "bot-routine-more-r-1-trigger");
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-routine-more-r-1-trigger"))
+            .unwrap();
+        assert_eq!(trigger.expanded, Some(true));
     }
 }

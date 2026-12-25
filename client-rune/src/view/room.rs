@@ -14,8 +14,10 @@ pub(crate) struct RoomDraft {
     needs_lead: bool,
     name: rune::TextEdit,
     members: Vec<String>,
+    previous_members: Option<Vec<String>>,
     adding: bool,
     choosing_lead: bool,
+    missing_members: bool,
 }
 
 impl RoomDraft {
@@ -66,7 +68,12 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
             .map(str::to_owned)
             .collect();
         room.name = rune::TextEdit::new(&room.original_name);
-        room.members = room.original_members.clone();
+        room.members = room
+            .original_members
+            .iter()
+            .filter(|id| s.bots.iter().any(|b| b["id"] == **id))
+            .cloned()
+            .collect();
         room.needs_lead = bot["room_mode"] != COMMANDER;
         room.choosing_lead = room.needs_lead
             && room.members.len() >= FEWEST
@@ -74,6 +81,9 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
                 .members
                 .iter()
                 .all(|id| s.bots.iter().any(|b| b["id"] == *id && eligible(b, true)));
+        if room.choosing_lead {
+            room.previous_members = Some(room.members.clone());
+        }
     }
     s.room = room;
     s.error = None;
@@ -154,11 +164,28 @@ fn save(s: &mut State) {
         return;
     }
     if !s.room.is_new() && !s.room.needs_lead && s.room.choosing_lead {
+        s.room.previous_members = None;
         s.room.choosing_lead = false;
+        return;
+    }
+    if s.busy || !s.ready {
+        return;
+    }
+    let name = s.room.name.text.trim();
+    if s.room.id.is_some() && name.is_empty() {
+        super::field::ask_for(s, "room-name", |s| &mut s.room.name);
+        return;
+    }
+    if name.chars().count() > 30 || name.len() > 100 {
+        return;
+    }
+    if s.room.members.len() < FEWEST {
+        s.room.missing_members = true;
         return;
     }
     if let Some(action) = request(s) {
         if (s.room.is_new() || s.room.needs_lead) && !s.room.choosing_lead {
+            s.room.previous_members = Some(s.room.members.clone());
             s.room.choosing_lead = true;
         } else {
             s.dispatch(action);
@@ -287,6 +314,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                             s.room.members.remove(at);
                         } else if s.room.members.len() < MOST {
                             s.room.members.push(member.clone());
+                            if s.room.members.len() >= FEWEST {
+                                s.room.missing_members = false;
+                            }
                         }
                     }),
             );
@@ -327,6 +357,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                                 && !s.room.members.contains(&member)
                             {
                                 s.room.members.push(member.clone());
+                                if s.room.members.len() >= FEWEST {
+                                    s.room.missing_members = false;
+                                }
                                 if s.room.members.len() >= MOST {
                                     s.room.adding = false;
                                 }
@@ -347,6 +380,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 ))
                 .children((!frozen && room.members.len() >= FEWEST).then(|| {
                     button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
+                        s.room.previous_members = Some(s.room.members.clone());
                         s.room.choosing_lead = true;
                     })
                 }))
@@ -387,53 +421,55 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         );
     }
 
-    let missing_name = editing && room.name.text.trim().is_empty();
+    let trimmed_name = room.name.text.trim();
+    let missing_name = editing && trimmed_name.is_empty();
+    let name_too_long = trimmed_name.chars().count() > 30 || trimmed_name.len() > 100;
     let mut fields = col().gap(8.0);
     if !choosing {
-        fields = fields.child(
-            col()
-                .gap(6.0)
-                .child(
-                    text(tr(if editing {
-                        "协作名称"
-                    } else {
-                        "协作名称（选填）"
-                    }))
-                    .font(font(k, 13.0, 500.0))
-                    .color(k.c.text_base),
-                )
-                .child(
-                    crate::theme::well_state(
-                        k,
-                        TextInput::new(&room.name)
-                            .label(tr("协作名称"))
-                            .width(None)
-                            .disabled(s.busy)
-                            .invalid(missing_name)
-                            .on_edit(|s: &mut State| &mut s.room.name)
-                            .on_change(|s: &mut State, _| {
-                                let edit = &mut s.room.name;
-                                if let Some((end, _)) = edit.text.char_indices().nth(30) {
-                                    edit.replace_text(edit.text[..end].to_owned());
-                                }
-                            })
-                            .on_submit(|s: &mut State, _| save(s))
-                            .plain()
-                            .build(k),
-                        crate::theme::Field::new(room.name.focused)
-                            .invalid(missing_name)
-                            .disabled(s.busy),
-                    )
-                    .key("room-name"),
-                )
-                .children(missing_name.then(|| {
-                    text(tr("请填写协作名称"))
-                        .key("room-name-hint")
-                        .font(font(k, 12.0, 400.0))
-                        .color(crate::theme::danger(k))
-                        .wrap_anywhere()
-                })),
-        );
+        let field_state = super::field::state(s, "room-name", &room.name);
+        let name_invalid = missing_name || name_too_long || field_state.invalid;
+        let name_input = crate::theme::well_state(
+            k,
+            TextInput::new(&room.name)
+                .label(tr("协作名称"))
+                .width(None)
+                .disabled(s.busy)
+                .invalid(name_invalid)
+                .on_edit(|s: &mut State| &mut s.room.name)
+                .on_change(|s: &mut State, _| {
+                    let edit = &mut s.room.name;
+                    let mut end = edit.text.len();
+                    for (count, (index, ch)) in edit.text.char_indices().enumerate() {
+                        if count == 30 || index + ch.len_utf8() > 100 {
+                            end = index;
+                            break;
+                        }
+                    }
+                    if end < edit.text.len() {
+                        edit.replace_text(edit.text[..end].to_owned());
+                    }
+                })
+                .on_submit(|s: &mut State, _| save(s))
+                .plain()
+                .build(k),
+            crate::theme::Field::new(room.name.focused)
+                .invalid(name_invalid)
+                .disabled(s.busy),
+        )
+        .key("room-name");
+        let mut name_card = crate::theme::card(k)
+            .padding(10.0)
+            .gap(6.0)
+            .child(super::field::field(k, tr("协作名称"), !editing, name_input));
+        if missing_name {
+            name_card = name_card
+                .child(super::field::field_error(k, tr("请填写协作名称")).key("room-name-hint"));
+        } else if name_too_long {
+            name_card = name_card.child(
+                super::field::field_error(k, tr("名称不能超过 30 个字符")).key("room-name-hint"),
+            );
+        }
+        fields = fields.child(name_card);
         let mut header_end = row().center_y().gap(8.0).child(
             text(if room.members.len() < FEWEST {
                 genmubot_client_core::i18n::t(
@@ -475,6 +511,34 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 )
                 .child(header_end),
         );
+        if frozen {
+            members_section = members_section.child(
+                crate::theme::card(k)
+                    .key("room-members-frozen")
+                    .px(12.0)
+                    .py(8.0)
+                    .child(
+                        text(genmubot_client_core::i18n::t_server(
+                            "当前协作不能更换指挥官或成员",
+                        ))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                    ),
+            );
+        }
+        if room.missing_members && room.members.len() < FEWEST {
+            members_section = members_section.child(
+                super::field::field_error(
+                    k,
+                    genmubot_client_core::i18n::t(
+                        "至少选择 {0} 位（最多 {1} 位）",
+                        &[&FEWEST.to_string(), &MOST.to_string()],
+                    ),
+                )
+                .key("room-members-hint"),
+            );
+        }
         members_section = members_section.child(
             crate::theme::card(k)
                 .key("room-members")
@@ -603,6 +667,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     s.busy,
                     |s| {
                         if s.room.choosing_lead {
+                            if let Some(previous) = s.room.previous_members.take() {
+                                s.room.members = previous;
+                            }
                             s.room.choosing_lead = false;
                         } else {
                             close(s)
@@ -622,12 +689,124 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .variant(ButtonVariant::Submit)
                     .disabled(if editing && choosing && !room.needs_lead {
                         s.busy
+                    } else if !s.ready || s.busy || name_too_long {
+                        true
+                    } else if !editing {
+                        room.members.len() > MOST
                     } else {
-                        request(s).is_none()
+                        request(s).is_none() && !missing_name && room.members.len() >= FEWEST
                     })
                     .on_press(save)
                     .build(k)
                     .key("room-save"),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn commander_back_restores_previous_lead_and_open_filters_deleted_bots() {
+        let mut s = State {
+            ready: true,
+            bots: vec![
+                json!({"id": "a", "name": "Alpha"}),
+                json!({"id": "b", "name": "Beta"}),
+                json!({"id": "c", "name": "Gamma"}),
+                json!({
+                    "id": "room-1",
+                    "name": "Design",
+                    "room_mode": COMMANDER,
+                    "members": ["a", "b", "deleted-bot"],
+                    "coordination": {"phase": "idle", "commander": "a"}
+                }),
+            ],
+            ..State::default()
+        };
+        open(&mut s, Some("room-1"));
+        assert_eq!(s.room.members, vec!["a", "b"]);
+        assert!(request(&s).is_some());
+
+        let mut rt = Runtime::new(
+            s,
+            |s, _| panel(s, &crate::theme::kit(false)),
+            (460.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        tap(&mut rt, "room-choose-lead");
+        assert!(rt.state.room.choosing_lead);
+        tap(&mut rt, "room-lead-b");
+        assert_eq!(rt.state.room.members, vec!["b", "a"]);
+
+        // Going back reverts the uncommitted commander choice.
+        tap(&mut rt, "room-cancel");
+        assert!(!rt.state.room.choosing_lead);
+        assert_eq!(rt.state.room.members, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn room_validation_enforces_utf8_limit_frozen_notice_and_lit_next_feedback() {
+        let mut s = State {
+            ready: true,
+            bots: vec![
+                json!({"id": "a", "name": "Alpha"}),
+                json!({"id": "b", "name": "Beta"}),
+            ],
+            ..State::default()
+        };
+        open(&mut s, None);
+        let mut rt = Runtime::new(
+            s,
+            |s, _| panel(s, &crate::theme::kit(false)),
+            (460.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Next stays lit with < 2 members and reveals missing-member hint on press.
+        let save_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("room-save"))
+            .unwrap();
+        assert!(!save_el.disabled);
+        tap(&mut rt, "room-save");
+        assert!(rt.find("room-members-hint").is_some());
+        assert!(!rt.state.room.choosing_lead);
+
+        // 26 4-byte emoji exceed 100 UTF-8 bytes even though char count is under 30.
+        rt.update(|s, _| {
+            s.room.name.replace_text("🚀".repeat(26));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("room-name-hint").is_some());
+
+        // Active coordination phase shows the carded frozen-members notice.
+        rt.update(|s, _| {
+            s.bots.push(json!({
+                "id": "room-2",
+                "name": "Active",
+                "room_mode": COMMANDER,
+                "members": ["a", "b"],
+                "coordination": {"phase": "running", "commander": "a"}
+            }));
+            open(s, Some("room-2"));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("room-members-frozen").is_some());
+    }
 }
