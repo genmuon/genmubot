@@ -107,7 +107,7 @@ pub(super) fn replace(
     thread: &str,
     old: &str,
     new: &str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let answered: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id
              WHERE m.task_id=?1 AND m.bot_id=?2 AND m.origin='user' AND t.status='completed')",
@@ -118,24 +118,28 @@ pub(super) fn replace(
         return Err(conflict("要重试的原消息已变更或不可用。"));
     }
     if newest(c, bot, thread, new, false)?.as_deref() != Some(old) {
-        delete_turn(c, bot, old)?;
-        return Ok(delete(c, old)?);
+        let cancelled = delete_turn(c, bot, old)?;
+        delete(c, old)?;
+        return Ok(cancelled);
     }
     c.execute(
         "INSERT OR IGNORE INTO answer_versions(task_id,question) VALUES(?1,?1)",
         [old],
     )?;
     join(c, old, new)?;
-    step_aside(c, bot, old)?;
-    Ok(())
+    Ok(step_aside(c, bot, old)?)
 }
 
 /// `task` gives way to another version: it leaves the chat like a deleted turn, with the turns it
-/// was sent again for, but can come back.
-fn step_aside(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
-    unretry(c, &execution::retry_sources(c, task)?)?;
+/// was sent again for, but can come back. Its approval cards do not wait for that: the new answer
+/// asks on cards of its own (`approvals::submit_prepared` hands on those of a retry only).
+/// Returns whether one was cancelled.
+fn step_aside(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<bool> {
+    let mut cancelled = crate::approvals::cancel_leaving(c, &[task.to_owned()], false)?;
+    cancelled |= unretry(c, &execution::retry_sources(c, task)?)?;
     set_aside(c, bot, task)?;
-    crate::memory::withhold(c, task)
+    crate::memory::withhold(c, task)?;
+    Ok(cancelled)
 }
 
 /// A turn sent in place of a version (`messages::retried`) answers the same message.
@@ -233,12 +237,15 @@ pub async fn show(
     }
     let tx = c.unchecked_transaction()?;
     // First out, then in: `forgotten_turns` rowids date deletions and must only grow.
-    step_aside(&tx, &bot, &task)?;
+    let cancelled = step_aside(&tx, &bot, &task)?;
     if !bring_back(&tx, &pick.answer)? {
         return Err(changed());
     }
     tx.commit()?;
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     a.sync.bump_bots();
+    if cancelled {
+        a.sync.bump_waiting();
+    }
     Ok(Json(json!({ "task_id": pick.answer })))
 }
