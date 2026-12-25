@@ -793,6 +793,7 @@ impl Hub {
                         e.fields.remove("desktop");
                     })?;
                 }
+                crate::connection_changed(a);
                 Ok(json!({"connector": self.entry(a, c)}))
             }
             Auth::Apple | Auth::Token => Err(format!("{} connects with a pasted key", c.name)),
@@ -1167,7 +1168,7 @@ impl Hub {
         // Not after the check: the new login is in use already, and the app may stop waiting.
         crate::forget_grants(a, c.id).map_err(|_| "Could not forget the previous sign-in")?;
         self.verify(a, c.id).await?;
-        a.sync.bump_boot();
+        crate::connection_changed(a);
         Ok(json!({"connector": self.entry(a, c)}))
     }
 }

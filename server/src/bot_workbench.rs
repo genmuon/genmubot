@@ -707,6 +707,8 @@ async fn chat_for(
             Some("connector_action" | "connector_action_started" | "connector_action_finished")
         ) && event["data"]["automatic"] != true
     };
+    // A room shows its members' work itself, and a member may not open what two Bots said.
+    let between_bots = |room: bool| !room && reader.is_none_or(|reader| reader.admin);
     let owned_tab = || {
         if q.thread.is_empty() {
             Ok(Some(true))
@@ -789,6 +791,9 @@ async fn chat_for(
                     if !tasks.is_empty() && tasks.iter().all(|t| t["status"] == "running") {
                         attach_files(&c, &mut entries)?;
                         place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
+                        if between_bots(room) {
+                            crate::fleet::mark_exchanges(&c, &mut tasks)?;
+                        }
                         let next_cursor = entries
                             .last()
                             .and_then(|v| v["cursor"].as_i64())
@@ -942,6 +947,9 @@ async fn chat_for(
     let id_list: Vec<&str> = ids.into_iter().collect();
     let mut tasks = tasks_batch(&c, &id_list)?;
     place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
+    if between_bots(room) {
+        crate::fleet::mark_exchanges(&c, &mut tasks)?;
+    }
     let memory_receipts = crate::memory::turn_receipts(&c, &id_list)?;
     attach_memory_receipts(&c, &mut entries, &memory_receipts)?;
     // A card waiting in another tab is answered there.

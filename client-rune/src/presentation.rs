@@ -808,7 +808,14 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
             .map(|question| {
                 let mut q = copy_fields(
                     question,
-                    &["question", "options", "multiple", "command", "cwd"],
+                    &[
+                        "question",
+                        "options",
+                        "multiple",
+                        "command",
+                        "cwd",
+                        "connector",
+                    ],
                     secrets,
                 );
                 let secret = question.str_nonempty("secret").is_some();
@@ -900,6 +907,11 @@ fn base_row(entry: &Value, role: &str, text: &str, secrets: &[String]) -> Value 
     row.insert("role".into(), json!(role));
     row.insert("text".into(), json!(redact_text(text, secrets)));
     Value::Object(row)
+}
+
+/// The other Bot of a job between Bots, and which job.
+fn peer(bot: &Value, secrets: &[String]) -> Value {
+    Value::Object(copy_fields(bot, &["bot", "name", "job"], secrets))
 }
 
 fn card(entry: &Value, action: &Value, secrets: &[String]) -> Value {
@@ -1334,6 +1346,9 @@ fn ending_note_row(
     });
     if ending.capped {
         note["continue"] = json!(true);
+    }
+    if ending.stopped {
+        note["stopped"] = json!(true);
     }
     if !ending.detail.is_empty() {
         let detail: Vec<_> = ending
@@ -1788,6 +1803,20 @@ pub(crate) fn dialogue_with_models_and_tasks(
         }
     }
 
+    // Under a turn that handed work out: to whom. What came of it is not said here.
+    for (task, snapshot) in &tasks {
+        let asked = snapshot.list("asked");
+        if !asked.is_empty()
+            && let Some((position, last)) = buf.max_for_task(task)
+        {
+            let mut row = base_row(last, "system", "", &secrets);
+            row["id"] = json!(format!("asked:{task}"));
+            row["origin"] = json!("asked");
+            row["asked"] = asked.iter().map(|bot| peer(bot, &secrets)).collect();
+            buf.push(position, 3, row);
+        }
+    }
+
     let mut rows = buf.rows;
     rows.sort_by_key(|(position, after, _)| (*position, *after));
     // Only a running task's newest reply is still being written; its earlier ones are done
@@ -1816,6 +1845,23 @@ pub(crate) fn dialogue_with_models_and_tasks(
                     .or_else(|| row["file"]["bot_id"].as_str())
             {
                 row["speaker"] = json!(redact_text(speaker, &secrets));
+            }
+            if let Some(task) = tasks
+                .get(string(&row, "task_id"))
+                .filter(|_| row["origin"] != "asked")
+            {
+                if task["exchange"].is_object() {
+                    row["exchange"] = peer(&task["exchange"], &secrets);
+                    if task["status"] == "queued" {
+                        row["exchange"]["queued"] = json!(true);
+                    }
+                }
+                if task["reported"].is_object()
+                    && row["role"] == "system"
+                    && row["origin"] == "report"
+                {
+                    row["reported"] = json!(true);
+                }
             }
             row
         })

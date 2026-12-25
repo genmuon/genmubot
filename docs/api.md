@@ -44,6 +44,8 @@ The first bot is the main bot. The main bot cannot be hidden, and it cannot be d
 
 `entries[].kind` is `user_message` or `task_event`. `message.continuation` is `native`, `handoff` or `fresh`.
 
+In a one-to-one chat, `tasks[]` says which turns are between Bots: `exchange: {bot,name,job}` on every turn of a job another Bot handed this one, `reported` with the same fields on a turn that brings back what another Bot did, and `asked: [{bot,name,job}]` on a turn that handed jobs out. `GET /api/bots/{id}/exchanges/{peer}?limit&job` gives what the two said: `{bots,messages,older,limit}`, oldest first, the newest 50 jobs unless `limit` or an older `job` asks for more. A message is a job (`text`) or its answer (`status` `running`, `waiting`, `completed`, `failed` or `stopped`, with `text`, `reason` and `files`).
+
 Controlled tool operations use `tool_call` events with `{tool,access}`, followed by `tool_result` with `{call_id,status,action_id?}`. `call_id` is the initial event ID. Pending approval is not success; `connector_action_finished` links its final outcome by `action_id`. Raw native CLI events remain separate observations.
 
 ## Collaborations

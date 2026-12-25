@@ -182,6 +182,11 @@ macro_rules! preview_visible_where {
              AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=",
             $x,
             ".thread_id)
+             AND NOT EXISTS(SELECT 1 FROM delegations handed WHERE handed.task_id=",
+            $ce,
+            ".task_id AND handed.from_bot<>",
+            $ce,
+            ".bot_id)
              AND ((",
             $ce,
             ".kind='user_message' AND COALESCE(",
@@ -441,6 +446,8 @@ impl LivePreviews {
                AND NOT EXISTS(SELECT 1 FROM thread_tasks tt WHERE tt.task_id=t.id
                               AND tt.thread_id LIKE 'bg:%')
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+               AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=t.id
+                              AND d.from_bot<>t.bot_id)
                AND (?2=0 OR NOT EXISTS(SELECT 1 FROM thread_tasks tt WHERE tt.task_id=t.id AND tt.thread_id<>''))",
         )?;
         let shared = a.hooks.policy().shared(a);

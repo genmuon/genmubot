@@ -48,11 +48,32 @@ fn card_key_slot_id(action_id: &str, index: usize) -> Result<String, ApiError> {
 
 /// Like a message, an answer can take over only a turn started by the asking turn's author.
 async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> ApiResult {
+    answer_from(a, id, answer, Some(headers))
+}
+/// The service a question waits for works now: the Bot hears so, without the owner answering.
+/// What it may do and for whom stays as in the turn that asked.
+pub(super) fn answer_connected(a: &App, id: &str, hash: &str, service: &str) -> ApiResult {
+    let answer = Answer {
+        payload_hash: hash.to_owned(),
+        text: format!("（主人已连接 {service}，接着做需要它的事。）"),
+        secret: None,
+        secrets: None,
+        skip: false,
+    };
+    answer_from(a.clone(), id.to_owned(), answer, None)
+}
+/// No `headers`: the server answers by itself.
+fn answer_from(a: App, id: String, answer: Answer, headers: Option<&HeaderMap>) -> ApiResult {
+    let by_itself = headers.is_none();
+    let nobody = HeaderMap::new();
+    let headers = headers.unwrap_or(&nobody);
     if answer.text.trim().is_empty() || answer.text.len() > 32000 || answer.text.contains('\0') {
         return Err(bad("请填写回答（1–32000 字节）"));
     }
     let shared = a.hooks.policy().shared(&a);
-    let workbench_guest = a.hooks.policy().workbench_guest(&a, headers);
+    let workbench_guest = (!by_itself)
+        .then(|| a.hooks.policy().workbench_guest(&a, headers))
+        .flatten();
     let personal_guest = workbench_guest == Some(true);
     let by = a.hooks.policy().author(&a, headers).map(|(user, _)| user);
     let has_secret_input = answer.secret.is_some() || answer.secrets.is_some();
@@ -176,7 +197,8 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
         // A run that goes on from an earlier one (a handed-on job, its report, a PR follow-up's
         // approval result) is not cut short: the answer joins its lineage, and a stopped
         // ancestor would stop everything after it (`fleet::stopped`).
-        let (prompt, halted) = if fleet::lineage(&tx, task)?.len() > 1 {
+        // Nor is any run when nobody answered: the news waits its turn.
+        let (prompt, halted) = if by_itself || fleet::lineage(&tx, task)?.len() > 1 {
             (text.clone(), None)
         } else {
             let owner = a.hooks.policy().author_of(&tx, task)?;
@@ -199,10 +221,16 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             "user",
             None,
         )?;
-        if saving_keys {
+        if saving_keys || by_itself {
             // Where the key went is for the bot; the owner sees the card answered.
             tx.execute(
                 "UPDATE bot_messages SET payload=json_set(payload,'$.hidden',1) WHERE id=?1",
+                [&message],
+            )?;
+        }
+        if by_itself && bot_workbench::turn_plan_mode(&tx, task) {
+            tx.execute(
+                "UPDATE bot_messages SET payload=json_set(payload,'$.mode','plan') WHERE id=?1",
                 [&message],
             )?;
         }

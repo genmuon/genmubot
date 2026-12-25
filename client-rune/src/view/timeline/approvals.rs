@@ -51,6 +51,13 @@ pub(in crate::view) fn connector<'a>(s: &'a State, id: &'a str) -> &'a str {
         .unwrap_or(id)
 }
 
+pub(super) fn is_connected(s: &State, id: &str) -> bool {
+    s.boot
+        .list("connectors")
+        .iter()
+        .any(|connector| connector["id"] == id && connector["status"] == "connected")
+}
+
 fn computer(action: &Value) -> Option<&Value> {
     let request = &action["request"];
     let app = &request["body"];

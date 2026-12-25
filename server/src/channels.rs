@@ -942,7 +942,11 @@ fn question_items_app_only(request: &Value) -> bool {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .any(|item| item["secret"].is_string() || item["command"].is_string())
+        .any(|item| {
+            ["secret", "command", "connector"]
+                .iter()
+                .any(|k| item[*k].is_string())
+        })
 }
 
 fn question_is_app_only_by_id(c: &Connection, action: &str) -> rusqlite::Result<bool> {
@@ -950,7 +954,8 @@ fn question_is_app_only_by_id(c: &Connection, action: &str) -> rusqlite::Result<
         "SELECT EXISTS(
              SELECT 1 FROM connector_actions a, json_each(a.request,'$.body.questions')
              WHERE a.id=?1
-               AND (json_type(value,'$.secret') IS 'text' OR json_type(value,'$.command') IS 'text')
+               AND (json_type(value,'$.secret') IS 'text' OR json_type(value,'$.command') IS 'text'
+                    OR json_type(value,'$.connector') IS 'text')
          )",
         [action],
         |r| r.get(0),
@@ -1760,6 +1765,7 @@ fn inbound_tab(a: &App, c: &Connection, bot: &str, main: String) -> String {
                            SELECT 1 FROM json_each(a.request,'$.body.questions')
                            WHERE json_type(value,'$.secret') IS 'text'
                               OR json_type(value,'$.command') IS 'text'
+                              OR json_type(value,'$.connector') IS 'text'
                        )
                  ) q
                  WHERE q.tab=?3 OR (EXISTS(SELECT 1 FROM thread_tasks tt JOIN bot_messages m ON m.task_id=tt.task_id

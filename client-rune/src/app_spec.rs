@@ -175,6 +175,11 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
         scenes: &[
             ("chat", fixtures::chat),
             ("tool-permission-notice", fixtures::tool_permission_notice),
+            (
+                "bot-exchange-chat",
+                crate::view::bot_exchange::fixture::chat,
+            ),
+            ("bot-exchange", crate::view::bot_exchange::fixture::window),
             ("image-region", crate::view::content::image_region::scene),
             ("groups", fixtures::groups),
             ("working-room", fixtures::working_room),
@@ -200,6 +205,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("questions", fixtures::questions),
             ("question-multiple", fixtures::question_multiple),
             ("terminal-handoff", fixtures::terminal_handoff),
+            ("connect-service", fixtures::connect_service),
             ("plans", fixtures::plans),
             ("market", fixtures::market),
             ("space", |s| fixtures::space(s, "")),

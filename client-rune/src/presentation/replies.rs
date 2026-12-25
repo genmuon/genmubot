@@ -116,6 +116,12 @@ impl Reply<'_> {
             message["role"] = json!("assistant");
             message.as_object_mut().unwrap().remove("file");
             message["streaming"] = json!(live);
+            if message["exchange"].is_null()
+                && let Some((_, row)) = anchor
+                && row["exchange"].is_object()
+            {
+                message["exchange"] = row["exchange"].clone();
+            }
             if message["speaker"].is_null()
                 && let Some((_, member)) = self.live
             {
@@ -201,6 +207,7 @@ impl Reply<'_> {
                 for (dst, src) in [
                     ("end_note", "text"),
                     ("failed", "failed"),
+                    ("stopped", "stopped"),
                     ("retryable", "retryable"),
                     ("end_continue", "continue"),
                 ] {

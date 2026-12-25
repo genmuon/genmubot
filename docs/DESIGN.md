@@ -213,6 +213,11 @@ answered is a sentence again, as large as any reply (`said_question`): the owner
 under it, so only another ending (Expired, Cancelled) is written beside it. A long one, or several,
 shows its first line with "1/3" and a chevron. One that asked for a key or a command keeps its card.
 
+What Bots say to each other is one quiet pill in the middle of the chat: their faces, a few words
+and a chevron (`bot_exchange::line`), under the date like a turn of its own. It opens a card with
+the two names in the middle of its bar and every message on the left, the speaker's name in the
+bubble and the face at its foot.
+
 A page's own tabs (such as Market's Personal and Team)
 stand at the right end of its title row; below 500pt they move to a row under the title, at its
 right. The page's tools (month picker, search, its one primary button) go in the row under the

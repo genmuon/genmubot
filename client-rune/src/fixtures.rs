@@ -88,6 +88,30 @@ pub fn questions(s: &mut State) {
     ));
 }
 
+/// A new Bot's first turn: what it will do, then the service that needs connected.
+pub fn connect_service(s: &mut State) {
+    chat(s);
+    s.boot["connectors"] = json!([
+        {"id":"notion","name":"Notion","status":"disconnected","auth":"mcp","category":"效率"},
+    ]);
+    s.messages = vec![
+        json!({"id":"hello","role":"assistant","created_at":"2026-11-06T12:00:02Z","text":loc(
+            s,
+            "你好，我负责把每周的会议记录整理成待办，写回 Notion。",
+            "Hi, I turn each week's meeting notes into to-dos and write them back to Notion.",
+            "こんにちは。毎週の議事録を ToDo にまとめ、Notion に書き戻します。",
+        )}),
+        json!({"id":"q-connect","role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
+            "action":{"id":"q-connect","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{
+                "question":loc(
+                    s,
+                    "要读会议记录，先连接你的 Notion。连好后我马上看一遍最近的记录。",
+                    "To read the meeting notes, connect your Notion first. Then I'll go through the latest ones right away.",
+                    "議事録を読むため、まず Notion を接続してください。接続できたらすぐ最近の記録を確認します。",
+                ),"options":[],"connector":"notion"}]}}}}),
+    ];
+}
+
 /// A question where several answers may be chosen.
 pub fn question_multiple(s: &mut State) {
     chat(s);
@@ -5036,6 +5060,15 @@ mod localization_tests {
             ("groups", Box::new(groups)),
             ("questions", Box::new(questions)),
             ("terminal-handoff", Box::new(terminal_handoff)),
+            ("connect-service", Box::new(connect_service)),
+            (
+                "bot-exchange-chat",
+                Box::new(view::bot_exchange::fixture::chat),
+            ),
+            (
+                "bot-exchange",
+                Box::new(view::bot_exchange::fixture::window),
+            ),
             ("bot-intro", Box::new(bot_intro)),
             ("models", Box::new(models)),
             (
@@ -5337,9 +5370,13 @@ mod localization_tests {
     #[ignore = "changes the process language; run localization_tests serially"]
     fn reply_actions_keep_their_labels_inside_on_a_narrow_phone() {
         let _guard = LanguageGuard;
-        let scenes: [fn(&mut State); 4] = [questions, terminal_handoff, reply_form, |s| {
-            chat_gallery_page(s, Some("6"))
-        }];
+        let scenes: [fn(&mut State); 5] = [
+            questions,
+            connect_service,
+            terminal_handoff,
+            reply_form,
+            |s| chat_gallery_page(s, Some("6")),
+        ];
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
             genmubot_client_core::i18n::set_language(lang);
             for build in scenes {

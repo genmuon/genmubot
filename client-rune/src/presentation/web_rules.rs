@@ -190,6 +190,11 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
     let mut last_task = "";
     let mut entry_pos = HashMap::<(&str, EntryKey<'_>), usize>::new();
     let mut tool_ask_pos = HashMap::<&str, usize>::new();
+    // Tasks with a question that reached the owner. A refused call leaves none, and the Bot goes on
+    // in words: the call that counts is the last one before the question, or the first after it
+    // when the question was saved ahead of the run's output.
+    let mut questioned = HashSet::<&str>::new();
+    let mut settled = HashSet::<&str>::new();
 
     for (pos, entry) in entries.iter().enumerate() {
         let task = string(entry, "task_id");
@@ -227,10 +232,20 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
         let execution = (task, model.phase);
         let value = output(entry);
         if !task.is_empty()
-            && !tool_ask_pos.contains_key(task)
+            && !settled.contains(task)
             && value.as_deref().is_some_and(asks_user_tool_value)
         {
             tool_ask_pos.insert(task, pos);
+            if questioned.contains(task) {
+                settled.insert(task);
+            }
+        }
+        if action_id(entry).is_some()
+            && entry["event"]["data"]["connector"] == "question"
+            && questioned.insert(task)
+            && tool_ask_pos.contains_key(task)
+        {
+            settled.insert(task);
         }
         if let Some(value) = value.as_deref().filter(|value| {
             value["type"] == "stream_event" && !task.is_empty() && !has_error(value)
@@ -432,6 +447,7 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
             hidden.insert(index);
         }
     }
+    tool_ask_pos.retain(|task, _| settled.contains(task));
     Presented {
         rows: rows
             .into_iter()

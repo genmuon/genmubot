@@ -61,6 +61,7 @@ fn card(panel: &str) -> bool {
             | super::connector_widget::pull::CARD
             | super::connector_widget::notion::CARD
             | super::connector_widget::calendar::CARD
+            | super::bot_exchange::CARD
     )
 }
 

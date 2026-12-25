@@ -378,18 +378,17 @@ fn handoff_reply_inner(
          WHERE task_id=?1
            AND (kind='fallback'
                 OR (kind='output'
-                    AND json_extract(data,'$.type') IN ('assistant','item.started','item.updated','item.completed')))
+                    AND json_extract(data,'$.type') IN ('assistant','user','item.started','item.updated','item.completed')))
          ORDER BY id ASC",
     )?;
     let mut rows = q.query([task])?;
-    let mut pre_ask = Vec::<String>::new();
     let mut assistant_text = Vec::<String>::new();
-    let mut saw_ask = false;
+    // The call that asked, and how much was said before it. A refused one asked nothing.
+    let mut asked: Option<(Value, usize)> = None;
     while let Some(row) = rows.next()? {
         if row.get_ref(0)?.as_str()? == "fallback" {
-            pre_ask.clear();
             assistant_text.clear();
-            saw_ask = false;
+            asked = None;
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?) else {
@@ -401,22 +400,30 @@ fn handoff_reply_inner(
                 if let Some(content) = v.pointer("/message/content") {
                     let text = assistant_text_content(content, true);
                     if !text.is_empty() {
-                        if !saw_ask {
-                            pre_ask.push(text.clone());
-                        }
                         assistant_text.push(text);
                     }
-                    if let Some(blocks) = content.as_array() {
-                        if blocks.iter().any(|b| {
+                    let call = content.as_array().and_then(|blocks| {
+                        blocks.iter().find(|b| {
                             b["type"] == "tool_use"
                                 && b["name"]
                                     .as_str()
                                     .is_some_and(|name| is_ask_user_call(name, &b["input"]))
-                        }) {
-                            saw_ask = true;
-                        }
+                        })
+                    });
+                    if let Some(call) = call.filter(|_| asked.is_none()) {
+                        asked = Some((call["id"].clone(), assistant_text.len()));
                     }
                 }
+            }
+            Some("user") => {
+                let refused = |id: &Value| {
+                    let results = v.pointer("/message/content").and_then(Value::as_array);
+                    results.is_some_and(|all| {
+                        all.iter()
+                            .any(|r| r["is_error"] == true && r["tool_use_id"] == *id)
+                    })
+                };
+                asked = asked.filter(|(id, _)| !refused(id));
             }
             Some("item.started" | "item.updated" | "item.completed")
                 if !super::output_failed(&v) =>
@@ -428,9 +435,6 @@ fn handoff_reply_inner(
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
                     {
-                        if !saw_ask {
-                            pre_ask.push(text.to_owned());
-                        }
                         assistant_text.push(text.to_owned());
                     }
                 }
@@ -439,14 +443,18 @@ fn handoff_reply_inner(
                         .as_str()
                         .is_some_and(|name| is_ask_user_call(name, &Value::Null))
                 {
-                    saw_ask = true;
+                    if item["status"] == "failed" {
+                        asked = asked.filter(|(id, _)| *id != item["id"]);
+                    } else if asked.is_none() {
+                        asked = Some((item["id"].clone(), assistant_text.len()));
+                    }
                 }
             }
             _ => {}
         }
     }
-    if saw_ask && !pre_ask.is_empty() {
-        return Ok(Some(pre_ask.join("\n\n")));
+    if let Some((_, said)) = asked.filter(|(_, said)| *said > 0) {
+        return Ok(Some(assistant_text[..said].join("\n\n")));
     }
     if let Some(reply) = last_reply_filtered(c, task, provider, skip_failed)? {
         return Ok(Some(reply));

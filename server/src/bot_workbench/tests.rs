@@ -6417,6 +6417,11 @@ async fn words_for_one_question_never_answer_another_or_approve() {
             json!([{"question":"Run it","options":[],"command":"ls"}]),
             false,
         ),
+        (
+            "a connection",
+            json!([{"question":"Connect it","options":[],"connector":"notion"}]),
+            false,
+        ),
         ("replaced", plain.clone(), false),
         ("answered", plain, false),
     ] {
@@ -8849,6 +8854,57 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
     let history = handoff(&c, "b", &follow_up).unwrap().unwrap();
     assert!(history.contains("## Sample report\nSpend was $1,234 for 2,345 installs."));
     assert!(!history.contains("助手：Understood."));
+}
+
+#[test]
+fn handoff_keeps_what_a_bot_said_after_a_refused_question() {
+    let (a, _dir) = crate::tests::with_bot();
+    let mut c = a.db();
+    let claude = saved_task(&a, &mut c, "r1", "Sort my mail.", "completed");
+    let codex = saved_task(&a, &mut c, "r2", "And my calendar.", "completed");
+    let said = |text: &str| json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+    let ask = |id: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"mcp__genmubot__ask_user","input":{}}]}});
+    let message =
+        |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+    let call = |kind: &str, status: &str| json!({"type":kind,"item":{"id":"i","type":"mcp_tool_call","tool":"ask_user","status":status}});
+    for (task, provider, output) in [
+        (
+            &claude,
+            "claude",
+            vec![
+                said("Hello."),
+                ask("no"),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"no","is_error":true,"content":"use words"}]}}),
+                said("Open Mailbox first."),
+                ask("yes"),
+                said("I sent the question."),
+                json!({"type":"result","subtype":"success","result":"I sent the question."}),
+            ],
+        ),
+        (
+            &codex,
+            "codex",
+            vec![
+                message("Hi."),
+                call("item.started", "in_progress"),
+                call("item.completed", "failed"),
+                message("Open Calendar first."),
+            ],
+        ),
+    ] {
+        event(&c, task, "running", json!({"provider": provider})).unwrap();
+        for data in output {
+            event(&c, task, "output", data).unwrap();
+        }
+    }
+    let next = saved_task(&a, &mut c, "r3", "Go on.", "queued");
+    let history = handoff(&c, "b", &next).unwrap().unwrap();
+    assert!(
+        history.contains("Hello.\n\nOpen Mailbox first."),
+        "{history}"
+    );
+    assert!(!history.contains("I sent the question."), "{history}");
+    assert!(history.contains("Open Calendar first."), "{history}");
 }
 
 #[test]
