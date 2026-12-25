@@ -1089,3 +1089,120 @@ fn lazy_overlay_loader_only_invokes_for_active_language() {
         Some("Lazy EN")
     );
 }
+
+#[test]
+fn missing_keys_in_non_chinese_locales_fall_back_to_bundled_english_without_pack() {
+    let partial_de = r#"{
+        "ui": {
+            "发送": "Senden"
+        },
+        "server": {
+            "精确匹配": "Exakter Treffer"
+        }
+    }"#;
+    let de = Words::from_json("de", partial_de, None);
+    // Translated German keys keep their German lines.
+    assert_eq!(de.ui("发送"), Some("Senden"));
+    assert_eq!(server_text(&de, "精确匹配"), "Exakter Treffer");
+    // Missing UI, builtin-overlay, and server template keys fall back to bundled English instead of Chinese.
+    let en_new = dictionary("en", "ui")["+ 新建"].clone();
+    assert_eq!(de.ui("+ 新建"), Some(en_new.as_str()));
+    assert_eq!(de.ui("思考过程"), Some("Thought"));
+    assert_eq!(
+        server_text(&de, "所选插件不可用或未授权：demo"),
+        fill(
+            &dictionary("en", "server")["所选插件不可用或未授权：{0}"],
+            &["demo"]
+        )
+    );
+
+    // Hot English pack updates still take precedence over bundled English fallback for missing keys,
+    // without overriding keys that German itself already translates.
+    let pack = serde_json::json!({
+        "en": {
+            "ui": {
+                "发送": "Post",
+                "+ 新建": "Hot New"
+            }
+        }
+    });
+    let de_hot = Words::from_json("de", partial_de, Some(&pack));
+    assert_eq!(de_hot.ui("发送"), Some("Senden"));
+    assert_eq!(de_hot.ui("+ 新建"), Some("Hot New"));
+    assert_eq!(
+        de_hot.ui.get("+ 新建").map(String::as_str),
+        Some(en_new.as_str())
+    );
+
+    // Traditional Chinese still falls back to Simplified Chinese keys rather than English.
+    let partial_hant = r#"{"ui":{"发送":"傳送"},"server":{}}"#;
+    let hant = Words::from_json("zh-Hant", partial_hant, None);
+    assert_eq!(hant.ui("发送"), Some("傳送"));
+    assert_eq!(hant.ui("+ 新建"), None);
+}
+
+#[test]
+fn singular_one_inflects_english_and_german_counts_and_reads_back_cleanly() {
+    let _guard = GlobalI18nGuard::lock(true);
+
+    set_language("en");
+    assert_eq!(t("修改了 {0} 个文件", &["1"]), "Updated 1 file");
+    assert_eq!(t("修改了 {0} 个文件", &["2"]), "Updated 2 files");
+    assert_eq!(t("改了 {0} 个文件", &["1"]), "Changed 1 file");
+    assert_eq!(t("{0} 项检查未通过", &["1"]), "1 check failed");
+    assert_eq!(t("{0} 步", &["1"]), "1 step");
+    assert_eq!(t("{0} 个书签", &["1"]), "1 bookmark");
+    assert_eq!(t("每 {0} 分钟", &["1"]), "Every 1 minute");
+    assert_eq!(
+        t("已跳过 {0} 个文件：{1}", &["1", "a.bin"]),
+        "Skipped 1 file: a.bin"
+    );
+    assert_eq!(
+        t("彻底删除这 {0} 封邮件？", &["1"]),
+        "Permanently delete this 1 email?"
+    );
+    assert_eq!(t("确认全部批准 {0} 项？", &["1"]), "Approve 1 item?");
+    assert_eq!(t("展开全部 {0} 行", &["1"]), "Show 1 line");
+    assert_eq!(
+        t("已导入 {0} 个 Bot、{1} 段对话", &["1", "2"]),
+        "Imported 1 Bot and 2 conversations"
+    );
+    assert_eq!(
+        t("已导入 {0} 个 Bot、{1} 段对话", &["2", "1"]),
+        "Imported 2 Bots and 1 conversation"
+    );
+    // Placeholder pass-through and user-provided values are never altered.
+    assert_eq!(t("只显示前 {0} 行", &["{0}"]), "Showing the first {0} rows");
+    assert_eq!(fill_for(Some("en"), "{0}", &["1 files"]), "1 files");
+
+    set_language("de");
+    assert_eq!(t("明天", &[]), "Morgen");
+    assert_eq!(t("下一题", &[]), "Weiter");
+    assert_eq!(t("修改了 {0} 个文件", &["1"]), "1 Datei geändert");
+    assert_eq!(t("修改了 {0} 个文件", &["3"]), "3 Dateien geändert");
+    assert_eq!(t("{0} 项检查未通过", &["1"]), "1 Prüfung fehlgeschlagen");
+    assert_eq!(t("{0} 步", &["1"]), "1 Schritt");
+    assert_eq!(t("{0} 项等你处理", &["1"]), "1 wartet auf dich");
+    assert_eq!(t("{0} 个 Bot 在工作", &["1"]), "1 Bot arbeitet");
+    assert_eq!(t("每 {0} 分钟", &["1"]), "Jede Minute");
+    assert_eq!(
+        t("将导入 {0} 份记忆资料", &["1"]),
+        "1 Erinnerungsdatei wird importiert"
+    );
+    assert_eq!(
+        t("将导入 {0} 段对话、{1} 份记忆资料", &["1", "1"]),
+        "1 Unterhaltung und 1 Erinnerungsdatei werden importiert"
+    );
+
+    // Every singular-1 rendered line in every non-zh locale still round-trips through server_text.
+    for (code, _) in LANGUAGES.iter().filter(|(code, _)| *code != "zh") {
+        let words = Words::load(code, None);
+        for line in words.ui.values().chain(words.server.values()) {
+            let shown = fill_for(Some(code), line, &["1"; 4]);
+            if words.ui.contains_key(&shown) || words.server.contains_key(&shown) {
+                continue;
+            }
+            assert_eq!(server_text(&words, &shown), shown, "{code}: {line}");
+        }
+    }
+}
