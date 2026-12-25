@@ -5,7 +5,7 @@ use super::{
     Ask, DisplayInfo, Quality, Screen, ask, can_input, computer, feed, send, send_clipboard_write,
 };
 use crate::model::State;
-use crate::view::confirm_dialog::{self, Confirm};
+use crate::view::confirm_dialog::Confirm;
 use crate::view::icon_key::{Look, round_icon_key};
 use crate::view::menu::Menu;
 use crate::view::{hung_menu, icons, select_open, toggle_select};
@@ -30,6 +30,7 @@ fn menu_trigger(
         .key(format!("{menu_key}-trigger"))
         .role("button")
         .label(label.clone())
+        .expanded(active)
         .focusable(!disabled)
         .h(28.0)
         .px(8.0)
@@ -368,14 +369,16 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
                 },
             ));
         }
-        bar = bar.child(toggle_chip(
-            k,
-            "screen-keymap-toggle",
-            tr("Mac↔Win 键位映射"),
-            s.screen.map_modifiers,
-            false,
-            |s| s.screen.map_modifiers = !s.screen.map_modifiers,
-        ));
+        if super::input::should_swap_cmd_ctrl(true, super::remote_os(s)) {
+            bar = bar.child(toggle_chip(
+                k,
+                "screen-keymap-toggle",
+                tr("Mac↔Win 键位映射"),
+                s.screen.map_modifiers,
+                false,
+                |s| s.screen.map_modifiers = !s.screen.map_modifiers,
+            ));
+        }
     }
     bar = bar.child(menu_trigger(
         k,
@@ -600,8 +603,67 @@ pub(super) fn mobile_shortcut_bar(s: &State, k: &Kit) -> El {
     container
 }
 
-/// Anchored menus and the lock-screen confirmation dialog rendered in `panels::overlays`.
-pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+fn desktop_screen_active(s: &State) -> bool {
+    if super::for_bot(s) {
+        return false;
+    }
+    let Some(comp) = computer(s) else {
+        return false;
+    };
+    !super::terminal::is_terminal(comp)
+        && comp["os"] != "virtual"
+        && !comp["id"].as_str().is_some_and(super::is_virtual)
+}
+
+/// In-place lock-screen confirmation question rendered inside `screen::page` via `panels::asking`.
+pub(super) fn lock_question(s: &State, k: &Kit) -> Option<super::super::Question> {
+    if !s.screen.confirm_lock || !desktop_screen_active(s) {
+        return None;
+    }
+    let title = tr("锁定远程屏幕？");
+    let held = can_input(s);
+    let details = if held {
+        tr("锁定后需要在该电脑上重新解锁才能继续操作。")
+    } else {
+        format!(
+            "{}\n{}",
+            tr("锁定后需要在该电脑上重新解锁才能继续操作。"),
+            tr("接管操作后可用"),
+        )
+    };
+    let confirm = Confirm::ask(
+        k,
+        (&title, &details, &tr("锁定屏幕")),
+        ("screen-lock-cancel", "screen-lock-confirm"),
+        (true, false, !s.ready || !held),
+    )
+    .alert(
+        s,
+        k,
+        |s| s.screen.confirm_lock = false,
+        |s| {
+            if !can_input(s) {
+                return;
+            }
+            s.screen.confirm_lock = false;
+            ask(s, Ask::Power("lock"));
+        },
+    );
+    Some(super::super::question(
+        s,
+        k,
+        "screen-lock-dialog",
+        confirm,
+        (360.0, false),
+        |s| s.screen.confirm_lock = false,
+    ))
+}
+
+/// Anchored desktop-only menus rendered in `panels::overlays`.
+pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
+    if !desktop_screen_active(s) {
+        return Vec::new();
+    }
     let mut layer = Vec::new();
     if select_open(s, QUALITY_MENU) {
         let mut menu = Menu::new(240.0);
@@ -648,21 +710,26 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         layer.extend(hung_menu(s, k, DISPLAY_MENU, &tr("切换屏幕"), menu, 200.0));
     } else if select_open(s, CLIPBOARD_MENU) {
         let held = can_input(s);
+        let clip_busy = s.screen.clipboard_in_flight;
         let mut menu = Menu::new(240.0)
             .item_tx(
                 "screen-clip-send",
                 tr("发送剪贴板"),
                 |s: &mut State, tx| {
                     toggle_select(s, CLIPBOARD_MENU);
+                    if !can_input(s) || s.screen.clipboard_in_flight {
+                        return;
+                    }
                     tx.read_clipboard(|s: &mut State, content, _| {
                         let text = content.text();
-                        if !text.is_empty() {
+                        if !text.is_empty() && can_input(s) && !s.screen.clipboard_in_flight {
                             send_clipboard_write(s, text.to_owned());
                         }
                     });
                 },
             )
             .icon(&icons::UPLOAD)
+            .disabled(!held || clip_busy)
             .item(
                 "screen-clip-pull",
                 tr("拉取剪贴板"),
@@ -672,6 +739,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                 },
             )
             .icon(&icons::DOWNLOAD)
+            .disabled(clip_busy)
             .sep()
             .item_tx(
                 "screen-clip-auto",
@@ -755,49 +823,13 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             })
             .item("screen-act-lock", tr("锁定屏幕"), |s: &mut State| {
                 toggle_select(s, ACTIONS_MENU);
-                s.screen.confirm_lock = true;
+                if can_input(s) {
+                    s.screen.confirm_lock = true;
+                }
             })
-            .danger();
+            .danger()
+            .disabled(!held);
         layer.extend(hung_menu(s, k, ACTIONS_MENU, &tr("快捷操作"), menu, 210.0));
-    }
-
-    if s.screen.confirm_lock {
-        let title = tr("锁定远程屏幕？");
-        let details = tr("锁定后需要在该电脑上重新解锁才能继续操作。");
-        let w = 360.0_f32.min((view[0] - 32.0).max(240.0));
-        let h = confirm_dialog::height(s, k, &title, &details, w);
-        let left = ((view[0] - w) / 2.0).max(16.0);
-        let top = ((view[1] - h) / 2.0).max(16.0);
-        let confirm = Confirm::ask(
-            k,
-            (&title, &details, &tr("锁定屏幕")),
-            ("screen-lock-cancel", "screen-lock-confirm"),
-            (true, false, !s.ready),
-        )
-        .build(
-            s,
-            k,
-            |s| s.screen.confirm_lock = false,
-            |s| {
-                s.screen.confirm_lock = false;
-                ask(s, Ask::Power("lock"));
-            },
-        );
-        layer.push(crate::theme::shade(
-            rune_kit::scrim("screen-lock-scrim", |s: &mut State| {
-                s.screen.confirm_lock = false;
-            }),
-            s,
-            k,
-        ));
-        layer.push(
-            crate::theme::surface(confirm, s, k, 7)
-                .transition(crate::view::motion::dialog_fade(s))
-                .key("screen-lock-dialog")
-                .absolute(left, top)
-                .size(w, h)
-                .modal(true, |s: &mut State| s.screen.confirm_lock = false),
-        );
     }
     layer
 }

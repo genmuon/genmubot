@@ -156,6 +156,7 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                     line.focus_halo(k, crate::theme::radius::MD)
                         .on_press(s.action(move |s: &mut State| {
                             s.mail.login.provider = id.into();
+                            s.mail.login.gmail_password = false;
                             s.mail.login.clear_secret();
                         }))
                 }
@@ -181,27 +182,87 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             k,
             |s, _| {
                 s.mail.login.provider.clear();
+                s.mail.login.gmail_password = false;
                 s.mail.login.clear_secret();
             },
         )),
     ];
-    if p.id == "gmail"
+    let google_linked = p.id == "gmail"
         && s.mail
             .mailbox()
             .and_then(|b| b.status.as_ref())
-            .is_some_and(|st| st.google)
-    {
-        rows.push(row().w_full().child(primary(
-            s,
-            "mail-google",
-            "用已连接的 Google 账号",
-            None,
-            blocked,
-            k,
-            |s| invoke(s, MailAction::Google),
-        )));
+            .is_some_and(|st| st.google);
+    if google_linked && !f.gmail_password {
+        rows.push(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row().w_full().child(
+                        primary(
+                            s,
+                            "mail-google",
+                            "用已连接的 Google 账号",
+                            None,
+                            blocked,
+                            k,
+                            |s| invoke(s, MailAction::Google),
+                        )
+                        .default_button(),
+                    ),
+                )
+                .child(row().child(text_link(
+                    s,
+                    "mail-gmail-app-password",
+                    tr("应用专用密码"),
+                    blocked,
+                    k,
+                    |s, _| {
+                        s.mail.login.gmail_password = true;
+                    },
+                ))),
+        );
         return crate::view::divided(k, rows).gap(3.5);
     }
+    let custom = p.incoming.is_empty();
+    let outlook = p.id == "outlook";
+    let submit_action = move |s: &mut State| {
+        if s.mail.owner_busy() || !s.ready || s.mail.session.is_none() {
+            return;
+        }
+        if outlook {
+            if crate::view::quota::PHONE {
+                return;
+            }
+            if !s.mail.login.address.text.contains('@') {
+                ask_for_address(s);
+                return;
+            }
+            let address = s.mail.login.address.text.trim().to_owned();
+            invoke(s, |scope| MailAction::Microsoft { scope, address });
+            return;
+        }
+        use crate::view::field::ask_for;
+        let f = &s.mail.login;
+        if !f.address.text.contains('@') {
+            return ask_for_address(s);
+        }
+        if f.password.text.is_empty() {
+            return ask_for(s, "mail-login-password", |s| &mut s.mail.login.password);
+        }
+        if custom && f.incoming.text.trim().is_empty() {
+            return ask_for(s, "mail-login-incoming", |s| &mut s.mail.login.incoming);
+        }
+        if custom && f.outgoing.text.trim().is_empty() {
+            return ask_for(s, "mail-login-outgoing", |s| &mut s.mail.login.outgoing);
+        }
+        let attempt = s.mail.login.build_attempt();
+        match (attempt, s.mail.scope()) {
+            (Ok(attempt), Some(scope)) => s.mail.enqueue(MailAction::Login { scope, attempt }),
+            (Err(error), _) => s.mail.error = Some(error),
+            _ => s.mail.error = Some(tr("后台未连接。")),
+        }
+    };
     let input = |edit: &rune::TextEdit,
                  label: String,
                  placeholder: Option<String>,
@@ -213,6 +274,11 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             .width(None)
             .disabled(blocked)
             .on_edit(s.edit(pick))
+            .on_submit(s.tx(move |s: &mut State, tx| {
+                if !tx.key_repeat() {
+                    submit_action(s);
+                }
+            }))
             .plain();
         if secure {
             field = field.secure();
@@ -236,23 +302,21 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             |s| &mut s.mail.login.address,
         ),
     ));
-    if p.id == "outlook" {
-        rows.push(row().w_full().child(primary(
-            s,
-            "mail-microsoft",
-            "用 Microsoft 账号登录",
-            None,
-            blocked || crate::view::quota::PHONE,
-            k,
-            |s| {
-                if !s.mail.login.address.text.contains('@') {
-                    ask_for_address(s);
-                    return;
-                }
-                let address = s.mail.login.address.text.trim().to_owned();
-                invoke(s, |scope| MailAction::Microsoft { scope, address });
-            },
-        )));
+    if outlook {
+        rows.push(
+            row().w_full().child(
+                primary(
+                    s,
+                    "mail-microsoft",
+                    "用 Microsoft 账号登录",
+                    None,
+                    blocked || crate::view::quota::PHONE,
+                    k,
+                    submit_action,
+                )
+                .default_button(),
+            ),
+        );
         return crate::view::divided(k, rows).gap(3.5);
     }
     let mut secret = col().w_full().gap(4.0).child(crate::view::field::field(
@@ -279,8 +343,20 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
             move |s, _| s.dispatch(Action::OpenUrl(help.clone())),
         )));
     }
+    if google_linked {
+        secret = secret.child(row().child(text_link(
+            s,
+            "mail-gmail-use-google",
+            tr("用已连接的 Google 账号"),
+            blocked,
+            k,
+            |s, _| {
+                s.mail.login.gmail_password = false;
+                s.mail.login.clear_secret();
+            },
+        )));
+    }
     rows.push(secret);
-    let custom = p.incoming.is_empty();
     if custom {
         rows.push(crate::view::field::field(
             k,
@@ -316,7 +392,7 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
         rows.push(crate::view::field::field(
             k,
             tr("用户名"),
-            false,
+            true,
             input(
                 &f.user,
                 tr("用户名"),
@@ -336,33 +412,7 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 None,
                 blocked,
                 k,
-                move |s| {
-                    use crate::view::field::ask_for;
-                    let f = &s.mail.login;
-                    if !f.address.text.contains('@') {
-                        return ask_for_address(s);
-                    }
-                    if f.password.text.is_empty() {
-                        return ask_for(s, "mail-login-password", |s| &mut s.mail.login.password);
-                    }
-                    if custom && f.incoming.text.trim().is_empty() {
-                        return ask_for(s, "mail-login-incoming", |s| &mut s.mail.login.incoming);
-                    }
-                    if custom && f.outgoing.text.trim().is_empty() {
-                        return ask_for(s, "mail-login-outgoing", |s| &mut s.mail.login.outgoing);
-                    }
-                    let attempt = s.mail.login.take_attempt();
-                    match (attempt, s.mail.scope()) {
-                        (Ok(attempt), Some(scope)) => {
-                            s.mail.enqueue(MailAction::Login { scope, attempt })
-                        }
-                        (Err(error), _) => s.mail.error = Some(error),
-                        _ => {
-                            s.mail.login.clear_secret();
-                            s.mail.error = Some(tr("后台未连接。"));
-                        }
-                    }
-                },
+                submit_action,
             )
             .default_button(),
         ),

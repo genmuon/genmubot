@@ -1851,6 +1851,48 @@ async fn cut_args(
     Ok(true)
 }
 
+/// Whether an in-place compaction turn should keep the Bot's own capped access tier
+/// instead of downgrading to `Access::ReadOnly`, because this provider/environment
+/// has no wall for read-only mode (while explicit `plan_mode` still fails closed). The CLI is
+/// still told to only read (`cli_read_only`).
+fn compact_keeps_bot_access(launch: &Launch<'_>) -> bool {
+    if !launch.compact_mode || launch.plan_mode {
+        return false;
+    }
+    if cfg!(windows) {
+        return launch.provider != "codex";
+    }
+    match launch.provider {
+        "antigravity" => launch.run.is_some() || !cfg!(target_os = "macos"),
+        "cursor" => launch.run.is_none(),
+        _ => false,
+    }
+}
+
+fn launch_read_only_mode(launch: &Launch<'_>) -> bool {
+    launch.plan_mode || (launch.compact_mode && !compact_keeps_bot_access(launch))
+}
+
+/// Whether the CLI's own flags keep the turn to reading, wall or not. Antigravity has none.
+fn cli_read_only(launch: &Launch<'_>) -> bool {
+    launch_read_only_mode(launch) || (launch.compact_mode && launch.provider != "antigravity")
+}
+
+/// Whether a compaction could still write, on the Bot's engine or a backup it may go to: such a
+/// turn gets a checkpoint, like any other that can.
+pub(crate) fn compact_can_write(launch: &Launch<'_>, backup: &[String]) -> bool {
+    launch.compact_mode
+        && launch.access != Access::ReadOnly
+        && std::iter::once(launch.provider)
+            .chain(backup.iter().map(String::as_str))
+            .any(|provider| {
+                !cli_read_only(&Launch {
+                    provider,
+                    ..launch.clone()
+                })
+            })
+}
+
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
@@ -1862,7 +1904,8 @@ async fn run_cold(
     let auth = TurnAuth::for_launch(&launch);
     let team_opencode = launch.team_opencode();
     let plan_mode = launch.plan_mode;
-    let read_only_mode = launch.plan_mode || launch.compact_mode;
+    let read_only_mode = launch_read_only_mode(&launch);
+    let cli_read_only = cli_read_only(&launch);
     let scoped_desktop = launch.scoped_desktop_profile;
     let machine_profile = match scoped_desktop {
         Some(ScopedDesktopProfile::Machine { profile, .. }) => Some(profile),
@@ -1894,6 +1937,8 @@ async fn run_cold(
     {
         return Err("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free".into());
     }
+    // Less than its walls allow on a compaction they cannot hold.
+    let cli_access = effective_access(launch.access, cli_read_only);
     let review_dir = if launch.review {
         if provider != "claude"
             || launch.access != Access::ReadOnly
@@ -1972,7 +2017,7 @@ async fn run_cold(
             Vec::new(),
         )
     } else {
-        adapter_with_plan(provider, &prompt, resume, capped_access, read_only_mode)?
+        adapter_with_plan(provider, &prompt, resume, capped_access, cli_read_only)?
     };
     // Here Seatbelt makes the folder read-only (`local_vault`). A team sandbox keeps the folder
     // writable, and a project's MCP plugins start commands even in agy's plan mode.
@@ -2183,7 +2228,7 @@ async fn run_cold(
             "--model".to_owned(),
             model.to_owned(),
             "--access".to_owned(),
-            launch.access.as_str().to_owned(),
+            cli_access.as_str().to_owned(),
         ];
         for fallback in vendor.protocols.iter().skip(1) {
             args.extend([
@@ -2256,7 +2301,7 @@ async fn run_cold(
                 codex_machine_args(launch.access, &project, &mut args, store, &walls)?
             }
             Some(ScopedDesktopProfile::Machine { .. }) | None => {
-                wall_args_for_mode(launch.app, provider, capped_access, read_only_mode, &walls)
+                wall_args_for_mode(launch.app, provider, capped_access, cli_read_only, &walls)
             }
         };
         args.splice(0..0, sandbox);
@@ -2393,7 +2438,7 @@ async fn run_cold(
             } else {
                 opencode_config_for_mode(
                     capped_access,
-                    read_only_mode,
+                    cli_read_only,
                     open_network,
                     mcp,
                     launch
@@ -2628,14 +2673,14 @@ async fn run_cold(
             EXECUTION.into(),
             json!({
                 "node": {"kind": kind},
-                "access": launch.access.as_str(),
+                "access": cli_access.as_str(),
                 "workspace_read_only": workspace_read_only,
                 "network": if team_opencode {
                     "blocked"
                 } else if use_api_bridge {
-                    command_network("gemini", launch.access, walls.offline)
+                    command_network("gemini", cli_access, walls.offline)
                 } else {
-                    command_network(provider, launch.access, walls.offline)
+                    command_network(provider, cli_access, walls.offline)
                 },
                 "sudo": !team_opencode && sudo && launch.access == Access::Full,
             }),
@@ -2928,6 +2973,132 @@ mod plan_tests {
                 "antigravity plan_mode must fail closed without macOS Seatbelt: {agy:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_keeps_bot_access_only_where_read_only_is_unsupported() {
+        let a = crate::solo_app();
+        let choice = ModelChoice::default();
+        let origins = Vec::new();
+        let base = Launch {
+            app: &a,
+            bot_id: None,
+            provider: "antigravity",
+            project: "/tmp",
+            prompt: "compact",
+            connector_directory: None,
+            resume_id: None,
+            access: Access::Workspace,
+            choice: &choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: None,
+            review: false,
+            keep_awake: false,
+            workspaces: Path::new("/tmp"),
+            data: Path::new("/tmp"),
+            origins: &origins,
+            profile: &a.profile,
+            run: Some("team-run-1"),
+            scoped_desktop_profile: None,
+            team_desktop: false,
+            plan_mode: false,
+            compact_mode: true,
+        };
+
+        // Team server Antigravity compaction keeps the Bot's Workspace/Full access tier
+        // instead of downgrading to ReadOnly (which team Antigravity rejects).
+        assert!(!launch_read_only_mode(&base));
+        let mut team_ws = base.clone();
+        let ro = launch_read_only_mode(&team_ws);
+        if enabled("antigravity") && !cfg!(windows) {
+            let capped = cap_access(&mut team_ws, false, ro).unwrap();
+            assert_eq!(capped, Access::Workspace);
+            assert_eq!(team_ws.access, Access::Workspace);
+        }
+
+        // A ReadOnly Bot never escalates even during compaction.
+        let mut team_ro = Launch {
+            access: Access::ReadOnly,
+            ..base.clone()
+        };
+        if enabled("antigravity") && !cfg!(windows) {
+            let ro = launch_read_only_mode(&team_ro);
+            let _ = cap_access(&mut team_ro, false, ro).unwrap();
+            assert_eq!(team_ro.access, Access::ReadOnly);
+        }
+
+        // Explicit plan_mode still enforces read_only_mode on team Antigravity.
+        let team_plan = Launch {
+            plan_mode: true,
+            compact_mode: false,
+            ..base.clone()
+        };
+        assert!(launch_read_only_mode(&team_plan));
+
+        // Local Antigravity on macOS still enforces read_only_mode via Seatbelt,
+        // while non-macOS local Antigravity and local Cursor keep Bot access for compaction.
+        let local_agy = Launch {
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert_eq!(launch_read_only_mode(&local_agy), cfg!(target_os = "macos"));
+
+        let local_cursor = Launch {
+            provider: "cursor",
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert!(!launch_read_only_mode(&local_cursor));
+
+        // Without the wall the CLI's own flags still keep the turn to reading.
+        for provider in ["cursor", "claude", "opencode", "gemini", "codex"] {
+            let full = Launch {
+                provider,
+                run: None,
+                access: Access::Full,
+                ..base.clone()
+            };
+            assert!(cli_read_only(&full), "{provider}");
+            assert!(!compact_can_write(&full, &[]), "{provider}");
+        }
+        let (_, args) = adapter_with_plan(
+            "cursor",
+            "compact",
+            None,
+            Access::Full,
+            cli_read_only(&local_cursor),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|w| w == ["--mode", "ask"]));
+        assert!(!args.contains(&"--force".to_owned()));
+
+        // Antigravity has no such flags, so what it writes must be undoable.
+        assert!(compact_can_write(&base, &[]));
+        assert_eq!(
+            compact_can_write(&local_agy, &[]),
+            !cfg!(target_os = "macos")
+        );
+        assert!(!compact_can_write(&team_ro, &[]));
+        assert!(!compact_can_write(&team_plan, &[]));
+        let team_codex = Launch {
+            provider: "codex",
+            ..base.clone()
+        };
+        assert!(!compact_can_write(&team_codex, &["claude".into()]));
+        assert!(compact_can_write(&team_codex, &["antigravity".into()]));
+
+        // Team Claude/Codex compaction still uses read_only_mode on Unix.
+        let team_claude = Launch {
+            provider: "claude",
+            ..base
+        };
+        assert_eq!(launch_read_only_mode(&team_claude), !cfg!(windows));
     }
 
     #[test]

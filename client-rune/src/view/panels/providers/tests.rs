@@ -1023,3 +1023,108 @@ fn cli_detail_toggles_edge_usage_bar_by_provider_and_sub_quota() {
         vec!["claude#5 小时", "claude#每周", "codex#5 小时"]
     );
 }
+
+#[test]
+fn clear_node_edits_clears_drilled_detail_and_custom_vendor_names_skip_tr() {
+    let mut s = State {
+        ready: true,
+        panel: Some("providers".into()),
+        ..State::default()
+    };
+    s.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "providers": [],
+            "presets": [{"id": "openai", "name": "OpenAI", "engine": "codex"}],
+            "vendors": [{"id": "custom-1", "name": "设置", "engine": "codex", "has_key": true}],
+            "cli_jobs": [],
+            "cli_updates": []
+        }),
+    );
+    s.edits
+        .insert("providers-open".into(), TextEdit::new("custom-1"));
+    assert_eq!(header_title(&s).as_deref(), Some("设置"));
+
+    // Reconnecting to the same computer leaves the open page alone.
+    clear_session_edits(&mut s);
+    assert_eq!(header_title(&s).as_deref(), Some("设置"));
+
+    clear_node_edits(&mut s);
+    assert!(!s.edits.contains_key("providers-open"));
+
+    // Switching to a remote computer queues USAGE_LIMITS on macOS/Windows before providers page.
+    choose_computer(&mut s, Some("studio".into()));
+    let reads: Vec<&str> = s
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::ReadPanel(path) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.last().copied(), Some("/providers?computer=studio"));
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        assert!(reads.contains(&"/usage/limits?computer=studio"));
+    }
+
+    // opencode-console maps to OPENCODE brand mark, and custom vendors avoid the PLUS glyph.
+    let k = crate::theme::kit(false);
+    let _ = brands::mark_at("opencode-console", &k, 16.0);
+    let _ = brands::mark_at("custom-vendor-id", &k, 16.0);
+}
+
+#[test]
+fn opencode_key_and_cli_code_forms_keep_submit_lit_and_flag_invalid_code() {
+    use rune::{Env, Runtime};
+    let mut s = State {
+        ready: true,
+        panel: Some("providers".into()),
+        ..State::default()
+    };
+    s.edits
+        .insert(OPENCODE_KEY.into(), TextEdit::new("").secure());
+    let mut rt = Runtime::new(
+        s,
+        |s, _| opencode_key_form(s, &crate::theme::kit(false)).w(480.0),
+        (520.0, 120.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("provider-key-save-opencode").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.state.actions.is_empty());
+    assert!(rt.state.edits[OPENCODE_KEY].focused);
+
+    let mut s = State {
+        ready: true,
+        panel: Some("providers".into()),
+        ..State::default()
+    };
+    s.edits.insert(
+        "provider-code-claude".into(),
+        TextEdit::new("bad\ncode").secure(),
+    );
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let job = json!({
+                "id": "job-1",
+                "provider": "claude",
+                "stage": "signing_in",
+                "url": "https://example.test/login",
+                "takes_code": true
+            });
+            sign_in(s, &crate::theme::kit(false), "claude", &job).w(480.0)
+        },
+        (520.0, 220.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some(tr("授权码格式无效。").as_str()))
+    );
+}

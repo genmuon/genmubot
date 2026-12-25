@@ -68,6 +68,26 @@ fn a_run_s_file_changes_follow_its_reply_and_say_when_they_were_reverted() {
     assert_eq!(rows[1]["reverted"]["reverted"][0], "src/a.rs");
 }
 
+/// An engine without read-only flags can write while it compacts; that must be as easy to undo.
+#[test]
+fn files_changed_during_a_compaction_show_beside_its_note() {
+    let mut changed = event(
+        2,
+        "cmp",
+        "file_changes",
+        json!({"files":[{"path":"src/a.rs","before":"b","after":"a","added":2,"removed":1}]}),
+    );
+    changed["origin"] = json!("compact");
+    let rows = dialogue(&[
+        json!({"id":1,"task_id":"cmp","kind":"user_message","origin":"compact","content":"x","task":{"id":"cmp","status":"completed"}}),
+        changed,
+    ]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["role"], "system");
+    assert_eq!(rows[1]["role"], "changes");
+    assert_eq!(rows[1]["files"][0]["path"], "src/a.rs");
+}
+
 #[test]
 fn team_file_evidence_keeps_change_types_without_restore_hashes() {
     let rows = dialogue(&[

@@ -731,7 +731,7 @@ pub(super) fn pending_approvals_by_thread(
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=ca.id
            )",
-        approvals::PENDING_OWNERS,
+        approvals::pending_owners(),
         shown_sql("ca.task_id")
     );
     let mut stmt = c.prepare_cached(&sql)?;

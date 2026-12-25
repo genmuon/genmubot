@@ -2511,6 +2511,7 @@ const TAB: f32 = 48.0;
 /// the owner's own pages, each one tap from anywhere.
 pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
     let company = super::stage::shows(s, super::stage::COMPANY);
+    let me = s.panel.as_deref().is_some_and(panels::is_settings_page);
     let has_company = s.hooks.policy().shows_company_stage && s.team().is_some();
     // Keep long widget labels clear of the rounded ends without shrinking
     // any other tab below a 44pt hit target.
@@ -2518,7 +2519,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
     let label_width = rune::text::measure(&widgets, &[], font(k, 12.0, 500.0), None).0;
     let room = width - 8.0 - 44.0 * if has_company { 3.0 } else { 2.0 };
     let widget_min = (label_width + 20.0).min(room.max(0.0));
-    let bots = !company && island_dock::on_bots_tab(s);
+    let bots = !company && !me && island_dock::on_bots_tab(s);
     let news = news(s);
     let mut bar = row()
         .key("tab-bar")
@@ -2548,7 +2549,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
                 "tab-widgets",
                 &widgets,
                 &icons::LAYOUT_DASHBOARD,
-                !bots && !company,
+                !bots && !company && !me,
                 collaboration_dot(s, k),
                 |s| {
                     super::stage::close(s);
@@ -2568,7 +2569,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
             "tab-company",
             &tr(name),
             &panels::icons::BUILDINGS,
-            company,
+            company && !me,
             None,
             |s| {
                 s.deselect_bot();
@@ -2576,15 +2577,9 @@ pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
             },
         ));
     }
-    let bar = bar.child(tab(
-        k,
-        "tab-me",
-        &tr("我"),
-        &icons::USER,
-        false,
-        None,
-        |s| open_panel(s, "settings", Some("/settings")),
-    ));
+    let bar = bar.child(tab(k, "tab-me", &tr("我"), &icons::USER, me, None, |s| {
+        open_panel(s, "settings", Some("/settings"))
+    }));
     crate::theme::surface(bar, s, k, 8)
 }
 
@@ -2750,7 +2745,16 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
     }
     keys.extend(upgrade);
     for &(id, name, key) in shown {
-        let selected = id == "market" && super::market::sheet::shown(s);
+        let selected = match id {
+            "market" => super::market::sheet::shown(s),
+            "account" => s.panel.as_deref() == Some("account"),
+            "screen" => s.panel.as_deref() == Some(panels::screen::PAGE),
+            "settings" => s
+                .panel
+                .as_deref()
+                .is_some_and(|page| panels::is_settings_page(page) && page != "account"),
+            _ => false,
+        };
         let icon = entry_icon(id);
         let name = tr(name);
         let off = entry_off(s, id);
@@ -3098,10 +3102,9 @@ mod tests {
         });
         rt.frame(0.);
         tap(&mut rt, "waiting-tray-item-first");
-        assert_eq!(
-            rt.state.search.location.as_ref().map(|loc| loc.entry_id),
-            Some(42)
-        );
+        // The question is on the page already: it is marked there and no older page is asked for.
+        assert_eq!(rt.state.search.highlight.map(|(entry, _)| entry), Some(42));
+        assert!(rt.state.search.location.is_none());
         tap(&mut rt, "waiting-tray-item-secret");
         assert_eq!(rt.state.thread.as_deref(), Some("other"));
     }

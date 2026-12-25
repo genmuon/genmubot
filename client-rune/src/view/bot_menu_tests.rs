@@ -232,3 +232,11 @@ fn group_delete_requires_two_steps_resets_on_close_and_room_delete_hides_delete_
         "room delete confirmation must not show delete-files checkbox"
     );
 }
+
+#[test]
+fn opening_bot_menu_resets_stale_group_name_draft() {
+    let mut s = state();
+    s.bot_menu.group_name = TextEdit::new("stale-group");
+    open(&mut s, "other");
+    assert!(s.bot_menu.group_name.text.is_empty());
+}
