@@ -3563,3 +3563,31 @@ fn a_table_wider_than_its_bubble_has_a_bar_to_pull_it_by() {
     assert!(near[0] + near[2] <= frame[0] + frame[2] + 0.5, "{near:?}");
     assert_eq!(under(&rt, "wide-table").unwrap(), frame);
 }
+
+/// A wide table inside a list is pulled by itself: the list's own words wrap in the bubble.
+#[test]
+fn a_wide_table_in_a_list_leaves_the_lists_words_in_the_bubble() {
+    let [first, last] = ["a", "z"].map(|letter| letter.repeat(90));
+    let words = "The words of the item wrap as any other line of the reply does. ".repeat(6);
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 1, "entry": 1, "role": "assistant",
+        "text": format!("- {words}\n\n  | {first} | {last} |\n  |:--|:--|\n  | 1 | 2 |\n"),
+    })];
+    let rt = runtime(s, (720.0, 780.0));
+    let line = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|text| text.starts_with("The words of the item"))
+        })
+        .unwrap();
+    assert!(
+        line.rect[0] + line.rect[2] <= 720.0 && !line.path.contains("wide-table"),
+        "{:?} {}",
+        line.rect,
+        line.path
+    );
+}

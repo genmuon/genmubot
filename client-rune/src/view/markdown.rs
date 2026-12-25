@@ -2098,6 +2098,15 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, String)> {
     items
 }
 
+/// Whether this part is a table and not words with one inside, as a list or a quote may have.
+fn starts_with_table(source: &str) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    matches!(
+        Parser::new_ext(source, Options::ENABLE_TABLES).next(),
+        Some(Event::Start(Tag::Table(_)))
+    )
+}
+
 /// The width a table needs before it reads badly: every column keeps short cells up to four
 /// characters whole, while longer words and addresses wrap inside the bubble instead of forcing
 /// horizontal scroll on narrow screens.
@@ -2494,8 +2503,13 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         0.0
                     };
                     let wide = table_room > 0.0 && needs > table_room;
+                    // A table inside a list or a quote is pulled by itself, so that the words
+                    // around it still wrap in the bubble.
+                    let alone = wide && !quote && starts_with_table(source);
                     let mut style = style.clone();
-                    if wide {
+                    if wide && !alone {
+                        style = style.text_width(needs);
+                    } else if alone {
                         // Its frame stays put around the rows that move: see below.
                         style =
                             style.table_frame(crate::theme::inset_fill(k), Color::TRANSPARENT, 0.0);
@@ -2533,6 +2547,8 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         } else {
                             collect_tone_highlights(k, md_src)
                         })
+                        // Code in a list or a quote keeps wrapping.
+                        .scroll_wide(wide && !alone)
                         .wrap_code(in_bubble)
                         // An address longer than the bubble breaks inside itself.
                         .wrap_anywhere(!wide)
@@ -2559,7 +2575,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     // A table that needs more than the bubble has keeps the width it needs and
                     // is pulled sideways: by the wheel, a finger, or the bar along its foot,
                     // which is always there to say that more lies to the side.
-                    let built = if wide {
+                    let built = if alone {
                         use rune_kit::ScrollBar;
                         let bar = rune_kit::ScrollBarStyle::table_overlay(
                             crate::theme::control_line(k, k.c.text_muted.alpha(0.28)),
