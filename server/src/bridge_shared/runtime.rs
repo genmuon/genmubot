@@ -1,7 +1,7 @@
 //! Shared SSE framing, `stream_event` block state machine, CLI launch/credential bootstrap,
 //! secret scrubbing, 5-stage subagent quota enforcement, `Turn`/`Step` compaction, and the
 //! provider-agnostic agentic turn loop shared by `api_bridge` and `gemini_bridge`.
-use super::{BuiltinToolSpec, GrepOpts, ReadFileOpts, SecretString, BUILTIN_TOOL_NAMES};
+use super::{BuiltinToolSpec, ReadFileOpts, SecretString, BUILTIN_TOOL_NAMES};
 use crate::bridge_extras::progress::{self, ModelCall, Progress};
 use crate::bridge_extras::{
     self, classify_reqwest_error, finish_conversation_summary, finish_summary, remember_tool_name,
@@ -364,30 +364,20 @@ impl StreamBlockEmitter {
 }
 
 // ============================================================================
-// CLI LaunchEnvelope + `--key-file` + MCP lease & secret scrubbing helpers
+// CLI LaunchEnvelope + MCP lease & secret scrubbing helpers
 // ============================================================================
 
 pub(crate) struct BridgeLaunch {
     pub(crate) prompt: String,
     pub(crate) credential: SecretString,
     pub(crate) lease_config: Option<ProxyConfig>,
+    pub(crate) context_window: Option<u64>,
 }
 
-pub(crate) fn load_credential_with_fallbacks(
-    key_file: Option<&Path>,
-    key_file_err: &'static str,
+fn credential_fallback(
     env_fallback: Option<&str>,
     missing_err: Option<&'static str>,
 ) -> Result<SecretString, String> {
-    if let Some(path) = key_file {
-        let mut raw = std::fs::read_to_string(path).map_err(|_| key_file_err.to_owned())?;
-        let _ = std::fs::remove_file(path);
-        let trimmed = raw.trim().to_owned();
-        zeroize_string(&mut raw);
-        if missing_err.is_none() || (!trimmed.is_empty() && trimmed != "none") {
-            return Ok(SecretString(trimmed));
-        }
-    }
     if let Some(var) = env_fallback {
         if let Ok(mut env_val) = std::env::var(var) {
             let trimmed = env_val.trim().to_owned();
@@ -406,8 +396,6 @@ pub(crate) fn load_credential_with_fallbacks(
 pub(crate) async fn read_bridge_launch(
     prefix: &str,
     runtime: &str,
-    key_file: Option<&Path>,
-    key_file_err: &'static str,
     env_fallback: Option<&str>,
     missing_err: Option<&'static str>,
 ) -> Result<BridgeLaunch, String> {
@@ -443,7 +431,7 @@ pub(crate) async fn read_bridge_launch(
         .filter(|c| !c.is_empty() && c != "none")
     {
         Some(cred) => SecretString(cred),
-        None => load_credential_with_fallbacks(key_file, key_file_err, env_fallback, missing_err)?,
+        None => credential_fallback(env_fallback, missing_err)?,
     };
     let lease_config = envelope
         .lease_endpoint
@@ -452,11 +440,13 @@ pub(crate) async fn read_bridge_launch(
         .filter(|(ep, tok)| !ep.is_empty() && !tok.is_empty())
         .map(|(endpoint, token)| ProxyConfig { endpoint, token });
     let prompt = std::mem::take(&mut envelope.prompt);
+    let context_window = envelope.context_window;
     drop(envelope);
     Ok(BridgeLaunch {
         prompt,
         credential,
         lease_config,
+        context_window,
     })
 }
 
@@ -515,26 +505,6 @@ pub(crate) fn scrub_with_secrets(raw: &str, primary: &str, extra_secrets: &[Stri
 pub(crate) fn scrub_with_env_secrets(raw: &str, primary: &str) -> String {
     let extra = bridge_extras::web_search_secret_values();
     scrub_with_secrets(raw, primary, &extra)
-}
-
-#[cfg(test)]
-pub(crate) fn scrub_json_value(value: &mut Value, secrets: &[String]) {
-    match value {
-        Value::String(s) => {
-            *s = scrub_with_secrets(s, "", secrets);
-        }
-        Value::Array(items) => {
-            for item in items {
-                scrub_json_value(item, secrets);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                scrub_json_value(v, secrets);
-            }
-        }
-        _ => {}
-    }
 }
 
 pub(crate) fn scrub_single_line_error(text: &str, secrets: &[String], max_bytes: usize) -> String {
@@ -673,6 +643,7 @@ pub(crate) enum BuiltinOutput {
     Grep {
         matches: Vec<super::GrepMatch>,
         truncated: bool,
+        skipped: usize,
     },
     Web(String),
     WriteFile {
@@ -893,35 +864,19 @@ impl BridgeToolset {
                             max_file_bytes: 64 * 1024,
                             max_scan_bytes: 2 * 1024 * 1024,
                             max_output_bytes: 64 * 1024,
-                            always_numbered: false,
-                            strict_plain_cap: false,
-                            scan_limit_label: "\n...[truncated at 2 MiB scan limit]",
                         },
                     )
                     .map(BuiltinOutput::ReadFile),
-                    "list_files" => {
-                        super::list_files_sync(&workspace, access, &input, 3, 10, 200, true, true)
-                            .map(|(entries, truncated)| BuiltinOutput::ListFiles {
-                                entries,
-                                truncated,
-                            })
-                    }
-                    _ => super::grep_search_sync(
-                        &workspace,
-                        access,
-                        &input,
-                        GrepOpts {
-                            default_max_matches: 100,
-                            max_matches_cap: 100,
-                            max_output_bytes: Some(64 * 1024),
-                            rel_to_workspace: false,
-                            clip_bytes: 500,
-                            skip_node_modules_target: true,
-                            skip_all_symlinks: true,
-                            strict_utf8: true,
+                    "list_files" => super::list_files_sync(&workspace, access, &input).map(
+                        |(entries, truncated)| BuiltinOutput::ListFiles { entries, truncated },
+                    ),
+                    _ => super::grep_search_sync(&workspace, access, &input).map(
+                        |(matches, truncated, skipped)| BuiltinOutput::Grep {
+                            matches,
+                            truncated,
+                            skipped,
                         },
-                    )
-                    .map(|(matches, truncated)| BuiltinOutput::Grep { matches, truncated }),
+                    ),
                 })
                 .await
                 .unwrap_or_else(|_| Err(format!("{name} task failed")))
@@ -943,7 +898,7 @@ impl BridgeToolset {
                     .map(|(path, bytes)| BuiltinOutput::WriteFile { path, bytes })
             }
             "edit_file" => {
-                super::edit_file_sync(&self.workspace, self.access, input, &self.local.files, true)
+                super::edit_file_sync(&self.workspace, self.access, input, &self.local.files)
                     .map(|(path, replacements)| BuiltinOutput::EditFile { path, replacements })
             }
             "run_command" => super::run_command_raw(
@@ -952,7 +907,6 @@ impl BridgeToolset {
                 self.offline_commands,
                 input,
                 &self.local,
-                true,
             )
             .await
             .map(BuiltinOutput::Command),
@@ -1066,6 +1020,12 @@ pub(crate) enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
     },
+}
+
+impl ContentBlock {
+    pub(crate) fn is_thinking(&self) -> bool {
+        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1264,24 +1224,21 @@ fn fold_saved_turns(turns: &mut Vec<Turn>, keep: usize) {
             .filter(|turn| !is_steps_continue_turn(turn))
             .map(|turn| &mut turn.user),
     );
-    let mut summary = summarize_folded_turns_inner(&turns[..split]);
+    let mut summary = summarize_folded_turns(&turns[..split]);
     summary.user.push_str(&notes);
     turns.splice(..split, [summary]);
     for step in turns[1..].iter_mut().flat_map(|turn| &mut turn.steps) {
-        if step.assistant.iter().any(|b| {
-            !matches!(
-                b,
-                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-            )
-        }) {
-            step.assistant.retain(|b| {
-                !matches!(
-                    b,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                )
-            });
-        }
+        drop_thinking_beside_content(step);
     }
+}
+
+/// Drops a step's thinking unless it holds nothing else. Returns whether anything was dropped.
+fn drop_thinking_beside_content(step: &mut Step) -> bool {
+    let before = step.assistant.len();
+    if step.assistant.iter().any(|b| !b.is_thinking()) {
+        step.assistant.retain(|b| !b.is_thinking());
+    }
+    step.assistant.len() < before
 }
 
 /// Test-only compatibility shim for callers that exercise `fold_saved_turns` on raw Gemini JSON.
@@ -1316,12 +1273,7 @@ fn is_steps_continue_turn(turn: &Turn) -> bool {
     turn.user == COMPACT_STEPS_CONTINUE
 }
 
-#[cfg(test)]
 pub(crate) fn step_summary_text(step: &Step) -> Option<&str> {
-    step_summary_text_inner(step)
-}
-
-fn step_summary_text_inner(step: &Step) -> Option<&str> {
     match step.assistant.as_slice() {
         [ContentBlock::Text { text, .. }]
             if step.tool_results.is_empty() && text.starts_with(COMPACT_STEP_SUMMARY_PREFIX) =>
@@ -1570,12 +1522,7 @@ fn compose_step_summary(
     finish_summary(summary, COMPACT_STEP_SUMMARY_PREFIX, max_bytes)
 }
 
-#[cfg(test)]
 pub(crate) fn summarize_folded_turns(folded: &[Turn]) -> Turn {
-    summarize_folded_turns_inner(folded)
-}
-
-fn summarize_folded_turns_inner(folded: &[Turn]) -> Turn {
     use std::fmt::Write;
     let (prev_user, prev_assistant, turns) = match folded {
         [prev, rest @ ..] if is_summary_turn(prev) => {
@@ -1632,12 +1579,7 @@ fn summarize_folded_turns_inner(folded: &[Turn]) -> Turn {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn summarize_folded_steps(steps: &[Step], existing_summary: Option<&str>) -> String {
-    summarize_folded_steps_inner(steps, existing_summary)
-}
-
-fn summarize_folded_steps_inner(steps: &[Step], existing_summary: Option<&str>) -> String {
     compose_step_summary(
         existing_summary,
         COMPACT_SUMMARY_MAX_BYTES / 2,
@@ -1730,25 +1672,8 @@ fn compact_step_slice(
                 }
             }
         }
-        if strip_thinking || step_mutated {
-            let has_non_thinking = step.assistant.iter().any(|b| {
-                !matches!(
-                    b,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                )
-            });
-            if has_non_thinking {
-                let before = step.assistant.len();
-                step.assistant.retain(|b| {
-                    !matches!(
-                        b,
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                    )
-                });
-                if step.assistant.len() < before {
-                    compacted = true;
-                }
-            }
+        if (strip_thinking || step_mutated) && drop_thinking_beside_content(step) {
+            compacted = true;
         }
     }
     compacted
@@ -1871,7 +1796,7 @@ fn compact_turns_inner(
     };
     let fold_end = turns.len().saturating_sub(keep_turns);
     if fold_end > 1 || (fold_end == 1 && !is_summary_turn(&turns[0])) {
-        let summary_turn = summarize_folded_turns_inner(&turns[..fold_end]);
+        let summary_turn = summarize_folded_turns(&turns[..fold_end]);
         if fold_end > 1
             || estimate_turns_bytes(std::slice::from_ref(&summary_turn), 0, &[])
                 < estimate_turns_bytes(&turns[..1], 0, &[])
@@ -1886,7 +1811,7 @@ fn compact_turns_inner(
 
     let previous = match turns.as_slice() {
         [.., head, tail] if is_steps_continue_turn(tail) => {
-            head.steps.first().and_then(step_summary_text_inner)
+            head.steps.first().and_then(step_summary_text)
         }
         _ => None,
     };
@@ -1901,7 +1826,7 @@ fn compact_turns_inner(
         return compacted;
     }
     let fold_count = steps.len() - keep_recent_steps;
-    let text = summarize_folded_steps_inner(&steps[..fold_count], previous);
+    let text = summarize_folded_steps(&steps[..fold_count], previous);
     let summary = Step {
         assistant: vec![ContentBlock::Text {
             text,
@@ -2005,7 +1930,6 @@ impl AdapterToolReply<ToolResultBlock> {
 
 pub(crate) struct AdapterStep<H> {
     pub(crate) step_usage: Option<UsageTotals>,
-    pub(crate) stream_error: Option<String>,
     pub(crate) step_text: String,
     pub(crate) assistant_message: Option<Value>,
     pub(crate) history_step: H,
@@ -2037,7 +1961,6 @@ pub(crate) trait ProviderAdapter: Send {
     fn call_model<'a>(
         &'a mut self,
         iteration: usize,
-        suppress_stream: bool,
         model_call: &'a mut ModelCall,
         sink: &'a mut dyn EventSink,
     ) -> ModelStepFuture<'a, Self::HistoryStep>;
@@ -2107,7 +2030,7 @@ pub(crate) trait ProviderAdapter: Send {
 
     fn scrub_final_text(&self, text: &str) -> String;
 
-    fn max_turns_error(&self, max_iterations: usize, scrubbed_final: &str) -> (String, String);
+    fn max_turns_error(&self, max_iterations: usize) -> String;
 }
 
 pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
@@ -2150,7 +2073,7 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                 &mut *sink
             };
             let res = adapter
-                .call_model(iteration, retried_stream, &mut model_call, active_sink)
+                .call_model(iteration, &mut model_call, active_sink)
                 .await;
             match res {
                 Ok(step) => break Ok(step),
@@ -2198,22 +2121,6 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
             if let Some(acc) = &opts.usage_acc {
                 *acc.lock().unwrap() = total_usage;
             }
-        }
-
-        if let Some(raw_err) = &step.stream_error {
-            let err_text = adapter.format_call_error(raw_err);
-            let _ = sink
-                .emit(&json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "session_id": if checkpointed { session_id.as_str() } else { "" },
-                    "result": err_text,
-                    "runtime": model_call.metrics(runtime_usage),
-                    "usage": total_usage.to_json(api_bridge),
-                }))
-                .await;
-            return Err(err_text);
         }
 
         if !step.step_text.is_empty() {
@@ -2359,11 +2266,10 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
         }
 
         if stalled || iteration + 1 == opts.max_iterations {
-            let scrubbed_final = adapter.scrub_final_text(&final_text);
-            let (event_result, err_msg) = if stalled {
-                (progress::STOP.to_owned(), progress::STOP.to_owned())
+            let err_text = if stalled {
+                progress::STOP.to_owned()
             } else {
-                adapter.max_turns_error(opts.max_iterations, &scrubbed_final)
+                adapter.max_turns_error(opts.max_iterations)
             };
             let _ = sink
                 .emit(&json!({
@@ -2371,11 +2277,11 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                     "subtype": if stalled { "error_no_progress" } else { "error_max_turns" },
                     "is_error": true,
                     "session_id": if checkpointed { session_id.as_str() } else { "" },
-                    "result": event_result,
+                    "result": err_text,
                     "usage": total_usage.to_json(api_bridge),
                 }))
                 .await;
-            return Err(err_msg);
+            return Err(err_text);
         }
     }
 

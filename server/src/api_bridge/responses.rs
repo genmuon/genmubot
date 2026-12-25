@@ -150,11 +150,11 @@ impl OpenAiStream {
                 self.emit_delta(out, "thinking", piece).await?
             }
             Some("response.refusal.delta") => self.refusal.push_str(piece),
-            Some("response.incomplete") => {
-                let incomplete_reason = event
+            Some(kind @ ("response.incomplete" | "response.failed" | "error")) => {
+                let reason = event
                     .pointer("/response/incomplete_details/reason")
                     .and_then(Value::as_str);
-                if incomplete_reason == Some("max_output_tokens") {
+                if kind == "response.incomplete" && reason == Some("max_output_tokens") {
                     self.extract_response_output(out, &mut event["response"], replay, false)
                         .await?;
                     if !self.text.is_empty() || !self.calls.is_empty() {
@@ -172,17 +172,6 @@ impl OpenAiStream {
                 let error = event.pointer("/response/error").unwrap_or(&event);
                 return Err(in_stream_error(error, &reason));
             }
-            Some("response.failed" | "error") => {
-                let detail = event
-                    .pointer("/response/error/message")
-                    .or_else(|| event.pointer("/response/incomplete_details/reason"))
-                    .or_else(|| event.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("response not completed");
-                let reason = truncate_utf8(&scrub_text(detail, api_key), MAX_ERROR_MSG_BYTES);
-                let error = event.pointer("/response/error").unwrap_or(&event);
-                return Err(in_stream_error(error, &reason));
-            }
             Some("response.completed") => {
                 let response = &mut event["response"];
                 if response["status"].as_str() != Some("completed") {
@@ -190,9 +179,6 @@ impl OpenAiStream {
                 }
                 self.extract_response_output(out, response, replay, true)
                     .await?;
-                if self.text.is_empty() && self.calls.is_empty() && self.refusal.is_empty() {
-                    return Err(CallError::Other("API Error: empty response output".into()));
-                }
                 return Ok(true);
             }
             _ => {}

@@ -857,21 +857,6 @@ pub fn waived(
     Ok(why_asked(a, c, task, request)?.is_none())
 }
 
-/// The Bot a job started from, whose Approvals mode counts, and its name.
-fn origin(c: &Connection, task: &str) -> rusqlite::Result<(String, String)> {
-    match fleet::source(c, task)? {
-        Some(source) => Ok((
-            source["bot_id"].as_str().unwrap_or_default().to_owned(),
-            source["name"].as_str().unwrap_or_default().to_owned(),
-        )),
-        None => c.query_row(
-            "SELECT b.id,b.name FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.id=?1",
-            [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ),
-    }
-}
-
 fn mode_rank(mode: &str) -> u8 {
     match mode {
         "ask" => 2,
@@ -892,8 +877,8 @@ fn strictest_mode(
 ) -> rusqlite::Result<(&'static str, String)> {
     let lineage = fleet::lineage(c, task)?;
     if lineage.is_empty() {
-        let (from, name) = origin(c, task)?;
-        return Ok((task_mode(a, c, &from, operation), name));
+        // The task counts itself, so there is none: nothing may be waived for it.
+        return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let mut best_mode = "never";
     let mut best_rank = 0u8;
@@ -1150,24 +1135,9 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
         .as_object_mut()
         .and_then(|request| request.remove(ATTACHED_FILES));
     let account = request.as_object_mut().and_then(|r| r.remove(ACCOUNT));
-    if mail_delivery(
-        &connector,
-        request["method"].as_str().unwrap_or_default(),
-        request["path"].as_str().unwrap_or_default(),
-    ) {
-        let current = request
-            .as_object_mut()
-            .and_then(|request| request.remove(MAIL_DELIVERY))
-            == Some(Value::Bool(true));
-        // Older approvals never authorized the fields their server ignored.
-        if let Some(body) = request
-            .get_mut("body")
-            .and_then(Value::as_object_mut)
-            .filter(|_| !current)
-        {
-            body.remove("forward");
-            body.remove("files");
-        }
+    // Part of the stored hash, so a retry still finds a send that an older version made.
+    if let Some(request) = request.as_object_mut() {
+        request.remove(MAIL_DELIVERY);
     }
     let result = r
         .get::<_, Option<String>>(7)?
@@ -1447,7 +1417,7 @@ pub fn in_thread(
                 OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
            AND NOT EXISTS(
-               SELECT 1 FROM events e WHERE e.task_id=connector_actions.task_id
+               SELECT 1 FROM events e INDEXED BY events_task_cursor WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=connector_actions.id
            )

@@ -103,6 +103,17 @@ pub fn delete(a: &App, path: &str) -> Result<Value, String> {
 
 /// The file or folder at `path` renamed to `name`, then moved into the folder `to`.
 pub fn moved(a: &App, path: &str, to: Option<&str>, name: Option<&str>) -> Result<Value, String> {
+    moved_by(a, path, to, name, live::ChangeAuthor::Other)
+}
+
+/// `moved` by `who`: a Bot that moves what its routine watches does not wake that routine.
+pub fn moved_by(
+    a: &App,
+    path: &str,
+    to: Option<&str>,
+    name: Option<&str>,
+    who: live::ChangeAuthor,
+) -> Result<Value, String> {
     if to.is_none() && name.is_none() {
         return Err("给出 to 或 name".into());
     }
@@ -124,10 +135,11 @@ pub fn moved(a: &App, path: &str, to: Option<&str>, name: Option<&str>) -> Resul
                 writable_folder(a, &c, &mine(to)).map_err(failed)?,
             )
         };
-        let moved =
-            move_into(&a.space.live, &file, &from, (&dir, &prefix, skills)).map_err(failed)?;
-        touched(&a.space, &moved);
+        let moved = move_into(a, &file, &from, (&dir, &prefix, skills)).map_err(failed)?;
         key = moved["path"].as_str().unwrap_or_default().to_owned();
+        if key.starts_with("mine/") {
+            a.space.live.touched_by(&key, who);
+        }
     }
     Ok(json!({"path": below_mine(&key)}))
 }
@@ -282,8 +294,20 @@ pub fn table_edit(
 ) -> Result<Value, String> {
     let edit = TableEdit::parse(arguments)?;
     let key = mine(&edit.path);
-    let (session, _) = session(a, &key, Some(""))?;
-    let added = edit.apply(&session, who)?;
+    let (session, made) = session(a, &key, Some(""))?;
+    let added = edit.apply(&session, who).inspect_err(|_| {
+        // Nothing went in, so the blank file made for it goes again.
+        if made {
+            // Not in the `if let`: the database would stay locked while the file goes.
+            let place = place(a, &a.db.lock().unwrap(), &key);
+            if let Ok(Place::Mine(file, _)) = place {
+                let _ = a.space.live.delete(&key, || match file.metadata()?.len() {
+                    0 => std::fs::remove_file(&file),
+                    _ => Ok(()),
+                });
+            }
+        }
+    })?;
     Ok(json!({"saved": below_mine(&key), "added": added}))
 }
 

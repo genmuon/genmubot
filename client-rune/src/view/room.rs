@@ -120,21 +120,32 @@ pub(super) fn title(s: &State) -> &'static str {
     }
 }
 
+fn edited(s: &State) -> Option<&Value> {
+    let id = s.room.id.as_ref()?;
+    s.bots.iter().find(|b| b["id"] == *id)
+}
+
+/// The Bot that led the plan was deleted: saving names a new one, whatever the plan was doing.
+fn lead_gone(s: &State) -> bool {
+    edited(s).is_some_and(|room| {
+        let lead = &room["coordination"]["commander"];
+        lead.is_string() && !room.list("members").contains(lead)
+    })
+}
+
 fn members_frozen(s: &State) -> bool {
     !s.room.needs_lead
-        && s.room.id.as_ref().is_some_and(|id| {
-            !s.bots.iter().any(|b| {
-                b["id"] == *id
-                    && matches!(b["coordination"]["phase"].as_str(), Some("idle" | "done"))
-            })
-        })
+        && s.room.id.is_some()
+        && !lead_gone(s)
+        && !edited(s)
+            .is_some_and(|b| matches!(b["coordination"]["phase"].as_str(), Some("idle" | "done")))
 }
 
 fn request(s: &State) -> Option<Action> {
     let room = &s.room;
     let name = room.name.text.trim();
     let rename = name != room.original_name;
-    let reseat = room.needs_lead || room.members != room.original_members;
+    let reseat = room.needs_lead || lead_gone(s) || room.members != room.original_members;
     if !s.ready
         || s.busy
         || !(FEWEST..=MOST).contains(&room.members.len())

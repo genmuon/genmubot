@@ -39,7 +39,7 @@ fn queue_turn(
     member: &str,
     note: &str,
 ) -> Result<String, ApiError> {
-    let message = bot_workbench::room_turn_told(a, c, member, room, 0, note)?;
+    let message = bot_workbench::room_turn(a, c, member, room, 0, note)?;
     let task: String = c.query_row(
         "SELECT task_id FROM bot_messages WHERE id=?1",
         [message],

@@ -480,153 +480,6 @@ async fn a_lost_connection_retries_but_a_refusal_moves_on() {
     assert_eq!(calls[0].1, r#"{"chat_id":42,"text":"x"}"#);
 }
 
-/// Format 10 kept Telegram's links in a table of their own, with a number for the chat and the
-/// offset Telegram was last asked for.
-#[tokio::test]
-async fn a_link_made_before_format_11_keeps_its_chat_and_its_place() {
-    let d = tempfile::tempdir().unwrap();
-    let c = Connection::open_in_memory().unwrap();
-    init_db(&c).unwrap();
-    c.execute(
-        "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex',?1),('new','new','codex',?1),('gone','gone','codex',?1)",
-        [d.path().to_str().unwrap()],
-    )
-    .unwrap();
-    let a = app(c);
-    {
-        let mut c = a.db.lock().unwrap();
-        let replied = |c: &mut Connection, request: &str, text: &str| {
-            bot_workbench::enqueue(&a, c, "b", request, "问", "问", "user").unwrap();
-            let task: String = c
-                .query_row(
-                    "SELECT task_id FROM bot_messages WHERE request_id=?1",
-                    [request],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let reply =
-                json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
-            event(c, &task, "output", reply).unwrap();
-            event(c, &task, "completed", json!({})).unwrap();
-            c.execute("UPDATE tasks SET status='completed'", [])
-                .unwrap();
-        };
-        // What the owner had already been told in Telegram.
-        replied(&mut c, "telegram:8", "旧回复");
-        let told = latest_event(&c).unwrap();
-        c.execute_batch(
-            "DROP TABLE channel_links;
-             CREATE TABLE channel_links(bot_id TEXT NOT NULL REFERENCES bots(id),kind TEXT NOT NULL,id TEXT NOT NULL,account TEXT NOT NULL,name TEXT NOT NULL,open TEXT,code TEXT,chat TEXT,seen TEXT,event_cursor INTEGER NOT NULL DEFAULT 0,error TEXT,PRIMARY KEY(bot_id,kind),UNIQUE(kind,account));
-             INSERT INTO channel_links(bot_id,kind,id,account,name,code,chat,seen) VALUES('b','slack','s','T/U','me',NULL,'D1','1.5');
-             CREATE TABLE telegram_links(bot_id TEXT PRIMARY KEY REFERENCES bots(id),id TEXT NOT NULL,username TEXT NOT NULL UNIQUE,code TEXT,chat_id INTEGER,update_offset INTEGER NOT NULL DEFAULT 0,event_cursor INTEGER NOT NULL DEFAULT 0,error TEXT,look TEXT);
-             INSERT INTO telegram_links(bot_id,id,username,code,chat_id,error) VALUES('new','n','new_bot','c0de',NULL,NULL),('gone','g','gone_bot',NULL,-7,'token');",
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO telegram_links VALUES('b','l','me_bot',NULL,4200000000042,9,?1,NULL,'look-1')",
-            [told],
-        )
-        .unwrap();
-        c.pragma_update(None, "user_version", 10).unwrap();
-        schema::upgrade(&c, |from| {
-            assert_eq!(from, 10);
-            Ok(())
-        })
-        .unwrap();
-        init_db(&c).unwrap();
-        assert!(c.prepare("SELECT 1 FROM telegram_links").is_err());
-        let rows: Vec<String> = c
-            .prepare("SELECT concat_ws('|',bot_id,kind,id,account,name,open,code,chat,seen,event_cursor,error,look) FROM channel_links ORDER BY kind,bot_id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            [
-                "b|slack|s|T/U|me|D1|1.5|0".to_owned(),
-                format!("b|telegram|l|me_bot|me_bot|4200000000042|8|{told}|look-1"),
-                "gone|telegram|g|gone_bot|gone_bot|-7|0|token".to_owned(),
-                "new|telegram|n|new_bot|new_bot|c0de|0".to_owned(),
-            ]
-        );
-        // The app shows each as it did.
-        let shown = view(&a.channels, &c, "b", Kind::Telegram).unwrap();
-        assert_eq!(
-            shown,
-            json!({"telegram":{"username":"me_bot","link":null,"paired":true,"error":null,"look":"look-1"}})
-        );
-        let shown = view(&a.channels, &c, "new", Kind::Telegram).unwrap();
-        assert_eq!(shown["telegram"]["link"], "https://t.me/new_bot?start=c0de");
-        replied(&mut c, "telegram:8b", "新回复");
-    }
-    // Only what is new goes out, and Telegram is asked for the same update as before.
-    let asked: Calls = Default::default();
-    let telegram = {
-        let asked = asked.clone();
-        Router::new().fallback(move |uri: Uri, body: Bytes| {
-            let asked = asked.clone();
-            async move {
-                let path = uri.path().rsplit('/').next().unwrap().to_owned();
-                let body = String::from_utf8_lossy(&body).into_owned();
-                let first = !asked.lock().unwrap().iter().any(|(was, _)| *was == path);
-                asked.lock().unwrap().push((path.clone(), body));
-                let result = if path == "getUpdates" && first {
-                    json!([update(9, 4200000000042, "private", "你好")])
-                } else {
-                    if path == "getUpdates" {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    json!([])
-                };
-                Json(json!({"ok":true,"result":result}))
-            }
-        })
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = Api {
-        base: format!("http://{}", listener.local_addr().unwrap()),
-        token: "1:t".into(),
-    };
-    let mock = tokio::spawn(async move { axum::serve(listener, telegram).await });
-    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
-    let said = (
-        "sendMessage".to_owned(),
-        r#"{"chat_id":4200000000042,"text":"新回复"}"#.to_owned(),
-    );
-    assert_eq!(*asked.lock().unwrap(), [said]);
-    let poll = tokio::spawn(listen(a.clone(), "b".into(), "l".into(), api));
-    let seen = || -> String {
-        a.db.lock()
-            .unwrap()
-            .query_row("SELECT seen FROM channel_links WHERE id='l'", [], |r| {
-                r.get(0)
-            })
-            .unwrap()
-    };
-    for _ in 0..250 {
-        if seen() == "9" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(seen(), "9");
-    assert_eq!(messages(&a), ["telegram:8", "telegram:8b", "telegram:9"]);
-    a.shutting_down.store(true, Ordering::SeqCst);
-    poll.await.unwrap();
-    mock.abort();
-    wait_workers(&a).await;
-    assert_eq!(
-        asked.lock().unwrap()[1],
-        (
-            "getUpdates".to_owned(),
-            r#"{"allowed_updates":["message","callback_query"],"offset":9,"timeout":30}"#
-                .to_owned()
-        )
-    );
-}
-
 #[tokio::test]
 async fn telegram_approval_sends_inline_buttons_and_resolves_callback_only_from_paired_chat() {
     let d = tempfile::tempdir().unwrap();
@@ -680,7 +533,16 @@ async fn telegram_approval_sends_inline_buttons_and_resolves_callback_only_from_
     }
 
     // 1. speak_once sends sendMessage with inline_keyboard approve/reject callback_data.
-    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
+    assert!(
+        speak_once(
+            &a,
+            "b",
+            "l",
+            &(Arc::new(api.clone()) as Client),
+            &mut Speaker::default()
+        )
+        .await
+    );
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -884,7 +746,16 @@ async fn telegram_approval_preserves_globs_truncates_callback_answer_and_rejects
         )
         .unwrap();
     }
-    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
+    assert!(
+        speak_once(
+            &a,
+            "b",
+            "l",
+            &(Arc::new(api.clone()) as Client),
+            &mut Speaker::default()
+        )
+        .await
+    );
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);

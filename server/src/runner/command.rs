@@ -455,6 +455,14 @@ pub(super) async fn owner_hosts<'a>(origins: impl IntoIterator<Item = &'a String
     hosts.dedup();
     hosts
 }
+/// `path` as a glob that covers it whatever its names hold: neither CLI has an escape both its
+/// file tools and its sandbox know, and `?` stands for any one character in all of them.
+fn as_glob(path: &str) -> String {
+    path.replace(
+        |c| matches!(c, '[' | ']' | '{' | '}') || (c == '\\' && !cfg!(windows)),
+        "?",
+    )
+}
 pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
     let mut rules = vec![r#"":root"="read""#.to_string()];
     if access == Access::Workspace {
@@ -477,7 +485,17 @@ pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
                 Some(*path) != walls.vault_root.as_ref() && Some(*path) != walls.vault.as_ref()
             })
             .chain(&walls.vault_root)
-            .map(|p| format!("{}=\"none\"", json!(p.to_string_lossy()))),
+            .flat_map(|p| {
+                let path = p.to_string_lossy();
+                // Codex reads a path with one of these as a glob, which closes only what it names.
+                if path.contains(['[', ']', '*', '?']) {
+                    let path = as_glob(&path);
+                    vec![format!("{path}/**"), path]
+                } else {
+                    vec![path.into_owned()]
+                }
+            })
+            .map(|path| format!("{}=\"none\"", json!(path))),
     );
     if let Some(vault) = &walls.vault {
         rules.push(format!(r#"{}="read""#, json!(vault.to_string_lossy())));
@@ -705,7 +723,9 @@ pub(super) fn claude_settings(a: &crate::App, access: Access, walls: &Walls) -> 
             } else {
                 ""
             };
-            format!("Read(/{}{tail})", p.display())
+            // The file tools and the shell sandbox both read these as globs.
+            let path = as_glob(&p.display().to_string());
+            format!("Read(/{path}{tail})")
         })
         .collect();
     if access == Access::ReadOnly {
@@ -951,10 +971,28 @@ pub(super) fn opencode_config(
 pub(super) fn opencode_config_for_mode(
     access: Access,
     plan_mode: bool,
+    open_network: bool,
     mcp: Option<(String, [String; 3])>,
     vendor: Option<(&str, &Path)>,
 ) -> Value {
-    opencode_config(effective_access(access, plan_mode), mcp, vendor)
+    let mut config = opencode_config(effective_access(access, plan_mode), mcp, vendor);
+    if open_network {
+        // It would fetch from this computer's own services too.
+        config["permission"]["webfetch"] = "deny".into();
+    }
+    config
+}
+
+/// A project's OpenCode config may start MCP commands and plugins outside the shell permission.
+/// Where those could reach this computer's own services, OpenCode reads none of it.
+pub(super) fn skip_opencode_project_config(
+    command: &mut tokio::process::Command,
+    provider: &str,
+    open_network: bool,
+) {
+    if provider == "opencode" && open_network {
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1");
+    }
 }
 
 pub(super) fn team_opencode_args(
@@ -1251,7 +1289,13 @@ pub(super) fn antigravity_mcp_config(
                     .pointer("/args/2")
                     .and_then(Value::as_str)
                     .map(Path::new)
-                    .filter(|old| old.parent() == lease.parent())
+                    .filter(|old| {
+                        old.parent() == lease.parent()
+                            // Each team run has its own `runs/<run>/in/lease.json`.
+                            || (sandboxed
+                                && old.file_name() == lease.file_name()
+                                && old.ancestors().nth(3) == lease.ancestors().nth(3))
+                    })
                     .ok_or_else(foreign)?;
                 let old_command = entry["command"]
                     .as_str()
@@ -1733,7 +1777,10 @@ mod plan_mode_tests {
     fn plan_mode_denies_opencode_writes_shell_and_external_directory_and_preserves_vendor() {
         let key_path = Path::new("/tmp/google-vendor.key");
         for tier in [Access::ReadOnly, Access::Workspace, Access::Full] {
-            let cfg = opencode_config_for_mode(tier, true, None, Some(("google", key_path)));
+            let cfg = opencode_config_for_mode(tier, true, false, None, Some(("google", key_path)));
+            assert_eq!(cfg["permission"]["webfetch"], "allow", "tier={tier:?}");
+            let open = opencode_config_for_mode(tier, true, true, None, None);
+            assert_eq!(open["permission"]["webfetch"], "deny", "tier={tier:?}");
             assert_eq!(cfg["permission"]["edit"], "deny", "tier={tier:?}");
             assert_eq!(cfg["permission"]["bash"], "deny", "tier={tier:?}");
             assert_eq!(
@@ -1744,6 +1791,23 @@ mod plan_mode_tests {
                 cfg["provider"]["google"]["options"]["apiKey"],
                 "{file:/tmp/google-vendor.key}"
             );
+        }
+    }
+
+    #[test]
+    fn opencode_reads_no_project_config_where_the_network_is_open() {
+        for provider in ["opencode", "claude", "codex", "gemini"] {
+            for open_network in [false, true] {
+                let mut command = tokio::process::Command::new(provider);
+                skip_opencode_project_config(&mut command, provider, open_network);
+                let env: Vec<_> = command.as_std().get_envs().collect();
+                if provider == "opencode" && open_network {
+                    let key = std::ffi::OsStr::new("OPENCODE_DISABLE_PROJECT_CONFIG");
+                    assert_eq!(env, [(key, Some(std::ffi::OsStr::new("1")))]);
+                } else {
+                    assert!(env.is_empty(), "{provider} open={open_network}");
+                }
+            }
         }
     }
 

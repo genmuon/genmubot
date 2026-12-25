@@ -3,8 +3,7 @@
 //! The look is used before the workbench answers, including the startup update gate.
 
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -152,29 +151,6 @@ impl Preferences {
         } else {
             Map::new()
         };
-        // Legacy desktop.json kept `ownerBar` inside `navigation` (per-workbench), which caused
-        // bottom-bar shortcuts like Market to reset on workbench switches and flicker on cold
-        // start.
-        // Migrate it into device-wide `look` before `valid_navigation` validates the remaining keys.
-        let migrated_owner_bar = values
-            .get_mut("navigation")
-            .and_then(Value::as_object_mut)
-            .and_then(|navigation| navigation.remove("ownerBar"));
-        if let Some(owner_bar) = migrated_owner_bar {
-            if owner_bar.as_array().is_some_and(|items| {
-                items.len() <= 20
-                    && items
-                        .iter()
-                        .all(|item| item.as_str().is_some_and(|s| s.len() <= 64))
-            }) {
-                let look = values
-                    .entry("look".to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(look) = look.as_object_mut() {
-                    look.entry("ownerBar".to_owned()).or_insert(owner_bar);
-                }
-            }
-        }
         // No legacy flat bundle is a source for primary settings or unscoped drafts.
         values.retain(|key, value| match key.as_str() {
             "workbenchScoped" => value.as_bool() == Some(true),
@@ -183,13 +159,7 @@ impl Preferences {
                     && scope.get("owner").is_some_and(Value::is_string)
                     && scope.get("primary").is_some_and(Value::is_string)
             }),
-            "navigation" => {
-                // Kept while the usage sheet was narrow by default; it would void the rest.
-                if let Some(navigation) = value.as_object_mut() {
-                    navigation.remove("usageWide");
-                }
-                valid_navigation(value)
-            }
+            "navigation" => valid_navigation(value),
             "look" => {
                 // The colour settings one theme replaced; they would void the rest.
                 if let Some(look) = value.as_object_mut() {
@@ -272,19 +242,6 @@ impl Preferences {
                 .parent()
                 .ok_or_else(|| io::Error::other("Missing preference directory"))?;
             fs::create_dir_all(parent)?;
-            if !self.values.contains_key("workbenchScoped")
-                && self.values.contains_key("navigation")
-                && self.values.get("navigationScope").is_some_and(|previous| {
-                    previous != &next["navigationScope"]
-                        && previous["primary"]
-                            .as_str()
-                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-                })
-            {
-                // The old format used server IDs for personal and team navigation.
-                // A team server ID does not identify the workbench that was open.
-                archive_navigation(path, parent)?;
-            }
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
             serde_json::to_writer_pretty(&mut file, &next).map_err(io::Error::other)?;
             file.as_file().sync_all()?;
@@ -293,52 +250,6 @@ impl Preferences {
         self.values = next;
         Ok(())
     }
-}
-
-/// Preserve the live snapshot byte for byte before replacing it.
-fn archive_navigation(path: &Path, parent: &Path) -> io::Result<()> {
-    let original = fs::read(path)?;
-    let mut last = 0;
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let number = match name.to_str() {
-            Some("desktop-before-workbench.json") => Some(1),
-            Some(name) => name
-                .strip_prefix("desktop-before-workbench-")
-                .and_then(|name| name.strip_suffix(".json"))
-                .and_then(|number| number.parse::<u64>().ok())
-                .filter(|number| *number > 1),
-            None => None,
-        };
-        let Some(number) = number else { continue };
-        if !entry.file_type()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Expected a regular navigation archive file",
-            ));
-        }
-        if fs::read(entry.path())? == original {
-            return Ok(());
-        }
-        last = last.max(number);
-    }
-
-    let name = if last == 0 {
-        "desktop-before-workbench.json".to_owned()
-    } else {
-        let number = last
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("No further navigation archive names"))?;
-        format!("desktop-before-workbench-{number}.json")
-    };
-    let mut saved = tempfile::NamedTempFile::new_in(parent)?;
-    saved.write_all(&original)?;
-    saved.as_file().sync_all()?;
-    saved
-        .persist_noclobber(parent.join(name))
-        .map_err(|error| error.error)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -422,179 +333,6 @@ mod tests {
                 .unwrap()
                 .contains("private-a")
         );
-        assert!(!home
-            .path()
-            .join(".genmubot/app/desktop-before-workbench.json")
-            .exists());
-    }
-
-    #[test]
-    fn preserves_the_released_nas_snapshot_without_assigning_it_to_a_workbench() {
-        use serde_json::json;
-
-        let team = "d2431335-bcb6-469a-a688-c36f616637aa";
-        let owner = format!("team:{team}/tanaka");
-        let own = PreferenceScope {
-            owner: owner.clone(),
-            primary: format!("team:{team}/tanaka"),
-        };
-        let delegated = PreferenceScope {
-            owner: owner.clone(),
-            primary: format!("team:{team}/sato"),
-        };
-        let other = PreferenceScope {
-            owner: format!("team:{team}/sato"),
-            primary: own.primary.clone(),
-        };
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(".genmubot/app/desktop.json");
-        let archive = path.with_file_name("desktop-before-workbench.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // v0.7.2 desktop bootstrap and save_snapshot: the NAS is the primary even
-        // when the displayed workbench has been delegated to this account.
-        let original = serde_json::to_vec_pretty(&json!({
-            "navigationScope": {"owner":owner,"primary":"b948520e-7c81-4d3f-bbf1-6600fcbaa772"},
-            "navigation": {"selected":"main","drafts":{"main":"unsent chat"},
-                "mailDrafts":{"mail-1":{"text":"unsent mail"}}},
-            "look": {"theme":"dark"}
-        }))
-        .unwrap();
-        fs::write(&path, &original).unwrap();
-
-        let mut profile = Preferences::load(Some(home.path())).unwrap();
-        for scope in [&own, &delegated, &other] {
-            assert_eq!(profile.navigation(scope), json!({}));
-        }
-        assert_eq!(profile.look(), json!({"theme":"dark"}));
-        assert_eq!(fs::read(&path).unwrap(), original);
-
-        let new_draft = json!({"drafts":{"main":"new draft"}});
-        for _ in 0..2 {
-            profile.save_snapshot(&own, &new_draft).unwrap();
-            assert_eq!(
-                fs::read(&archive).expect("original snapshot is recoverable"),
-                original
-            );
-            profile.reload().unwrap();
-            assert_eq!(profile.navigation(&own), new_draft);
-            assert_eq!(profile.navigation(&delegated), json!({}));
-            assert_eq!(profile.navigation(&other), json!({}));
-        }
-
-        let mut rolled_back: Value = serde_json::from_slice(&original).unwrap();
-        rolled_back["navigation"]["drafts"]["main"] = json!("edited in v0.7.2 after rollback");
-        let edited = serde_json::to_vec_pretty(&rolled_back).unwrap();
-        let second = path.with_file_name("desktop-before-workbench-2.json");
-        for (snapshot, expected_archive, file_count) in [
-            (&original, &archive, 2),
-            (&edited, &second, 3),
-            (&edited, &second, 3),
-            (&original, &archive, 3),
-        ] {
-            fs::write(&path, snapshot).unwrap();
-            profile.reload().unwrap();
-            assert_eq!(profile.navigation(&own), json!({}));
-            profile.save_snapshot(&own, &new_draft).unwrap();
-            assert_eq!(
-                &fs::read(expected_archive).expect("rollback snapshot is recoverable"),
-                snapshot
-            );
-            assert_eq!(fs::read(&archive).unwrap(), original);
-            assert_eq!(
-                fs::read_dir(path.parent().unwrap()).unwrap().count(),
-                file_count
-            );
-        }
-        // Manual extraction can move an archive out of the profile directory.
-        fs::remove_file(&archive).unwrap();
-        fs::write(&path, &edited).unwrap();
-        profile.reload().unwrap();
-        profile.save_snapshot(&own, &new_draft).unwrap();
-        assert!(!archive.exists());
-        assert_eq!(fs::read(&second).unwrap(), edited);
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn an_owner_can_open_personal_first_without_losing_unassigned_team_drafts() {
-        use serde_json::json;
-
-        let home = tempfile::tempdir().unwrap();
-        let nas = PreferenceScope {
-            owner: "gen12345678".into(),
-            primary: "b948520e-7c81-4d3f-bbf1-6600fcbaa772".into(),
-        };
-        let personal = PreferenceScope {
-            owner: nas.owner.clone(),
-            primary: "1286a2cf-8f19-4821-849f-7090d067898a".into(),
-        };
-        let path = home.path().join(".genmubot/app/desktop.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = serde_json::to_vec_pretty(&json!({
-            "navigationScope": nas.value(),
-            "navigation": {"drafts":{"main":"old draft"}},
-            "look": {}
-        }))
-        .unwrap();
-        fs::write(&path, &original).unwrap();
-        let mut profile = Preferences::load(Some(home.path())).unwrap();
-        let archive = path.with_file_name("desktop-before-workbench.json");
-        fs::create_dir(&archive).unwrap();
-        let new_draft = json!({"drafts":{"main":"new personal draft"}});
-        assert!(profile.save_snapshot(&personal, &new_draft).is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(profile.navigation(&personal), json!({}));
-
-        fs::remove_dir(&archive).unwrap();
-        profile.save_snapshot(&personal, &new_draft).unwrap();
-        assert_eq!(fs::read(&archive).unwrap(), original);
-        assert_eq!(profile.navigation(&personal), new_draft);
-
-        let mut rolled_back: Value = serde_json::from_slice(&original).unwrap();
-        rolled_back["navigation"]["drafts"]["main"] = json!("edited in v0.7.2 after rollback");
-        let edited = serde_json::to_vec_pretty(&rolled_back).unwrap();
-        fs::write(&path, &edited).unwrap();
-        profile.reload().unwrap();
-        let second = path.with_file_name("desktop-before-workbench-2.json");
-        fs::create_dir(&second).unwrap();
-        assert!(profile.save_snapshot(&personal, &new_draft).is_err());
-        assert_eq!(fs::read(&path).unwrap(), edited);
-        assert_eq!(fs::read(&archive).unwrap(), original);
-        assert_eq!(profile.navigation(&personal), json!({}));
-
-        fs::remove_dir(&second).unwrap();
-        profile.save_snapshot(&personal, &new_draft).unwrap();
-        assert_eq!(fs::read(&second).unwrap(), edited);
-        assert_eq!(fs::read(&archive).unwrap(), original);
-    }
-
-    #[test]
-    fn a_profile_saved_with_the_old_usage_width_keeps_its_navigation_and_drafts() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(".genmubot/app/desktop.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let scope = PreferenceScope {
-            owner: "owner".into(),
-            primary: "mac".into(),
-        };
-        let navigation = serde_json::json!({
-            "selected": "bot",
-            "threadOf": {"bot": "thread"},
-            "foldedGroups": ["later"],
-            "drafts": {"bot#thread": "half a reply"},
-            "mailDrafts": {"mail-1": {"text": "unsent mail"}},
-            "pending": {"bot": ["thread"]}
-        });
-        let mut saved = serde_json::json!({
-            "navigationScope": scope.value(),
-            "navigation": navigation
-        });
-        for wide in [false, true] {
-            saved["navigation"]["usageWide"] = serde_json::json!(wide);
-            fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-            let profile = Preferences::load(Some(home.path())).unwrap();
-            assert_eq!(profile.navigation(&scope), navigation);
-        }
     }
 
     #[test]
@@ -653,38 +391,6 @@ mod tests {
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
         assert_eq!(NAVIGATION_KEYS.len(), 16);
-    }
-
-    #[test]
-    fn legacy_navigation_owner_bar_migrates_to_device_look_and_keeps_drafts() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(".genmubot/app/desktop.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let scope = PreferenceScope {
-            owner: "owner".into(),
-            primary: "mac".into(),
-        };
-        let saved = serde_json::json!({
-            "workbenchScoped": true,
-            "navigationScope": scope.value(),
-            "navigation": {
-                "selected": "bot",
-                "ownerBar": ["usage"],
-                "drafts": {"bot": "unsent"}
-            },
-            "look": {"theme": "dark"}
-        });
-        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-
-        let profile = Preferences::load(Some(home.path())).unwrap();
-        assert_eq!(
-            profile.navigation(&scope),
-            serde_json::json!({"selected": "bot", "drafts": {"bot": "unsent"}})
-        );
-        assert_eq!(
-            profile.look(),
-            serde_json::json!({"theme": "dark", "ownerBar": ["usage"]})
-        );
     }
 
     #[test]

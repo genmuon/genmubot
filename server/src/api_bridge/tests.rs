@@ -137,6 +137,53 @@ fn resolve_tool_path_blocks_escaping_and_dangling_symlinks() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_file_tools_work_through_links_and_parent_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("a.txt"), "needle").unwrap();
+    std::os::unix::fs::symlink(&other, workspace.join("link")).unwrap();
+    std::os::unix::fs::symlink(other.join("a.txt"), workspace.join("file")).unwrap();
+    let ctx = ToolContext::init(
+        workspace,
+        Access::Full,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    for path in ["../other/a.txt", "link/a.txt", "file"] {
+        for (tool, input) in [
+            ("read_file", json!({"path":path})),
+            ("grep_search", json!({"path":path,"pattern":"needle"})),
+            (
+                "edit_file",
+                json!({"path":path,"old_string":"needle","new_string":"needle"}),
+            ),
+            ("write_file", json!({"path":path,"content":"needle"})),
+        ] {
+            let (reply, failed) = ctx.execute(tool, &input).await;
+            assert!(!failed, "{tool} {path}: {reply}");
+            assert!(!reply.contains("No matches"), "{tool} {path}: {reply}");
+        }
+    }
+    let input = json!({"path":"link","pattern":"needle"});
+    assert!(ctx.execute("grep_search", &input).await.0.contains("a.txt"));
+    let input = json!({"path":"link/new/b.txt","content":"new"});
+    let (reply, failed) = ctx.execute("write_file", &input).await;
+    assert!(!failed, "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(other.join("new/b.txt")).unwrap(),
+        "new"
+    );
+}
+
 #[test]
 fn sse_decoder_preserves_multibyte_utf8_split_across_chunks() {
     let full = "event: content_block_delta\ndata: {\"text\":\"你好世界🚀\"}\n\n";
@@ -363,22 +410,13 @@ async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
         resume: None,
         lease: None,
         sessions_dir: Some(sessions.path().to_owned()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     for prompt in ["start", "continue"] {
         let mut out = Vec::new();
-        execute_run(
-            &cfg,
-            dir.path(),
-            prompt,
-            "fixture",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap();
+        execute_run(&cfg, dir.path(), prompt, "fixture", None, &mut out)
+            .await
+            .unwrap();
         let result: Value =
             serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().last().unwrap())
                 .unwrap();
@@ -629,11 +667,9 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         resume: None,
         lease: Some(lease_file.clone()),
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -641,7 +677,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Create note and echo",
         api_key,
         None,
-        client,
         &mut out,
     )
     .await
@@ -701,7 +736,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Follow up",
         api_key,
         None,
-        client,
         &mut out2,
     )
     .await
@@ -741,7 +775,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Trigger 401",
         api_key,
         None,
-        client,
         &mut out3,
     )
     .await
@@ -855,11 +888,9 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -867,7 +898,6 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         "Read hello.txt",
         api_key,
         None,
-        client,
         &mut out,
     )
     .await
@@ -933,7 +963,6 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         "Trigger 401",
         api_key,
         None,
-        client,
         &mut out_err,
     )
     .await
@@ -1074,21 +1103,12 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
             resume: Some("prior".into()),
             lease: None,
             sessions_dir: Some(dir.path().to_owned()),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
-        let err = execute_run(
-            &config,
-            dir.path(),
-            "new",
-            "",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap_err();
+        let err = execute_run(&config, dir.path(), "new", "", None, &mut out)
+            .await
+            .unwrap_err();
         assert!(err.contains("session history"), "{state:?}: {err}");
         assert!(out.is_empty());
         assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), state);
@@ -1162,7 +1182,6 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             lease: None,
             // Simulate an unavailable checkpoint directory after successful inference.
             sessions_dir: Some(note),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -1172,7 +1191,6 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             "summarize",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -1383,6 +1401,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         credential: Some("sk-secret-123".into()),
         lease_endpoint: Some("http://127.0.0.1:9999".into()),
         lease_token: Some("tok-abc".into()),
+        context_window: Some(300_000),
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
@@ -1395,6 +1414,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
         Some("http://127.0.0.1:9999")
     );
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+    assert_eq!(decoded.context_window, Some(300_000));
 
     // Plain prompt fallback works when envelope prefix is absent.
     let plain =
@@ -1430,6 +1450,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         credential: None,
         lease_endpoint: None,
         lease_token: None,
+        context_window: None,
     }
     .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
@@ -1477,21 +1498,12 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "hi ollama",
-        "",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "hi ollama", "", None, &mut out)
+        .await
+        .unwrap();
     server_handle.abort();
     assert_eq!(saw_auth.lock().unwrap().as_slice(), &[None]);
     let final_ev: Value = String::from_utf8(out)
@@ -1545,7 +1557,9 @@ async fn offline_commands_and_no_builtin_tools_block_execution() {
 #[test]
 fn scrub_text_preserves_large_tool_output_and_redacts_case_insensitive_bearer() {
     let mut raw = "a".repeat(10_240);
-    raw.push_str(" bearer secret-lower-tok BEARER Secret-Upper-Tok Bearer MixedTok sk-my-key ");
+    raw.push_str(
+        " bearer secret-lower-tok-1 BEARER Secret-Upper-Tok-2 Bearer MixedTok3 sk-my-key ",
+    );
     raw.push_str(&"b".repeat(2048));
     let scrubbed = scrub_text(&raw, "sk-my-key");
     assert!(
@@ -1577,6 +1591,73 @@ fn sse_decoder_enforces_line_and_event_data_caps() {
         assert!(dec2.push_chunk(line.as_bytes()).is_ok());
     }
     assert!(dec2.push_chunk(line.as_bytes()).is_err());
+}
+
+#[tokio::test]
+async fn an_unfinished_search_or_an_unreadable_folder_is_not_called_empty() {
+    let ws = tempfile::tempdir().unwrap();
+    let deep = ws
+        .path()
+        .join("a/".repeat(crate::bridge_shared::MAX_GREP_DEPTH + 1));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("deep.txt"), "needle").unwrap();
+    std::fs::write(ws.path().join("big.log"), "needle\n".repeat(200_000)).unwrap();
+    std::fs::write(ws.path().join("gbk.txt"), b"needle \xd6\xd0").unwrap();
+    std::fs::write(ws.path().join("bin"), b"needle\0").unwrap();
+    std::fs::write(ws.path().join("plain.txt"), "text").unwrap();
+    std::fs::create_dir(ws.path().join("empty")).unwrap();
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let grep = async |input: Value| ctx.execute("grep_search", &input).await.0;
+    // The deep folder, the log and the GBK text; a binary file holds no text to miss.
+    let none = grep(json!({"pattern":"needle"})).await;
+    assert!(
+        none.starts_with("No matches found.\n[3 files or folders not searched"),
+        "{none}"
+    );
+    let named = grep(json!({"pattern":"needle","path":"big.log"})).await;
+    assert!(
+        named.contains("[1 files or folders not searched"),
+        "{named}"
+    );
+    assert_eq!(
+        grep(json!({"pattern":"needle","path":"plain.txt"})).await,
+        "No matches found."
+    );
+    // The folder too deep to search no longer hides what sorts after it.
+    std::fs::write(ws.path().join("z.txt"), "needle\nneedle").unwrap();
+    let found = grep(json!({"pattern":"needle"})).await;
+    assert!(found.starts_with("z.txt:1: needle"), "{found}");
+    let cut = grep(json!({"pattern":"needle","path":"z.txt","max_matches":1})).await;
+    assert!(cut.contains("[search stopped early"), "{cut}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = ws.path().join("empty/shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads every folder.
+        if std::fs::read_dir(&shut).is_err() {
+            for tool in ["list_files", "grep_search"] {
+                let (said, failed) = ctx
+                    .execute(tool, &json!({"path":"empty/shut","pattern":"x"}))
+                    .await;
+                assert!(failed && said.contains("Cannot read directory"), "{said}");
+            }
+            let (listed, _) = ctx.execute("list_files", &json!({"path":"empty"})).await;
+            assert_eq!(listed, "shut/ (cannot be read)");
+        }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1726,12 +1807,10 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), "Test", "k", None, client, &mut out)
+    execute_run(&config, ws.path(), "Test", "k", None, &mut out)
         .await
         .unwrap();
 
@@ -1911,21 +1990,12 @@ async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
-        execute_run(
-            &config,
-            dir.path(),
-            "go",
-            "fixture",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap();
+        execute_run(&config, dir.path(), "go", "fixture", None, &mut out)
+            .await
+            .unwrap();
         server.abort();
         let calls = requests.lock().unwrap();
         assert_eq!(calls.len(), 2, "{protocol:?}");
@@ -2127,13 +2197,10 @@ proptest! {
                 resume: None,
                 lease: None,
                 sessions_dir: None,
-                key_file: None,
                 blocked_loopback_ports: Vec::new(),
             };
-            // A pooled connection must not outlive the runtime of its case.
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut out = Vec::new();
-            execute_run(&config, dir.path(), "go", "fixture", None, &client, &mut out)
+            execute_run(&config, dir.path(), "go", "fixture", None, &mut out)
                 .await
                 .unwrap();
             server.abort();
@@ -2199,7 +2266,6 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -2209,7 +2275,6 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             "write a long file",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -2271,7 +2336,6 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -2281,7 +2345,6 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
             "write a long answer",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -2572,7 +2635,6 @@ async fn mixed_relay_negotiates_only_on_initial_http_not_found() {
             "read note",
             "fixture-key",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut Vec::new(),
         )
         .await;
@@ -2678,12 +2740,13 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
-                        3..=5 => (
+                        3..=5 | 9 => (
                             StatusCode::OK,
                             [("content-type", "text/event-stream")],
                             Body::from(match m {
                                 3 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
                                 4 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream abort\"}}\n\n",
+                                9 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"insufficient_system_resource\"}]}\n\ndata: [DONE]\n\n",
                                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
                             }),
                         ).into_response(),
@@ -2725,10 +2788,8 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
 
     for (case, expected_substr) in [
         (0, "insufficient_quota"),
@@ -2737,26 +2798,19 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (3, "incomplete"),
         (4, "upstream abort"),
         (5, "cancelled"),
+        (9, "insufficient_system_resource"),
         (6, "upstream refused"),
         (7, "max_output_tokens"),
         (8, "duplicate tool call"),
     ] {
-        if case >= 6 {
+        if (6..=8).contains(&case) {
             config.protocol = Protocol::Responses;
         }
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();
-        let err = execute_run(
-            &config,
-            ws.path(),
-            "Hi",
-            "sk-test-fixture",
-            None,
-            client,
-            &mut out,
-        )
-        .await
-        .unwrap_err();
+        let err = execute_run(&config, ws.path(), "Hi", "sk-test-fixture", None, &mut out)
+            .await
+            .unwrap_err();
         assert!(
             err.contains(expected_substr),
             "case={case} err={err:?} expected={expected_substr:?}"
@@ -2843,10 +2897,8 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     let dir = ws.path().join(".genmubot/attachments");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2856,7 +2908,7 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
         crate::bridge_extras::ATTACHMENT_MARKER,
         json!([{"filename":"spec.pdf", "path":".genmubot/attachments/spec.pdf"}])
     );
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
     let requests = requests.lock().unwrap();
@@ -2926,21 +2978,12 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: vec![own_port],
     };
     let mut out = Vec::new();
-    let err = execute_run(
-        &remote_cfg,
-        ws.path(),
-        "hello",
-        "",
-        None,
-        crate::http_client::no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap_err();
+    let err = execute_run(&remote_cfg, ws.path(), "hello", "", None, &mut out)
+        .await
+        .unwrap_err();
     assert!(err.contains("Missing API key"), "{err}");
 }
 
@@ -3180,12 +3223,10 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -3302,12 +3343,10 @@ async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf(
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -3703,14 +3742,12 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         resume: None,
         lease: None,
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
 
     // Turn 1
     let mut out1 = Vec::new();
-    execute_run(&config, ws.path(), &prompt1, "k", None, client, &mut out1)
+    execute_run(&config, ws.path(), &prompt1, "k", None, &mut out1)
         .await
         .unwrap();
     let lines1: Vec<Value> = String::from_utf8(out1)
@@ -3729,17 +3766,9 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         ..config
     };
     let mut out2 = Vec::new();
-    execute_run(
-        &resume_cfg,
-        ws.path(),
-        &prompt2,
-        "k",
-        None,
-        client,
-        &mut out2,
-    )
-    .await
-    .unwrap();
+    execute_run(&resume_cfg, ws.path(), &prompt2, "k", None, &mut out2)
+        .await
+        .unwrap();
 
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 3);
@@ -3811,7 +3840,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
             has_inline_attachments: true,
         },
     ];
-    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None);
+    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None, false);
     assert_eq!(
         oai_msgs[1]["content"],
         json!("Old turn\n[Attachment: .genmubot/attachments/turn1.png]")
@@ -3932,7 +3961,6 @@ proptest! {
                     resume: None,
                     lease: None,
                     sessions_dir: None,
-                    key_file: None,
                     blocked_loopback_ports: Vec::new(),
                 };
                 let mut out = Vec::new();
@@ -3942,7 +3970,6 @@ proptest! {
                     &prompt,
                     "fixture",
                     None,
-                    crate::http_client::no_proxy_no_redirect(),
                     &mut out,
                 )
                 .await
@@ -4107,12 +4134,10 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -4184,7 +4209,6 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
             resume: None,
             lease: None,
             sessions_dir: Some(sessions.path().to_owned()),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -4194,7 +4218,6 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
             "look around",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await;
@@ -4284,7 +4307,6 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let result = execute_run(
@@ -4293,7 +4315,6 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             "read the note",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut Vec::new(),
         )
         .await;
@@ -4465,12 +4486,10 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -4691,7 +4710,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(msg["role"], expected, "role mismatch at index {idx}");
     }
-    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None);
+    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None, false);
     assert_eq!(oai_msgs[0]["role"], "system");
     assert_eq!(oai_msgs[1]["role"], "user");
     assert_eq!(oai_msgs[2]["role"], "assistant");
@@ -4905,10 +4924,8 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -4916,7 +4933,6 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         "Inspect alpha and beta in parallel",
         "sk-parent-secret",
         None,
-        client,
         &mut out,
     )
     .await
@@ -5187,7 +5203,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
     }
-    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None);
+    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None, false);
     assert_eq!(oai[0]["role"], "system");
     assert_eq!(oai[1]["role"], "user");
     assert_eq!(oai[2]["role"], "assistant");
@@ -5417,22 +5433,12 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    let err = execute_run(
-        &config,
-        ws.path(),
-        "Test caps",
-        "sk-k",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap_err();
+    let err = execute_run(&config, ws.path(), "Test caps", "sk-k", None, &mut out)
+        .await
+        .unwrap_err();
     assert!(err.contains("429"));
     assert_eq!(*sub_calls.lock().unwrap(), 4);
     let last_req_str = last_parent_req.lock().unwrap().clone().unwrap().to_string();
@@ -5534,7 +5540,6 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out2 = Vec::new();
@@ -5544,7 +5549,6 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         "KEEP_ANTHROPIC_GOAL",
         "sk-k",
         None,
-        client,
         &mut out2,
     )
     .await
@@ -5964,7 +5968,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         },
     ];
 
-    let (chat_msgs, _) = build_openai_messages("sys", &turns, &[], false, None);
+    let (chat_msgs, _) = build_openai_messages("sys", &turns, &[], false, None, false);
     let dumped = serde_json::to_string(&chat_msgs).unwrap();
     assert!(
         !dumped.contains("DEAD_HISTORICAL_REASONING"),
@@ -5973,6 +5977,26 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
     assert!(
         dumped.contains("LIVE_ACTIVE_REASONING"),
         "active turn reasoning_content must be preserved for active tool chains"
+    );
+
+    // DeepSeek wants the field on every assistant message, also where no reasoning is saved.
+    let mut with_plain = turns.clone();
+    with_plain[0].steps.push(Step {
+        assistant: vec![ContentBlock::Text {
+            text: "Summary".into(),
+            thought_signature: None,
+        }],
+        tool_results: Vec::new(),
+    });
+    let (chat_msgs, _) = build_openai_messages("sys", &with_plain, &[], false, None, true);
+    let reasoning: Vec<&Value> = chat_msgs
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| &m["reasoning_content"])
+        .collect();
+    assert_eq!(
+        reasoning,
+        ["DEAD_HISTORICAL_REASONING", "", "LIVE_ACTIVE_REASONING"]
     );
 
     // Also verify Responses encrypted reasoning replay is suppressed on historical turns.
@@ -5999,7 +6023,8 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         content: "old".into(),
         is_error: false,
     });
-    let (resp_items, _) = build_openai_messages("sys", &resp_turns, &[], false, Some(&replay));
+    let (resp_items, _) =
+        build_openai_messages("sys", &resp_turns, &[], false, Some(&replay), false);
     let resp_dumped = serde_json::to_string(&resp_items).unwrap();
     assert!(!resp_dumped.contains("OLD_ENC"));
     assert!(resp_dumped.contains("LIVE_ENC"));
@@ -6047,21 +6072,12 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out = Vec::new();
-    execute_run(
-        &cfg,
-        ws.path(),
-        "ping",
-        "",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg, ws.path(), "ping", "", None, &mut out)
+        .await
+        .unwrap();
     handle.abort();
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs.len(), 2);
@@ -6070,6 +6086,89 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         .unwrap()
         .starts_with("gmb-"));
     assert!(reqs[1].get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wanted() {
+    const WANTED: &str =
+        "The `reasoning_content` in the thinking mode must be passed back to the API.";
+    // The model, what the server says without the field and with it, and the requests the second
+    // message takes.
+    for (model, without, with, sent) in [
+        ("DeepSeek-V4", Some(WANTED), None, 1),
+        ("relayed", Some(WANTED), None, 2),
+        ("relayed", None, None, 1),
+        (
+            "deepseek-hosted",
+            None,
+            Some("'messages.1' : property 'reasoning_content' is unsupported"),
+            2,
+        ),
+        (
+            "deepseek-hosted",
+            None,
+            Some("messages.1.assistant.reasoning_content: Extra inputs are not permitted"),
+            2,
+        ),
+    ] {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_clone.clone();
+                async move {
+                    let lacking = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "assistant" && m.get("reasoning_content").is_none());
+                    let carried = body["messages"].to_string().contains("reasoning_content");
+                    seen.lock().unwrap().push(body);
+                    let refused = without.filter(|_| lacking).or(with.filter(|_| carried));
+                    if let Some(message) = refused {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": message}})),
+                        )
+                            .into_response();
+                    }
+                    let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }
+            }),
+        );
+        let (base_url, server) = spawn_mock_server(app).await;
+        let ws = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut cfg = fixture_config(Protocol::OpenAi, base_url);
+        cfg.model = model.into();
+        cfg.effort = Some("high".into());
+        cfg.sessions_dir = Some(sessions.path().to_owned());
+        let mut out = Vec::new();
+        execute_run(&cfg, ws.path(), "one", "", None, &mut out)
+            .await
+            .unwrap();
+        let init: Value =
+            serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        cfg.resume = Some(init["session_id"].as_str().unwrap().to_owned());
+        execute_run(&cfg, ws.path(), "two", "", None, &mut Vec::new())
+            .await
+            .unwrap();
+        server.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1 + sent, "{model} {with:?}");
+        let last = seen.last().unwrap();
+        let reply = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        let expected = without.map(|_| json!("why"));
+        assert_eq!(reply.get("reasoning_content"), expected.as_ref(), "{model}");
+        assert_eq!(last["reasoning_effort"], "high");
+    }
 }
 
 #[tokio::test]
@@ -6145,23 +6244,14 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         resume: None,
         lease: Some(lease_path),
         sessions_dir: Some(sessions.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
     let turn1_prompt = "（用户看金额用USD）\n\n你好，请帮我看看 happy apply 怎么拼写";
     let mut out1 = Vec::new();
-    execute_run(
-        &cfg,
-        ws.path(),
-        turn1_prompt,
-        "sk-test",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out1,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg, ws.path(), turn1_prompt, "sk-test", None, &mut out1)
+        .await
+        .unwrap();
 
     let events1: Vec<Value> = String::from_utf8(out1)
         .unwrap()
@@ -6181,7 +6271,6 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         "打开浏览器检查登录页",
         "sk-test",
         None,
-        crate::http_client::no_proxy_no_redirect(),
         &mut out2,
     )
     .await
@@ -6378,22 +6467,12 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "list", "sk-test", None, &mut out)
+        .await
+        .unwrap();
     server_handle.abort();
 
     let emitted = String::from_utf8(out).unwrap();
@@ -6537,7 +6616,8 @@ fn inline_attachments_stay_pinned_to_initial_turn_across_follow_ups_and_pass2_fo
         "Anthropic image must stay on initial turn only: {anth:?}"
     );
 
-    let (oai, _) = build_openai_messages("sys", &turns, std::slice::from_ref(&img), true, None);
+    let (oai, _) =
+        build_openai_messages("sys", &turns, std::slice::from_ref(&img), true, None, false);
     let oai_image_indices: Vec<usize> = oai
         .iter()
         .enumerate()
@@ -6589,22 +6669,12 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out1 = Vec::new();
-    execute_run(
-        &cfg(base1),
-        ws.path(),
-        "Hi",
-        "sk-test",
-        None,
-        client,
-        &mut out1,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg(base1), ws.path(), "Hi", "sk-test", None, &mut out1)
+        .await
+        .unwrap();
     h1.abort();
     let lines1: Vec<Value> = String::from_utf8(out1)
         .unwrap()
@@ -6645,17 +6715,9 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
     }));
     let (base2, h2) = spawn_mock_server(app_empty_args).await;
     let mut out2 = Vec::new();
-    execute_run(
-        &cfg(base2),
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out2,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg(base2), ws.path(), "list", "sk-test", None, &mut out2)
+        .await
+        .unwrap();
     h2.abort();
     assert!(String::from_utf8(out2).unwrap().contains("listed ok"));
 
@@ -6681,17 +6743,9 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
     }));
     let (base3, h3) = spawn_mock_server(app_refusal).await;
     let mut out3 = Vec::new();
-    let err3 = execute_run(
-        &cfg(base3),
-        ws.path(),
-        "bad",
-        "sk-test",
-        None,
-        client,
-        &mut out3,
-    )
-    .await
-    .unwrap_err();
+    let err3 = execute_run(&cfg(base3), ws.path(), "bad", "sk-test", None, &mut out3)
+        .await
+        .unwrap_err();
     h3.abort();
     assert!(
         err3.contains("Cannot comply: policy violation"),
@@ -6736,22 +6790,12 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "list", "sk-test", None, &mut out)
+        .await
+        .unwrap();
     h.abort();
 
     let reqs = seen.lock().unwrap();
@@ -6768,7 +6812,6 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
 
 #[tokio::test]
 async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_text() {
-    let client = crate::http_client::no_proxy_no_redirect();
     let ws = tempfile::tempdir().unwrap();
     let make_cfg = |base_url: String| Config {
         protocol: Protocol::OpenAi,
@@ -6783,7 +6826,6 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
@@ -6802,7 +6844,6 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         "hi",
         "sk-test",
         None,
-        client,
         &mut out1,
     )
     .await
@@ -6834,13 +6875,25 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         "hi",
         "sk-test",
         None,
-        client,
         &mut out2,
     )
     .await
     .unwrap_err();
     h2.abort();
     assert!(err2.contains("output limit reached"), "got: {err2}");
+}
+
+/// One turn as the `api-bridge` process runs it, with its output kept.
+async fn execute_run(
+    config: &Config,
+    workspace: &Path,
+    prompt: &str,
+    api_key: &str,
+    lease_config: Option<ProxyConfig>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let config = config.clone();
+    execute_bridge(config, workspace, prompt, api_key.into(), lease_config, out).await
 }
 
 fn fixture_config(protocol: Protocol, base_url: String) -> Config {
@@ -6857,23 +6910,13 @@ fn fixture_config(protocol: Protocol, base_url: String) -> Config {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     }
 }
 
 async fn fixture_run(config: &Config, workspace: &Path) -> (Result<(), String>, Vec<Value>) {
     let mut out = Vec::new();
-    let result = execute_run(
-        config,
-        workspace,
-        "go",
-        "fixture",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await;
+    let result = execute_run(config, workspace, "go", "fixture", None, &mut out).await;
     let events = std::str::from_utf8(&out)
         .unwrap()
         .lines()
@@ -6922,6 +6965,127 @@ async fn a_silent_end_after_a_tool_succeeds_unless_it_was_cut() {
             assert!(result.unwrap_err().contains("output limit reached"));
         }
     }
+}
+
+#[tokio::test]
+async fn an_empty_end_after_a_tool_succeeds_and_resumes_on_every_protocol() {
+    for protocol in [
+        Protocol::Anthropic,
+        Protocol::OpenAi,
+        Protocol::Responses,
+        Protocol::Gemini,
+    ] {
+        let calls = Arc::new(Mutex::new(0usize));
+        let app = Router::new().fallback(post(move || {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            let tool = *calls == 1;
+            let events = match protocol {
+                Protocol::Anthropic if tool => vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"t1","name":"list_files","input":{"path":"."}}}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                Protocol::Anthropic => vec![
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ],
+                Protocol::OpenAi if tool => vec![json!({"choices":[{
+                    "finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"t1",
+                        "function":{"name":"list_files","arguments":"{}"}}]}}]})],
+                Protocol::OpenAi => {
+                    vec![json!({"choices":[{"finish_reason":"stop","delta":{"content":""}}]})]
+                }
+                Protocol::Responses => {
+                    let output = if tool {
+                        json!([{"type":"function_call","call_id":"t1",
+                            "name":"list_files","arguments":"{}"}])
+                    } else {
+                        json!([])
+                    };
+                    vec![json!({"type":"response.completed","response":{
+                        "status":"completed","output":output}})]
+                }
+                Protocol::Gemini => {
+                    let parts = if tool {
+                        json!([{"functionCall":{"name":"list_files","args":{}}}])
+                    } else {
+                        json!([])
+                    };
+                    vec![json!({"candidates":[{"finishReason":"STOP",
+                        "content":{"role":"model","parts":parts}}]})]
+                }
+            };
+            async move { ([("content-type", "text/event-stream")], sse_data(&events)) }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut config = fixture_config(protocol, base_url);
+        config.sessions_dir = Some(sessions.path().to_owned());
+        let (result, events) = fixture_run(&config, dir.path()).await;
+        assert_eq!(result, Ok(()), "{protocol:?}");
+        // The saved chat still resumes. Silence with no tool in the turn stays an error.
+        config.resume = Some(events[0]["session_id"].as_str().unwrap().to_owned());
+        let (result, _) = fixture_run(&config, dir.path()).await;
+        server.abort();
+        assert!(
+            result.as_ref().unwrap_err().contains("empty response"),
+            "{protocol:?}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_thinking_only_ending_does_not_lock_a_saved_session() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let call = *calls;
+        let refused = body["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "assistant"
+                && message["content"].as_array().is_some_and(|blocks| {
+                    blocks.last().is_some_and(|b| b["type"] == "thinking")
+                })
+        });
+        async move {
+            if refused {
+                let error = json!({"type":"error","error":{"type":"invalid_request_error",
+                    "message":"messages.3: The final block in an assistant message cannot be `thinking`."}});
+                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+            }
+            let (block, stop) = match call {
+                1 => (
+                    json!({"type":"tool_use","id":"t1","name":"list_files","input":{"path":"."}}),
+                    "tool_use",
+                ),
+                2 => (
+                    json!({"type":"thinking","thinking":"Nothing to add.","signature":"sig"}),
+                    "end_turn",
+                ),
+                _ => (json!({"type":"text","text":"answer"}), "end_turn"),
+            };
+            let events = [
+                json!({"type":"content_block_start","index":0,"content_block":block}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+                json!({"type":"message_stop"}),
+            ];
+            ([("content-type", "text/event-stream")], sse_data(&events)).into_response()
+        }
+    }));
+    let (base_url, server) = spawn_mock_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(Protocol::Anthropic, base_url);
+    config.sessions_dir = Some(sessions.path().to_owned());
+    let (result, events) = fixture_run(&config, dir.path()).await;
+    assert_eq!(result, Ok(()));
+    config.resume = Some(events[0]["session_id"].as_str().unwrap().to_owned());
+    let (result, _) = fixture_run(&config, dir.path()).await;
+    server.abort();
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]
