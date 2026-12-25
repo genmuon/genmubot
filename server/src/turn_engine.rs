@@ -551,12 +551,10 @@ pub async fn persist_output(
             let mut last_batch_entry: Option<i64> = None;
             let mut lines = None;
             let mut remote: Option<(String, i64)> = None;
-            let mut reset = false;
             for (kind, data) in batch.drain(..) {
                 // A backup engine takes over in the same sandbox: its lines count from the start.
                 if kind == runner::LINES_RESET {
-                    lines = None;
-                    reset = true;
+                    lines = Some((Some(0), Some(0)));
                     continue;
                 }
                 if kind == runner::REMOTE_BATCH {
@@ -613,9 +611,6 @@ pub async fn persist_output(
             }
             if let (Some(first), Some(last)) = (first_skipped_entry, last_batch_entry) {
                 search::advance_entry_watermark(&tx, first, last)?;
-            }
-            if lines.is_none() && reset {
-                lines = Some((Some(0), Some(0)));
             }
             if let Some((_, n)) = &remote {
                 tx.execute("UPDATE runs SET batch=?2 WHERE task_id=?1", params![id, n])?;
@@ -2939,6 +2934,10 @@ async fn execute_prepared_turn(
         Ok(lease) => lease,
         Err(e) => {
             drop(tx);
+            #[cfg(unix)]
+            if let Some(run) = sandbox {
+                end_sandbox(a, Some(id), run).await;
+            }
             return (
                 Err(format!("Could not create the bot's tool connection: {e}")),
                 slot,
@@ -2962,6 +2961,11 @@ async fn execute_prepared_turn(
             Ok(Ok(keys)) => keys,
             Ok(Err(error)) | Err(error) => {
                 drop(tx);
+                drop(lease);
+                #[cfg(unix)]
+                if let Some(run) = sandbox {
+                    end_sandbox(a, Some(id), run).await;
+                }
                 return (Err(error.1), slot, false);
             }
         }
@@ -4015,18 +4019,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn execute_prepared_turn_returns_stopped_immediately_when_stop_is_set() {
-        let (a, dir) = fixture_bot_with_notes();
-        let mut meta = WorkerTaskMeta {
+    fn fixture_prepared(dir: &std::path::Path) -> (WorkerTaskMeta, PreparedTurn) {
+        let meta = WorkerTaskMeta {
             provider: "claude".into(),
-            project: dir.path().to_str().unwrap().into(),
+            project: dir.to_str().unwrap().into(),
             parallel_chat: false,
             personal_parallel: false,
             background: false,
             backup_order: Vec::new(),
         };
-        let prepared = Ok(PreparedTurn {
+        let prepared = PreparedTurn {
             claimed: ClaimedTurn {
                 plan: bot_workbench::RunPlan::default(),
                 asked: "hi".into(),
@@ -4035,7 +4037,7 @@ mod tests {
                 bot_access: runner::Access::Full,
                 connectors: None,
                 computer_use: false,
-                managed: Some(dir.path().to_path_buf()),
+                managed: Some(dir.to_path_buf()),
                 choice: bot_config::ModelChoice::default(),
                 blocked: None,
                 company: false,
@@ -4051,15 +4053,94 @@ mod tests {
             },
             disk: None,
             vendor: None,
-        });
+        };
+        (meta, prepared)
+    }
+
+    #[tokio::test]
+    async fn execute_prepared_turn_returns_stopped_immediately_when_stop_is_set() {
+        let (a, dir) = fixture_bot_with_notes();
+        let (mut meta, prepared) = fixture_prepared(dir.path());
         let (_stop_tx, stop_rx) = watch::channel(true);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let (result, slot, allow_compact_fallback) =
-            execute_prepared_turn(&a, "t-stop", "b", &mut meta, prepared, &stop_rx, tx).await;
+            execute_prepared_turn(&a, "t-stop", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
         assert_eq!(result.unwrap_err(), runner::STOPPED);
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_team_turn_without_tools_leaves_no_run_behind() {
+        struct Sandboxes(std::path::PathBuf);
+        impl hooks::LifecycleHooks for Sandboxes {}
+        impl hooks::EnrichmentHooks for Sandboxes {}
+        impl hooks::PolicyHooks for Sandboxes {
+            fn in_team(&self, _a: &App) -> bool {
+                true
+            }
+        }
+        impl hooks::ExecutionHooks for Sandboxes {
+            fn run_dir(&self, _a: &App, _run: &str) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+            fn end_run<'a>(&'a self, _a: &'a App, _run: &'a str) -> hooks::BoxFuture<'a, ()> {
+                Box::pin(async { std::fs::remove_dir_all(&self.0).unwrap() })
+            }
+        }
+        impl hooks::VaultHooks for Sandboxes {}
+        impl hooks::TelemetryHooks for Sandboxes {}
+        impl hooks::ServerHooks for Sandboxes {
+            fn lifecycle(&self) -> &dyn hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn hooks::VaultHooks {
+                self
+            }
+            fn telemetry(&self) -> &dyn hooks::TelemetryHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn hooks::ServerHooks> {
+                Arc::new(Self(self.0.clone()))
+            }
+        }
+
+        let (mut a, dir) = fixture_bot_with_notes();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        // A file where the run's calls are kept: its tools cannot start.
+        std::fs::write(run.join("calls"), "").unwrap();
+        a.hooks = Arc::new(Sandboxes(run.clone()));
+        a.db()
+            .execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('t-team','b','hi','running','t-team')",
+                [],
+            )
+            .unwrap();
+        let (mut meta, prepared) = fixture_prepared(dir.path());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (result, ..) =
+            execute_prepared_turn(&a, "t-team", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
+        let error = result.unwrap_err();
+        assert!(error.ends_with("Cannot keep tool calls"), "{error}");
+        assert!(!run.exists());
+        let left = a
+            .db()
+            .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0));
+        assert_eq!(left.unwrap(), 0);
     }
 
     #[test]

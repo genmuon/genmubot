@@ -827,7 +827,16 @@ impl Hub {
         request: &Request,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
-        self.request_scoped(a, request, timeout, None).await
+        self.request_scoped(a, request, timeout, None, RESPONSE_LIMIT)
+            .await
+    }
+    /// For the owner's own widgets, which read more than a Bot is handed: a busy calendar week.
+    pub(crate) async fn request_whole(
+        &self,
+        a: &crate::App,
+        request: &Request,
+    ) -> Result<Value, String> {
+        self.request_scoped(a, request, None, None, MCP_LIMIT).await
     }
 
     /// Only trusted server queries with fixed GraphQL documents may enter here. The named input
@@ -862,6 +871,7 @@ impl Hub {
                 repositories,
                 directory,
             }),
+            RESPONSE_LIMIT,
         )
         .await
     }
@@ -872,16 +882,17 @@ impl Hub {
         request: &Request,
         timeout: Option<Duration>,
         github_query: Option<GitHubQuery<'_>>,
+        limit: usize,
     ) -> Result<Value, String> {
         let c = self.connector(&request.connector)?;
         if c.auth == Auth::Mcp {
             let result = self.call_tool(a, request).await?;
             let status = if result["isError"] == true { 500 } else { 200 };
             let text = result.to_string();
-            return Ok(if text.len() <= RESPONSE_LIMIT {
+            return Ok(if text.len() <= limit {
                 json!({"status": status, "data": result, "truncated": false})
             } else {
-                let cut = text.floor_char_boundary(RESPONSE_LIMIT);
+                let cut = text.floor_char_boundary(limit);
                 json!({"status": status, "data": text[..cut], "truncated": true})
             });
         }
@@ -890,7 +901,7 @@ impl Hub {
             return self.onepassword(a, request).await;
         }
         let reply = self
-            .rest(a, c, request, timeout, github_query, RESPONSE_LIMIT)
+            .rest(a, c, request, timeout, github_query, limit)
             .await?;
         reply.view(request)
     }
@@ -2335,7 +2346,16 @@ pub(super) async fn mcp_stdio_with_timeouts(
         })
         .await
         .map_err(|_| format!("{name}: stdio MCP request timed out"))??;
+        let listed = (method == "tools/list")
+            .then(|| reply["result"]["tools"].as_array().cloned())
+            .flatten();
         redact_env(&mut reply, env_map);
+        // A tool is called by the name its server gave it, so that one stays as it came.
+        for (index, tool) in listed.into_iter().flatten().enumerate() {
+            if tool["name"].is_string() {
+                reply["result"]["tools"][index]["name"] = tool["name"].clone();
+            }
+        }
         drop(stdin);
 
         if let Some(message) = jsonrpc_error_message(&reply) {

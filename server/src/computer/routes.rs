@@ -69,12 +69,10 @@ pub async fn poll(
         let remote = remotes
             .entry(p.id)
             .or_insert_with(|| Remote::new(Some(device)));
-        // Its previous action has returned unless it says it is still running it.
-        if remote
-            .active
-            .as_ref()
-            .is_some_and(|(job, pid)| *pid == p.pid && p.busy.as_ref() != Some(job))
-        {
+        // Its previous action has returned unless it says it is still running it. A restart ends
+        // the action too: a data folder has one backend (`service::lock_data`), and an action
+        // that is no longer `active` is refused at its next check (`control_status`).
+        if remote.active.is_some() && remote.active != p.busy {
             remote.active = None;
         }
         let is_terminal = p.os == "linux" && p.terminal;
@@ -117,20 +115,24 @@ pub async fn poll(
                 // of theirs to stop, and `screen::input` let it in only under the held turn.
                 if live && screen::OWNER.contains(&job["tool"].as_str().unwrap_or_default()) {
                     waiting.get_mut(id).unwrap().claimed = true;
-                    return Ok(Some(held));
+                    return Some(held);
                 }
                 if !held && live {
                     let mut remotes = a.computers.remotes.lock().unwrap();
                     let remote = remotes.get_mut(&computer).unwrap();
                     if remote.active.is_none() {
-                        remote.active = Some((id.into(), p.pid));
+                        remote.active = Some(id.into());
                         waiting.get_mut(id).unwrap().claimed = true;
-                        return Ok(Some(false));
+                        return Some(false);
                     }
-                    return Err(bad("上一个助手还在执行操作"));
                 }
-                waiting.remove(id);
-                Ok(None)
+                // Off the queue already: whoever still waits for it hears so now.
+                if let Some(call) = waiting.remove(id).filter(|_| !held) {
+                    let _ = call
+                        .result
+                        .send(agent::failed("上一个助手还在执行操作".into()));
+                }
+                None
             };
             #[cfg(unix)]
             let held = match a
@@ -138,7 +140,7 @@ pub async fn poll(
                 .execution()
                 .claim_poll(admission, false, || take(&mut waiting))
             {
-                Ok(held) => held?,
+                Ok(held) => held,
                 Err(error) => {
                     // The inbox already yielded this operation. Let its caller know it ended.
                     waiting.remove(id);
@@ -146,7 +148,7 @@ pub async fn poll(
                 }
             };
             #[cfg(not(unix))]
-            let held = take(&mut waiting)?;
+            let held = take(&mut waiting);
             drop(waiting);
             if let Some(held) = held {
                 let mut reply = json!({"held":held});
@@ -185,7 +187,7 @@ pub async fn finish(
         return Err(invalid());
     }
     for remote in a.computers.remotes.lock().unwrap().values_mut() {
-        if remote.device == device && remote.active.as_ref().is_some_and(|(job, _)| job == &f.job) {
+        if remote.device == device && remote.active.as_ref() == Some(&f.job) {
             remote.active = None;
         }
     }
@@ -529,7 +531,7 @@ pub async fn control_status(
     let mut remotes = a.computers.remotes.lock().unwrap();
     let active = remotes.get_mut(&id).is_some_and(|r| {
         r.helper_seen = r.helper_seen.map(|_| Instant::now());
-        r.active.as_ref().is_some_and(|(job, _)| job == &q.job)
+        r.active.as_ref() == Some(&q.job)
     });
     Ok(Json(json!({"held":held,"cancel":held || !live || !active})))
 }
@@ -557,4 +559,95 @@ pub async fn permissions(State(a): State<App>, Path(id): Path<String>) -> ApiRes
         .map_err(unavailable)?;
     content(reply).map_err(unavailable)?;
     listing(&a).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Every caller is the owner's other desktop `pc`.
+    struct Desktop;
+    impl crate::hooks::LifecycleHooks for Desktop {
+        fn decode_peer_device_id(&self, _: &str) -> Option<(String, Vec<u8>)> {
+            Some(("pc".into(), vec![1]))
+        }
+    }
+    impl crate::hooks::EnrichmentHooks for Desktop {}
+    impl crate::hooks::PolicyHooks for Desktop {}
+    impl crate::hooks::ExecutionHooks for Desktop {}
+    impl crate::hooks::VaultHooks for Desktop {}
+    impl crate::hooks::ServerHooks for Desktop {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            self
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            self
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            self
+        }
+        fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+            Arc::new(Desktop)
+        }
+    }
+
+    fn desktop() -> App {
+        let (mut a, _folder) = crate::tests::with_bot();
+        a.hooks = Arc::new(Desktop);
+        let mut remote = Remote::new(Some(vec![1]));
+        remote.helper_seen = Some(Instant::now());
+        a.computers
+            .remotes
+            .lock()
+            .unwrap()
+            .insert("pc".into(), remote);
+        a
+    }
+
+    async fn polled(a: &App, pid: u32, busy: Option<&str>) -> Value {
+        let said = json!({"id":"pc","name":"PC","os":"windows","pid":pid,"held":false,"screen":true,"busy":busy});
+        let peer = Some(axum::Extension(crate::hooks::Peer("key".into())));
+        let said = Json(serde_json::from_value(said).unwrap());
+        poll(State(a.clone()), peer, None, said).await.unwrap().0
+    }
+
+    fn call(a: &App, tool: &'static str) -> tokio::task::JoinHandle<Result<Value, String>> {
+        let a = a.clone();
+        tokio::spawn(async move { a.computers.run("pc", tool, json!({})).await })
+    }
+
+    #[tokio::test]
+    async fn a_desktop_restarted_during_an_action_takes_the_next_one() {
+        let a = desktop();
+        let _lost = call(&a, "click");
+        let first = polled(&a, 1, None).await["job"]["id"].clone();
+        let _next = call(&a, "scroll");
+        assert_eq!(polled(&a, 2, None).await["job"]["tool"], "scroll");
+        // Were the old process still at it, its next check would end its action.
+        let job = first.as_str().unwrap().to_owned();
+        let query = Query(ControlQuery { job });
+        let said = control_status(State(a), Path("pc".into()), query).await;
+        assert_eq!(said.unwrap()["cancel"], true);
+    }
+
+    #[tokio::test]
+    async fn a_call_sent_while_the_last_action_stops_is_answered_at_once() {
+        let a = desktop();
+        let _first = call(&a, "click");
+        let first = polled(&a, 1, None).await["job"]["id"].clone();
+        let next = call(&a, "scroll");
+        let answered = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                reply = next => reply.unwrap(),
+                _ = polled(&a, 1, first.as_str()) => panic!("the poll goes on"),
+            }
+        });
+        assert_eq!(answered.await.unwrap().unwrap()["isError"], true);
+    }
 }

@@ -1257,7 +1257,13 @@ pub(super) fn antigravity_mcp_config(
                     .pointer("/args/2")
                     .and_then(Value::as_str)
                     .map(Path::new)
-                    .filter(|old| old.parent() == lease.parent())
+                    .filter(|old| {
+                        old.parent() == lease.parent()
+                            // Each team run has its own `runs/<run>/in/lease.json`.
+                            || (sandboxed
+                                && old.file_name() == lease.file_name()
+                                && old.ancestors().nth(3) == lease.ancestors().nth(3))
+                    })
                     .ok_or_else(foreign)?;
                 let old_command = entry["command"]
                     .as_str()

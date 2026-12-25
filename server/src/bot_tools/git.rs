@@ -119,6 +119,8 @@ fn git(settings: &[(&str, &str)]) -> Command {
     let mut all: Vec<(&str, &str)> = vec![
         ("core.hooksPath", "/dev/null"),
         ("core.fsmonitor", "false"),
+        // The owner reads the changed files' names on the push card.
+        ("core.quotePath", "false"),
         // A team member's folder belongs to their sandbox's user, not the service's.
         ("safe.directory", "*"),
         ("protocol.allow", "never"),
@@ -1526,6 +1528,24 @@ mod tests {
             .unwrap(),
             "from Mac"
         );
+    }
+
+    #[tokio::test]
+    async fn a_push_names_changed_files_in_their_own_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        create_dir(&repo).unwrap();
+        repository_git(&repo, &["init", "--initial-branch=main", "--template="]).await;
+        repository_git(&repo, &["commit", "--allow-empty", "-m", "seed"]).await;
+        let base = repository_git(&repo, &["rev-parse", "HEAD"]).await;
+        write(repo.join("文档.md"), "一\n二\n").unwrap();
+        repository_git(&repo, &["add", "."]).await;
+        repository_git(&repo, &["commit", "-m", "docs"]).await;
+        let snapshot = Snapshot::take(&root, &repo, "main", SnapshotBudget::LOCAL)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.changes(&base).await.unwrap().0, ["文档.md +2 -0"]);
     }
 
     #[test]

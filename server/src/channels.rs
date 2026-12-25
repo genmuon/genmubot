@@ -1226,7 +1226,12 @@ fn retry_delay(wait: Duration, retry_after: Option<Duration>) -> Duration {
     retry_after.map_or(wait, |after| after.min(RETRY_MAX).max(wait))
 }
 
-/// One part of a long reply. A part the chat is too busy to take goes again by itself: failing
+/// Busy, broken down or out of reach: the same request may well go through later.
+fn passing(status: u16) -> bool {
+    matches!(status, 0 | 429 | 500..)
+}
+
+/// One part of a long reply. A part the chat cannot take just now goes again by itself: failing
 /// would send the whole reply over, the parts already there included.
 pub async fn insist<T, F>(send: impl Fn() -> F) -> Result<T, u16>
 where
@@ -1237,7 +1242,7 @@ where
     loop {
         match send().await {
             Ok(sent) => return Ok(sent),
-            Err(err) if err.status == 429 && retries < 4 => {
+            Err(err) if passing(err.status) && retries < 4 => {
                 let delay = retry_delay(wait, err.retry_after);
                 #[cfg(test)]
                 let delay = delay.min(RETRY_TEST_CAP);
@@ -2126,20 +2131,27 @@ async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
                 crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
             client.approval(chat, &text, &action_id, lang).await
         }
-        Out::File { bot, id, name } => match attachments::bytes(a, &bot, &id).await {
-            Ok(bytes) => client.file(chat, &name, bytes).await,
-            Err(_) => {
-                let lang =
-                    crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
-                client
-                    .text(chat, channel_text(lang, ChannelPhrase::FileUnavailable))
-                    .await
+        Out::File { bot, id, name } => {
+            let sent = match attachments::bytes(a, &bot, &id).await {
+                Ok(bytes) => client.file(chat, &name, bytes).await,
+                Err(_) => Err(404),
+            };
+            match sent {
+                // Too large for this chat, say: the owner hears that a file is missing.
+                Err(status) if status != 401 && !passing(status) => {
+                    let lang = crate::settings::language(&a.db.lock().unwrap())
+                        .map_or("zh", |(code, _)| code);
+                    client
+                        .text(chat, channel_text(lang, ChannelPhrase::FileUnavailable))
+                        .await
+                }
+                sent => sent,
             }
-        },
+        }
     };
     match sent {
         Err(401) => Delivery::Broken,
-        Err(0 | 429 | 500..) => Delivery::Retry,
+        Err(status) if passing(status) => Delivery::Retry,
         Ok(()) | Err(_) => Delivery::Done,
     }
 }

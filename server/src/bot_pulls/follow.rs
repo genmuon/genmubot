@@ -330,7 +330,30 @@ fn author_details(
     Ok((Some(name.unwrap_or_else(|| user.to_owned())), false))
 }
 
-fn candidate_pulls(c: &Connection, bot: &str) -> rusqlite::Result<Vec<(String, u64, PullOrigin)>> {
+type Marks = BTreeMap<String, Value>;
+
+fn mark_key(repo: &str, number: u64) -> String {
+    format!("{}#{number}", repo.to_ascii_lowercase())
+}
+
+/// Those `look` found closed or not the Bot's, noted with a null mark, only fill the places left
+/// over: still asked for, as a closed pull may be reopened.
+fn open_first(marks: &Marks, pulls: &mut Vec<(String, u64, PullOrigin)>) {
+    pulls.sort_by_key(|(repo, number, _)| finished(marks, repo, *number));
+    pulls.truncate(LIMIT);
+}
+
+fn finished(marks: &Marks, repo: &str, number: u64) -> bool {
+    marks
+        .get(&mark_key(repo, number))
+        .is_some_and(Value::is_null)
+}
+
+fn candidate_pulls(
+    c: &Connection,
+    bot: &str,
+    marks: &Marks,
+) -> rusqlite::Result<Vec<(String, u64, PullOrigin)>> {
     let mut pulls: Vec<(String, u64, PullOrigin)> = Vec::new();
     let has_pull = |pulls: &[(String, u64, PullOrigin)], repo: &str, number: u64| {
         pulls
@@ -355,25 +378,33 @@ fn candidate_pulls(c: &Connection, bot: &str) -> rusqlite::Result<Vec<(String, u
             })?
             .collect::<Result<_, _>>()?;
         for (repo, number, thread_id, author) in rows {
-            if number == 0 || has_pull(&pulls, &repo, number) {
+            if number == 0 || !allows(c, bot, &repo) {
                 continue;
             }
-            let (author_name, team_admin) = author_details(c, bot, &thread_id, author.as_deref())?;
             pulls.push((
                 repo,
                 number,
                 PullOrigin {
                     thread_id,
                     author,
-                    author_name,
-                    team_admin,
+                    author_name: None,
+                    team_admin: false,
                 },
             ));
-            if pulls.len() >= LIMIT {
-                return Ok(pulls);
-            }
+        }
+        open_first(marks, &mut pulls);
+        for (_, _, origin) in &mut pulls {
+            (origin.author_name, origin.team_admin) =
+                author_details(c, bot, &origin.thread_id, origin.author.as_deref())?;
+        }
+        if pulls.len() >= LIMIT {
+            return Ok(pulls);
         }
     }
+    let mut open = pulls
+        .iter()
+        .filter(|(repo, number, _)| !finished(marks, repo, *number))
+        .count();
     let mut stmt = c.prepare(
         "SELECT e.data,
                 COALESCE(tt.thread_id, ''),
@@ -389,7 +420,7 @@ fn candidate_pulls(c: &Connection, bot: &str) -> rusqlite::Result<Vec<(String, u
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY e.id DESC",
     )?;
-    for row in stmt.query_map([bot], |r| {
+    'events: for row in stmt.query_map([bot], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -400,7 +431,7 @@ fn candidate_pulls(c: &Connection, bot: &str) -> rusqlite::Result<Vec<(String, u
     })? {
         let (data, thread_id, author, author_name, team_admin) = row?;
         for (repo, number) in links(&data).into_iter().rev() {
-            if has_pull(&pulls, &repo, number) {
+            if has_pull(&pulls, &repo, number) || !allows(c, bot, &repo) {
                 continue;
             }
             let origin = PullOrigin {
@@ -409,12 +440,14 @@ fn candidate_pulls(c: &Connection, bot: &str) -> rusqlite::Result<Vec<(String, u
                 author_name: author_name.clone().or_else(|| author.clone()),
                 team_admin,
             };
+            open += usize::from(!finished(marks, &repo, number));
             pulls.push((repo, number, origin));
-            if pulls.len() >= LIMIT {
-                return Ok(pulls);
+            if open >= LIMIT {
+                break 'events;
             }
         }
     }
+    open_first(marks, &mut pulls);
     Ok(pulls)
 }
 
@@ -502,15 +535,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     let (candidates, marks) = {
         let c = a.db.lock().unwrap();
-        let mut candidates = candidate_pulls(&c, bot).map_err(|e| e.to_string())?;
-        candidates.retain(|(repo, _, _)| allows(&c, bot, repo));
-        let mut eligible = Vec::with_capacity(candidates.len());
-        for (repo, number, origin) in candidates {
-            if thread_open_and_idle(&c, bot, &origin.thread_id).map_err(|e| e.to_string())? {
-                eligible.push((repo, number, origin));
-            }
-        }
-        let marks: BTreeMap<String, Value> = c
+        let marks: Marks = c
             .prepare("SELECT pull,mark FROM bot_pull_marks WHERE bot_id=?1")
             .and_then(|mut q| {
                 q.query_map([bot], |r| {
@@ -522,6 +547,13 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
             .into_iter()
             .filter_map(|(pull, mark)| Some((pull, serde_json::from_str(&mark).ok()?)))
             .collect();
+        let candidates = candidate_pulls(&c, bot, &marks).map_err(|e| e.to_string())?;
+        let mut eligible = Vec::with_capacity(candidates.len());
+        for (repo, number, origin) in candidates {
+            if thread_open_and_idle(&c, bot, &origin.thread_id).map_err(|e| e.to_string())? {
+                eligible.push((repo, number, origin));
+            }
+        }
         (eligible, marks)
     };
     let candidates: Vec<_> = candidates
@@ -566,7 +598,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
     let mut gone = Vec::new();
     for (i, (repo, number, origin, live_admin)) in candidates.iter().enumerate() {
         let pull = &data[format!("p{i}")]["pullRequest"];
-        let key = format!("{}#{number}", repo.to_ascii_lowercase());
+        let key = mark_key(repo, *number);
         match pull["state"].as_str() {
             Some("OPEN") if ours(pull, me) => {}
             Some(_) => {
@@ -576,7 +608,8 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
             // Not readable now: try again next time.
             None => continue,
         }
-        let (lines, mark) = news(marks.get(&key), pull, me);
+        // A reopened pull starts over, like one seen for the first time.
+        let (lines, mark) = news(marks.get(&key).filter(|mark| !mark.is_null()), pull, me);
         if !lines.is_empty() {
             let title = pull["title"].as_str().unwrap_or("");
             let url = format!("https://github.com/{repo}/pull/{number}");
@@ -609,7 +642,8 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
         }
         for key in gone {
             tx.execute(
-                "DELETE FROM bot_pull_marks WHERE bot_id=?1 AND pull=?2",
+                "INSERT INTO bot_pull_marks VALUES(?1,?2,'null')
+                 ON CONFLICT(bot_id,pull) DO UPDATE SET mark=excluded.mark",
                 params![bot, key],
             )
             .map_err(|e| e.to_string())?;

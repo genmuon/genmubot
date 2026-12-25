@@ -5016,7 +5016,7 @@ impl World {
                     c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&halted])
                         .unwrap();
                     let (prompt, stopped) =
-                        messages::steer_as(a, &c, "b", &self.tab, &format!("ask {word}"), None)
+                        messages::steer_as(&c, "b", &self.tab, &format!("ask {word}"), None)
                             .unwrap();
                     assert_eq!(stopped.as_ref(), Some(&halted));
                     let task = insert_from(
@@ -6245,8 +6245,8 @@ async fn a_tab_is_another_conversation_with_the_same_bot() {
         // A message in one tab doesn't cut short what another is doing.
         c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&main])
             .unwrap();
-        assert_eq!(steer_as(&a, &c, "b", "tab-1", "hi", None).unwrap().0, "hi");
-        assert_ne!(steer_as(&a, &c, "b", "", "hi", None).unwrap().0, "hi");
+        assert_eq!(steer_as(&c, "b", "tab-1", "hi", None).unwrap().0, "hi");
+        assert_ne!(steer_as(&c, "b", "", "hi", None).unwrap().0, "hi");
         // Nor does it answer, or replace, a question another tab is waiting on.
         let waiting = crate::approvals::ask(
             &a,
@@ -6957,6 +6957,157 @@ async fn widget_mentions_keep_only_validated_ids_in_bot_and_room_prompts() {
 }
 
 #[tokio::test]
+async fn a_follow_up_that_was_handed_off_is_sent_again_without_its_deleted_widget() {
+    let (a, _dir) = fixture();
+    let _busy = hold_busy(&a);
+    let widget = {
+        let c = a.db();
+        islands::save(
+            &a,
+            &c,
+            "b",
+            None,
+            "Removed",
+            "widget({ view: () => empty('widget') })",
+        )
+        .unwrap()
+    };
+    let make = |key: &str, content: &str| {
+        let mut m = request(key);
+        m.content = content.into();
+        m.mentions = Some(
+            serde_json::from_value(json!({"widgets":[{"id":widget["id"],"name":"Removed"}]}))
+                .unwrap(),
+        );
+        m
+    };
+    let post = |m| send(State(a.clone()), Path("b".into()), Json(m));
+    let mut original = make("original", "Original text");
+    original.expected_task = Some("busy".into());
+    let sent = post(original).await.unwrap();
+    let old = sent["task"]["id"].as_str().unwrap();
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bot_messages SET payload=json_patch(payload,?2) WHERE task_id=?1",
+            params![
+                old,
+                json!({"handed_off":["t0"],"halted":["t1"],"workbench_guest":false}).to_string()
+            ],
+        )
+        .unwrap();
+        c.execute("UPDATE tasks SET status='failed' WHERE id=?1", [old])
+            .unwrap();
+        c.execute(
+            "DELETE FROM islands WHERE id=?1",
+            [widget["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    for mut changed in [
+        make("content", "Different text"),
+        make("mode", "Original text"),
+    ] {
+        if changed.request_id == "mode" {
+            changed.mode = Some("plan".into());
+        }
+        changed.retry_of = Some(old.into());
+        assert!(post(changed).await.is_err());
+    }
+    let mut retry = make("retry", "Original text");
+    retry.retry_of = Some(old.into());
+    let again = post(retry).await.unwrap();
+    assert_ne!(again["task"]["id"], old);
+}
+
+#[tokio::test]
+async fn a_refused_send_leaves_the_running_turn_alone() {
+    let (a, _dir) = fixture();
+    let stop = hold_busy(&a).subscribe();
+    let post = |key: &str, answer_of: Option<&str>| {
+        let mut m = request(key);
+        m.display_content = Some("Shown".into());
+        m.answer_of = answer_of.map(str::to_owned);
+        send(State(a.clone()), Path("b".into()), Json(m))
+    };
+    let error = post("regenerate", Some("gone")).await.unwrap_err();
+    assert_eq!(error.0, StatusCode::CONFLICT);
+    assert!(!*stop.borrow(), "the refused send stopped the turn");
+    let _ = post("steer", None).await.unwrap();
+    assert!(*stop.borrow());
+}
+
+/// Another member's request deletes a turn while the team list is being read.
+struct DeletesWhileListed(std::path::PathBuf);
+impl crate::hooks::PolicyHooks for DeletesWhileListed {
+    fn shared(&self, _: &App) -> bool {
+        true
+    }
+    fn central_unread_cursors(
+        &self,
+        c: &Connection,
+        bot: &str,
+        _: &str,
+        _: &str,
+        _: &[&str],
+        _: Option<i64>,
+    ) -> rusqlite::Result<[i64; 3]> {
+        let cursor = c.query_row(
+            "SELECT MAX(id) FROM bot_chat_entries WHERE bot_id=?1 AND event_id IS NOT NULL",
+            [bot],
+            |r| r.get(0),
+        )?;
+        Connection::open(&self.0)?.execute("DELETE FROM bot_chat_entries WHERE id=?1", [cursor])?;
+        Ok([cursor, 0, cursor])
+    }
+}
+impl crate::hooks::ServerHooks for DeletesWhileListed {
+    fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+        self
+    }
+    fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+        &crate::hooks::NoopServerHooks
+    }
+    fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+        Arc::new(Self(self.0.clone()))
+    }
+}
+
+#[test]
+fn a_turn_deleted_while_the_team_list_is_read_does_not_fail_the_list() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("list.sqlite3");
+    let c = Connection::open(&path).unwrap();
+    c.pragma_update(None, "journal_mode", "WAL").unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Team Bot','codex','')",
+        [],
+    )
+    .unwrap();
+    let mut a = app(c);
+    a.hooks = Arc::new(DeletesWhileListed(path));
+    {
+        let c = a.db();
+        let task = insert_from(&a, &c, "b", "one", "Hi", "Hi", "{}", "user").unwrap();
+        event(&c, &task, "completed", json!({})).unwrap();
+    }
+    let Json(list) = list_for_sync(&a, Some("member".into()), Some(false)).unwrap();
+    let unread = &list["bots"][0]["reader_unread"];
+    assert!(unread["main"].as_i64().unwrap() > 0);
+    assert!(unread["notices"][unread["main"].to_string()].is_object());
+}
+
+#[tokio::test]
 async fn widget_mentions_retry_recovers_only_a_message_whose_turn_has_ended() {
     let (a, _dir) = fixture();
     let _busy = hold_busy(&a);
@@ -7410,7 +7561,7 @@ fn a_background_run_works_beside_its_conversation_and_reports_back_to_it() {
     assert_eq!(next(), None, "the asking turn still holds the chat");
 
     // A message in the conversation takes over its turn, not the background run.
-    let (_, halted) = steer_as(&a, &c, "b", "tab-1", "顺便看看 CPU", None).unwrap();
+    let (_, halted) = steer_as(&c, "b", "tab-1", "顺便看看 CPU", None).unwrap();
     assert_eq!(halted.as_deref(), Some(turn.as_str()));
     let status = |task: &str| -> String {
         c.query_row("SELECT status FROM tasks WHERE id=?1", [task], |r| r.get(0))
@@ -7436,10 +7587,7 @@ fn a_background_run_works_beside_its_conversation_and_reports_back_to_it() {
     // With only the background run going, nothing in the conversation is taken over.
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&chat])
         .unwrap();
-    assert_eq!(
-        steer_as(&a, &c, "b", "tab-1", "还在吗", None).unwrap().1,
-        None
-    );
+    assert_eq!(steer_as(&c, "b", "tab-1", "还在吗", None).unwrap().1, None);
 
     // Its last reply comes back to the conversation as a new turn the Bot answers there.
     reply(&c, &job, "找到 3 处报错");

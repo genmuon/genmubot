@@ -869,7 +869,9 @@ async fn fetch_checked(
     let mut req = client(uses_secret, allow_http).request(method, url);
     for (key, value) in hdrs.into_iter().flatten() {
         let mut val = value.as_str().unwrap_or("").to_owned();
-        while let Some(start) = val.find("{secret:") {
+        // Never inside what was filled in: a secret may itself read like a placeholder.
+        let mut from = 0;
+        while let Some(start) = val[from..].find("{secret:").map(|at| from + at) {
             let end = val[start..]
                 .find('}')
                 .map(|e| start + e)
@@ -882,6 +884,7 @@ async fn fetch_checked(
                 .get(name)
                 .ok_or_else(|| forbidden(format!("needs_secret:{name}")))?;
             val.replace_range(start..=end, secret);
+            from = start + secret.len();
         }
         req = req.header(key, val);
     }
@@ -1300,11 +1303,17 @@ pub fn spawn_scheduler(a: App) {
                     .filter(|(id, s)| s.may_run() && last.get(id).is_none_or(|t| t.elapsed().as_secs() >= s.manifest["schedule"]["every"].as_u64().unwrap_or(0).max(300)))
                     .collect()
             };
-            for (id, s) in due {
+            for (id, _) in due {
                 if !a.accepting_work() {
                     break;
                 }
-                run_due(&a, &mut last, id, s).await;
+                // The ones before it took their time: run it on what it holds now.
+                let Ok(s) = stored(&a.read_db(), &id) else {
+                    continue;
+                };
+                if s.may_run() {
+                    run_due(&a, &mut last, id, s).await;
+                }
             }
         }
     });
@@ -1348,8 +1357,18 @@ async fn run_schedule(a: &App, id: &str, s: Stored) -> Result<ScheduleOutcome, S
             if !bot_config::widgets_enabled(&c, &s.bot) {
                 return Ok(ScheduleOutcome::Deferred);
             }
+            // The owner or the Bot changed the widget meanwhile: that stays, and it runs again.
+            let Ok(now) = stored(&c, id) else {
+                return Ok(ScheduleOutcome::Deferred);
+            };
+            if now.version != s.version {
+                return Ok(ScheduleOutcome::Deferred);
+            }
             let effects = effects?;
             if let Some(kept) = effects.get("keep") {
+                if now.dv() != s.dv() {
+                    return Ok(ScheduleOutcome::Deferred);
+                }
                 update_kept(a, &c, id, None, &kept.to_string()).map_err(|e| e.to_string())?;
             }
             a.reminders

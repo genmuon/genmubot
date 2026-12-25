@@ -829,7 +829,7 @@ pub async fn files_route(
         serde_json::from_value(body.clone()).map_err(|_| bad("输入无效"))?;
     target_with(&a, &id, peer.as_ref().map(|peer| &peer.0), true)?;
     if id == LOCAL {
-        let out = files::handle_json(body).await.map_err(bad)?;
+        let out = files::handle_json(&a, body).await.map_err(bad)?;
         return Ok(Json(out));
     }
     let reply = helper(&a, &id, "files", body).await?;

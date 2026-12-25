@@ -160,14 +160,12 @@ fn detect_platform_browser() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let home_dir = PathBuf::from(home);
-        for candidate in MAC_CANDIDATES {
-            let rel = candidate.trim_start_matches('/');
-            let path = home_dir.join(rel);
-            if path.is_file() {
-                return Some(path);
-            }
+    // The account's own home: a desktop backend's HOME is the app's isolated profile.
+    let profile = crate::service::Profile::from_env();
+    for candidate in MAC_CANDIDATES {
+        let path = profile.cli_home().join(candidate.trim_start_matches('/'));
+        if path.is_file() {
+            return Some(path);
         }
     }
     find_in_path(&[
@@ -391,6 +389,82 @@ struct SharedBrowserHost {
     client: Arc<CdpClient>,
     child: Option<Child>,
     proxy: Option<proxy::EgressProxy>,
+    _profile: Option<HostProfile>,
+}
+
+impl SharedBrowserHost {
+    async fn stop(mut self) {
+        self.client.close();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+        if let Some(mut proxy) = self.proxy.take() {
+            proxy.shutdown();
+        }
+    }
+}
+
+/// One launch's own browser folder. A browser that outlived its server keeps its folder, and a
+/// second one started there would only hand over to it and its dead proxy.
+struct HostProfile {
+    // Held while the browser is in use, and let go however the server ends. Released before
+    // `dir` is removed.
+    _lock: std::fs::File,
+    dir: tempfile::TempDir,
+}
+
+impl HostProfile {
+    fn new(profiles: &Path) -> std::io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix(SHARED_HOST_PROFILE)
+            .tempdir_in(profiles)?;
+        Ok(Self {
+            _lock: Self::lock(dir.path())?,
+            dir,
+        })
+    }
+
+    fn lock(dir: &Path) -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("in-use.lock"))?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
+    /// Closes the browsers of servers that ended without closing them, and removes their folders.
+    /// The address in a folder holds an ID only that folder's browser answers to.
+    async fn sweep(profiles: &Path) {
+        let Ok(entries) = std::fs::read_dir(profiles) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(SHARED_HOST_PROFILE) {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(lock) = Self::lock(&dir) else {
+                continue;
+            };
+            if let Some(url) = read_devtools_active_port(&dir) {
+                match CdpClient::connect_with_timeout(&url, Duration::from_secs(3)).await {
+                    Ok(client) => {
+                        let _ = client
+                            .send("Browser.close", serde_json::json!({}), None)
+                            .await;
+                    }
+                    // Still there but stuck: keep its address for the next launch.
+                    Err(CdpError::Timeout(_)) => continue,
+                    Err(_) => {}
+                }
+            }
+            drop(lock);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 struct SurfaceEntry {
@@ -648,14 +722,11 @@ impl VirtualSurfaceInner {
 
     fn bot_profile_dir(&self, bot_id: &str) -> Result<PathBuf, SurfaceError> {
         validate_bot_id(bot_id)?;
-        Ok(self.config.data_dir.join(BROWSER_PROFILES_DIR).join(bot_id))
+        Ok(self.profiles_dir().join(bot_id))
     }
 
-    fn shared_host_dir(&self) -> PathBuf {
-        self.config
-            .data_dir
-            .join(BROWSER_PROFILES_DIR)
-            .join(SHARED_HOST_PROFILE)
+    fn profiles_dir(&self) -> PathBuf {
+        self.config.data_dir.join(BROWSER_PROFILES_DIR)
     }
 
     async fn ensure_host_client(self: &Arc<Self>) -> Result<(Arc<CdpClient>, u64), SurfaceError> {
@@ -688,15 +759,8 @@ impl VirtualSurfaceInner {
 
         // Reap any replaced dead SharedBrowserHost child process and shut down its egress proxy.
         let old_host = self.host.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut old_host) = old_host {
-            old_host.client.close();
-            if let Some(mut child) = old_host.child.take() {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-            }
-            if let Some(mut proxy) = old_host.proxy.take() {
-                proxy.shutdown();
-            }
+        if let Some(old_host) = old_host {
+            old_host.stop().await;
         }
 
         let new_host = match &self.config.backend {
@@ -708,6 +772,7 @@ impl VirtualSurfaceInner {
                     client,
                     child: None,
                     proxy: None,
+                    _profile: None,
                 }
             }
             BrowserBackend::System { browser_path } => {
@@ -715,11 +780,9 @@ impl VirtualSurfaceInner {
                     .clone()
                     .or_else(detect_system_browser)
                     .ok_or(SurfaceError::BrowserNotFound)?;
-                let user_data_dir = self.shared_host_dir();
-                ensure_private_dir(&user_data_dir)?;
                 launch_shared_browser(
                     &binary,
-                    &user_data_dir,
+                    &self.profiles_dir(),
                     self.config.viewport,
                     new_generation,
                 )
@@ -942,15 +1005,8 @@ impl VirtualSurfaceInner {
         }
 
         let host = self.host.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut host) = host {
-            host.client.close();
-            if let Some(mut child) = host.child.take() {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-            }
-            if let Some(mut proxy) = host.proxy.take() {
-                proxy.shutdown();
-            }
+        if let Some(host) = host {
+            host.stop().await;
         }
     }
 
@@ -1115,7 +1171,6 @@ impl VirtualSurfaceManager {
             .len()
     }
 
-    #[cfg(test)]
     pub fn bot_profile_dir(&self, bot_id: &str) -> Result<PathBuf, SurfaceError> {
         self.inner.bot_profile_dir(bot_id)
     }
@@ -1253,7 +1308,6 @@ impl VirtualSurfaceManager {
             .is_some_and(|entry| entry.guard.is_held())
     }
 
-    #[cfg(test)]
     pub async fn close_surface(&self, surface_id: &str) -> Result<(), SurfaceError> {
         let _activity = ActivityGuard::enter(self.inner.clone());
         self.inner
@@ -1332,10 +1386,14 @@ fn spawn_idle_reaper(
 
 async fn launch_shared_browser(
     binary: &Path,
-    user_data_dir: &Path,
+    profiles: &Path,
     viewport: Viewport,
     generation: u64,
 ) -> Result<SharedBrowserHost, SurfaceError> {
+    ensure_private_dir(profiles)?;
+    HostProfile::sweep(profiles).await;
+    let profile = HostProfile::new(profiles)?;
+    let user_data_dir = profile.dir.path();
     let proxy = proxy::EgressProxy::start().await.map_err(|e| {
         SurfaceError::BrowserLaunch(format!("failed to start SSRF egress proxy: {e}"))
     })?;
@@ -1398,6 +1456,7 @@ async fn launch_shared_browser(
         client,
         child: Some(child),
         proxy: Some(proxy),
+        _profile: Some(profile),
     })
 }
 
@@ -1479,7 +1538,7 @@ fn validate_bot_id(bot_id: &str) -> Result<(), SurfaceError> {
         || bot_id.len() > 128
         || bot_id == "."
         || bot_id == ".."
-        || bot_id == SHARED_HOST_PROFILE
+        || bot_id.starts_with(SHARED_HOST_PROFILE)
         || bot_id.contains("..")
         || !bot_id
             .bytes()

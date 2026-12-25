@@ -113,6 +113,77 @@ fn member_opencode_read_preserves_current_wal_tokens_and_deduplicates() {
 }
 
 #[test]
+fn a_members_opencode_replies_are_paid_by_the_company_key() {
+    let (dir, usage) = fixture();
+    let path = dir.path().join("opencode.db");
+    let data = json!({"time":{"created":1_793_458_583_806_i64},"model":{"id":"m"},"tokens":{"input":2,"output":9}});
+    let row = json!(["run", 7, data.to_string()]).to_string();
+    store_worker_opencode(&mut usage.open().unwrap(), &path, 0, row.as_bytes()).unwrap();
+    let report = usage.report(0, 0).unwrap();
+    assert_eq!(report["api"]["tokens"], 11);
+    assert_eq!(report["vendors"][0]["vendor"], providers::OPENCODE_CONSOLE);
+}
+
+#[test]
+fn a_line_too_long_to_read_hides_no_other_call() {
+    let (dir, usage) = fixture();
+    let path = dir.path().join("claude/project/member.jsonl");
+    let long = |n: usize| line(json!({"type":"user","text":"x".repeat(n)}));
+    let edge = assistant("edge", "m", 4);
+    let limit = edge.len() as u64 - 1;
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let file = File::open(&path).unwrap();
+        read_transcript(
+            &mut usage.open().unwrap(),
+            "claude",
+            &path,
+            file,
+            Some(limit),
+        )
+        .unwrap();
+        calls(&usage)
+    };
+    let mut text = assistant("a", "m", 1) + &long(5000) + &edge + &assistant("b", "m", 2);
+    assert_eq!(read(&text), (2, 3));
+    // Met halfway through being written, it still hides only itself.
+    let half = long(5000);
+    text += &half[..3000];
+    assert_eq!(read(&text), (2, 3));
+    text += &half[3000..];
+    text += &assistant("c", "m", 8);
+    assert_eq!(read(&text), (3, 11));
+}
+
+#[tokio::test]
+async fn reading_the_price_list_leaves_the_runtime_free() {
+    let (_dir, usage) = fixture();
+    let usage = Arc::new(usage);
+    usage
+        .open()
+        .unwrap()
+        .execute(
+            "INSERT INTO meta VALUES('prices',?1,'{}')",
+            [crate::time_util::now()],
+        )
+        .unwrap();
+    let (held, wait) = std::sync::mpsc::channel();
+    let (let_go, asked) = std::sync::mpsc::channel::<()>();
+    let owner = usage.clone();
+    let holder = std::thread::spawn(move || {
+        let _pause = owner.try_pause_for_restore().unwrap();
+        held.send(()).unwrap();
+        asked.recv_timeout(Duration::from_secs(5)).is_ok()
+    });
+    wait.recv().unwrap();
+    let (prices, ()) = tokio::join!(usage.update_prices(), async {
+        let _ = let_go.send(());
+    });
+    prices.unwrap();
+    assert!(holder.join().unwrap(), "the database wait held the runtime");
+}
+
+#[test]
 fn a_new_database_opens_from_many_threads_at_once() {
     let (_dir, usage) = fixture();
     let usage = Arc::new(usage);
@@ -1894,6 +1965,10 @@ fn vendor_key_runs_are_paid_wherever_they_ran() {
                             .map(|vendor| vendor["unpriced"].as_u64().unwrap())
                             .sum();
                         assert_eq!(run.api_unpriced, report_unpriced, "{case}");
+                        assert_eq!(
+                            report["per_bot"][0]["cost"], report["totals"]["cost"],
+                            "{case}"
+                        );
                         cases += 1;
                     }
                 }

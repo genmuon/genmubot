@@ -1127,10 +1127,11 @@ impl Hub {
     fn mark_import_timeout(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
         let message = format!("{}: verification timed out", c.name);
-        self.store.update(c.id, |e| {
+        self.store.update_existing(c.id, |e| {
             e.account = None;
             e.verified_at = None;
             e.error = Some(message);
+            Ok(true)
         })?;
         Ok(self.entry(a, c))
     }
@@ -1300,11 +1301,12 @@ impl Hub {
         Ok(self.register(id, name, Some(url)))
     }
     fn clear_anonymous(&self, c: &Connector) -> Result<(), String> {
-        self.store.update(c.id, |e| {
+        self.store.update_existing(c.id, |e| {
             e.fields.remove("open");
             e.account = None;
             e.verified_at = None;
             e.error = None;
+            Ok(true)
         })?;
         self.tools.lock().unwrap().remove(c.id);
         Ok(())
@@ -1447,18 +1449,28 @@ impl Hub {
     pub async fn verify(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
         for member in self.all().into_iter().filter(|m| m.vault == c.vault) {
+            // Tools listed earlier prove nothing about now.
+            self.tools.lock().unwrap().remove(member.id);
             let outcome = self.probe(a, member).await;
-            self.store.update(member.id, |e| match outcome {
-                Ok(account) => {
-                    e.account = Some(account).filter(|a| !a.is_empty());
-                    e.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
-                    e.error = None;
+            self.store.update_entries(member.id, |entries| {
+                // Removed while it was still answering: nothing of it comes back.
+                if member.id.starts_with(ADDED) && !entries.contains_key(member.id) {
+                    return Ok(false);
                 }
-                Err(message) => {
-                    e.account = None;
-                    e.verified_at = None;
-                    e.error = Some(message);
+                let e = entries.entry(member.id.to_owned()).or_default();
+                match outcome {
+                    Ok(account) => {
+                        e.account = Some(account).filter(|a| !a.is_empty());
+                        e.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
+                        e.error = None;
+                    }
+                    Err(message) => {
+                        e.account = None;
+                        e.verified_at = None;
+                        e.error = Some(message);
+                    }
                 }
+                Ok(true)
             })?;
         }
         Ok(self.entry(a, c))

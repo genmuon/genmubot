@@ -125,8 +125,8 @@ pub(super) fn strip_container_file_links(text: &str) -> String {
     out
 }
 
-/// Extract a workspace-relative path from common tool input keys.
-pub(crate) fn step_path(input: &Value) -> Option<&str> {
+/// The path under any engine's tool input key.
+pub(super) fn input_path(input: &Value) -> Option<&str> {
     const KEYS: [&str; 9] = [
         "file_path",
         "filePath",
@@ -140,7 +140,11 @@ pub(crate) fn step_path(input: &Value) -> Option<&str> {
     ];
     KEYS.into_iter()
         .find_map(|key| input[key].as_str().filter(|s| !s.trim().is_empty()))
-        .map(friendly_step_path)
+}
+
+/// Extract a workspace-relative path from common tool input keys.
+pub(crate) fn step_path(input: &Value) -> Option<&str> {
+    input_path(input).map(friendly_step_path)
 }
 
 /// Extract a command string from common tool input keys (`command` string/array or `CommandLine`).

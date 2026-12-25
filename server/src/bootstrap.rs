@@ -388,7 +388,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         // Node keys stay with the machine, separately from a primary backup or migration.
         a.node_providers = Arc::new(credentials::Store::open(data.join("node-providers.json"))?);
     }
-    hooks.lifecycle().recover_primary_move(&a, &data).await;
     hooks.lifecycle().verify_desktop_primary(&mut a).await?;
     let business = hooks.lifecycle().is_business_mode(&a);
     // A hot-updated backend runs from the data directory; the helper stays in the app.
@@ -495,26 +494,14 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             a.shutting_down.clone(),
         );
         a.hooks.execution().spawn_backups(a.clone());
-        // Another machine took this server's place while it was off or before it stopped itself:
-        // its data stays, and what would answer the same channels and routines twice is not run.
-        let replaced = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            a.hooks.lifecycle().is_replaced_headless(&a),
-        )
-        .await
-        .unwrap_or(false);
-        if replaced {
-            eprintln!("这个 GenmuID 的主服务器已经换成别的机器：这台不再运行定时任务、渠道和邮件。要换回这台，重新运行 genmubot login。");
-        } else {
-            bot_workbench::resume_waiting(&a)?;
-            routines::spawn_scheduler(a.clone());
-            mail::spawn_watch(a.clone());
-            bot_pulls::follow::spawn(a.clone());
-            islands::spawn_scheduler(a.clone());
-            channels::spawn_all(&a);
-        }
+        bot_workbench::resume_waiting(&a)?;
+        routines::spawn_scheduler(a.clone());
+        mail::spawn_watch(a.clone());
+        bot_pulls::follow::spawn(a.clone());
+        islands::spawn_scheduler(a.clone());
+        channels::spawn_all(&a);
         node::take_back(&a);
-        a.hooks.lifecycle().start_background_tasks(&a, replaced)?;
+        a.hooks.lifecycle().start_background_tasks(&a, false)?;
     } else {
         drop(preopened_db);
     }

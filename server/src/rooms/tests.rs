@@ -258,7 +258,7 @@ async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_ot
     )
     .unwrap();
     // Writing to the member alone stops only its own chat: the group's round goes on.
-    let (_, halted) = bot_workbench::steer_as(&a, &c, "a", "", "hi", None).unwrap();
+    let (_, halted) = bot_workbench::steer_as(&c, "a", "", "hi", None).unwrap();
     assert_eq!(halted.as_deref(), Some(own.as_str()));
     assert_eq!(task(&c, &group).unwrap()["status"], "running");
     // A new round in the group cuts short only what the member is saying there.

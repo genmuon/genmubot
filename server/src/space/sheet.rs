@@ -255,6 +255,9 @@ pub fn restore_at(
 ) -> ApiResult {
     let earlier = keep::version_bytes(keep, key, id).ok_or_else(not_found)?;
     let before = current(file)?;
+    // What it says now may be on no shelf yet (written by a Bot or another app).
+    keep::record_bytes(keep, key, None, &before, &Default::default(), true)
+        .ok_or_else(|| bad("没能保存"))?;
     replace(file, &earlier).map_err(|_| bad("没能保存"))?;
     keep::record_bytes(
         keep,

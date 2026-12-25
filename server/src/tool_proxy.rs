@@ -351,12 +351,25 @@ pub(crate) fn is_read_only_mcp_tool(name: &str) -> bool {
     )
 }
 
-enum TurnPermit<'a> {
+pub(crate) enum TurnPermit<'a> {
     None,
     #[allow(dead_code)]
     Read(RwLockReadGuard<'a, ()>),
     #[allow(dead_code)]
     Write(RwLockWriteGuard<'a, ()>),
+}
+
+// A permission card waiting on a person holds up none of the run's other calls.
+// Strictly read-only MCP lookups share a read lock and run concurrently; mutating,
+// approval, or question tools acquire the exclusive write lock.
+pub(crate) async fn permit<'a>(busy: &'a RwLock<()>, name: &str) -> TurnPermit<'a> {
+    if name == crate::approvals::permission::TOOL {
+        TurnPermit::None
+    } else if is_read_only_mcp_tool(name) {
+        TurnPermit::Read(busy.read().await)
+    } else {
+        TurnPermit::Write(busy.write().await)
+    }
 }
 
 struct ActiveTurn {
@@ -397,19 +410,6 @@ impl ActiveTurn {
         self.tools
             .as_array()
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
-    }
-
-    // A permission card waiting on a person holds up none of the run's other calls.
-    // Strictly read-only MCP lookups share a read lock and run concurrently; mutating,
-    // approval, or question tools acquire the exclusive write lock.
-    async fn permit(&self, name: &str) -> TurnPermit<'_> {
-        if name == crate::approvals::permission::TOOL {
-            TurnPermit::None
-        } else if is_read_only_mcp_tool(name) {
-            TurnPermit::Read(self.busy.read().await)
-        } else {
-            TurnPermit::Write(self.busy.write().await)
-        }
     }
 
     async fn invoke(
@@ -562,7 +562,7 @@ impl WarmToolLease {
         };
         let shutdown = self.shutdown.subscribe();
         let fut = async move {
-            let _permit = turn.permit(name).await;
+            let _permit = permit(&turn.busy, name).await;
             if !turn.is_active() || *shutdown.borrow() {
                 return Err("Tool capability denied".into());
             }
@@ -717,7 +717,7 @@ async fn call_within(
     if !turn.is_active() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let _permit = turn.permit(&request.name).await;
+    let _permit = permit(&turn.busy, &request.name).await;
     if !state
         .active_turn()
         .is_some_and(|live| Arc::ptr_eq(&live, &turn))

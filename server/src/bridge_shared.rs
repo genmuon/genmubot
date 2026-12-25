@@ -241,12 +241,15 @@ pub(crate) fn resolve_tool_path(
         .canonicalize()
         .map_err(|_| "Workspace directory is unavailable")?;
     if access == Access::Full {
-        let p = Path::new(trimmed);
-        return Ok(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            canon_root.join(p)
-        });
+        // The file tools open without following links or `..`, so resolve the part that exists.
+        let target = canon_root.join(trimmed);
+        for dir in target.ancestors() {
+            if let (Ok(mut real), Ok(missing)) = (dir.canonicalize(), target.strip_prefix(dir)) {
+                real.extend(missing);
+                return Ok(real);
+            }
+        }
+        return Ok(target);
     }
 
     let bytes = trimmed.as_bytes();

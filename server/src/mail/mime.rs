@@ -193,7 +193,10 @@ pub(super) fn page(raw: &[u8]) -> Option<String> {
         &letter[..at],
         &letter[at..]
     );
-    for part in &m.parts {
+    let mut parts: Vec<_> = m.parts.iter().collect();
+    // Longest id first: `cid:img1` is also the start of `cid:img10`.
+    parts.sort_by_key(|part| std::cmp::Reverse(part.content_id().map_or(0, str::len)));
+    for part in parts {
         let (Some(id), Some(kind)) = (part.content_id(), part.content_type()) else {
             continue;
         };

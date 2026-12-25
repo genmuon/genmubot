@@ -785,6 +785,8 @@ pub async fn bot_route(State(a): State<App>, Path(island): Path<String>) -> ApiR
     store
         .update(&key(&island), |e| {
             e.fields.insert("bot".into(), id.clone());
+            // Its first look marks where the inbox stands, not where an earlier assistant stopped.
+            e.fields.remove("watched");
             // Made for this mailbox, so it may use it whatever the owner picked before.
             if let Some(list) = e.fields.get_mut("bots") {
                 list.push_str(&format!(",{id}"));

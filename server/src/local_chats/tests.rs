@@ -286,6 +286,25 @@ fn oversized_lines_are_skipped_without_losing_the_rest() {
     assert_eq!(seen, vec!["first", "last"]);
 }
 #[test]
+fn every_transcript_a_list_read_is_known_to_the_next() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    for n in 0..300 {
+        let line = json!({"type":"user","cwd":"/work","message":{"content":format!("chat {n}")}});
+        fs::write(dir.join(format!("s{n}.jsonl")), line.to_string()).unwrap();
+    }
+    let dir = dir.canonicalize().unwrap();
+    let list = || list_claude(&d.path().join("claude"), d.path()).len();
+    let known = || {
+        let known = sources::HEADS.lock().unwrap();
+        known.keys().filter(|path| path.starts_with(&dir)).count()
+    };
+    assert_eq!((list(), known()), (300, 300));
+    fs::remove_file(dir.join("s0.jsonl")).unwrap();
+    assert_eq!((list(), known()), (299, 299));
+}
+#[test]
 fn very_long_sessions_are_listed_from_their_two_ends() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("claude/projects/p");
