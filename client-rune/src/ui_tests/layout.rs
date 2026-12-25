@@ -519,14 +519,14 @@ fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),
         r#"widget({ view: () => card({ title: "格" },
-  grid({ min: 100 }, ...[1, 2, 3].map((n) => stat({ label: `第${n}`, value: n }))),
+  grid({ min: 100 }, ...[1, 2, 3].map((n) => stack(text(`第${n}`)))),
   columns(draw({ width: 100, height: 100, shapes: [] }), pairs([["餐饮", "$32,100.00", "accent"]]))) })"#,
     );
     let all = rt.elements();
     let (first, second, third) = (
-        el_key_rect(&all, "widget-stat-r.0.0"),
-        el_key_rect(&all, "widget-stat-r.0.1"),
-        el_key_rect(&all, "widget-stat-r.0.2"),
+        el_key_rect(&all, "widget-stack-r.0.0"),
+        el_key_rect(&all, "widget-stack-r.0.1"),
+        el_key_rect(&all, "widget-stack-r.0.2"),
     );
     // Two to a row here: the third sits alone under the first, no wider than it.
     assert_eq!((first[1], third[0]), (second[1], first[0]));
@@ -543,17 +543,65 @@ fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
 }
 
 #[test]
+fn a_widget_card_is_named_on_top_and_its_figures_and_rows_line_up() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ source: "未来五天" },
+  grid({ min: 56 }, ...["19°", "21°", "16°", "15°", "18°"].map((t, n) => stat({ label: `第${n}`, value: t }))),
+  grid({ min: 56 }, stat({ label: "收入", value: "$132,1" }), stat({ label: "支出", value: "$84,21" }), stat({ label: "结余", value: "$47,89" }), stat({ label: "预算", value: "$120,0" })),
+  rows(row({ title: "英伟达", meta: "NVDA", value: "142.62" }, text("+2.31%")),
+    row({ title: "丰田", meta: "7203", value: "2,714.00" }, text("+1.1%"))),
+  slider({ value: 40, change: () => {} })) })"#,
+    );
+    let all = rt.elements();
+    let card = el_key_rect(&all, "widget-card-r");
+    let right = card[0] + card[2] - 12.0;
+    let day = |n: usize| el_key_rect(&all, &format!("widget-stat-r.0.{n}"));
+    // What the card is about stands over it, not at its foot.
+    assert!(el_text_rect(&all, "未来五天")[1] < day(0)[1]);
+    // Five short figures are one even line, each in one piece.
+    for n in 1..5 {
+        assert_eq!((day(n)[1], day(n)[3]), (day(0)[1], day(0)[3]));
+    }
+    // Four longer ones are two lines of two: no line of three with one left over.
+    let sum = |n: usize| el_key_rect(&all, &format!("widget-stat-r.1.{n}"));
+    assert_eq!((sum(1)[1], sum(2)[0]), (sum(0)[1], sum(0)[0]));
+    assert_eq!((sum(3)[1], sum(3)[0]), (sum(2)[1], sum(1)[0]));
+    assert!(sum(2)[1] > sum(0)[1]);
+    // One column for the codes and one for the prices, whatever each row holds.
+    let end = |words: &str| {
+        let at = el_text_rect(&all, words);
+        at[0] + at[2]
+    };
+    for (a, b) in [
+        ("NVDA", "7203"),
+        ("142.62", "2,714.00"),
+        ("+2.31%", "+1.1%"),
+    ] {
+        assert!(
+            (end(a) - end(b)).abs() < 1.0,
+            "{a} {} {b} {}",
+            end(a),
+            end(b)
+        );
+    }
+    // Nothing runs over the card's side.
+    let track = el_key_rect(&all, "widget-slider-r.3");
+    assert!(track[0] + track[2] <= right + 0.5, "{track:?} {card:?}");
+}
+
+#[test]
 fn a_grid_beside_another_part_counts_its_own_half_of_the_pane() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),
         r#"widget({ view: () => card({ title: "格" },
-  columns(grid({ min: 100 }, stat({ label: "甲", value: 1 }), stat({ label: "乙", value: 2 })),
+  columns(grid({ min: 100 }, stack(text("甲")), stack(text("乙"))),
     text("旁边"))) })"#,
     );
     let all = rt.elements();
     let (first, second) = (
-        el_key_rect(&all, "widget-stat-r.0.0.0"),
-        el_key_rect(&all, "widget-stat-r.0.0.1"),
+        el_key_rect(&all, "widget-stack-r.0.0.0"),
+        el_key_rect(&all, "widget-stack-r.0.0.1"),
     );
     // Half a pane holds one 100pt cell, not the two the whole pane would: the second goes
     // under the first instead of both being squeezed.

@@ -254,6 +254,10 @@ columns.
 - A share (`meters`) is a block that fills up, with its name and figure on it. A ring in a reply
   is drawn the same way; desktop widgets keep their rings.
 
+In a widget, a card's heading stands on top: its title, or its source when it has none. Figures to
+read stand on the card itself (`figure_group`), never on a second card; only figures to press are
+keys. The rows of a list share their columns (`row_fit`). A figure is never broken in the middle.
+
 A row with a control of its own is a setting, not a line of a table. A chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track. A chosen answer's number turns over: its tile takes the theme's colour and the figure the
