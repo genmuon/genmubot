@@ -51,7 +51,7 @@ const MAX_FILE_READ_BYTES: usize = 64 * 1024;
 #[cfg(test)]
 const MAX_LINE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_MCP_RESULT_BYTES: usize = 128 * 1024;
+const MAX_MCP_RESULT_BYTES: usize = 64 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_MSG_BYTES: usize = 4096;
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -700,9 +700,9 @@ fn extract_error_message(body: &str, api_key: &str) -> String {
     extract_error_message_with_secrets(body, api_key, &extra)
 }
 
-/// An overload or internal fault in the middle of a stream is replayed once, like a dropped
-/// stream. Its type stays in the text, so a failed replay still reads as an upstream outage.
-/// Known limit: the replay starts at once, without the backoff an HTTP 529 gets.
+/// An overload or internal fault in the middle of a stream is replayed once after a 600ms
+/// backoff, like a dropped stream. Its type stays in the text, so a failed replay still reads
+/// as an upstream outage.
 fn in_stream_error(error: &Value, detail: &str) -> CallError {
     let transient = ["code", "type"]
         .into_iter()
@@ -842,11 +842,25 @@ fn subagent_scout_model_api(
         .map(str::to_owned)
 }
 
-fn openai_prompt_cache_key(model: &str, system: &str) -> String {
+fn openai_prompt_cache_key(
+    model: &str,
+    system: &str,
+    workspace: &Path,
+    session_id: &str,
+    turns: &[Turn],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     hasher.update(b"\0");
     hasher.update(crate::bridge_extras::utf8_prefix(system, 4096).as_bytes());
+    hasher.update(b"\0");
+    hasher.update(workspace.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    if !session_id.is_empty() {
+        hasher.update(session_id.as_bytes());
+    } else if let Some(first) = turns.first() {
+        hasher.update(crate::bridge_extras::utf8_prefix(&first.user, 512).as_bytes());
+    }
     let hex = format!("{:x}", hasher.finalize());
     format!("gmb-{}", &hex[..24])
 }
@@ -1187,6 +1201,7 @@ struct OpenAiCompat {
     /// The host refuses `reasoning_content`, so no message carries it.
     no_reasoning: bool,
     reasoning_effort: bool,
+    reasoning_summary: bool,
     stream_options: bool,
     pdf_documents: bool,
     prompt_cache_key: bool,
@@ -1214,6 +1229,7 @@ impl Default for OpenAiCompat {
             every_reasoning: false,
             no_reasoning: false,
             reasoning_effort: true,
+            reasoning_summary: true,
             stream_options: true,
             pdf_documents: true,
             prompt_cache_key: true,
@@ -1225,8 +1241,6 @@ impl Default for OpenAiCompat {
 #[derive(Default)]
 struct OpenAiStream {
     emitter: StreamBlockEmitter,
-    /// Each block the chat is shown, at the index the emitter gave it: kind and text.
-    shown: Vec<(&'static str, String)>,
     reasoning: String,
     text: String,
     refusal: String,
@@ -1256,37 +1270,17 @@ impl OpenAiStream {
             .unwrap_or(0);
     }
 
-    async fn emit_delta(
-        &mut self,
-        out: &mut dyn EventSink,
-        kind: &'static str,
-        piece: &str,
-    ) -> Result<(), String> {
+    fn push_delta(&mut self, kind: &'static str, piece: &str, out_events: &mut Vec<Value>) {
         if kind == "thinking" {
             self.reasoning.push_str(piece);
         } else {
             self.text.push_str(piece);
         }
-        // As in the emitter: a piece of the open kind extends its block, another kind opens one.
-        match self.shown.last_mut() {
-            Some((open, text)) if *open == kind => text.push_str(piece),
-            _ => self.shown.push((kind, piece.to_owned())),
-        }
-        let mut events = Vec::with_capacity(3);
-        self.emitter.push_delta(kind, piece, false, &mut events);
-        for ev in &events {
-            out.emit(ev).await?;
-        }
-        Ok(())
+        self.emitter.push_delta(kind, piece, false, out_events);
     }
 
-    async fn close(&mut self, out: &mut dyn EventSink) -> Result<(), String> {
-        let mut events = Vec::with_capacity(2);
-        self.emitter.push_finish(&mut events);
-        for ev in &events {
-            out.emit(ev).await?;
-        }
-        Ok(())
+    fn push_close(&mut self, out_events: &mut Vec<Value>) {
+        self.emitter.push_finish(out_events);
     }
 }
 
@@ -1419,19 +1413,27 @@ fn build_anthropic_request_body_with_options(
         .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
     let mut had_cache_control = false;
     if compat.cache_control {
+        let anchored_zero = messages.first_mut().is_some_and(|first| {
+            has_cacheable_anthropic_user_msg(first) && attach_anthropic_user_cache_control(first)
+        });
+        if anchored_zero {
+            had_cache_control = true;
+        }
         if let Some(rolling_idx) = (0..messages.len())
             .rev()
             .find(|&i| has_cacheable_anthropic_user_msg(&messages[i]))
         {
-            if attach_anthropic_user_cache_control(&mut messages[rolling_idx]) {
+            if rolling_idx > 0 && attach_anthropic_user_cache_control(&mut messages[rolling_idx]) {
                 had_cache_control = true;
             }
             if messages.len() >= 4 {
-                let stable_idx = (0..active_turn_msg_idx.min(rolling_idx))
+                let min_stable = usize::from(anchored_zero);
+                let upper = active_turn_msg_idx.min(rolling_idx);
+                let stable_idx = (min_stable..upper.max(min_stable))
                     .rev()
                     .find(|&i| has_cacheable_anthropic_user_msg(&messages[i]))
                     .or_else(|| {
-                        (0..rolling_idx)
+                        (min_stable..rolling_idx.max(min_stable))
                             .rev()
                             .find(|&i| has_cacheable_anthropic_user_msg(&messages[i]))
                     });
@@ -1444,6 +1446,9 @@ fn build_anthropic_request_body_with_options(
         }
     }
 
+    // Place at most ONE cache_control breakpoint at the end of the static preamble
+    // (`system` if non-empty, since Anthropic orders tools -> system -> messages; else `tools.last()`),
+    // leaving 3 of the 4 allowed breakpoints for `messages[0]`, `stable_idx`, and `rolling_idx`.
     let system_val = if compat.cache_control && !system.is_empty() {
         had_cache_control = true;
         json!([{
@@ -1464,7 +1469,7 @@ fn build_anthropic_request_body_with_options(
 
     if !tools.is_empty() {
         let mut tools_out = tools.to_vec();
-        if compat.cache_control {
+        if compat.cache_control && system.is_empty() {
             if let Some(last_tool) = tools_out.last_mut().and_then(Value::as_object_mut) {
                 last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
                 had_cache_control = true;
@@ -1618,6 +1623,10 @@ pub(crate) async fn send_sse<Compat, Meta>(
             .await
             .unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
+            return Err(CallError::ContextLength(format!("API Error: 413 {detail}")));
+        }
         if status == reqwest::StatusCode::BAD_REQUEST {
             let too_long = crate::bridge_extras::is_context_length_error(&text);
             // Prompt and reply together were too long: a smaller reply may fit the whole history.
@@ -1708,8 +1717,11 @@ async fn call_anthropic(
     // The chat numbers the text and thinking blocks it is shown from 0, in order. This maps
     // each upstream index to that number, which the final event keeps.
     let mut shown: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut out_events: Vec<Value> = Vec::new();
+    let mut emitted_message_stop = false;
 
     loop {
+        out_events.clear();
         let (events, done_stream) = decoder
             .read_batch(&mut response, STREAM_CHUNK_TIMEOUT)
             .await?;
@@ -1748,29 +1760,27 @@ async fn call_anthropic(
                     let cb = &v["content_block"];
                     let next = shown.len();
                     if next == 0 && matches!(cb["type"].as_str(), Some("text" | "thinking")) {
-                        out.emit(&json!({
+                        out_events.push(json!({
                             "type": "stream_event",
                             "event": {
                                 "type": "message_start",
                                 "message": {"id": msg_id, "role": "assistant"}
                             }
-                        }))
-                        .await?;
+                        }));
                     }
                     match cb["type"].as_str() {
                         Some("text") => {
                             let initial = cb["text"].as_str().unwrap_or_default().to_owned();
                             blocks.insert(index, AnthropicBlockAcc::Text(initial.clone()));
                             let at = *shown.entry(index).or_insert(next);
-                            out.emit(&json!({
+                            out_events.push(json!({
                                 "type": "stream_event",
                                 "event": {
                                     "type": "content_block_start",
                                     "index": at,
                                     "content_block": {"type": "text", "text": initial}
                                 }
-                            }))
-                            .await?;
+                            }));
                         }
                         Some("thinking") => {
                             let initial = cb["thinking"].as_str().unwrap_or_default().to_owned();
@@ -1783,15 +1793,14 @@ async fn call_anthropic(
                                 },
                             );
                             let at = *shown.entry(index).or_insert(next);
-                            out.emit(&json!({
+                            out_events.push(json!({
                                 "type": "stream_event",
                                 "event": {
                                     "type": "content_block_start",
                                     "index": at,
                                     "content_block": {"type": "thinking", "thinking": initial}
                                 }
-                            }))
-                            .await?;
+                            }));
                         }
                         Some("redacted_thinking") => {
                             let data = cb["data"].as_str().unwrap_or_default().to_owned();
@@ -1835,15 +1844,14 @@ async fn call_anthropic(
                                     blocks.insert(index, AnthropicBlockAcc::Text(piece.to_owned()));
                                 }
                                 if let Some(at) = shown.get(&index) {
-                                    out.emit(&json!({
+                                    out_events.push(json!({
                                         "type": "stream_event",
                                         "event": {
                                             "type": "content_block_delta",
                                             "index": at,
                                             "delta": {"type": "text_delta", "text": piece}
                                         }
-                                    }))
-                                    .await?;
+                                    }));
                                 }
                             }
                         }
@@ -1863,15 +1871,14 @@ async fn call_anthropic(
                                     );
                                 }
                                 if let Some(at) = shown.get(&index) {
-                                    out.emit(&json!({
+                                    out_events.push(json!({
                                         "type": "stream_event",
                                         "event": {
                                             "type": "content_block_delta",
                                             "index": at,
                                             "delta": {"type": "thinking_delta", "thinking": piece}
                                         }
-                                    }))
-                                    .await?;
+                                    }));
                                 }
                             }
                         }
@@ -1899,11 +1906,10 @@ async fn call_anthropic(
                 "content_block_stop" => {
                     let index = v["index"].as_u64().unwrap_or(0) as usize;
                     if let Some(at) = shown.get(&index) {
-                        out.emit(&json!({
+                        out_events.push(json!({
                             "type": "stream_event",
                             "event": {"type": "content_block_stop", "index": at}
-                        }))
-                        .await?;
+                        }));
                     }
                 }
                 "message_delta" => {
@@ -1918,18 +1924,21 @@ async fn call_anthropic(
                     if let Some(n) = u["output_tokens"].as_u64() {
                         usage.output_tokens = n;
                     }
-                    if let Some(n) = u["input_tokens"].as_u64() {
+                    if let Some(n) = u["input_tokens"].as_u64().filter(|&n| n > 0) {
                         usage.input_tokens = n;
                     }
-                    if let Some(n) = u["cache_read_input_tokens"].as_u64() {
+                    if let Some(n) = u["cache_read_input_tokens"].as_u64().filter(|&n| n > 0) {
                         usage.cache_read_input_tokens = n;
                     }
-                    if let Some(n) = u["cache_creation_input_tokens"].as_u64() {
+                    if let Some(n) = u["cache_creation_input_tokens"].as_u64().filter(|&n| n > 0) {
                         usage.cache_creation_input_tokens = n;
                     }
                 }
                 "message_stop" => done_marker = true,
                 "error" => {
+                    if !out_events.is_empty() {
+                        out.emit_batch(&out_events).await?;
+                    }
                     let detail = extract_error_message(trimmed, api_key);
                     return Err(in_stream_error(&v["error"], &detail));
                 }
@@ -1937,11 +1946,19 @@ async fn call_anthropic(
             }
         }
 
+        if (done_stream || done_marker) && !shown.is_empty() && !emitted_message_stop {
+            out_events.push(json!({"type": "stream_event", "event": {"type": "message_stop"}}));
+            emitted_message_stop = true;
+        }
+        if !out_events.is_empty() {
+            out.emit_batch(&out_events).await?;
+        }
+
         if done_stream || done_marker {
             break;
         }
     }
-    if !shown.is_empty() {
+    if !shown.is_empty() && !emitted_message_stop {
         out.emit(&json!({"type": "stream_event", "event": {"type": "message_stop"}}))
             .await?;
     }
@@ -2008,7 +2025,11 @@ async fn call_anthropic(
                 name,
                 json_buf,
                 initial_input,
-            } => outcome.tool(id, name, &json_buf, initial_input),
+            } => {
+                if !(outcome.truncated && name.trim().is_empty()) {
+                    outcome.tool(id, name, &json_buf, initial_input);
+                }
+            }
         }
         for block in assistant_event_blocks(&outcome.blocks[from..]) {
             match shown.get(&index) {
@@ -2031,6 +2052,8 @@ struct OpenAiToolCallAcc {
 async fn call_openai(
     client: &reqwest::Client,
     config: &Config,
+    workspace: &Path,
+    session_id: &str,
     api_key: &str,
     system: &str,
     turns: &[Turn],
@@ -2053,7 +2076,7 @@ async fn call_openai(
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .as_deref()
         == Some("api.openai.com");
-    let cache_key = openai_prompt_cache_key(&config.model, system);
+    let cache_key = openai_prompt_cache_key(&config.model, system, workspace, session_id, turns);
 
     let extra_secrets = crate::bridge_extras::web_search_secret_values();
     let mut response = send_sse(
@@ -2086,7 +2109,11 @@ async fn call_openai(
                 body["store"] = false.into();
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 if let Some(effort) = effort {
-                    body["reasoning"] = json!({"effort":effort});
+                    let mut reasoning = json!({"effort": effort});
+                    if compat.reasoning_summary {
+                        reasoning["summary"] = json!("auto");
+                    }
+                    body["reasoning"] = reasoning;
                 }
                 if let Some(cap) = max_tokens_cap.filter(|_| compat.max_tokens_cap) {
                     body["max_output_tokens"] = json!(cap);
@@ -2161,6 +2188,14 @@ async fn call_openai(
                     .any(|kw| error.contains(kw))
             {
                 compat.every_reasoning = true;
+            } else if responses
+                && compat.reasoning_summary
+                && config.effort.is_some()
+                && (error.contains("reasoning.summary")
+                    || error.contains("summary")
+                    || (error.contains("verified") && error.contains("organization")))
+            {
+                compat.reasoning_summary = false;
             } else if compat.reasoning_effort
                 && config.effort.is_some()
                 && (error.contains("reasoning") || error.contains("effort"))
@@ -2202,8 +2237,11 @@ async fn call_openai(
     let mut finish_reason: Option<String> = None;
     let mut saw_any_event = false;
     let mut done_marker = false;
+    let mut out_events: Vec<Value> = Vec::new();
+    let mut closed_stream = false;
 
     loop {
+        out_events.clear();
         let (events, done_stream) = decoder
             .read_batch(&mut response, STREAM_CHUNK_TIMEOUT)
             .await?;
@@ -2222,18 +2260,26 @@ async fn call_openai(
             };
             saw_any_event = true;
             if !v["error"].is_null() {
+                if !out_events.is_empty() {
+                    out.emit_batch(&out_events).await?;
+                }
                 let detail = extract_error_message(trimmed, api_key);
                 return Err(in_stream_error(&v["error"], &detail));
             }
             if responses {
-                if stream
-                    .response_event(out, v, &mut compat.replay, api_key)
-                    .await?
-                {
-                    done_marker = true;
-                    break;
+                match stream.response_event(&mut out_events, v, &mut compat.replay, api_key) {
+                    Ok(true) => {
+                        done_marker = true;
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(err) => {
+                        if !out_events.is_empty() {
+                            out.emit_batch(&out_events).await?;
+                        }
+                        return Err(err);
+                    }
                 }
-                continue;
             }
             if let Some(reason) = v
                 .pointer("/choices/0/finish_reason")
@@ -2251,10 +2297,10 @@ async fn call_openai(
                     .or_else(|| delta["reasoning"].as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    stream.emit_delta(out, "thinking", reason).await?;
+                    stream.push_delta("thinking", reason, &mut out_events);
                 }
                 if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-                    stream.emit_delta(out, "text", content).await?;
+                    stream.push_delta("text", content, &mut out_events);
                 }
                 if let Some(refusal) = delta["refusal"].as_str().filter(|s| !s.is_empty()) {
                     stream.refusal.push_str(refusal);
@@ -2293,13 +2339,27 @@ async fn call_openai(
         }
 
         if done_marker || done_stream {
+            stream.push_close(&mut out_events);
+            closed_stream = true;
+        }
+        if !out_events.is_empty() {
+            out.emit_batch(&out_events).await?;
+        }
+
+        if done_marker || done_stream {
             break;
         }
     }
 
-    stream.close(out).await?;
+    if !closed_stream {
+        out_events.clear();
+        stream.push_close(&mut out_events);
+        if !out_events.is_empty() {
+            out.emit_batch(&out_events).await?;
+        }
+    }
+    let shown_content = stream.emitter.shown_event_blocks();
     let OpenAiStream {
-        shown,
         reasoning: reasoning_buf,
         text: text_buf,
         refusal: refusal_buf,
@@ -2358,6 +2418,9 @@ async fn call_openai(
     }
     let first_call = outcome.blocks.len();
     for (_, tc) in tool_calls {
+        if outcome.truncated && tc.name.trim().is_empty() {
+            continue;
+        }
         let id = if tc.id.is_empty() {
             format!("call_{}", uuid::Uuid::new_v4().simple())
         } else {
@@ -2366,20 +2429,15 @@ async fn call_openai(
         outcome.tool(id, tc.name, &tc.arguments, None);
     }
     // The event repeats each block the chat was shown at its index there, then the calls.
-    let content = shown
-        .into_iter()
-        .map(|(kind, text)| match kind {
-            "thinking" => json!({"type": "thinking", "thinking": text}),
-            _ => json!({"type": "text", "text": text}),
-        })
-        .chain(assistant_event_blocks(&outcome.blocks[first_call..]))
-        .collect();
+    let mut content = shown_content;
+    content.extend(assistant_event_blocks(&outcome.blocks[first_call..]));
     outcome.checked().map(|outcome| (outcome, content))
 }
 
 struct ApiAdapter<'a> {
     config: Config,
     workspace: &'a Path,
+    session_id: String,
     api_key: &'a str,
     client: &'a reqwest::Client,
     gemini_auth: Option<Arc<tokio::sync::Mutex<GeminiAuth>>>,
@@ -2458,6 +2516,8 @@ impl ProviderAdapter for ApiAdapter<'_> {
                         call_openai(
                             self.client,
                             &self.config,
+                            self.workspace,
+                            &self.session_id,
                             self.api_key,
                             &self.system,
                             &self.turns,
@@ -2735,11 +2795,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn scrub_final_text(&self, text: &str) -> String {
-        if self.config.protocol == Protocol::Gemini {
-            self.tool_ctx.scrub(text)
-        } else {
-            text.to_owned()
-        }
+        self.tool_ctx.scrub(text)
     }
 
     fn max_turns_error(&self, max_iterations: usize) -> String {
@@ -2929,11 +2985,12 @@ pub(crate) async fn execute_bridge_sink(
                 .default_base_url()
                 .to_owned();
         }
-    } else {
-        config.base_url = validate_base_url(&config.base_url)?;
-        validate_credential_policy(&config.base_url, cred.as_str())?;
-        validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
     }
+    config.base_url = validate_base_url(&config.base_url)?;
+    if config.protocol != Protocol::Gemini {
+        validate_credential_policy(&config.base_url, cred.as_str())?;
+    }
+    validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
 
     let pinned = resolve_http_client(&config.base_url).await?;
     let is_loopback = is_loopback_base_url(&config.base_url);
@@ -2991,9 +3048,19 @@ fn execute_run_inner<'a>(
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
         let is_gemini = config.protocol == Protocol::Gemini;
+        let checked_base_url = if is_gemini && config.base_url.trim().is_empty() {
+            validate_base_url(
+                config
+                    .gemini_vendor
+                    .unwrap_or(VendorKind::Google)
+                    .default_base_url(),
+            )?
+        } else {
+            validate_base_url(&config.base_url)?
+        };
+        validate_loopback_target(&checked_base_url, &config.blocked_loopback_ports)?;
         if !is_gemini {
-            validate_credential_policy(&config.base_url, api_key)?;
-            validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
+            validate_credential_policy(&checked_base_url, api_key)?;
         } else if !gemini_bridge::valid_model_id(&config.model) {
             return Err("Invalid Gemini model ID".into());
         }
@@ -3065,6 +3132,7 @@ fn execute_run_inner<'a>(
         let mut adapter = ApiAdapter {
             config: effective_config,
             workspace,
+            session_id: session_id.clone(),
             api_key,
             client,
             gemini_auth,

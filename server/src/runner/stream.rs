@@ -668,7 +668,7 @@ pub fn final_reply(provider: &str, v: &Value) -> Option<String> {
     text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }
 
-const USAGE_KEYS: [&str; 11] = [
+const USAGE_KEYS: [&str; 12] = [
     "input_tokens",
     "output_tokens",
     "cached_input_tokens",
@@ -676,6 +676,7 @@ const USAGE_KEYS: [&str; 11] = [
     "cache_creation_input_tokens",
     "cache_read_input_tokens",
     "reported_cache_read_tokens",
+    "reasoning_output_tokens",
     "thinking_tokens",
     "context_tokens",
     "context_window",
@@ -704,6 +705,9 @@ pub fn terminal_usage(value: &Value) -> Option<Value> {
 }
 
 fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_scalars: bool) {
+    if tokens.is_empty() {
+        return;
+    }
     let tag = value["type"].as_str().unwrap_or("").to_owned();
     // Only these fixed CLI-envelope positions contain public protocol names. A tool's
     // input/output, arbitrary JSON, stderr and cut lines never inherit this exception.
@@ -717,6 +721,7 @@ fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_sca
             "error",
             "errors",
             "session_id",
+            "stop_reason",
             "usage",
         ],
         ("root", "assistant" | "user") => &["type", "message", "error", "session_id"],
@@ -726,7 +731,7 @@ fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_sca
             &["type", "error", "message", "usage"]
         }
         ("root", "item.started" | "item.updated" | "item.completed") => &["type", "item"],
-        ("message", _) => &["type", "id", "role", "content"],
+        ("message", _) => &["type", "id", "role", "content", "stop_reason"],
         ("block", "text") => &["type", "text"],
         ("block", "thinking") => &["type", "thinking", "signature"],
         ("block", "redacted_thinking") => &["type", "data"],
@@ -844,6 +849,20 @@ fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_sca
                             position == "message"
                                 && matches!(value.as_str(), Some("assistant" | "user"))
                         }
+                        "stop_reason" => {
+                            value.is_null()
+                                || matches!(
+                                    value.as_str(),
+                                    Some(
+                                        "end_turn"
+                                            | "max_tokens"
+                                            | "stop_sequence"
+                                            | "tool_use"
+                                            | "pause_turn"
+                                            | "refusal"
+                                    )
+                                )
+                        }
                         "status" => {
                             position == "item"
                                 && matches!(
@@ -948,6 +967,31 @@ fn emit_line(line: &[u8], truncated: bool, kind: &str, redact: &[String]) -> (St
     } else {
         serde_json::from_str(&text).ok()
     };
+    emit_parsed_or_text(parsed, Some(text), truncated, kind, redact)
+}
+
+fn emit_parsed_or_line(
+    parsed: Option<Value>,
+    line: &[u8],
+    truncated: bool,
+    kind: &str,
+    redact: &[String],
+) -> (String, Value) {
+    if !truncated {
+        if let Some(value) = parsed {
+            return emit_parsed_or_text(Some(value), None, false, kind, redact);
+        }
+    }
+    emit_line(line, truncated, kind, redact)
+}
+
+fn emit_parsed_or_text(
+    parsed: Option<Value>,
+    raw_text: Option<String>,
+    truncated: bool,
+    kind: &str,
+    redact: &[String],
+) -> (String, Value) {
     let position = if parsed.is_some() {
         if kind == "output" {
             "root"
@@ -958,7 +1002,7 @@ fn emit_line(line: &[u8], truncated: bool, kind: &str, redact: &[String]) -> (St
         "plain"
     };
     let mut value = parsed.unwrap_or_else(|| {
-        let text = mask_unparsed(text, redact);
+        let text = mask_unparsed(raw_text.unwrap_or_default(), redact);
         if truncated {
             json!({"text":text,"truncated":true})
         } else {
@@ -968,6 +1012,55 @@ fn emit_line(line: &[u8], truncated: bool, kind: &str, redact: &[String]) -> (St
     // Match decoded strings, since quotes and backslashes are escaped in JSON output.
     redact_strings(&mut value, redact, position, false);
     (kind.to_string(), value)
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// Scans `combined` against `tokens` (sorted longest-first, non-empty).
+/// Replaces complete secret occurrences with `"[REDACTED_CAPABILITY]"` and, when `!eof`,
+/// holds back ONLY any trailing suffix that is a strict prefix of a secret token.
+fn scrub_delta_with_holdback(combined: &str, tokens: &[String], eof: bool) -> (String, String) {
+    let mut emitted = String::with_capacity(combined.len());
+    let mut held = String::new();
+    let mut i = 0;
+    while i < combined.len() {
+        let tail = &combined[i..];
+        if !eof {
+            let strict_prefix = tokens
+                .iter()
+                .any(|tok| tail.len() < tok.len() && tok.starts_with(tail));
+            let completed_before_end = tokens
+                .iter()
+                .any(|tok| tail.len() > tok.len() && tail.starts_with(tok.as_str()));
+            if strict_prefix && !completed_before_end {
+                held.push_str(tail);
+                break;
+            }
+        }
+        if let Some(matched) = tokens.iter().find(|tok| tail.starts_with(tok.as_str())) {
+            emitted.push_str("[REDACTED_CAPABILITY]");
+            i += matched.len();
+            continue;
+        }
+        let ch = tail.chars().next().unwrap();
+        emitted.push(ch);
+        i += ch.len_utf8();
+    }
+    (emitted, held)
 }
 
 #[derive(Default)]
@@ -1107,6 +1200,8 @@ struct Sink {
     tx: mpsc::Sender<(String, Value)>,
     provider: String,
     redact: Vec<String>,
+    /// Per-block trailing suffix held back only while matching a strict prefix of `redact`.
+    holdback: std::collections::BTreeMap<u64, String>,
     // Deltas go when the run completes, so they must not use up the transcript's room.
     transcript: Allowance,
     deltas: Allowance,
@@ -1116,6 +1211,8 @@ struct Sink {
     bundle: Option<Vec<(String, Value)>>,
     /// Told once the model has finished its turn ([`pump_noting`]).
     ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Signalled on non-terminal output activity so `watch_child` resets its idle `LINGER` timer.
+    activity: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 /// A sandboxed run's lines, each with what it said: `{stream, n, events}`. Saved together, so a
 /// run taken back after a restart replays its journal and skips exactly the lines kept.
@@ -1151,10 +1248,46 @@ impl Sink {
                 .await;
         }
     }
+    async fn flush_holdback_index(&mut self, index: u64) {
+        let Some(pending) = self.holdback.remove(&index) else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let (flushed, _) = scrub_delta_with_holdback(&pending, &self.redact, true);
+        if flushed.is_empty() {
+            return;
+        }
+        let frame = json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": flushed},
+            }
+        });
+        let size = json_byte_len(&frame).min(MAX_SAVED_LINE);
+        if self.deltas.spend(size) {
+            self.send((self.kind.to_string(), frame)).await;
+        }
+    }
+
+    async fn flush_all_holdbacks(&mut self) {
+        if self.holdback.is_empty() {
+            return;
+        }
+        let indices: Vec<u64> = self.holdback.keys().copied().collect();
+        for index in indices {
+            self.flush_holdback_index(index).await;
+        }
+    }
+
     async fn take(&mut self, mut line: Vec<u8>, truncated: bool) {
         let mut value = (self.kind == "output" && !truncated)
             .then(|| serde_json::from_slice::<Value>(&line).ok())
             .flatten();
+        let mut mutated_json = false;
         if let Some(value) = &mut value {
             if self.provider == "claude" && value["type"] == "user" && value["isReplay"] == true {
                 let mut accepted_deferred = None;
@@ -1164,9 +1297,12 @@ impl Sink {
                         .pending()
                         .is_some_and(|id| value["uuid"] == id)
                     {
-                        claude.updates.finish(true).await;
                         accepted_deferred = self.deferred_result.take();
+                        claude.updates.finish(true).await;
                     }
+                }
+                if let Some(activity) = &self.activity {
+                    activity.notify_one();
                 }
                 if let Some(deferred) = accepted_deferred {
                     if let Ok(deferred_val) = serde_json::from_slice::<Value>(&deferred) {
@@ -1179,39 +1315,54 @@ impl Sink {
             }
             if let Some(claude) = &mut self.claude {
                 if value["type"] == "command_lifecycle" {
+                    if let Some(activity) = &self.activity {
+                        activity.notify_one();
+                    }
                     return;
                 }
                 if value["type"] == "system" && value["subtype"] == "init" {
                     claude.ready |= !claude.wait_for_answer;
                     value["step_follow_up"] =
                         (claude.stdin.is_some() && claude.updates.enabled()).into();
-                    line = value.to_string().into_bytes();
+                    mutated_json = true;
                 }
                 claude.ready |= answered(value);
                 if value["type"] == "result" {
+                    // A message replayed before this was answered along with the original one:
+                    // Claude sends one result for both.
                     // Claude can finish the original answer just as input arrives.
                     // EOF drains accepted input. Do not end before its reply. An error is held
                     // too: Claude still runs input it has already read after a failed request.
                     claude.close_stdin();
                     if claude.updates.pending().is_some() {
-                        self.deferred_result = Some(line);
+                        self.deferred_result = Some(if mutated_json {
+                            value.to_string().into_bytes()
+                        } else {
+                            line
+                        });
                         return;
                     }
                 }
             }
             if thinking_counter(value) || unseen_delta(value) {
+                if let Some(activity) = &self.activity {
+                    activity.notify_one();
+                }
                 return;
             }
             if value["type"] == "result" && value["permission_denials"].is_array() {
                 trim_denials(value);
-                line = value.to_string().into_bytes();
+                mutated_json = true;
             }
             self.summary.observe(&self.provider, value);
+            let is_terminal = self.summary.terminal_success || value["type"] == "result";
             // A failed result ends the turn too. An `error` alone may be a reconnect notice.
-            if self.summary.terminal_success || value["type"] == "result" {
+            if is_terminal {
                 if let Some(ended) = &self.ended {
                     ended.notify_one();
                 }
+            } else if let Some(activity) = &self.activity {
+                activity.notify_one();
             }
             // Claude wraps every frame in its session_id, uuid and parent_tool_use_id, about half
             // of each saved row. Nothing reads them there; resume reads the init and result lines.
@@ -1220,7 +1371,7 @@ impl Sink {
                     let all = fields.len();
                     fields.retain(|key, _| key == "type" || key == "event");
                     if fields.len() < all {
-                        line = value.to_string().into_bytes();
+                        mutated_json = true;
                     }
                 }
             }
@@ -1228,11 +1379,75 @@ impl Sink {
             let detail = String::from_utf8_lossy(&line);
             self.summary.observe_failure(&detail);
         }
+
+        if !self.redact.is_empty() && self.kind == "output" {
+            enum HoldbackAction {
+                None,
+                SkipEmptyDelta,
+                FlushBlock(u64),
+                FlushAll,
+            }
+            let action = match value.as_mut() {
+                Some(v) if v["type"] == "stream_event" => {
+                    let event_type = v["event"]["type"].as_str().unwrap_or("");
+                    match event_type {
+                        "content_block_delta"
+                            if v["event"]["delta"]["type"].as_str() == Some("text_delta")
+                                && v["event"]["delta"]["text"].is_string() =>
+                        {
+                            let idx = v["event"]["index"].as_u64().unwrap_or(0);
+                            let incoming = v["event"]["delta"]["text"].as_str().unwrap_or("");
+                            let combined = match self.holdback.remove(&idx) {
+                                Some(mut prev) => {
+                                    prev.push_str(incoming);
+                                    prev
+                                }
+                                None => incoming.to_owned(),
+                            };
+                            let (emitted, held) =
+                                scrub_delta_with_holdback(&combined, &self.redact, false);
+                            if !held.is_empty() {
+                                self.holdback.insert(idx, held);
+                            }
+                            if emitted.is_empty() {
+                                HoldbackAction::SkipEmptyDelta
+                            } else {
+                                if emitted != incoming {
+                                    v["event"]["delta"]["text"] = Value::String(emitted);
+                                    mutated_json = true;
+                                }
+                                HoldbackAction::None
+                            }
+                        }
+                        "content_block_stop" => {
+                            HoldbackAction::FlushBlock(v["event"]["index"].as_u64().unwrap_or(0))
+                        }
+                        "message_delta" | "message_stop" | "message_start" => {
+                            HoldbackAction::FlushAll
+                        }
+                        _ => HoldbackAction::None,
+                    }
+                }
+                Some(_) => HoldbackAction::FlushAll,
+                None => HoldbackAction::None,
+            };
+            match action {
+                HoldbackAction::SkipEmptyDelta => return,
+                HoldbackAction::FlushBlock(idx) => self.flush_holdback_index(idx).await,
+                HoldbackAction::FlushAll => self.flush_all_holdbacks().await,
+                HoldbackAction::None => {}
+            }
+        }
+
         let reply = value
             .as_ref()
             .is_some_and(|v| final_reply(&self.provider, v).is_some());
         let delta = value.as_ref().is_some_and(|v| v["type"] == "stream_event");
-        let size = line.len().min(MAX_SAVED_LINE);
+        let raw_len = match (&value, mutated_json) {
+            (Some(v), true) => json_byte_len(v),
+            _ => line.len(),
+        };
+        let size = raw_len.min(MAX_SAVED_LINE);
         let room = if delta {
             &mut self.deltas
         } else {
@@ -1240,17 +1455,26 @@ impl Sink {
         };
         // Always keep the final reply and enough of the terminal event to count usage.
         let allowed = reply || room.spend(size);
-        let cut = !reply && line.len() > size;
+        let cut = !reply && raw_len > size;
         let usage = (!allowed || cut)
             .then(|| value.as_ref().and_then(terminal_usage))
             .flatten();
+        let notices: Vec<(Option<&'static str>, &'static str)> =
+            value.as_ref().map(tool_rejections).unwrap_or_default();
         if let Some(usage) = usage {
             self.send(("output".into(), usage)).await;
         } else if allowed {
-            if cut {
+            let event = if cut {
+                if mutated_json {
+                    if let Some(v) = &value {
+                        line = v.to_string().into_bytes();
+                    }
+                }
                 line.truncate(size);
-            }
-            let event = emit_line(&line, truncated || cut, self.kind, &self.redact);
+                emit_line(&line, true, self.kind, &self.redact)
+            } else {
+                emit_parsed_or_line(value, &line, truncated, self.kind, &self.redact)
+            };
             self.send(event).await;
         } else if !delta && !self.warned {
             self.warned = true;
@@ -1260,15 +1484,13 @@ impl Sink {
             ))
             .await;
         }
-        if let Some(value) = &value {
-            for (tool, message) in tool_rejections(value) {
-                if self.denials_shown.insert((tool, message)) {
-                    let mut notice = json!({"reason":"execution_permission", "message":message});
-                    if let Some(tool) = tool {
-                        notice["tool"] = tool.into();
-                    }
-                    self.send(("runner_notice".into(), notice)).await;
+        for (tool, message) in notices {
+            if self.denials_shown.insert((tool, message)) {
+                let mut notice = json!({"reason":"execution_permission", "message":message});
+                if let Some(tool) = tool {
+                    notice["tool"] = tool.into();
                 }
+                self.send(("runner_notice".into(), notice)).await;
             }
         }
     }
@@ -1288,7 +1510,7 @@ pub(super) async fn pump<R: AsyncRead + Unpin>(
 /// exits.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
-    mut stream: R,
+    stream: R,
     kind: &'static str,
     tx: mpsc::Sender<(String, Value)>,
     provider: String,
@@ -1297,15 +1519,38 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     ended: Option<std::sync::Arc<tokio::sync::Notify>>,
     claude: Option<ClaudeInput>,
 ) -> Result<StreamSummary, String> {
+    pump_noting_with_activity(
+        stream, kind, tx, provider, redact, kept, ended, None, claude,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn pump_noting_with_activity<R: AsyncRead + Unpin>(
+    mut stream: R,
+    kind: &'static str,
+    tx: mpsc::Sender<(String, Value)>,
+    provider: String,
+    mut redact: Vec<String>,
+    kept: Option<u64>,
+    ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+    activity: Option<std::sync::Arc<tokio::sync::Notify>>,
+    claude: Option<ClaudeInput>,
+) -> Result<StreamSummary, String> {
+    redact.retain(|s| !s.is_empty());
+    redact.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    redact.dedup();
     let mut sink = Sink {
         claude,
         deferred_result: None,
         ended,
+        activity,
         summary: StreamSummary::default(),
         kind,
         tx,
         provider: provider.clone(),
         redact,
+        holdback: Default::default(),
         transcript: Allowance::default(),
         deltas: Allowance::default(),
         warned: false,
@@ -1363,6 +1608,7 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     if let Some(deferred) = sink.deferred_result.take() {
         sink.take(deferred, false).await;
     }
+    sink.flush_all_holdbacks().await;
     // What the end itself said counts as one more line.
     sink.line_done(read + 1, kept).await;
     Ok(sink.summary)
@@ -1638,6 +1884,7 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
         tx,
         provider: "codex".into(),
         redact: Vec::new(),
+        holdback: Default::default(),
         transcript: Allowance {
             lines: MAX_EVENTS,
             bytes: MAX_STREAM_BYTES,
@@ -1649,6 +1896,7 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
         claude: None,
         deferred_result: None,
         ended: None,
+        activity: None,
     };
     let terminal = json!({
         "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,

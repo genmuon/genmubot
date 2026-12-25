@@ -272,6 +272,7 @@ pub(crate) struct StreamBlockEmitter {
     open: Option<(usize, &'static str)>,
     msg_id: Option<String>,
     started_message: bool,
+    shown: Vec<(&'static str, String)>,
 }
 
 impl StreamBlockEmitter {
@@ -280,6 +281,19 @@ impl StreamBlockEmitter {
             msg_id: Some(msg_id),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn shown_event_blocks(&self) -> Vec<Value> {
+        self.shown
+            .iter()
+            .map(|(kind, text)| {
+                if *kind == "thinking" {
+                    json!({"type": "thinking", "thinking": text})
+                } else {
+                    json!({"type": "text", "text": text})
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn push_delta(
@@ -305,7 +319,12 @@ impl StreamBlockEmitter {
             }
         }
         let index = match self.open {
-            Some((idx, current)) if current == kind => idx,
+            Some((idx, current)) if current == kind => {
+                if let Some((_, buf)) = self.shown.last_mut() {
+                    buf.push_str(piece);
+                }
+                idx
+            }
             _ => {
                 self.push_close(out);
                 let idx = self.next_index;
@@ -324,6 +343,7 @@ impl StreamBlockEmitter {
                     }
                 }));
                 self.open = Some((idx, kind));
+                self.shown.push((kind, piece.to_owned()));
                 idx
             }
         };
@@ -579,6 +599,7 @@ pub(crate) struct UsageTotals {
     pub(crate) output_tokens: u64,
     pub(crate) cache_read_input_tokens: u64,
     pub(crate) cache_creation_input_tokens: u64,
+    pub(crate) last_main_context_tokens: u64,
 }
 
 impl UsageTotals {
@@ -607,7 +628,7 @@ impl UsageTotals {
     }
 
     pub(crate) fn to_json(self, api_bridge: bool) -> Value {
-        if api_bridge {
+        let mut obj = if api_bridge {
             json!({
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
@@ -621,7 +642,11 @@ impl UsageTotals {
                 "output_tokens": self.output_tokens,
                 "cache_read_input_tokens": self.cache_read_input_tokens,
             })
+        };
+        if self.last_main_context_tokens > 0 {
+            obj["context_tokens"] = json!(self.last_main_context_tokens);
         }
+        obj
     }
 }
 
@@ -893,13 +918,24 @@ impl BridgeToolset {
                     Err("spawn_subagent requires an active bridge runtime".into())
                 }
             }
-            "write_file" => {
-                super::write_file_sync(&self.workspace, self.access, input, &self.local.files)
-                    .map(|(path, bytes)| BuiltinOutput::WriteFile { path, bytes })
-            }
-            "edit_file" => {
-                super::edit_file_sync(&self.workspace, self.access, input, &self.local.files)
-                    .map(|(path, replacements)| BuiltinOutput::EditFile { path, replacements })
+            "write_file" | "edit_file" => {
+                let workspace = self.workspace.clone();
+                let access = self.access;
+                let input = input.clone();
+                let files = self.local.files.clone();
+                let is_write = name == "write_file";
+                tokio::task::spawn_blocking(move || {
+                    if is_write {
+                        super::write_file_sync(&workspace, access, &input, &files)
+                            .map(|(path, bytes)| BuiltinOutput::WriteFile { path, bytes })
+                    } else {
+                        super::edit_file_sync(&workspace, access, &input, &files).map(
+                            |(path, replacements)| BuiltinOutput::EditFile { path, replacements },
+                        )
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err(format!("{name} task failed")))
             }
             "run_command" => super::run_command_raw(
                 &self.workspace,
@@ -1159,17 +1195,47 @@ pub(crate) fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
         .collect()
 }
 
+pub(crate) const COLD_RESUME_COMPACT_AGE: Duration = Duration::from_secs(300);
+
+/// The vendor's cache has gone cold, so old tool output can shrink at no extra cost. The newest
+/// turn stays whole: a follow-up is most often about what it just fetched.
+pub(crate) fn compact_cold_resumed_turns(turns: &mut [Turn]) {
+    let older = turns.len().saturating_sub(1);
+    for turn in &mut turns[..older] {
+        compact_step_slice(
+            &mut turn.steps,
+            super::COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
+            COMPACT_TOOL_INPUT_THRESHOLD_BYTES,
+            true,
+        );
+        for step in &mut turn.steps {
+            drop_thinking_beside_content(step);
+        }
+    }
+}
+
 pub(crate) fn load_turn_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
-    let raw: Value = bridge_extras::read_session(dir.ok_or(NO_HISTORY)?, id)?;
-    if let Value::Array(contents) = raw {
+    let dir = dir.ok_or(NO_HISTORY)?;
+    let raw: Value = bridge_extras::read_session(dir, id)?;
+    let mut turns = if let Value::Array(contents) = raw {
         // Backward-compatible read of legacy raw Gemini `contents` session files on disk.
-        return close_last_turn(crate::gemini_bridge::legacy_contents_to_turns(&contents)?);
+        close_last_turn(crate::gemini_bridge::legacy_contents_to_turns(&contents)?)?
+    } else {
+        let saved: SessionFile = serde_json::from_value(raw).map_err(|_| NO_HISTORY.to_owned())?;
+        if saved.version != 1 {
+            return Err(NO_HISTORY.into());
+        }
+        close_last_turn(saved.turns)?
+    };
+    let is_cold = std::fs::metadata(dir.join(format!("{id}.json")))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > COLD_RESUME_COMPACT_AGE);
+    if is_cold {
+        compact_cold_resumed_turns(&mut turns);
     }
-    let saved: SessionFile = serde_json::from_value(raw).map_err(|_| NO_HISTORY.to_owned())?;
-    if saved.version != 1 {
-        return Err(NO_HISTORY.into());
-    }
-    close_last_turn(saved.turns)
+    Ok(turns)
 }
 
 /// A follow-up is saved before its reply, so a run that stopped in between left the last turn
@@ -1304,6 +1370,25 @@ fn estimate_attachments_bytes(active_attachments: &[InlineAttachment]) -> usize 
         .fold(0usize, usize::saturating_add)
 }
 
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn json_serialized_bytes(value: &Value) -> usize {
+    let mut counter = ByteCount(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 pub(crate) fn estimate_turns_bytes(
     turns: &[Turn],
     system_bytes: usize,
@@ -1348,7 +1433,7 @@ pub(crate) fn estimate_turns_bytes(
                         total = total
                             .saturating_add(id.len())
                             .saturating_add(name.len())
-                            .saturating_add(input.to_string().len());
+                            .saturating_add(json_serialized_bytes(input));
                         if let Some(sig) = thought_signature {
                             total = total.saturating_add(sig.len());
                         }
@@ -1641,8 +1726,8 @@ fn compact_step_slice(
         for block in &mut step.assistant {
             if let ContentBlock::ToolUse { name, input, .. } = block {
                 if input.get("_compacted").and_then(Value::as_bool) != Some(true) {
-                    let serialized = input.to_string();
-                    if serialized.len() > input_threshold {
+                    let serialized_len = json_serialized_bytes(input);
+                    if serialized_len > input_threshold {
                         if let Some(plan) = crate::bot_workbench::reported_plan(name, input) {
                             let field = if input["todos"].is_array() {
                                 "todos"
@@ -1657,6 +1742,7 @@ fn compact_step_slice(
                             }
                             continue;
                         }
+                        let serialized = input.to_string();
                         let excerpt = utf8_prefix(&serialized, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
                         let mut obj = serde_json::Map::new();
                         obj.insert("_compacted".into(), json!(true));
@@ -1679,6 +1765,92 @@ fn compact_step_slice(
     compacted
 }
 
+fn split_top_level_note_blocks(mut rest: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    while {
+        rest = rest.trim_start();
+        !rest.is_empty()
+    } {
+        if let Some(after_lt) = rest.strip_prefix('<') {
+            let tag_len = after_lt
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(after_lt.len());
+            let tag = &after_lt[..tag_len];
+            if !tag.is_empty() {
+                let close = format!("</{tag}>");
+                if let Some(pos) = rest.find(&close) {
+                    let end = pos + close.len();
+                    blocks.push(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
+                }
+            }
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        blocks.push(rest[..line_end].trim_end());
+        rest = &rest[line_end..];
+    }
+    blocks
+}
+
+/// Summarizes `folded_slice` for Pass 2 while lifting once-per-session notes not already
+/// superseded by a refreshed note in `kept_slice` (without mutating `kept_slice`).
+fn summarize_pass2_turns_with_notes(folded_slice: &[Turn], kept_slice: &[Turn]) -> Turn {
+    let mut to_fold = folded_slice.to_vec();
+    let mut lifted = String::new();
+    crate::memory::compact_notes(
+        std::iter::once(&mut lifted).chain(
+            to_fold
+                .iter_mut()
+                .rev()
+                .filter(|turn| !is_steps_continue_turn(turn))
+                .map(|turn| &mut turn.user),
+        ),
+    );
+    let mut summary_turn = summarize_folded_turns(&to_fold);
+    if lifted.trim().is_empty() {
+        return summary_turn;
+    }
+
+    let mut kept_prompts: Vec<String> = kept_slice
+        .iter()
+        .rev()
+        .filter(|turn| !is_steps_continue_turn(turn))
+        .map(|turn| turn.user.clone())
+        .collect();
+    let mut newer_notes = String::new();
+    if !kept_prompts.is_empty() {
+        crate::memory::compact_notes(
+            std::iter::once(&mut newer_notes).chain(kept_prompts.iter_mut()),
+        );
+    }
+
+    let surviving = if newer_notes.trim().is_empty() {
+        lifted
+    } else {
+        let mut merged = newer_notes.clone();
+        let mut lifted_copy = lifted;
+        crate::memory::compact_notes([&mut merged, &mut lifted_copy].into_iter());
+        for piece in split_top_level_note_blocks(&newer_notes) {
+            if !piece.is_empty() {
+                merged = merged.replace(piece, "");
+            }
+        }
+        let trimmed = merged.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}\n\n")
+        }
+    };
+
+    if !surviving.trim().is_empty() {
+        summary_turn.user.push('\n');
+        summary_turn.user.push_str(&surviving);
+    }
+    summary_turn
+}
+
 fn compact_turns_inner(
     turns: &mut Vec<Turn>,
     system_bytes: usize,
@@ -1696,13 +1868,9 @@ fn compact_turns_inner(
         return false;
     }
 
-    let mut compacted = crate::memory::compact_notes(
-        turns
-            .iter_mut()
-            .rev()
-            .filter(|turn| !is_steps_continue_turn(turn))
-            .map(|turn| &mut turn.user),
-    );
+    // Keep `turns[0].user` intact during Pass 1 so static preamble notes stay at the front
+    // and never bust the provider's KV prefix cache unless Pass 2 actually folds `turns[0..fold_end]`.
+    let mut compacted = false;
     let turn_count = turns.len();
     // Target ~55% post-compaction watermark so compaction runs once per discrete epoch (~15-25
     // steps) instead of re-mutating the tail on every second step and thrashing KV prompt cache.
@@ -1796,7 +1964,7 @@ fn compact_turns_inner(
     };
     let fold_end = turns.len().saturating_sub(keep_turns);
     if fold_end > 1 || (fold_end == 1 && !is_summary_turn(&turns[0])) {
-        let summary_turn = summarize_folded_turns(&turns[..fold_end]);
+        let summary_turn = summarize_pass2_turns_with_notes(&turns[..fold_end], &turns[fold_end..]);
         if fold_end > 1
             || estimate_turns_bytes(std::slice::from_ref(&summary_turn), 0, &[])
                 < estimate_turns_bytes(&turns[..1], 0, &[])
@@ -1859,17 +2027,37 @@ pub(crate) type ModelStepFuture<'a, H> = LocalBoxFuture<'a, Result<AdapterStep<H
 
 pub(crate) trait EventSink: Send {
     fn emit<'a>(&'a mut self, value: &'a Value) -> LocalBoxFuture<'a, Result<(), String>>;
+
+    fn emit_batch<'a>(&'a mut self, values: &'a [Value]) -> LocalBoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            for value in values {
+                self.emit(value).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 pub(crate) struct AsyncWriterSink<'a, W>(pub(crate) &'a mut W);
 
 impl<W: AsyncWrite + Unpin + Send> EventSink for AsyncWriterSink<'_, W> {
     fn emit<'a>(&'a mut self, value: &'a Value) -> LocalBoxFuture<'a, Result<(), String>> {
+        self.emit_batch(std::slice::from_ref(value))
+    }
+
+    fn emit_batch<'a>(&'a mut self, values: &'a [Value]) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let mut bytes = value.to_string().into_bytes();
-            bytes.push(b'\n');
+            if values.is_empty() {
+                return Ok(());
+            }
+            let mut buf = Vec::with_capacity(values.len().saturating_mul(160));
+            for value in values {
+                serde_json::to_writer(&mut buf, value)
+                    .map_err(|e| format!("Failed to serialize output: {e}"))?;
+                buf.push(b'\n');
+            }
             self.0
-                .write_all(&bytes)
+                .write_all(&buf)
                 .await
                 .map_err(|e| format!("Failed to write output: {e}"))?;
             self.0
@@ -1897,6 +2085,13 @@ pub(crate) struct NoopEventSink;
 
 impl EventSink for NoopEventSink {
     fn emit<'a>(&'a mut self, _value: &'a Value) -> LocalBoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn emit_batch<'a>(
+        &'a mut self,
+        _values: &'a [Value],
+    ) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -2089,6 +2284,7 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                     // have opened. The chat ignores a stop when no message is open.
                     sink.emit(&json!({"type": "stream_event", "event": {"type": "message_stop"}}))
                         .await?;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
                     retried_stream = true;
                     continue;
                 }
@@ -2118,6 +2314,15 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
         let runtime_usage = step.step_usage.map(|u| u.to_json(api_bridge));
         if let Some(u) = &step.step_usage {
             total_usage.add_from(u);
+            if opts.subagent_depth == 0 {
+                let step_ctx = u
+                    .input_tokens
+                    .saturating_add(u.cache_read_input_tokens)
+                    .saturating_add(u.cache_creation_input_tokens);
+                if step_ctx > 0 {
+                    total_usage.last_main_context_tokens = step_ctx;
+                }
+            }
             if let Some(acc) = &opts.usage_acc {
                 *acc.lock().unwrap() = total_usage;
             }

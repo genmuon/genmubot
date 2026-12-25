@@ -27,6 +27,7 @@ const MAX_SPACE_LISTINGS: usize = 64;
 pub(crate) const BOOKMARK: &str = "space";
 pub(crate) const MENU: &str = "space-menu";
 pub(crate) const ADD: &str = "space-add";
+pub(crate) const BATCH_MOVE: &str = "space-batch-move";
 /// The … key of the title's path and the menu of folders it opens.
 pub(crate) const CRUMBS: &str = "space-crumbs";
 /// The card a file opens in over the window, as a letter does from the mail widget: the pane
@@ -276,7 +277,7 @@ pub struct SpaceState {
     recent: Option<Result<Vec<Value>, String>>,
     selecting: bool,
     selected_paths: HashSet<String>,
-    batch_moving: bool,
+    last_selected: Option<String>,
     batch_confirm_delete: bool,
     versions: Option<Result<Vec<Value>, String>>,
     /// The version looked at: its id and what it said.
@@ -475,10 +476,24 @@ impl SpaceState {
         self.deleting = None;
     }
 
+    pub(super) fn enter_selection(&mut self, initial: Option<String>) {
+        self.close_menus();
+        self.moving = None;
+        self.selecting = true;
+        self.selected_paths.clear();
+        self.batch_confirm_delete = false;
+        if let Some(path) = initial {
+            self.selected_paths.insert(path.clone());
+            self.last_selected = Some(path);
+        } else {
+            self.last_selected = None;
+        }
+    }
+
     pub(super) fn exit_selection(&mut self) {
         self.selecting = false;
         self.selected_paths.clear();
-        self.batch_moving = false;
+        self.last_selected = None;
         self.batch_confirm_delete = false;
     }
 }
@@ -1013,13 +1028,29 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
                         space
                             .selected_paths
                             .retain(|p| allowed.contains(p.as_str()));
+                        if space
+                            .last_selected
+                            .as_deref()
+                            .is_some_and(|p| !allowed.contains(p))
+                        {
+                            space.last_selected = None;
+                        }
                     }
-                    Err(_) => space.selected_paths.clear(),
+                    Err(_) => {
+                        space.selected_paths.clear();
+                        space.last_selected = None;
+                    }
                 }
-                if space.selected_paths.is_empty() {
-                    space.batch_moving = false;
+                let empty_selection = space.selected_paths.is_empty();
+                if empty_selection {
                     space.batch_confirm_delete = false;
                 }
+                space.insert_listing(path.clone(), listing);
+                if empty_selection && s.panel.as_deref() == Some(BATCH_MOVE) {
+                    super::panels::close(s);
+                }
+                arrive(s, &path);
+                return true;
             }
             space.insert_listing(path.clone(), listing);
             arrive(s, &path);
@@ -1028,9 +1059,10 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             if path == "company" {
                 space.company = Some(false);
             }
-            if space.selecting && space.folder() == path {
+            let cleared_selection = space.selecting && space.folder() == path;
+            if cleared_selection {
                 space.selected_paths.clear();
-                space.batch_moving = false;
+                space.last_selected = None;
                 space.batch_confirm_delete = false;
             }
             if space
@@ -1041,6 +1073,9 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
                 space.going = None;
             }
             space.insert_listing(path, Err(error));
+            if cleared_selection && s.panel.as_deref() == Some(BATCH_MOVE) {
+                super::panels::close(s);
+            }
         }
         (Op::Image(path), reply) => {
             let image = match (reply, &s.images) {
@@ -1359,9 +1394,11 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
         }
         (_, Err(error)) => {
             space.deleting = None;
-            space.batch_moving = false;
             space.batch_confirm_delete = false;
             space.error = Some(error);
+            if s.panel.as_deref() == Some(BATCH_MOVE) {
+                super::panels::close(s);
+            }
         }
         _ => {}
     }
@@ -1448,6 +1485,8 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
     let session = s.backend_session.filter(|_| s.ready);
     let changed = s.space.session != session;
     if changed {
+        // Its menu closes too: left open with nothing drawn, it would hold the window's shortcuts.
+        leave_selection(s);
         s.space.begin(session);
         for editor in s.pages.values_mut() {
             editor.ask = None;
@@ -1457,7 +1496,7 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
     }
     if session.is_none() || !shown(s) {
         if !shown(s) {
-            s.space.exit_selection();
+            leave_selection(s);
         }
         if !shown(s) && !card_open(s) {
             s.space.clear_pictures();
@@ -1468,7 +1507,7 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
     let mut wanted = Vec::new();
     if !s.space.listings.contains_key(&folder) || s.space.seen.as_ref() != Some(&folder) {
         if s.space.seen.as_ref() != Some(&folder) {
-            s.space.exit_selection();
+            leave_selection(s);
         }
         s.space.seen = Some(folder.clone());
         wanted.push(Op::List(folder.clone()));
@@ -1828,13 +1867,13 @@ fn press(s: &mut State, item: &Value) {
     };
     match kind {
         "folder" => {
-            s.space.exit_selection();
+            leave_selection(s);
             s.space.trail.push((path.to_owned(), title(&normalized)));
         }
         "page" | "table" | "image" => s.space.shown = Some(normalized),
         _ if sheet::is_sheet(&normalized) => s.space.shown = Some(normalized),
         "trash" => {
-            s.space.exit_selection();
+            leave_selection(s);
             s.space.trash = None;
             s.space.shown = Some(normalized);
         }
@@ -1930,7 +1969,7 @@ pub(crate) fn show(s: &mut State, path: &str) {
 /// A search or recent result: the pane goes where it is and opens it.
 pub(super) fn go(s: &mut State, item: &Value) {
     let path = item["path"].as_str().unwrap_or_default();
-    s.space.exit_selection();
+    leave_selection(s);
     s.space.trail = trail_of(s, parent(path));
     s.space.shown = None;
     s.space.search = None;
@@ -1941,7 +1980,7 @@ pub(super) fn go(s: &mut State, item: &Value) {
 
 fn back(s: &mut State) {
     s.space.close_menus();
-    s.space.exit_selection();
+    leave_selection(s);
     s.space.error = None;
     if s.space
         .shown
@@ -1988,7 +2027,7 @@ fn open_history(s: &mut State) {
 }
 
 fn toggle_search(s: &mut State) {
-    s.space.exit_selection();
+    leave_selection(s);
     s.space.found = None;
     s.space.asked = None;
     s.space.search = match s.space.search.take() {
@@ -2003,7 +2042,7 @@ fn toggle_search(s: &mut State) {
 
 fn open_recent(s: &mut State) {
     s.space.close_menus();
-    s.space.exit_selection();
+    leave_selection(s);
     s.space.error = None;
     s.space.search = None;
     s.space.found = None;
@@ -2045,6 +2084,32 @@ fn toggle_add(s: &mut State) {
     }
 }
 
+fn toggle_batch_move(s: &mut State) {
+    if s.panel.as_deref() == Some(BATCH_MOVE) {
+        super::panels::close(s);
+    } else {
+        s.space.close_menus();
+        s.space.batch_confirm_delete = false;
+        s.panel = Some(BATCH_MOVE.into());
+        s.menu_at = None;
+    }
+}
+
+pub(super) fn leave_selection(s: &mut State) {
+    if s.panel.as_deref() == Some(BATCH_MOVE) {
+        super::panels::close(s);
+    }
+    s.space.exit_selection();
+}
+
+pub(super) fn escape_selection(s: &mut State) -> bool {
+    if !s.space.selecting {
+        return false;
+    }
+    leave_selection(s);
+    true
+}
+
 fn show_recent(s: &State) -> bool {
     let space = &s.space;
     space.inside().is_none()
@@ -2059,81 +2124,85 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
     let writable = space.can_add();
     let deep = inside.is_some() || !space.trail.is_empty();
     let listing = space.listings.get(space.folder());
-    let name = match inside {
-        Some(item) => title(item),
-        None => space
-            .trail
-            .last()
-            .map_or_else(|| tr("资料空间"), |(_, name)| name.clone()),
-    };
-    let mut header = super::island_dock::header("space-header");
-    if inside.is_none() && !deep {
-        header = header.children(super::island_dock::heading_mark(s, k, BOOKMARK));
-    }
-    // Inside a folder the title is the way back; the trash and a folder's permissions are not
-    // folders, and keep the arrow.
-    if inside.is_some() {
-        header = header.child(icon_button(
-            "space-back",
-            tr("返回"),
-            &icons::ARROW_LEFT,
-            28.0,
+    let header = if space.selecting && inside.is_none() && space.search.is_none() {
+        selection_header(s, k, listing)
+    } else {
+        let name = match inside {
+            Some(item) => title(item),
+            None => space
+                .trail
+                .last()
+                .map_or_else(|| tr("资料空间"), |(_, name)| name.clone()),
+        };
+        let mut header = super::island_dock::header("space-header");
+        if inside.is_none() && !deep {
+            header = header.children(super::island_dock::heading_mark(s, k, BOOKMARK));
+        }
+        // Inside a folder the title is the way back; the trash and a folder's permissions are not
+        // folders, and keep the arrow.
+        if inside.is_some() {
+            header = header.child(icon_button(
+                "space-back",
+                tr("返回"),
+                &icons::ARROW_LEFT,
+                28.0,
+                k,
+                back,
+            ));
+        }
+        let key_size = super::island_dock::key_size(s, BOOKMARK);
+        header = header
+            .child(if inside.is_none() && deep {
+                crumbs(s, k, name)
+            } else {
+                heading(k, "space-title", name, deep)
+            })
+            .children(show_recent(s).then(|| {
+                icon_button(
+                    "space-recent",
+                    tr("最近"),
+                    &icons::CLOCK,
+                    key_size,
+                    k,
+                    open_recent,
+                )
+            }))
+            .children(inside.is_none().then(|| {
+                icon_button(
+                    "space-search",
+                    tr("搜索"),
+                    &icons::SEARCH,
+                    key_size,
+                    k,
+                    toggle_search,
+                )
+                // Closing the search takes its field away, and the key takes the focus from it.
+                .preserve_focus_on_press(
+                    !super::quota::PHONE && space.search.as_ref().is_none_or(|edit| !edit.focused),
+                )
+            }))
+            .children(writable.then(|| {
+                s.motion.mark_mounted_anchor(ADD);
+                icon_button_off(
+                    ADD,
+                    tr("新建"),
+                    &icons::PLUS,
+                    key_size,
+                    k,
+                    !s.ready || space.busy(),
+                    toggle_add,
+                )
+            }));
+        super::island_dock::header_actions(
+            s,
             k,
-            back,
-        ));
-    }
-    let key_size = super::island_dock::key_size(s, BOOKMARK);
-    header = header
-        .child(if inside.is_none() && deep {
-            crumbs(s, k, name)
-        } else {
-            heading(k, "space-title", name, deep)
-        })
-        .children(show_recent(s).then(|| {
-            icon_button(
-                "space-recent",
-                tr("最近"),
-                &icons::CLOCK,
-                key_size,
-                k,
-                open_recent,
-            )
-        }))
-        .children(inside.is_none().then(|| {
-            icon_button(
-                "space-search",
-                tr("搜索"),
-                &icons::SEARCH,
-                key_size,
-                k,
-                toggle_search,
-            )
-            // Closing the search takes its field away, and the key takes the focus from it.
-            .preserve_focus_on_press(
-                !super::quota::PHONE && space.search.as_ref().is_none_or(|edit| !edit.focused),
-            )
-        }))
-        .children(writable.then(|| {
-            s.motion.mark_mounted_anchor(ADD);
-            icon_button_off(
-                ADD,
-                tr("新建"),
-                &icons::PLUS,
-                key_size,
-                k,
-                !s.ready || space.busy(),
-                toggle_add,
-            )
-        }));
-    let header = super::island_dock::header_actions(
-        s,
-        k,
-        BOOKMARK,
-        "space-header",
-        header,
-        None,
-        "space-minimize",
-    );
+            BOOKMARK,
+            "space-header",
+            header,
+            None,
+            "space-minimize",
+        )
+    };
     let mut body = col()
         .key("space-body")
         .w_full()
@@ -2605,300 +2674,236 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
     out
 }
 
-fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'a str>) -> El {
-    let space = &s.space;
-    if !space.selecting {
-        return row()
-            .key("space-folder-toolbar")
-            .w_full()
-            .center_y()
-            .child(el().grow(1.0))
-            .child(
-                crate::theme::Button::new(tr("多选"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .disabled(!s.ready || space.busy())
-                    .on_press(|s: &mut State| {
-                        s.space.close_menus();
-                        s.space.moving = None;
-                        s.space.selecting = true;
-                        s.space.selected_paths.clear();
-                        s.space.batch_moving = false;
-                        s.space.batch_confirm_delete = false;
-                    })
-                    .build_beside_chat(s, k)
-                    .key("space-select-toggle"),
-            );
+fn can_multi_select(s: &State) -> bool {
+    let folder = s.space.folder();
+    let Some(Ok((items, writable))) = s.space.listings.get(folder) else {
+        return false;
+    };
+    selectable_paths(folder, items, *writable).take(2).count() >= 2
+}
+
+fn select_item(s: &mut State, path: &str, range: bool) {
+    if !s.ready || s.space.busy() {
+        return;
     }
-    let can_move = space.folder() != "company";
-    // Only the first batch and one extra path (for the limit warning) are needed.
-    let mut count = 0;
-    let mut all_paths = Vec::new();
-    for path in selectable {
-        count += usize::from(space.selected_paths.contains(path));
-        if all_paths.len() <= BATCH_LIMIT {
-            all_paths.push(path.to_owned());
+    s.space.close_menus();
+    s.space.moving = None;
+    if matches!(s.panel.as_deref(), Some(MENU | ADD | CRUMBS | BATCH_MOVE)) {
+        super::panels::close(s);
+    }
+    if !s.space.selecting {
+        s.space.selecting = true;
+        s.space.selected_paths.clear();
+        s.space.batch_confirm_delete = false;
+    }
+    if range && let Some(anchor) = s.space.last_selected.clone() {
+        let folder = s.space.folder();
+        if let Some(Ok((items, writable))) = s.space.listings.get(folder) {
+            let ordered: Vec<String> = selectable_paths(folder, items, *writable)
+                .map(str::to_owned)
+                .collect();
+            if let (Some(a), Some(b)) = (
+                ordered.iter().position(|p| p == &anchor),
+                ordered.iter().position(|p| p == path),
+            ) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let mut current = selected_for_batch(s).len();
+                let mut hit_limit = false;
+                for p in &ordered[lo..=hi] {
+                    if s.space.selected_paths.contains(p) {
+                        continue;
+                    }
+                    if current >= BATCH_LIMIT {
+                        hit_limit = true;
+                        break;
+                    }
+                    s.space.selected_paths.insert(p.clone());
+                    current += 1;
+                }
+                if hit_limit {
+                    s.space.error = Some(BATCH_LIMIT_ERROR.into());
+                } else if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
+                    s.space.error = None;
+                }
+                return;
+            }
         }
     }
-    let all_selected = count >= all_paths.len().min(BATCH_LIMIT);
+    if s.space.selected_paths.remove(path) {
+        if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
+            s.space.error = None;
+        }
+        if selected_for_batch(s).is_empty() {
+            s.space.batch_confirm_delete = false;
+            if s.panel.as_deref() == Some(BATCH_MOVE) {
+                super::panels::close(s);
+            }
+        }
+    } else if selected_for_batch(s).len() >= BATCH_LIMIT {
+        s.space.error = Some(BATCH_LIMIT_ERROR.into());
+    } else {
+        s.space.selected_paths.insert(path.to_owned());
+        s.space.last_selected = Some(path.to_owned());
+    }
+}
+
+fn selection_header(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
+    let space = &s.space;
+    let can_move = space.folder() != "company";
+    let mut count = 0;
+    let mut all_paths = Vec::new();
+    if let Some(Ok((items, writable))) = listing {
+        for path in selectable_paths(space.folder(), items, *writable) {
+            count += usize::from(space.selected_paths.contains(path));
+            if all_paths.len() <= BATCH_LIMIT {
+                all_paths.push(path.to_owned());
+            }
+        }
+    }
+    let cap = all_paths.len().min(BATCH_LIMIT);
+    let all_selected = cap > 0 && count >= cap;
     let off = !s.ready || space.busy() || count == 0 || count > BATCH_LIMIT;
-    let mut bar = col().key("space-selection-bar").w_full().gap(8.0).child(
-        crate::theme::card(k)
-            .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text(genmubot_client_core::i18n::t(
-                            "已选 {0} 项",
-                            &[&count.to_string()],
-                        ))
-                        .key("space-selected-count")
-                        .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(
-                        crate::theme::Button::new(tr(if all_selected {
-                            "取消全选"
-                        } else {
-                            "全选"
-                        }))
-                        .control_size(rune_kit::ControlSize::Small)
-                        .variant(rune_kit::ButtonVariant::Ghost)
-                        .on_press(move |s: &mut State| {
-                            if all_selected {
-                                s.space.selected_paths.clear();
-                                s.space.batch_moving = false;
-                                s.space.batch_confirm_delete = false;
-                                if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
-                                    s.space.error = None;
-                                }
-                            } else if all_paths.len() > BATCH_LIMIT {
-                                s.space.selected_paths =
-                                    all_paths.iter().take(BATCH_LIMIT).cloned().collect();
-                                s.space.error = Some(BATCH_LIMIT_ERROR.into());
-                            } else {
-                                s.space.selected_paths = all_paths.iter().cloned().collect();
-                                if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
-                                    s.space.error = None;
-                                }
-                            }
-                        })
-                        .build_beside_chat(s, k)
-                        .key("space-select-all"),
-                    )
-                    .child(
-                        crate::theme::Button::new(tr("完成"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Ghost)
-                            .on_press(|s: &mut State| s.space.exit_selection())
-                            .build_beside_chat(s, k)
-                            .key("space-select-done"),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .children(can_move.then(|| {
-                        crate::theme::Button::new(tr("移动"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Neutral)
-                            .disabled(off)
-                            .on_press(|s: &mut State| {
-                                s.space.batch_confirm_delete = false;
-                                s.space.batch_moving = !s.space.batch_moving;
-                            })
-                            .build_beside_chat(s, k)
-                            .key("space-batch-move")
-                    }))
-                    .child(
-                        crate::theme::Button::new(tr("删除"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Danger)
-                            .disabled(off)
-                            .on_press(|s: &mut State| {
-                                s.space.batch_moving = false;
-                                s.space.batch_confirm_delete = !s.space.batch_confirm_delete;
-                            })
-                            .build_beside_chat(s, k)
-                            .key("space-batch-delete"),
-                    ),
-            ),
-    );
-    if can_move && space.batch_moving && count > 0 {
-        let destinations = batch_destinations(s);
-        let mut picker = crate::theme::card(k)
-            .key("space-batch-move-picker")
-            .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(genmubot_client_core::i18n::t(
-                            "将选中的 {0} 项移到…",
-                            &[&count.to_string()],
-                        ))
-                        .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(
-                        crate::theme::Button::new(tr("取消"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Ghost)
-                            .on_press(|s: &mut State| s.space.batch_moving = false)
-                            .build_beside_chat(s, k)
-                            .key("space-batch-move-cancel"),
-                    ),
-            );
-        if destinations.is_empty() {
-            picker = picker.child(
-                text(tr("没有可移入的文件夹"))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted),
-            );
-        } else {
-            let mut choices = col().w_full().gap(2.0);
-            for (dest, label) in destinations {
-                let target = dest.clone();
-                let item = pressable(
-                    s,
-                    k,
-                    row()
-                        .key(format!("space-batch-move-to-{dest}"))
-                        .w_full()
-                        .h(32.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(crate::theme::radius::MD)
-                        .role("button")
-                        .label(label.clone())
-                        .focusable(true)
-                        .child(
-                            rune::icon(&super::panels::icons::FOLDER, 16.0)
-                                .color(k.c.icon_base)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(label)
-                                .font(font(k, 13.0, 400.0))
-                                .color(k.c.text_base)
-                                .max_lines(1)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                )
-                .on_press(move |s: &mut State| {
-                    if s.space.folder() == "company" {
-                        s.space.batch_moving = false;
-                        return;
-                    }
-                    let paths = selected_for_batch(s);
-                    if paths.is_empty() {
-                        return;
-                    }
-                    if paths.len() > BATCH_LIMIT {
-                        s.space.batch_moving = false;
-                        s.space.error = Some(BATCH_LIMIT_ERROR.into());
-                        return;
+    let key_size = super::island_dock::key_size(s, BOOKMARK);
+    let select_label = tr(if all_selected {
+        "取消全选"
+    } else {
+        "全选"
+    });
+    let select_all = goes_on_typing(
+        s,
+        super::checkbox::Checkbox::new(all_selected)
+            .mixed(count > 0 && !all_selected)
+            .label(select_label.clone())
+            .hide_label()
+            .disabled(all_paths.is_empty() || !s.ready || space.busy())
+            .on_toggle(move |s: &mut State| {
+                if all_selected {
+                    s.space.selected_paths.clear();
+                    s.space.last_selected = None;
+                    s.space.batch_confirm_delete = false;
+                    if s.panel.as_deref() == Some(BATCH_MOVE) {
+                        super::panels::close(s);
                     }
                     if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
                         s.space.error = None;
                     }
-                    if let Some(action) = s.space.queue(Op::Batch {
-                        action: "move",
-                        paths,
-                        to: Some(target.clone()),
-                    }) {
-                        s.dispatch(action);
+                } else if all_paths.len() > BATCH_LIMIT {
+                    s.space.selected_paths = all_paths.iter().take(BATCH_LIMIT).cloned().collect();
+                    s.space.error = Some(BATCH_LIMIT_ERROR.into());
+                } else {
+                    s.space.selected_paths = all_paths.iter().cloned().collect();
+                    if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
+                        s.space.error = None;
                     }
-                });
-                choices = choices.child(item);
-            }
-            picker = picker.child(choices);
-        }
-        bar = bar.child(picker);
-    }
-    if space.batch_confirm_delete && count > 0 {
-        let confirm = crate::theme::card(k)
-            .key("space-batch-delete-confirm-bar")
-            .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(8.0)
-            .child(
-                text(genmubot_client_core::i18n::t(
-                    "删除选中的 {0} 项？",
-                    &[&count.to_string()],
-                ))
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
+                }
+            })
+            .build(k),
+    )
+    .key("space-select-all")
+    .ml(1.0)
+    .cursor(rune::Cursor::Default)
+    .help(select_label);
+    let summary = row()
+        .key("space-selection-bar")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .child(select_all)
+        .child(
+            text(genmubot_client_core::i18n::t(
+                "已选 {0} 项",
+                &[&count.to_string()],
+            ))
+            .key("space-selected-count")
+            .font(crate::theme::tnum(crate::theme::font(k, 13.0, 600.0)))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    super::island_dock::header("space-header")
+        .child(summary)
+        .children(can_move.then(|| {
+            s.motion.mark_mounted_anchor(BATCH_MOVE);
+            icon_button_off(
+                BATCH_MOVE,
+                tr("移动到…"),
+                &super::panels::icons::FOLDER,
+                key_size,
+                k,
+                off,
+                toggle_batch_move,
             )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(el().grow(1.0))
-                    .child(
-                        crate::theme::Button::new(tr("取消"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Ghost)
-                            .on_press(|s: &mut State| s.space.batch_confirm_delete = false)
-                            .build_beside_chat(s, k)
-                            .key("space-batch-delete-cancel"),
-                    )
-                    .child(
-                        crate::theme::Button::new(tr("确认删除"))
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(rune_kit::ButtonVariant::Danger)
-                            .disabled(off)
-                            .on_press(|s: &mut State| {
-                                let paths = selected_for_batch(s);
-                                if paths.is_empty() {
-                                    return;
-                                }
-                                if paths.len() > BATCH_LIMIT {
-                                    s.space.batch_confirm_delete = false;
-                                    s.space.error = Some(BATCH_LIMIT_ERROR.into());
-                                    return;
-                                }
-                                if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
-                                    s.space.error = None;
-                                }
-                                if let Some(action) = s.space.queue(Op::Batch {
-                                    action: "delete",
-                                    paths,
-                                    to: None,
-                                }) {
-                                    s.dispatch(action);
-                                }
-                            })
-                            .build_beside_chat(s, k)
-                            .key("space-batch-delete-confirm"),
-                    ),
-            );
-        bar = bar.child(confirm);
+        }))
+        .child(icon_button_off(
+            "space-batch-delete",
+            tr("删除"),
+            &icons::TRASH_2,
+            key_size,
+            k,
+            off,
+            |s| {
+                if s.panel.as_deref() == Some(BATCH_MOVE) {
+                    super::panels::close(s);
+                }
+                s.space.deleting = None;
+                s.space.batch_confirm_delete = true;
+            },
+        ))
+        .child(icon_button(
+            "space-select-done",
+            tr("完成"),
+            &icons::X,
+            key_size,
+            k,
+            leave_selection,
+        ))
+}
+
+pub(super) fn batch_move_menu(s: &State) -> Option<super::menu::Menu> {
+    if !s.space.selecting || s.space.folder() == "company" || selected_for_batch(s).is_empty() {
+        return None;
     }
-    bar
+    let destinations = batch_destinations(s);
+    let mut menu = super::menu::Menu::new(240.0);
+    if destinations.is_empty() {
+        return Some(
+            menu.item("space-batch-move-empty", tr("没有可移入的文件夹"), |_| {})
+                .disabled(true),
+        );
+    }
+    for (dest, label) in destinations {
+        let target = dest.clone();
+        menu = menu
+            .item(format!("space-batch-move-to-{dest}"), label, move |s| {
+                super::panels::close(s);
+                if s.space.folder() == "company" {
+                    return;
+                }
+                let paths = selected_for_batch(s);
+                if paths.is_empty() {
+                    return;
+                }
+                if paths.len() > BATCH_LIMIT {
+                    s.space.error = Some(BATCH_LIMIT_ERROR.into());
+                    return;
+                }
+                if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
+                    s.space.error = None;
+                }
+                if let Some(action) = s.space.queue(Op::Batch {
+                    action: "move",
+                    paths,
+                    to: Some(target.clone()),
+                }) {
+                    s.dispatch(action);
+                }
+            })
+            .icon(&super::panels::icons::FOLDER);
+    }
+    Some(menu)
 }
 
 fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
@@ -2927,7 +2932,7 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
         }
         Some(Ok((items, writable))) => (items, *writable),
     };
-    let list = if !space.folder().is_empty() && items.len() > 60 {
+    if !space.folder().is_empty() && items.len() > 60 {
         let row_kit = k.clone();
         fn item_at(s: &State, i: usize) -> Option<&Value> {
             let space = &s.space;
@@ -2975,16 +2980,6 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
             return empty_note(k, "空文件夹");
         }
         listed(k, rows)
-    };
-    let mut selectable = selectable_paths(space.folder(), items, writable).peekable();
-    if selectable.peek().is_none() {
-        list
-    } else {
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(selection_toolbar(s, k, selectable))
-            .child(list)
     }
 }
 
@@ -3051,7 +3046,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
             lead,
             &title(item),
             k.c.text_base,
-            (!under.is_empty()).then_some(under),
+            None,
             None,
         )
         .min_h(44.0);
@@ -3059,6 +3054,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
             return row_el.px(8.0).opacity(0.6);
         }
         let toggle_path = path.clone();
+        let shift_path = path.clone();
         return super::list_row::states(
             k,
             goes_on_typing(s, row_el)
@@ -3069,20 +3065,9 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
                 .focusable(true),
             checked,
         )
-        .on_press(move |s: &mut State| {
-            if s.space.selected_paths.remove(&toggle_path) {
-                if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
-                    s.space.error = None;
-                }
-                if selected_for_batch(s).is_empty() {
-                    s.space.batch_moving = false;
-                    s.space.batch_confirm_delete = false;
-                }
-            } else if selected_for_batch(s).len() >= BATCH_LIMIT {
-                s.space.error = Some(BATCH_LIMIT_ERROR.into());
-            } else {
-                s.space.selected_paths.insert(toggle_path.clone());
-            }
+        .on_press(move |s: &mut State| select_item(s, &toggle_path, false))
+        .on_press_with(rune::Mods::SHIFT, move |s: &mut State| {
+            select_item(s, &shift_path, true)
         });
     }
     let lead = tile(k, mark(item));
@@ -3126,6 +3111,17 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
         .focusable(true),
     )
     .on_press(move |s: &mut State| press(s, &target));
+    if actions {
+        let cmd_path = path.clone();
+        let shift_path = path.clone();
+        line = line
+            .on_press_with(rune::Mods::CMD, move |s: &mut State| {
+                select_item(s, &cmd_path, false)
+            })
+            .on_press_with(rune::Mods::SHIFT, move |s: &mut State| {
+                select_item(s, &shift_path, true)
+            });
+    }
     if item["fixed"] != true {
         line = carry(line, item, s.space.session);
     }
@@ -3317,10 +3313,7 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
 }
 
 pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
-    if panel == ADD {
-        return Some(ADD.to_owned());
-    }
-    if panel == CRUMBS {
+    if matches!(panel, ADD | CRUMBS | BATCH_MOVE) {
         return Some(panel.to_owned());
     }
     let path = s.space.menu.as_ref()?["path"].as_str()?;
@@ -3365,6 +3358,13 @@ pub(super) fn item_menu(s: &State) -> Option<super::menu::Menu> {
     }
     if item["edit"] != true {
         return Some(menu);
+    }
+    if can_multi_select(s) {
+        let select_path = path.clone();
+        menu = menu.item("space-select-toggle", tr("多选"), move |s| {
+            super::panels::close(s);
+            s.space.enter_selection(Some(select_path.clone()));
+        });
     }
     let carried = item.clone();
     Some(
@@ -3617,13 +3617,68 @@ fn file(k: &Kit, item: &Value) -> El {
         )))
 }
 
+pub(super) fn confirming_delete(s: &State) -> bool {
+    s.space
+        .deleting
+        .as_ref()
+        .is_some_and(|item| item["path"].is_string())
+        || (s.space.batch_confirm_delete && !selected_for_batch(s).is_empty())
+}
+
 pub(super) fn dismiss_delete(s: &mut State) {
     if !s.space.busy() {
         s.space.deleting = None;
+        s.space.batch_confirm_delete = false;
     }
 }
 
 pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El> {
+    if s.space.deleting.is_none() && s.space.batch_confirm_delete {
+        let count = selected_for_batch(s).len();
+        if count == 0 {
+            return None;
+        }
+        let title = genmubot_client_core::i18n::t("删除选中的 {0} 项？", &[&count.to_string()]);
+        let details = tr("会放进回收站，30 天内可以恢复。");
+        let confirm_label = tr("删除");
+        let blocked = !s.ready || count > BATCH_LIMIT;
+        return Some(
+            super::confirm_dialog::Confirm::ask(
+                k,
+                (&title, &details, &confirm_label),
+                ("space-batch-delete-cancel", "space-batch-delete-confirm"),
+                (true, s.space.busy(), blocked),
+            )
+            .overlay(
+                (s, k, &details),
+                (None, "space-delete", [width, height]),
+                |s| s.space.batch_confirm_delete = false,
+                |s| {
+                    let paths = selected_for_batch(s);
+                    if paths.is_empty() {
+                        s.space.batch_confirm_delete = false;
+                        return;
+                    }
+                    if paths.len() > BATCH_LIMIT {
+                        s.space.batch_confirm_delete = false;
+                        s.space.error = Some(BATCH_LIMIT_ERROR.into());
+                        return;
+                    }
+                    if s.space.error.as_deref() == Some(BATCH_LIMIT_ERROR) {
+                        s.space.error = None;
+                    }
+                    if let Some(action) = s.space.queue(Op::Batch {
+                        action: "delete",
+                        paths,
+                        to: None,
+                    }) {
+                        s.dispatch(action);
+                    }
+                },
+                dismiss_delete,
+            ),
+        );
+    }
     let item = s.space.deleting.as_ref()?;
     let path = item["path"].as_str()?.to_owned();
     // From the trash, for good.

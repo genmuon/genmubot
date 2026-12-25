@@ -348,6 +348,9 @@ pub(super) fn reject_claimed(
     }
     tx.commit()?;
     drop(c);
+    if claimed {
+        permission::wake(&id);
+    }
     if let Some(room) = failed_room {
         a.sync.bump_bots();
         a.sync.bump_chat(&room);
@@ -592,14 +595,7 @@ fn record(
             None
         };
         let room = rooms::room_of(&tx, task);
-        let thread = if a.hooks.policy().shared(a) {
-            a.hooks
-                .policy()
-                .central_task_thread(&tx, task)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let thread = crate::effective_task_thread(a, &tx, task);
         tx.commit()?;
         (action, automatic, room, thread)
     };
@@ -1077,7 +1073,7 @@ fn connector_open(
     if a.hooks.policy().read_only(a) {
         return Err("公司已将你的 Bot 设为只读".into());
     }
-    let error = "Could not check task connector permissions";
+    let error = "无法核对这项任务的连接器权限，请刷新后重试。";
     let starting: Option<String> = c
         .query_row(
             "SELECT connectors FROM task_access WHERE task_id=?1",
@@ -1118,15 +1114,15 @@ fn connector_write(
     if request.connector == crate::mail::CONNECTOR {
         let bot: String = c
             .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))
-            .map_err(|_| "Could not check task mailbox permissions")?;
+            .map_err(|_| "无法核对这项任务的邮箱权限，请刷新后重试。")?;
         crate::mail::mailbox_permitted(a, c, &a.connectors.store, &bot, &request.path)?;
     }
     if a.hooks.policy().shared(a) {
         let lineage =
-            fleet::lineage(c, task).map_err(|_| "Could not check task connector permissions")?;
+            fleet::lineage(c, task).map_err(|_| "无法核对这项任务的连接器权限，请刷新后重试。")?;
         for (_, bot) in lineage {
             let (access, _) = bot_config::run_settings(c, &bot)
-                .map_err(|_| "Could not check task connector permissions")?;
+                .map_err(|_| "无法核对这项任务的连接器权限，请刷新后重试。")?;
             if access == runner::Access::ReadOnly {
                 return Err("公司已将你的 Bot 设为只读".into());
             }
@@ -1216,7 +1212,7 @@ fn settle_failed_execution(a: &App, id: &str, action: &Value, error: &str) {
             Err(_) => ("failed", error),
             Ok(_) => (
                 "unknown",
-                "Could not save the result; check the service before retrying",
+                "操作可能已发出，但结果未能保存。请先到对应服务确认结果，避免重复操作。",
             ),
         };
     let result = json!({"error": error});
@@ -1501,14 +1497,7 @@ pub(super) async fn execute_action(
             );
         }
         let room = rooms::room_of(&tx, task);
-        let thread = if a.hooks.policy().shared(&a) {
-            a.hooks
-                .policy()
-                .central_task_thread(&tx, task)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let thread = crate::effective_task_thread(&a, &tx, task);
         // The outcome and its message commit together, so a turn that ends meanwhile cannot settle
         // a room step without the result. A failed message rolls back alone.
         let told = if resume_chat {

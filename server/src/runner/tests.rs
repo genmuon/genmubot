@@ -545,7 +545,7 @@ fn bots_in_the_space_still_cannot_see_each_other_or_the_data() {
     std::fs::create_dir_all(data.join("bot-workspaces")).unwrap();
     let paths = protected_paths(&data, &workspaces, &workspaces.join("Ann")).unwrap();
     assert!(paths.contains(&workspaces.join("Bo")));
-    assert!(paths.contains(&data.join("bot-workspaces")));
+    assert!(paths.contains(&data));
     assert!(!paths.contains(&workspaces.join("Ann")));
     assert!(!paths.contains(&home.join("Genmubot")));
 }
@@ -5000,4 +5000,273 @@ async fn official_claude_code_forks_before_the_deleted_reply() {
     }
     assert!(asked.lock().unwrap().iter().all(|(keyed, _)| *keyed));
     server.abort();
+}
+
+#[tokio::test]
+async fn multi_token_secret_redaction_holds_back_split_prefixes_and_protects_protocol_fields() {
+    let secret = "cap_token_7f9a2b4c6d8e013579bdf2468ace";
+    let overlap_short = "sk-live-123";
+    let overlap_long = "sk-live-123456789";
+    let tokens = vec![
+        secret.to_owned(),
+        overlap_short.to_owned(),
+        overlap_long.to_owned(),
+    ];
+
+    let frames = [
+        // Normal text + split secret across 3 deltas + trailing normal text.
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello there! Key="}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":&secret[..10]}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":&secret[10..23]}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{} done. ", &secret[23..])}}}),
+        // Overlapping prefix `sk-live-123` followed by `456789` must redact the full long secret, leaving no `456789` suffix.
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Next="}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sk-live-123"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"456789!"}}}),
+        // False-alarm prefix `cap_` followed by non-matching text flushes cleanly on divergence and stop.
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Also cap_"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"tain."}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}),
+        // Protocol fields `stop_reason` and `reasoning_output_tokens` stay intact.
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "stop_reason": "end_turn",
+            "result": format!("Final {secret}"),
+            "usage": {"input_tokens": 12, "output_tokens": 8, "reasoning_output_tokens": 4}
+        }),
+    ];
+    let raw = frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (tx, mut rx) = mpsc::channel(32);
+    let summary = stream::pump(raw.as_bytes(), "output", tx, "claude".into(), tokens, None)
+        .await
+        .unwrap();
+    assert!(summary.terminal_success);
+
+    let mut streamed_text = String::new();
+    let mut final_result = None;
+    while let Some((_, ev)) = rx.recv().await {
+        let serialized = ev.to_string();
+        assert!(!serialized.contains(secret), "leaked secret: {serialized}");
+        assert!(
+            !serialized.contains(overlap_short),
+            "leaked overlap: {serialized}"
+        );
+        assert!(
+            !serialized.contains("456789"),
+            "leaked tail of longer overlapping secret: {serialized}"
+        );
+        if ev["type"] == "stream_event"
+            && ev["event"]["type"] == "content_block_delta"
+            && ev["event"]["delta"]["type"] == "text_delta"
+        {
+            streamed_text.push_str(ev["event"]["delta"]["text"].as_str().unwrap());
+        } else if ev["type"] == "result" {
+            final_result = Some(ev);
+        }
+    }
+    assert_eq!(
+        streamed_text,
+        "Hello there! Key=[REDACTED_CAPABILITY] done. Next=[REDACTED_CAPABILITY]! Also cap_tain."
+    );
+    let res = final_result.expect("expected result event");
+    assert_eq!(res["stop_reason"], "end_turn");
+    assert_eq!(res["result"], "Final [REDACTED_CAPABILITY]");
+    let usage = stream::terminal_usage(&res).expect("expected terminal_usage");
+    assert_eq!(usage["usage"]["reasoning_output_tokens"], 4);
+}
+
+#[tokio::test]
+async fn claude_answers_a_follow_up_replayed_before_the_result_with_that_one_result() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (calls_tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let served_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lease = {
+        let served = served_once.clone();
+        crate::tool_proxy::ToolLease::start(
+            json!([]),
+            std::sync::Arc::new(move |_name, body| {
+                let _ = calls_tx.send(body.clone());
+                let served = served.clone();
+                Box::pin(async move {
+                    if body["wait"] == true {
+                        if !served.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            Ok(json!({
+                                "receipt": "674f1c80-e5d2-4331-88f9-bfc23a1d6cf8",
+                                "text": "second"
+                            }))
+                        } else {
+                            std::future::pending().await
+                        }
+                    } else {
+                        Ok(Value::Bool(true))
+                    }
+                })
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let mut child = tokio::process::Command::new("python3")
+        .args([
+            "-u",
+            "-c",
+            "import sys; sys.stdin.readline(); print('init_read', flush=True); sys.stdin.readline(); print('followup_read', flush=True); sys.stdin.read()",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+    let input = ClaudeInput::new(
+        lease.config().clone(),
+        child.stdin.take().unwrap(),
+        "turn 1".into(),
+        false,
+    );
+    let (mut out_writer, out_reader) = tokio::io::duplex(8192);
+    let (tx, mut events) = mpsc::channel(32);
+    let ended = std::sync::Arc::new(tokio::sync::Notify::new());
+    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    let pump_task = tokio::spawn(stream::pump_noting_with_activity(
+        out_reader,
+        "output",
+        tx,
+        "claude".into(),
+        Vec::new(),
+        None,
+        Some(ended.clone()),
+        Some(activity.clone()),
+        Some(input),
+    ));
+
+    let mut line = String::new();
+    child_stdout.read_line(&mut line).await.unwrap();
+    assert_eq!(line.trim(), "init_read");
+
+    // Emit init so ClaudeInput fetches and writes the live follow-up to stdin.
+    let init = json!({"type":"system","subtype":"init","session_id":"s-live"});
+    out_writer
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(calls.recv().await.unwrap(), json!({"wait": true}));
+    line.clear();
+    child_stdout.read_line(&mut line).await.unwrap();
+    assert_eq!(line.trim(), "followup_read");
+
+    // Claude takes the follow-up in while a tool runs, so the replay comes before the result.
+    let receipt = "674f1c80-e5d2-4331-88f9-bfc23a1d6cf8";
+    let replay = json!({"type":"user","isReplay":true,"uuid":receipt});
+    out_writer
+        .write_all(format!("{replay}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(calls.recv().await.unwrap(), json!({"received": receipt}));
+
+    let ended_fut = ended.notified();
+    tokio::pin!(ended_fut);
+    ended_fut.as_mut().enable();
+    let result = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "both answered",
+        "session_id": "s-live",
+        "usage": {"input_tokens": 20, "output_tokens": 10}
+    });
+    out_writer
+        .write_all(format!("{result}\n").as_bytes())
+        .await
+        .unwrap();
+    // No second result comes: waiting for one would leave the turn running until Stop.
+    tokio::time::timeout(Duration::from_secs(5), &mut ended_fut)
+        .await
+        .expect("the only result ends the turn");
+    // Its stdin is closed too, so the child leaves by itself.
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("stdin is closed")
+        .unwrap();
+    drop(out_writer);
+
+    let summary = pump_task.await.unwrap().unwrap();
+    assert!(summary.terminal_success);
+    let mut results = Vec::new();
+    while let Some((_, ev)) = events.recv().await {
+        if ev["type"] == "result" && ev.get("result").is_some() {
+            results.push(ev["result"].clone());
+        }
+    }
+    assert_eq!(results, vec![json!("both answered")]);
+}
+
+#[test]
+fn protected_paths_stabilizes_walls_hash_workspace_digest_caches_and_launch_error_classifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    // 1. Disjoint `data/` and `workspaces/`: post-Turn-1 WAL, checkpoints, and temp files in `data/`
+    //    do not change `protected_paths`.
+    let (data, workspaces) = (root.join("data"), root.join("workspaces"));
+    let project = workspaces.join("bot-1");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let before = protected_paths(&data, &workspaces, &project).unwrap();
+    assert!(before.contains(&data));
+    std::fs::write(data.join("usage.sqlite3-wal"), "wal").unwrap();
+    std::fs::create_dir_all(data.join("checkpoints")).unwrap();
+    std::fs::write(data.join(".tmp-atomic"), "tmp").unwrap();
+    std::fs::create_dir_all(data.join("vault-view-123")).unwrap();
+    let after = protected_paths(&data, &workspaces, &project).unwrap();
+    assert_eq!(before, after);
+
+    // 2. Nested `workspaces` under `data/`: pre-listed `usage.sqlite3-{wal,shm,journal}` and ignored
+    //    `.tmp*` / `vault-view-*` also keep `protected_paths` stable across WAL/temp churn.
+    let nested_data = root.join("nested-data");
+    let nested_ws = nested_data.join("bot-workspaces");
+    let nested_proj = nested_ws.join("bot-1");
+    std::fs::create_dir_all(&nested_proj).unwrap();
+    let nested_before = protected_paths(&nested_data, &nested_ws, &nested_proj).unwrap();
+    std::fs::write(nested_data.join("usage.sqlite3-wal"), "wal").unwrap();
+    std::fs::write(nested_data.join("usage.sqlite3-shm"), "shm").unwrap();
+    std::fs::write(nested_data.join(".tmp-999"), "tmp").unwrap();
+    std::fs::create_dir_all(nested_data.join("vault-view-999")).unwrap();
+    let nested_after = protected_paths(&nested_data, &nested_ws, &nested_proj).unwrap();
+    assert_eq!(nested_before, nested_after);
+
+    // 3. `warm_pool::workspace_digest` caches `(len, mtime)` and invalidates on edits.
+    std::fs::write(project.join("AGENTS.md"), "# V1").unwrap();
+    std::fs::create_dir_all(project.join("skills")).unwrap();
+    std::fs::write(project.join("skills/deploy.md"), "step 1").unwrap();
+    let d1 = warm_pool::workspace_digest(&project);
+    let d2 = warm_pool::workspace_digest(&project);
+    assert_eq!(d1, d2);
+    std::fs::write(project.join("skills/deploy.md"), "step 1 + step 2").unwrap();
+    let d3 = warm_pool::workspace_digest(&project);
+    assert_ne!(d1, d3);
+
+    // 4. `launch_error` reserves `"Cannot launch "` strictly for `ErrorKind::NotFound`.
+    let missing = launch_error("agent", &std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(missing.starts_with("Cannot launch agent;"));
+    let denied = launch_error(
+        "claude",
+        &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    );
+    assert!(!denied.starts_with("Cannot launch "));
+    assert!(denied.contains("没有权限启动 claude"));
+    let other = launch_error(
+        "codex",
+        &std::io::Error::other("resource temporarily unavailable"),
+    );
+    assert!(!other.starts_with("Cannot launch "));
+    assert!(other.contains("启动 codex 失败"));
 }

@@ -3007,8 +3007,7 @@ fn said_question(s: &State, action: &Value, k: &Kit) -> El {
     let count = questions.len();
     let key = format!("asked-{id}");
     let open = s.edits.contains_key(&key);
-    // As a reply's words are set.
-    let face = font(k, 15.0, 400.0).lh(line(k, 25.5));
+    let face = asked_face(k);
     let prompt = |i: usize| {
         let name = format!("asked-{id}-{i}");
         super::rich_links::prompt(s, k, name.clone(), &name, words(i), face)
@@ -3086,6 +3085,11 @@ fn said_question(s: &State, action: &Value, k: &Kit) -> El {
             .children(ended)
             .child(turn),
     )
+}
+
+/// What a card asks is set as a reply's words are: it is the Bot speaking.
+fn asked_face(k: &Kit) -> rune::TextStyle {
+    font(k, 15.0, 400.0).lh(line(k, 25.5))
 }
 
 fn action_card(s: &State, m: &Value, k: &Kit) -> El {
@@ -3244,7 +3248,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     format!("question-prompt-{id}-{index}"),
                     &format!("question-{id}-{index}"),
                     prompt,
-                    font(k, 14.0, 400.0),
+                    asked_face(k),
                 );
                 let heading = if count > 1 {
                     row()
@@ -3272,7 +3276,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                             .focus_return(answer.clone()),
                     );
                 }
-                let mut field = col().key(answer).gap(12.0);
+                // The answers and the line to write one's own, one list.
+                let mut field = col().key(answer).gap(8.0);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
                         .apart()
@@ -3332,75 +3337,103 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         },
                     ));
                 }
-                // A question without choices is already a request to type. Keep its
-                // editor and submit key in place, including while the answer is empty.
-                let disclosure = format!("direct-{id}-{payload_hash}-{index}");
-                let typing = !has_options || s.edits.contains_key(&disclosure);
                 if has_options {
                     field = field.child(options.build(k));
-                    let direct = super::quiet_disclosure(
-                        k,
-                        format!("question-direct-{id}-{index}"),
-                        tr("直接回答"),
-                        typing,
-                    )
-                    .ml(-6.0)
-                    .on_press(move |s: &mut State| {
-                        s.toggle_edit_flag(&disclosure);
-                    });
-                    // Keep the navigation keys together on multi-step forms.
-                    if count > 1 {
-                        field = field.child(direct.self_start());
-                    } else {
-                        footer.extend([direct, el().grow(1.0)]);
-                    }
-                }
-                if typing {
+                } else {
+                    // Nothing to press: the key that sends stays in place while the answer is empty.
                     show_submit = true;
-                    let bind = text_key.clone();
-                    let clear_choices = chosen_key.clone();
-                    let submit_id = id.clone();
-                    let hash = payload_hash.clone();
-                    let submit_questions = questions.clone();
-                    let next = step_key.clone();
-                    let answer_focused = s.edit(&text_key).focused;
-                    let mut answer_well = crate::theme::well(
-                        k,
-                        TextInput::new(&s.edit(&text_key))
-                            .width(None)
-                            .label(format!("{prompt}：{}", tr("直接回答")))
-                            .placeholder(tr("直接回答"))
-                            .disabled(!s.ready || s.busy)
-                            .on_edit(move |s: &mut State| s.edit_mut(&bind))
-                            .on_change(move |s: &mut State, _| {
-                                if !multiple {
-                                    s.edits.remove(&clear_choices);
-                                }
-                            })
-                            .on_submit(move |s: &mut State, _| {
-                                // Enter on an earlier question moves on; only the last sends.
-                                if index + 1 < count {
-                                    *s.edit_mut(&next) =
-                                        rune::TextEdit::new((index + 1).to_string());
-                                } else {
-                                    submit_answers(s, &submit_id, &hash, &submit_questions)
-                                }
-                            })
-                            .plain()
-                            .build(k),
-                        answer_focused,
-                    )
-                    .key(format!("question-answer-{id}-{index}"));
-                    if !answer_focused && s.ready && !s.busy {
-                        answer_well = answer_well.fill(crate::theme::inset_paper(k));
-                    }
-                    field = field.child(answer_well);
                 }
+                // The last row is where the owner writes an answer of their own: always there,
+                // nothing to open first. With answers above, it is one more row of that list.
+                let bind = text_key.clone();
+                let clear_choices = chosen_key.clone();
+                let submit_id = id.clone();
+                let hash = payload_hash.clone();
+                let submit_questions = questions.clone();
+                let next = step_key.clone();
+                let answer_focused = s.edit(&text_key).focused;
+                let off = !s.ready || s.busy;
+                let input = TextInput::new(&s.edit(&text_key))
+                    .width(None)
+                    .text_style(font(k, 15.0, 400.0))
+                    .label(format!("{prompt}：{}", tr("直接回答")))
+                    .placeholder(tr("直接回答"))
+                    .disabled(off)
+                    .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                    .on_change(move |s: &mut State, _| {
+                        if !multiple {
+                            s.edits.remove(&clear_choices);
+                        }
+                    })
+                    .on_submit(move |s: &mut State, _| {
+                        // Enter on an earlier question moves on; only the last sends.
+                        if index + 1 < count {
+                            *s.edit_mut(&next) = rune::TextEdit::new((index + 1).to_string());
+                        } else {
+                            submit_answers(s, &submit_id, &hash, &submit_questions)
+                        }
+                    })
+                    .plain()
+                    .build(k);
+                let mut line = row().w_full().center_y();
+                if has_options {
+                    use super::choice_group::{ANSWER_GAP, NUMBER_KEY};
+                    // Where the numbers stand, a pen: this row is written, not pressed. The
+                    // field brings 8 of its own room, so its words start under the answers'.
+                    line = line.gap(ANSWER_GAP - 8.0).child(
+                        el().size(NUMBER_KEY, NUMBER_KEY).center().child(
+                            rune::icon(&super::panels::icons::PENCIL, 16.0)
+                                .color(k.c.text_weak)
+                                .a11y_hidden(),
+                        ),
+                    );
+                }
+                line = line.child(input.grow(1.0).min_w(0.0));
+                let written = !s.edit(&text_key).text.trim().is_empty();
+                if instant && has_options && written {
+                    // Pressing an answer sends it, so the written one is sent from its own row,
+                    // by a key that is there once there are words to send.
+                    let can_send = !off && s.edit(&text_key).preedit().is_none();
+                    let send_id = id.clone();
+                    let hash = payload_hash.clone();
+                    let send_questions = questions.clone();
+                    line = line.pr(8.0).child(super::icon_key::icon_key_in(
+                        format!("answer-submit-{id}"),
+                        tr("发送"),
+                        &super::icons::ARROW_UP_SEND,
+                        28.0,
+                        k,
+                        super::icon_key::Look::accent().disabled(!can_send),
+                        move |s: &mut State| {
+                            if can_send {
+                                submit_answers(s, &send_id, &hash, &send_questions)
+                            }
+                        },
+                        |base| base,
+                    ));
+                }
+                // At rest it is one of the rows above, with no well's shade; typed in, the lit field.
+                let state = crate::theme::Field::new(answer_focused).disabled(!answer_focused);
+                let mut answer_well = crate::theme::well_state(k, line, state)
+                    .key(format!("question-answer-{id}-{index}"))
+                    // A press on its pen or its padding is a press in its field.
+                    .role("textbox")
+                    .min_h(super::choice_group::ANSWER_ROW);
+                if has_options {
+                    answer_well = answer_well.pl(super::choice_group::ANSWER_SIDE);
+                }
+                if !answer_focused {
+                    answer_well = answer_well.fill(crate::theme::inset_fill(k));
+                    if !off {
+                        answer_well = answer_well.hover(crate::theme::hover_fill(k));
+                    }
+                }
+                field = field.child(answer_well);
                 body.push(
                     col()
                         // Its bubble is this much tighter than a reply's.
                         .min_w((s.widgets.reply_room.get() - 12.).clamp(0., 320.))
-                        .gap(12.0)
+                        .gap(14.0)
                         .child(heading)
                         .child(field),
                 );
@@ -3449,7 +3482,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .build_wrapped(k)
                         .key(format!("question-next-{id}")),
                 );
-            } else if show_submit || ready {
+            } else if show_submit {
                 let submit_id = id.clone();
                 let hash = payload_hash.clone();
                 footer.push(
@@ -3710,7 +3743,7 @@ fn terminal_card(
             format!("terminal-prompt-{id}"),
             &format!("terminal-{id}"),
             prompt,
-            font(k, 14.0, 400.0),
+            asked_face(k),
         ));
     }
     let (block, copy_key) = terminal_command_block(s, k, id, command);
@@ -3889,7 +3922,7 @@ fn connect_card(
                     format!("connect-prompt-{id}"),
                     &format!("connect-{id}"),
                     words,
-                    font(k, 14.0, 400.0),
+                    asked_face(k),
                 )
                 .grow(1.0)
                 .shrink()
@@ -3949,7 +3982,7 @@ fn secret_card(s: &State, k: &Kit, action: &Value, body: &mut Vec<El>, footer: &
             format!("secret-prompt-{suffix}"),
             &format!("secret-{suffix}"),
             words,
-            font(k, 14.0, 400.0),
+            asked_face(k),
         )
     };
     let Some((bot, destination)) = bot

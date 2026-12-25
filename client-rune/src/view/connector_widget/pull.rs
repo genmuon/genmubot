@@ -6,6 +6,7 @@ use super::*;
 use crate::theme::{self, radius};
 use crate::view::badge::{Tone, badge};
 use crate::view::panels::{icons as picons, quiet_action, small_action, small_primary};
+use crate::view::readable::readable_memo;
 use crate::view::tabs::{choices, named};
 use crate::view::timeline::approvals::label as muted;
 use crate::view::{changes, code_block, diff, link_capsule, loading, markdown, menu::Menu, reader};
@@ -1430,7 +1431,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         s.images.is_some(),
         card::memo_env(s, k),
     );
-    let top = rune::memo("pull-discussion-top", base_ver, || {
+    let top = readable_memo("pull-discussion-top", base_ver, || {
         let said = |key: &str| pull_data[key].as_str().unwrap_or("").to_owned();
         let count = |key: &str| pull_data[key].as_u64().unwrap_or(0).to_string();
         let status_pill = pull_data
@@ -1522,7 +1523,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
             if replying {
                 thread_body(s, k, pull, pull_data, thread, true)
             } else {
-                rune::memo(
+                readable_memo(
                     format!("pull-discussion-thread-{ti}"),
                     (base_ver, ti, can_reply, reply_off),
                     || thread_body(s, k, pull, pull_data, thread, true),
@@ -1539,7 +1540,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     }
     let comments = pull_data.list("comments");
     if !comments.is_empty() || pull_data["more_comments"] == true {
-        page = page.child(rune::memo("pull-discussion-comments", base_ver, || {
+        page = page.child(readable_memo("pull-discussion-comments", base_ver, || {
             card::v(12.0)
                 .children(
                     comments
@@ -1924,7 +1925,7 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
                 } else {
                     let reply_off =
                         can_reply && !file_threads.is_empty() && (!s.ready || writing(s));
-                    rune::memo(
+                    readable_memo(
                         format!("pull-file-diff-{idx}"),
                         (
                             *page_rev,

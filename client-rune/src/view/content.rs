@@ -498,7 +498,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 .pt(if bleed { super::reader::TOP } else { 0.0 })
                 // The card's lower corners are rounded: the preview stops above them.
                 .pb(12.0)
-                .child(slot),
+                .child(super::readable::readable(slot)),
         );
     if widget.is_some() {
         return body;
@@ -617,7 +617,7 @@ pub(crate) fn mail_covered(s: &State) -> bool {
     let card = s.panel.as_deref() == Some(super::mail::CARD);
     (s.panel.is_some() && !card)
         || (s.stage.open.is_some() && !s.popouts.has_stage())
-        || s.space.deleting.is_some()
+        || super::space::confirming_delete(s)
         || s.connector_widgets.notion.deleting
         || super::island_dock::covers_content(s)
         || s.mail.confirming()

@@ -95,6 +95,10 @@ pub fn chat(s: &mut State) {
     if let Ok(texture) = std::env::var("GENMUBOT_SCENE_TEXTURE") {
         s.glass_mode = texture;
     }
+    // GENMUBOT_SCENE_GLASS=0..100: the glass opacity setting.
+    if let Some(tint) = env_parse("GENMUBOT_SCENE_GLASS") {
+        s.glass_tint = tint;
+    }
     s.developer = std::env::var_os("GENMUBOT_SCENE_DEVELOPER").is_some();
     s.ready = true;
     s.status = genmubot_client_core::i18n::t_server("已连接");
@@ -107,6 +111,24 @@ pub fn chat(s: &mut State) {
         json!({"id":"fixture-work","name":work_buddy,"avatar_emoji":"🐱","provider":"claude","project":"/w","last_preview":weekly_plan}),
     ];
     s.selected = Some("fixture-main".into());
+    // GENMUBOT_SCENE_BACKGROUND=1: a chat background with hard edges, to see what glass shows of it.
+    if std::env::var_os("GENMUBOT_SCENE_BACKGROUND").is_some() {
+        let (w, h) = (590u32, 400u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let band =
+                    [[236, 112, 99], [245, 203, 92], [72, 149, 239]][((x + y) / 48 % 3) as usize];
+                let line = x % 59 < 2 || y % 50 < 2;
+                rgba.extend(if line {
+                    [30, 30, 40, 255]
+                } else {
+                    [band[0], band[1], band[2], 255]
+                });
+            }
+        }
+        super::rune_app::fixture_support::chat_background(s, w, h, rgba);
+    }
     s.threads = vec![json!({"id":"fixture-thread","title":weekly_plan})];
     s.messages = vec![
         json!({"id":"1","entry":1,"role":"user","text":loc(

@@ -3199,3 +3199,333 @@ fn gemini_long_turns_keep_the_user_and_last_complete_tool_pair() {
             .starts_with("payload-9-")
     );
 }
+
+#[tokio::test]
+async fn gemini_security_validates_base_url_and_blocks_genmubot_loopback_port() {
+    let cli = parse_args(&["--model".into(), "gemini-2.5-pro".into()]).unwrap();
+    let cfg = cli_args_to_run_config(cli);
+    assert!(
+        cfg.blocked_loopback_ports.contains(&crate::port()),
+        "cli_args_to_run_config must block crate::port()"
+    );
+
+    // parse_args rejects non-loopback http://, userinfo/query/fragment, and crate::port() on loopback.
+    let reserved_loopback = format!("http://127.0.0.1:{}", crate::port());
+    for bad_url in [
+        "http://evil.example.com/v1beta",
+        "https://user:pass@generativelanguage.googleapis.com/v1beta",
+        "https://generativelanguage.googleapis.com/v1beta?key=leak",
+        "https://generativelanguage.googleapis.com/v1beta#frag",
+        reserved_loopback.as_str(),
+    ] {
+        let Err(err) = parse_args(&[
+            "--model".into(),
+            "gemini-2.5-pro".into(),
+            "--base-url".into(),
+            bad_url.into(),
+        ]) else {
+            panic!("parse_args must reject unsafe Gemini base_url: {bad_url}");
+        };
+        assert!(err.contains("Invalid --base-url"), "{bad_url} -> {err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let run_cfg = api_bridge::Config {
+            protocol: Protocol::Gemini,
+            fallback_protocols: Vec::new(),
+            gemini_vendor: Some(VendorKind::Google),
+            base_url: bad_url.into(),
+            model: "gemini-2.5-pro".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: true,
+            effort: None,
+            resume: None,
+            lease: None,
+            sessions_dir: None,
+            blocked_loopback_ports: vec![crate::port()],
+        };
+        let run_err = api_bridge::execute_bridge(
+            run_cfg,
+            dir.path(),
+            "hello",
+            "gem-test-key".into(),
+            None,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            run_err.contains("Invalid --base-url"),
+            "execute_bridge must reject unsafe Gemini base_url {bad_url}: {run_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_sse_multiline_done_flush_interleaved_shown_blocks_and_trailing_eof_tolerance() {
+    // 1. Multi-line `data:` SSE event + interleaved thinking -> text -> thinking -> text + `[DONE]` flush.
+    let mut assembler = SseAssembler::new("gemini-1".into());
+    let mut events = Vec::new();
+    let multiline_and_interleaved = concat!(
+        "data: {\n",
+        "data:   \"candidates\": [{\"content\": {\"parts\": [\n",
+        "data:     {\"thought\": true, \"text\": \"T1\"},\n",
+        "data:     {\"text\": \"A1\"}\n",
+        "data:   ]}}]\n",
+        "data: }\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"T2\"},{\"text\":\"A2\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    assembler
+        .feed_bytes(multiline_and_interleaved.as_bytes(), &mut events)
+        .unwrap();
+    assert!(assembler.done_marker);
+    // `[DONE]` must immediately flush `content_block_stop` and `message_stop` without waiting for EOF.
+    assert_eq!(
+        events.last().unwrap(),
+        &json!({"type": "stream_event", "event": {"type": "message_stop"}})
+    );
+    let starts: Vec<(usize, &str)> = events
+        .iter()
+        .filter(|e| e["event"]["type"] == "content_block_start")
+        .map(|e| {
+            (
+                e["event"]["index"].as_u64().unwrap() as usize,
+                e["event"]["content_block"]["type"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![(0, "thinking"), (1, "text"), (2, "thinking"), (3, "text")]
+    );
+    assert_eq!(
+        assembler.shown_event_blocks(),
+        vec![
+            json!({"type": "thinking", "thinking": "T1"}),
+            json!({"type": "text", "text": "A1"}),
+            json!({"type": "thinking", "thinking": "T2"}),
+            json!({"type": "text", "text": "A2"}),
+        ]
+    );
+
+    // 2. Trailing proxy stream error after clean `finishReason: "STOP"` keeps completed response without replay!
+    let request_count = Arc::new(std::sync::Mutex::new(0usize));
+    let count_clone = request_count.clone();
+    let app = Router::new().route(
+        "/models/{model}",
+        post(move || {
+            *count_clone.lock().unwrap() += 1;
+            async move {
+                let good_chunk = format!(
+                    "data: {}\n\n",
+                    json!({
+                        "candidates": [{
+                            "content": {"parts": [{"text": "Completed before proxy drop"}]},
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 4}
+                    })
+                );
+                let stream = futures_util::stream::unfold(0u8, move |step| {
+                    let chunk = good_chunk.clone();
+                    async move {
+                        match step {
+                            0 => Some((Ok(axum::body::Bytes::from(chunk)), 1)),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "missing TLS close_notify",
+                                    )),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = api_bridge::Config {
+        protocol: Protocol::Gemini,
+        fallback_protocols: Vec::new(),
+        gemini_vendor: Some(VendorKind::Google),
+        base_url: format!("http://{addr}"),
+        model: "gemini-2.5-flash".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: true,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        blocked_loopback_ports: vec![crate::port()],
+    };
+    let mut out = Vec::new();
+    api_bridge::execute_bridge(cfg, dir.path(), "hi", "gem-key".into(), None, &mut out)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(
+        *request_count.lock().unwrap(),
+        1,
+        "completed stream followed by trailing proxy EOF must not replay LLM call"
+    );
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let done = lines.iter().find(|e| e["type"] == "result").unwrap();
+    assert_eq!(done["result"], "Completed before proxy drop");
+    assert_eq!(done["usage"]["context_tokens"], 15);
+}
+
+#[test]
+fn gemini3_trailing_thought_signature_attaches_and_a_calls_own_survives_compaction() {
+    // 1. Standalone trailing `thoughtSignature` attaches to preceding unsigned ToolUse or Text.
+    let mut assembler = SseAssembler::new("gemini-3".into());
+    let mut events = Vec::new();
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": true, "text": "Verbose reasoning "},
+                        {"functionCall": {"name": "list_files", "args": {}}},
+                        {"thoughtSignature": "sig-attached-to-tool"}
+                    ]
+                }
+            }]
+        }),
+        json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "Note"},
+                        {"thoughtSignature": "sig-attached-to-text"},
+                        {"thoughtSignature": "sig-standalone-tail"}
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    assembler.feed_bytes(sse.as_bytes(), &mut events).unwrap();
+    assembler.finish_stream(&mut events);
+
+    assert_eq!(
+        assembler.blocks[1],
+        ContentBlock::ToolUse {
+            id: "gemini-3-call-1".into(),
+            name: "list_files".into(),
+            input: json!({}),
+            thought_signature: Some("sig-attached-to-tool".into()),
+        }
+    );
+    assert_eq!(
+        assembler.blocks[2],
+        ContentBlock::Text {
+            text: "Note".into(),
+            thought_signature: Some("sig-attached-to-text".into()),
+        }
+    );
+    assert_eq!(
+        assembler.blocks[3],
+        ContentBlock::Thinking {
+            thinking: String::new(),
+            signature: Some("sig-standalone-tail".into()),
+        }
+    );
+
+    // 2. Pass 1 compaction drops thinking whole and keeps the signature on a call, and
+    // build_gemini_contents omits `thought: true` text from finished prior turns while preserving signatures.
+    let mut turns = vec![
+        Turn {
+            user: "Prior turn".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![
+                    ContentBlock::Thinking {
+                        thinking: "OLD_PRIOR_THOUGHT_TEXT".into(),
+                        signature: Some("sig-prior".into()),
+                    },
+                    ContentBlock::Text {
+                        text: "Prior answer".into(),
+                        thought_signature: None,
+                    },
+                ],
+                tool_results: Vec::new(),
+            }],
+            has_inline_attachments: false,
+        },
+        Turn {
+            user: "Active turn".into(),
+            attachments: Vec::new(),
+            steps: (0..4)
+                .map(|i| Step {
+                    assistant: vec![
+                        ContentBlock::Thinking {
+                            thinking: format!("ACTIVE_THOUGHT_{i}_{}", "R".repeat(800)),
+                            signature: Some(format!("sig-active-{i}")),
+                        },
+                        ContentBlock::ToolUse {
+                            id: format!("c_{i}"),
+                            name: "read_file".into(),
+                            input: json!({"path": format!("f_{i}.txt")}),
+                            thought_signature: Some(format!("sig-call-{i}")),
+                        },
+                    ],
+                    tool_results: vec![ToolResultBlock {
+                        tool_use_id: format!("c_{i}"),
+                        content: "Z".repeat(5000),
+                        is_error: false,
+                    }],
+                })
+                .collect(),
+            has_inline_attachments: false,
+        },
+    ];
+    let wire_before = build_gemini_contents(&turns, &[]);
+    let prior_parts_str = wire_before[1]["parts"].to_string();
+    assert!(
+        !prior_parts_str.contains("OLD_PRIOR_THOUGHT_TEXT"),
+        "finished prior turn must omit verbose thought text: {prior_parts_str}"
+    );
+    assert!(
+        prior_parts_str.contains("sig-prior"),
+        "finished prior turn must keep thoughtSignature: {prior_parts_str}"
+    );
+
+    assert!(compact_turns_for_budget(&mut turns, 0, &[], 4_000));
+    let wire_after = build_gemini_contents(&turns, &[]);
+    let dumped_after = serde_json::to_string(&wire_after).unwrap();
+    assert!(
+        dumped_after.contains("sig-call-0"),
+        "compacted active-turn step 0 must keep its call's thoughtSignature: {dumped_after}"
+    );
+    assert!(
+        !dumped_after.contains("ACTIVE_THOUGHT_0_"),
+        "compacted active-turn step 0 must clear verbose thinking text"
+    );
+    assert!(
+        dumped_after.contains("ACTIVE_THOUGHT_3_"),
+        "recent uncompacted active-turn step must keep live thought text"
+    );
+}

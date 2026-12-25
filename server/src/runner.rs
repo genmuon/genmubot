@@ -980,6 +980,11 @@ fn os_sandbox_writes<'a>(
             readable_files.push(key.0.as_path());
         }
     }
+    let mut api_ports = loopback_ports(launch.origins);
+    let default_port = crate::port();
+    if !api_ports.contains(&default_port) {
+        api_ports.push(default_port);
+    }
     Some(local_vault::Writes {
         state_dirs,
         state_prefixes,
@@ -988,7 +993,7 @@ fn os_sandbox_writes<'a>(
         shared,
         hidden: &walls.paths,
         readable_files,
-        api_ports: loopback_ports(launch.origins),
+        api_ports,
     })
 }
 
@@ -1670,7 +1675,7 @@ async fn run_warm_codex_unix(
         workspace_digest: warm_pool::workspace_digest(&project),
     };
     if *stop.borrow() {
-        return Err("Stopped before launch".into());
+        return Err(STOPPED.into());
     }
     let mut codex = Some(match pool.checkout(&slot, &warm_key, launch.resume_id) {
         Some(existing) => existing,
@@ -2074,7 +2079,9 @@ async fn run_cold(
         Some(
             crate::readiness::executable_on_path(binary, path.as_deref())
                 .and_then(|path| std::path::absolute(path).ok())
-                .ok_or("Cannot find Grok Build CLI (agent) on the server PATH")?,
+                .ok_or_else(|| {
+                    launch_error(binary, &std::io::Error::from(std::io::ErrorKind::NotFound))
+                })?,
         )
     } else {
         None
@@ -2272,7 +2279,7 @@ async fn run_cold(
             bridge_stdin.clone()
         };
         if *stop.borrow() {
-            return Err("Stopped before launch".into());
+            return Err(STOPPED.into());
         }
         own_program(&launch)?
     } else {
@@ -2453,7 +2460,7 @@ async fn run_cold(
             args.insert(0, "run".into());
         }
         if *stop.borrow() {
-            return Err("Stopped before launch".into());
+            return Err(STOPPED.into());
         }
         // Native exec can skip personal configuration while using the existing Codex sign-in.
         // Other runs use the bridge to stream from the app server.
@@ -2748,8 +2755,12 @@ pub fn launch_error(binary: &str, error: &std::io::Error) -> String {
         || (cfg!(windows) && error.raw_os_error() == Some(206));
     if too_long {
         format!("这一轮的内容太长，超过了系统对 {binary} 命令行参数的长度上限，所以没有启动。请缩短消息或开一个新对话再试；Claude Code 和 Codex 能接收更长的内容。")
-    } else {
+    } else if error.kind() == std::io::ErrorKind::NotFound {
         format!("Cannot launch {binary}; install and authenticate the official CLI on this server")
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("没有权限启动 {binary}，请检查 CLI 文件的执行权限。")
+    } else {
+        format!("启动 {binary} 失败：{error}")
     }
 }
 
@@ -2813,10 +2824,18 @@ async fn watch_child(
     policy_changed: impl std::future::Future<Output = ()>,
     done: impl FnOnce(),
 ) -> Result<(), String> {
+    if *stop.borrow() {
+        drop(tx);
+        done();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(STOPPED.into());
+    }
     let stdout = child.stdout.take().ok_or("Runner stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Runner stderr unavailable")?;
     let ended = std::sync::Arc::new(tokio::sync::Notify::new());
-    let out = tokio::spawn(pump_noting(
+    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    let out = tokio::spawn(stream::pump_noting_with_activity(
         stdout,
         "output",
         tx.clone(),
@@ -2824,6 +2843,7 @@ async fn watch_child(
         redact.clone(),
         kept.map(|kept| kept.0),
         Some(ended.clone()),
+        Some(activity.clone()),
         claude,
     ));
     let err = tokio::spawn(pump(
@@ -2843,7 +2863,12 @@ async fn watch_child(
         },
         _ = async {
             ended.notified().await;
-            tokio::time::sleep(LINGER).await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(LINGER) => break,
+                    _ = activity.notified() => {}
+                }
+            }
         } => {
             lingered = true;
             Ok(())

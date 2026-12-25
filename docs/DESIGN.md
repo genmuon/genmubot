@@ -74,6 +74,12 @@ screens that differ are brought over as they are next changed.
 - The main content fits a 1180 × 800 window without scrolling. Check a narrow window too.
 - When a control goes, its state, API, translations and tests go with it.
 
+Words people read can be selected and copied: in replies, cards, forms, questions, widgets,
+settings and dialogs (`view/readable.rs`). A click on an answer or a row still presses it; a drag
+selects its words. A card that moves is dragged by a bare part or its title. Keys, tabs, menus,
+window titles and the remote terminal, which takes typing, are left out. A text drawn as a mark,
+such as a line number, says `unselectable()` so it stays out of what is copied.
+
 ## Scales the tests enforce
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
@@ -132,6 +138,12 @@ colour over the whole sheet: it hides the glass and reads as painted card.
 Menus and hover cards are one colour, without the two lights. Standalone prompts use the theme's paper so that small dialogs do not
 repeat the desktop wallpaper or lights. The avatar picker keeps each preview at the
 chosen angle, leaving idle spins to the conversation.
+
+The glass opacity setting moves the frost with the milk (`liquid::opacity`): below the default
+both thin, so what is behind comes into focus, and above it the milk closes over the lens until
+the sheet is all that shows. Changing the milk alone only made the glass lighter or darker. The
+dimming behind a dialog is fixed, and the appearance page does not blur what is behind it, so a
+change there is seen on the window itself.
 
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
@@ -262,3 +274,6 @@ A row with a control of its own is a setting, not a line of a table. A chart car
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track. A chosen answer's number turns over: its tile takes the theme's colour and the figure the
 ink that reads on it. Where several may be chosen that tile is the tick box, with no box beside it.
+What a card asks and its answers are set as a reply's words are (15), each answer on a row 44
+high. The last row of the list is where the owner writes an answer of their own, a pen where the
+numbers stand: it is always there, with nothing to open, and lights as a field once typed in.

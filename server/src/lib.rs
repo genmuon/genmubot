@@ -362,6 +362,7 @@ impl App {
     }
     pub fn accepting_work(&self) -> bool {
         self.hooks.policy().accepting_work(self)
+            && self.hooks.policy().ready(self)
             && self.hooks.execution().export_only_reason(self).is_none()
     }
     /// Whether work nobody asked for just now may start: a routine, new mail, a followed pull
@@ -378,6 +379,17 @@ impl App {
         Ok(())
     }
 }
+pub(crate) fn effective_task_thread(a: &App, c: &Connection, task_id: &str) -> String {
+    if a.hooks.policy().shared(a) {
+        a.hooks
+            .policy()
+            .central_task_thread(c, task_id)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 // Registration outlives every resource held by a task (child, capability lease,
 // output writer, project lock). Shutdown waits until all registrations drop.
 pub struct WorkerRegistration {
@@ -396,7 +408,7 @@ impl Drop for WorkerRegistration {
                 &self.app,
                 &c,
                 &self.id,
-                Err("The run stopped unexpectedly".into()),
+                Err("任务意外中断，请重试。".into()),
             );
             drop(c);
             match saved {
@@ -417,8 +429,8 @@ impl Drop for WorkerRegistration {
         if let Some(bot) = reported {
             bot_workbench::drain(&self.app, &bot);
         }
-        // A member's turn that ends may end its room's round: what was queued there goes next.
-        let room = rooms::room_of(&self.app.db(), &self.id);
+        // Check with read_db first so 1:1 turns never acquire the global writer mutex on drop.
+        let room = rooms::room_of(&self.app.read_db(), &self.id);
         if let Some(room) = room {
             // A panic or a turn rejected before launch skips normal room handoff.
             let next = {
@@ -451,11 +463,7 @@ pub fn begin_shutdown(a: &App) {
     let _ = computer::release_input();
     let saved = (|| -> rusqlite::Result<()> {
         let tx = c.unchecked_transaction()?;
-        interrupt_unfinished(
-            &tx,
-            "Server shutting down; worker cancellation requested",
-            false,
-        )?;
+        interrupt_unfinished(&tx, "服务正在关闭，任务已中断。", false)?;
         tx.commit()
     })();
     if let Err(e) = saved {
@@ -559,11 +567,7 @@ CREATE INDEX IF NOT EXISTS idx_events_bot_file_bot ON events(json_extract(data,'
     approvals::sweep(c)?;
     let tx = c.unchecked_transaction()?;
     // A team's turns go on in their sandboxes and are taken back (`resume_runs`).
-    interrupt_unfinished(
-        &tx,
-        "Server restarted; send a new message to continue",
-        true,
-    )?;
+    interrupt_unfinished(&tx, "服务已重启，请发送新消息继续。", true)?;
     tx.commit()
 }
 

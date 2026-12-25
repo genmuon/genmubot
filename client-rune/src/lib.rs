@@ -76,6 +76,26 @@ pub mod fixture_support {
         crate::view::connector_widget::pull::open(s, id, pull)
     }
 
+    /// The selected Bot's chat background, as if its server had sent this picture.
+    pub fn chat_background(s: &mut State, width: u32, height: u32, rgba: Vec<u8>) {
+        use crate::view::bot_details::background;
+        let selected = s.selected.clone();
+        let Some(bot) = s
+            .bots
+            .iter_mut()
+            .find(|bot| bot["id"].as_str() == selected.as_deref())
+        else {
+            return;
+        };
+        bot["background"] = "0123456789abcdef".into();
+        s.backend_session = Some(1);
+        if let Some(read) = background::next_read(s) {
+            let picture = rune::Pixels::new();
+            picture.set(width, height, rgba);
+            background::receive(s, read, Ok(picture));
+        }
+    }
+
     pub fn answer_connector(s: &mut State, path: String, reply: Result<Value, String>) {
         crate::view::connector_widget::answer(s, path, reply);
     }

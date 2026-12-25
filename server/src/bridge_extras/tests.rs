@@ -1941,3 +1941,104 @@ async fn run_shell_command_preserves_output_when_grandchild_holds_pipe_open() {
         );
     }
 }
+
+#[test]
+fn web_search_caps_per_hit_snippets_and_total_output_and_scopes_pooled_search_client() {
+    for trusted in [
+        "https://api.tavily.com/search",
+        "https://api.search.brave.com/res/v1/web/search?q=rust",
+        "https://html.duckduckgo.com/html/?q=rust",
+        "https://API.TAVILY.COM:443/search",
+    ] {
+        let parsed = reqwest::Url::parse(trusted).unwrap();
+        assert!(
+            is_trusted_search_endpoint(&parsed),
+            "expected trusted search endpoint: {trusted}"
+        );
+    }
+    for untrusted in [
+        "http://api.tavily.com/search",
+        "https://api.tavily.com:8443/search",
+        "https://evil.example.com/search",
+        "https://duckduckgo.com/html/",
+        "http://127.0.0.1:8080/search",
+    ] {
+        let parsed = reqwest::Url::parse(untrusted).unwrap();
+        assert!(
+            !is_trusted_search_endpoint(&parsed),
+            "must not use pooled search client for: {untrusted}"
+        );
+    }
+
+    // Per-hit snippet cap (800 UTF-8 bytes, safe on multi-byte CJK boundaries).
+    let long_cjk = "界".repeat(600); // 1800 UTF-8 bytes
+    let ddg_html = format!(
+        r#"<div class="result"><a class="result__a" href="https://example.com/1">Hit One</a><a class="result__snippet">{long_cjk}</a></div>"#
+    );
+    let parsed_hits = parse_duckduckgo_html(&ddg_html, 5);
+    assert_eq!(parsed_hits.len(), 1);
+    assert!(
+        parsed_hits[0].snippet.len() <= MAX_SEARCH_SNIPPET_BYTES,
+        "snippet exceeded 800 bytes: {}",
+        parsed_hits[0].snippet.len()
+    );
+    assert!(parsed_hits[0].snippet.ends_with("..."));
+
+    // Total formatted search output cap (16 KiB) even across many large hits.
+    let many_hits: Vec<SearchHit> = (0..40)
+        .map(|i| SearchHit {
+            title: format!("Result Title {i} {}", "T".repeat(120)),
+            url: format!("https://example.com/item/{i}/{}", "u".repeat(120)),
+            snippet: "S".repeat(2000),
+        })
+        .collect();
+    let formatted = format_search_results("cap test", &many_hits);
+    assert!(
+        formatted.len() <= MAX_SEARCH_OUTPUT_BYTES,
+        "formatted search results exceeded 16 KiB: {}",
+        formatted.len()
+    );
+    assert!(formatted.ends_with("\n...[truncated]"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_run_shell_command_future_aborts_process_tree_and_stream_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("cancelled.pid");
+    let cmd = format!("echo $$ > {}; sleep 30", pid_file.display());
+    let mut fut = Box::pin(run_shell_command(
+        &cmd,
+        dir.path(),
+        Duration::from_secs(30),
+        64 * 1024,
+    ));
+
+    let pid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                res = &mut fut => panic!("sleep command unexpectedly exited early: {res:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if let Some(p) = std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                    {
+                        return p;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Dropping the pinned future triggers ProcessTreeGuard and AbortOnDrop on out_task/err_task.
+    drop(fut);
+    let gone = wait_pid_gone(pid).await;
+    if !gone {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    assert!(gone, "cancelled shell pid={pid} outlived dropped future");
+}

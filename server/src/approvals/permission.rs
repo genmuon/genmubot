@@ -11,6 +11,8 @@ pub const TOOL: &str = "permission_prompt";
 /// away for hours, and half the run's 12 hours (`runner::RUN_LIMIT`), so a card asked midway still
 /// expires before the run is ended. Claude waits as long for the tool (`runner::command::mcp_args`).
 pub const WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// How long past [`WAIT`] a card already answered may take to be carried out.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn definition() -> Value {
     crate::bot_tools::tool(
@@ -311,7 +313,10 @@ fn hits_wall(a: &App, c: &Connection, bot: &str, tool: &str, input: &Value) -> b
     }) else {
         return true;
     };
-    let project_path = Path::new(&project);
+    let project_canon = Path::new(&project)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&project));
+    let project_path = project_canon.as_path();
     let data_dir = a.data_dir();
     let Ok(protected) = crate::runner::protected_paths(&data_dir, &a.workspace_root, project_path)
     else {
@@ -433,6 +438,60 @@ fn live_team_write(a: &App, bot: &str, task: &str) -> bool {
     crate::actor_file_access(a, bot, task).is_ok_and(|access| access >= Access::Workspace)
 }
 
+type PermissionWaiterMap =
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Notify>>>;
+
+fn permission_waiters() -> &'static PermissionWaiterMap {
+    static WAITERS: std::sync::OnceLock<PermissionWaiterMap> = std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct PermissionWaiterGuard {
+    id: String,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Drop for PermissionWaiterGuard {
+    fn drop(&mut self) {
+        let mut map = permission_waiters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.notify))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn register_waiter(id: &str) -> (std::sync::Arc<tokio::sync::Notify>, PermissionWaiterGuard) {
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    permission_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_owned(), std::sync::Arc::downgrade(&notify));
+    (
+        notify.clone(),
+        PermissionWaiterGuard {
+            id: id.to_owned(),
+            notify,
+        },
+    )
+}
+
+pub(crate) fn wake(id: &str) {
+    let waiter = permission_waiters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(notify) = waiter {
+        notify.notify_waiters();
+    }
+}
+
 /// Asks whoever decides this Bot's cards, and waits up to `wait`. Read-only stays read-only:
 /// that refusal has no card. Protected paths and network expansions are also refused without a
 /// card, and sandbox exits never bypass the card under Never ask mode.
@@ -478,14 +537,7 @@ pub async fn ask(
         let id = action["id"].as_str().unwrap_or_default().to_owned();
         let source_bot = action["source"]["bot_id"].as_str().map(str::to_owned);
         let room = rooms::room_of(&c, task);
-        let thread = if a.hooks.policy().shared(a) {
-            a.hooks
-                .policy()
-                .central_task_thread(&c, task)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let thread = crate::effective_task_thread(a, &c, task);
         // The card says how long it waits.
         let until = now() + wait.as_secs() as i64;
         c.execute(
@@ -507,71 +559,110 @@ pub async fn ask(
         source_bot: source_bot.clone(),
         active: true,
     };
-    // Known limit: polls twice a second; a watch per card if many runs wait at once.
+    let (notify, _waiter_guard) = register_waiter(&id);
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if a.shutting_down.load(Ordering::SeqCst) || stop.as_ref().is_some_and(|rx| *rx.borrow()) {
             guard.cancel_now();
             return Ok(deny("任务已停止，这一步没有做。"));
         }
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-            _ = async {
-                match &mut stop {
-                    Some(rx) => {
-                        let _ = rx.changed().await;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let status: String = a
+            .read_db()
+            .query_row(
+                "SELECT status FROM connector_actions WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        let now_ts = now();
+        let now_inst = tokio::time::Instant::now();
+        // An answer given just before the card closed is still being carried out.
+        let answered = status == "approved";
+        let closes = if answered {
+            deadline + SETTLE
+        } else {
+            deadline
+        };
+        if (answered || (status == "pending" && now_ts < until)) && now_inst < closes {
+            let sleep_dur = (closes - now_inst).min(std::time::Duration::from_secs(5));
+            tokio::select! {
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(sleep_dur) => continue,
+                _ = async {
+                    match &mut stop {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
                     }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
-                    guard.cancel_now();
-                    return Ok(deny("任务已停止，这一步没有做。"));
+                } => {
+                    if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        guard.cancel_now();
+                        return Ok(deny("任务已停止，这一步没有做。"));
+                    }
+                    continue;
                 }
             }
         }
-        let (expired_now, outcome) = {
-            let c = a.db.lock().unwrap();
-            let status: String = c
-                .query_row(
-                    "SELECT status FROM connector_actions WHERE id=?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            match status.as_str() {
-                "pending" if now() < until => continue,
-                "pending" | "expired" => {
-                    let transitioned = status == "pending";
-                    if transitioned {
-                        close_question(&c, &id, task, "expired").map_err(storage)?;
+        let (expired_now, outcome) = match status.as_str() {
+            "pending" | "approved" | "expired" => {
+                let mut transitioned = false;
+                if matches!(status.as_str(), "pending" | "approved") {
+                    let c = a.db.lock().unwrap();
+                    let cur: String = c
+                        .query_row(
+                            "SELECT status FROM connector_actions WHERE id=?1",
+                            [&id],
+                            |r| r.get(0),
+                        )
+                        .map_err(storage)?;
+                    if cur == "executed" {
+                        drop(c);
+                        let res = if live_team_write(a, bot, task) {
+                            allow(input)
+                        } else {
+                            deny("任务权限已撤销，这一步没有执行。")
+                        };
+                        guard.active = false;
+                        return Ok(res);
                     }
-                    let minutes = wait.as_secs() / 60;
-                    let waited = if minutes >= 60 {
-                        format!("{} 小时", minutes / 60)
-                    } else {
-                        format!("{minutes} 分钟")
-                    };
-                    (
-                        transitioned,
-                        deny(&format!(
-                            "权限卡片等了 {waited}没人回答，已经过期，这一步没有做。告诉用户卡在哪一步、需要什么权限，用户回来后可以再让你做。"
-                        )),
-                    )
+                    if cur == "approved" && status == "pending" {
+                        continue;
+                    }
+                    if matches!(cur.as_str(), "pending" | "approved") {
+                        close_question(&c, &id, task, "expired").map_err(storage)?;
+                        transitioned = true;
+                    }
                 }
-                "approved" | "executed" => {
-                    drop(c);
-                    let res = if live_team_write(a, bot, task) {
-                        allow(input)
-                    } else {
-                        deny("任务权限已撤销，这一步没有执行。")
-                    };
-                    (false, res)
-                }
-                _ => (
-                    false,
-                    deny("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
-                ),
+                let minutes = wait.as_secs() / 60;
+                let waited = if minutes >= 60 {
+                    format!("{} 小时", minutes / 60)
+                } else {
+                    format!("{minutes} 分钟")
+                };
+                (
+                    transitioned,
+                    deny(&format!(
+                        "权限卡片等了 {waited}没人回答，已经过期，这一步没有做。告诉用户卡在哪一步、需要什么权限，用户回来后可以再让你做。"
+                    )),
+                )
             }
+            "executed" => {
+                let res = if live_team_write(a, bot, task) {
+                    allow(input)
+                } else {
+                    deny("任务权限已撤销，这一步没有执行。")
+                };
+                (false, res)
+            }
+            _ => (
+                false,
+                deny("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
+            ),
         };
         if expired_now {
             bump_permission_sync(a, bot, room.as_deref(), &thread, source_bot.as_deref());
@@ -589,43 +680,49 @@ pub(super) fn decided(a: &App, action: &Value, always: bool, thread: bool) -> Re
     let bot = action["bot_id"].as_str().unwrap_or_default();
     let task = action["task_id"].as_str().unwrap_or_default();
     let allowed = live_team_write(a, bot, task);
-    let c = a.db.lock().unwrap();
-    if !allowed {
-        c.execute(
-            "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='approved'",
-            [id],
-        )?;
-        action_event(
-            &c,
-            task,
-            "connector_action_finished",
-            json!({"action_id":id,"status":"cancelled"}),
-        )?;
-        return Ok(());
-    }
-    let rule = action["request"]["body"]["rule"]
-        .as_str()
-        .unwrap_or_default();
-    if (always || thread)
-        && !rule.is_empty()
-        && standing_allowed(a, &c, task, CONNECTOR)?
-        && own_run(&c, task, bot)?
     {
-        c.execute(
-            "INSERT OR REPLACE INTO connector_grants(bot_id,connector,tool,mark) VALUES(?1,?2,?3,'')",
-            params![bot, scope(&c, task, !always)?, rule],
-        )?;
+        let c = a.db.lock().unwrap();
+        let tx = c.unchecked_transaction()?;
+        if !allowed {
+            tx.execute(
+                "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='approved'",
+                [id],
+            )?;
+            action_event(
+                &tx,
+                task,
+                "connector_action_finished",
+                json!({"action_id":id,"status":"cancelled"}),
+            )?;
+            tx.commit()?;
+        } else {
+            let rule = action["request"]["body"]["rule"]
+                .as_str()
+                .unwrap_or_default();
+            if (always || thread)
+                && !rule.is_empty()
+                && standing_allowed(a, &tx, task, CONNECTOR)?
+                && own_run(&tx, task, bot)?
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO connector_grants(bot_id,connector,tool,mark) VALUES(?1,?2,?3,'')",
+                    params![bot, scope(&tx, task, !always)?, rule],
+                )?;
+            }
+            tx.execute(
+                "UPDATE connector_actions SET status='executed' WHERE id=?1 AND status='approved'",
+                [id],
+            )?;
+            action_event(
+                &tx,
+                task,
+                "connector_action_finished",
+                json!({"action_id":id,"status":"executed"}),
+            )?;
+            tx.commit()?;
+        }
     }
-    c.execute(
-        "UPDATE connector_actions SET status='executed' WHERE id=?1 AND status='approved'",
-        [id],
-    )?;
-    action_event(
-        &c,
-        task,
-        "connector_action_finished",
-        json!({"action_id":id,"status":"executed"}),
-    )?;
+    wake(id);
     Ok(())
 }
 

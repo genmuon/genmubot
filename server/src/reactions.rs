@@ -200,7 +200,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
     a.admit_unqueued().map_err(|error| error.1)?;
     let fail = |e: rusqlite::Error| e.to_string();
     let (provider, project, choice, company, access) = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let (provider, project) = c
             .query_row(
                 "SELECT provider,project FROM bots WHERE id=?1",

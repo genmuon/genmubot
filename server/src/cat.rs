@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const SHAPE: &str = "shape_13";
 const KEY: &str = "cat_bot";
@@ -43,7 +43,7 @@ const PERSONA: &str = "# 人格
   - kind 为 \"try_main\" 时，必须带 prompt，写一句用户点一下就能直接发给主 Bot 的完整提示词（用用户的语言）。
 - 只有真正帮得上忙时才附胶囊，日常闲聊或纯概念问答不用附。
 
-每次回答前，Genmubot 还会附上这台电脑的版本、运行模式、各个 CLI 的可用状态、工作台数量概览，以及其他 Bot 过去 24 小时的失败次数与粗粒度分类。用户问不回、报错、用不了时，先看这段再回答。
+对话开始或状态变化时，Genmubot 还会附上这台电脑的版本、运行模式、各个 CLI 的可用状态、工作台数量概览，以及其他 Bot 过去 24 小时的失败次数与粗粒度分类。用户问不回、报错、用不了时，先看这段再回答。
 
 # 有人说坏了
 
@@ -574,7 +574,7 @@ pub fn keep(c: &Connection, bot: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Edition {
     Personal,
     Team,
@@ -658,11 +658,30 @@ const ACTION_CHIP_EXAMPLE: &str = "```genmubot-cat-actions
 ]
 ```";
 
-fn manual_with_edition(c: &Connection, edition: Edition) -> String {
-    let language = language(c);
+const FIRST_MEETING_SUMMARY: &str = "用户首次点{问小猫}时，系统已代你发了开场白，简述多 Bot 协作（{新建}→{创建协作}、指定{指挥官}、确认{分工图}后点{确认开工}）、{新建挂件}、{定时任务}、在{权限和连接}里{添加连接}（待批在{需要你}）、多端同账号同步，以及不会用或报错可随时找你；同时主 Bot 首次进入也有介绍日常事务、资料空间、挂件、定时与协作的开场白。用户若接着开场白问，顺着答即可。";
+
+struct CachedSearchedSection {
+    heading_raw: &'static str,
+    heading: String,
+    parts: String,
+    body: String,
+    body_lc: String,
+}
+
+struct CachedManual {
+    overview: String,
+    available_topics: Vec<&'static str>,
+    searched: Vec<CachedSearchedSection>,
+}
+
+type ManualCacheKey = (Edition, bool, bool, String);
+
+fn build_cached_manual(edition: Edition, language: &str) -> CachedManual {
     let (intro, sections) = parse_manual();
     let mut core = String::from(intro);
     let mut directory = Vec::new();
+    let mut available_topics = Vec::new();
+    let mut searched = Vec::new();
     for section in sections
         .iter()
         .filter(|section| visible_in(section.scope, edition))
@@ -679,6 +698,21 @@ fn manual_with_edition(c: &Connection, edition: Edition) -> String {
                 language,
                 ["「", "」"],
             ));
+            available_topics.push(section.heading);
+            let body = labelled(section.body, language, ["「", "」"]);
+            let body_lc = body.to_lowercase();
+            let search_parts = body_lc
+                .lines()
+                .filter_map(part)
+                .collect::<Vec<_>>()
+                .join("\n");
+            searched.push(CachedSearchedSection {
+                heading_raw: section.heading,
+                heading: heading_in(section.heading, language),
+                parts: search_parts,
+                body,
+                body_lc,
+            });
         }
     }
     let edition_name = match edition {
@@ -686,11 +720,39 @@ fn manual_with_edition(c: &Connection, edition: Edition) -> String {
         Edition::Team => "团队版",
     };
     let dir_lines = directory.join("\n");
-    format!(
-        "{}\n\n## 手册目录（{edition_name}）\n\n每行是「章节名 → 这一章里的小节名」。问到具体功能，把最贴近的章节名或小节名原样交给 lookup_manual 查阅。\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n示例是中文的，label 和 prompt 要换成用户的语言。\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n用户首次点「问小猫」时，你在这段帮助对话里先发了下面这段。他可能接着问里面的事。\n\n{}",
+    let overview = format!(
+        "{}\n\n## 手册目录（{edition_name}）\n\n每行是「章节名 → 这一章里的小节名」。问到具体功能，把最贴近的章节名或小节名原样交给 lookup_manual 查阅。\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n示例是中文的，label 和 prompt 要换成用户的语言。\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n{}",
         labelled(&core, language, ["「", "」"]),
-        greeting(language)
-    )
+        labelled(FIRST_MEETING_SUMMARY, language, ["「", "」"])
+    );
+    CachedManual {
+        overview,
+        available_topics,
+        searched,
+    }
+}
+
+fn cached_manual(edition: Edition, language: &str) -> Arc<CachedManual> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<ManualCacheKey, Arc<CachedManual>>>,
+    > = std::sync::OnceLock::new();
+    let key: ManualCacheKey = (
+        edition,
+        EXTRA_MANUAL.get().is_some(),
+        EXTRA_WORDS.get().is_some(),
+        language.to_owned(),
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+        return hit;
+    }
+    let built = Arc::new(build_cached_manual(edition, language));
+    let mut guard = cache.lock().unwrap();
+    guard.entry(key).or_insert_with(|| built.clone()).clone()
+}
+
+fn manual_with_edition(c: &Connection, edition: Edition) -> String {
+    cached_manual(edition, language(c)).overview.clone()
 }
 
 /// What the cat knows, told once a session: a compact edition-aware overview, section directory,
@@ -726,7 +788,16 @@ const FILLER: [&str; 30] = [
     "and", "with", "you", "not",
 ];
 
-/// What a question is searched by: its words, and each two Chinese characters side by side.
+fn is_japanese_particle(c: char) -> bool {
+    matches!(
+        c,
+        'を' | 'は' | 'が' | 'に' | 'で' | 'と' | 'の' | 'も' | 'へ' | 'か' | 'や'
+    )
+}
+
+/// What a question is searched by: its words, two-character Han bigrams, three-character Katakana
+/// trigrams, and mixed `Han + Hiragana` okurigana stems/bigrams so Japanese verbs and verbal nouns
+/// match manual headings and body sections.
 /// A plural loses its `s`, so "widgets" finds "Widget".
 fn search_terms(query_lc: &str) -> Vec<String> {
     let mut terms = Vec::new();
@@ -752,11 +823,1003 @@ fn search_terms(query_lc: &str) -> Vec<String> {
                 _ => {}
             }
         }
+        // Index mixed Han + Hiragana runs (splitting on case/topic particles) so okurigana
+        // words whose kanji stems have length 1 are preserved without particle noise.
+        for jp in chars.chunk_by(|a, b| {
+            matches!(script(*a), Script::Han | Script::Hiragana)
+                == matches!(script(*b), Script::Han | Script::Hiragana)
+        }) {
+            if !matches!(script(jp[0]), Script::Han | Script::Hiragana) {
+                continue;
+            }
+            for clause in jp.split(|&c| matches!(c, 'を' | 'は' | 'が' | 'へ')) {
+                let has_han = clause.iter().any(|&c| script(c) == Script::Han);
+                let has_hira = clause.iter().any(|&c| script(c) == Script::Hiragana);
+                if !(has_han && has_hira && clause.len() >= 2) {
+                    continue;
+                }
+                for idx in 0..clause.len() - 1 {
+                    let (a, b) = (clause[idx], clause[idx + 1]);
+                    match (script(a), script(b)) {
+                        (Script::Han, Script::Hiragana) => {
+                            terms.push([a, b].iter().collect());
+                        }
+                        (Script::Hiragana, Script::Han) => {
+                            let preceded_by_han = idx > 0 && script(clause[idx - 1]) == Script::Han;
+                            if preceded_by_han || idx == 0 || !is_japanese_particle(a) {
+                                terms.push([a, b].iter().collect());
+                            }
+                            if idx >= 1
+                                && script(clause[idx - 1]) == Script::Hiragana
+                                && (idx == 1 || !is_japanese_particle(clause[idx - 1]))
+                                && !is_japanese_particle(a)
+                            {
+                                terms.push([clause[idx - 1], a].iter().collect());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
     terms.retain(|term| !FILLER.contains(&term.as_str()));
     terms.sort();
     terms.dedup();
     terms
+}
+
+fn trad_to_simp_char(c: char) -> char {
+    const MAP: &[(char, char)] = &[
+        ('麼', '么'),
+        ('個', '个'),
+        ('們', '们'),
+        ('這', '这'),
+        ('為', '为'),
+        ('與', '与'),
+        ('於', '于'),
+        ('從', '从'),
+        ('無', '无'),
+        ('沒', '没'),
+        ('還', '还'),
+        ('後', '后'),
+        ('裡', '里'),
+        ('隻', '只'),
+        ('會', '会'),
+        ('對', '对'),
+        ('時', '时'),
+        ('間', '间'),
+        ('現', '现'),
+        ('實', '实'),
+        ('樣', '样'),
+        ('種', '种'),
+        ('類', '类'),
+        ('點', '点'),
+        ('擊', '击'),
+        ('選', '选'),
+        ('擇', '择'),
+        ('開', '开'),
+        ('關', '关'),
+        ('閉', '闭'),
+        ('啟', '启'),
+        ('動', '动'),
+        ('設', '设'),
+        ('語', '语'),
+        ('換', '换'),
+        ('變', '变'),
+        ('聲', '声'),
+        ('聽', '听'),
+        ('寫', '写'),
+        ('讀', '读'),
+        ('說', '说'),
+        ('話', '话'),
+        ('訊', '讯'),
+        ('問', '问'),
+        ('題', '题'),
+        ('錄', '录'),
+        ('記', '记'),
+        ('憶', '忆'),
+        ('歷', '历'),
+        ('曆', '历'),
+        ('簡', '简'),
+        ('體', '体'),
+        ('譯', '译'),
+        ('詞', '词'),
+        ('標', '标'),
+        ('籤', '签'),
+        ('簽', '签'),
+        ('檔', '档'),
+        ('夾', '夹'),
+        ('資', '资'),
+        ('庫', '库'),
+        ('頁', '页'),
+        ('傳', '传'),
+        ('載', '载'),
+        ('導', '导'),
+        ('輸', '输'),
+        ('刪', '删'),
+        ('編', '编'),
+        ('輯', '辑'),
+        ('複', '复'),
+        ('製', '制'),
+        ('貼', '贴'),
+        ('尋', '寻'),
+        ('檢', '检'),
+        ('覽', '览'),
+        ('瀏', '浏'),
+        ('圖', '图'),
+        ('視', '视'),
+        ('頻', '频'),
+        ('鏈', '链'),
+        ('連', '连'),
+        ('結', '结'),
+        ('錢', '钱'),
+        ('費', '费'),
+        ('價', '价'),
+        ('額', '额'),
+        ('數', '数'),
+        ('計', '计'),
+        ('統', '统'),
+        ('餘', '余'),
+        ('買', '买'),
+        ('賣', '卖'),
+        ('訂', '订'),
+        ('閱', '阅'),
+        ('帳', '账'),
+        ('賬', '账'),
+        ('號', '号'),
+        ('單', '单'),
+        ('幣', '币'),
+        ('應', '应'),
+        ('鑰', '钥'),
+        ('鎖', '锁'),
+        ('證', '证'),
+        ('權', '权'),
+        ('貓', '猫'),
+        ('協', '协'),
+        ('組', '组'),
+        ('隊', '队'),
+        ('員', '员'),
+        ('揮', '挥'),
+        ('確', '确'),
+        ('認', '认'),
+        ('掛', '挂'),
+        ('靈', '灵'),
+        ('島', '岛'),
+        ('側', '侧'),
+        ('邊', '边'),
+        ('欄', '栏'),
+        ('遠', '远'),
+        ('螢', '萤'),
+        ('腦', '脑'),
+        ('電', '电'),
+        ('機', '机'),
+        ('網', '网'),
+        ('絡', '络'),
+        ('線', '线'),
+        ('郵', '邮'),
+        ('發', '发'),
+        ('達', '达'),
+        ('敗', '败'),
+        ('錯', '错'),
+        ('誤', '误'),
+        ('報', '报'),
+        ('斷', '断'),
+        ('試', '试'),
+        ('驗', '验'),
+        ('處', '处'),
+        ('務', '务'),
+        ('執', '执'),
+        ('運', '运'),
+        ('態', '态'),
+        ('狀', '状'),
+        ('顯', '显'),
+        ('隱', '隐'),
+        ('淺', '浅'),
+        ('顏', '颜'),
+        ('預', '预'),
+        ('備', '备'),
+        ('舊', '旧'),
+        ('軟', '软'),
+        ('級', '级'),
+        ('創', '创'),
+        ('屬', '属'),
+        ('專', '专'),
+        ('門', '门'),
+        ('業', '业'),
+        ('團', '团'),
+        ('區', '区'),
+        ('環', '环'),
+        ('終', '终'),
+        ('碼', '码'),
+        ('請', '请'),
+        ('許', '许'),
+        ('幫', '帮'),
+        ('讓', '让'),
+        ('給', '给'),
+        ('長', '长'),
+        ('兩', '两'),
+        ('萬', '万'),
+        ('幾', '几'),
+        ('條', '条'),
+        ('項', '项'),
+        ('節', '节'),
+        ('塊', '块'),
+        ('張', '张'),
+        ('雙', '双'),
+        ('隨', '随'),
+        ('週', '周'),
+        ('鐘', '钟'),
+        ('錶', '表'),
+        ('臺', '台'),
+        ('內', '内'),
+        ('則', '则'),
+        ('參', '参'),
+        ('嗎', '吗'),
+        ('國', '国'),
+        ('壓', '压'),
+        ('場', '场'),
+        ('壞', '坏'),
+        ('學', '学'),
+        ('審', '审'),
+        ('寬', '宽'),
+        ('寶', '宝'),
+        ('層', '层'),
+        ('帶', '带'),
+        ('廣', '广'),
+        ('廢', '废'),
+        ('階', '阶'),
+        ('際', '际'),
+        ('難', '难'),
+        ('雲', '云'),
+        ('靜', '静'),
+        ('頂', '顶'),
+        ('順', '顺'),
+        ('須', '须'),
+        ('風', '风'),
+        ('飛', '飞'),
+        ('齊', '齐'),
+        ('龍', '龙'),
+        ('亂', '乱'),
+        ('產', '产'),
+        ('親', '亲'),
+        ('僅', '仅'),
+        ('佔', '占'),
+        ('來', '来'),
+        ('倉', '仓'),
+        ('偽', '伪'),
+        ('兒', '儿'),
+        ('養', '养'),
+        ('凍', '冻'),
+        ('減', '减'),
+        ('湊', '凑'),
+        ('憑', '凭'),
+        ('別', '别'),
+        ('剛', '刚'),
+        ('勁', '劲'),
+        ('勢', '势'),
+        ('勵', '励'),
+        ('勸', '劝'),
+        ('匯', '汇'),
+        ('華', '华'),
+        ('廠', '厂'),
+        ('厲', '厉'),
+        ('厭', '厌'),
+        ('嚴', '严'),
+        ('敵', '敌'),
+        ('暫', '暂'),
+        ('書', '书'),
+        ('術', '术'),
+        ('殺', '杀'),
+        ('雜', '杂'),
+        ('東', '东'),
+        ('極', '极'),
+        ('構', '构'),
+        ('樞', '枢'),
+        ('棧', '栈'),
+        ('棟', '栋'),
+        ('樹', '树'),
+        ('橋', '桥'),
+        ('橫', '横'),
+        ('櫃', '柜'),
+        ('歡', '欢'),
+        ('歐', '欧'),
+        ('歲', '岁'),
+        ('歸', '归'),
+        ('殘', '残'),
+        ('毀', '毁'),
+        ('氣', '气'),
+        ('漢', '汉'),
+        ('湯', '汤'),
+        ('決', '决'),
+        ('沖', '冲'),
+        ('溝', '沟'),
+        ('況', '况'),
+        ('澤', '泽'),
+        ('測', '测'),
+        ('濟', '济'),
+        ('渾', '浑'),
+        ('濃', '浓'),
+        ('塗', '涂'),
+        ('湧', '涌'),
+        ('淚', '泪'),
+        ('涼', '凉'),
+        ('淨', '净'),
+        ('淵', '渊'),
+        ('溫', '温'),
+        ('灣', '湾'),
+        ('準', '准'),
+        ('滅', '灭'),
+        ('滯', '滞'),
+        ('滲', '渗'),
+        ('滾', '滚'),
+        ('滿', '满'),
+        ('漁', '渔'),
+        ('漲', '涨'),
+        ('漸', '渐'),
+        ('潔', '洁'),
+        ('潛', '潜'),
+        ('潤', '润'),
+        ('潰', '溃'),
+        ('澆', '浇'),
+        ('濁', '浊'),
+        ('瀕', '濒'),
+        ('濕', '湿'),
+        ('濫', '滥'),
+        ('濾', '滤'),
+        ('瀉', '泻'),
+        ('燈', '灯'),
+        ('災', '灾'),
+        ('爐', '炉'),
+        ('烏', '乌'),
+        ('煩', '烦'),
+        ('燒', '烧'),
+        ('熱', '热'),
+        ('煙', '烟'),
+        ('營', '营'),
+        ('燦', '灿'),
+        ('燭', '烛'),
+        ('爍', '烁'),
+        ('爭', '争'),
+        ('愛', '爱'),
+        ('爺', '爷'),
+        ('爾', '尔'),
+        ('牆', '墙'),
+        ('牽', '牵'),
+        ('犧', '牺'),
+        ('獨', '独'),
+        ('狹', '狭'),
+        ('獅', '狮'),
+        ('獄', '狱'),
+        ('豬', '猪'),
+        ('獻', '献'),
+        ('獎', '奖'),
+        ('獸', '兽'),
+        ('獲', '获'),
+        ('獵', '猎'),
+        ('瑣', '琐'),
+        ('瑤', '瑶'),
+        ('瑪', '玛'),
+        ('瓊', '琼'),
+        ('畫', '画'),
+        ('異', '异'),
+        ('當', '当'),
+        ('疊', '叠'),
+        ('療', '疗'),
+        ('瘋', '疯'),
+        ('癢', '痒'),
+        ('皺', '皱'),
+        ('蓋', '盖'),
+        ('盜', '盗'),
+        ('盤', '盘'),
+        ('盡', '尽'),
+        ('監', '监'),
+        ('盧', '卢'),
+        ('眾', '众'),
+        ('睜', '睁'),
+        ('瞭', '了'),
+        ('磚', '砖'),
+        ('礎', '础'),
+        ('礦', '矿'),
+        ('礫', '砾'),
+        ('禎', '祯'),
+        ('禍', '祸'),
+        ('祿', '禄'),
+        ('禪', '禅'),
+        ('禮', '礼'),
+        ('禱', '祷'),
+        ('積', '积'),
+        ('稱', '称'),
+        ('稅', '税'),
+        ('穩', '稳'),
+        ('穀', '谷'),
+        ('穌', '稣'),
+        ('穫', '获'),
+        ('窮', '穷'),
+        ('竊', '窃'),
+        ('窩', '窝'),
+        ('窺', '窥'),
+        ('競', '竞'),
+        ('筆', '笔'),
+        ('筍', '笋'),
+        ('篩', '筛'),
+        ('箏', '筝'),
+        ('範', '范'),
+        ('築', '筑'),
+        ('簾', '帘'),
+        ('籃', '篮'),
+        ('籌', '筹'),
+        ('籠', '笼'),
+        ('粵', '粤'),
+        ('糞', '粪'),
+        ('糧', '粮'),
+        ('糾', '纠'),
+        ('紀', '纪'),
+        ('約', '约'),
+        ('紅', '红'),
+        ('納', '纳'),
+        ('紐', '纽'),
+        ('純', '纯'),
+        ('紗', '纱'),
+        ('紙', '纸'),
+        ('紛', '纷'),
+        ('紡', '纺'),
+        ('細', '细'),
+        ('紳', '绅'),
+        ('紹', '绍'),
+        ('絆', '绊'),
+        ('絕', '绝'),
+        ('絞', '绞'),
+        ('絢', '绚'),
+        ('絨', '绒'),
+        ('絲', '丝'),
+        ('綁', '绑'),
+        ('綏', '绥'),
+        ('經', '经'),
+        ('綜', '综'),
+        ('綠', '绿'),
+        ('綢', '绸'),
+        ('維', '维'),
+        ('綱', '纲'),
+        ('綴', '缀'),
+        ('綵', '彩'),
+        ('綸', '纶'),
+        ('綺', '绮'),
+        ('綻', '绽'),
+        ('綽', '绰'),
+        ('綾', '绫'),
+        ('綿', '绵'),
+        ('緊', '紧'),
+        ('緋', '绯'),
+        ('緒', '绪'),
+        ('緝', '缉'),
+        ('緞', '缎'),
+        ('締', '缔'),
+        ('緣', '缘'),
+        ('緩', '缓'),
+        ('緬', '缅'),
+        ('緯', '纬'),
+        ('練', '练'),
+        ('緻', '致'),
+        ('縛', '缚'),
+        ('縣', '县'),
+        ('縫', '缝'),
+        ('縮', '缩'),
+        ('縱', '纵'),
+        ('總', '总'),
+        ('績', '绩'),
+        ('繃', '绷'),
+        ('繆', '缪'),
+        ('織', '织'),
+        ('繕', '缮'),
+        ('繚', '缭'),
+        ('繞', '绕'),
+        ('繡', '绣'),
+        ('繩', '绳'),
+        ('繪', '绘'),
+        ('繫', '系'),
+        ('繭', '茧'),
+        ('繳', '缴'),
+        ('繼', '继'),
+        ('繽', '缤'),
+        ('續', '续'),
+        ('纏', '缠'),
+        ('纖', '纤'),
+        ('纜', '缆'),
+        ('羅', '罗'),
+        ('罰', '罚'),
+        ('罷', '罢'),
+        ('罵', '骂'),
+        ('羨', '羡'),
+        ('義', '义'),
+        ('習', '习'),
+        ('翹', '翘'),
+        ('職', '职'),
+        ('聯', '联'),
+        ('聞', '闻'),
+        ('聰', '聪'),
+        ('聳', '耸'),
+        ('肅', '肃'),
+        ('脅', '胁'),
+        ('膽', '胆'),
+        ('脈', '脉'),
+        ('脫', '脱'),
+        ('腫', '肿'),
+        ('腳', '脚'),
+        ('騰', '腾'),
+        ('膚', '肤'),
+        ('膠', '胶'),
+        ('膩', '腻'),
+        ('臨', '临'),
+        ('興', '兴'),
+        ('舉', '举'),
+        ('艦', '舰'),
+        ('艙', '舱'),
+        ('艷', '艳'),
+        ('藝', '艺'),
+        ('莊', '庄'),
+        ('萊', '莱'),
+        ('蓮', '莲'),
+        ('葉', '叶'),
+        ('著', '着'),
+        ('葦', '苇'),
+        ('蔥', '葱'),
+        ('蔣', '蒋'),
+        ('蒼', '苍'),
+        ('藍', '蓝'),
+        ('藉', '借'),
+        ('藥', '药'),
+        ('蘇', '苏'),
+        ('蘊', '蕴'),
+        ('蘋', '苹'),
+        ('蘭', '兰'),
+        ('蘿', '萝'),
+        ('虛', '虚'),
+        ('虜', '虏'),
+        ('虧', '亏'),
+        ('蟲', '虫'),
+        ('蠶', '蚕'),
+        ('蝕', '蚀'),
+        ('蟻', '蚁'),
+        ('螞', '蚂'),
+        ('蠟', '蜡'),
+        ('衛', '卫'),
+        ('衝', '冲'),
+        ('襲', '袭'),
+        ('裝', '装'),
+        ('補', '补'),
+        ('褲', '裤'),
+        ('褸', '褛'),
+        ('見', '见'),
+        ('規', '规'),
+        ('覓', '觅'),
+        ('覘', '觇'),
+        ('覺', '觉'),
+        ('觀', '观'),
+        ('觸', '触'),
+        ('訃', '讣'),
+        ('訌', '讧'),
+        ('討', '讨'),
+        ('訓', '训'),
+        ('訕', '讪'),
+        ('訖', '讫'),
+        ('託', '托'),
+        ('訛', '讹'),
+        ('訝', '讶'),
+        ('訟', '讼'),
+        ('訣', '诀'),
+        ('訥', '讷'),
+        ('訪', '访'),
+        ('訴', '诉'),
+        ('訶', '诃'),
+        ('診', '诊'),
+        ('註', '注'),
+        ('詁', '诂'),
+        ('詆', '诋'),
+        ('詐', '诈'),
+        ('詔', '诏'),
+        ('評', '评'),
+        ('詛', '诅'),
+        ('詠', '咏'),
+        ('詢', '询'),
+        ('詣', '诣'),
+        ('詩', '诗'),
+        ('詫', '诧'),
+        ('詬', '诟'),
+        ('詭', '诡'),
+        ('詮', '诠'),
+        ('詰', '诘'),
+        ('該', '该'),
+        ('詳', '详'),
+        ('誅', '诛'),
+        ('誇', '夸'),
+        ('誌', '志'),
+        ('誕', '诞'),
+        ('誘', '诱'),
+        ('誠', '诚'),
+        ('誡', '诫'),
+        ('誣', '诬'),
+        ('誥', '诰'),
+        ('誦', '诵'),
+        ('誨', '诲'),
+        ('誰', '谁'),
+        ('課', '课'),
+        ('誹', '诽'),
+        ('誼', '谊'),
+        ('調', '调'),
+        ('諂', '谄'),
+        ('諄', '谆'),
+        ('談', '谈'),
+        ('諉', '诿'),
+        ('諍', '诤'),
+        ('諒', '谅'),
+        ('論', '论'),
+        ('諗', '谂'),
+        ('諜', '谍'),
+        ('諦', '谛'),
+        ('諧', '谐'),
+        ('諫', '谏'),
+        ('諭', '谕'),
+        ('諮', '咨'),
+        ('諱', '讳'),
+        ('諳', '谙'),
+        ('諷', '讽'),
+        ('諸', '诸'),
+        ('諺', '谚'),
+        ('諾', '诺'),
+        ('謀', '谋'),
+        ('謁', '谒'),
+        ('謂', '谓'),
+        ('謄', '誊'),
+        ('謊', '谎'),
+        ('謎', '谜'),
+        ('謐', '谧'),
+        ('謗', '谤'),
+        ('謙', '谦'),
+        ('講', '讲'),
+        ('謝', '谢'),
+        ('謠', '谣'),
+        ('謨', '谟'),
+        ('謫', '谪'),
+        ('謬', '谬'),
+        ('謹', '谨'),
+        ('謾', '谩'),
+        ('譁', '哗'),
+        ('譎', '谲'),
+        ('譏', '讥'),
+        ('識', '识'),
+        ('譙', '谯'),
+        ('譚', '谭'),
+        ('譜', '谱'),
+        ('譴', '谴'),
+        ('護', '护'),
+        ('譽', '誉'),
+        ('瀾', '澜'),
+        ('讒', '谗'),
+        ('讚', '赞'),
+        ('豈', '岂'),
+        ('豐', '丰'),
+        ('貝', '贝'),
+        ('貞', '贞'),
+        ('負', '负'),
+        ('財', '财'),
+        ('貢', '贡'),
+        ('貧', '贫'),
+        ('貨', '货'),
+        ('販', '贩'),
+        ('貪', '贪'),
+        ('貫', '贯'),
+        ('責', '责'),
+        ('貯', '贮'),
+        ('貴', '贵'),
+        ('貶', '贬'),
+        ('貸', '贷'),
+        ('貽', '贻'),
+        ('貿', '贸'),
+        ('賀', '贺'),
+        ('賁', '贲'),
+        ('賂', '赂'),
+        ('賃', '赁'),
+        ('賄', '贿'),
+        ('賈', '贾'),
+        ('賊', '贼'),
+        ('賑', '赈'),
+        ('賒', '赊'),
+        ('賓', '宾'),
+        ('賜', '赐'),
+        ('賞', '赏'),
+        ('賠', '赔'),
+        ('賢', '贤'),
+        ('賤', '贱'),
+        ('賦', '赋'),
+        ('質', '质'),
+        ('賭', '赌'),
+        ('賴', '赖'),
+        ('賺', '赚'),
+        ('購', '购'),
+        ('賽', '赛'),
+        ('贅', '赘'),
+        ('贈', '赠'),
+        ('贊', '赞'),
+        ('贏', '赢'),
+        ('贓', '赃'),
+        ('贖', '赎'),
+        ('趕', '赶'),
+        ('趙', '赵'),
+        ('趨', '趋'),
+        ('跡', '迹'),
+        ('踐', '践'),
+        ('踴', '踊'),
+        ('蹤', '踪'),
+        ('躍', '跃'),
+        ('軀', '躯'),
+        ('車', '车'),
+        ('軋', '轧'),
+        ('軌', '轨'),
+        ('軍', '军'),
+        ('軒', '轩'),
+        ('軸', '轴'),
+        ('較', '较'),
+        ('輔', '辅'),
+        ('輕', '轻'),
+        ('輛', '辆'),
+        ('輝', '辉'),
+        ('輩', '辈'),
+        ('輪', '轮'),
+        ('輻', '辐'),
+        ('輾', '辗'),
+        ('輿', '舆'),
+        ('轄', '辖'),
+        ('轉', '转'),
+        ('轍', '辙'),
+        ('轎', '轿'),
+        ('轟', '轰'),
+        ('辭', '辞'),
+        ('辦', '办'),
+        ('辯', '辩'),
+        ('農', '农'),
+        ('遞', '递'),
+        ('逕', '径'),
+        ('進', '进'),
+        ('遊', '游'),
+        ('過', '过'),
+        ('違', '违'),
+        ('遙', '遥'),
+        ('遜', '逊'),
+        ('適', '适'),
+        ('遲', '迟'),
+        ('遷', '迁'),
+        ('遺', '遗'),
+        ('遼', '辽'),
+        ('邁', '迈'),
+        ('邇', '迩'),
+        ('邏', '逻'),
+        ('鄉', '乡'),
+        ('鄧', '邓'),
+        ('鄭', '郑'),
+        ('鄰', '邻'),
+        ('醜', '丑'),
+        ('醫', '医'),
+        ('醬', '酱'),
+        ('釀', '酿'),
+        ('釋', '释'),
+        ('針', '针'),
+        ('釣', '钓'),
+        ('釦', '扣'),
+        ('鈍', '钝'),
+        ('鈔', '钞'),
+        ('鈕', '钮'),
+        ('鈞', '钧'),
+        ('鈣', '钙'),
+        ('鈦', '钛'),
+        ('鈴', '铃'),
+        ('鈷', '钴'),
+        ('鉅', '钜'),
+        ('鉑', '铂'),
+        ('鉛', '铅'),
+        ('鉚', '铆'),
+        ('銅', '铜'),
+        ('鋁', '铝'),
+        ('銘', '铭'),
+        ('銷', '销'),
+        ('鋒', '锋'),
+        ('鋤', '锄'),
+        ('鋪', '铺'),
+        ('銳', '锐'),
+        ('錨', '锚'),
+        ('錫', '锡'),
+        ('錮', '锢'),
+        ('鑼', '锣'),
+        ('錘', '锤'),
+        ('錐', '锥'),
+        ('錦', '锦'),
+        ('錠', '锭'),
+        ('鍵', '键'),
+        ('鋸', '锯'),
+        ('錳', '锰'),
+        ('鍍', '镀'),
+        ('鎮', '镇'),
+        ('鎗', '枪'),
+        ('鏡', '镜'),
+        ('鏢', '镖'),
+        ('鐵', '铁'),
+        ('鑄', '铸'),
+        ('鑑', '鉴'),
+        ('鑒', '鉴'),
+        ('鑲', '镶'),
+        ('閃', '闪'),
+        ('閏', '闰'),
+        ('閒', '闲'),
+        ('閔', '闵'),
+        ('閘', '闸'),
+        ('閣', '阁'),
+        ('閥', '阀'),
+        ('閨', '闺'),
+        ('閩', '闽'),
+        ('閹', '阉'),
+        ('閻', '阎'),
+        ('闡', '阐'),
+        ('闌', '阑'),
+        ('闊', '阔'),
+        ('闕', '阙'),
+        ('闖', '闯'),
+        ('陸', '陆'),
+        ('陳', '陈'),
+        ('陰', '阴'),
+        ('險', '险'),
+        ('隴', '陇'),
+        ('隸', '隶'),
+        ('雛', '雏'),
+        ('離', '离'),
+        ('霧', '雾'),
+        ('響', '响'),
+        ('顧', '顾'),
+        ('驚', '惊'),
+        ('驛', '驿'),
+        ('驟', '骤'),
+        ('驕', '骄'),
+        ('驅', '驱'),
+        ('駁', '驳'),
+        ('駐', '驻'),
+        ('駕', '驾'),
+        ('駛', '驶'),
+        ('駝', '驼'),
+        ('騎', '骑'),
+        ('騙', '骗'),
+        ('騷', '骚'),
+        ('髒', '脏'),
+        ('鬆', '松'),
+        ('鬥', '斗'),
+        ('鬧', '闹'),
+        ('魚', '鱼'),
+        ('魯', '鲁'),
+        ('鮮', '鲜'),
+        ('鯨', '鲸'),
+        ('鳥', '鸟'),
+        ('鳩', '鸠'),
+        ('鳳', '凤'),
+        ('鳴', '鸣'),
+        ('鴉', '鸦'),
+        ('鴨', '鸭'),
+        ('鴻', '鸿'),
+        ('鴿', '鸽'),
+        ('鵝', '鹅'),
+        ('鵬', '鹏'),
+        ('鶴', '鹤'),
+        ('鷹', '鹰'),
+        ('鹽', '盐'),
+        ('麗', '丽'),
+        ('麥', '麦'),
+        ('麵', '面'),
+        ('黃', '黄'),
+        ('黨', '党'),
+        ('齒', '齿'),
+        ('齡', '龄'),
+        ('龐', '庞'),
+        ('龔', '龚'),
+        ('龜', '龟'),
+    ];
+    for &(trad, simp) in MAP {
+        if trad == c {
+            return simp;
+        }
+    }
+    c
+}
+
+fn build_zh_hant_reverse_ui() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for dict in [extra_words("zh-Hant"), settings::dictionary("zh-Hant")] {
+        if let Some(ui) = dict["ui"].as_object() {
+            for (zh, val) in ui {
+                let Some(hant) = val.as_str() else {
+                    continue;
+                };
+                let len = hant.chars().count();
+                if (2..=16).contains(&len)
+                    && zh != hant
+                    && !hant.contains('{')
+                    && hant.chars().all(|c| script(c) == Script::Han)
+                {
+                    out.entry(hant.to_lowercase())
+                        .or_insert_with(|| zh.to_lowercase());
+                }
+            }
+        }
+    }
+    for (hant, zh) in [
+        ("檔案", "文件"),
+        ("資料夾", "文件夹"),
+        ("金鑰", "密钥"),
+        ("遠端螢幕", "远程屏幕"),
+        ("遠端", "远程"),
+        ("螢幕", "屏幕"),
+        ("設定", "设置"),
+        ("搜尋", "搜索"),
+        ("連結", "链接"),
+        ("訊息", "消息"),
+        ("傳送", "发送"),
+        ("預設", "默认"),
+        ("網路", "网络"),
+        ("軟體", "软件"),
+        ("硬體", "硬件"),
+        ("滑鼠", "鼠标"),
+        ("視窗", "窗口"),
+        ("貼上", "粘贴"),
+        ("剪貼簿", "剪贴板"),
+        ("載入", "加载"),
+        ("登入", "登录"),
+        ("重設", "重置"),
+        ("復原", "撤销"),
+        ("建立", "创建"),
+        ("執行", "运行"),
+        ("呼叫", "调用"),
+        ("支援", "支持"),
+        ("帳號", "账号"),
+        ("甚麼", "什么"),
+    ] {
+        out.entry(hant.to_owned()).or_insert_with(|| zh.to_owned());
+    }
+    out
+}
+
+fn zh_hant_reverse_ui() -> &'static HashMap<String, String> {
+    static BASE: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    static WITH_EXTRA: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    if EXTRA_WORDS.get().is_some() {
+        WITH_EXTRA.get_or_init(build_zh_hant_reverse_ui)
+    } else {
+        BASE.get_or_init(build_zh_hant_reverse_ui)
+    }
+}
+
+/// Normalizes a Traditional Chinese (`zh-Hant`) query to Simplified Chinese (`zh`) using both
+/// `zh-Hant` UI dictionary phrase mappings and single-character orthographic folding.
+fn fold_zh_hant_query(query_lc: &str) -> String {
+    let rev = zh_hant_reverse_ui();
+    let chars: Vec<char> = query_lc.chars().collect();
+    let mut out = String::with_capacity(query_lc.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if script(chars[at]) == Script::Han {
+            let max_end = (at + 16).min(chars.len());
+            let matched = (at + 2..=max_end).rev().find_map(|end| {
+                if !chars[at..end].iter().all(|&c| script(c) == Script::Han) {
+                    return None;
+                }
+                let slice: String = chars[at..end].iter().collect();
+                rev.get(&slice).map(|zh| (end, zh.as_str()))
+            });
+            if let Some((end, zh)) = matched {
+                out.push_str(zh);
+                at = end;
+                continue;
+            }
+        }
+        out.push(trad_to_simp_char(chars[at]));
+        at += 1;
+    }
+    out
 }
 
 /// The heading with the controls it names as the owner's screen shows them, so "Remote screen"
@@ -805,20 +1868,10 @@ fn part(line: &str) -> Option<&str> {
     (!line.starts_with(' ')).then_some(name)
 }
 
-/// A section as it is searched: in lower case, the controls named in the owner's language.
-struct Searched<'a> {
-    section: &'a ManualSection,
-    heading: String,
-    /// What its parts are called, one a line.
-    parts: String,
-    body: String,
-    body_lc: String,
-}
-
 /// How much each search term tells sections apart: one that is in every section, like "Bot",
 /// says nothing, one that is in a single section says the most. Terms the manual never uses
 /// are left out.
-fn weigh(terms: Vec<String>, sections: &[Searched]) -> Vec<(String, f64)> {
+fn weigh(terms: Vec<String>, sections: &[CachedSearchedSection]) -> Vec<(String, f64)> {
     terms
         .into_iter()
         .filter_map(|term| {
@@ -836,19 +1889,30 @@ fn weigh(terms: Vec<String>, sections: &[Searched]) -> Vec<(String, f64)> {
 
 /// A term counts most in the heading, then in the name of a part. In the text it counts a
 /// little more when it is there again, but a long section is not ahead only for being long.
-fn score_section(s: &Searched, query_lc: &str, terms: &[(String, f64)]) -> f64 {
-    let plain = s.section.heading.to_lowercase();
-    if plain == query_lc {
+fn score_section(s: &CachedSearchedSection, queries: &[&str], terms: &[(String, f64)]) -> f64 {
+    let plain = s.heading_raw.to_lowercase();
+    if queries.iter().any(|&q| plain == q) {
         return 1000.0;
     }
-    let mut score = if s.parts.lines().any(|name| name == query_lc) {
+    let mut score = if queries
+        .iter()
+        .any(|&q| s.parts.lines().any(|name| name == q))
+    {
         30.0
-    } else if s.heading.contains(query_lc) || query_lc.contains(&plain) {
+    } else if queries
+        .iter()
+        .any(|&q| s.heading.contains(q) || q.contains(&plain))
+    {
         20.0
-    } else if s.parts.contains(query_lc) {
+    } else if queries.iter().any(|&q| s.parts.contains(q)) {
         10.0
     } else {
-        s.body_lc.matches(query_lc).count().min(3) as f64 * 1.5
+        queries
+            .iter()
+            .map(|&q| s.body_lc.matches(q).count().min(3))
+            .max()
+            .unwrap_or(0) as f64
+            * 1.5
     };
     for (term, weight) in terms {
         score += weight
@@ -873,10 +1937,10 @@ const SHORT_SECTION: usize = 1536;
 /// to the lines that say the most about the question, in the manual's order, so the answer is
 /// not buried under the rest of the section. A line brings the bold line and the list item it
 /// stands under, and a part asked for by name brings what stands under it.
-fn excerpt_section(
+fn excerpt_section_queries(
     heading: &str,
     body_local: &str,
-    query_lc: &str,
+    queries: &[&str],
     terms: &[(String, f64)],
     budget: usize,
     whole: bool,
@@ -912,9 +1976,10 @@ fn excerpt_section(
         };
         let lc = line.to_lowercase();
         // The part asked for by name comes before every line that only mentions it.
-        let mut score = if part(&lc) == Some(query_lc) {
+        let line_part = part(&lc);
+        let mut score = if queries.iter().any(|&q| line_part == Some(q)) {
             100.0
-        } else if lc.contains(query_lc) {
+        } else if queries.iter().any(|&q| lc.contains(q)) {
             2.0
         } else {
             0.0
@@ -963,6 +2028,18 @@ fn excerpt_section(
     format!("{header}{}{suffix}", chosen.join("\n"))
 }
 
+#[cfg(test)]
+fn excerpt_section(
+    heading: &str,
+    body_local: &str,
+    query_lc: &str,
+    terms: &[(String, f64)],
+    budget: usize,
+    whole: bool,
+) -> String {
+    excerpt_section_queries(heading, body_local, &[query_lc], terms, budget, whole)
+}
+
 /// Below this a section only shares everyday words with the question.
 const WORTH_READING: f64 = 1.0;
 
@@ -975,46 +2052,34 @@ pub fn lookup_manual(a: &App, c: &Connection, raw_topic: &str) -> Value {
         Edition::Team => "team",
     };
     let language = language(c);
-    let (_, sections) = parse_manual();
-    let visible: Vec<&ManualSection> = sections
-        .iter()
-        .filter(|section| {
-            visible_in(section.scope, edition) && !CORE_HEADINGS.contains(&section.heading)
-        })
-        .collect();
-    let available: Vec<&str> = visible.iter().map(|s| s.heading).collect();
+    let cached = cached_manual(edition, language);
     let topic: String = raw_topic.trim().chars().take(120).collect();
     if topic.is_empty() {
         return json!({
             "found": false,
             "edition": edition_name,
-            "available_topics": available,
+            "available_topics": &cached.available_topics,
             "message": "请提供要查阅的主题，或从 available_topics 里选一个章节名。"
         });
     }
     let query_lc = topic.to_lowercase();
-    let searched: Vec<Searched> = visible
-        .iter()
-        .map(|section| {
-            let body = labelled(section.body, language, ["「", "」"]);
-            let body_lc = body.to_lowercase();
-            Searched {
-                section,
-                heading: heading_in(section.heading, language),
-                parts: body_lc
-                    .lines()
-                    .filter_map(part)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                body,
-                body_lc,
-            }
-        })
+    let folded = (language == "zh-Hant")
+        .then(|| fold_zh_hant_query(&query_lc))
+        .filter(|q| q != &query_lc);
+    let mut raw_terms = search_terms(&query_lc);
+    if let Some(ref zh) = folded {
+        raw_terms.extend(search_terms(zh));
+        raw_terms.sort();
+        raw_terms.dedup();
+    }
+    let queries: Vec<&str> = std::iter::once(query_lc.as_str())
+        .chain(folded.as_deref())
         .collect();
-    let terms = weigh(search_terms(&query_lc), &searched);
-    let mut scored: Vec<(f64, &Searched)> = searched
+    let terms = weigh(raw_terms, &cached.searched);
+    let mut scored: Vec<(f64, &CachedSearchedSection)> = cached
+        .searched
         .iter()
-        .map(|s| (score_section(s, &query_lc, &terms), s))
+        .map(|s| (score_section(s, &queries, &terms), s))
         .filter(|(score, _)| *score >= WORTH_READING)
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1026,21 +2091,24 @@ pub fn lookup_manual(a: &App, c: &Connection, raw_topic: &str) -> Value {
         return json!({
             "found": false,
             "edition": edition_name,
-            "available_topics": available,
+            "available_topics": &cached.available_topics,
             "message": "没有找到匹配的内容。换成目录里的章节名或小节名，或换一个关键词再查一次；手册确实没写的，告诉用户你不知道。"
         });
     }
     let count = scored.len();
-    let topics: Vec<&str> = scored.iter().map(|(_, s)| s.section.heading).collect();
+    let topics: Vec<&str> = scored.iter().map(|(_, s)| s.heading_raw).collect();
     let mut parts = Vec::with_capacity(count);
     let mut remaining = LOOKUP_LIMIT;
     for (idx, (_, s)) in scored.into_iter().enumerate() {
         let slots_left = count - idx;
         let sep_cost = if idx > 0 { 2 } else { 0 };
         let budget = remaining.saturating_sub(sep_cost) / slots_left;
-        let plain = s.section.heading.to_lowercase();
-        let whole = s.heading.contains(&query_lc) || query_lc.contains(&plain);
-        let excerpt = excerpt_section(s.section.heading, &s.body, &query_lc, &terms, budget, whole);
+        let plain = s.heading_raw.to_lowercase();
+        let whole = queries
+            .iter()
+            .any(|&q| s.heading.contains(q) || q.contains(&plain));
+        let excerpt =
+            excerpt_section_queries(s.heading_raw, &s.body, &queries, &terms, budget, whole);
         remaining = remaining.saturating_sub(excerpt.len() + sep_cost);
         parts.push(excerpt);
     }
@@ -1169,6 +2237,7 @@ fn failure_category(raw_data: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn status(a: &App, c: &Connection) -> String {
     format!(
         "（以下是 Genmubot 自动附上的这台电脑的状态，用户看不到，别整段念给他。）\n{}\n\n",
@@ -1447,6 +2516,7 @@ mod status_and_tool_isolation_tests {
             agents_text: Some(PERSONA.to_owned()),
             company_files_line: Some("公司资料（只读）：/files，里面有 财务.xlsx。".into()),
             local_skills_index: Some("- **leak** (`skills/leak.md`): nope".into()),
+            ..Default::default()
         };
         let first = memory::note_with_disk(&a, &c, &cat_id, "", false, &disk).unwrap();
         assert!(first.contains("<genmubot_status>"), "{first}");

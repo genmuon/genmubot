@@ -1295,6 +1295,8 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     let title = text(page_title)
         .font(crate::theme::title_font(s, k))
         .color(k.c.text_base)
+        // The window is dragged by its title.
+        .unselectable()
         .grow(1.0);
     let usage_sheet = if mobile {
         viewport

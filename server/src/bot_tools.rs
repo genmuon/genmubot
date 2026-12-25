@@ -104,11 +104,27 @@ pub fn allowed_in_coordinated_plan(provider: &dyn ToolProvider, name: &str) -> b
             | "space_search"
             | "space_read"
             | "routine_list"
+            | "island_guide"
             | "island_list"
             | "island_read"
     ) || (provider.handles_tool(name) && provider.allows_read_only(name))
 }
-/// Whether a bot with this connector list may reach `connector`. No list is every connector.
+/// Read-only context lookup and planning tools available in 1:1 `plan_mode` turns.
+pub(crate) fn allowed_in_direct_plan(provider: &dyn ToolProvider, name: &str) -> bool {
+    allowed_in_coordinated_plan(provider, name)
+        || matches!(
+            name,
+            "ask_user"
+                | "task_plan"
+                | "bot_list"
+                | cat::MANUAL_TOOL
+                | approvals::permission::TOOL
+                | "computer_list"
+                | "computer_list_apps"
+                | "computer_get_app_state"
+                | "computer_read_file"
+        )
+}
 /// Mail always passes here: each mailbox has its own grant, checked by `mail::gate`.
 pub fn permitted(
     a: &crate::App,
@@ -459,8 +475,10 @@ pub fn describe_team_bot_tools(tools: &mut Value) {
     }
 }
 
+/// Tools that need the Bot's widget permission. The guide also explains reply cards, which every
+/// Bot may write.
 fn widget_tool(name: &str) -> bool {
-    name.starts_with("island_")
+    name.starts_with("island_") && name != "island_guide"
 }
 
 pub fn widgets_for_task(c: &Connection, task: &str) -> bool {
@@ -981,11 +999,7 @@ impl Scope {
             if text.len() <= max_bytes {
                 return text.to_owned();
             }
-            let mut end = max_bytes;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}…", &text[..end])
+            format!("{}…", &text[..text.floor_char_boundary(max_bytes)])
         };
         let memory_text = mem_path
             .as_deref()
@@ -1027,15 +1041,18 @@ impl Scope {
             return Ok(());
         }
         for owner in self.other_outputs_owners(name, arguments) {
-            let (owner_name, _, brief) = self.load_owner_memory(&owner)?;
-            let already_synced = self.synced_outputs.lock().unwrap().contains(&owner)
-                || self.consulted_owner_in_lineage(&self.app.db.lock().unwrap(), &owner);
-            if !already_synced {
-                self.synced_outputs.lock().unwrap().insert(owner);
-                return Err(format!(
-                    "修改「{owner_name}」的成果物前必须先对齐它的对应记忆，防止改串。已为你同步「{owner_name}」当前的记忆与约定，请核对上下文（若仍有不清楚之处，先用 bot_ask 问清楚「{owner_name}」），确认一致后再重新提交修改：\n\n{brief}"
-                ));
+            if self.synced_outputs.lock().unwrap().contains(&owner) {
+                continue;
             }
+            let (owner_name, _, brief) = self.load_owner_memory(&owner)?;
+            if self.consulted_owner_in_lineage(&self.app.db.lock().unwrap(), &owner) {
+                self.synced_outputs.lock().unwrap().insert(owner);
+                continue;
+            }
+            self.synced_outputs.lock().unwrap().insert(owner);
+            return Err(format!(
+                "修改「{owner_name}」的成果物前必须先对齐它的对应记忆，防止改串。已为你同步「{owner_name}」当前的记忆与约定，请核对上下文（若仍有不清楚之处，先用 bot_ask 问清楚「{owner_name}」），确认一致后再重新提交修改：\n\n{brief}"
+            ));
         }
         Ok(())
     }
@@ -1050,6 +1067,9 @@ impl Scope {
         }
         let mut synced = Vec::new();
         for owner in self.other_outputs_owners(name, arguments) {
+            if self.synced_outputs.lock().unwrap().contains(&owner) {
+                continue;
+            }
             let (_, payload, _) = self.load_owner_memory(&owner)?;
             if self.synced_outputs.lock().unwrap().insert(owner) {
                 synced.push(payload);
@@ -1179,16 +1199,16 @@ impl Scope {
         if self.app.shutting_down.load(Ordering::SeqCst) {
             return Err("Work has stopped".into());
         }
-        {
+        let plan_mode = {
             let c = self.app.db.lock().unwrap();
             let active = c.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND bot_id=?2 AND status='running')", params![self.task,self.bot], |r| r.get::<_,bool>(0))
                 .map_err(|_| "Could not check task access")?;
             if !active {
                 return Err("This task is no longer running".into());
             }
+            let plan_mode = bot_workbench::turn_plan_mode(&c, &self.task);
             if rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())? {
-                if bot_workbench::turn_plan_mode(&c, &self.task)
-                    && !allowed_in_coordinated_plan(self.app.tool_provider.as_ref(), name)
+                if plan_mode && !allowed_in_coordinated_plan(self.app.tool_provider.as_ref(), name)
                 {
                     return Err(
                         "The room lead may only use read-only lookup tools while planning.".into(),
@@ -1197,6 +1217,11 @@ impl Scope {
                 if matches!(name, "bot_ask" | "ask_user") {
                     return Err("Return any blockers to the room lead.".into());
                 }
+            } else if plan_mode && !allowed_in_direct_plan(self.app.tool_provider.as_ref(), name) {
+                return Err(
+                    "当前处于方案模式（只读规划），暂不执行修改、保存或派工操作；请先完成方案并与用户确认。"
+                        .into(),
+                );
             }
             if widget_tool(name) && !widgets_for_task(&c, &self.task) {
                 return Err(islands::WIDGETS_DISABLED.into());
@@ -1241,7 +1266,8 @@ impl Scope {
                     return Err("This task has not been given computer access".into());
                 }
             }
-        }
+            plan_mode
+        };
         if (space_tool(name) || self.app.tool_provider.handles_tool(name)) && !self.team {
             return Err("Unknown tool".into());
         }
@@ -1285,11 +1311,15 @@ impl Scope {
                 .as_str()
                 .ok_or("Give the connector id")?;
             self.check(id)?;
-            if self.app.hooks.policy().capped(&self.app, self.access) == Access::ReadOnly
-                && matches!(name, "connector_request" | "connector_call")
-            {
+            let read_only = plan_mode
+                || self.app.hooks.policy().capped(&self.app, self.access) == Access::ReadOnly;
+            if read_only && matches!(name, "connector_request" | "connector_call") {
                 if arguments.get("save_to").is_some() {
-                    return Err("这个 bot 是只读权限，不能往工作目录存文件。".into());
+                    return Err(if plan_mode {
+                        "当前处于方案模式（只读规划），不能往工作目录存文件。".into()
+                    } else {
+                        "这个 bot 是只读权限，不能往工作目录存文件。".into()
+                    });
                 }
                 let request = if name == "connector_request" {
                     serde_json::from_value(arguments.clone())
@@ -1307,7 +1337,12 @@ impl Scope {
                     }
                 };
                 if !self.app.connectors.is_read(&self.app, &request).await? {
-                    return Err("这个 bot 是只读权限，不能提交写操作。告诉用户需要什么改动，由用户在 bot 设置里调高权限。".into());
+                    return Err(if plan_mode {
+                        "当前处于方案模式（只读规划），不能提交连接器写操作；请先向用户说明方案。"
+                            .into()
+                    } else {
+                        "这个 bot 是只读权限，不能提交写操作。告诉用户需要什么改动，由用户在 bot 设置里调高权限。".into()
+                    });
                 }
             }
         }
@@ -2083,8 +2118,8 @@ impl Scope {
     /// The team Bot `name` names, unless one of this workbench's own Bots has that name.
     #[cfg(unix)]
     fn team_bot_named(&self, name: &str) -> Result<Option<(String, String)>, String> {
-        let own =
-            fleet::others(&self.app.db(), &self.bot).map_err(|_| "Could not read the bots")?;
+        let own = fleet::others_names(&self.app.db(), &self.bot)
+            .map_err(|_| "Could not read the bots")?;
         if fleet::target(&own, name).is_ok() {
             return Ok(None);
         }
@@ -2190,7 +2225,7 @@ impl Scope {
         })?;
         let directory = connector_directory(a, &self.bot, &self.task, self.connectors.clone())?;
         if directory.iter().any(|entry| entry["id"] == id) {
-            return Err(format!("{name}（{id}）已经连接，可以直接用。"));
+            return Err(format!("{name}（{id}）已经连接。工具里没有 connector_request 时，它是这一轮中途才连上的：告诉用户已连好，请用户再发一条消息，下一轮就能用。"));
         }
         // Who may read a mailbox is the owner's choice for each Bot, so signing in is not enough.
         if id == crate::mail::CONNECTOR {
@@ -2316,6 +2351,9 @@ impl Scope {
         }
         self.check(&request.connector)?;
         let c = self.app.db.lock().unwrap();
+        if bot_workbench::turn_plan_mode(&c, &self.task) {
+            return Err("当前处于方案模式（只读规划），不能往工作目录存文件。".into());
+        }
         if fleet::stopped(&c, &self.task).map_err(|_| "Could not check task access")? {
             return Err("This task is no longer running".into());
         }
@@ -2388,6 +2426,11 @@ impl Scope {
         // The workbench may have become read-only since the run started.
         if self.app.hooks.policy().capped(&self.app, self.access) == Access::ReadOnly {
             return Err("这个 bot 是只读权限，不能提交写操作。告诉用户需要什么改动，由用户在 bot 设置里调高权限。".into());
+        }
+        if bot_workbench::turn_plan_mode(&self.app.db.lock().unwrap(), &self.task) {
+            return Err(
+                "当前处于方案模式（只读规划），不能提交连接器写操作；请先向用户说明方案。".into(),
+            );
         }
         // Mail's tidying needs no yes, unless the company has mail asked about every time.
         if crate::mail::marks_only(&request)

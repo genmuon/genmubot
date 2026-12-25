@@ -60,6 +60,7 @@ pub mod parts;
 mod progress;
 pub(crate) mod quick_action;
 pub mod quota;
+mod readable;
 mod reader;
 pub mod repositories;
 pub(crate) mod rich_links;
@@ -438,6 +439,7 @@ fn has_active_preedit(s: &State) -> bool {
 
 fn has_modal_overlay(s: &State) -> bool {
     s.mail.confirming()
+        || space::confirming_delete(s)
         || content::pending_link(s).is_some()
         || s.context_menu.is_some()
         || context_menu::is_standard_open(s)
@@ -561,7 +563,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
     if s.panel.is_none()
         && s.stage.open.is_none()
-        && (conversation::find::close(s) || island_dock::glance::escape(s))
+        && (conversation::find::close(s)
+            || island_dock::glance::escape(s)
+            || space::escape_selection(s))
     {
         return true;
     }
@@ -2498,7 +2502,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     } else {
         [crate::theme::corner(s, 5); 4]
     };
-    let surface = crate::theme::surface(clip_inside(sheet, corner), s, k, 5);
+    let surface = crate::theme::surface(clip_inside(readable::readable(sheet), corner), s, k, 5);
     let sheet = surface
         .corners(corner)
         .key(if bot_delete {
@@ -2774,6 +2778,11 @@ fn menu_layer(
         ),
         space::MENU => (space::item_menu(s)?, space::menu_anchor(s, panel), "菜单"),
         space::ADD => (space::add_menu(s), space::menu_anchor(s, panel), "新建"),
+        space::BATCH_MOVE => (
+            space::batch_move_menu(s)?,
+            space::menu_anchor(s, panel),
+            "移动到…",
+        ),
         space::CRUMBS => (
             space::crumbs_menu(s),
             space::menu_anchor(s, panel),
@@ -2908,7 +2917,7 @@ fn menu_layer(
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
         let end = key.starts_with("island-more-")
-            || matches!(key, "new-bot" | space::ADD)
+            || matches!(key, "new-bot" | space::ADD | space::BATCH_MOVE)
             || ext_menu.is_some_and(|(kind, _)| {
                 kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
             })
@@ -3140,7 +3149,7 @@ fn drag_sheet(
         return sheet;
     }
     let panel = moves_with(panel).to_owned();
-    sheet.on_drag(move |s: &mut State, drag, tx| match drag.phase {
+    readable::words_before_drag(sheet).on_drag(move |s: &mut State, drag, tx| match drag.phase {
         rune::Phase::Down => {
             s.panel_grab = s.panel_moves.get(&panel).copied().unwrap_or_default();
         }

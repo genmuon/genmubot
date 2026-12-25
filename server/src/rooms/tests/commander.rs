@@ -1027,3 +1027,130 @@ async fn retrying_failed_acceptance_report_via_room_turn_retry_is_rejected() {
     assert_eq!(board(&a, &room)["phase"], "running");
     assert_eq!(board(&a, &room)["report"], new_report);
 }
+
+#[tokio::test]
+async fn worker_receives_room_attachments_and_plan_parses_backticks_and_long_cjk() {
+    let (a, dir, room) = fixture().await;
+    let ws_commander = dir.path().join("ws-commander");
+    let ws_worker_a = dir.path().join("ws-worker-a");
+    let ws_worker_c = dir.path().join("ws-worker-c");
+    for ws in [&ws_commander, &ws_worker_a, &ws_worker_c] {
+        std::fs::create_dir_all(ws).unwrap();
+    }
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [ws_commander.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='a'",
+            [ws_worker_a.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='c'",
+            [ws_worker_c.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+
+    // Send a user message in the room and attach a file to that user task.
+    let sent = bot_workbench::send(
+        State(a.clone()),
+        Path(room.clone()),
+        to_room(json!({"content":"Analyze attached spec","request_id":Uuid::new_v4().to_string()})),
+    )
+    .await
+    .unwrap()
+    .0;
+    let user_task = sent["task"]["id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if task(&a.db(), &user_task).unwrap()["status"] == "completed" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status)
+             VALUES('spec1',?1,'spec.csv',x'612c620a312c32',7,'sha','sent')",
+            [&room],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_attachments(task_id,attachment_id,position) VALUES(?1,'spec1',0)",
+            [&user_task],
+        )
+        .unwrap();
+    }
+
+    let lead = queued(&a, &room, "b");
+    let lead_prompt = input(&a, &lead);
+    assert!(
+        lead_prompt.contains("spec1/spec.csv"),
+        "commander should see attachment: {lead_prompt}"
+    );
+    assert!(
+        lead_prompt.contains("instruction 简明（≤1000字，不嵌代码块）"),
+        "planner prompt should guide concise instructions: {lead_prompt}"
+    );
+    assert!(ws_commander
+        .join(".genmubot/attachments/spec1/spec.csv")
+        .exists());
+    assert!(!ws_worker_a
+        .join(".genmubot/attachments/spec1/spec.csv")
+        .exists());
+
+    // Instruction embeds triple backticks AND >1000 CJK chars (>3600 UTF-8 bytes, <=3000 chars).
+    let long_cjk = format!(
+        "请阅读附件并校验这段示例：\n```sql\nSELECT 1;\n```\n补充要求：{}",
+        "字".repeat(1200)
+    );
+    assert!(long_cjk.len() > 3500 && long_cjk.chars().count() < 3000);
+    let proposal_json = json!({
+        "title": "Spec analysis",
+        "tasks": [
+            {"bot_id": "a", "title": "Parse spec", "instruction": long_cjk, "depends_on": []}
+        ]
+    });
+    propose(&a, &lead, &proposal_json);
+    let current_board = board(&a, &room);
+    assert_eq!(
+        current_board["phase"], "proposed",
+        "plan with embedded backticks and 1200+ CJK chars should parse cleanly: {current_board}"
+    );
+
+    let _ = action(&a, &room, &current_board, "start").await.unwrap();
+    let worker_turn = queued(&a, &room, "a");
+    let worker_prompt = input(&a, &worker_turn);
+    // Worker 'a' in its own isolated workspace now receives the handed-over file and path note!
+    let handed_path = ws_worker_a.join(".genmubot/attachments/spec1/spec.csv");
+    assert!(
+        handed_path.exists(),
+        "attachment should be handed over to worker workspace"
+    );
+    assert_eq!(std::fs::read(&handed_path).unwrap(), b"a,b\n1,2");
+    assert!(
+        worker_prompt.contains(".genmubot/attachments/spec1/spec.csv"),
+        "worker brief should list handed-over file path: {worker_prompt}"
+    );
+    // Unassigned member 'c' does not get the attachment copied eagerly.
+    assert!(!ws_worker_c
+        .join(".genmubot/attachments/spec1/spec.csv")
+        .exists());
+
+    finish(&a, &worker_turn, "Parsed 1 row cleanly.");
+    let report_turn = queued(&a, &room, "b");
+    let report_prompt = input(&a, &report_turn);
+    assert!(
+        report_prompt.contains("用自然易懂的话直接告诉用户结果和交付文件位置"),
+        "{report_prompt}"
+    );
+    assert!(
+        report_prompt.contains("不要向用户直出 pending/running/completed"),
+        "{report_prompt}"
+    );
+}

@@ -1768,7 +1768,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                 str_of(node, "label").map_or_else(|| tr("详情"), str::to_owned),
                 field_event(cx, node, "change"),
             );
-            let title = pressable_box(cx, row().role("button").w_full().px(4.0).radius(R::MD))
+            let title = pressable_box(cx, row().w_full().px(4.0).radius(R::MD))
                 .min_h(32.0)
                 .center_y()
                 .gap(GAP)
@@ -1780,7 +1780,9 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                         .shrink()
                         .grow(1.0),
                 )
-                .child(crate::view::disclosure_chevron(k, open))
+                .child(crate::view::disclosure_chevron(k, open));
+            let title = crate::view::readable::on_key(title)
+                .role("button")
                 .on_press(move |s: &mut State| {
                     if let Some(f) = &change {
                         f(s, Value::Bool(!open));
@@ -1955,13 +1957,15 @@ fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
                         ..Cx::widget(s, &kit, &id, room, card.as_ref())
                     };
                     let r = &rows[i];
-                    col()
-                        .w_full()
-                        .children(
-                            (lined && i > 0)
-                                .then(|| el().w_full().px(8.0).child(T::hairline(&kit))),
-                        )
-                        .child(among(r, part(&cx, r, &child_path(&path, i, r))))
+                    crate::view::readable::readable(
+                        col()
+                            .w_full()
+                            .children(
+                                (lined && i > 0)
+                                    .then(|| el().w_full().px(8.0).child(T::hairline(&kit))),
+                            )
+                            .child(among(r, part(&cx, r, &child_path(&path, i, r)))),
+                    )
                 },
             );
         }
@@ -2189,17 +2193,31 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     let mark = str_of(node, "icon").and_then(glyph);
     // What a card is about stands over it: without a title that is its source.
     let named = str_of(node, "source").filter(|_| !reply && title.is_none());
+    // The card is dragged by the words over it.
+    let held = |words: El| {
+        if carries(cx) {
+            words.unselectable()
+        } else {
+            words
+        }
+    };
     if let Some(name) = named {
         body = body.child(
             hrow(6.0)
                 .children(str_of(node, "logo").map(|l| logo(cx, l, false, None)))
                 .children(mark.map(|g| ico(g, 14.0, k.c.icon_base)))
-                .child(grow(wtxt(k, 14.0, 600.0, k.c.text_base, name.to_owned()))),
+                .child(grow(held(wtxt(
+                    k,
+                    14.0,
+                    600.0,
+                    k.c.text_base,
+                    name.to_owned(),
+                )))),
         );
     }
     let mut shut = false;
     if let Some(title) = title {
-        let words = wtxt(k, 14.0, 600.0, k.c.text_base, title.to_owned());
+        let words = held(wtxt(k, 14.0, 600.0, k.c.text_base, title.to_owned()));
         let reset = title_reset(cx, node).then(|| answers::reset_icon(cx.s, k, cx.id));
         let title_row = match answers::folds(node).then(|| str_of(node, "fold").unwrap_or(path)) {
             None if reply => match cx.handle {
@@ -2304,7 +2322,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     }
     let press = handler(node, "press");
     if press.is_some() {
-        body = keeps_typing(cx, body)
+        body = keeps_typing(cx, crate::view::readable::on_key(body))
             .role("button")
             .focusable(true)
             .focus_halo(k, R::MD)
@@ -2315,7 +2333,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     } else {
         CarrySource::Card(node.clone())
     };
-    carry(cx, body, source, press)
+    carry(cx, body, source, press, press.is_none())
 }
 
 fn card_title(card: &Value) -> Option<&str> {
@@ -2388,11 +2406,18 @@ fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
             node: node.clone(),
         },
         handler(card, "press").filter(|_| inert),
+        inert,
     )
 }
 
-fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>) -> El {
-    if cx.is_reply() || cx.id.is_empty() || cx.read_only {
+/// Whether a card here can be dragged into the chat.
+fn carries(cx: &Cx) -> bool {
+    !(cx.is_reply() || cx.id.is_empty() || cx.read_only)
+}
+
+/// `inert`: nothing opens when `body` is clicked.
+fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>, inert: bool) -> El {
+    if !carries(cx) {
         return body;
     }
     let (id, run, session) = (
@@ -2401,6 +2426,12 @@ fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>) -> El {
         cx.s.backend_session,
     );
     let payload: OnceCell<CarryPayload> = OnceCell::new();
+    // Words in a card that opens stay part of its press: a mouse drag there carries it.
+    let body = if inert && press.is_none() {
+        crate::view::readable::words_before_drag(body)
+    } else {
+        body
+    };
     body.touch_drag_axis(true)
         .on_drag(move |s: &mut State, d, tx| {
             let loc = chat_drop::locate(s, d, tx);
@@ -2931,6 +2962,11 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         cx.s,
         crate::view::quota::PHONE,
     ));
+    let e = if inert {
+        e
+    } else {
+        crate::view::readable::on_key(e)
+    };
     let e = match (press, open) {
         (Some(h), _) => e.on_press(fire_on(cx, h, Value::Null)),
         (None, Some(url)) => {
@@ -3150,12 +3186,15 @@ fn stat(cx: &Cx, node: &Value) -> El {
         e = e.border(1.0, k.c.border_focus);
     }
     match handler(node, "press") {
-        Some(h) => carry_card(
-            cx,
-            pressable_box(cx, e.role("button")).on_press(fire_on(cx, h, Value::Null)),
-            node,
-            false,
-        ),
+        Some(h) => {
+            carry_card(
+                cx,
+                pressable_box(cx, crate::view::readable::on_key(e).role("button"))
+                    .on_press(fire_on(cx, h, Value::Null)),
+                node,
+                false,
+            )
+        }
         None => e,
     }
 }
@@ -4166,7 +4205,15 @@ fn sample(cx: &Cx, node: &Value, key: &str, values: &[(usize, f32)]) -> El {
     if tag(node) == "bars" {
         item = item.key(format!("{key}-bar-0"));
     }
-    named_chart(cx, node, col().w_full().role("img").label(desc).child(item))
+    named_chart(
+        cx,
+        node,
+        col()
+            .w_full()
+            .role("img")
+            .label(desc)
+            .child(crate::view::readable::readable(item)),
+    )
 }
 
 fn named_chart(cx: &Cx, node: &Value, chart: El) -> El {

@@ -209,8 +209,7 @@ fn mark_delegation_stopped(c: &Connection, task: &str) -> rusqlite::Result<()> {
     }
     Ok(())
 }
-pub(crate) const STOP_REQUESTED: &str =
-    "Stop requested; child termination is best effort, external effects cannot be undone";
+pub(crate) const STOP_REQUESTED: &str = "已停止任务；之前已经发出的外部操作无法撤回。";
 
 pub(crate) fn halt(a: &App, c: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
     halt_with_reason(a, c, id, STOP_REQUESTED)
@@ -283,14 +282,7 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
             "这是别人那一轮，只有发起的人和负责人能停",
         )?;
         let tx = c.unchecked_transaction()?;
-        let thread = if a.hooks.policy().shared(&a) {
-            a.hooks
-                .policy()
-                .central_task_thread(&tx, &id)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let thread = crate::effective_task_thread(&a, &tx, &id);
         bot_workbench::hold_after_stop(&tx, &bot, &id)?;
         let mut bots = halt(&a, &tx, &id)?;
         bots.extend(rooms::hush(&a, &tx, &id)?);

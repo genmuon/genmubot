@@ -799,19 +799,14 @@ async fn chat_for(
                             .and_then(|v| v["cursor"].as_i64())
                             .unwrap_or(q.after);
                         let forgotten_list = forgotten(&c, &id, q.forgotten_after.as_deref())?;
-                        let memory_receipts_obj = if entries.is_empty() {
-                            serde_json::Map::new()
-                        } else {
-                            let receipts = crate::memory::turn_receipts(&c, &id_list)?;
-                            attach_memory_receipts(&c, &mut entries, &receipts)?;
-                            receipts.into_iter().collect()
-                        };
+                        // All returned tasks on this fast-path are still `"running"`, and memory
+                        // receipts are only persisted during turn settlement (`settle_turn`).
                         let mut out = json!({
                             "delta_only": true,
                             "entries": entries,
                             "tasks": tasks,
                             "forgotten": forgotten_list,
-                            "memory_receipts": Value::Object(memory_receipts_obj),
+                            "memory_receipts": Value::Object(serde_json::Map::new()),
                             "older": false,
                             "next_cursor": next_cursor,
                             "has_more": more,

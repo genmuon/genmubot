@@ -25,7 +25,7 @@ const MIN_TIMEOUT_MS: u64 = 1_000;
 const MAX_TIMEOUT_MS: u64 = 25_000;
 const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 pub const MAX_WAITERS: usize = 256;
-const MAX_ETAG_CACHE_ENTRIES: usize = 128;
+pub(crate) const MAX_ETAG_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EtagRouteKey {
@@ -45,11 +45,12 @@ pub struct EtagStamp {
     pub rev_e: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct EtagCacheEntry {
     stamp: EtagStamp,
     etag: String,
     cached_at: Instant,
+    last_used: AtomicU64,
 }
 
 /// Monotonic revision counters and notification primitive for a single workbench (`App`).
@@ -60,6 +61,7 @@ pub struct SyncHub {
     islands: AtomicU64,
     prefs: AtomicU64,
     waiting: AtomicU64,
+    etag_seq: AtomicU64,
     /// Each chat's revision, and how many of its bumps were more than a running reply's stream.
     chat_rev: RwLock<HashMap<String, (u64, u64)>>,
     etag_cache: RwLock<HashMap<EtagRouteKey, EtagCacheEntry>>,
@@ -86,6 +88,7 @@ impl SyncHub {
             islands: AtomicU64::new(1),
             prefs: AtomicU64::new(1),
             waiting: AtomicU64::new(1),
+            etag_seq: AtomicU64::new(1),
             chat_rev: RwLock::new(HashMap::new()),
             etag_cache: RwLock::new(HashMap::new()),
             notify: Notify::new(),
@@ -268,20 +271,33 @@ impl SyncHub {
         if max_age.is_some_and(|ttl| entry.cached_at.elapsed() >= ttl) {
             return None;
         }
+        entry.last_used.store(
+            self.etag_seq.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         Some(entry.etag.clone())
     }
 
     pub fn store_etag(&self, key: EtagRouteKey, stamp: EtagStamp, etag: String) {
         let mut map = self.etag_cache.write().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_ETAG_CACHE_ENTRIES && !map.contains_key(&key) {
-            map.clear();
+        while map.len() >= MAX_ETAG_CACHE_ENTRIES && !map.contains_key(&key) {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
         }
+        let seq = self.etag_seq.fetch_add(1, Ordering::Relaxed);
         map.insert(
             key,
             EtagCacheEntry {
                 stamp,
                 etag,
                 cached_at: Instant::now(),
+                last_used: AtomicU64::new(seq),
             },
         );
     }
