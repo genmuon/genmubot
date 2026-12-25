@@ -214,7 +214,6 @@ pub(super) fn row(
             && suggested_name.is_some()
             && (!key_value.trim().is_empty() || (!target_changed && (has_key || local)))
     };
-    let enabled = !locked(s) && valid;
     // What Save still waits for.
     let missing = if valid || local_preset {
         None
@@ -299,7 +298,7 @@ pub(super) fn row(
             });
         }
     };
-    let submit_field = |input: TextInput| input.on_submit(on_submit(enabled, save.clone()));
+    let submit_field = |input: TextInput| input.on_submit(on_submit(pressable, save.clone()));
     if !is_preset {
         let name_row = form_row(
             "名称",
@@ -457,7 +456,7 @@ pub(super) fn row(
             &tr("API Key"),
             &placeholder,
             locked(s),
-            on_submit(enabled, save),
+            on_submit(pressable, save),
         );
         body.push(form_row("API Key", key_field, k));
         body.push(
@@ -600,29 +599,21 @@ fn form_row(name: &str, input: El, k: &Kit) -> El {
 }
 
 fn form_row_with_action(name: &str, input: El, action: Option<El>, k: &Kit) -> El {
-    let field_box = rune::row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(input.grow(1.0).min_w(0.0))
-        .children(action);
-    rune::row()
+    let control = match action {
+        Some(action) => rune::row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(input.grow(1.0).flex_basis(140.0).min_w(0.0))
+            .child(action),
+        None => input,
+    };
+    rune::el()
         .w_full()
-        .min_h(48.0)
         .px(16.0)
         .py(8.0)
-        .gap(16.0)
-        .center_y()
-        .child(
-            text(tr(name))
-                .font(crate::theme::font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .w(88.0)
-                .min_w(88.0)
-                .shrink(),
-        )
-        .child(field_box)
+        .child(crate::view::field::field(k, tr(name), false, control))
 }
 fn custom_name(url: &url::Url) -> Option<String> {
     Some(url.host_str()?.chars().take(60).collect())
@@ -844,11 +835,28 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question
     let id = id.to_owned();
     let dedicated = eligible == Some(true);
     let vertex = id == "vertex";
-    let missing_key = dedicated
-        && s.edits
-            .get(SYNC_KEY)
-            .is_none_or(|edit| edit.text.trim().is_empty());
-    let blocked = locked(s) || unsaved || eligible.is_none() || missing_key;
+    let blocked = locked(s) || unsaved || eligible.is_none();
+    let confirm_sync = {
+        let submit_id = id.clone();
+        move |s: &mut State| {
+            if locked(s) || pending_changes(s, &submit_id) {
+                return;
+            }
+            if dedicated
+                && s.edits
+                    .get(SYNC_KEY)
+                    .is_none_or(|edit| edit.text.trim().is_empty())
+            {
+                crate::view::field::ask_for(s, SYNC_KEY, |s| {
+                    let edit = s.edits.entry(SYNC_KEY.into()).or_default();
+                    edit.set_secure(true);
+                    edit
+                });
+                return;
+            }
+            submit_sync(s, &submit_id);
+        }
+    };
     let pick_hint = (eligible.is_none() && has_supported_node).then(|| tr("请选择目标节点"));
     let restriction =
         has_restricted_node.then(|| genmubot_client_core::i18n::t_server(ISOLATED_PRESETS));
@@ -866,9 +874,9 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question
         0.0
     } else if vertex {
         // `vault::key_input` uses `auto_grow(1, 8)` at 18pt line height + 16pt well padding + 8pt row padding + 7pt gap.
-        184.0
+        196.0
     } else {
-        55.0
+        76.0
     };
     let height = crate::view::confirm_dialog::height(
         s,
@@ -896,8 +904,8 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question
             crate::view::confirm_dialog::consequence(k, notice).key("vendor-sync-node-restriction")
         }))
         .children(dedicated.then(|| {
+            let sync_submit = confirm_sync.clone();
             let sync_field = if vertex {
-                let submit_id = id.clone();
                 crate::view::vault::key_input(
                     s,
                     k,
@@ -905,11 +913,11 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question
                     &tr(SYNC_KEY_LABEL),
                     &tr("粘贴 Express API Key 或 GCP 服务账号 JSON"),
                     locked(s),
-                    on_submit(!blocked, move |s| submit_sync(s, &submit_id)),
+                    on_submit(!blocked, sync_submit),
                 )
             } else {
                 field_with(s, k, SYNC_KEY.into(), SYNC_KEY_LABEL, "", true, |input| {
-                    input
+                    input.on_submit(on_submit(!blocked, sync_submit))
                 })
             };
             form_row(SYNC_KEY_LABEL, sync_field, k)
@@ -938,7 +946,7 @@ pub(super) fn sync_question(s: &State, k: &Kit) -> Option<super::super::Question
         cancel_key: "vendor-sync-cancel",
         confirm_key: "vendor-sync-confirm",
     }
-    .build(s, k, cancel_sync, move |s| submit_sync(s, &id));
+    .build(s, k, cancel_sync, confirm_sync);
     Some(super::super::question(
         s,
         k,

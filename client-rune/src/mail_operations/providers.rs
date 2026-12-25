@@ -9,6 +9,7 @@ pub struct LoginForm {
     pub password: TextEdit,
     pub incoming: TextEdit,
     pub outgoing: TextEdit,
+    pub gmail_password: bool,
 }
 impl Default for LoginForm {
     fn default() -> Self {
@@ -19,6 +20,7 @@ impl Default for LoginForm {
             password: TextEdit::new("").secure(),
             incoming: TextEdit::new(""),
             outgoing: TextEdit::new(""),
+            gmail_password: false,
         }
     }
 }
@@ -44,7 +46,7 @@ impl LoginForm {
     pub fn clear_secret(&mut self) {
         self.password = TextEdit::new("").secure();
     }
-    pub fn take_attempt(&mut self) -> Result<LoginAttempt, String> {
+    pub fn build_attempt(&self) -> Result<LoginAttempt, String> {
         let provider = provider(&self.provider).ok_or("请选择邮箱服务。")?;
         let address = self.address.text.trim().to_string();
         if !address.contains('@') || address.len() > 320 || address.contains(['\r', '\n']) {
@@ -87,8 +89,7 @@ impl LoginForm {
         if self.password.text.is_empty() || self.password.text.len() > 4096 {
             return Err("请输入邮箱密码或授权码。".into());
         }
-        let secret = std::mem::take(&mut self.password.text).into_bytes();
-        self.clear_secret();
+        let secret = self.password.text.as_bytes().to_vec();
         Ok(LoginAttempt {
             protocol: if provider.id == "pop" { "pop" } else { "imap" }.into(),
             address: address.clone(),
@@ -101,6 +102,11 @@ impl LoginForm {
             outgoing,
             password: secret,
         })
+    }
+    pub fn take_attempt(&mut self) -> Result<LoginAttempt, String> {
+        let attempt = self.build_attempt()?;
+        self.clear_secret();
+        Ok(attempt)
     }
 }
 pub struct Provider {

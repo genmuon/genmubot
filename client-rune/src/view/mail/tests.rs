@@ -954,7 +954,7 @@ fn relogin_serializes_the_mail_servers_for_each_yahoo_domain() {
     }
 }
 #[test]
-fn login_click_takes_password_out_of_editor_and_never_exports_it() {
+fn login_click_keeps_password_until_success_and_never_exports_it() {
     let mut s = fixture();
     s.mail.mailbox_mut().unwrap().status = Some(MailStatus::default());
     s.mail.login.provider = "gmail".into();
@@ -962,7 +962,7 @@ fn login_click_takes_password_out_of_editor_and_never_exports_it() {
     s.mail.login.password = rune::TextEdit::new("synthetic-login-only").secure();
     let mut rt = runtime(s);
     click(&mut rt, "mail-login-submit");
-    assert!(rt.state.mail.login.password.text.is_empty());
+    assert_eq!(rt.state.mail.login.password.text, "synthetic-login-only");
     assert!(matches!(
         rt.state.mail.actions.front(),
         Some(MailAction::Login { .. })
@@ -2001,4 +2001,83 @@ fn a_keyboard_star_keeps_its_place_while_marking() {
     space(&mut rt);
     assert!(rt.state.mail.card.is_none());
     assert_eq!(rt.state.mail.actions.len(), 1);
+}
+
+#[test]
+fn settings_toggles_send_targeted_patches_and_trim_sender_name() {
+    let mut s = fixture();
+    s.mail.settings_page = true;
+    {
+        let b = s.mail.mailbox_mut().unwrap();
+        b.name = rune::TextEdit::new("  Unsaved Sender  ");
+        b.signature = rune::TextEdit::new("Unsaved Sig");
+    }
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-unread-only");
+    match rt.state.mail.actions.pop_front() {
+        Some(MailAction::Settings { settings, .. }) => {
+            assert_eq!(settings, json!({"unread_only": true}));
+        }
+        _ => panic!("expected targeted unread_only patch"),
+    }
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+    click(&mut rt, "mail-role-sent");
+    match rt.state.mail.actions.pop_front() {
+        Some(MailAction::Settings { settings, .. }) => {
+            assert!(settings.get("folders").is_some());
+            assert!(settings.get("name").is_none());
+            assert!(settings.get("signature").is_none());
+        }
+        _ => panic!("expected targeted folders patch"),
+    }
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+    // Saving profile trims sender name and keeps only profile fields.
+    click(&mut rt, "mail-save-settings");
+    match rt.state.mail.actions.pop_front() {
+        Some(MailAction::Settings { settings, .. }) => {
+            assert_eq!(
+                settings,
+                json!({"name": "Unsaved Sender", "signature": "Unsaved Sig"})
+            );
+        }
+        _ => panic!("expected trimmed profile patch"),
+    }
+}
+
+#[test]
+fn settings_add_clears_stale_relogin_and_gmail_offers_app_password_fallback() {
+    let mut s = fixture();
+    s.mail.settings_page = true;
+    {
+        let b = s.mail.mailbox_mut().unwrap();
+        b.relogin = true;
+        b.status.as_mut().unwrap().google = true;
+    }
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-settings-add");
+    assert!(!rt.state.mail.boxes["mail-1"].relogin);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::CreateMailbox { settings: true })
+    ));
+
+    // Gmail with a linked Google account still lets the owner switch to an app password.
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(MailStatus {
+        google: true,
+        ..Default::default()
+    });
+    s.mail.login.provider = "gmail".into();
+    let mut rt = runtime(s);
+    assert!(rt.find("mail-google").is_some());
+    assert!(rt.find("mail-login-password").is_none());
+    click(&mut rt, "mail-gmail-app-password");
+    assert!(rt.state.mail.login.gmail_password);
+    assert!(rt.find("mail-login-password").is_some());
+    assert!(rt.find("mail-gmail-use-google").is_some());
+    click(&mut rt, "mail-gmail-use-google");
+    assert!(!rt.state.mail.login.gmail_password);
+    assert!(rt.find("mail-google").is_some());
 }

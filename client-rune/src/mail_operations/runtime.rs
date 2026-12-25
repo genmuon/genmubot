@@ -23,6 +23,7 @@ pub(super) enum Kind {
     },
     Send(u64),
     Draft(u64),
+    Settings,
     Mutation,
     Transfer,
 }
@@ -65,6 +66,7 @@ fn kind(action: &MailAction) -> Kind {
         MailAction::ToChat { .. } => Kind::Transfer,
         MailAction::Send { revision, .. } => Kind::Send(*revision),
         MailAction::SaveDraft { revision, .. } => Kind::Draft(*revision),
+        MailAction::Settings { .. } => Kind::Settings,
         MailAction::ReadApproval { .. } => Kind::Approval,
         _ if action.mutation() => Kind::Mutation,
         _ => Kind::Read,
@@ -556,8 +558,22 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 // A folder pinned or let go shows in the tabs; it needs no banner.
                 let mut pinned = false;
                 if let Some(b) = state.boxes.get_mut(&scope.island) {
+                    let keep_name = b.status.as_ref().is_some_and(|old| {
+                        old.name == status.name && b.name.text.trim() != old.name
+                    });
+                    let keep_signature = b.status.as_ref().is_some_and(|old| {
+                        old.signature == status.signature && b.signature.text != old.signature
+                    });
+                    let unsaved_name = keep_name.then(|| b.name.clone());
+                    let unsaved_signature = keep_signature.then(|| b.signature.clone());
                     pinned = b.status.as_ref().is_some_and(|old| old.pins != status.pins);
                     put_status(b, status);
+                    if let Some(name) = unsaved_name {
+                        b.name = name;
+                    }
+                    if let Some(signature) = unsaved_signature {
+                        b.signature = signature;
+                    }
                 }
                 state.sync_compose_format();
                 if current && !pinned {
@@ -771,8 +787,20 @@ fn complete(state: &mut MailState, reply: Reply) {
                 {
                     state.enqueue(MailAction::ReadStatus(scope));
                 }
+                if matches!(reply.kind, Kind::Settings)
+                    && let Some(b) = reply
+                        .scope
+                        .as_ref()
+                        .and_then(|scope| state.boxes.get_mut(&scope.island))
+                    && let Some(status) = b.status.as_ref()
+                {
+                    b.setting_roles = status
+                        .folders
+                        .clone()
+                        .unwrap_or_else(|| ROLES.iter().map(|s| s.to_string()).collect());
+                    b.unread_only = status.unread_only;
+                }
                 state.error = Some(error);
-                state.login.clear_secret();
                 if matches!(reply.kind, Kind::Login) {
                     // Known limit: one failed question ends the wait, though the browser may still
                     // finish; ask a few more times if flaky links to the server show up.
