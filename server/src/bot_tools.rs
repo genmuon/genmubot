@@ -612,6 +612,7 @@ pub fn executor(
         .chain([
             cat::MANUAL_TOOL.to_owned(),
             report::TOOL.to_owned(),
+            pictures::TOOL.to_owned(),
             approvals::permission::TOOL.to_owned(),
             deployment::TOOL.to_owned(),
             deployment::SETUP_TOOL.to_owned(),
@@ -1277,6 +1278,9 @@ impl Scope {
         {
             return Err("这个 bot 是只读权限，不能替用户在公司管理里提交或审批。".into());
         }
+        if name == pictures::TOOL && self.access == Access::ReadOnly {
+            return Err("A read-only Bot cannot save pictures".into());
+        }
         if name == deployment::TOOL
             && (!self.team
                 || !self.app.hooks.policy().shared(&self.app)
@@ -1568,6 +1572,7 @@ impl Scope {
                     json!({"status":"sent","message":"文件已经显示在对话里，不用再写路径。","filename":file["filename"]}),
                 )
             }
+            pictures::TOOL => pictures::draw(&self.app, &self.bot, &self.task, &arguments).await,
             name if crate::virtual_browser::bridge::BROWSER_TOOL_NAMES.contains(&name) => {
                 if self.access == Access::ReadOnly || self.app.hooks.policy().in_team(&self.app) {
                     return Err("这个 Bot 不能操作后台浏览器。".into());

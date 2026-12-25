@@ -241,6 +241,7 @@ fn said_for(step: &Value, view: StepView) -> String {
             },
             "delegate" => t("交给 {0}", &what),
             "file" => t("发送文件 {0}", &what),
+            "picture" => tr("画图"),
             _ => tr("调用内置能力"),
         }
         .trim()
@@ -264,6 +265,7 @@ fn said_for(step: &Value, view: StepView) -> String {
         "approval" => t("请求批准 {0}", &what),
         "delegate" => t("交给 {0}", &what),
         "file" => t("发送文件 {0}", &what),
+        "picture" => t("画图 {0}", &what),
         _ => t("使用工具 {0}", &what),
     }
     .trim()

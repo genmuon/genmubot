@@ -382,6 +382,11 @@ pub async fn turn_tools(
             .unwrap()
             .extend(virtual_browser::bridge::browser_tool_schemas());
     }
+    // The picture is saved in the Bot's folder here, which a run on another computer does not see.
+    if on_server && access != runner::Access::ReadOnly {
+        let picture = pictures::definition(a, &a.read_db(), bot);
+        tools.as_array_mut().unwrap().extend(picture);
+    }
     if plan_only {
         tools.as_array_mut().unwrap().retain(|tool| {
             tool["name"].as_str().is_some_and(|name| {

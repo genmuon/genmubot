@@ -210,7 +210,7 @@ pub(crate) enum Quick {
 
 /// Nobody sends these and nobody watches them, so unlike a compaction the owner asks for they
 /// never run on a CLI's own read-only flags alone. Only Codex has a wall there.
-fn walled_on_windows(provider: &str) -> bool {
+pub(crate) fn walled_on_windows(provider: &str) -> bool {
     provider == "codex"
 }
 

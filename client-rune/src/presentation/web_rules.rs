@@ -1279,6 +1279,7 @@ fn step_kind(name: &str, input: &Value) -> &'static str {
         "ask_user" => "ask",
         "bot_ask" => "delegate",
         "send_file" => "file",
+        "make_picture" => "picture",
         _ if matches!(
             short.to_ascii_lowercase().as_str(),
             "grep" | "grep_search" | "ripgrep" | "search"
@@ -1335,7 +1336,7 @@ fn fallback_step_text(short_name: &str, kind: &str, input: &Value) -> Option<Str
             }
         }
         "delegate" => pick(&["bot", "to", "name"]),
-        "subtask" => pick(&["description", "Role", "prompt"]).map(|raw| {
+        "subtask" | "picture" => pick(&["description", "Role", "prompt"]).map(|raw| {
             let line = raw.lines().next().unwrap_or("").trim();
             let mut chars = line.chars();
             let head: String = chars.by_ref().take(60).collect();
@@ -2134,6 +2135,14 @@ fn no_progress_failure_reports_what_to_check_instead_of_raw_output() {
         )
     );
     assert_eq!(status, None);
+}
+
+#[test]
+fn a_drawing_step_says_what_is_drawn() {
+    let name = "mcp__genmubot__make_picture";
+    let step = make_run_step(name, "make_picture", None, &json!({"prompt":"a cat"}));
+    assert_eq!(step["kind"], "picture");
+    assert_eq!(step["text"], "a cat");
 }
 
 #[test]

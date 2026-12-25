@@ -49,6 +49,8 @@ fn limit(name: &str) -> Duration {
         // A command on another computer may run as long as its own timeout says; no longer than
         // a permission card waits, which `reply_limit` covers.
         crate::computer::COMMAND_WAIT + Duration::from_secs(15)
+    } else if name == crate::pictures::TOOL {
+        crate::pictures::LIMIT
     } else {
         Duration::from_secs(CALL_SECONDS)
     }
