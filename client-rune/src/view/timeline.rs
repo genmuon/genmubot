@@ -1088,27 +1088,14 @@ fn finished_work_note(m: &Value, k: &Kit) -> Option<El> {
                     .color(k.c.text_muted),
             )
             .child(
-                super::icon_key::keeps_typing(row(), super::quota::PHONE)
-                    .key(format!("bubble-activity-{task}"))
-                    .role("button")
-                    .label(tr("任务过程"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(crate::theme::radius::PILL)
-                    .fill(k.c.text_base.alpha(0.06))
-                    .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::PILL)
-                    .child(
-                        text(tr("任务过程"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_weak),
-                    )
+                crate::theme::Button::new(tr("任务过程"))
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .compact()
                     .on_press(move |s: &mut State| {
                         super::chat_side::open_turn_activity(s, &open_task);
-                    }),
+                    })
+                    .build_keeps_typing(k)
+                    .key(format!("bubble-activity-{task}")),
             ),
     )
 }
@@ -1225,6 +1212,17 @@ pub(super) fn message_row_indexed(
     }
     let user = role == "user";
     let body = m["text"].as_str().unwrap_or("");
+    // The word a stopped reply ends on, its own or the note's that stands alone. It shares the
+    // line of the key that takes the reply up again.
+    let stopped_word = (m["stopped"] == true && m["failed"] != true && m["retryable"] == true)
+        .then(|| {
+            m["end_note"]
+                .as_str()
+                .or((m["notice"] == true).then_some(body))
+        })
+        .flatten()
+        .filter(|word| !word.is_empty() && !word.contains('\n'));
+    let stopped_line = stopped_word.is_some();
     let bot = idx.selected_bot.and_then(|j| s.bots.get(j));
     let bot_name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let speaker = bot.and_then(|room| super::room::speaker(s, room, m));
@@ -1423,6 +1421,8 @@ pub(super) fn message_row_indexed(
             }
             content = content.child(words);
         }
+    } else if stopped_line && m["end_note"].is_null() {
+        // Its word stands on the line of its keys, below.
     } else if role != "file" && !body.is_empty() {
         let single_card = highlight_card
             .filter(|_| search_hit.is_some_and(|id| crate::presentation::has_entry(m, id)));
@@ -1450,7 +1450,7 @@ pub(super) fn message_row_indexed(
     for file in m.list("attachments").iter().chain(sent_file) {
         content = content.child(file_card(s, file, k, 320.0));
     }
-    if let Some(note) = m["end_note"].as_str() {
+    if let Some(note) = m["end_note"].as_str().filter(|_| !stopped_line) {
         let mut words =
             super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false, None);
         // What the engine itself said: in view for developers, one press away for everyone else.
@@ -1489,7 +1489,7 @@ pub(super) fn message_row_indexed(
             // In a group it is a member's reply, not the owner's message, that is asked for again.
             let room = bot.is_some_and(|bot| bot["members"].is_array());
             let task_id = task.clone();
-            let key = button_off(
+            let key = compact_off(
                 format!("retry-{task}"),
                 if m["end_continue"] == true && !room {
                     tr("继续")
@@ -1537,20 +1537,23 @@ pub(super) fn message_row_indexed(
                     .children(ask_cat),
             );
         }
-    } else if m["retryable"] == true {
-        // A reply someone stopped: Continue sends its message again, as a resend of this turn.
+    }
+    // A reply someone stopped: Continue sends its message again, as a resend of this turn.
+    let mut resume = (m["failed"] != true && m["retryable"] == true).then(|| {
         let task = m["task_id"].as_str().unwrap_or("").to_owned();
-        content = content.child(super::icon_key::keeps_typing(
-            button_off(
+        super::icon_key::keeps_typing(
+            compact_off(
                 format!("retry-{task}"),
                 tr("继续"),
                 k,
                 !s.ready || s.busy,
                 move |s| s.dispatch(Action::Retry(task.clone())),
-            )
-            .self_start(),
+            ),
             super::quota::PHONE,
-        ));
+        )
+    });
+    if !stopped_line {
+        content = content.children(resume.take().map(|key| key.self_start()));
     }
     // The newest turn can be taken back: its reply asked for again, its message edited.
     let latest = idx
@@ -1571,7 +1574,15 @@ pub(super) fn message_row_indexed(
         content = content.children(finished_work_note(m, k));
     }
     // What the turn left behind stands on one line, and wraps only where it runs out of room.
-    if receipts.is_some() || changes_strip.is_some() {
+    // A stopped reply is that line alone: its word, the key that takes it up again, what it changed.
+    let stopped = stopped_word.map(|word| {
+        text(word)
+            .key("stopped-word")
+            .font(font(k, 13.0, 500.0))
+            .color(k.c.text_weak)
+            .mr(2.0)
+    });
+    if stopped.is_some() || receipts.is_some() || changes_strip.is_some() {
         content = content.child(
             row()
                 .w_full()
@@ -1579,6 +1590,8 @@ pub(super) fn message_row_indexed(
                 .gaps(6.0, 6.0)
                 .center_y()
                 .flex_wrap()
+                .children(stopped)
+                .children(resume)
                 .children(receipts)
                 .children(changes_strip),
         );
@@ -4158,11 +4171,12 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
 /// The same key as the one that tries again beside it, with the Cat's mark before its words.
 fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
     crate::theme::Button::new(tr("问小猫"))
+        .compact()
         .label_with(|style, ink| {
             row()
-                .gap(6.0)
+                .gap(4.0)
                 .center_y()
-                .child(rune::icon(&icons::PAW, 16.0).color(ink).a11y_hidden())
+                .child(rune::icon(&icons::PAW, 13.0).color(ink).a11y_hidden())
                 .child(
                     text(tr("问小猫"))
                         .font(style)
