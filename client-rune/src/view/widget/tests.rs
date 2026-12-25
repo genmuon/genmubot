@@ -561,6 +561,31 @@ fn press(rt: &mut rune::Runtime<State>, key: &str) {
     rt.frame(0.016);
 }
 
+/// Its code stays off the page, and a sentence for the reader is shown.
+#[test]
+fn a_widget_that_cannot_be_drawn_says_so_on_one_line() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        body(s, &crate::theme::kit(false), "w")
+    }
+    let long = "网络断开了".repeat(40);
+    for (error, shown) in [
+        ("widget.js:3 TypeError: x is null", "挂件出错了"),
+        (long.as_str(), long.as_str()),
+    ] {
+        let mut s = state("widget({ view: () => text('ok') })");
+        s.widgets.live.get_mut("w").unwrap().error = Some(error.into());
+        let mut rt = rune::Runtime::new(s, scene, (480.0, 640.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("widget-retry").is_some() && rt.find("widget-fix").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.contains(&crate::theme::tr(shown)), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("TypeError")), "{texts:?}");
+        for e in rt.elements() {
+            assert!(e.rect[0] + e.rect[2] <= 480.5, "past the edge: {e:?}");
+        }
+    }
+}
+
 #[test]
 fn retry_loads_a_failed_widget_again() {
     fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
@@ -1460,10 +1485,12 @@ fn schedule_error_and_runtime_error_offer_context_rich_one_click_ai_fix() {
     assert!(rt.find("widget-schedule-fix").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(
-        texts
-            .iter()
-            .any(|t| t.contains("ReferenceError: badVar is not defined")),
+        texts.contains(&crate::theme::tr("挂件定时更新失败了")),
         "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("ReferenceError")),
+        "code on the page: {texts:?}"
     );
 
     press(&mut rt, "widget-schedule-fix");

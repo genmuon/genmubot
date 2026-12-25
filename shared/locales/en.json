@@ -1714,6 +1714,7 @@
     "挂件内容没保存：{0}": "The widget's content wasn't saved: {0}",
     "挂件出错了": "The widget hit an error",
     "挂件名称": "Widget name",
+    "挂件定时更新失败了": "This widget couldn't update on schedule",
     "挂件已不存在。": "This widget no longer exists.",
     "挂件已不存在，内容未清空。": "The widget no longer exists, so nothing was cleared.",
     "挂件已经移除，请重新读取列表。": "The widget was removed. Reload the list.",

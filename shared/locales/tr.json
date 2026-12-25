@@ -1714,6 +1714,7 @@
     "挂件内容没保存：{0}": "Widget'ın içeriği kaydedilmedi: {0}",
     "挂件出错了": "Widget hata verdi",
     "挂件名称": "Widget adı",
+    "挂件定时更新失败了": "Widget zamanında güncellenemedi",
     "挂件已不存在。": "Bu widget artık yok.",
     "挂件已不存在，内容未清空。": "Widget artık yok, bu yüzden hiçbir şey temizlenmedi.",
     "挂件已经移除，请重新读取列表。": "Widget kaldırıldı. Listeyi yeniden yükleyin.",

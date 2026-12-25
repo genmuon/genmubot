@@ -1714,6 +1714,7 @@
     "挂件内容没保存：{0}": "Treść widżetu nie została zapisana: {0}",
     "挂件出错了": "Widżet napotkał błąd",
     "挂件名称": "Nazwa widżetu",
+    "挂件定时更新失败了": "Zaplanowana aktualizacja widżetu nie powiodła się",
     "挂件已不存在。": "Ten widżet już nie istnieje.",
     "挂件已不存在，内容未清空。": "Widżet już nie istnieje, więc nic nie wyczyszczono.",
     "挂件已经移除，请重新读取列表。": "Widżet został usunięty. Wczytaj listę ponownie.",

@@ -1714,6 +1714,7 @@
     "挂件内容没保存：{0}": "Le contenu du widget n’a pas été enregistré : {0}",
     "挂件出错了": "Le widget a rencontré une erreur",
     "挂件名称": "Nom du widget",
+    "挂件定时更新失败了": "La mise à jour programmée du widget a échoué",
     "挂件已不存在。": "Ce widget n’existe plus.",
     "挂件已不存在，内容未清空。": "Le widget n’existe plus : rien n’a été effacé.",
     "挂件已经移除，请重新读取列表。": "Le widget a été supprimé. Rechargez la liste.",

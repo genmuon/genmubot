@@ -1853,8 +1853,17 @@ fn decline(s: &mut State, id: &str) {
     apply(s, id, effects, Instant::now(), false);
 }
 
+/// What went wrong and the keys for it, on one line. They go below it where it is too narrow.
+fn trouble(line: El, key: &str, keys: impl IntoIterator<Item = El>) -> El {
+    line.key(key)
+        .role("alert")
+        .flex_wrap()
+        .child(row().gap(6.0).children(keys))
+}
+
+/// The reason is a line of the widget's code: it goes to the Bot, not on the page.
 fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
-    let (ink, island, said) = (k.c.warning.fg, id.to_owned(), error.to_owned());
+    let (island, said) = (id.to_owned(), error.to_owned());
     let fix = btn(
         k,
         "widget-schedule-fix",
@@ -1865,33 +1874,16 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
             island_dock::ask_fix(s, &island, &said, "schedule");
         },
     );
-    row()
-        .key("widget-schedule-error")
-        .role("alert")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .px(10.0)
-        .py(6.0)
-        .center_y()
-        .radius(R::MD)
-        .fill(T::tint(k))
-        .child(
-            rune::icon(&icons::TRIANGLE_ALERT, 16.0)
-                .color(ink)
-                .a11y_hidden(),
-        )
-        .child(
-            pane_txt(k, 12.0, 400.0, ink, error.to_owned())
-                .grow(1.0)
-                .min_w(120.0),
-        )
-        .child(fix)
+    trouble(
+        super::notice::caution(k, tr("挂件定时更新失败了")),
+        "widget-schedule-error",
+        [fix],
+    )
 }
 
 fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
     let (again, island, said) = (id.to_owned(), id.to_owned(), error.to_owned());
-    let controls = btn_row([
+    let keys = [
         btn(k, "widget-retry", "重试", Btn::Line, !s.ready, move |s| {
             s.widgets.drop_live(&again)
         }),
@@ -1905,14 +1897,14 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
                 island_dock::ask_fix(s, &island, &said, "runtime");
             },
         ),
-    ]);
-    notice(
-        k,
-        "widget-error",
-        tr("挂件出错了"),
-        [error.to_owned()],
-        controls,
-    )
+    ];
+    // A line of the widget's code says nothing to its reader; the Bot gets it.
+    let words = if error.contains("widget.js:") {
+        tr("挂件出错了")
+    } else {
+        error.to_owned()
+    };
+    trouble(super::notice::validation(k, words), "widget-error", keys)
 }
 
 /// A source can be refreshed only while its current widget can read it.

@@ -1714,6 +1714,7 @@
     "挂件内容没保存：{0}": "Isi widget tidak tersimpan: {0}",
     "挂件出错了": "Widget mengalami error",
     "挂件名称": "Nama widget",
+    "挂件定时更新失败了": "Widget gagal diperbarui sesuai jadwal",
     "挂件已不存在。": "Widget ini sudah tidak ada.",
     "挂件已不存在，内容未清空。": "Widget sudah tidak ada, jadi tidak ada yang dibersihkan.",
     "挂件已经移除，请重新读取列表。": "Widget dihapus. Muat ulang daftar.",
