@@ -446,6 +446,8 @@ impl LivePreviews {
                AND NOT EXISTS(SELECT 1 FROM thread_tasks tt WHERE tt.task_id=t.id
                               AND tt.thread_id LIKE 'bg:%')
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+               AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=t.id
+                              AND d.from_bot<>t.bot_id)
                AND (?2=0 OR NOT EXISTS(SELECT 1 FROM thread_tasks tt WHERE tt.task_id=t.id AND tt.thread_id<>''))",
         )?;
         let shared = a.hooks.policy().shared(a);

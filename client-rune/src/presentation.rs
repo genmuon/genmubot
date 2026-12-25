@@ -1340,6 +1340,9 @@ fn ending_note_row(
     if ending.capped {
         note["continue"] = json!(true);
     }
+    if ending.stopped {
+        note["stopped"] = json!(true);
+    }
     if !ending.detail.is_empty() {
         let detail: Vec<_> = ending
             .detail

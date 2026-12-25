@@ -1314,6 +1314,53 @@ fn a_part_stopped_before_the_last_turn_ended_does_not_drop_its_report() {
     let got = reports(&a, "a");
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].1, "> Do your part\n\nThe result");
+    // The window says what the report said, not that the part queued last was stopped.
+    let read = said_back(&a);
+    assert_eq!(read["status"], "completed");
+    assert_eq!(read["text"], "The result");
+}
+
+/// The last thing Bob said to Alice, as the window of the two shows it.
+fn said_back(a: &App) -> Value {
+    let page = exchange(a, "a", "b", "");
+    let Json(read) = futures_util::FutureExt::now_or_never(page)
+        .unwrap()
+        .unwrap();
+    read["messages"].as_array().unwrap().last().unwrap().clone()
+}
+
+#[test]
+fn a_job_goes_on_after_a_turn_that_failed_and_waits_while_a_card_does() {
+    let a = crew();
+    let job = hand(&a, "a", "t", "Bob");
+    let helper = hand(&a, "b", &job, "Carol");
+    a.db()
+        .execute_batch(&format!(
+            "UPDATE tasks SET status='failed' WHERE id='{job}';
+             INSERT INTO events(task_id,kind,data) VALUES('{job}','failed','{{\"message\":\"No network\"}}');"
+        ))
+        .unwrap();
+    // Carol's answer starts another turn of it.
+    let read = said_back(&a);
+    assert_eq!(read["status"], "running");
+    assert!(read["reason"].is_null());
+
+    let a = crew();
+    let job = hand(&a, "a", "t", "Bob");
+    let helper_too = hand(&a, "b", &job, "Carol");
+    assert_ne!(helper, helper_too);
+    a.db()
+        .execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('ask','b',?1,'question','{}','hash','pending',4102444800)",
+            [&job],
+        )
+        .unwrap();
+    end(&a, &job, "Asked Carol, and you");
+    assert_eq!(said_back(&a)["status"], "waiting");
+    // Her answer queues a turn that cannot start before the card is answered.
+    end(&a, &helper_too, "Carol's part");
+    assert_eq!(said_back(&a)["status"], "waiting");
 }
 
 #[test]
@@ -1549,6 +1596,15 @@ async fn a_job_from_another_bot_is_neither_news_nor_the_last_word_in_the_list() 
         )
         .unwrap();
     let job = hand(&a, "a", "t", "Bob");
+    // Nor is what it writes on the way.
+    a.db()
+        .execute("UPDATE tasks SET status='running' WHERE id=?1", [&job])
+        .unwrap();
+    a.live_previews.register(&job);
+    a.live_previews.publish(&job, 1, "Dear Alice");
+    let Json(list) = bot_workbench::list(State(a.clone())).await.unwrap();
+    assert!(!list.to_string().contains("Dear Alice"));
+    a.live_previews.finish(&job);
     end(&a, &job, "A long report for Alice");
     let Json(list) = bot_workbench::list(State(a.clone())).await.unwrap();
     let bots = list["bots"].as_array().unwrap();

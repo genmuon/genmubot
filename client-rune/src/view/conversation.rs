@@ -224,6 +224,7 @@ pub(crate) fn sync_side_reads(s: &mut State) -> bool {
     sync_dev_context(s)
         | super::chat_side::sync_bookmarks(s)
         | (cards && super::chat_side::recent::sync(s))
+        | (super::context_menu::shows(s, super::bot_exchange::CARD) && super::bot_exchange::sync(s))
 }
 
 fn chat_tools(

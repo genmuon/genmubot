@@ -446,6 +446,19 @@ pub(crate) fn message_search_target(
         return s.message_key_at(line).into_owned();
     }
     let message = &s.messages[index];
+    // What another Bot brought back is not shown: its Bot's words on it are, or the line that
+    // says whom it asked.
+    if message["reported"] == true {
+        let said = |m: &Value| {
+            m["role"] == "assistant" && m["task_id"] == message["task_id"] && !process_only(m)
+        };
+        let near = s.messages.iter().position(said).or_else(|| {
+            s.messages[..index]
+                .iter()
+                .rposition(|m| m["origin"] == "asked")
+        });
+        return s.message_key_at(near.unwrap_or(index)).into_owned();
+    }
     let row = s.message_key_at(index);
     let parts = message.list("parts");
     if card.is_none() && reply_part(message, entry).is_none() {
@@ -1016,7 +1029,10 @@ pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> 
 
 /// The job another Bot handed this one that `m` belongs to, unless `m` waits for the owner.
 fn exchange_job(m: &Value) -> Option<&str> {
-    if matches!(m["role"].as_str(), Some("approval" | "question")) {
+    if matches!(m["role"].as_str(), Some("approval" | "question"))
+        || m["execution_permission"] == true
+        || m["ssh_deployment_setup"] == true
+    {
         return None;
     }
     m["exchange"]["job"].as_str()
@@ -1131,7 +1147,10 @@ pub(super) fn message_row_indexed(
     let matched_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
     let highlighted_part = matched_part.filter(|_| highlight_card.is_none());
     let hit = match job {
-        Some(job) => exchange_rows(s, job).any(|m| is_landed(s, m)),
+        Some(job) => search_hit.is_some_and(|id| {
+            exchange_rows(s, job)
+                .any(|m| exchange_job(m).is_some() && crate::presentation::has_entry(m, id))
+        }),
         None => is_landed(s, m),
     };
     let timestamp = cached_timestamp(m);
@@ -3973,7 +3992,7 @@ fn secret_card(s: &State, k: &Kit, action: &Value, body: &mut Vec<El>, footer: &
 }
 
 /// What a failed turn said: its end note and the engine's own words, or else its text.
-fn failure_words(m: &Value) -> String {
+pub(super) fn failure_words(m: &Value) -> String {
     let said = m["end_note"]
         .as_str()
         .map(str::trim)

@@ -153,25 +153,41 @@ pub async fn get_exchange(
     })))
 }
 
-/// What `worker` says back on `job`: its last own turn, with the files of all of them.
+/// What `worker` says back on `job`: its own turn that goes on or ended last (one stopped in the
+/// queue can be newer than the one that finished the job), with the files of all of them.
 fn answer(c: &Connection, job: &str, worker: &str) -> rusqlite::Result<Value> {
     let (task, status): (String, String) = c.query_row(
         &format!(
             "{JOB} SELECT t.id,t.status FROM job JOIN tasks t ON t.id=job.id WHERE job.own
              AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-             ORDER BY t.rowid DESC LIMIT 1"
+             ORDER BY t.status IN ('queued','running') DESC,
+                      (SELECT max(e.id) FROM events e WHERE e.task_id=t.id
+                       AND e.kind IN ('completed','failed','interrupted','stopped')) DESC,
+                      t.rowid DESC LIMIT 1"
         ),
         [job],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    // A card on any turn of the job holds up the ones queued after it.
+    let waiting: bool = c.query_row(
+        &format!(
+            "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN connector_actions a ON a.task_id=job.id
+                                 WHERE job.own AND a.status IN ('pending','approved'))
+             AND NOT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id
+                            WHERE job.own AND t.status='running')"
+        ),
+        [job],
+        |r| r.get(0),
+    )?;
     let mut answer = json!({"id": format!("{job}:answer"), "job": job, "bot": worker});
-    if matches!(status.as_str(), "queued" | "running") {
-        answer["status"] = "running".into();
+    if waiting || matches!(status.as_str(), "queued" | "running") {
+        answer["status"] = if waiting { "waiting" } else { "running" }.into();
         return Ok(answer);
     }
     let (provider, _, _) = crate::task_context::get(c, &task)?;
     let (outcome, said, _) = outcome(c, &task, &status, &provider, "", "")?;
-    answer["status"] = if outcome == "completed" && busy(c, &task)? {
+    // A turn that failed can still have handed work out, and its answer starts another turn.
+    answer["status"] = if outcome != "stopped" && busy(c, &task)? {
         "running".into()
     } else {
         outcome.into()
@@ -180,7 +196,7 @@ fn answer(c: &Connection, job: &str, worker: &str) -> rusqlite::Result<Value> {
         // As the Bot wrote it, with its cards.
         let reply = crate::bot_workbench::last_reply(c, &task, &provider)?.unwrap_or(said);
         answer["text"] = without_secrets(&reply).into();
-    } else if outcome != "waiting" && outcome != "stopped" && answer["status"] != "running" {
+    } else if outcome != "stopped" && answer["status"] != "running" {
         let why = said.strip_prefix("未完成：").unwrap_or(&said);
         answer["reason"] = without_secrets(why).into();
     }

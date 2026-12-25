@@ -38,11 +38,17 @@ impl Open {
 }
 
 /// Whether a failed read of `path` leaves what is on screen there.
-pub(crate) fn keeps(s: &State, path: &str) -> bool {
-    path.contains("/exchanges/")
-        && s.panel_cache
-            .get(path)
-            .is_some_and(|v| v["messages"].is_array())
+pub(crate) fn keeps(s: &mut State, path: &str) -> bool {
+    let held = s.panel_cache.get_mut(path);
+    let Some(held) = held.filter(|v| path.contains("/exchanges/") && v["messages"].is_array())
+    else {
+        return false;
+    };
+    // The longer list did not come: its key is back, to be pressed again.
+    if held["reading"].take() == true {
+        held["older"] = true.into();
+    }
+    true
 }
 
 fn open(s: &mut State, bot: String, peers: Vec<Value>) {
@@ -63,13 +69,13 @@ fn read(s: &mut State, path: String) {
 }
 
 /// Reads what is not here yet, and again once the chat behind the window has moved on.
-fn sync(s: &mut State) -> bool {
+pub(crate) fn sync(s: &mut State) -> bool {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let Some(path) = s.exchange.path().filter(|_| s.ready) else {
         return false;
     };
     let mut now = DefaultHasher::new();
-    (s.messages.len(), &s.thinking).hash(&mut now);
+    (s.messages.len(), &s.thinking, s.exchange.at).hash(&mut now);
     let now = now.finish();
     match s.panel_cache.get(&path) {
         None => {
@@ -95,6 +101,7 @@ fn earlier(s: &mut State) {
     if let (Some(path), Some(mut held)) = (s.exchange.path(), held) {
         // What is here stays while the longer list is read.
         held["older"] = false.into();
+        held["reading"] = true.into();
         s.panel_cache.insert(path.clone(), held);
         crate::controller::read_once(s, &path);
     }
@@ -129,6 +136,7 @@ fn line(s: &State, k: &Kit, key: String, label: &str, peers: Vec<Value>, said: V
         .shrink()
         .min_h(28.0)
         .px(10.0)
+        .py(4.0)
         .gap(6.0)
         .center_y()
         .radius(radius::PILL)
@@ -179,6 +187,8 @@ pub(super) fn handed_line<'a>(
         Some("进行中")
     } else if last.is_some_and(|row| row["failed"] == true) {
         Some("没有完成")
+    } else if last.is_some_and(|row| row["stopped"] == true) {
+        Some("已停止")
     } else {
         None
     };
@@ -186,11 +196,28 @@ pub(super) fn handed_line<'a>(
     let label = state.map_or_else(|| title.clone(), |state| format!("{title}, {}", tr(state)));
     let mut said = vec![
         crate::art::avatar(s, bot, FACE, k.dark).a11y_hidden(),
-        words(k, title).min_w(0.0).shrink().max_lines(1).truncate(),
+        words(k, title).min_w(0.0).shrink().wrap(),
     ];
     said.extend(state.map(|state| words(k, tr(state)).color(k.c.text_weak).max_lines(1)));
     let key = format!("handed-{}", from["job"].as_str().unwrap_or_default());
-    line(s, k, key, &label, vec![from.clone()], said)
+    let line = line(s, k, key, &label, vec![from.clone()], said);
+    // What it takes to go on (sign in, connect again) is the owner's to do, so its key stays here.
+    let failed = last.filter(|row| !live && row["failed"] == true);
+    let own = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == s.selected.as_deref());
+    let key = failed.and_then(|row| {
+        notice::recovery_button(s, k, &timeline::failure_words(row), own, Some(row))
+    });
+    let Some(key) = key else { return line };
+    col().w_full().child(line).child(
+        row()
+            .w_full()
+            .pr(timeline::off_centre(s))
+            .center()
+            .child(key),
+    )
 }
 
 /// "Messaged [faces] 3 bots": under the turn that handed out the work.
@@ -209,10 +236,7 @@ pub(super) fn asked_line(s: &State, message: &Value, k: &Kit) -> El {
             k.dark,
         ));
     }
-    let said = vec![
-        faces,
-        words(k, &label).min_w(0.0).shrink().max_lines(1).truncate(),
-    ];
+    let said = vec![faces, words(k, &label).min_w(0.0).shrink().wrap()];
     let key = message["id"].as_str().unwrap_or("asked").to_owned();
     line(s, k, key, &label, peers, said)
 }
@@ -338,11 +362,6 @@ pub(super) fn card(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         .child(top.child(theme::hairline(k)))
         .child(parts::dialog_scroll(k, scroll))
-        .on_drawn_layout_tx(|s: &mut State, _, tx| {
-            if !sync(s) && !land(s, tx) {
-                tx.live_only();
-            }
-        })
 }
 
 /// A job from a while ago is brought into sight; the newest one stands at the end already.
@@ -390,7 +409,17 @@ fn conversation<'a>(
     older: bool,
     known: &dyn Fn(&Value) -> Option<&'a Value>,
 ) -> El {
-    let mut list = col().w_full().min_w(0.0).gap(12.0);
+    // A list of its own for each Bot: it reports once it is drawn, and is scrolled to the job then.
+    let mut list = col()
+        .key(format!("exchange-said-{}", s.exchange.at))
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .on_drawn_layout_tx(|s: &mut State, _, tx| {
+            if !land(s, tx) {
+                tx.live_only();
+            }
+        });
     if older {
         list = list.child(row().w_full().center().child(button_off(
             "exchange-earlier",
@@ -719,10 +748,10 @@ mod tests {
         assert_eq!(path, "/bots/a/exchanges/b?limit=50&job=j");
         assert!(crate::model::dev_workbench_read(&path));
         assert!(matches!(&s.actions[..], [Action::ReadPanel(read)] if *read == path));
-        assert!(!keeps(&s, &path));
+        assert!(!keeps(&mut s, &path));
         s.panel_cache
             .insert(path.clone(), json!({"messages":[],"older":true}));
-        assert!(keeps(&s, &path));
+        assert!(keeps(&mut s, &path));
         // Nothing new in the chat: nothing to read. A turn that ends: once more, over what is held.
         assert!(!sync(&mut s));
         s.messages.push(json!({"id":1,"role":"assistant"}));
@@ -730,9 +759,11 @@ mod tests {
         s.backend_session = Some(1);
         assert!(sync(&mut s) && !sync(&mut s));
         assert_eq!(s.actions.len(), 1);
-        assert!(keeps(&s, &path));
+        assert!(keeps(&mut s, &path));
         earlier(&mut s);
         let longer = s.exchange.path().unwrap();
-        assert!(longer.contains("limit=100") && keeps(&s, &longer));
+        assert!(longer.contains("limit=100") && s.panel_cache[&longer]["older"] == false);
+        // The longer list did not come: its key is back.
+        assert!(keeps(&mut s, &longer) && s.panel_cache[&longer]["older"] == true);
     }
 }

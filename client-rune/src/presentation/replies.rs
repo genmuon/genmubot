@@ -207,6 +207,7 @@ impl Reply<'_> {
                 for (dst, src) in [
                     ("end_note", "text"),
                     ("failed", "failed"),
+                    ("stopped", "stopped"),
                     ("retryable", "retryable"),
                     ("end_continue", "continue"),
                 ] {
