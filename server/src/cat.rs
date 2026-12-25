@@ -2199,6 +2199,7 @@ fn failure_category(raw_data: &str) -> &'static str {
         || msg.contains("authentication")
         || msg.contains("登录已失效")
         || msg.contains("没登录")
+        || msg.contains("没有登录")
         || msg.contains("未登录")
         || msg.contains("api key")
         || msg.contains("token expired")

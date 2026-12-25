@@ -1,5 +1,9 @@
 //! Project PR updates, detail cards, diff files, and PR review/comment/merge actions.
-use crate::{bad, connectors, ApiError, ApiResult, App};
+use crate::{
+    bad,
+    connector_widgets::{change_error, connector_error},
+    connectors, ApiError, ApiResult, App,
+};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -561,7 +565,7 @@ fn authorized_pull(
     selected: &str,
 ) -> Result<AuthorizedPull, ApiError> {
     let directory = directory
-        .map_err(|_| directory_error())
+        .map_err(directory_error)
         .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     let authorized = directory
         .names
@@ -598,7 +602,11 @@ async fn github_rest(
             Some(REST_TIMEOUT),
         )
         .await
-        .map_err(|msg| ApiError(StatusCode::BAD_GATEWAY, msg))?;
+        .map_err(if method == "GET" {
+            connector_error
+        } else {
+            change_error
+        })?;
     let status = reply["status"].as_u64();
     let ok = if method == "GET" {
         status == Some(200)
@@ -699,7 +707,7 @@ fn github_api_error(status: Option<u64>, data: &Value, fallback: &str) -> ApiErr
         Some(409) => ApiError(StatusCode::CONFLICT, msg("PR 状态已变更，请刷新后重试")),
         Some(422) => ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
-            msg("GitHub 拒绝了请求参数"),
+            msg("GitHub 没有接受这次操作"),
         ),
         _ => ApiError(
             StatusCode::BAD_GATEWAY,
@@ -1315,8 +1323,16 @@ async fn project(
     json!({"repo": repo, "url": url, "updates": [], "more": false, "status": "unavailable"})
 }
 
-fn directory_error() -> ApiError {
-    bad("无法读取已授权仓库，请检查 GitHub 连接。")
+const DIRECTORY_UNREAD: &str = "没能读取 GitHub 仓库，请重试。";
+
+/// Why the repositories could not be read. What is still in English after the mapping says
+/// nothing to the owner.
+fn directory_error(error: String) -> ApiError {
+    let error = connector_error(error);
+    if error.1.is_ascii() {
+        return bad(DIRECTORY_UNREAD);
+    }
+    error
 }
 
 pub async fn repositories(State(a): State<App>) -> ApiResult {
@@ -1324,10 +1340,10 @@ pub async fn repositories(State(a): State<App>) -> ApiResult {
         .connectors
         .github_widget_directory(&a)
         .await
-        .map_err(|_| directory_error())
+        .map_err(directory_error)
         .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     if directory.incomplete && directory.names.is_empty() {
-        return Err(directory_error());
+        return Err(bad(DIRECTORY_UNREAD));
     }
     let choices = directory
         .names
@@ -1351,7 +1367,7 @@ pub async fn get(
         .connectors
         .github_widget_directory(&a)
         .await
-        .map_err(|_| directory_error())
+        .map_err(directory_error)
         .inspect_err(crate::connector_widgets::failed("github", "repositories"))?;
     let missing = if directory.incomplete {
         "unavailable"
@@ -1460,6 +1476,15 @@ mod tests {
             assert_eq!(saved.verified_at.is_some(), replace);
             assert_eq!(saved.error.is_none(), replace);
         }
+    }
+
+    #[test]
+    fn an_expired_sign_in_is_told_apart_from_a_directory_that_was_not_read() {
+        // The client offers to reconnect by this 401.
+        let expired = directory_error("GitHub answered HTTP 401".into());
+        assert_eq!(expired.0, StatusCode::UNAUTHORIZED);
+        let unread = directory_error("GitHub installation list is unavailable".into());
+        assert_eq!(unread.1, DIRECTORY_UNREAD);
     }
 
     #[tokio::test]

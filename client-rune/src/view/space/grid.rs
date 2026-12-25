@@ -2037,7 +2037,7 @@ fn save_csv(data: Rc<Rows>) -> impl Fn(&mut State, &mut Tx) + 'static {
                     let bytes = csv.clone().into_bytes();
                     if s.fixture {
                         if let Err(error) = std::fs::write(&at, &bytes) {
-                            s.space.error = Some(error.to_string());
+                            s.space.error = Some(genmubot_client_core::backup::not_saved(error));
                         }
                     } else {
                         super::super::composer_attachments::offload(
@@ -2046,14 +2046,15 @@ fn save_csv(data: Rc<Rows>) -> impl Fn(&mut State, &mut Tx) + 'static {
                             move || std::fs::write(&at, &bytes),
                             |s, result| {
                                 if let Err(error) = result {
-                                    s.space.error = Some(error.to_string());
+                                    s.space.error =
+                                        Some(genmubot_client_core::backup::not_saved(error));
                                 }
                             },
                         );
                     }
                 }
                 Ok(None) => {}
-                Err(error) => s.space.error = Some(error.to_string()),
+                Err(_) => s.space.error = Some(tr("保存文件没有完成，请重试。")),
             },
         );
     }

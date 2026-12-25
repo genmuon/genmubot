@@ -342,22 +342,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
     }
 
     if let Some(error) = &s.backup_error {
-        content = content.child(
-            row()
-                .key("backup-error")
-                .role("alert")
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .radius(crate::theme::radius::MD)
-                .fill(k.c.danger.bg)
-                .child(
-                    text(t_server(error))
-                        .font(font(k, 12.0, 400.0))
-                        .color(crate::theme::danger(k))
-                        .wrap_anywhere(),
-                ),
-        );
+        content = content.child(crate::view::notice::danger(k, error).key("backup-error"));
     }
 
     if data.is_none() {

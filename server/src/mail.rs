@@ -24,7 +24,7 @@ mod routes;
 mod transport;
 mod watcher;
 
-use compose::{draft, send, smtp, Caller};
+use compose::{draft, outgoing_refused, send, smtp, Caller};
 pub use compose::{escape, FILES_LIMIT};
 #[cfg(test)]
 use compose::{letter, mailboxes};
@@ -55,7 +55,7 @@ pub use transport::prune_idle;
 #[cfg(test)]
 use transport::Quiet;
 use transport::{
-    ask, failed, idle_key, imap, left_in, login, park, refused, search, Imap, Pop, IDLE,
+    ask, failed, idle_key, imap, left_in, login, note, park, refused, search, Imap, Pop, IDLE,
 };
 #[cfg(test)]
 use watcher::watch;
@@ -70,10 +70,10 @@ const PAGE: usize = 50;
 /// literals for anything but ASCII; a server-side search when 200 is not enough.
 const RECENT: usize = 200;
 const TEXT_LIMIT: usize = 64 * 1024;
-const UNREACHABLE: &str = "连不上邮件服务器，检查服务器地址和端口";
+const UNREACHABLE: &str = "连不上邮件服务器，检查网络后再试。服务器地址是自己填的，也核对一下。";
 const GONE: &str = "没有这封邮件";
-const REFUSED: &str = "邮箱拒绝了这个账号或密码";
-const OUTGOING: &str = "发信服务器拒绝了这个账号或密码";
+const REFUSED: &str = "邮箱没有接受这个账号、密码或授权码";
+const OUTGOING: &str = "发信服务器没有接受这个账号、密码或授权码";
 const GOOGLE_REFUSED: &str = "Gmail 拒绝了这次谷歌登录，到「市场」→「应用」里重新连接 Gmail";
 const MICROSOFT_REFUSED: &str = "Outlook 拒绝了这次登录，确认在 Microsoft 页面登录的就是这个邮箱";
 /// What the owner set in Settings, kept beside the login and kept through a new one.

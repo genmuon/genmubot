@@ -343,14 +343,14 @@ impl RoutineForm {
             return Err(tr("请输入任务名称"));
         }
         if name.len() > 100 {
-            return Err(t_server("定时任务名称不能为空，且不能超过 100 字节"));
+            return Err(t_server("名称太长，缩短后再试"));
         }
         let prompt = self.prompt.text.trim();
         if prompt.is_empty() {
             return Err(tr("请输入任务内容"));
         }
         if prompt.len() > 8000 {
-            return Err(t_server("定时任务指令不能为空，且不能超过 8000 字节"));
+            return Err(t_server("任务内容太长，缩短后再试"));
         }
         let mut body = if self.editing_id.is_some() {
             json!({
@@ -1211,7 +1211,8 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                 .font(font(k, 12.0, wgt))
                 .color(t_col)
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .wrap_anywhere(),
         );
 
     let prompt_field = named(

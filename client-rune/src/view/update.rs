@@ -357,9 +357,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .font(font(k, 12.0, 400.0).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
                 .selectable(true)
-                .wrap_anywhere()
-                // The startup gate is narrow; a third line keeps long translations whole.
-                .max_lines(if s.startup_update { 3 } else { 2 }),
+                .wrap_anywhere(),
         );
     }
     let mut words = col().grow(1.0).min_w(0.0).gap(6.0).child(line_of.w_full());
@@ -1010,20 +1008,20 @@ mod tests {
     }
 
     #[test]
-    fn the_narrow_startup_gate_gives_a_long_failure_reason_a_third_line() {
+    fn a_long_failure_reason_is_whole_in_the_startup_gate_and_the_card() {
         let long = "Update gerade nicht abrufbar. Versuch es später. ".repeat(4);
-        let height = |rt: &Runtime<State>| {
+        // One window at a time: two at once do not fit a test thread's stack.
+        let uncut = |draw: fn(Option<UpdateNotice>, f32) -> Runtime<State>| {
+            let rt = draw(Some(UpdateNotice::Failed(long.clone())), 390.0);
             let elements = rt.elements();
             let detail = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some("desktop-update-detail"))
                 .unwrap();
-            detail.rect[3]
+            assert!(!detail.text_cut, "{:?}", detail.rect);
         };
-        let gate = startup_window(Some(UpdateNotice::Failed(long.clone())), 390.0);
-        let card = window(Some(UpdateNotice::Failed(long)), 390.0);
-        let (gate, card) = (height(&gate), height(&card));
-        assert!(gate > card * 1.4, "{gate} {card}");
+        uncut(startup_window);
+        uncut(window);
     }
 
     #[test]

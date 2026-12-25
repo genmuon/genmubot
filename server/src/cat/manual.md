@@ -193,7 +193,7 @@ Genmubot 是装在用户自己电脑上的 Bot 工作台：把 Codex、Claude Co
   - 用 API 供应商（含中转）的 Bot 提示「模型供应商拒绝了这次请求」时，到这里检查 API Key 是否有效、有没有余额，以及中转有没有开放 Bot 选的模型。Claude Code 自己在后台用的模型（子代理、小模型等）也走 Bot 选的那个模型。
   - 自己填的 API Key 在 Bot 运行中被供应商拒绝（401 或认证失败）时，这个供应商的设置页会像保存失败一样用红字显示「这个 API Key 被拒绝了」。重新填 Key 并保存，或者它之后成功跑完一轮，这行提示就会消失。团队共用的 Key 不在成员这边标记，由管理员在{公司}→{模型供应商}检查。
   - 预设的 API 供应商还没填 API Key 时，Bot 不会开跑，聊天里提示「还没给某供应商填 API Key，到设置的模型供应商页填上再发消息」。自定义 API 只有连接运行电脑自身的本地模型服务（如 localhost）时才能留空。更换接口地址时，原来的 Key 不会自动带到新地址。
-  - 选了具体模型后，如果 CLI 一时读不到自己的模型列表，消息照常发出，由 CLI 自己判断；只有读到了列表、里面确实没有这个模型时，才提示「模型已不在当前目录中，请重新选择」。API 供应商按读取到的模型列表判断。
+  - 选了具体模型后，如果 CLI 一时读不到自己的模型列表，消息照常发出，由 CLI 自己判断；只有读到了列表、里面确实没有这个模型时，才提示「模型已不可用，请重新选择。」。API 供应商按读取到的模型列表判断。
   - 个人版的 OpenCode 提供内置免费模型。有 OpenCode 账号的可以点{登录 Console}，粘贴 OpenCode Console API 密钥并点{保存}。
   - 团队管理员在{公司}→{模型供应商}→{主服务器}选 OpenCode，点{安装}。安装后在同一项填入团队 OpenCode Console 的 API Key，点{登录}，再选择要给团队开放的模型。团队 Bot 在 Linux 主服务器上可以使用这些模型。Mac 执行节点支持按需安装 OpenCode，团队任务暂时在主服务器运行。
 - **内置 API 预设**：右侧支持直接填 API Key 接入 Anthropic、OpenAI、OpenRouter、DeepSeek、Kimi、Z.ai、Qwen、Doubao、MiniMax、SiliconFlow、xAI Grok、Google（AI Studio）、Google Vertex AI 等（有{获取 API Key}链接，保存时自动探测模型，Key 加密存在本设备、不回显）。Google（AI Studio）与 Google Vertex AI（支持 Express API Key 与 GCP 服务账号 JSON）走 Genmubot 内置原生 Gemini 引擎，**无需安装任何外部 CLI**，在 Mac、Windows、Linux 和团队版上均可直接使用；高频自动化任务或团队共用场景推荐优先使用 Google AI Studio / Google Vertex AI，而非个人 Antigravity 订阅。

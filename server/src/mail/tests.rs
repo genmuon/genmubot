@@ -1248,10 +1248,10 @@ async fn a_move_stops_if_unsupported_or_a_command_fails() {
     let store = "UID STORE 7 +FLAGS.SILENT (\\Deleted)";
     let expunge = "UID EXPUNGE 7";
     let legacy = "IMAP4rev1 UIDPLUS";
-    let denied = "Operation denied";
+    let denied = "邮件服务器拒绝了这个操作";
     let cases: [(_, _, &[_], _); 6] = [
-        ("IMAP4rev1", None, &[], "不支持安全移动"),
-        (legacy, Some("CAPABILITY"), &[], "不支持安全移动"),
+        ("IMAP4rev1", None, &[], "不支持移动"),
+        (legacy, Some("CAPABILITY"), &[], "不支持移动"),
         (
             "IMAP4rev1 IMAP4rev2 UIDPLUS",
             Some("UID MOVE "),
@@ -1750,7 +1750,7 @@ async fn a_letter_the_server_refuses_is_never_taken_as_none() {
     let watched = || store.get(&key(&island)).unwrap().fields["watched"].clone();
     // Alone it could be a server too busy to answer: the letter stays new for the next look.
     let error = watch(&a, &island).await.unwrap_err();
-    assert!(error.contains("Operation denied"), "{error}");
+    assert_eq!(error, "邮件服务器拒绝了这个操作");
     assert_eq!(watched(), "11:7");
     // Beside a letter that does come it holds up neither that one nor the ones after it, and it
     // is still named.
@@ -1812,10 +1812,7 @@ async fn a_refused_read_is_an_error_and_not_an_empty_folder() {
             call.query.insert("unseen".into(), json!("1"));
         }
         let error = request(&a, &hub, &call).await.unwrap_err();
-        assert!(
-            error.contains("Operation denied"),
-            "{refuse} {path}: {error}"
-        );
+        assert_eq!(error, "邮件服务器拒绝了这个操作", "{refuse} {path}");
     }
     // A page asked for by position goes on by UID.
     let port = imap_server_with(Arc::default(), "IMAP4rev1", Some("FETCH"), None, None).await;
@@ -2060,6 +2057,49 @@ async fn create_route_caps_mail_islands() {
     }
     let err = create_route(State(a.clone())).await.unwrap_err();
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
+}
+
+/// Greets, then answers every line with `reply`, or hangs up when there is none.
+async fn curt_server(greeting: &'static str, reply: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (r, mut w) = listener.accept().await.unwrap().0.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(greeting.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        while r.read_line(&mut line).await.is_ok_and(|n| n > 0) && !reply.is_empty() {
+            let _ = w.write_all(reply.as_bytes()).await;
+            line.clear();
+        }
+    });
+    port
+}
+#[tokio::test]
+async fn a_lost_connection_is_not_told_as_a_refusal() {
+    let imap_port = curt_server("* OK hi\r\n", "").await;
+    let account = from_fields(&fields("imap", imap_port, 1)).unwrap();
+    assert_eq!(imap(&account).await.unwrap_err(), UNREACHABLE);
+    let pop_port = curt_server("+OK hi\r\n", "").await;
+    let account = from_fields(&fields("pop", pop_port, 1)).unwrap();
+    assert_eq!(Pop::open(&account).await.err().unwrap(), UNREACHABLE);
+    for (reply, told) in [
+        ("", "没收到发信服务器的回应，这封信可能已经发出去了。"),
+        ("535 5.7.8 no\r\n", OUTGOING),
+        ("552 5.7.0 blocked\r\n", "发信服务器没有接受这封信"),
+        ("552 5.3.4 too big\r\n", "附件太大，发信服务器没有接受"),
+        ("550 5.1.1 no such user\r\n", "发信服务器没有接受这封信"),
+        ("450 4.7.1 later\r\n", "发送失败，请稍后再试"),
+    ] {
+        let port = curt_server("220 hi\r\n", reply).await;
+        let account = from_fields(&fields("imap", 1, port)).unwrap();
+        let error = smtp(&account).unwrap().test_connection().await.unwrap_err();
+        assert_eq!(compose::unsent(&account, &error), told, "{reply}");
+    }
+    // Nothing listens there, so nothing was sent.
+    let closed = from_fields(&fields("imap", 1, 1)).unwrap();
+    let error = smtp(&closed).unwrap().test_connection().await.unwrap_err();
+    assert_eq!(compose::unsent(&closed, &error), UNREACHABLE);
 }
 
 /// Real servers, a wrong password: TLS and both protocols reach the point of being refused.

@@ -585,11 +585,41 @@ async fn a_token_of_the_wrong_shape_is_refused_before_it_is_sent() {
         .map(refused);
     assert_eq!(header.as_deref(), Some("这不是 Slack 令牌"));
     let shaped = slack("xoxb-1", "xapp-1").me().await.err().map(refused);
-    assert_eq!(shaped.as_deref(), Some("Slack 没有接受这个令牌"));
+    assert_eq!(shaped.as_deref(), Some("连不上 Slack，检查网络后再试。"));
     let short = discord("abc").me().await.err().map(refused);
     assert_eq!(short.as_deref(), Some("这不是 Discord 令牌"));
     let shaped = discord(&"a".repeat(70)).me().await.err().map(refused);
-    assert_eq!(shaped.as_deref(), Some("Discord 没有接受这个令牌"));
+    assert_eq!(shaped.as_deref(), Some("连不上 Discord，检查网络后再试。"));
+}
+
+#[test]
+fn only_a_channels_own_answer_refuses_a_token() {
+    let told = |status| token_error("Slack", RetryErr::status(status)).1;
+    assert_eq!(told(401), "Slack 没有接受这个令牌");
+    assert_eq!(told(400), told(401));
+    assert_eq!(told(429), told(503));
+    assert_ne!(told(429), told(401));
+}
+
+#[test]
+fn a_failed_run_is_told_without_the_engines_own_text() {
+    let failed = channel_text("en", ChannelPhrase::Failed);
+    let limited = channel_text("en", ChannelPhrase::Limited);
+    let internal = "CLI exited unsuccessfully (exit status: 1); inspect persisted events";
+    let spent = crate::runner::LIMITED;
+    let routine = "定时任务「早报」执行失败。";
+    for (said, told) in [
+        (internal.to_owned(), failed.to_owned()),
+        (spent.to_owned(), limited.to_owned()),
+        ("这个模型还没有登录".into(), "这个模型还没有登录".into()),
+        (format!("{routine}原因：{internal}"), routine.into()),
+        (
+            format!("{routine}原因：{spent}"),
+            format!("{routine}原因：{limited}"),
+        ),
+    ] {
+        assert_eq!(failed_text("en", &said), told);
+    }
 }
 
 #[test]
@@ -808,6 +838,7 @@ fn pending_uses_configured_app_language_and_covers_all_supported_languages() {
             ChannelPhrase::Waiting,
             ChannelPhrase::Asked,
             ChannelPhrase::Failed,
+            ChannelPhrase::Limited,
         ] {
             assert!(
                 !channel_text(code, phrase).trim().is_empty(),
@@ -1136,7 +1167,7 @@ fn pending_empty_failed_message_falls_back_to_localized_phrase() {
         })
         .collect();
     let fallback = format!("⚠️ {}", channel_text("en", ChannelPhrase::Failed));
-    assert_eq!(texts, [fallback.clone(), fallback, "⚠️ boom".to_owned()]);
+    assert_eq!(texts, [fallback.clone(), fallback.clone(), fallback]);
 }
 
 #[tokio::test]

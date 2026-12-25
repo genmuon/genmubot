@@ -201,13 +201,15 @@ async fn a_preset_without_its_key_is_refused_before_the_run_and_a_custom_address
     let (a, _dir) = crate::tests::with_bot();
     a.db.lock().unwrap().execute_batch(
         "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('deepseek','Old name','claude','https://api.deepseek.com/anthropic','[]');
+         INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('relay','Relay','codex','https://relay.test/v1','[]');
          INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('local','Local','codex','http://localhost:11434/v1','[]');",
     ).unwrap();
-    let refused = launch_vendor(&a, "deepseek").await.err().unwrap();
-    assert_eq!(
-        refused,
-        "还没给 DeepSeek 填 API Key，到设置的模型供应商页填上再发消息"
-    );
+    for (id, name) in [("deepseek", "DeepSeek"), ("relay", "Relay")] {
+        assert_eq!(
+            launch_vendor(&a, id).await.err().unwrap(),
+            format!("还没给 {name} 填 API Key，到设置的模型供应商页填上再发消息")
+        );
+    }
     // A server on this machine may ask for no key, and saving one without is allowed.
     assert_eq!(launch_vendor(&a, "local").await.unwrap().key, "");
     a.connectors

@@ -554,7 +554,7 @@ pub async fn call(
             .await?;
         let target: Value = text_of(&found)
             .and_then(|text| serde_json::from_str(text).ok())
-            .ok_or("The helper gave an unreadable answer")?;
+            .ok_or("无法读取电脑操作助手的回复。")?;
         let id = target["id"].as_str().filter(|s| !s.is_empty());
         let id = id.ok_or_else(|| format!("找不到应用 {app}"))?;
         let label = target["name"].as_str().unwrap_or(app);

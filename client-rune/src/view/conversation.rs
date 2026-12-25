@@ -1664,7 +1664,8 @@ fn thinking_row(
                 ))
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
-                .wrap(),
+                .wrap()
+                .shrink(),
             )
             .children(stop),
     )

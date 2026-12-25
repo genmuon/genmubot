@@ -965,7 +965,8 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
             keys(s, &keyed, writable, event, tx)
         });
     if let Some(error) = &doc.error {
-        let mut line = notice::danger(k, genmubot_client_core::i18n::t_server(error));
+        let words = genmubot_client_core::i18n::t_server(error);
+        view = view.child(notice::danger(k, words));
         if !doc.waiting.is_empty() && doc.sending.is_empty() && key != PREVIEW {
             let button = |name: &str, label: &str, discard: bool| {
                 let key = key.to_owned();
@@ -985,11 +986,16 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
                     .build(k)
                     .key(name)
             };
-            line = line
-                .child(button("sheet-retry", "重试", false))
-                .child(button("sheet-discard", "放弃", true));
+            // On a row of their own: beside the reason they leave it a few letters a line.
+            view = view.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .justify_end()
+                    .child(button("sheet-retry", "重试", false))
+                    .child(button("sheet-discard", "放弃", true)),
+            );
         }
-        view = view.child(line);
     }
     if !writable || sheet.cut {
         view = view.child(
@@ -1563,6 +1569,36 @@ mod tests {
             rt.settle_all();
             rt.frame(0.);
             assert!(rt.find(&cell_key(to)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_failed_save_puts_its_keys_under_the_reason() {
+        let mut s = State::default();
+        scene(&mut s);
+        let doc = s.space.sheets.values_mut().next().unwrap();
+        doc.error = Some("the save was refused".into());
+        doc.waiting.insert(("S".into(), 0, 0), "typed".into());
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::fixtures::window,
+            (1180., 800.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let elements = rt.elements();
+        let said = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("the save was refused"))
+            .unwrap();
+        for key in ["sheet-retry", "sheet-discard"] {
+            let key = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap();
+            assert!(key.rect[1] >= said.rect[1] + said.rect[3], "{:?}", key.rect);
         }
     }
 

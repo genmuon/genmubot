@@ -581,7 +581,7 @@ async fn connect_connector(
         .connect_desktop(&a, &id, &scope.origin, scope.parts(), scope.mcp_callback)
         .await
         .map(Json)
-        .map_err(bad)
+        .map_err(|error| bad(a.connectors.sign_in_error(&id, error)))
 }
 #[derive(Deserialize)]
 struct OAuthReturn {
@@ -713,7 +713,7 @@ async fn github_wait(
         .connectors
         .github_wait(&a, &state, scope, current)
         .await
-        .map_err(bad)?;
+        .map_err(|error| bad(a.connectors.sign_in_error("github", error)))?;
     // Nothing here while the owner is still at GitHub.
     if reply["connector"]["status"] == "connected" {
         track_connected(&a, "github", "github");

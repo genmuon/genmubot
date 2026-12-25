@@ -21,6 +21,16 @@ fn interrupted() -> String {
     t("备份传输已中断，请重试。", &[])
 }
 
+/// Why a file on this computer was not written, for the person who saved it.
+pub fn not_saved(error: std::io::Error) -> String {
+    eprintln!("File not saved: {:?}", error.kind());
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        t("磁盘空间不足，没有保存。", &[])
+    } else {
+        t("保存文件没有完成，请重试。", &[])
+    }
+}
+
 struct Transfer<'a> {
     api: &'a Api,
     id: String,
@@ -125,7 +135,7 @@ impl Api {
                 }
                 Ok(bytes)
             })?;
-            output.write_all(&chunk).map_err(|e| e.to_string())?;
+            output.write_all(&chunk).map_err(not_saved)?;
             hash.update(&chunk);
             offset += n as u64;
         }
@@ -186,6 +196,15 @@ mod tests {
     use super::*;
     use crate::transport::{Failure, Raw, RawStream, TransportBackend};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_a_full_disk_is_called_full() {
+        use std::io::{Error, ErrorKind};
+        let full = not_saved(ErrorKind::StorageFull.into());
+        let other = not_saved(Error::other("private detail"));
+        assert_ne!(full, other);
+        assert!(!other.contains("private detail"));
+    }
 
     #[derive(Default)]
     struct State {

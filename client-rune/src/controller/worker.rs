@@ -1244,10 +1244,16 @@ pub(super) fn run(
 }
 
 fn report_unread_preferences(emit: &impl Fn(Event), error: std::io::Error) {
+    eprintln!("Interface settings not read: {error}");
     emit(Event::ReadError(genmubot_client_core::i18n::t(
-        "无法读取界面偏好：{0}",
-        &[&error.to_string()],
+        "界面设置没有读出来。",
+        &[],
     )));
+}
+
+fn unsaved_preferences(error: impl std::fmt::Display) -> Event {
+    eprintln!("Interface settings not saved: {error}");
+    Event::ReadError(genmubot_client_core::i18n::t("界面设置没有保存。", &[]))
 }
 
 /// An account's backend. It runs until the last holder lets go of it, a worker or not.
@@ -2497,10 +2503,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         && let Some(workbench) = &self.workbench
                         && let Err(error) = self.prefs.save_snapshot(&workbench.scope, &value)
                     {
-                        self.emit(Event::ReadError(genmubot_client_core::i18n::t(
-                            "界面偏好没有保存：{0}",
-                            &[&error.to_string()],
-                        )));
+                        self.emit(unsaved_preferences(error));
                     }
                     self.backend.restart();
                     self.install_session = None;
@@ -2654,8 +2657,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         self.backend.restart();
                         return LoopStep::SkipPoll;
                     }
-                    // Retry starts it again. With nothing to start, the reason and the log
-                    // path stay on screen.
+                    // Retry starts it again. With nothing to start, the reason stays on screen.
                     BackendState::Failed(message) => {
                         self.backend.restart();
                         if matches!(self.backend.state(), BackendState::Failed(_)) {
@@ -3443,10 +3445,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 &mut self.shared_values,
                 value,
             ) {
-                self.emit(Event::ReadError(genmubot_client_core::i18n::t(
-                    "界面偏好没有保存：{0}",
-                    &[&genmubot_client_core::i18n::t_server(&error)],
-                )));
+                self.emit(unsaved_preferences(error));
             }
         }
     }
@@ -4146,10 +4145,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 value,
             )
         {
-            self.emit(Event::ReadError(genmubot_client_core::i18n::t(
-                "界面偏好没有保存：{0}",
-                &[&genmubot_client_core::i18n::t_server(&error)],
-            )));
+            self.emit(unsaved_preferences(error));
         }
         // The window left this account and its backend runs on. One this worker closed for an
         // install or a swap, or may have and cannot now say, would take no work until the app

@@ -1010,11 +1010,14 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         && s.selected.is_none()
         && let Some(error) = &s.error
     {
+        let toast = super::parts::toast(k, "bot-error-toast", error, |s| s.error = None);
         bot_panel = bot_panel.child(
-            super::parts::toast(k, "bot-error-toast", error, |s| s.error = None)
-                .self_center()
-                .mx(12.0)
-                .mb(8.0),
+            row()
+                .w_full()
+                .px(12.0)
+                .mb(8.0)
+                .justify_center()
+                .child(toast.shrink().min_w(0.0)),
         );
     }
     let bot_panel = bot_panel.children(guest_banner(s, k)).child(contacts);

@@ -511,7 +511,7 @@ impl Hub {
         let desktop = self.desktop_socket.is_some();
         if desktop {
             std::os::unix::net::SocketAddr::from_pathname(&socket)
-                .map_err(|_| "电脑操作助手的套接字路径过长。")?;
+                .map_err(|_| "电脑操作助手启动失败。")?;
             launch
                 .args(["--args", "--socket"])
                 .arg(&socket)
@@ -631,8 +631,8 @@ impl Hub {
         }) {
             return Err("无法确认电脑操作助手的响应。".into());
         }
-        let reply: Value = serde_json::from_str(&reply)
-            .map_err(|_| "The helper gave an unreadable answer".to_owned())?;
+        let reply: Value =
+            serde_json::from_str(&reply).map_err(|_| "无法读取电脑操作助手的回复。".to_owned())?;
         if reply["isError"] == true {
             return Err(text_of(&reply).unwrap_or("电脑操作失败了。").to_owned());
         }
@@ -695,7 +695,7 @@ impl Hub {
         }) {
             return Err("无法确认电脑操作助手的响应。".into());
         }
-        serde_json::from_str(&reply).map_err(|_| "The helper gave an unreadable answer".into())
+        serde_json::from_str(&reply).map_err(|_| "无法读取电脑操作助手的回复。".into())
     }
     #[cfg(windows)]
     pub(super) async fn local_if_running(
@@ -748,7 +748,7 @@ impl Hub {
             .get(computer)
             .filter(|remote| remote.online())
             .map(|remote| (remote.jobs.clone(), remote.device.clone()))
-            .ok_or_else(|| format!("电脑 {computer} 现在不在线。"))?;
+            .ok_or("这台电脑现在不在线。")?;
         let id = Uuid::new_v4().to_string();
         let (done, reply) = oneshot::channel();
         self.waiting.lock().unwrap().insert(

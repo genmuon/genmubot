@@ -218,11 +218,21 @@ pub enum ChannelPhrase {
     Asked = 1,
     Failed = 2,
     FileUnavailable = 3,
+    Limited = 4,
 }
 
 pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
-    const ROWS: [(&str, [&str; 4]); 15] = [
-        ("zh", [WAITING, ASKED, "执行失败", "附件不可用，未发送。"]),
+    const ROWS: [(&str, [&str; 5]); 15] = [
+        (
+            "zh",
+            [
+                WAITING,
+                ASKED,
+                "执行失败",
+                "附件不可用，未发送。",
+                "模型的额度用完了或请求太频繁，过一会儿再试",
+            ],
+        ),
         (
             "zh-Hant",
             [
@@ -230,6 +240,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Bot 在 Genmubot 裡問你一件事，等你回答",
                 "執行失敗",
                 "附件無法使用，未傳送。",
+                "模型的額度用完了或請求太頻繁，過一會兒再試",
             ],
         ),
         (
@@ -239,6 +250,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Your Bot asked you a question in Genmubot",
                 "Failed",
                 "Attachment unavailable. File not sent.",
+                "The model's quota is used up or there were too many requests. Try again in a while",
             ],
         ),
         (
@@ -248,6 +260,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Bot が Genmubot で質問しています",
                 "失敗しました",
                 "添付ファイルを利用できないため、送信できませんでした。",
+                "モデルの利用枠を使い切ったか、リクエストが多すぎます。しばらくしてから再試行してください",
             ],
         ),
         (
@@ -257,6 +270,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Bot이 Genmubot에서 답변을 기다리고 있습니다",
                 "실패했습니다",
                 "첨부 파일을 사용할 수 없어 보내지 못했습니다.",
+                "모델의 한도를 다 썼거나 요청이 너무 잦아요. 잠시 후 다시 시도하세요",
             ],
         ),
         (
@@ -266,6 +280,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Dein Bot hat dir in Genmubot eine Frage gestellt",
                 "Fehlgeschlagen",
                 "Anhang nicht verfügbar. Datei nicht gesendet.",
+                "Das Kontingent des Modells ist aufgebraucht oder es gab zu viele Anfragen. Versuche es später noch einmal",
             ],
         ),
         (
@@ -275,6 +290,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Tu Bot te hizo una pregunta en Genmubot",
                 "Error",
                 "Adjunto no disponible. No se envió el archivo.",
+                "El límite del modelo se agotó o hubo demasiadas solicitudes. Inténtalo de nuevo en un rato",
             ],
         ),
         (
@@ -284,6 +300,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Votre Bot vous a posé une question dans Genmubot",
                 "Échec",
                 "Pièce jointe indisponible. Fichier non envoyé.",
+                "Le quota du modèle est épuisé ou il y a eu trop de requêtes. Réessayez dans un moment",
             ],
         ),
         (
@@ -293,6 +310,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Bot mengajukan pertanyaan di Genmubot",
                 "Gagal",
                 "Lampiran tidak tersedia. File tidak terkirim.",
+                "Kuota model habis atau terlalu banyak permintaan. Coba lagi nanti",
             ],
         ),
         (
@@ -302,6 +320,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Il tuo Bot ti ha fatto una domanda in Genmubot",
                 "Operazione non riuscita",
                 "Allegato non disponibile. File non inviato.",
+                "Il limite del modello è esaurito oppure ci sono state troppe richieste. Riprova tra un po'",
             ],
         ),
         (
@@ -311,6 +330,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Je Bot heeft je een vraag gesteld in Genmubot",
                 "Mislukt",
                 "Bijlage niet beschikbaar. Bestand niet verzonden.",
+                "Het tegoed van het model is op of er waren te veel verzoeken. Probeer het over een tijdje opnieuw",
             ],
         ),
         (
@@ -320,6 +340,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Twój Bot zadał Ci pytanie w Genmubot",
                 "Niepowodzenie",
                 "Załącznik niedostępny. Plik nie został wysłany.",
+                "Limit modelu został wyczerpany albo było zbyt wiele żądań. Spróbuj ponownie za jakiś czas",
             ],
         ),
         (
@@ -329,6 +350,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Seu Bot fez uma pergunta no Genmubot",
                 "Falha",
                 "Anexo indisponível. O arquivo não foi enviado.",
+                "A cota do modelo acabou ou houve solicitações demais. Tente de novo daqui a pouco",
             ],
         ),
         (
@@ -338,6 +360,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Бот задал вам вопрос в Genmubot",
                 "Ошибка",
                 "Вложение недоступно. Файл не отправлен.",
+                "Лимит модели исчерпан или запросов слишком много. Повторите чуть позже",
             ],
         ),
         (
@@ -347,6 +370,7 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
                 "❓ Botun Genmubot'ta sana bir soru sordu",
                 "Başarısız",
                 "Ek kullanılamıyor. Dosya gönderilmedi.",
+                "Modelin kotası bitti veya çok fazla istek yapıldı. Biraz sonra tekrar deneyin",
             ],
         ),
     ];
@@ -355,6 +379,33 @@ pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
         .find_map(|(code, texts)| (*code == lang).then_some(texts))
         .unwrap_or(&ROWS[0].1);
     row[key as usize]
+}
+
+/// What a chat is told of a failed run. A reason without Chinese is an engine's or the server's
+/// own text for its log.
+fn failed_text(lang: &str, said: &str) -> String {
+    let limited = crate::runner::LIMITED;
+    if said.contains(limited) {
+        return said.replace(limited, channel_text(lang, ChannelPhrase::Limited));
+    }
+    // A routine's line names the routine first.
+    let (told, reason) = said.split_once("原因：").unwrap_or(("", said));
+    if reason.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}')) {
+        said.to_owned()
+    } else if told.is_empty() {
+        channel_text(lang, ChannelPhrase::Failed).to_owned()
+    } else {
+        told.to_owned()
+    }
+}
+
+/// Why a channel did not take a token. Only its own answer can refuse one.
+fn token_error(name: &str, error: RetryErr) -> ApiError {
+    match error.status {
+        0 => bad(format!("连不上 {name}，检查网络后再试。")),
+        429 | 500..=599 => bad("上游服务暂时不可用，请稍后重试。"),
+        _ => bad(format!("{name} 没有接受这个令牌")),
+    }
 }
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -1099,10 +1150,7 @@ pub fn pending(
             "failed" if data["routine_alert"] == false => None,
             "failed" => Some(Out::Text(format!(
                 "⚠️ {}",
-                data["message"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| channel_text(lang, ChannelPhrase::Failed))
+                failed_text(lang, data["message"].as_str().unwrap_or(""))
             ))),
             "bot_file" => Some(Out::File {
                 bot: data["file"]["bot_id"].as_str().unwrap_or(bot).to_owned(),

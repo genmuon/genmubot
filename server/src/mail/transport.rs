@@ -242,32 +242,57 @@ pub fn prune_idle() {
 pub(super) async fn login(a: &Account) -> Result<Imap, String> {
     let mut client = async_imap::Client::new(connect(&a.incoming, a.allow_loopback_plain).await?);
     client.read_response().await.map_err(|_| UNREACHABLE)?;
-    let session = if a.google || a.microsoft {
+    let (session, turned_away) = if a.google || a.microsoft {
         let line = format!("user={}\x01auth=Bearer {}\x01\x01", a.user, a.password);
-        let refused = if a.google {
+        let signing_in = client.authenticate("XOAUTH2", Xoauth2(Some(line)));
+        let turned_away = if a.google {
             GOOGLE_REFUSED
         } else {
             MICROSOFT_REFUSED
         };
-        tokio::time::timeout(WAIT, client.authenticate("XOAUTH2", Xoauth2(Some(line))))
-            .await
-            .map_err(|_| UNREACHABLE)?
-            .map_err(|_| refused.to_owned())?
+        (tokio::time::timeout(WAIT, signing_in).await, turned_away)
     } else {
-        tokio::time::timeout(WAIT, client.login(&a.user, &a.password))
-            .await
-            .map_err(|_| UNREACHABLE)?
-            .map_err(|_| REFUSED.to_owned())?
+        let signing_in = client.login(&a.user, &a.password);
+        (tokio::time::timeout(WAIT, signing_in).await, REFUSED)
     };
-    let mut session = session;
+    let mut session = session.map_err(|_| UNREACHABLE)?.map_err(|(e, _)| {
+        // Only an answer turns the sign-in away; a dropped connection says nothing of it.
+        if refused(&e) || matches!(e, async_imap::error::Error::Validate(_)) {
+            note("the IMAP server refused the sign-in", &e);
+            turned_away.to_owned()
+        } else {
+            failed(e)
+        }
+    })?;
     // NetEase refuses SELECT ("Unsafe Login") from a client that never said who it is.
     let _ = session
         .id([("name", Some("genmubot")), ("version", Some("1"))])
         .await;
     Ok(session)
 }
+const DENIED: &str = "邮件服务器拒绝了这个操作";
+/// The server's own words stay in this server's log.
+pub(super) fn note(what: &str, said: impl std::fmt::Display) {
+    let said: String = said.to_string().chars().take(200).collect();
+    eprintln!("mail: {what}: {said:?}");
+}
 pub(super) fn failed(e: async_imap::error::Error) -> String {
-    format!("邮件服务器出错：{e}")
+    use async_imap::error::Error;
+    match &e {
+        Error::Io(_) | Error::ConnectionLost => {
+            note("the IMAP connection failed", &e);
+            UNREACHABLE.to_owned()
+        }
+        e if refused(e) => {
+            note("the IMAP server refused", e);
+            DENIED.to_owned()
+        }
+        // An answer that would not parse can carry a letter, so its text is not logged.
+        _ => {
+            eprintln!("mail: the IMAP server's answer could not be used");
+            "邮件服务器出错，请重试".to_owned()
+        }
+    }
 }
 
 /// POP3 is a dozen lines of text, so it is spoken here rather than pulled in.
@@ -281,18 +306,21 @@ impl Pop {
         pop.say(&format!("USER {}", a.user)).await?;
         pop.say(&format!("PASS {}", a.password))
             .await
-            .map_err(|_| REFUSED.to_owned())?;
+            .map_err(|e| if e == DENIED { REFUSED.into() } else { e })?;
         Ok(pop)
     }
     pub(super) async fn line(&mut self) -> Result<String, String> {
         let mut line = String::new();
-        tokio::time::timeout(WAIT, self.0.read_line(&mut line))
+        let read = tokio::time::timeout(WAIT, self.0.read_line(&mut line))
             .await
             .map_err(|_| UNREACHABLE)?
             .map_err(|_| UNREACHABLE)?;
+        if read == 0 {
+            return Err(UNREACHABLE.into());
+        }
         line.starts_with("+OK")
             .then_some(line)
-            .ok_or_else(|| "邮件服务器拒绝了这个操作".to_owned())
+            .ok_or_else(|| DENIED.to_owned())
     }
     pub(super) async fn say(&mut self, command: &str) -> Result<String, String> {
         if command.contains(['\r', '\n']) {

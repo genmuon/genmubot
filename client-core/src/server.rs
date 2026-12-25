@@ -339,7 +339,6 @@ impl Server {
             server.quitting.clone(),
         );
         thread::spawn(move || {
-            let failed = format!("{failed} {}", log.display());
             if !usable {
                 stop_left(&left);
             }
@@ -404,7 +403,9 @@ impl Server {
                             restarts = 0;
                             continue;
                         }
-                        *state.lock().unwrap() = State::Failed(format!("{failed}\n{error}"));
+                        // The log may be what could not be opened.
+                        eprintln!("Genmubot backend did not start: {error}; {}", log.display());
+                        *state.lock().unwrap() = State::Failed(failed.clone());
                         if !wait_for_retry(&quitting, &requested_restart, &state) {
                             return;
                         }
@@ -491,7 +492,10 @@ impl Server {
                         "另一个 Genmubot 正在使用这份数据。请先退出它，再点重试。",
                         &[],
                     ),
-                    _ => failed.clone(),
+                    _ => {
+                        eprintln!("Genmubot backend did not start; see {}", log.display());
+                        failed.clone()
+                    }
                 };
                 *state.lock().unwrap() = State::Failed(message);
                 if !wait_for_retry(&quitting, &requested_restart, &state) {
@@ -1097,7 +1101,8 @@ mod tests {
             }
         };
         for _ in 0..FAILURES {
-            wait(|state| matches!(state, State::Failed(_)));
+            // The window shows this as it is: no path, no system error.
+            wait(|state| *state == State::Failed("fixture".into()));
             server.restart();
             assert_eq!(server.state(), State::Starting);
         }

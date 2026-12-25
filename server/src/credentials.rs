@@ -169,7 +169,7 @@ impl Store {
         let saved = self
             .get("1password")
             .filter(|e| !e.fields.is_empty())
-            .ok_or("Connect 1Password before using op:// references")?;
+            .ok_or("先连接 1Password，再使用 op:// 引用。")?;
         let token = saved.fields.get("service_account_token");
         let bytes = op(
             a,
@@ -534,7 +534,22 @@ async fn fetch_op(tools: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// No shell, stdin or inherited credentials. Without a service account the desktop app asks on the Mac.
+/// Why `op` ended without an answer. A saved token asks nobody, so only a sign-in through the
+/// desktop app is told to approve, and that app is on the computer this server runs on.
+fn op_failed(keyed: bool, reading: bool) -> &'static str {
+    if reading && !keyed {
+        "没能从 1Password 读到这个 op:// 引用。检查引用，或在运行 Genmubot 的电脑上批准后再试。"
+    } else if reading {
+        "没能从 1Password 读到这个 op:// 引用，检查引用后再试。"
+    } else if keyed {
+        "1Password 没有接受这次连接，检查服务账号令牌和网络后再试。"
+    } else {
+        "1Password 没有批准。确认 1Password 设置的开发者页面打开了「与 1Password CLI 集成」，再点连接并在运行 Genmubot 的电脑上批准。"
+    }
+}
+
+/// No shell, stdin or inherited credentials. Without a service account the desktop app asks on
+/// this computer.
 pub async fn op(a: &crate::App, token: Option<&str>, args: &[&str]) -> Result<Vec<u8>, String> {
     let executable = find_op(a).ok_or("这台服务器上没有装 1Password CLI（op）")?;
     let mut command = a
@@ -577,17 +592,18 @@ pub async fn op(a: &crate::App, token: Option<&str>, args: &[&str]) -> Result<Ve
             }
         }
     }
-    // Long enough for someone at the Mac to answer the desktop prompt.
+    // Long enough for someone at the computer to answer the desktop prompt.
     let seconds = if token.is_some() { 20 } else { 45 };
     let output = tokio::time::timeout(Duration::from_secs(seconds), command.output())
         .await
-        .map_err(|_| "1Password 没有回应。请在 Mac 上批准后再试。")?
-        .map_err(|_| "Cannot run 1Password CLI")?;
+        .map_err(|_| match token {
+            Some(_) => "1Password 没有回应，稍后再试。",
+            None => "1Password 没有回应。请在运行 Genmubot 的电脑上批准后再试。",
+        })?
+        .map_err(|_| "1Password CLI 没能启动。")?;
     if !output.status.success() {
-        return Err(
-            "1Password 没有批准。确认 1Password 设置的开发者页面打开了「与 1Password CLI 集成」，再点连接并在 Mac 上批准。"
-                .into(),
-        );
+        let reading = args.first() == Some(&"read");
+        return Err(op_failed(token.is_some(), reading).into());
     }
     Ok(output.stdout)
 }
@@ -624,6 +640,13 @@ mod tests {
         assert!(unzip(&zip, "op").is_none());
         assert!(unzip(&zip[..zip.len() - 1], "op").is_none());
         assert!(unzip(b"", "op").is_none());
+    }
+    #[test]
+    fn only_a_desktop_sign_in_is_told_to_approve() {
+        for reading in [false, true] {
+            assert!(op_failed(false, reading).contains("批准"));
+            assert!(!op_failed(true, reading).contains("批准"));
+        }
     }
     #[test]
     fn op_redirects_stay_on_1password_https_hosts() {

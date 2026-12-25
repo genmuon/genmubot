@@ -125,7 +125,10 @@ pub async fn native_bridge(
         "antigravity" => crate::readiness::windows_antigravity(),
         _ => return Err("Unknown native CLI bridge".into()),
     }
-    .ok_or("Cannot find the CLI. Install it in Settings.")?;
+    .ok_or_else(|| {
+        let binary = super::cli_spec(provider).map_or(provider, |spec| spec.binary);
+        super::launch_error(binary, &io::Error::from(io::ErrorKind::NotFound))
+    })?;
     let mut command = Command::new(&executable);
     if provider == "cursor"
         && crate::readiness::windows_managed_cursor_root()

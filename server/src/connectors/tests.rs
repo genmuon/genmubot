@@ -597,7 +597,7 @@ async fn verify_needs_a_real_answer_and_disconnecting_clears_it() {
     .await;
     let failed = hub.verify(&a, "github").await.unwrap();
     assert_eq!(failed["status"], "configured_unverified");
-    assert!(failed["error"].as_str().unwrap().contains("401"));
+    assert_eq!(failed["error"], "连接授权已过期，请重新连接这个应用。");
     assert!(!failed.to_string().contains("secret-value"));
     let passed = hub.verify(&a, "github").await.unwrap();
     assert_eq!(passed["status"], "connected");
@@ -1449,7 +1449,10 @@ async fn a_pasted_token_goes_out_the_way_each_vendor_wants() {
         .contains("authorization: Bot secret-value"));
     let slack = hub.verify(&a, "slack").await.unwrap();
     assert_eq!(slack["status"], "configured_unverified");
-    assert!(slack["error"].as_str().unwrap().contains("invalid_auth"));
+    assert_eq!(
+        slack["error"],
+        "Slack 没有接受这个密钥，检查密钥和它的权限后重新填写。"
+    );
     assert!(hub
         .connect_desktop(&a, "slack", "http://127.0.0.1:4317", SCOPE, true)
         .await
@@ -2096,7 +2099,7 @@ async fn only_a_client_the_owner_typed_in_may_be_a_1password_reference() {
     }
     // The owner registers this one, so its id is looked up, here with nothing to ask.
     let error = hub.token(&a, builtin("x_ads").unwrap()).await.unwrap_err();
-    assert!(error.contains("Connect 1Password"), "{error}");
+    assert!(error.contains("先连接 1Password"), "{error}");
 }
 #[tokio::test]
 async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
@@ -3694,7 +3697,10 @@ async fn an_added_server_runs_on_a_pasted_key_which_never_comes_back() {
         .await
         .unwrap();
     assert_eq!(wrong["status"], "configured_unverified");
-    assert!(wrong["error"].as_str().unwrap().contains("401"));
+    assert_eq!(
+        wrong["error"],
+        "地图 2 没有接受这个密钥，检查密钥和它的权限后重新填写。"
+    );
     for id in hub.store.ids(ADDED) {
         hub.disconnect(&id).unwrap();
     }
@@ -3772,7 +3778,7 @@ async fn an_added_server_that_wants_a_sign_in_waits_for_one_like_the_built_in_on
         .await
         .unwrap();
     assert_eq!(down["status"], "configured_unverified");
-    assert!(down["error"].as_str().unwrap().ends_with("HTTP 500"));
+    assert_eq!(down["error"], "上游服务暂时不可用，请稍后重试。");
     assert!(hub.for_bot(&a, None).is_empty());
     let mut seen = mock(&hub, listing(json!([{"name":"create_event"}]))).await;
     let back = hub.verify(&a, down["id"].as_str().unwrap()).await.unwrap();
@@ -4276,7 +4282,7 @@ async fn a_token_the_service_turns_away_is_traded_once_or_stops_showing_as_conne
     );
     let lost = hub.status(&a, "notion").unwrap();
     assert_eq!(lost["status"], "configured_unverified");
-    assert_eq!(lost["error"], "Notion answered HTTP 401");
+    assert_eq!(lost["error"], "连接授权已过期，请重新连接这个应用。");
     assert!(hub.for_bot(&a, None).is_empty());
     let again = hub.verify(&a, "notion").await.unwrap();
     assert_eq!(again["status"], "configured_unverified");
@@ -5231,4 +5237,53 @@ async fn a_notion_401_cannot_refresh_or_invalidate_a_replacement_workspace() {
     let saved = hub.store.get("notion").unwrap();
     assert_eq!(saved.fields["expires_at"], "0");
     assert!(saved.error.is_none());
+}
+
+#[test]
+fn a_failure_is_told_on_the_app_page_by_what_can_be_done_about_it() {
+    let gmail = builtin("gmail").unwrap();
+    let notion = builtin("notion").unwrap();
+    let slack = builtin("slack").unwrap();
+    for (c, keyed, error, told) in [
+        (notion, false, EXPIRED, "这次登录已过期，请再试一次。"),
+        (
+            gmail,
+            false,
+            "Could not reach the token endpoint",
+            "连不上 Gmail，检查网络后再试。",
+        ),
+        (
+            notion,
+            false,
+            "Notion did not publish where to sign in",
+            "没能打开 Notion 的登录页，检查网络和地址后再试。",
+        ),
+        (
+            notion,
+            false,
+            "Notion refused the request (invalid_client_metadata)",
+            "Notion 没有完成这次登录，请再试一次。",
+        ),
+        (
+            gmail,
+            false,
+            "the token endpoint refused the request (invalid_grant)",
+            "连接授权已过期，请重新连接这个应用。",
+        ),
+        (
+            gmail,
+            false,
+            "Gmail answered HTTP 403",
+            "Google 拒绝了访问，检查 Google Cloud 里是否启用了这个应用的接口。",
+        ),
+        (
+            slack,
+            true,
+            "Slack answered HTTP 404",
+            "Slack 暂时用不了，稍后再试。",
+        ),
+        (slack, true, "最多添加 50 个", "最多添加 50 个"),
+    ] {
+        assert_eq!(plain_error(c, keyed, error), told, "{error}");
+    }
 }

@@ -22,10 +22,7 @@ pub(super) fn evaluate(
         // SAFETY: WebKit owns both nullable callback objects through the end of this
         // invocation, so each pointer is either null or a live object for the borrow below.
         let result = if let Some(error) = unsafe { error.as_ref() } {
-            Err(t(
-                "无法调整邮件正文（WebKit 错误 {0}）。",
-                &[&error.code().to_string()],
-            ))
+            Err(format!("WebKit error {}", error.code()))
         } else {
             // SAFETY: as above, `value` is null or an object WebKit keeps alive for this call.
             Ok(unsafe { value.as_ref() }

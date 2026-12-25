@@ -980,6 +980,10 @@ fn compact_fallback_allowed_for_error(error: &str) -> bool {
     {
         return false;
     }
+    // The plain summary needs neither the folder nor the engine.
+    if error == runner::PROJECT_MISSING || error == runner::GROK_NEEDS_FULL {
+        return true;
+    }
     const NON_MODEL_MARKERS: &[&str] = &[
         "离线",
         "下架",
@@ -1644,7 +1648,7 @@ pub(crate) fn tool_outcome(value: &Value) -> &'static str {
     }
     outcome
 }
-pub(crate) const UNSAFE_FALLBACK: &str = "已停止自动切换：本轮有待确认的操作，或操作记录无法完整交接。请先检查执行记录和外部系统中的发送、创建或付款结果，再说明从哪一步继续；不要直接重试原请求。";
+pub(crate) const UNSAFE_FALLBACK: &str = "没有自动换模型：前面做过的操作没法完整确认。先看看该发送、创建或付款的有没有完成，再告诉 Bot 从哪里继续。";
 
 /// Keep every operation and its result intact before spending space on recent prose.
 /// Missing results or omitted output cannot safely authorize replaying the original request.
@@ -1785,7 +1789,7 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
         "另一个引擎做到一半额度用完了。"
     };
     Ok((!done.is_empty()).then(|| {
-        format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
+        format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；被拒绝的操作不要再做，也不要绕过；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
     }))
 }
 /// The scheduler and the workspace lock must agree on which conversations can run together.
@@ -2020,7 +2024,7 @@ pub(crate) struct ClaimedTurn {
     pub(crate) language: &'static str,
 }
 
-const UNREADABLE_TURN: &str = "数据库操作失败";
+const UNREADABLE_TURN: &str = "没能准备好这次运行，请重试。";
 
 /// Fails a turn that could not be prepared: one unreadable row must not stop every Bot, again at
 /// each start. Work pauses only when the failure itself cannot be saved.
@@ -2077,7 +2081,7 @@ pub(crate) fn claim_and_plan_turn(
         Ok(room) => room,
         Err(error) => {
             // Never run the generic prompt if its room context is unavailable.
-            refuse_turn(a, c, id, "Could not prepare room context", &error);
+            refuse_turn(a, c, id, UNREADABLE_TURN, &error);
             return None;
         }
     };
@@ -3061,6 +3065,17 @@ async fn run_turn_engine_loop(
     }
 }
 
+/// The server's own lines are Chinese and name the cause; anything else says what it stopped.
+fn lease_error(error: String) -> String {
+    if error
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    {
+        return error;
+    }
+    format!("Could not create the bot's tool connection: {error}")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_prepared_turn(
     a: &App,
@@ -3138,7 +3153,7 @@ async fn execute_prepared_turn(
         (_, false) => Err(runner::STOPPED.to_owned()),
         // An individual's edited rule does not push a new ceiling to this workbench.
         (_, true) if !actor_file_access(a, bot, id).is_ok_and(|live| live >= prepared.access) => {
-            Err("排队期间成员的文件权限已变化，请重新发送消息。".to_owned())
+            Err("等待期间文件权限变了，请重新发送。".to_owned())
         }
         #[cfg(unix)]
         (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone())
@@ -3156,11 +3171,7 @@ async fn execute_prepared_turn(
             if let Some(run) = sandbox {
                 end_sandbox(a, Some(id), run).await;
             }
-            return (
-                Err(format!("Could not create the bot's tool connection: {e}")),
-                slot,
-                false,
-            );
+            return (Err(lease_error(e)), slot, false);
         }
     };
     if let Some(lease) = &lease {
@@ -3443,7 +3454,9 @@ pub(crate) fn classify_blocked_error(message: &str) -> &'static str {
         None => {}
     }
     let lower = message.to_ascii_lowercase();
-    if message.contains(runner::KEY_REFUSED)
+    // An older work computer may still send the previous wording, which opens the same way.
+    if message.contains("模型供应商拒绝了这次请求")
+        || message.contains(runner::NOT_SIGNED_IN)
         || lower.contains("authentication")
         || lower.contains("unauthorized")
         || has_http_status_indicator(&lower, "401")
@@ -4099,6 +4112,23 @@ mod tests {
         assert!(updates
             .iter()
             .any(|(op, v)| op == "user_set_once" && v["first_provider_kind"] == "cli"));
+    }
+
+    #[test]
+    fn a_reworded_failure_still_decides_compaction_and_names_only_its_own_cause() {
+        for error in [
+            runner::PROJECT_MISSING,
+            runner::GROK_NEEDS_FULL,
+            runner::NOT_SIGNED_IN,
+            runner::KEY_REFUSED,
+        ] {
+            assert!(compact_fallback_allowed_for_error(error), "{error}");
+            assert_eq!(failover_reason(error), None, "{error}");
+        }
+        let ours = "等待期间文件权限变了，请重新发送。";
+        assert!(!compact_fallback_allowed_for_error(ours));
+        assert_eq!(lease_error(ours.into()), ours);
+        assert!(lease_error("os error 24".into()).starts_with("Could not create"));
     }
 
     #[test]

@@ -750,7 +750,7 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
         Op::Upload {
             folder, name, file, ..
         } => {
-            let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
+            let bytes = std::fs::read(file).map_err(|_| crate::attachments::file_error())?;
             upload(folder, name, bytes)
         }
         Op::Paste { folder, name, bytes, .. } => upload(folder, name, bytes.clone()),
@@ -790,7 +790,7 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
             .post(&format!("/bots/{}/routines", query(bot)), body.clone())
             .map(Reply::Json),
         Op::Import { folder, name, file } => {
-            let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
+            let bytes = std::fs::read(file).map_err(|_| crate::attachments::file_error())?;
             let words = String::from_utf8(bytes).map_err(|_| tr("只能导入 UTF-8 编码的 CSV"))?;
             let made = genmubot_client_core::collab::table::to_text(
                 &genmubot_client_core::collab::table::from_csv(&words)?,

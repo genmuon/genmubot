@@ -73,7 +73,7 @@ pub(super) fn boundary(
         "antigravity" => {
             Err("Antigravity 的只读和工作区模式要用 macOS 的沙盒，在这台电脑上请选完全权限。")
         }
-        "cursor" => Err("Grok Build 的受限模式无法验证本机保险箱隔离，已停止启动。"),
+        "cursor" => Err(super::GROK_NEEDS_FULL),
         // Built-in native Gemini runtime: enforce Seatbelt/Bubblewrap on restricted local turns
         // without requiring an external CLI version check, and fail closed when unavailable.
         "gemini" if cfg!(target_os = "macos") && Path::new(SANDBOX_EXEC).is_file() => {
@@ -284,14 +284,18 @@ where
             binary,
             &std::io::Error::from(std::io::ErrorKind::NotFound),
         )),
-        Err(NativeCheckError::TooOld | NativeCheckError::TimedOut | NativeCheckError::Other) => {
+        Err(error) => {
             if allow_os_fallback {
                 if let Some(fallback) = os_fallback {
                     return Ok(Some(fallback));
                 }
             }
-            let (_, message) = native_requirement(binary);
-            Err(message.to_owned())
+            if error == NativeCheckError::TooOld {
+                let (_, message) = native_requirement(binary);
+                return Err(message.to_owned());
+            }
+            let name = super::cli_spec_by_binary(binary).map_or(binary, |spec| spec.name);
+            Err(format!("没能检查 {name} 的版本，所以没有启动。"))
         }
     }
 }
@@ -1170,6 +1174,20 @@ mod tests {
             .await
             .unwrap_err();
             assert!(err.contains("保险箱"), "{provider}: {err}");
+            // A check that gave no answer says nothing about the version.
+            let err = resolve_boundary_with(
+                true,
+                provider,
+                binary,
+                access,
+                keyed,
+                true,
+                None,
+                || async { Err(NativeCheckError::TimedOut) },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.starts_with("没能检查 "), "{provider}: {err}");
 
             // When OS fallback is disallowed (ScopedDesktopProfile::Machine/Api, team, review),
             // older claude AND codex stay strictly fail-closed even if Seatbelt/bwrap exists.

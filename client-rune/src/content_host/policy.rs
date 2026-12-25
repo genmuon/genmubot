@@ -205,6 +205,12 @@ pub struct Document {
     pub body: Vec<u8>,
 }
 
+/// The reader is told only that it cannot be opened; which check refused it goes to the log.
+fn refused(why: &str) -> String {
+    eprintln!("Content refused: {why}");
+    "内容打不开".into()
+}
+
 fn directives(policy: &str) -> Result<std::collections::BTreeMap<&str, Vec<&str>>, String> {
     let mut directives = std::collections::BTreeMap::new();
     for rule in policy.split(';') {
@@ -212,7 +218,7 @@ fn directives(policy: &str) -> Result<std::collections::BTreeMap<&str, Vec<&str>
         if let Some(name) = parts.next()
             && directives.insert(name, parts.collect()).is_some()
         {
-            return Err("内容安全策略重复。".into());
+            return Err(refused("duplicate content policy"));
         }
     }
     Ok(directives)
@@ -226,7 +232,7 @@ fn validate_headers<'a>(
     failed: &str,
 ) -> Result<PolicyMap<'a>, String> {
     if page.body.len() > limit {
-        return Err(failed.to_string());
+        return Err("内容太大".into());
     }
     let header = |name: &str| {
         let mut found = page
@@ -244,9 +250,9 @@ fn validate_headers<'a>(
         || header("referrer-policy") != Some("no-referrer")
         || header("cache-control") != Some("no-store")
     {
-        return Err(failed.to_string());
+        return Err(refused(failed));
     }
-    directives(header("content-security-policy").ok_or_else(|| failed.to_string())?)
+    directives(header("content-security-policy").ok_or_else(|| refused(failed))?)
 }
 
 fn is_safe_script_source(source: &str) -> bool {
@@ -271,22 +277,22 @@ fn is_safe_script_source(source: &str) -> bool {
 
 impl Document {
     pub fn from_backend(spec: &ContentSpec, page: SandboxedPage) -> Result<Self, String> {
-        let failed = "后台返回了不安全的内容视图。";
+        let failed = "mail document without its policy";
         if matches!(
             spec,
             ContentSpec::LocalDocument { .. } | ContentSpec::CodePreview { .. }
         ) {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         let policy = validate_headers(&page, DOCUMENT_LIMIT, failed)?;
-        let sandbox = policy.get("sandbox").ok_or_else(|| failed.to_string())?;
+        let sandbox = policy.get("sandbox").ok_or_else(|| refused(failed))?;
         let none = |name| {
             policy
                 .get(name)
                 .is_some_and(|values| values.as_slice() == ["'none'"])
         };
         if !none("frame-src") {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         match spec {
             ContentSpec::Mail { .. } => {
@@ -302,7 +308,7 @@ impl Document {
                     || !none("script-src")
                     || !none("object-src")
                 {
-                    return Err(failed.to_string());
+                    return Err(refused(failed));
                 }
             }
             ContentSpec::LocalDocument { .. } | ContentSpec::CodePreview { .. } => unreachable!(),
@@ -320,9 +326,9 @@ impl Document {
     ) -> Result<Self, String> {
         // A 25 MiB attachment becomes roughly 34 MiB of base64 plus the bundled renderer.
         let policy = validate_headers(&page, LOCAL_DOCUMENT_LIMIT, failed)?;
-        let sandbox = policy.get("sandbox").ok_or_else(|| failed.to_string())?;
+        let sandbox = policy.get("sandbox").ok_or_else(|| refused(failed))?;
         if sandbox.iter().any(|flag| *flag != "allow-scripts") {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         for name in [
             "default-src",
@@ -335,7 +341,7 @@ impl Document {
                 .get(name)
                 .is_none_or(|values| values.as_slice() != ["'none'"])
             {
-                return Err(failed.to_string());
+                return Err(refused(failed));
             }
         }
         let frame_ok = if allow_local_frame {
@@ -352,14 +358,14 @@ impl Document {
                 .is_some_and(|values| values.as_slice() == ["'none'"])
         };
         if !frame_ok {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         if let Some(scripts) = policy.get("script-src") {
             if scripts.is_empty() || scripts.iter().any(|source| !is_safe_script_source(source)) {
-                return Err(failed.to_string());
+                return Err(refused(failed));
             }
         } else if !sandbox.is_empty() {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         for name in ["img-src", "media-src", "font-src"] {
             if policy.get(name).is_some_and(|values| {
@@ -367,7 +373,7 @@ impl Document {
                     .iter()
                     .any(|source| !["'none'", "data:", "blob:"].contains(source))
             }) {
-                return Err(failed.to_string());
+                return Err(refused(failed));
             }
         }
         if policy.get("worker-src").is_some_and(|values| {
@@ -375,7 +381,7 @@ impl Document {
                 .iter()
                 .any(|source| !["'none'", "blob:"].contains(source))
         }) {
-            return Err(failed.to_string());
+            return Err(refused(failed));
         }
         Ok(Self {
             headers: page.headers,
@@ -387,13 +393,13 @@ impl Document {
     /// not sanitize arbitrary attachment HTML: `documents.rs` must construct the DOM
     /// from parsed runs/blocks and keep all attachment strings out of executable code.
     pub fn from_local(page: SandboxedPage) -> Result<Self, String> {
-        Self::validate_local_envelope(page, false, "本地文件预览缺少隔离策略。")
+        Self::validate_local_envelope(page, false, "local file preview without its policy")
     }
 
     /// Accepts only the bundled offline code-preview envelope: zero network, zero
     /// `allow-same-origin`, zero `unsafe-eval`, and strictly local `frame-src` for HTML `srcdoc`.
     pub fn from_code_preview(page: SandboxedPage) -> Result<Self, String> {
-        Self::validate_local_envelope(page, true, "代码预览缺少隔离策略。")
+        Self::validate_local_envelope(page, true, "code preview without its policy")
     }
 }
 

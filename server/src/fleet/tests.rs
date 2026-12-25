@@ -185,22 +185,15 @@ fn a_bot_stops_at_its_daily_cap() {
         [],
     )
     .unwrap();
-    let personal_300 = over_cap(&c, "a", false).unwrap();
-    let team_300 = over_cap(&c, "a", true).unwrap();
-    assert!(
-        personal_300.contains("（300 Token）") && personal_300.contains("Bot 设置"),
-        "{personal_300}"
+    // The client finds the settings button by these exact lines.
+    assert_eq!(
+        over_cap(&c, "a", false).unwrap(),
+        "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限"
     );
-    assert!(
-        team_300.contains("（300 Token）") && team_300.contains("公司 → 用量"),
-        "{team_300}"
+    assert_eq!(
+        over_cap(&c, "a", true).unwrap(),
+        "今天的用量到上限了，明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限"
     );
-    assert!(!personal_300.contains("0 万"), "{personal_300}");
-    assert_eq!(format_token_cap(300), "300");
-    assert_eq!(format_token_cap(9_999), "9999");
-    assert_eq!(format_token_cap(10_000), "1 万");
-    assert_eq!(format_token_cap(15_000), "1.5 万");
-    assert_eq!(format_token_cap(20_000), "2 万");
     // others_names returns pure SQL (id, name) pairs without reading AGENTS.md.
     let names = others_names(&c, "a").unwrap();
     assert_eq!(names, vec![json!({"id": "b", "name": "Bob"})]);

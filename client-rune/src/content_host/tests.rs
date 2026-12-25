@@ -108,6 +108,10 @@ fn backend_policy_rejects_weaker_sandbox_missing_headers_and_duplicate_directive
         "sandbox allow-same-origin".into(),
     ));
     assert!(Document::from_backend(&mail(), duplicate).is_err());
+    let mut large = page(MAIL_CSP);
+    large.body = vec![0; super::policy::DOCUMENT_LIMIT + 1];
+    let refused = Document::from_backend(&mail(), large).err();
+    assert_eq!(refused.as_deref(), Some("内容太大"));
 }
 
 #[test]

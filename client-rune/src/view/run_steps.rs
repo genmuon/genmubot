@@ -3,7 +3,7 @@
 //! short line each (presentation::web_rules::run_steps). They open under the run's time and
 //! step count (conversation::task_summary_indexed). Only the latest step is previewed while live.
 use super::*;
-use genmubot_client_core::i18n::t;
+use genmubot_client_core::i18n::{t, t_server};
 
 fn friendly_basename(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
@@ -160,6 +160,23 @@ fn friendly_error_reason(raw: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
+    // Refusals the server words for the Bot, which must carry on from them.
+    for (opening, reason) in [
+        (
+            "这个 Bot 是只读权限",
+            "当前文件权限不允许这一步，所以没有做。",
+        ),
+        ("用户没有允许这一步", "这一步没有获准，所以没有做。"),
+        ("权限卡片等了", "没人回答，已过期"),
+    ] {
+        if cleaned.starts_with(opening) {
+            return Some(tr(reason));
+        }
+    }
+    let known = t_server(cleaned);
+    if known != cleaned {
+        return Some(known);
+    }
     let mut chars = cleaned.chars();
     let head: String = chars.by_ref().take(72).collect();
     Some(if chars.next().is_some() {
@@ -275,7 +292,7 @@ fn why_for(step: &Value, developer: bool) -> Option<String> {
             _ => "失败",
         })
     } else if developer {
-        error.to_owned()
+        t_server(error)
     } else {
         match friendly_error_reason(error) {
             Some(reason) => format!("{}：{reason}", tr("这一步执行未成功")),
@@ -312,14 +329,17 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
         .then(|| why_for(step, !matches!(view, StepView::Plain)))
         .flatten();
     if let Some(error) = &error {
-        words = words.child(
-            text(error.clone())
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.danger.fg)
-                .max_lines(2)
-                .min_w(0.0)
-                .wrap_anywhere(),
-        );
+        let reason = text(error.clone())
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.danger.fg)
+            .min_w(0.0)
+            .wrap_anywhere();
+        // Only a row that opens to the whole text may cut it.
+        words = words.child(if matches!(view, StepView::Developer(Some(_))) {
+            reason.max_lines(2)
+        } else {
+            reason
+        });
     }
     let label = match &error {
         Some(error) => format!("{line}, {}, {error}", tr("失败")),
@@ -1095,4 +1115,9 @@ fn normal_mode_surfaces_specific_command_search_and_single_line_error_targets() 
             .any(|t| t.contains("这一步执行未成功：permission denied on /etc/hosts"))
     );
     assert!(!texts.iter().any(|t| t.contains("at frame 1")));
+    // What a refusal tells the Bot to do next is not for the reader.
+    assert_eq!(
+        friendly_error_reason("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
+        Some(tr("这一步没有获准，所以没有做。"))
+    );
 }

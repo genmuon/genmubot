@@ -64,7 +64,8 @@ fn xoauth2(encoded: &str) -> String {
         .replace('\x01', "|")
 }
 /// An SMTP server that takes any login and keeps what it was sent. A token sign-in is kept
-/// too, and the token `no-smtp` is refused the way Microsoft refuses a mailbox with SMTP off.
+/// too, and the token `no-smtp` is refused the way Microsoft refuses a mailbox with SMTP off,
+/// `wrong` the way it refuses a bad sign-in and `asked` with a question first.
 pub async fn smtp_server(sent: Arc<Mutex<String>>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -98,6 +99,10 @@ pub async fn smtp_server(sent: Arc<Mutex<String>>) -> u16 {
                             .push_str(&format!("XOAUTH2 {said}\r\n"));
                         if said.contains("Bearer no-smtp|") {
                             "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Mailbox.\r\n"
+                        } else if said.contains("Bearer wrong|") {
+                            "535 5.7.139 Authentication unsuccessful, the user credentials were incorrect.\r\n"
+                        } else if said.contains("Bearer asked|") {
+                            "334 eyJzdGF0dXMiOiI0MDAifQ==\r\n"
                         } else {
                             "235 ok\r\n"
                         }

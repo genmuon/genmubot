@@ -30,7 +30,7 @@ fn too_large() -> String {
     t("文件太大，单个不能超过 25 MB。", &[])
 }
 
-fn file_error() -> String {
+pub(crate) fn file_error() -> String {
     "无法读取所选文件，请重新选择一个普通文件。".into()
 }
 
@@ -59,10 +59,17 @@ fn valid_filename(name: &str) -> bool {
 }
 
 fn filename(path: &Path) -> Result<&str, String> {
-    path.file_name()
+    let name = path
+        .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| valid_filename(name))
-        .ok_or_else(|| "文件名必须是 1–255 字节，且不能包含路径或控制字符。".into())
+        .unwrap_or_default();
+    if name.len() > 255 {
+        return Err("文件名太长，改短一点再添加。".into());
+    }
+    if !valid_filename(name) {
+        return Err("这个文件名不能用，改个名字再添加。".into());
+    }
+    Ok(name)
 }
 
 fn thread_query(thread: Option<&str>) -> String {
@@ -515,6 +522,8 @@ mod tests {
         let path = dir.path().join(name);
         fs::write(&path, b"file").unwrap();
         assert_eq!(filename(&path).unwrap(), name);
+        let long = filename(Path::new(&"长".repeat(90))).unwrap_err();
+        assert_eq!(long, "文件名太长，改短一点再添加。");
         assert_eq!(read_file(&path).unwrap(), b"file");
         let path = upload_path(
             "bot",

@@ -2525,7 +2525,7 @@ pub fn in_catalogue(
     {
         Ok(())
     } else {
-        Err("模型已不在当前目录中，请重新选择".into())
+        Err("模型已不可用，请重新选择。".into())
     }
 }
 #[derive(Default, Deserialize, serde::Serialize)]

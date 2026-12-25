@@ -818,7 +818,7 @@ pub(super) async fn mv(s: &mut Imap, id: &str, to: &str) -> Result<(), String> {
         return s.uid_mv(id, to).await.map_err(failed);
     }
     if !caps.has(&Capability::Imap4rev1) || !offers(&caps, "UIDPLUS") {
-        return Err("邮件服务器不支持安全移动邮件".into());
+        return Err("这个邮箱不支持移动邮件".into());
     }
     s.uid_copy(id, to).await.map_err(failed)?;
     s.run_command_and_check_ok(format!("UID STORE {id} +FLAGS.SILENT (\\Deleted)"))

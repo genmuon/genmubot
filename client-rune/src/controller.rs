@@ -911,7 +911,7 @@ impl MutationJob {
                     move |ctx| {
                         let api = ctx.api()?;
                         if scope.session != session {
-                            return Err("后台已经重启，请检查当前状态后再试。".into());
+                            return Err("后台已经重启，请检查当前状态后手动重试。".into());
                         }
                         api.patch(
                             &worker::queued_path(&scope.conversation, &task),
@@ -3285,7 +3285,11 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             Action::SetAutostart(enabled) => {
                 match crate::desktop::set_autostart(enabled) {
                     Ok(actual) => state.autostart = actual,
-                    Err(error) => state.error = Some(error),
+                    Err(error) => {
+                        eprintln!("Open at login not changed: {error}");
+                        state.error =
+                            Some(genmubot_client_core::i18n::t("没能更改开机启动。", &[]));
+                    }
                 }
                 changed = true;
             }

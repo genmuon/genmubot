@@ -1451,11 +1451,14 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                     .color(k.c.warning.fg)
                     .a11y_hidden(),
             )
-            .child(card::wrap_text(
-                tr("更新失败，显示缓存数据"),
-                font(k, 12.0, 400.0),
-                k.c.warning.fg,
-            ))
+            .child(
+                card::wrap_text(
+                    tr("更新失败，显示缓存数据"),
+                    font(k, 12.0, 400.0),
+                    k.c.warning.fg,
+                )
+                .flex_basis(140.0),
+            )
             .child(retry_button(s, k, "connector-stale-retry", kind))
             .children(reconnect_button(s, k, error, kind)),
     )
@@ -1744,7 +1747,8 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .flatten()
             });
         let raw_msg = |key, msg: String, color, retry: Option<El>| {
-            let h = rune::text::measure(&msg, &[], face, Some(inner)).1
+            let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+            let h = rune::text::measure_with(&msg, &[], face, Some(inner), wrap).1
                 + if retry.is_some() { 44.0 } else { 12.0 };
             let box_el = card::v(6.0)
                 .key(key)

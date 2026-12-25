@@ -744,7 +744,7 @@ fn compiled_templates_match_prefix_wildcard_lazy_and_edge_cases() {
         "ignored": "已用 3，剩 7",
         "nested": [{"error": "精确匹配", "text": "精确匹配"}]
     });
-    translate_value_with(&mut payload, &words, &["message", "title", "error"]);
+    translate_value_with(&mut payload, &words, &["message", "title", "error"], false);
     assert_eq!(payload["message"], "Used 3, left 7");
     assert_eq!(payload["title"], "42 files uploaded");
     assert_eq!(payload["ignored"], "已用 3，剩 7");
@@ -826,6 +826,25 @@ fn overlay_registered_before_set_language_translates_ui_and_server_templates() {
     assert_eq!(payload["error"], "Enterprise quota used 8/10");
     assert_eq!(payload["message"], "5 enterprise members pending approval");
     assert_eq!(payload["ignored"], "企业认证失败");
+}
+
+#[test]
+fn a_chat_event_keeps_its_message_as_written() {
+    let _guard = GlobalI18nGuard::lock(true);
+    set_language("en");
+    let line = "执行节点不在线。";
+    let mut payload = serde_json::json!({
+        "message": line,
+        "entries": [{"event": {"kind": "failed", "data": {
+            "message": line, "error": {"message": line}, "label": line
+        }}}]
+    });
+    translate_server_value(&mut payload, &["message", "label"]);
+    let data = &payload["entries"][0]["event"]["data"];
+    assert_eq!(data["message"], line);
+    assert_eq!(data["error"]["message"], line);
+    assert_ne!(data["label"], line);
+    assert_ne!(payload["message"], line);
 }
 
 #[test]

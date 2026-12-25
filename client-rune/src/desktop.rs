@@ -1314,7 +1314,7 @@ pub fn observe(
                 Ok(notifications::native::Submission::Submitted) => None,
                 #[cfg(any(test, not(target_os = "windows")))]
                 Ok(notifications::native::Submission::Unavailable) => {
-                    Some("系统通知当前不可用，请检查应用安装和系统通知设置。".into())
+                    Some("这台电脑现在发不了系统通知。".into())
                 }
                 Err(error) => Some(error),
             };

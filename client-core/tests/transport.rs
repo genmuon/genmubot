@@ -153,11 +153,11 @@ fn a_refused_file_read_says_the_server_s_reason() {
     let listener = listener();
     let port = listener.local_addr().unwrap().port();
     let owner = Owner::new(port);
-    let body = r#"{"error":"文件太大，打不开"}"#;
+    let body = r#"{"error":"没有译文的一句原因"}"#;
     let _request = serve_once(listener, response("400 Bad Request", "", body));
     assert_eq!(
         owner.api(port).bytes("/space/file").unwrap_err(),
-        "文件太大，打不开"
+        "没有译文的一句原因"
     );
 }
 
@@ -195,7 +195,7 @@ fn http_errors_skip_blank_fields_and_keep_a_status_when_both_are_blank() {
             assert_eq!(error, expected);
         } else {
             assert!(!error.trim().is_empty());
-            assert!(error.ends_with("(400)"), "status is missing: {error}");
+            assert!(!error.contains("400"), "a bare status is shown: {error}");
         }
         assert!(captured
             .recv_timeout(Duration::from_secs(3))
@@ -369,6 +369,33 @@ fn a_dropped_mutation_response_is_not_replayed() {
     let (captured, no_repeat) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(captured.starts_with("POST /api/bots HTTP/1.1"));
     assert!(no_repeat);
+}
+
+#[test]
+fn a_change_whose_answer_a_gateway_lost_may_have_been_made() {
+    let told = |status: &str, change: bool| {
+        let listener = listener();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Owner::new(port);
+        let captured = serve_once(listener, response(status, "", "<html>relay</html>"));
+        let mut api = owner.api(port);
+        api.csrf = "fixture-token".into();
+        let error = if change {
+            api.post("/bots", json!({"name": "fixture"})).unwrap_err()
+        } else {
+            api.get("/bots").unwrap_err()
+        };
+        captured.recv_timeout(Duration::from_secs(3)).unwrap();
+        error
+    };
+    assert_ne!(
+        told("504 Gateway Timeout", true),
+        told("400 Bad Request", true)
+    );
+    assert_eq!(
+        told("504 Gateway Timeout", false),
+        told("400 Bad Request", true)
+    );
 }
 
 #[test]

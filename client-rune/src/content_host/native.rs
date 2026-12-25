@@ -444,7 +444,7 @@ impl ContentHost {
                             let inbox = fail_inbox.clone();
                             let overflow = fail_overflow.clone();
                             std::thread::spawn(move || {
-                                let t = genmubot_client_core::i18n::t;
+                                use genmubot_client_core::i18n::{t, t_server};
                                 let account = || {
                                     mail_account(&api, policy.spec()).then_some(()).ok_or_else(
                                         || t("这个邮箱已退出登录或换了账号，请重新打开邮件。", &[]),
@@ -473,7 +473,8 @@ impl ContentHost {
                                         if mail && live_now {
                                             // Say why, so a letter that won't open can be told
                                             // apart from a dropped connection or signed-out box.
-                                            let message = t("邮件正文没有读出来：{0}", &[&reason]);
+                                            let message =
+                                                t("邮件正文没有读出来：{0}", &[&t_server(&reason)]);
                                             enqueue(
                                                 &inbox,
                                                 &overflow,
@@ -603,16 +604,9 @@ impl ContentHost {
         {
             #[cfg(target_os = "macos")]
             {
-                let live = self.live.clone();
-                let api = self.api.clone();
-                let inbox = self.inbox.clone();
-                let overflow = self.overflow.clone();
-                macos::evaluate(view, MAIL_FIT, move |result| {
-                    if let Err(error) = result
-                        && live.load(Ordering::Acquire)
-                        && api.is_current()
-                    {
-                        enqueue(&inbox, &overflow, ContentEvent::Error(error));
+                macos::evaluate(view, MAIL_FIT, |result| {
+                    if let Err(error) = result {
+                        eprintln!("Mail body not fitted: {error}");
                     }
                 })?;
             }
@@ -749,9 +743,7 @@ impl ContentHost {
             });
         }
         if self.overflow.swap(false, Ordering::AcqRel) {
-            events.push(ContentEvent::Error(
-                "页面请求过于频繁，部分请求已忽略。".into(),
-            ));
+            eprintln!("Content view: too many page requests, some were ignored");
         }
         events
     }
