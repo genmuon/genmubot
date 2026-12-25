@@ -57,6 +57,7 @@ pub fn open(s: &mut State, bot: &str) {
     }
     s.bot_menu.bot = Some(bot.into());
     s.bot_menu.moving = false;
+    s.bot_menu.group_name = TextEdit::new("");
     s.bot_menu.confirm_delete_group = None;
     set_deleting(s, false);
     s.menu_at = None;

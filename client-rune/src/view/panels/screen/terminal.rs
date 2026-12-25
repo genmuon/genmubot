@@ -568,18 +568,20 @@ pub(super) fn page(s: &State, k: &Kit, docked: bool) -> El {
     }
     if term.ended {
         page = page.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(crate::view::muted_selectable(tr("终端已结束"), k).grow(1.0))
-                .child(small_action(
-                    k,
-                    "terminal-restart",
-                    "重新打开",
-                    !s.ready,
-                    restart,
-                )),
+            crate::theme::card(k).px(10.0).py(6.0).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(crate::view::muted_selectable(tr("终端已结束"), k).grow(1.0))
+                    .child(small_action(
+                        k,
+                        "terminal-restart",
+                        "重新打开",
+                        !s.ready,
+                        restart,
+                    )),
+            ),
         );
     }
     page = page.child(keyboard.min_h(0.0).grow(1.0));

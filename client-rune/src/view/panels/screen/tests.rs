@@ -2704,3 +2704,203 @@ fn mobile_zoom_keys_are_named_for_screen_readers() {
         assert_eq!(el.label.as_deref(), Some(tr(name).as_str()), "{key}");
     }
 }
+
+#[test]
+fn virtual_browser_url_preedit_counts_as_active_preedit() {
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        ..State::default()
+    };
+    s.screen.browser.held = true;
+    s.screen.browser.url = "https://example.com".into();
+    s.screen.browser.url_draft = rune::TextEdit::new("https://example.com");
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| browser::view(s, &crate::theme::kit(false), false),
+        (640.0, 480.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.screen.has_active_preedit());
+    let (x, y) = rt.find("virtual-browser-url").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.ime(rune::Ime::Preedit("拼写中".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.screen.has_active_preedit());
+}
+
+#[test]
+fn clipboard_send_requires_takeover_and_in_flight_guard() {
+    let mut s = human();
+    s.screen.computers.as_mut().unwrap()["computers"][0]["control"] = json!("bot");
+    crate::view::toggle_select(&mut s, controls::CLIPBOARD_MENU);
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            col()
+                .w_full()
+                .h_full()
+                .child(page(s, &k))
+                .children(overlays(s, &k, [980.0, 700.0]))
+        },
+        (980.0, 700.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let send_item = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("screen-clip-send"))
+        .expect("clipboard send item must render");
+    assert!(send_item.disabled);
+    rt.update(|s, _| {
+        send_clipboard_write(s, "blocked".into());
+    });
+    assert!(rt.state.actions.is_empty());
+
+    // When control is human and clipboard_in_flight is true, duplicate requests are ignored.
+    rt.update(|s, _| {
+        s.screen.computers.as_mut().unwrap()["computers"][0]["control"] = json!("human");
+        s.screen.clipboard_in_flight = true;
+        send_clipboard_write(s, "dup".into());
+        request_clipboard_read(s, false);
+    });
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn switching_to_terminal_or_virtual_clears_and_hides_desktop_menus() {
+    let mut s = human();
+    s.screen.chosen = Some("main".into());
+    s.screen.computers = Some(json!({
+        "computers": [
+            {"id": "main", "name": "Studio", "os": "macos", "installed": true, "online": true, "screen": true, "control": "human"},
+            {"id": "linux-1", "name": "Linux", "os": "linux", "online": true, "terminal": true}
+        ]
+    }));
+    crate::view::toggle_select(&mut s, controls::CLIPBOARD_MENU);
+    assert!(!overlays(&s, &crate::theme::kit(false), [980.0, 700.0]).is_empty());
+
+    choose(&mut s, "linux-1");
+    assert!(!s.edits.contains_key(crate::view::SELECT_OPEN));
+    // Even if a screen menu flag were re-opened on a terminal, desktop overlays stay hidden.
+    crate::view::toggle_select(&mut s, controls::CLIPBOARD_MENU);
+    assert!(overlays(&s, &crate::theme::kit(false), [980.0, 700.0]).is_empty());
+}
+
+#[test]
+fn lock_confirmation_gates_on_bot_control_and_fits_in_place() {
+    let mut s = human();
+    s.screen.computers.as_mut().unwrap()["computers"][0]["control"] = json!("bot");
+    crate::view::toggle_select(&mut s, controls::ACTIONS_MENU);
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            col()
+                .w_full()
+                .h_full()
+                .child(page(s, &k))
+                .children(overlays(s, &k, [400.0, 480.0]))
+        },
+        (400.0, 480.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let lock_item = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("screen-act-lock"))
+        .expect("lock menu item must render");
+    assert!(lock_item.disabled);
+
+    rt.update(|s, _| {
+        s.edits.remove(crate::view::SELECT_OPEN);
+        s.screen.computers.as_mut().unwrap()["computers"][0]["control"] = json!("human");
+        s.screen.confirm_lock = true;
+    });
+    rt.frame(0.0);
+    let confirm_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("screen-lock-confirm"))
+        .expect("in-place lock confirm must render");
+    assert!(
+        confirm_btn.rect[1] + confirm_btn.rect[3] <= 480.0,
+        "lock confirm button {:?} must not clip vertically",
+        confirm_btn.rect
+    );
+}
+
+#[test]
+fn mobile_typing_submit_keeps_focus_keymap_hides_same_os_and_display_resets_view() {
+    let mut s = human();
+    let mut edit = rune::TextEdit::new("hello");
+    edit.focused = true;
+    s.edits.insert(TEXT.into(), edit);
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| typing(s, &crate::theme::kit(false)),
+        (390.0, 200.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    let kept = rt
+        .state
+        .edits
+        .get(TEXT)
+        .expect("mobile typing entry must remain in edits after Enter");
+    assert!(kept.text.is_empty());
+    assert!(kept.focused);
+
+    // Same-OS session hides Mac<->Win keymap toggle; cross-OS session shows it.
+    let same_os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "windows"
+    };
+    let cross_os = if cfg!(target_os = "macos") {
+        "windows"
+    } else {
+        "macos"
+    };
+    for (os, expected) in [(same_os, false), (cross_os, true)] {
+        let mut s = human();
+        s.screen.computers.as_mut().unwrap()["computers"][0]["os"] = json!(os);
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| controls::toolbar(s, &crate::theme::kit(false), false),
+            (980.0, 120.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.find("screen-keymap-toggle").is_some(),
+            expected,
+            "os={os}"
+        );
+    }
+
+    // Switching displays resets zoom, pan, pan_mode, and stale frame.
+    let mut s = human();
+    s.screen.zoom = 2.0;
+    s.screen.pan = [-80.0, -40.0];
+    s.screen.pan_mode = true;
+    s.screen.frame = Some(("old".into(), Pixels::new(), 1.5));
+    s.screen.frame_width = 1920;
+    select_display(&mut s, "display-2".into());
+    assert_eq!(s.screen.zoom, 1.0);
+    assert_eq!(s.screen.pan, [0.0, 0.0]);
+    assert!(!s.screen.pan_mode);
+    assert!(s.screen.frame.is_none());
+    assert_eq!(s.screen.frame_width, 0);
+}

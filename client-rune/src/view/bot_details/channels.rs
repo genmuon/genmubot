@@ -77,6 +77,11 @@ impl ChannelState {
             Channel::Feishu => &mut self.feishu,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn form_token_focused(&self, channel: Channel) -> bool {
+        self.form(channel).token.focused
+    }
 }
 
 fn has_app_token(channel: Channel) -> bool {
@@ -168,6 +173,18 @@ fn connect(s: &mut State, bot: &str, channel: Channel) {
     } else {
         String::new()
     };
+    if token.is_empty() {
+        super::super::field::ask_for(s, &format!("{}-token", slug(channel)), move |s| {
+            &mut s.bot_details.channels.form_mut(channel).token
+        });
+        return;
+    }
+    if has_app_token(channel) && app_token.is_empty() {
+        super::super::field::ask_for(s, &format!("{}-app-token", slug(channel)), move |s| {
+            &mut s.bot_details.channels.form_mut(channel).app_token
+        });
+        return;
+    }
     let form = s.bot_details.channels.form_mut(channel);
     if !valid_channel_tokens(channel, &token, &app_token) {
         form.fail(tr(channel.invalid_token_message()), false);
@@ -283,23 +300,17 @@ fn linked_data<'a>(s: &'a State, id: &str, channel: Channel) -> Option<&'a Value
         .filter(|linked| linked.is_object())
 }
 
-fn is_active_channel(s: &State, id: &str, channel: Channel) -> bool {
-    let path = resource(id, channel).path();
-    let form = s.bot_details.channels.form(channel);
-    linked_data(s, id, channel).is_some()
-        || form.open
-        || form.creating.is_some()
-        || form.failure.is_some()
-        || s.bot_details.errors.contains_key(&path)
-}
-
 fn close_other_idle_forms(s: &mut State, id: &str, keep: Channel) {
     for &other in available_channels(s) {
         if other == keep || linked_data(s, id, other).is_some() {
             continue;
         }
         let form = s.bot_details.channels.form_mut(other);
-        if form.open && form.creating.is_none() {
+        if form.open
+            && form.creating.is_none()
+            && form.token.text.trim().is_empty()
+            && form.app_token.text.trim().is_empty()
+        {
             *form = Form::default();
             s.bot_details.errors.remove(&resource(id, other).path());
         }
@@ -343,7 +354,8 @@ fn status_line(words: String, tone: Option<super::super::badge::Tone>, k: &Kit) 
         return text(words)
             .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.0)))
             .color(k.c.text_muted)
-            .max_lines(1);
+            .max_lines(1)
+            .truncate();
     };
     let (dot, ink) = match tone {
         Tone::Plain => (k.c.text_muted.alpha(0.6), k.c.text_muted),
@@ -369,6 +381,7 @@ fn status_line(words: String, tone: Option<super::super::badge::Tone>, k: &Kit) 
                 .color(ink)
                 .max_lines(1)
                 .min_w(0.0)
+                .truncate()
                 .a11y_hidden(),
         )
 }
@@ -381,7 +394,7 @@ fn start(s: &State, k: &Kit, id: &str, channel: Channel) -> El {
         k,
         format!("{}-connect", slug(channel)),
         tr("连接"),
-        telegram && locked(s),
+        if telegram { locked(s) } else { !s.ready },
         move |s| {
             if telegram {
                 close_other_idle_forms(s, &target, channel);
@@ -401,9 +414,8 @@ fn start(s: &State, k: &Kit, id: &str, channel: Channel) -> El {
 pub(super) fn section(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("");
     let mut ordered = available_channels(s).to_vec();
-    // Active channels (connected / pairing / open-form / creating / error) appear first,
-    // preserving canonical channel order within each group.
-    ordered.sort_by_key(|&channel| !is_active_channel(s, id, channel));
+    // Connected channels appear first; do not live-reorder unlinked rows on click.
+    ordered.sort_by_key(|&channel| linked_data(s, id, channel).is_none());
     let mut list = crate::theme::card(k).min_w(0.0);
     for (index, channel) in ordered.into_iter().enumerate() {
         list = list.child(channel_item(s, k, id, channel, index > 0));
@@ -497,10 +509,10 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
             status_line(tr("配置中"), None, k)
         };
         let cancel_path = path.clone();
-        let cancel = button(
+        let cancel = super::super::panels::quiet_action(
             k,
-            format!("{slug}-cancel"),
-            tr("取消"),
+            &format!("{slug}-cancel"),
+            "取消",
             locked(s),
             move |s| {
                 if !locked(s) {
@@ -530,6 +542,7 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         .py(5.0)
         .gap(8.0)
         .center_y()
+        .flex_wrap()
         .child(channel_mark(channel, k))
         .child(
             row()
@@ -576,26 +589,27 @@ fn body(
         has_error = true;
     }
     if let Some(linked) = linked {
-        section = section.child(
-            crate::theme::Button::new(tr("断开"))
-                .danger_ghost()
-                .control_size(ControlSize::Small)
-                .disabled(locked(s))
-                .on_press(move |s| {
-                    if !locked(s) {
-                        s.bot_details.confirm = Some(Confirmation::DisconnectChannel(channel));
-                    }
-                })
-                .build(k)
-                .key(format!("{slug}-disconnect"))
-                .self_start(),
-        );
+        let disconnect = crate::theme::Button::new(tr("断开"))
+            .danger_ghost()
+            .control_size(ControlSize::Small)
+            .disabled(locked(s))
+            .on_press(move |s| {
+                if !locked(s) {
+                    start_confirm(s, Confirmation::DisconnectChannel(channel));
+                }
+            })
+            .build(k)
+            .key(format!("{slug}-disconnect"))
+            .self_start();
         if linked["error"].is_null() {
-            return pairing(s, k, id, channel, linked, section);
+            return pairing(s, k, id, channel, linked, section).child(disconnect);
         }
         if !has_error {
             section = section.child(super::super::notice::danger(k, tr("令牌失效了，重新连接")));
         }
+        return section
+            .child(setup(s, k, id, channel, data))
+            .child(disconnect);
     }
     section.child(setup(s, k, id, channel, data))
 }
@@ -843,12 +857,12 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
     let blocked = locked(s)
         || form.token.preedit().is_some()
         || (has_app_token(channel) && form.app_token.preedit().is_some())
-        || !tokens_valid;
+        || invalid_token;
     setup.child(crate::theme::hairline(k)).child(
-        button(
+        super::super::panels::small_primary(
             k,
-            format!("{slug}-token-connect"),
-            tr("连接"),
+            &format!("{slug}-token-connect"),
+            "连接",
             blocked,
             move |s| connect(s, &bot, channel),
         )
@@ -881,11 +895,18 @@ fn token(s: &State, k: &Kit, id: &str, channel: Channel, app: bool) -> El {
     };
     let secure = token_is_secure(channel, app);
     let bot = id.to_owned();
+    let field_key = format!(
+        "{}-{}",
+        slug(channel),
+        if app { "app-token" } else { "token" }
+    );
+    let field_state = super::super::field::state(s, &field_key, edit);
     let mut input = TextInput::new(edit)
-        .label(label)
+        .label(label.clone())
         .placeholder(placeholder)
         .width(None)
         .disabled(locked(s))
+        .invalid(field_state.invalid)
         .on_edit(move |s: &mut State| {
             let form = s.bot_details.channels.form_mut(channel);
             let edit = if app {
@@ -901,11 +922,9 @@ fn token(s: &State, k: &Kit, id: &str, channel: Channel, app: bool) -> El {
     if secure {
         input = input.secure();
     }
-    crate::theme::well(k, input.build(k), edit.focused).key(format!(
-        "{}-{}",
-        slug(channel),
-        if app { "app-token" } else { "token" }
-    ))
+    let well =
+        crate::theme::well_state(k, input.build(k), field_state.disabled(locked(s))).key(field_key);
+    super::super::field::field(k, label, false, well)
 }
 
 pub(super) fn result(s: &mut State, result: &BotResult) {
@@ -1058,7 +1077,7 @@ pub(super) fn poll_photo(s: &mut State, tx: &mut Tx, foreground: bool) -> bool {
 
 fn photo_error(s: &mut State) {
     let form = &mut s.bot_details.channels.telegram;
-    form.fail("头像和名字没能同步到 Telegram".into(), true);
+    form.fail(t_server("头像和名字没能同步到 Telegram"), true);
 }
 
 #[cfg(test)]

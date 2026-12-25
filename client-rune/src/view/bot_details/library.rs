@@ -116,6 +116,12 @@ fn glyph(k: &Kit, icon: &'static rune::Icon) -> El {
     rune::icon(icon, 20.0).color(k.c.icon_base).a11y_hidden()
 }
 
+fn chevron(k: &Kit) -> El {
+    rune::icon(&super::super::icons::CHEVRON_RIGHT, 14.0)
+        .color(k.c.icon_base)
+        .a11y_hidden()
+}
+
 fn download(
     k: &Kit,
     key: String,
@@ -152,17 +158,19 @@ fn file_row(
 ) -> El {
     let lead = glyph(k, &super::super::panels::icons::FILE_TEXT);
     match open {
-        Some(open) => super::super::list_row_loose(k, key, lead, name, ink, subtitle, None)
-            .role("button")
-            .label(genmubot_client_core::i18n::t("打开 {0}", &[name]))
-            .focusable(s.ready)
-            .focus_halo(k, crate::theme::radius::MD)
-            .hover(crate::theme::hover_fill(k))
-            .on_press(move |s: &mut State| {
-                if s.ready {
-                    open(s)
-                }
-            }),
+        Some(open) => {
+            super::super::list_row_loose(k, key, lead, name, ink, subtitle, Some(chevron(k)))
+                .role("button")
+                .label(genmubot_client_core::i18n::t("打开 {0}", &[name]))
+                .focusable(s.ready)
+                .focus_halo(k, crate::theme::radius::MD)
+                .hover(crate::theme::hover_fill(k))
+                .on_press(move |s: &mut State| {
+                    if s.ready {
+                        open(s)
+                    }
+                })
+        }
         None => {
             let trailing = download(k, format!("{key}-download"), name, !s.ready, fetch);
             super::super::list_row_loose(k, key, lead, name, ink, subtitle, Some(trailing))
@@ -336,7 +344,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                     name,
                     k.c.text_weak,
                     None,
-                    None,
+                    Some(chevron(k)),
                 )
                 .role("button")
                 .label(name.to_owned())
@@ -423,7 +431,7 @@ fn status(
     } else if !s.ready {
         return section;
     } else {
-        muted(tr("未能加载文件列表"), k)
+        super::card(k).child(muted(tr("未能加载文件列表"), k))
     };
     section.child(notice).child(
         button(
@@ -473,7 +481,7 @@ fn space(s: &State, k: &Kit, items: &[Value]) -> Option<El> {
                     &name,
                     k.c.text_base,
                     None,
-                    None,
+                    Some(chevron(k)),
                 )
                 .role("button")
                 .label(genmubot_client_core::i18n::t("打开 {0}", &[&name]))

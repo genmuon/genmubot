@@ -2453,13 +2453,13 @@ fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() 
     tap(&mut rt, "discord-manage");
     assert!(rt.find("discord-disconnect").is_some());
 
-    // Idle channels start compact; opening Slack opens its form and moves it above idle Telegram.
+    // Idle channels start compact; opening Slack opens its form in place without jumping above Telegram.
     assert!(rt.find("slack-token").is_none());
     tap(&mut rt, "slack-connect");
     assert!(rt.find("slack-token").is_some());
-    assert!(y(&rt, "bot-slack") < y(&rt, "bot-telegram"));
+    assert!(y(&rt, "bot-telegram") < y(&rt, "bot-slack"));
 
-    // When Discord is also idle and opened, Slack's idle form closes so only one setup form stays open.
+    // When Discord is also idle and opened, an empty Slack form closes so only one idle form stays open.
     rt.update(|s, _| {
         s.panel_cache.insert(
             "/bots/bot/discord".into(),
@@ -2472,6 +2472,12 @@ fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() 
     assert!(rt.find("discord-token").is_some());
     assert!(rt.find("slack-token").is_none());
     assert!(rt.find("slack-connect").is_some());
+
+    // A non-empty token draft is preserved when opening another channel.
+    replace(&mut rt, "discord-token", "draft-discord-token");
+    tap(&mut rt, "slack-connect");
+    assert!(rt.find("slack-token").is_some());
+    assert!(rt.find("discord-token").is_some());
 }
 
 #[test]
@@ -2885,4 +2891,230 @@ fn routines_page_surfaces_refresh_error_even_with_cached_list() {
             .into_iter()
             .any(|el| el.text.as_deref() == Some("Failed to reload routines"))
     );
+}
+
+#[test]
+fn confirmation_modals_show_and_clear_errors_for_all_confirmations() {
+    for (confirmation, resource, message) in [
+        (
+            Confirmation::FullAccess,
+            Resource::Bot("bot".into()),
+            "full access denied",
+        ),
+        (
+            Confirmation::MoveComputer(Some("studio".into()), "Studio".into(), true),
+            Resource::Bot("bot".into()),
+            "computer offline",
+        ),
+        (
+            Confirmation::DisconnectChannel(Channel::Slack),
+            Resource::Channel {
+                bot: "bot".into(),
+                channel: Channel::Slack,
+            },
+            "channel disconnect failed",
+        ),
+    ] {
+        let mut s = state();
+        s.bot_details
+            .errors
+            .insert(resource.path(), "stale error".into());
+        start_confirm(&mut s, confirmation.clone());
+        assert!(
+            !s.bot_details.errors.contains_key(&resource.path()),
+            "opening confirmation must clear stale resource error"
+        );
+        s.bot_details.errors.insert(resource.path(), message.into());
+        let mut rt = Runtime::new(s, view, (820.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some(message)),
+            "confirmation modal must display error {message}"
+        );
+    }
+}
+
+#[test]
+fn tab_switch_clears_ephemeral_editors_and_escape_dismisses_reroll_first() {
+    let mut s = state();
+    s.bots[0]["avatar_shape"] = json!("shape_16");
+    let target = s.bots[0].clone();
+    edit_avatar(&mut s, &target);
+    s.edits
+        .insert("bot-avatar-body-custom".into(), TextEdit::new("on"));
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    tap(&mut rt, "bot-avatar-random");
+    assert!(rt.state.bot_details.avatar_look.asking());
+
+    rt.update(|s, _| {
+        assert!(step_back_panel(s));
+    });
+    assert!(!rt.state.bot_details.avatar_look.asking());
+    assert!(rt.state.bot_details.avatar_editing);
+
+    rt.update(|s, _| {
+        assert!(step_back_panel(s));
+    });
+    assert!(!rt.state.bot_details.avatar_editing);
+    assert!(!rt.state.edits.contains_key("bot-avatar-body-custom"));
+
+    rt.update(|s, _| {
+        s.bot_details.avatar_editing = true;
+        s.bot_details.renaming = true;
+        s.edits
+            .insert("bot-avatar-face-custom".into(), TextEdit::new("on"));
+        s.edits.insert(
+            "github-preview-config".into(),
+            TextEdit::new("/developer/preview-provider?repo=org%2Frepo"),
+        );
+        select_tab(s, Tab::Access);
+    });
+    assert!(!rt.state.bot_details.avatar_editing);
+    assert!(!rt.state.bot_details.renaming);
+    assert!(!rt.state.edits.contains_key("bot-avatar-face-custom"));
+    assert!(!rt.state.edits.contains_key("github-preview-config"));
+}
+
+#[test]
+fn profile_rename_resets_cancelled_draft_focuses_and_ignores_unrelated_refresh() {
+    let mut rt = Runtime::new(state(), view, (820.0, 1200.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-name-edit");
+    assert!(rt.state.bot_details.name.focused);
+    replace(&mut rt, "bot-name-input", "临时草稿");
+    tap(&mut rt, "bot-name-cancel");
+    assert!(!rt.state.bot_details.renaming);
+
+    tap(&mut rt, "bot-name-edit");
+    assert_eq!(rt.state.bot_details.name.text, "普通助手");
+    assert!(rt.state.bot_details.name.focused);
+
+    // Unrelated Bot refresh with the same name must not exit inline rename mode.
+    rt.update(|s, _| {
+        apply_result(
+            s,
+            &BotResult {
+                resource: Resource::Bot("bot".into()),
+                value: json!({"id": "bot", "name": "普通助手"}),
+                effect: Effect::Read,
+                readback: None,
+                refresh_workbench: false,
+            },
+        );
+    });
+    assert!(rt.state.bot_details.renaming);
+
+    replace(&mut rt, "bot-name-input", "新助手");
+    tap(&mut rt, "bot-name-save");
+    rt.update(|s, _| {
+        apply_result(
+            s,
+            &BotResult {
+                resource: Resource::Bot("bot".into()),
+                value: json!({"id": "bot", "name": "新助手"}),
+                effect: Effect::Updated,
+                readback: None,
+                refresh_workbench: false,
+            },
+        );
+    });
+    assert!(!rt.state.bot_details.renaming);
+}
+
+#[test]
+fn channels_keep_lit_connect_ask_for_bottom_disconnect_and_offline_guard() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Channels);
+    s.ready = false;
+    s.panel_cache.insert(
+        "/bots/bot/slack".into(),
+        json!({"slack": null, "steps": ["在 Slack 创建应用"]}),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let connect_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("slack-connect"))
+        .unwrap();
+    assert!(connect_btn.disabled);
+
+    rt.update(|s, _| s.ready = true);
+    rt.frame(0.0);
+    tap(&mut rt, "slack-connect");
+    let submit_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("slack-token-connect"))
+        .unwrap();
+    assert!(!submit_btn.disabled);
+    tap(&mut rt, "slack-token-connect");
+    assert!(rt.state.actions.is_empty());
+    assert!(
+        rt.state
+            .bot_details
+            .channels
+            .form_token_focused(Channel::Slack)
+    );
+
+    // Connected channel puts Disconnect below Open Chat.
+    rt.update(|s, _| {
+        s.panel_cache.insert(
+            "/bots/bot/slack".into(),
+            json!({"slack": {"name": "helper", "open": "https://slack.com/app_redirect?app=A1", "paired": true, "error": null}}),
+        );
+    });
+    rt.frame(0.0);
+    let open_y = rt.presented("slack-open-chat").unwrap().0[1];
+    let disc_y = rt.presented("slack-disconnect").unwrap().0[1];
+    assert!(open_y < disc_y, "disconnect must sit below open chat");
+}
+
+#[test]
+fn access_shell_member_label_ssh_space_repos_expanded_and_invalid_processes() {
+    let mut s = state();
+    s.developer = true;
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["computer_grants"] = json!([
+        {"computer": "mac", "app": "shell:suzuki"}
+    ]);
+    s.bots[0]["connectors"] = json!(["github"]);
+    s.boot["connectors"] = json!([{"id": "github", "name": "GitHub", "status": "connected"}]);
+    s.panel_cache.insert(
+        Resource::Processes("bot".into()).path(),
+        json!([{"pid": 0, "command": "ignored"}]),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|text| text.contains("suzuki"))
+        }),
+        "shell:<member> grant must display the member identifier"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(tr("还在后台运行").as_str())),
+        "invalid-only process list with no error must not render an empty processes card"
+    );
+
+    let repos_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bot-github-repos"))
+        .unwrap();
+    assert_eq!(repos_btn.expanded, Some(false));
+    tap(&mut rt, "bot-github-repos");
+    let repos_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bot-github-repos"))
+        .unwrap();
+    assert_eq!(repos_btn.expanded, Some(true));
 }
