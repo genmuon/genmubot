@@ -1845,10 +1845,8 @@ fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
     assert_eq!(rect("island-shelf")[0], 286.0);
     assert_eq!(rect("chat-surface")[0], 296.0);
     assert_eq!(rect("composer")[0], rect("message-bubble")[0]);
-    assert_eq!(
-        rect("composer")[0],
-        rect("chat-surface")[0] + rect("island-shelf")[2] + 20.0
-    );
+    // Clear of the shelf, in the middle of the room beside it.
+    assert!(rect("composer")[0] >= rect("chat-surface")[0] + rect("island-shelf")[2] + 20.0);
 }
 
 #[test]
@@ -1866,14 +1864,14 @@ fn a_multiline_draft_stays_aligned_when_the_sidebar_is_minimized() {
 }
 
 #[test]
-fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
-    // The old reply cap was 680pt. At 880pt, the old bookmark gutter left under 400pt.
+fn desktop_bookmark_hover_keeps_the_reply_and_composer_in_place() {
+    // A reply reaches its 640pt cap here. At 880pt, the old bookmark gutter left under 400pt.
     for (width, ui_size, owner_avatar, min_reply) in [
-        (1110.0, 100.0, true, 670.0),
-        (1110.0, 100.0, false, 710.0),
-        (1180.0, 100.0, true, 720.0),
-        (1440.0, 100.0, true, 680.0),
-        (1440.0, 100.0, false, 680.0),
+        (1110.0, 100.0, true, 630.0),
+        (1110.0, 100.0, false, 630.0),
+        (1180.0, 100.0, true, 630.0),
+        (1440.0, 100.0, true, 630.0),
+        (1440.0, 100.0, false, 630.0),
         (880.0, 100.0, true, 400.0),
         (1100.0, 125.0, true, 400.0),
     ] {

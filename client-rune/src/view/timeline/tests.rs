@@ -317,10 +317,6 @@ fn timeline_index_matches_linear_lookups() {
         index.changes(&s, &json!("t1")).unwrap(),
         &s.messages[3]
     ));
-    assert_eq!(
-        index.prev_assistant,
-        vec![None, None, Some(1), Some(2), Some(2)]
-    );
     assert_eq!(index.reaction_indices(&s.messages[4]).as_ref(), &[0, 1, 2]);
     assert!(index.reaction_indices(&s.messages[0]).is_empty());
 }
@@ -1343,10 +1339,10 @@ fn process_rows_neither_show_empty_bubbles_nor_consume_the_unread_marker() {
     };
     assert_eq!(unread_divider_row(&s), Some(4));
     let first = TimelineIndex::cached(&s);
-    assert_eq!(first.prev_assistant[4], None);
+    assert!(!first.is_visible(2));
     s.messages[2]["parts"][0]["text"] = json!("First word");
     let next = TimelineIndex::cached(&s);
-    assert_eq!(next.prev_assistant[4], Some(2));
+    assert!(next.is_visible(2));
     assert_eq!(next.unread_divider_row, Some(2));
     s.messages.remove(0);
     assert_eq!(unread_divider_row(&s), None);

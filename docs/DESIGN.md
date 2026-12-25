@@ -190,6 +190,22 @@ dismiss key (Cancel, Skip, Later) beside a primary or destructive one wears the 
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.
 
+A conversation reads turn by turn. A reply is at most 640pt wide (`REPLY_WIDTH`), about 41 CJK
+characters to a line, and the composer shares its edges. Sentences of one turn stand 16pt apart,
+a new turn 24. The date and time stand over a turn, never between a question and its answer: the
+date on the first turn of each day, the time alone after an hour's silence. The owner's bubble
+carries `theme::accent_wash`, so what was asked is found again when reading back. While an answer
+arrives the view follows it until the turn's question reaches the top, then stops, so the start
+stays in view (`stick_bottom_stop_at`, once a turn); "Back to latest" follows again.
+
+In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A
+short word on the way to it ("Let me look at that first"), and whatever a running turn said last,
+goes without (`TimelineIndex::on_the_way`); a right-click or a long press still opens its menu.
+It stands 8pt from what follows in its turn, where messages stand 16 apart. A question that was
+answered is a sentence again, as large as any reply (`said_question`): the owner's answer is right
+under it, so only another ending (Expired, Cancelled) is written beside it. A long one, or several,
+shows its first line with "1/3" and a chevron. One that asked for a key or a command keeps its card.
+
 A page's own tabs (such as Market's Personal and Team)
 stand at the right end of its title row; below 500pt they move to a row under the title, at its
 right. The page's tools (month picker, search, its one primary button) go in the row under the

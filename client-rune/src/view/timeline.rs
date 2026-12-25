@@ -4,7 +4,8 @@ use crate::composition::{MessageReply, ReplyFrom};
 
 pub(crate) mod approvals;
 
-pub(super) const REPLY_WIDTH: f32 = 740.0;
+/// A reply at its widest: about 41 CJK characters, or 90 Latin ones, to a line.
+pub(super) const REPLY_WIDTH: f32 = 640.0;
 
 pub(super) fn owner_gutter(s: &State) -> f32 {
     if s.avatars_owner { 40.0 } else { 0.0 }
@@ -35,6 +36,8 @@ fn stamp(message: &Value) -> Option<&str> {
 struct CachedTimestamp {
     date: Option<chrono::NaiveDate>,
     hhmm: Option<std::sync::Arc<str>>,
+    /// Local minutes since the epoch.
+    minutes: Option<i64>,
 }
 
 const TIMESTAMP_CACHE_CAP: usize = 512;
@@ -92,7 +95,12 @@ impl TimestampCache {
         });
         let hhmm = naive
             .map(|t| std::sync::Arc::<str>::from(format!("{:02}:{:02}", t.hour(), t.minute())));
-        let parsed = CachedTimestamp { date, hhmm };
+        let minutes = naive.map(|t| t.and_utc().timestamp().div_euclid(60));
+        let parsed = CachedTimestamp {
+            date,
+            hhmm,
+            minutes,
+        };
         self.entries.insert(raw.to_owned(), parsed.clone(), 0);
         parsed
     }
@@ -106,10 +114,6 @@ thread_local! {
 fn cached_timestamp(message: &Value) -> Option<CachedTimestamp> {
     let raw = stamp(message)?;
     Some(TIMESTAMP_CACHE.with(|cache| cache.borrow_mut().get_or_parse(raw)))
-}
-
-fn message_day(message: &Value) -> Option<chrono::NaiveDate> {
-    cached_timestamp(message).and_then(|ts| ts.date)
 }
 
 /// One to three emoji and nothing else: said large, with no bubble around them.
@@ -525,7 +529,8 @@ pub(super) struct TimelineIndex {
     task_authors: std::collections::HashMap<String, Vec<usize>>,
     reactions_by_entry: std::collections::HashMap<i64, Vec<usize>>,
     last_user: Option<usize>,
-    prev_assistant: Vec<Option<usize>>,
+    /// Rows a Bot went on from in the same turn: more of its words, a question or an approval.
+    followed: std::collections::HashSet<usize>,
     selected_bot: Option<usize>,
     unread_divider_row: Option<usize>,
 }
@@ -579,6 +584,7 @@ impl TimelineIndexKey {
             match role {
                 Some("assistant" | "plan") => {
                     message["task_id"].as_str().hash(&mut hash);
+                    message["speaker"].as_str().hash(&mut hash);
                     (message["notice"] == true).hash(&mut hash);
                     process_only(message).hash(&mut hash);
                     (message["streaming"] == true).hash(&mut hash);
@@ -787,17 +793,34 @@ impl TimelineIndex {
         }
         let mut visible_rows = Vec::with_capacity(s.messages.len());
         let mut visible_set = std::collections::HashSet::with_capacity(s.messages.len());
-        let mut prev_assistant = Vec::with_capacity(s.messages.len());
-        let mut last_assistant = None;
         for (i, m) in s.messages.iter().enumerate() {
-            prev_assistant.push(last_assistant);
-            let visible = !process_only(m) || promoted_rows.contains(&i);
-            if visible {
+            if !process_only(m) || promoted_rows.contains(&i) {
                 visible_rows.push(i);
                 visible_set.insert(i);
-                if matches!(m["role"].as_str(), Some("assistant" | "changes")) {
-                    last_assistant = Some(i);
-                }
+            }
+        }
+        let mut followed = std::collections::HashSet::new();
+        let mut next_in_turn = std::collections::HashMap::<&str, &Value>::new();
+        for &i in visible_rows.iter().rev() {
+            let m = &s.messages[i];
+            if !matches!(
+                m["role"].as_str(),
+                Some("assistant" | "file" | "question" | "approval")
+            ) {
+                continue;
+            }
+            let Some(task) = m
+                .str_nonempty("task_id")
+                .or_else(|| m["action"].str_nonempty("task_id"))
+            else {
+                continue;
+            };
+            // In a group another member may speak next: that is not this one going on.
+            if next_in_turn
+                .insert(task, m)
+                .is_some_and(|next| next["action"].is_object() || next["speaker"] == m["speaker"])
+            {
+                followed.insert(i);
             }
         }
         let visible_hash = {
@@ -826,10 +849,33 @@ impl TimelineIndex {
             task_authors,
             reactions_by_entry,
             last_user,
-            prev_assistant,
+            followed,
             selected_bot,
             unread_divider_row,
         }
+    }
+
+    /// Whether row `i` is a Bot's word on the way ("Let me look at that first"), not its answer.
+    /// It is read once and wears no row of keys; its menu has them all.
+    fn on_the_way(&self, s: &State, i: usize) -> bool {
+        let m = &s.messages[i];
+        if !matches!(m["role"].as_str(), Some("assistant" | "file")) || m["notice"] == true {
+            return false;
+        }
+        if self.followed.contains(&i) {
+            let parts = m.list("parts");
+            let short = |m: &Value| is_short_narration(m["text"].as_str().unwrap_or_default());
+            return m["role"] == "file"
+                || m.list("attachments").is_empty()
+                    && if parts.is_empty() {
+                        short(m)
+                    } else {
+                        parts.iter().all(short)
+                    };
+        }
+        m["streaming"] == true
+            || m.str_nonempty("task_id")
+                .is_some_and(|task| s.thinking.iter().any(|(live, ..)| live == task))
     }
 
     /// The row that ends the newest turn: its last visible reply, or its message when it has none
@@ -1041,29 +1087,58 @@ pub(super) fn message_row_indexed(
         return col();
     }
     let promoted_process = process_only(m);
-    let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
+    let on_the_way = idx.on_the_way(s, i);
+    // What one turn says stands closer together than two turns do.
+    let below = if on_the_way && idx.followed.contains(&i) {
+        8.0
+    } else {
+        16.0
+    };
+    let mut entry = col().w_full().min_w(0.0).pb(below).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
     let highlight_card = s.search.highlight_card.filter(|_| search_hit.is_some());
     let matched_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
     let highlighted_part = matched_part.filter(|_| highlight_card.is_none());
     let hit = is_landed(s, m);
-    // Over a bot's first reply of each day: the date and when it answered.
-    let prev_assistant_msg = idx
-        .prev_assistant
-        .get(i)
-        .copied()
-        .flatten()
-        .and_then(|j| s.messages.get(j));
     let timestamp = cached_timestamp(m);
     let is_first_visible = idx.visible_rows.first().copied() == Some(i);
-    if matches!(role, "assistant" | "changes")
-        && let Some(ts) = &timestamp
-        && let (Some(date), Some(hhmm)) = (ts.date, ts.hhmm.as_deref())
-        && Some(date) != prev_assistant_msg.and_then(message_day)
-    {
-        let day = super::written_day(date, &s.language, true);
+    let task_of = |m: &'_ Value| -> Option<String> {
+        m.str_nonempty("task_id")
+            .or_else(|| m["action"].str_nonempty("task_id"))
+            .map(str::to_owned)
+    };
+    let at = idx.visible_rows.partition_point(|&row| row < i);
+    let earlier = || {
+        idx.visible_rows[..at]
+            .iter()
+            .rev()
+            .map(|&row| &s.messages[row])
+            .filter(|m| m["role"] != "system")
+    };
+    // A turn starts with the owner's message, or with what a Bot says unasked.
+    let starts_turn = role == "user"
+        || role != "system"
+            && earlier()
+                .next()
+                .is_none_or(|m| task_of(m) != task_of(&s.messages[i]));
+    // Over a turn, never inside one: the date on the first of each day, the time alone after an
+    // hour's silence.
+    let stamped = earlier().find_map(|m| cached_timestamp(m).filter(|ts| ts.date.is_some()));
+    let when = timestamp.as_ref().filter(|_| starts_turn).and_then(|ts| {
+        let (date, hhmm) = (ts.date?, ts.hhmm.as_deref()?);
+        if Some(date) != stamped.as_ref().and_then(|ts| ts.date) {
+            let day = super::written_day(date, &s.language, true);
+            return Some(format!("{day} {hhmm}"));
+        }
+        (ts.minutes? - stamped.as_ref()?.minutes? >= 60).then(|| hhmm.to_owned())
+    });
+    if !is_first_visible && starts_turn {
+        // Turns stand further apart than what is said in one.
+        entry = entry.pt(8.0);
+    }
+    if let Some(when) = when {
         entry = entry.child(
-            text(format!("{day} {hhmm}"))
+            text(when)
                 .key("message-day")
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
@@ -1146,14 +1221,19 @@ pub(super) fn message_row_indexed(
     if prose {
         content = content.gap(8.0);
     }
-    // A question is answered in its bubble: it takes a card's room, not a sentence's.
-    let (side, rise) = if role == "question" {
+    // A question is answered in its bubble: it takes a card's room, not a sentence's. Once
+    // answered it is a sentence again.
+    let (side, rise) = if role == "question" && question_is_card(&m["action"]) {
         (16.0, 14.0)
     } else {
         (10.0, 6.0)
     };
     if !bare {
-        let face = crate::theme::raised_fill(k);
+        let face = if user {
+            owner_fill(k)
+        } else {
+            crate::theme::raised_fill(k)
+        };
         let face = if hit { landed(face, k) } else { face };
         content = crate::theme::raised_on(k, content.px(side).py(rise), face);
     } else if hit {
@@ -1427,9 +1507,9 @@ pub(super) fn message_row_indexed(
         .map(|u| &s.messages[u])
         .filter(|user| user["task_id"] == m["task_id"])
         .and_then(|user| latest_turn_for(s, user));
-    let mut answers = latest
-        .filter(|task| idx.last_shown(s, task) == Some(i))
-        .and_then(|task| answer_keys(s, task, k));
+    let ends_newest = latest.filter(|task| idx.last_shown(s, task) == Some(i));
+    let mut answers = ends_newest.and_then(|task| answer_keys(s, task, k));
+    let keyed = prose && (!on_the_way || ends_newest.is_some());
     if role == "assistant"
         && m["notice"] != true
         && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
@@ -1573,7 +1653,7 @@ pub(super) fn message_row_indexed(
                 })
             }))
             .children(regenerate)
-            .children(answers.take_if(|_| prose))
+            .children(answers.take_if(|_| keyed))
             .child(
                 tool_key(format!("message-react-{id}"), "贴表情", &icons::SMILE, k)
                     .on_press(move |s: &mut State| open_reactions(s, id)),
@@ -1598,9 +1678,11 @@ pub(super) fn message_row_indexed(
             }
         });
         if prose {
-            // Keep reply actions visible below the words. A touch can reach them without
+            // Keep an answer's actions visible below the words. A touch can reach them without
             // discovering a hover gesture, and they stay clear of text selection.
-            bubble = bubble.child(controls.key("reply-actions").self_start().gap(2.0));
+            if keyed {
+                bubble = bubble.child(controls.key("reply-actions").self_start().gap(2.0));
+            }
         } else {
             tools = Some(
                 crate::theme::surface(controls.padding(2.0), s, k, 1000000 + (id % 1000000) as u32)
@@ -1806,8 +1888,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
         crate::theme::radius::MD,
     ]);
     if !bare {
-        content =
-            crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
+        content = crate::theme::raised_on(k, content.px(10.0).py(6.0), owner_fill(k));
     }
     let reference = m
         .get("reply")
@@ -1867,9 +1948,8 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
         );
     }
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
-    if first_visible {
-        entry = entry.pt(26.0);
-    }
+    // As the row it becomes once it is sent.
+    entry = entry.pt(if first_visible { 26.0 } else { 8.0 });
     entry.child(line)
 }
 
@@ -2006,6 +2086,26 @@ fn face_for(
                 super::bot_details::open(s, &id, settings_width);
             }
         })
+}
+
+/// The row of the owner's message a running turn answers. The view follows the newest words
+/// until that row reaches the top, then stops, so the start of a long answer stays in view.
+pub(super) fn asked_row(s: &State) -> Option<String> {
+    let (i, asked) = s
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m["role"] == "user")?;
+    let task = asked.str_nonempty("task_id")?;
+    let live = s.thinking.iter().any(|(live, ..)| live == task);
+    live.then(|| s.message_key_at(i).into_owned())
+}
+
+/// The owner's bubble: the Bot's, with a breath of the theme in it, so what was asked is found
+/// again when reading back.
+fn owner_fill(k: &Kit) -> Color {
+    crate::theme::accent_wash(k, crate::theme::raised_fill(k))
 }
 
 fn large(body: &str, k: &Kit) -> El {
@@ -2802,6 +2902,109 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
     line
 }
 
+/// Whether a question still takes a card's room: it waits, or it shows a command.
+fn question_is_card(action: &Value) -> bool {
+    action["status"] == "pending"
+        || action["request"]["body"]["questions"][0]["command"]
+            .as_str()
+            .is_some_and(|command| !command.trim().is_empty())
+}
+
+/// How a question that no longer waits ended.
+fn question_ended(action: &Value) -> &'static str {
+    match action["status"].as_str().unwrap_or("") {
+        "answered" => "已回答",
+        "denied" | "rejected" => "已拒绝",
+        "cancelled" => "已取消",
+        "failed" => "执行失败",
+        "expired" => "已过期",
+        _ => "正在读取…",
+    }
+}
+
+/// A question the owner has dealt with, as the Bot's sentence it was. The answer stands right
+/// under it as the owner's own message, so only another ending is named. A long one, or several,
+/// keeps to its first line until pressed.
+fn said_question(s: &State, action: &Value, k: &Kit) -> El {
+    let id = action["id"].as_str().unwrap_or("");
+    let questions = action["request"]["body"].list("questions");
+    let words = |i: usize| questions[i]["question"].as_str().unwrap_or("").trim();
+    let count = questions.len();
+    let key = format!("asked-{id}");
+    let open = s.edits.contains_key(&key);
+    // As a reply's words are set.
+    let face = font(k, 15.0, 400.0).lh(line(k, 25.5));
+    let prompt = |i: usize| {
+        let name = format!("asked-{id}-{i}");
+        super::rich_links::prompt(s, k, name.clone(), &name, words(i), face)
+            .min_w(0.0)
+            .shrink()
+    };
+    let quiet = |words: String| {
+        text(words)
+            .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+            .color(k.c.text_muted)
+            .max_lines(1)
+    };
+    let ended = (action["status"] != "answered").then(|| quiet(tr(question_ended(action))));
+    let line_of = || row().min_w(0.0).gap(8.0);
+    if count == 1 && is_short_narration(words(0)) {
+        return line_of()
+            .flex_wrap()
+            .center_y()
+            .child(prompt(0))
+            .children(ended);
+    }
+    let toggle = key.clone();
+    let press = move |fold: El| {
+        super::conversation::goes_on_typing(s, fold)
+            .key(key)
+            .role("button")
+            .expanded(open)
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::SM)
+            .hover(crate::theme::hover_fill(k))
+            .radius(crate::theme::radius::SM)
+            .on_press(move |s: &mut State| {
+                s.toggle_edit_flag(&toggle);
+            })
+    };
+    let turn = super::disclosure_chevron(k, open);
+    if open {
+        let fold = el().size(24.0, 24.0).center().child(turn);
+        return line_of()
+            .child(
+                col()
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(8.0)
+                    .children((0..count).map(prompt)),
+            )
+            .children(ended.map(|ended| ended.mt(3.0)))
+            .child(press(fold.label(tr("查看问题"))));
+    }
+    let first = words(0).lines().next().unwrap_or("").to_owned();
+    press(
+        line_of()
+            .label(first.clone())
+            .mx(-6.0)
+            .px(6.0)
+            .center_y()
+            .child(
+                text(first)
+                    .font(face)
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .shrink()
+                    .max_lines(1)
+                    .truncate(),
+            )
+            .children((count > 1).then(|| quiet(format!("1/{count}"))))
+            .children(ended)
+            .child(turn),
+    )
+}
+
 fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     use super::action_card::{ActionCard, QUESTION, app_mark, shelf_note};
     use super::choice_group::{Choice, ChoiceGroup};
@@ -2823,6 +3026,16 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     let pending = action["status"] == "pending" && !id.is_empty() && !payload_hash.is_empty();
     let mut body: Vec<El> = approvals::source(action, k).into_iter().collect();
     body.extend(approvals::why(action, k));
+    let asked = &action["request"]["body"]["questions"][0];
+    if question && asked.is_object() && !question_is_card(action) && asked["secret"] != true {
+        let key = format!("action-{id}");
+        return super::action_card::keep_focus(col(), &key, false, k)
+            .key(key)
+            .min_w(0.0)
+            .gap(6.0)
+            .children(body)
+            .child(said_question(s, action, k));
+    }
     let mut footer: Vec<El> = Vec::new();
     let mut app = None;
     let mut title = None;
@@ -2909,7 +3122,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                             format!("terminal-asked-prompt-{id}"),
                             &format!("terminal-asked-{id}"),
                             prompt,
-                            13.0,
+                            font(k, 13.0, 400.0),
                         ));
                     }
                     body.push(terminal_command_block(s, k, &id, command).0);
@@ -2946,7 +3159,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     format!("question-prompt-{id}-{index}"),
                     &format!("question-{id}-{index}"),
                     prompt,
-                    14.0,
+                    font(k, 14.0, 400.0),
                 );
                 let heading = if count > 1 {
                     row()
@@ -3181,47 +3394,13 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         );
     }
     if !pending {
-        let asked = action["request"]["body"]["questions"]
-            .as_array()
-            .filter(|q| {
-                question && !terminal_card_view && q.first().is_some_and(|q| q["secret"] != true)
-            });
-        if let Some(asked) = asked {
-            let key = format!("asked-{id}");
-            let open = s.edits.contains_key(&key);
-            let toggle = key.clone();
-            footer.push(
-                super::quiet_disclosure(k, key, tr("查看问题"), open)
-                    .ml(-6.0)
-                    .on_press(move |s: &mut State| {
-                        s.toggle_edit_flag(&toggle);
-                    }),
-            );
-            if open {
-                for (i, q) in asked.iter().enumerate() {
-                    let line = format!("{}. {}", i + 1, q["question"].as_str().unwrap_or(""));
-                    body.push(super::rich_links::prompt(
-                        s,
-                        k,
-                        format!("asked-{id}-{i}"),
-                        &format!("asked-{id}-{i}"),
-                        &line,
-                        13.0,
-                    ));
-                }
-            }
-        }
         if question {
             footer.push(
                 shelf_note(
-                    tr(match action["status"].as_str().unwrap_or("") {
-                        "answered" if terminal_card_view => "已完成",
-                        "answered" => "已回答",
-                        "denied" | "rejected" => "已拒绝",
-                        "cancelled" => "已取消",
-                        "failed" => "执行失败",
-                        "expired" => "已过期",
-                        _ => "正在读取…",
+                    tr(if terminal_card_view && action["status"] == "answered" {
+                        "已完成"
+                    } else {
+                        question_ended(action)
                     }),
                     false,
                     k,
@@ -3443,7 +3622,7 @@ fn terminal_card(
             format!("terminal-prompt-{id}"),
             &format!("terminal-{id}"),
             prompt,
-            14.0,
+            font(k, 14.0, 400.0),
         ));
     }
     let (block, copy_key) = terminal_command_block(s, k, id, command);
@@ -3606,7 +3785,7 @@ fn secret_card(s: &State, k: &Kit, action: &Value, body: &mut Vec<El>, footer: &
             format!("secret-prompt-{suffix}"),
             &format!("secret-{suffix}"),
             words,
-            14.0,
+            font(k, 14.0, 400.0),
         )
     };
     let Some((bot, destination)) = bot

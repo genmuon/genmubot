@@ -1201,15 +1201,158 @@ fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_rea
     settle_rt(&mut rt);
     rt.shown(&["thinking-asking", "thinking-other"]);
     assert!(rt.no("asked-q-0"));
-    // What was asked and how it went share a line.
-    let all = rt.elements();
-    let middle = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.;
-    let asked = all.iter().find(|e| e.key.as_deref() == Some("asked-q"));
-    let state = all.iter().find(|e| e.text.as_deref() == Some("已回答"));
-    let (asked, state) = (asked.unwrap(), state.unwrap());
-    assert!((middle(asked) - middle(state)).abs() < 1. && state.rect[0] > asked.rect[0]);
+    // Folded it is a sentence like any other: its first question, no word that it was answered.
+    assert!(rt.shows("想看什么比赛？") && rt.shows("1/2") && !rt.shows("已回答"));
     rt.tap_key("asked-q");
     assert!(rt.has("asked-q-1"));
+}
+
+#[test]
+fn words_on_the_way_wear_no_keys_and_an_answered_question_is_a_sentence_again() {
+    let said = |id: i64, task: &str, text: &str| {
+        json!({"id":id,"entry":id,"role":"assistant","task_id":task,"text":text,
+            "created_at":"2026-11-06T12:00:00Z"})
+    };
+    let asked = |status: &str| {
+        json!({"id":"q-entry","role":"question","task_id":"one","text":"","action":{"id":"q",
+            "payload_hash":"shown","status":status,"request":{"body":{"questions":[
+                {"question":"加到多少？","options":["$100","$150"],"multiple":false}]}}}})
+    };
+    for size in [(1120.0, 780.0), (390.0, 844.0)] {
+        let mut s = state();
+        s.thinking = vec![("two".into(), "alpha".into(), String::new())];
+        s.messages = vec![
+            said(2, "one", "我先看一眼现在的消耗。"),
+            asked("answered"),
+            json!({"id":4,"entry":4,"role":"user","task_id":"two","text":"加到 $150"}),
+            said(5, "two", "好，我去改预算。"),
+        ];
+        let mut rt = runtime(s, size);
+        // A word before a question, and the last word while the turn still runs.
+        rt.hidden(&["reply-actions", "message-reply-2", "message-reply-5"]);
+        assert!(rt.shows("加到多少？") && !rt.shows("已回答") && rt.no("asked-q"));
+        let tall: Vec<f32> = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("message-bubble"))
+            .map(|e| e.rect[3])
+            .collect();
+        assert!((tall[0] - tall[1]).abs() < 1.0, "{tall:?}");
+        // Its menu still answers and copies it.
+        let (x, y) = rt.find("message-bubble").unwrap();
+        right_tap(&mut rt, x, y);
+        assert!(rt.has("message-reply") && rt.has("message-copy"));
+        rt.upd(|s| {
+            s.panel = None;
+            s.thinking.clear();
+        });
+        settle_rt(&mut rt);
+        rt.shown(&["message-reply-5"]);
+        assert!(rt.no("message-reply-2"));
+    }
+    // A long answer keeps its keys when a question follows, and another ending is named.
+    let mut s = state();
+    s.messages = vec![
+        said(2, "one", &"这是完整的分析。".repeat(40)),
+        asked("expired"),
+    ];
+    let rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.has("message-reply-2") && rt.shows("已过期"));
+}
+
+#[test]
+fn a_turn_is_dated_above_its_question_and_stands_apart_from_the_last() {
+    let said = |id: i64, role: &str, task: &str, at: &str| {
+        json!({"id":id,"entry":id,"role":role,"task_id":task,"text":format!("{role} {id}"),
+            "created_at":at})
+    };
+    let mut s = state();
+    s.messages = vec![
+        said(1, "user", "a", "2026-11-06T10:00:00Z"),
+        said(2, "assistant", "a", "2026-11-06T10:00:20Z"),
+        said(3, "user", "b", "2026-11-06T10:10:00Z"),
+        said(4, "assistant", "b", "2026-11-06T10:10:20Z"),
+        said(5, "user", "c", "2026-11-06T12:30:00Z"),
+        said(6, "assistant", "c", "2026-11-06T12:30:20Z"),
+    ];
+    s.messages[5]["text"] = json!("一句很长的回答。".repeat(30));
+    let rt = runtime(s, (1280.0, 900.0));
+    let all = rt.elements();
+    let of = |key: &str| -> Vec<[f32; 4]> {
+        let found = all.iter().filter(|e| e.key.as_deref() == Some(key));
+        found.map(|e| e.rect).collect()
+    };
+    let (days, said, keys) = (of("message-day"), of("message-bubble"), of("reply-actions"));
+    let under = |r: [f32; 4]| r[1] + r[3];
+    // The date over the first question, and a time over the one asked hours later: never
+    // between a question and its answer.
+    assert_eq!(days.len(), 2);
+    assert!(days[0][1] < said[0][1]);
+    assert!(days[1][1] > under(keys[1]) && days[1][1] < said[4][1]);
+    // 16 inside a turn, 24 between two.
+    assert!((said[1][1] - under(said[0]) - 16.0).abs() < 0.6, "{said:?}");
+    assert!(
+        (said[2][1] - under(keys[0]) - 24.0).abs() < 0.6,
+        "{said:?} {keys:?}"
+    );
+    // A reply's lines stay short enough to read.
+    let wide = said[5][2];
+    assert!(
+        wide > 600.0 && wide <= crate::view::timeline::REPLY_WIDTH + 0.5,
+        "{wide}"
+    );
+}
+
+#[test]
+fn a_long_answer_stops_following_once_its_question_reaches_the_top() {
+    let mut s = state();
+    s.thinking = vec![("now".into(), "alpha".into(), String::new())];
+    s.messages = (0..12)
+        .map(|i| json!({"id":i,"entry":i,"role":"assistant","text":format!("earlier {i}")}))
+        .chain([
+            json!({"id":40,"entry":40,"role":"user","task_id":"now","text":"问一个问题"}),
+            json!({"id":41,"entry":41,"role":"assistant","task_id":"now","text":"先说一句。",
+                "streaming":true}),
+        ])
+        .collect();
+    let mut rt = runtime(s, (1120.0, 620.0));
+    let grow = |rt: &mut Runtime<State>, lines: usize| {
+        rt.upd(|s| {
+            let mut messages = s.messages.clone();
+            messages[13]["text"] = json!("又写了一段。\n\n".repeat(lines));
+            s.replace_messages(messages);
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let asked = |rt: &Runtime<State>| {
+        let all = rt.elements();
+        let found = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("message-bubble") && e.path.contains("message-40/"));
+        found.map(|e| e.rect[1])
+    };
+    grow(&mut rt, 3);
+    // Still room: the view follows the newest words.
+    assert!(!rt.state.chat_away && rt.no("chat-latest"));
+    // Words arrive a little at a time.
+    for lines in (8..=60).step_by(4) {
+        grow(&mut rt, lines);
+    }
+    let top = rect(&rt, "chat-scroll")[1];
+    let at = asked(&rt).expect("the question is still in view");
+    assert!(rt.state.chat_away && rt.has("chat-latest"));
+    assert!(at >= top && at < top + 40.0, "{at} {top}");
+    // Going back to the newest words follows them again, and is not pulled back.
+    rt.update(|_, tx| tx.scroll_to_bottom("chat-scroll"));
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    for lines in (64..=80).step_by(4) {
+        grow(&mut rt, lines);
+    }
+    assert!(!rt.state.chat_away && asked(&rt).is_none_or(|at| at < top));
 }
 
 #[test]
@@ -1265,10 +1408,9 @@ fn question_prompt_links_are_clickable_right_clickable_and_copyable() {
     );
     key_press(&mut rt, Key::Escape);
 
-    // After answering, the expanded "view questions" disclosure also keeps links clickable and copyable.
+    // After answering, its words keep links clickable and copyable.
     rt.state.messages[0]["action"]["status"] = json!("answered");
-    rt.frame(0.0);
-    rt.tap_key("asked-q-url");
+    settle_rt(&mut rt);
     assert!(rt.has("asked-q-url-0"));
     assert!(rt.has("asked-q-url-0-copy-link-0"));
     clipboard.set_text("");
