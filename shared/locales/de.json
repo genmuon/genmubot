@@ -1268,7 +1268,6 @@
     "将导入 {0} 段对话、{1} 份记忆资料": "{0} Unterhaltungen und {1} Erinnerungsdateien werden importiert",
     "将这把公钥添加到目标服务器的登录账号后，再保存 SSH 服务器。": "Hinterlege diesen öffentlichen Schlüssel im Anmeldekonto des Zielservers und speichere dann den SSH-Server.",
     "将退出 {0}，并从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。": "Meldet dich von {0} ab und entfernt dieses Postfach-Widget aus der Seitenleiste, ohne E-Mails auf dem Server zu löschen.",
-    "将选中的 {0} 项移到…": "{0} ausgewählte Elemente verschieben nach…",
     "小时": "Std.",
     "小猫": "Kitty",
     "小黄鸭": "Quietscheente",

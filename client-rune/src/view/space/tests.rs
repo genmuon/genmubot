@@ -2657,6 +2657,21 @@ fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
     assert!(rt.state.space.selected_paths.is_empty());
     assert!(rt.state.panel.is_none());
     assert!(!rt.state.space.batch_confirm_delete);
+
+    // A backend that restarts under the open menu takes the menu with it.
+    rt.update(|s, _| fixture(s, "mine"));
+    rt.frame(0.0);
+    right_click(&mut rt, "space-item-mine/周报.md");
+    tap(&mut rt, "space-select-toggle");
+    tap(&mut rt, "space-batch-move");
+    assert_eq!(rt.state.panel.as_deref(), Some(BATCH_MOVE));
+    rt.update(|s, tx| {
+        (s.fixture, s.ready) = (false, true);
+        s.backend_session = Some(s.space.session.unwrap_or_default() + 1);
+        read(s, tx);
+    });
+    assert!(!rt.state.space.selecting);
+    assert!(rt.state.panel.is_none());
 }
 
 #[test]

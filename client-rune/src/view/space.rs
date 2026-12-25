@@ -1485,6 +1485,8 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
     let session = s.backend_session.filter(|_| s.ready);
     let changed = s.space.session != session;
     if changed {
+        // Its menu closes too: left open with nothing drawn, it would hold the window's shortcuts.
+        leave_selection(s);
         s.space.begin(session);
         for editor in s.pages.values_mut() {
             editor.ask = None;
