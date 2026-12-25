@@ -2701,7 +2701,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     };
     let inset = if tucked { theme::glass_radius(s) } else { 0.0 };
     let glass = theme::surface(
-        abs_el("island-shelf-glass", [-inset, 0.0, rail + inset, h]),
+        abs_el("island-shelf-glass", [-inset, 0.0, rail + inset, h])
+            .children(theme::desktop_face(s, k, 199, None)),
         s,
         k,
         199,

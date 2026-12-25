@@ -49,12 +49,6 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
             .role("link"),
         k,
     ));
-    rows.push(super::settings_row("字体", value("SIL OFL 1.1"), k));
-    rows.push(super::settings_row(
-        "图标",
-        value("Solar Icons, CC BY 4.0"),
-        k,
-    ));
     col()
         .w_full()
         .gap(16.0)
