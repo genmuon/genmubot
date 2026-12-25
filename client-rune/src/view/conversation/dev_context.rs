@@ -353,35 +353,38 @@ pub(super) fn capsule_chip(k: &Kit, key: &'static str, label: Option<String>) ->
     }
 }
 
-/// How full the context is, a pie among the toolbar's icons: their outline and ink, the used share
-/// filled from twelve o'clock. A ring with a little of it drawn would read as one that is loading.
-pub(super) fn context_pie(share: f32, ink: rune::Color) -> El {
+/// The context ring's width.
+const RING: f32 = 18.0;
+
+/// How full the context is: a faint track, the used share over it from twelve o'clock.
+pub(super) fn context_ring(share: f32, ink: rune::Color, k: &Kit) -> El {
     use std::f32::consts::{FRAC_PI_2, TAU};
-    const SIZE: f32 = 16.0;
-    const LINE: f32 = 1.5;
-    let c = SIZE / 2.0;
+    const LINE: f32 = 2.5;
+    let c = RING / 2.0;
+    let r = c - LINE / 2.0;
+    // The track is a border, not a stroke: a see-through stroke shows every joint of its curve.
+    let track = el()
+        .absolute(0.0, 0.0)
+        .size(RING, RING)
+        .radius(crate::theme::radius::PILL)
+        .border(LINE, k.c.text_base.alpha(0.12));
     let mut shape = rune::Shape::new();
     if share > 0.0 {
-        let r = c - LINE / 2.0;
         let turn = share.min(1.0) * TAU;
         let steps = (share.min(1.0) * 48.0).ceil().max(2.0) as usize;
-        let mut slice = vec![[c, c]];
-        slice.extend((0..=steps).map(|i| {
-            let a = turn * i as f32 / steps as f32 - FRAC_PI_2;
-            [c + r * a.cos(), c + r * a.sin()]
-        }));
-        shape = shape.fill(slice, ink);
+        let arc: Vec<[f32; 2]> = (0..=steps)
+            .map(|i| {
+                let a = turn * i as f32 / steps as f32 - FRAC_PI_2;
+                [c + r * a.cos(), c + r * a.sin()]
+            })
+            .collect();
+        shape = shape.stroke_with(arc, false, LINE, rune::LineCap::Round, ink);
     }
     row()
-        .size(SIZE, SIZE)
+        .size(RING, RING)
         .a11y_hidden()
-        .child(rune::canvas(shape).absolute(0.0, 0.0).size(SIZE, SIZE))
-        .child(
-            el().absolute(0.0, 0.0)
-                .size(SIZE, SIZE)
-                .radius(crate::theme::radius::PILL)
-                .border(LINE, ink),
-        )
+        .child(track)
+        .child(rune::canvas(shape).absolute(0.0, 0.0).size(RING, RING))
 }
 
 /// The room a key leaves right of its words.
@@ -481,7 +484,7 @@ pub(super) fn repository(ctx: &DevContext) -> Option<(String, String)> {
     Some((short.to_owned(), about.join(", ")))
 }
 
-/// The Context key: a pie of the used share, which it also says in words once that runs high.
+/// The Context key: a ring of the used share, which it also says in words once that runs high.
 pub(super) fn context_key(s: &State, k: &Kit, meter: &DevContextMeter) -> El {
     let tone = meter.tone();
     let ink = match tone {
@@ -498,7 +501,7 @@ pub(super) fn context_key(s: &State, k: &Kit, meter: &DevContextMeter) -> El {
         used,
         28.0,
         open,
-        (context_pie(share, ink), 16.0),
+        (context_ring(share, ink, k), RING),
     );
     match meter.pct {
         Some(pct) if tone != ContextTone::Normal => key.pr(8.0).child(
