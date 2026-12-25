@@ -215,7 +215,10 @@ carries `theme::accent_wash`, so what was asked is found again when reading back
 arrives the view follows it until the turn's question reaches the top, then stops, so the start
 stays in view (`stick_bottom_stop_at`, once a turn); "Back to latest" follows again.
 What a reply left behind (memory updated, a skill learnt, files changed) is a row of small
-capsules on one line, which wraps only where it runs out of room.
+capsules on one line, which wraps only where it runs out of room. A reply someone stopped ends
+on that line too: the word "Stopped", Continue beside it at a capsule's height (24), then what
+the reply changed. A stopped reply with nothing written is that one line, no taller than the
+question above it.
 
 In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A
 short word on the way to it ("Let me look at that first"), and whatever a running turn said last,

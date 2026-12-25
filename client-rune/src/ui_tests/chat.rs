@@ -3957,3 +3957,26 @@ fn a_field_takes_every_word_while_something_else_is_saved_or_the_connection_is_l
         }
     }
 }
+
+/// A reply someone stopped ends on one line: its word, Continue beside it at a chip's height,
+/// and what the reply changed. Words it had written stay above that line.
+#[test]
+fn a_stopped_reply_keeps_its_word_and_its_keys_on_one_line() {
+    for size in [(1180.0, 800.0), (420.0, 800.0)] {
+        let mut s = state();
+        crate::fixtures::chat_gallery_page(&mut s, Some("13"));
+        let rt = runtime(s, size);
+        let middle = |key: &str| {
+            let at = rect(&rt, key);
+            at[1] + at[3] / 2.0
+        };
+        let (word, resume) = (rect(&rt, "stopped-word"), rect(&rt, "retry-s1"));
+        assert!(resume[0] >= word[0] + word[2], "{size:?}");
+        assert!((middle("stopped-word") - middle("retry-s1")).abs() < 1.0);
+        let chip = rect(&rt, "bubble-changes-s2-open");
+        assert_eq!(rect(&rt, "retry-s2")[3], chip[3], "{size:?}");
+        assert!((middle("retry-s2") - middle("bubble-changes-s2-open")).abs() < 1.0);
+        assert!(chip[0] > rect(&rt, "retry-s2")[0], "{size:?}");
+        assert!(rt.shows("4.5") && rect(&rt, "retry-s3")[1] > 0.0);
+    }
+}
