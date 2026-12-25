@@ -2089,7 +2089,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             view: self.chat_view,
                             bot,
                             tab,
-                            result: Err("后台正在恢复连接，请稍候。".into()),
+                            result: Err("无法确认主对话，正在重新读取。".into()),
                         });
                     }
                 }
@@ -2097,7 +2097,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     self.emit(Event::SearchPage {
                         location,
                         serial,
-                        reply: Err("后台正在恢复连接，请重试。".into()),
+                        reply: Err("搜索结果无法读取，请重试。".into()),
                     });
                 }
                 ChatRead::Live { .. } | ChatRead::Older(None) => {}

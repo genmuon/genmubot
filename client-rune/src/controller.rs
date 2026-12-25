@@ -4648,6 +4648,22 @@ fn apply_session_reset(state: &mut State) -> bool {
     // Its upload is gone with the session; the words are still in the composer.
     state.long_send.clear();
     state.rollback_pending_send(true);
+    // So are those of a message being edited, ahead of the draft it had put aside.
+    if state.editing_current_turn()
+        && let Some(edit) = &mut state.editing_turn
+        && !state.composer.text.trim().is_empty()
+        && state
+            .retry_sources
+            .get(&edit.task)
+            .is_none_or(|sent| sent.original_text != state.composer.text)
+    {
+        let edited = state.composer.text.trim_end();
+        edit.saved_text = if edit.saved_text.trim().is_empty() {
+            edited.to_owned()
+        } else {
+            format!("{edited}\n\n{}", edit.saved_text)
+        };
+    }
     state.cancel_edit_turn();
     quick_action::reset(state);
     #[cfg(any(test, target_os = "ios", target_os = "android"))]

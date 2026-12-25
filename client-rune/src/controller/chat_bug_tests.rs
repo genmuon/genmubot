@@ -169,8 +169,8 @@ fn c3_rollback_pending_send_preserves_preexisting_draft_after_forget_and_off_con
     assert_eq!(state.composer.text, "Edited prompt\n\nPre-existing draft");
 }
 
-// Bug C4: apply_session_reset must restore the pre-existing draft during editing_turn and
-// preserve both edited text and pre-existing draft when an edited send is in flight.
+// Bug C4: apply_session_reset must preserve both the edited text and the pre-existing draft,
+// while the turn is being edited as well as when its edited send is in flight.
 #[test]
 fn c4_session_reset_restores_preexisting_draft_during_editing_turn() {
     // Active editing_turn (no pending send): session reset restores pre-existing draft & media.
@@ -184,7 +184,9 @@ fn c4_session_reset_restores_preexisting_draft_during_editing_turn() {
         Default::default(),
     )
     .unwrap();
-    state.retry_sources.insert("turn-1".into(), orig_snapshot);
+    state
+        .retry_sources
+        .insert("turn-1".into(), orig_snapshot.clone());
     state.composer = TextEdit::new("Saved pre-edit draft");
     state.draft_attachments.insert(
         "alpha".into(),
@@ -200,12 +202,34 @@ fn c4_session_reset_restores_preexisting_draft_during_editing_turn() {
 
     apply(&mut state, Event::SessionReset, &mut Tx::default());
     assert!(state.editing_turn.is_none());
-    assert_eq!(state.composer.text, "Saved pre-edit draft");
+    assert_eq!(
+        state.composer.text,
+        "Half-edited turn\n\nSaved pre-edit draft"
+    );
     assert_eq!(
         state.drafts.get("alpha").map(String::as_str),
-        Some("Saved pre-edit draft")
+        Some("Half-edited turn\n\nSaved pre-edit draft")
     );
     assert_eq!(state.selected_repositories(), ["org/repo"]);
+
+    // The original message is still in the chat, so only an edit of it is kept.
+    for (saved, edited, kept) in [
+        ("", "Half-edited turn", "Half-edited turn"),
+        ("", "Original prompt", ""),
+        ("Saved draft", "Original prompt", "Saved draft"),
+        ("Saved draft", " ", "Saved draft"),
+    ] {
+        let mut state = ready_state();
+        state
+            .retry_sources
+            .insert("turn-1".into(), orig_snapshot.clone());
+        state.composer = TextEdit::new(saved);
+        state.begin_edit_turn("turn-1");
+        state.composer = TextEdit::new(edited);
+        apply(&mut state, Event::SessionReset, &mut Tx::default());
+        assert_eq!(state.composer.text, kept, "{saved:?} {edited:?}");
+        assert_eq!(state.drafts["alpha"], kept, "{saved:?} {edited:?}");
+    }
 
     // In-flight edited pending_send: session reset preserves both sent edit and pre-edit draft.
     let mut state = ready_state();
@@ -249,7 +273,10 @@ fn c5_finish_resume_unwedges_main_after_closed_and_find_older_reads() {
     }
     assert!(!state.recovering_main_chat);
     assert!(!state.chat_loading);
-    assert!(state.chat_read_error.is_some());
+    let words: serde_json::Value =
+        serde_json::from_str(include_str!("../../../shared/locales/en.json")).unwrap();
+    let error = state.chat_read_error.unwrap();
+    assert!(words["ui"][&error].is_string(), "untranslated: {error}");
 
     // 2. Dropped ChatRead::Older(Some(location, serial)) un-wedges search.reading_history.
     let scope = Scope::new(7, "alpha", None);
@@ -270,7 +297,8 @@ fn c5_finish_resume_unwedges_main_after_closed_and_find_older_reads() {
     }
     assert!(!state.search.reading_history);
     assert!(state.search.location.is_none());
-    assert!(state.error.is_some());
+    let error = state.error.unwrap();
+    assert!(words["ui"][&error].is_string(), "untranslated: {error}");
 }
 
 // Bug C6: worker.rs must clear self.retries on complete_send(Ok) so a 2nd Regenerate on a turn
