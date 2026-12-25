@@ -313,7 +313,8 @@ fn rsvp_badge(k: &Kit, status: &str) -> Option<El> {
     let (label, tone) = match status {
         "declined" => ("已拒绝", Tone::Danger),
         "tentative" => ("待定", Tone::Warning),
-        _ => return None,
+        "accepted" => return None,
+        _ => ("未回复", Tone::Plain),
     };
     Some(badge(tr(label), tone, k))
 }

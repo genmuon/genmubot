@@ -3644,7 +3644,7 @@ impl Axis {
             .iter()
             .map(|(_, words)| text_width_ceil(words, tnum_font(cx.k, 12.0, 400.0)))
             .fold(0.0, f32::max);
-        let gutter = (widest + 8.0).clamp(36.0, 72.0);
+        let gutter = (widest + 8.0).max(36.0);
         (gutter <= cx.room * 0.4).then_some(Self { ticks, gutter })
     }
     fn scale(&self) -> ChartScale {
