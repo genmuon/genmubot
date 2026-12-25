@@ -591,6 +591,75 @@ fn a_widget_card_is_named_on_top_and_its_figures_and_rows_line_up() {
 }
 
 #[test]
+fn awkward_words_in_a_widget_stay_inside_their_card_and_off_their_neighbours() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ source: "账" },
+  rows(row({ title: "Review contract", value: "Waiting for legal" }), row({ title: "Pay the invoice", value: "Today" }),
+    text("Updated every morning from the bank")),
+  columns(ring({ value: 1, max: 2 }), pairs([["クレジットカード", "¥32,100", "accent"]])),
+  columns(stat({ label: "余额", value: "$4,820.50", press: () => {} }), text("旁边")),
+  grid({ min: 40 }, ...Array.from({ length: 13 }, (_, n) => stat({ label: `h${n}`, value: "9°" }))),
+  grid({ min: 40 }, stat({ label: "本月", value: "$120,00", press: () => {} }), stat({ label: "范围", value: "Day", press: () => {} }), stat({ label: "全部", value: "All", press: () => {} }))) })"#,
+    );
+    let all = rt.elements();
+    let card = el_key_rect(&all, "widget-card-r");
+    let right = card[0] + card[2] - 12.0;
+    // One long value, or a line of words in the list, takes nothing from another row's title.
+    let (name, value) = (
+        el_text_rect(&all, "Pay the invoice"),
+        el_text_rect(&all, "Today"),
+    );
+    assert!(name[3] < 24.0 && name[2] > 80.0, "{name:?}");
+    assert!(value[0] >= name[0] + name[2] && value[0] + value[2] <= right + 1.0);
+    // A long name in a narrow column folds inside it.
+    let legend = el_text_rect(&all, "クレジットカード");
+    assert!(legend[0] + legend[2] <= right + 1.0, "{legend:?} {card:?}");
+    // A figure stays inside the key it is on.
+    let (key, figure) = (
+        el_key_rect(&all, "widget-stat-r.2.0"),
+        el_text_rect(&all, "$4,820.50"),
+    );
+    assert!(
+        figure[0] + figure[2] <= key[0] + key[2],
+        "{key:?} {figure:?}"
+    );
+    // Thirteen short figures take the few lines they fit on.
+    let hour = |n: usize| el_key_rect(&all, &format!("widget-stat-r.3.{n}"));
+    let mut lines: Vec<i32> = (0..13).map(|n| hour(n)[1] as i32).collect();
+    lines.dedup();
+    assert!(lines.len() <= 3, "{lines:?}");
+    // The last of three keys fills its line instead of leaving a place open.
+    let tile = |n: usize| el_key_rect(&all, &format!("widget-stat-r.4.{n}"));
+    assert_eq!(tile(0)[1], tile(1)[1]);
+    assert!(tile(2)[1] > tile(0)[1] && (tile(2)[0] + tile(2)[2] - right).abs() < 1.0);
+}
+
+#[test]
+fn a_figure_keeps_the_focus_when_fewer_fit_on_a_line() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"let long = false;
+widget({ view: () => card({ title: long ? "长" : "短" },
+  grid({ min: 40 }, stat({ label: "本月", value: long ? "$128,400.00" : "$128", press: () => {} }),
+    stat({ label: "范围", value: "Day", press: () => { long = !long; } }))) })"#,
+    );
+    rt.update(|_, tx| tx.focus("widget-stat-r.0.1", true));
+    rt.frame(0.0);
+    let at = |rt: &rune::Runtime<State>, n: usize| {
+        el_key_rect(&rt.elements(), &format!("widget-stat-r.0.{n}"))[1]
+    };
+    assert_eq!(at(&rt, 0), at(&rt, 1));
+    key_press(&mut rt, Key::Text(" ".into()));
+    settle_rt(&mut rt);
+    assert!(rt.shows("长") && at(&rt, 1) > at(&rt, 0));
+    // The same figure is pressed again, not its neighbour.
+    key_press(&mut rt, Key::Text(" ".into()));
+    settle_rt(&mut rt);
+    assert!(rt.shows("短"));
+}
+
+#[test]
 fn a_grid_beside_another_part_counts_its_own_half_of_the_pane() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),

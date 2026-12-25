@@ -1524,13 +1524,17 @@ fn pairs(cx: &Cx, node: &Value) -> El {
     }
     let digits = tnum_font(k, 13.0, 500.0);
     vcol(4.0).children(props(node).list("items").iter().map(|p| {
-        let least = text_width_ceil(s_or(&p[0]), font(k, 13.0, 400.0)).min(120.0);
+        let mark = color(k, p[2].as_str());
+        let dotted = mark.map_or(0.0, |_| 8.0 + GAP);
+        let least = text_width_ceil(s_or(&p[0]), font(k, 13.0, 400.0))
+            .min(120.0)
+            .min((cx.room - dotted).max(0.0));
         let lbl = wmuted(k, 13.0, s_or(&p[0]).to_owned())
             .min_w(least)
             .shrink();
-        let lbl = match color(k, p[2].as_str()) {
+        let lbl = match mark {
             Some(ink) => row()
-                .min_w(least + 8.0 + GAP)
+                .min_w(least + dotted)
                 .gap(GAP)
                 .center_y()
                 .shrink()
@@ -1922,12 +1926,16 @@ fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
             let (id, kit, room) = (cx.id.to_owned(), k.clone(), cx.room);
             let card = cx.card.map(|c| json!({"p": props(c)}));
             let (path, key_path, rows) = (path.to_owned(), path.to_owned(), Arc::new(rows.clone()));
+            let fit = cx.rows;
             return stack(crate::view::virtual_column()).virtual_rows(
                 rows.len(),
                 46.0,
                 move |_: &State, i| format!("widget-slot-{key_path}.{i}").into(),
                 move |s: &State, i| {
-                    let cx = Cx::widget(s, &kit, &id, room, card.as_ref());
+                    let cx = Cx {
+                        rows: fit,
+                        ..Cx::widget(s, &kit, &id, room, card.as_ref())
+                    };
                     let r = &rows[i];
                     col()
                         .w_full()
@@ -2578,11 +2586,15 @@ fn row_fit(cx: &Cx, rows: &[Value]) -> RowFit {
     let width = |n: &Value, key: &str, face| {
         str_of(n, key).map_or(0.0, |words| text_width_ceil(words, face))
     };
-    let widest = |of: &dyn Fn(&Value) -> f32| rows.iter().map(of).fold(0.0, f32::max);
-    let value = widest(&|n| width(n, "value", tnum_font(k, 13.0, 500.0)));
-    let ends: Option<Vec<f32>> = rows.iter().map(|n| row_end(cx, n)).collect();
-    let end = ends.map_or(0.0, |ends| ends.into_iter().fold(0.0, f32::max));
-    let under = rows.iter().any(|n| {
+    let rows = || rows.iter().filter(|n| tag(n) == "row");
+    // Words too long for a column keep to their own row, or every title would pay for them.
+    let most = cx.room * 0.4;
+    let column = |w: f32, n: f32| if n <= most { w.max(n) } else { w };
+    let figure = |n: &Value| width(n, "value", tnum_font(k, 13.0, 500.0));
+    let value = rows().map(figure).fold(0.0, column);
+    let ends: Option<Vec<f32>> = rows().map(|n| row_end(cx, n)).collect();
+    let end = ends.map_or(0.0, |ends| ends.into_iter().fold(0.0, column));
+    let under = rows().any(|n| {
         let marks: f32 = [("icon", 24.0), ("logo", 28.0), ("image", 48.0)]
             .iter()
             .filter(|(key, _)| str_of(n, key).is_some())
@@ -2595,17 +2607,14 @@ fn row_fit(cx: &Cx, rows: &[Value]) -> RowFit {
             .map(|note| text_width_ceil(note, small) + 8.0)
             .sum();
         let said = width(n, "meta", small) + notes;
-        let tail = if end > 0.0 {
-            end + 8.0
-        } else {
-            row_end(cx, n).map_or(48.0 * n.list("c").len() as f32, |w| w + 8.0)
-        };
+        let tail = row_end(cx, n).map_or(48.0 * n.list("c").len() as f32, |w| w.max(end) + 8.0);
         let tag_w = match width(n, "tag", small) {
             0.0 => 0.0,
             w => w + 24.0,
         };
         let title = width(n, "title", font(k, 13.0, 500.0)).min(120.0);
-        said > 0.0 && cx.room - marks - tag_w - tail - (value + 8.0) - (said + 8.0) < title
+        let value = figure(n).max(value) + 8.0;
+        said > 0.0 && cx.room - marks - tag_w - tail - value - (said + 8.0) < title
     });
     RowFit { value, end, under }
 }
@@ -2725,7 +2734,9 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         && if reply {
             left < apart && cx.room - taken - narrow < least
         } else {
-            fit.under || cx.room - taken - wide(&asides) < least
+            // The rows of a list fold together or not at all.
+            cx.rows
+                .map_or_else(|| cx.room - taken - wide(&asides) < least, |fit| fit.under)
         };
     while !reply
         && asides.len() > 1
@@ -3010,32 +3021,30 @@ fn figure_group(cx: &Cx, node: &Value, path: &str) -> El {
     let need = if keys { need.max(72.0) } else { need };
     let fit = ((cx.room + GAP) / (need + GAP)) as usize;
     let count = cells.len();
-    let cols = if fit >= count {
-        count
-    } else {
-        (2..=fit)
-            .rev()
-            .min_by_key(|c| (c - count % c) % c)
-            .unwrap_or(1)
-    };
+    // As few lines as they fit on, and of those the ones that leave the fewest places open.
+    let cols = (1..=fit.clamp(1, count))
+        .rev()
+        .min_by_key(|c| (count.div_ceil(*c), (c - count % c) % c))
+        .unwrap_or(1);
     let inside = Cx {
         keys,
-        room: each_of(cx, cols),
-        ..*cx
+        ..cx.with_room(each_of(cx, cols))
     };
-    let mut cells = children(&inside, node, path)
-        .into_iter()
-        .map(flex)
-        .peekable();
-    let mut lines = vcol(if keys { GAP } else { GAP * 1.5 });
-    while cells.peek().is_some() {
-        let mut line: Vec<El> = cells.by_ref().take(cols).collect();
-        if !keys {
-            line.resize_with(cols, || flex(el()));
-        }
-        lines = lines.child(row().w_full().gap(GAP).children(line));
+    // The cells stay direct children, so one keeps its focus when their number to a line changes.
+    let cells = children(&inside, node, path).into_iter();
+    if keys {
+        let least = (inside.room - 0.5).max(0.0);
+        row()
+            .w_full()
+            .gap(GAP)
+            .flex_wrap()
+            .children(cells.map(|c| c.min_w(least).grow(1.0)))
+    } else {
+        el().w_full()
+            .gaps(GAP * 1.5, GAP)
+            .equal_columns(cols)
+            .children(cells.map(|c| c.min_w(0.0)))
     }
-    lines
 }
 
 fn stat(cx: &Cx, node: &Value) -> El {
@@ -3070,8 +3079,9 @@ fn stat(cx: &Cx, node: &Value) -> El {
     .child(muted(k, 12.0, label.to_owned()).max_lines(1))
     .child({
         let whole = text_width_ceil(&amount, tnum_font(k, 20.0, 600.0));
+        let room = cx.room - if flat { 0.0 } else { 20.0 };
         ntxt(k, 20.0, 600.0, k.c.text_base, amount)
-            .min_w(if whole <= cx.room { whole } else { 0.0 })
+            .min_w(if whole <= room { whole } else { 0.0 })
             .wrap_anywhere()
     });
     if selected {
