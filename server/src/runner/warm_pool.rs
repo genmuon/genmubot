@@ -497,6 +497,14 @@ impl WarmPool {
         drop(to_drop);
     }
 
+    /// The process groups kept warm between turns.
+    #[cfg(unix)]
+    pub(crate) fn groups(&self) -> Vec<u32> {
+        let state = self.state.lock().unwrap();
+        let entries = state.entries.values();
+        entries.filter_map(|entry| entry.codex.pid()).collect()
+    }
+
     pub fn evict_slot(&self, slot: &WarmSlot) {
         let removed = self.state.lock().unwrap().entries.remove(slot);
         drop(removed);

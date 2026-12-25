@@ -455,6 +455,14 @@ pub(super) async fn owner_hosts<'a>(origins: impl IntoIterator<Item = &'a String
     hosts.dedup();
     hosts
 }
+/// `path` as a glob that covers it whatever its names hold: neither CLI has an escape both its
+/// file tools and its sandbox know, and `?` stands for any one character in all of them.
+fn as_glob(path: &str) -> String {
+    path.replace(
+        |c| matches!(c, '[' | ']' | '{' | '}') || (c == '\\' && !cfg!(windows)),
+        "?",
+    )
+}
 pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
     let mut rules = vec![r#"":root"="read""#.to_string()];
     if access == Access::Workspace {
@@ -477,7 +485,17 @@ pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
                 Some(*path) != walls.vault_root.as_ref() && Some(*path) != walls.vault.as_ref()
             })
             .chain(&walls.vault_root)
-            .map(|p| format!("{}=\"none\"", json!(p.to_string_lossy()))),
+            .flat_map(|p| {
+                let path = p.to_string_lossy();
+                // Codex reads a path with one of these as a glob, which closes only what it names.
+                if path.contains(['[', ']', '*', '?']) {
+                    let path = as_glob(&path);
+                    vec![format!("{path}/**"), path]
+                } else {
+                    vec![path.into_owned()]
+                }
+            })
+            .map(|path| format!("{}=\"none\"", json!(path))),
     );
     if let Some(vault) = &walls.vault {
         rules.push(format!(r#"{}="read""#, json!(vault.to_string_lossy())));
@@ -705,7 +723,9 @@ pub(super) fn claude_settings(a: &crate::App, access: Access, walls: &Walls) -> 
             } else {
                 ""
             };
-            format!("Read(/{}{tail})", p.display())
+            // The file tools and the shell sandbox both read these as globs.
+            let path = as_glob(&p.display().to_string());
+            format!("Read(/{path}{tail})")
         })
         .collect();
     if access == Access::ReadOnly {
@@ -961,6 +981,18 @@ pub(super) fn opencode_config_for_mode(
         config["permission"]["webfetch"] = "deny".into();
     }
     config
+}
+
+/// A project's OpenCode config may start MCP commands and plugins outside the shell permission.
+/// Where those could reach this computer's own services, OpenCode reads none of it.
+pub(super) fn skip_opencode_project_config(
+    command: &mut tokio::process::Command,
+    provider: &str,
+    open_network: bool,
+) {
+    if provider == "opencode" && open_network {
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1");
+    }
 }
 
 pub(super) fn team_opencode_args(
@@ -1759,6 +1791,23 @@ mod plan_mode_tests {
                 cfg["provider"]["google"]["options"]["apiKey"],
                 "{file:/tmp/google-vendor.key}"
             );
+        }
+    }
+
+    #[test]
+    fn opencode_reads_no_project_config_where_the_network_is_open() {
+        for provider in ["opencode", "claude", "codex", "gemini"] {
+            for open_network in [false, true] {
+                let mut command = tokio::process::Command::new(provider);
+                skip_opencode_project_config(&mut command, provider, open_network);
+                let env: Vec<_> = command.as_std().get_envs().collect();
+                if provider == "opencode" && open_network {
+                    let key = std::ffi::OsStr::new("OPENCODE_DISABLE_PROJECT_CONFIG");
+                    assert_eq!(env, [(key, Some(std::ffi::OsStr::new("1")))]);
+                } else {
+                    assert!(env.is_empty(), "{provider} open={open_network}");
+                }
+            }
         }
     }
 

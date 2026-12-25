@@ -356,6 +356,10 @@ impl Chat {
         let mut path = self.path(bot, thread, false)?;
         if self.can_poll_delta_only(bot, thread, room) {
             path.push_str("&delta_only=true");
+            // The server answers in full when more than the running reply changed since.
+            if let Some(details) = self.body["details"].as_u64() {
+                path.push_str(&format!("&details={details}"));
+            }
         }
         Some(path)
     }
@@ -527,6 +531,9 @@ impl Chat {
 
     fn accept(&mut self, result: Value, before: bool) -> Result<bool, String> {
         if self.unchanged(&result, before) {
+            if let Some(details) = result.get("details") {
+                self.body["details"] = details.clone();
+            }
             return Ok(false);
         }
         self.merge(result, before)?;
@@ -6817,6 +6824,25 @@ mod etag_tests {
             .filter(|e| e["kind"] == "user_message" && e["task_id"] == "t-fast")
             .count();
         assert_eq!(user_fast_count, 1);
+
+        // What a full reply said about its details goes back with the next short poll, also when
+        // nothing else in it was new, and a short reply keeps it.
+        for (details, delta_only) in [(4, false), (5, false), (9, true)] {
+            let mut reply = chat.body.clone();
+            reply["entries"] = json!([]);
+            reply["details"] = json!(details);
+            if delta_only {
+                reply = json!({"delta_only": true, "next_cursor": 8, "has_more": false});
+            }
+            assert!(!chat.accept(reply, false).unwrap());
+            assert_eq!(
+                chat.live_path("alpha", None, false),
+                Some(format!(
+                    "/bots/alpha/chat?after=8&delta_only=true&details={}",
+                    details.min(5)
+                ))
+            );
+        }
 
         // Once the server omits delta_only on completion, full metadata replacement resumes.
         chat.merge(

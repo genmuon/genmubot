@@ -915,6 +915,51 @@ async fn another_launch_cannot_replace_the_registered_worker() {
     assert!(*rx.borrow());
 }
 #[tokio::test]
+async fn a_turn_survives_a_panic_that_held_the_database_lock() {
+    let (a, _d) = with_bot();
+    a.db()
+        .execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','queued','t');
+             INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','hello');",
+        )
+        .unwrap();
+    let poison = || {
+        let a = a.clone();
+        let panicked = std::thread::spawn(move || {
+            let _held = a.db();
+            panic!("fixture panic with the lock held");
+        });
+        assert!(panicked.join().is_err());
+    };
+    let mut meta = load_worker_task_meta(&a, "t", "b");
+    let (_stop, rx) = watch::channel(false);
+    poison();
+    assert!(launch(a.clone(), "t".into()));
+    // This test plays the worker's part, so the real one stops before it claims the turn.
+    let _ = a.stops.lock().unwrap()["t"].send(true);
+    poison();
+    assert!(claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).is_some());
+    wait_workers(&a).await;
+
+    poison();
+    let (output, writer) = spawn_writer(&a, "t");
+    output
+        .send(("output".into(), json!({"type":"result","result":"done"})))
+        .await
+        .unwrap();
+    drop(output);
+    settle_turn(&a, "t", "b", "codex", Ok(()), false, writer).await;
+    let ended: (String, i64) = a
+        .db()
+        .query_row(
+            "SELECT status,(SELECT count(*) FROM events WHERE task_id='t' AND kind='output') FROM tasks WHERE id='t'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ended, ("completed".into(), 1));
+}
+#[tokio::test]
 async fn a_worker_that_panics_leaves_its_bot_free() {
     let a = test_app();
     {
@@ -1621,6 +1666,12 @@ fn failover_error_classifier_covers_transient_and_rejects_permanent_errors() {
         "504 Gateway Timeout",
         "API Error: stream timed out",
         "API Error: network Upstream request timed out",
+        "API Error: stream api_error: Internal server error",
+        "API Error: incomplete model stream",
+        "API Error: response stopped by upstream (insufficient_system_resource)",
+        "API Error: stream Upstream response stream interrupted",
+        "API Error: stream Upstream connection failed",
+        "API Error: stream Upstream request timed out",
     ] {
         assert!(is_failover_eligible_error(err), "expected eligible: {err}");
         assert_eq!(failover_reason(err), Some("upstream_error"), "err={err}");

@@ -283,7 +283,8 @@ fn own(target: &crate::hooks::RemoteTarget) -> Result<(), ApiError> {
         })
 }
 
-/// The owner's home folder and shell: a desktop backend's own HOME is the app's profile.
+/// The owner's home folder and shell. `cli_home` where the system is not asked: a desktop
+/// backend's own HOME is the app's profile.
 fn account(a: &App) -> (PathBuf, Option<String>) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some((home, shell)) = crate::service::account() {
@@ -293,7 +294,7 @@ fn account(a: &App) -> (PathBuf, Option<String>) {
     let shell = std::env::var("SHELL").ok();
     #[cfg(not(unix))]
     let shell = None;
-    (a.profile.home.clone(), shell)
+    (a.profile.cli_home().to_path_buf(), shell)
 }
 
 /// `~/x` from the home folder, a relative path from there too.
@@ -525,10 +526,13 @@ fn shell_command(
 ) -> std::io::Result<tokio::process::Command> {
     #[cfg(windows)]
     {
-        let _ = (shell, line, home);
+        let _ = (shell, line);
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
             .arg(WINDOWS_DEVICE_SHELL)
+            // The shell it starts inherits these.
+            .env("HOME", home)
+            .env("USERPROFILE", home)
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         Ok(command)
     }
@@ -757,6 +761,24 @@ mod tests {
         assert_eq!(place("~", home), home);
         assert_eq!(place("a", home), home.join("a"));
         assert_eq!(place("/etc/hosts", home), PathBuf::from("/etc/hosts"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_runs_from_the_accounts_home_not_the_apps_profile() {
+        let mut a = crate::solo_app();
+        let mut profile = (*a.profile).clone();
+        profile.history = Some("C:\\Users\\ann".into());
+        a.profile = Arc::new(profile);
+        let (home, shell) = account(&a);
+        assert_eq!(home, PathBuf::from("C:\\Users\\ann"));
+        let command = shell_command(shell, "dir", &home).unwrap();
+        for name in ["HOME", "USERPROFILE"] {
+            assert!(command
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == name && value == Some(home.as_os_str())));
+        }
     }
 
     #[tokio::test]

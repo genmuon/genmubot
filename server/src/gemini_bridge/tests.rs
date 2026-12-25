@@ -1204,6 +1204,7 @@ fn launch_envelope_round_trips_and_sse_line_cap_is_enforced() {
         credential: Some("secret-key".into()),
         lease_endpoint: Some("http://127.0.0.1:12345".into()),
         lease_token: Some("tok-abc".into()),
+        context_window: Some(300_000),
     };
     let encoded = env.encode(LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
     let decoded = LaunchEnvelope::decode(encoded, LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
@@ -1214,6 +1215,7 @@ fn launch_envelope_round_trips_and_sse_line_cap_is_enforced() {
         Some("http://127.0.0.1:12345")
     );
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+    assert_eq!(decoded.context_window, Some(300_000));
 
     let plain =
         LaunchEnvelope::decode("raw prompt".into(), LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
@@ -1349,8 +1351,13 @@ async fn offline_commands_disables_run_command_and_safety_block_returns_error() 
 }
 
 #[tokio::test]
-async fn a_gemini_answer_cut_at_max_tokens_says_so_on_its_result() {
-    for (finish, cut) in [("MAX_TOKENS", true), ("STOP", false)] {
+async fn a_gemini_answer_cut_or_broken_off_says_so_on_its_result() {
+    for (finish, cut, broken) in [
+        ("MAX_TOKENS", true, false),
+        ("STOP", false, false),
+        ("MALFORMED_FUNCTION_CALL", false, true),
+        ("OTHER", false, true),
+    ] {
         let workspace = tempfile::tempdir().unwrap();
         let sessions = tempfile::tempdir().unwrap();
         let app = Router::new().route(
@@ -1380,7 +1387,7 @@ async fn a_gemini_answer_cut_at_max_tokens_says_so_on_its_result() {
             sessions_dir: sessions.path().to_path_buf(),
         };
         let mut emitted = Vec::new();
-        run_bridge(
+        let run = run_bridge(
             cli,
             "hi".into(),
             workspace.path().to_path_buf(),
@@ -1391,9 +1398,15 @@ async fn a_gemini_answer_cut_at_max_tokens_says_so_on_its_result() {
                 Ok(())
             },
         )
-        .await
-        .unwrap();
+        .await;
         server.abort();
+        if broken {
+            // The part that did arrive is no finished reply.
+            assert!(run.unwrap_err().contains(finish));
+            assert_eq!(emitted.last().unwrap()["subtype"], "error_during_execution");
+            continue;
+        }
+        run.unwrap();
         // The run still succeeds with the words it got; only a cut answer carries the reason.
         let done = emitted.last().unwrap();
         assert_eq!(

@@ -730,7 +730,9 @@ pub fn trash(keep: &FsPath) -> Vec<(String, Discarded)> {
     all.retain(|(id, meta)| {
         let fresh = meta.deleted >= cutoff;
         if !fresh {
-            purge(keep, id);
+            if let Err(error) = purge(keep, id) {
+                eprintln!("Failed to remove an expired space trash entry: {error}");
+            }
         }
         fresh && payload(keep, id, meta).symlink_metadata().is_ok()
     });
@@ -772,24 +774,30 @@ pub fn take_back(
 
 fn retire_restored(shifted: Shifted, from: &FsPath, dir: &FsPath) -> io::Result<()> {
     // Across volumes, leave the complete trash item available until the live copy commits.
-    // Then retire its name first: recursive cleanup can fail on read-only descendants.
+    // Then retire its name first: recursive cleanup can still fail.
     if let Shifted::Copied = shifted {
         std::fs::rename(from, from.with_file_name(".restored"))
             .map_err(|_| io::Error::other("资料已放回，回收站仍保留副本"))?;
     }
-    if let Err(error) = std::fs::remove_dir_all(dir) {
+    if let Err(error) = crate::backup::remove_tree(dir) {
         eprintln!("Failed to clean up restored space trash entry: {error}");
     }
     Ok(())
 }
 
-/// Gone for good, with its versions.
-pub fn purge(keep: &FsPath, id: &str) {
+/// Gone for good, with its versions. `meta.json` and the versions go last, so what could not be
+/// removed stays listed and can be tried again.
+pub fn purge(keep: &FsPath, id: &str) -> io::Result<()> {
     if trash_meta(keep, id).is_none() {
-        return;
+        return Ok(());
     }
-    let _ = std::fs::remove_dir_all(trash_dir(keep).join(id));
+    let dir = trash_dir(keep).join(id);
+    match crate::backup::remove_tree(&dir.join("item")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => std::fs::remove_dir_all(dir)?,
+    }
     forget(keep, &binned(id));
+    Ok(())
 }
 
 pub fn item(id: &str, meta: &Discarded, prefix: &str) -> Value {

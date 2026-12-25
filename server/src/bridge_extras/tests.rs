@@ -776,6 +776,17 @@ fn context_budget_and_subagent_task_parsing_cover_edges() {
     assert_eq!(model_context_budget_tokens("claude-sonnet-4-6"), 200_000);
     assert_eq!(model_context_budget_tokens("gemini-2.5-pro"), 1_000_000);
     assert_eq!(model_context_budget_tokens("unknown-model-xyz-999"), 64_000);
+    // A bridge keeps the window its launch told it.
+    crate::usage::set_context_window("Relay/told-model-xyz[high]", None);
+    assert_eq!(
+        model_context_budget_tokens("Relay/told-model-xyz[high]"),
+        64_000
+    );
+    crate::usage::set_context_window("Relay/told-model-xyz[high]", Some(300_000));
+    assert_eq!(
+        model_context_budget_tokens("Relay/told-model-xyz[high]"),
+        300_000
+    );
 
     // Single-task convenience format.
     let single = parse_subagent_tasks(&json!({"prompt": "Inspect auth.rs"})).unwrap();
@@ -1005,6 +1016,17 @@ fn extract_docx_xlsx_pptx_and_pdf_fixtures() {
         .unwrap()
         .unwrap();
     assert!(!docx_doc.truncated);
+    // A document nested far past the stack says it was cut instead of ending the process.
+    let deep = format!(
+        "<d><p><t>Before</t></p>{}{}</d>",
+        "<a>".repeat(100_000),
+        "</a>".repeat(100_000)
+    );
+    let deep = build_test_zip(&[("word/document.xml", deep.as_bytes(), true)]);
+    let deep = extract_office_or_pdf_text(Path::new("deep.docx"), &deep, 64 * 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!((deep.text.as_str(), deep.truncated), ("Before", true));
     let docx_text = docx_doc.text;
     assert!(
         docx_text.contains("Hello & Welcome\tQ1 <2026>"),
@@ -1732,6 +1754,18 @@ fn redact_bearer_and_oauth_tokens_handles_utf8_and_edge_cases() {
         redact_bearer_and_oauth_tokens("`Bearer abcdefghijklmnopqrst`"),
         "`Bearer [REDACTED]`"
     );
+
+    // Tokens of other shapes go whole, not only as far as their first `|` or `:`.
+    for token in [
+        "12|AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+        "org-42:s3cr3tValue99887766554433",
+        "1234567890:AAEhBOweik6ad9r_QXMENQjcrGbqCr4K-bc",
+    ] {
+        assert_eq!(
+            redact_bearer_and_oauth_tokens(&format!("Authorization: Bearer {token}, next")),
+            "Authorization: Bearer [REDACTED], next"
+        );
+    }
 
     // Empty token edge cases must terminate without looping or corrupting surrounding text.
     assert_eq!(redact_bearer_and_oauth_tokens("Bearer "), "Bearer ");

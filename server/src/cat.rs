@@ -229,11 +229,13 @@ pub async fn claim(State(a): State<App>, Json(b): Json<Claim>) -> ApiResult {
     Ok(Json(bot))
 }
 /// The cat locks `access = 'workspace'`, so auto-selection only picks engines that can run
-/// Workspace mode on this OS (never `cursor`, and `antigravity` only on macOS Seatbelt).
-fn supports_workspace_on(provider: &str, macos: bool) -> bool {
+/// Workspace mode on this `std::env::consts::OS` (never `cursor`, `antigravity` only on macOS
+/// Seatbelt, and `opencode` not on Linux, whose Bubblewrap leaves the network open).
+fn supports_workspace_on(provider: &str, os: &str) -> bool {
     match provider {
-        "codex" | "claude" | "opencode" => true,
-        "antigravity" => macos,
+        "codex" | "claude" => true,
+        "opencode" => os != "linux",
+        "antigravity" => os == "macos",
         _ => false,
     }
 }
@@ -242,11 +244,11 @@ fn choose_provider(
     preferred: Option<&str>,
     catalog: &Value,
     team: bool,
-    macos: bool,
+    os: &str,
     signed_in: impl Fn(&str) -> Option<bool>,
 ) -> Option<String> {
     let installed: Vec<&str> = bot_config::installed_bot_engines(catalog, team)
-        .filter(|id| supports_workspace_on(id, macos))
+        .filter(|id| supports_workspace_on(id, os))
         .collect();
     if installed.is_empty() {
         return None;
@@ -314,11 +316,11 @@ fn choose_target(
     catalog: &Value,
     vendors: &[VendorCandidate],
     team: bool,
-    macos: bool,
+    os: &str,
     signed_in: impl Fn(&str) -> Option<bool>,
 ) -> Option<CatTarget> {
     let installed: Vec<&str> = bot_config::installed_bot_engines(catalog, team)
-        .filter(|id| supports_workspace_on(id, macos))
+        .filter(|id| supports_workspace_on(id, os))
         .collect();
     let chosen = pick_vendor_candidate(
         default_vendor,
@@ -329,7 +331,7 @@ fn choose_target(
     let default = chosen.is_some_and(|(id, ..)| Some(id.as_str()) == default_vendor);
     if !installed.is_empty() && !default {
         // None keeps the preferred engine, which is installed.
-        return choose_provider(preferred, catalog, team, macos, signed_in)
+        return choose_provider(preferred, catalog, team, os, signed_in)
             .or_else(|| preferred.map(str::to_owned))
             .map(|engine| CatTarget {
                 engine,
@@ -364,7 +366,7 @@ async fn adopt(a: &App, name: String) -> Result<String, ApiError> {
                 &catalog,
                 &vendors,
                 a.hooks.policy().in_team(a),
-                cfg!(target_os = "macos"),
+                std::env::consts::OS,
                 |id| providers::signed_in_lately(&a.probes, id),
             ) {
                 Some(CatTarget {
@@ -456,16 +458,22 @@ fn initialize(
 }
 
 /// If the Cat currently points at an uninstalled CLI (with no explicit vendor), switch it to a
-/// configured API vendor so it can answer out of the box on zero-CLI machines.
+/// configured API vendor so it can answer out of the box on zero-CLI machines. Off an engine that
+/// cannot run its locked Workspace mode here, it also goes to an installed CLI that can.
 pub fn refresh_vendor_fallback(a: &App, c: &Connection, bot: &str) -> Result<(), ApiError> {
+    refresh_vendor_fallback_on(a, c, bot, std::env::consts::OS)
+}
+
+fn refresh_vendor_fallback_on(
+    a: &App,
+    c: &Connection,
+    bot: &str,
+    os: &str,
+) -> Result<(), ApiError> {
     if !is(c, bot)? {
         return Ok(());
     }
     if a.hooks.policy().company_models(a) {
-        return Ok(());
-    }
-    let choice = bot_config::model_choice(c, bot);
-    if choice.vendor.is_some() {
         return Ok(());
     }
     let Some(current_provider): Option<String> = c
@@ -474,29 +482,62 @@ pub fn refresh_vendor_fallback(a: &App, c: &Connection, bot: &str) -> Result<(),
     else {
         return Ok(());
     };
+    let supported = supports_workspace_on(&current_provider, os);
+    if bot_config::model_choice(c, bot)
+        .vendor
+        .is_some_and(|vendor| {
+            // Console runs on the built-in runner, every other OpenCode vendor on the CLI.
+            supported || current_provider != "opencode" || vendor == providers::OPENCODE_CONSOLE
+        })
+    {
+        return Ok(());
+    }
     let catalog = runner::catalog(a);
-    let current_installed =
-        bot_config::installed_bot_engines(&catalog, a.hooks.policy().in_team(a)).any(|id| {
-            id == current_provider && supports_workspace_on(id, cfg!(target_os = "macos"))
-        });
-    if current_installed {
+    let team = a.hooks.policy().in_team(a);
+    let installed: Vec<&str> = bot_config::installed_bot_engines(&catalog, team)
+        .filter(|id| supports_workspace_on(id, os))
+        .collect();
+    if installed.contains(&current_provider.as_str()) {
         return Ok(());
     }
-    let opencode_installed =
-        bot_config::installed_bot_engines(&catalog, a.hooks.policy().in_team(a))
-            .any(|id| id == "opencode");
     let vendors = providers::cat_vendor_candidates(a, c);
-    if vendors.is_empty() {
-        return Ok(());
-    }
     let default_vendor = settings::default_vendor(c)?;
-    let Some((vendor, engine, model)) = pick_vendor_candidate(
+    let target = pick_vendor_candidate(
         default_vendor.as_deref(),
         &vendors,
-        a.hooks.policy().in_team(a),
-        opencode_installed,
-    ) else {
+        team,
+        installed.contains(&"opencode"),
+    )
+    .map(|(vendor, engine, model)| CatTarget {
+        engine: engine.clone(),
+        vendor: Some(vendor.clone()),
+        model: model.clone(),
+    });
+    let target = match target {
+        None if !supported => choose_target(
+            settings::default_provider(c)?.as_deref(),
+            None,
+            &catalog,
+            &[],
+            team,
+            os,
+            |id| providers::signed_in_lately(&a.probes, id),
+        ),
+        target => target,
+    };
+    let Some(CatTarget {
+        engine,
+        vendor,
+        model,
+    }) = target
+    else {
         return Ok(());
+    };
+    let (model, effort) = if vendor.is_some() {
+        (model, None)
+    } else {
+        let choice = providers::quick_choice(a, &engine, bot_config::ModelChoice::default());
+        (choice.model, choice.effort)
     };
     let tx = c.unchecked_transaction()?;
     tx.execute(
@@ -504,8 +545,8 @@ pub fn refresh_vendor_fallback(a: &App, c: &Connection, bot: &str) -> Result<(),
         params![bot, engine],
     )?;
     tx.execute(
-        "UPDATE bot_metadata SET vendor=?2,model=?3,effort=NULL,speed=NULL WHERE bot_id=?1",
-        params![bot, vendor, model],
+        "UPDATE bot_metadata SET vendor=?2,model=?3,effort=?4,speed=NULL WHERE bot_id=?1",
+        params![bot, vendor, model, effort],
     )?;
     tx.execute(
         "INSERT INTO bot_execution_versions(bot_id,generation) VALUES(?1,1)
@@ -1077,9 +1118,14 @@ fn failure_category(raw_data: &str) -> &'static str {
     let msg = parsed["message"]
         .as_str()
         .or_else(|| parsed["error"].as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if msg.contains("401")
+        .unwrap_or("");
+    match crate::turn_engine::failure_reason(msg) {
+        Some("limited") => return "额度不足",
+        Some(_) => return "网络超时",
+        None => {}
+    }
+    let msg = msg.to_ascii_lowercase();
+    if crate::has_http_status_indicator(&msg, "401")
         || msg.contains("unauthorized")
         || msg.contains("invalid api key")
         || msg.contains("authentication")
@@ -1090,7 +1136,7 @@ fn failure_category(raw_data: &str) -> &'static str {
         || msg.contains("token expired")
     {
         "认证失效"
-    } else if msg.contains("429")
+    } else if crate::has_http_status_indicator(&msg, "429")
         || msg.contains("quota")
         || msg.contains("rate limit")
         || msg.contains("billing")

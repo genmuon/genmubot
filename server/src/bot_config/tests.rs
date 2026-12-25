@@ -630,12 +630,27 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
         c.execute("INSERT INTO bot_disabled_skills VALUES(?1,'weekly')", [id])
             .unwrap();
     }
+    let outside = |id: &str, project: &FsPath| {
+        let data = a.data_dir();
+        [
+            crate::checkpoints::store(&data, project),
+            data.join("api-sessions").join(id),
+            data.join("gemini-sessions").join(id),
+        ]
+    };
+    let (gone, stay) = (outside("erase", &project), outside("keep", &kept));
+    for dir in gone.iter().chain(&stay) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("copy"), "what it said").unwrap();
+    }
     let _ = delete(State(a.clone()), Path("keep".into())).await.unwrap();
     let run = || delete_with_files(State(a.clone()), Path("erase".into()));
+    let widgets = a.sync.islands_revision();
     assert_eq!(
         run().await.unwrap().0,
         json!({"deleted":true,"id":"erase","files_deleted":true})
     );
+    assert!(a.sync.islands_revision() > widgets);
     assert!(!project.exists());
     assert!(kept.join("notes.txt").is_file());
     a.virtual_browser.shutdown_all().await;
@@ -643,6 +658,8 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     assert!(!cookies("erase").exists());
     assert!(cookies("keep").join("storage.json").is_file());
     // Nor does anything it said stay behind outside its folder.
+    assert!(gone.iter().all(|dir| !dir.exists()));
+    assert!(stay.iter().all(|dir| dir.join("copy").is_file()));
     assert_eq!((versions("erase"), versions("keep")), (0, 1));
     {
         let c = a.db();
@@ -673,7 +690,6 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     assert!(project.join("new.txt").is_file());
 }
 
-#[cfg(unix)]
 fn moved_aside_in(root: &FsPath) -> Vec<PathBuf> {
     std::fs::read_dir(root)
         .unwrap()
@@ -720,6 +736,54 @@ async fn a_deletion_cut_off_while_erasing_is_finished_at_the_next_start() {
     assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
     assert!(!left.exists());
     assert!(project.join("new.txt").is_file());
+}
+
+/// The space may move at the very start that finishes a deletion.
+#[tokio::test]
+async fn a_deletion_cut_off_is_settled_where_the_folders_moved_to() {
+    for deleted in [true, false] {
+        let (mut a, temp) = fixture();
+        let keep = temp.path().join("keep");
+        a.space = Arc::new(crate::space::Hub::kept(
+            temp.path().join("space"),
+            "team".into(),
+            keep.clone(),
+        ));
+        let version = |key: &str| {
+            crate::space::keep::record_bytes(&keep, key, None, b"old", &Default::default(), true)
+        };
+        version("bots/erase/notes.txt").unwrap();
+        version("bots/other/notes.txt").unwrap();
+        let project = record_delete_workspace(&a, "erase", true);
+        let root = project.parent().unwrap().to_owned();
+        let aside = project.with_file_name(".deleted-cut-off");
+        std::fs::rename(&project, &aside).unwrap();
+        let saved = serde_json::to_string(&vec![(&project, &aside)]).unwrap();
+        settings::set(&a.db(), &aside_key("erase"), &saved).unwrap();
+        if deleted {
+            settings::set(&a.db(), "bot_files_deleted:erase", "1").unwrap();
+        }
+        let to = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &to).unwrap();
+        let moved = |path: &str| {
+            let rest = FsPath::new(path).strip_prefix(&root).ok()?;
+            Some(to.join(rest).to_string_lossy().into_owned())
+        };
+        crate::backup::rewrite(&a.db(), moved, false).unwrap();
+        resume_purges(&a).unwrap();
+        for _ in 0..200 {
+            if moved_aside(&a.db(), "erase").unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+        assert!(moved_aside_in(&to).is_empty(), "deleted: {deleted}");
+        assert_eq!(to.join("erase/notes.txt").is_file(), !deleted);
+        // The versions of its files go with it, however the deletion ended.
+        let shelves = std::fs::read_dir(keep.join("history")).unwrap().count();
+        assert_eq!(shelves, if deleted { 1 } else { 2 });
+    }
 }
 
 #[cfg(unix)]
@@ -1482,6 +1546,18 @@ async fn a_renamed_bots_folder_waits_for_its_open_files() {
     assert_eq!(rename("Bea").await.unwrap()["project"], bot["project"]);
     assert!(file.exists());
     a.space.live.delete(&key, || Ok(())).unwrap();
+    // A stopped run whose process is still ending keeps the folder too.
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('ending',?1,'','stopped','ending')",
+            [&id],
+        )
+        .unwrap();
+    let (stop, _) = tokio::sync::watch::channel(true);
+    a.stops.lock().unwrap().insert("ending".into(), stop);
+    assert_eq!(rename("Bee").await.unwrap()["project"], bot["project"]);
+    a.stops.lock().unwrap().clear();
     let moved = rename("Cleo").await.unwrap();
     assert_ne!(moved["project"], bot["project"]);
     assert!(!folder.exists());

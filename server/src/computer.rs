@@ -31,6 +31,7 @@ pub use windows::release_input;
 
 pub use agent::{id as device_id, name as device_name, spawn as spawn_agent};
 pub use direct::{watch as watch_directly, ControlChannel as DirectControl, MAX_CONTROL_LINE};
+pub(crate) use files::{account_dir, TargetDir};
 pub use routes::{control, control_status, finish, list, permissions, poll};
 pub use screen::Input as ScreenInput;
 pub use screen::TRANSPORT_HEADER;
@@ -314,6 +315,8 @@ pub async fn revoke(
         "DELETE FROM computer_grants WHERE bot_id=?1 AND computer=?2 AND app=?3",
         params![bot, r.computer, r.app],
     )?;
+    a.sync.bump_bots();
+    a.sync.bump_chat(&bot);
     let mut grants = json!(grants(&c, &bot)?);
     if let Some((member, _)) = &member {
         retain_member_grants(&mut grants, member);

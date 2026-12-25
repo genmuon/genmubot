@@ -2,7 +2,7 @@
 //! the owner) looked at through the owner's GitHub connection every couple of minutes. What is new
 //! there (a check that failed, a conflict, a comment or review by someone else) is sent to the Bot
 //! to act on.
-use super::{installed_pulls, links, query, LIMIT};
+use super::{links, query, LIMIT};
 use crate::{bot_config, bot_workbench, App};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -327,6 +327,7 @@ fn author_details(
 }
 
 type Marks = BTreeMap<String, Value>;
+type Candidates = Vec<(String, u64, PullOrigin)>;
 
 fn mark_key(repo: &str, number: u64) -> String {
     format!("{}#{number}", repo.to_ascii_lowercase())
@@ -345,11 +346,7 @@ fn finished(marks: &Marks, repo: &str, number: u64) -> bool {
         .is_some_and(Value::is_null)
 }
 
-fn candidate_pulls(
-    c: &Connection,
-    bot: &str,
-    marks: &Marks,
-) -> rusqlite::Result<Vec<(String, u64, PullOrigin)>> {
+fn candidate_pulls(c: &Connection, bot: &str, marks: &Marks) -> rusqlite::Result<Candidates> {
     let mut pulls: Vec<(String, u64, PullOrigin)> = Vec::new();
     let has_pull = |pulls: &[(String, u64, PullOrigin)], repo: &str, number: u64| {
         pulls
@@ -512,6 +509,26 @@ fn origin_authorized(a: &App, bot: &str, main: &str, origin: &PullOrigin) -> Opt
     Some(origin.team_admin)
 }
 
+/// The pulls to look at whose thread is open and has no follow-up under way, and their marks.
+fn eligible_pulls(c: &Connection, bot: &str) -> rusqlite::Result<(Candidates, Marks)> {
+    let marks: Marks = c
+        .prepare("SELECT pull,mark FROM bot_pull_marks WHERE bot_id=?1")?
+        .query_map([bot], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(pull, mark)| Some((pull, serde_json::from_str(&mark).ok()?)))
+        .collect();
+    let mut eligible = Vec::new();
+    for (repo, number, origin) in candidate_pulls(c, bot, &marks)? {
+        if thread_open_and_idle(c, bot, &origin.thread_id)? {
+            eligible.push((repo, number, origin));
+        }
+    }
+    Ok((eligible, marks))
+}
+
 #[derive(Default)]
 struct FollowGroup {
     author_name: Option<String>,
@@ -528,70 +545,65 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
         .central_main_thread(a, bot)
         .map_err(|e| e.to_string())?;
     let (candidates, marks) = {
-        let c = a.db.lock().unwrap();
-        let marks: Marks = c
-            .prepare("SELECT pull,mark FROM bot_pull_marks WHERE bot_id=?1")
-            .and_then(|mut q| {
-                q.query_map([bot], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-            })
+        let (a, bot) = (a.clone(), bot.to_owned());
+        // This may read all the Bot ever said, so it never holds the writer: the transaction
+        // below checks again before it writes.
+        tokio::task::spawn_blocking(move || eligible_pulls(&a.read_db(), &bot))
+            .await
             .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter_map(|(pull, mark)| Some((pull, serde_json::from_str(&mark).ok()?)))
-            .collect();
-        let candidates = candidate_pulls(&c, bot, &marks).map_err(|e| e.to_string())?;
-        let mut eligible = Vec::with_capacity(candidates.len());
-        for (repo, number, origin) in candidates {
-            if thread_open_and_idle(&c, bot, &origin.thread_id).map_err(|e| e.to_string())? {
-                eligible.push((repo, number, origin));
-            }
-        }
-        (eligible, marks)
+            .map_err(|e| e.to_string())?
     };
-    let candidates: Vec<_> = candidates
+    let mut candidates: Vec<_> = candidates
         .into_iter()
         .filter_map(|(repo, number, origin)| {
             let live_admin = origin_authorized(a, bot, &main, &origin)?;
             Some((repo, number, origin, live_admin))
         })
         .collect();
-    let pairs: Vec<(String, u64)> = candidates
-        .iter()
-        .map(|(repo, number, _, _)| (repo.clone(), *number))
-        .collect();
-    let allowed_pairs = installed_pulls(a, pairs).await?;
-    let candidates: Vec<_> = candidates
-        .into_iter()
-        .filter(|(repo, number, _, _)| {
-            allowed_pairs
-                .iter()
-                .any(|(r, n)| *n == *number && r.eq_ignore_ascii_case(repo))
-        })
-        .collect();
     if candidates.is_empty() {
         return Ok(false);
     }
-    let query_pairs: Vec<(String, u64)> = candidates
-        .iter()
-        .map(|(repo, number, _, _)| (repo.clone(), *number))
-        .collect();
-    let names: Vec<_> = query_pairs.iter().map(|(name, _)| name.as_str()).collect();
-    let reply = a
-        .connectors
-        .github_repo_graphql(a, &names, query(&query_pairs, FIELDS, "viewer { login }"))
-        .await?;
-    if reply["status"] != 200 || reply["truncated"] != false {
-        return Err(format!("GitHub answered {}", reply["status"]));
+    // A team reads only what its installation covers, listed once for all the pulls below.
+    let directory = if a.hooks.policy().shared(a) {
+        Some(a.connectors.github_widget_directory(a).await?)
+    } else {
+        None
+    };
+    if let Some(directory) = &directory {
+        let names = &directory.names;
+        candidates.retain(|(repo, ..)| names.iter().any(|name| name.eq_ignore_ascii_case(repo)));
     }
-    let data = &reply["data"]["data"];
-    let me = data["viewer"]["login"].as_str().unwrap_or("");
+    // One question a pull: a pull too long to read must not hide the news on the others.
+    let directory = directory.as_deref();
+    let asked = candidates.iter().map(|(repo, number, ..)| async move {
+        let pull = query(&[(repo.clone(), *number)], FIELDS, "viewer { login }");
+        let mut reply = a
+            .connectors
+            .github_graphql(a, &[repo], pull, directory)
+            .await?;
+        if reply["status"] != 200 || reply["truncated"] != false {
+            return Err(format!("GitHub answered {}", reply["status"]));
+        }
+        Ok(reply["data"]["data"].take())
+    });
+    let replies: Vec<Result<Value, String>> = futures_util::future::join_all(asked).await;
+    let readable = replies.iter().find(|reply| reply.is_ok());
+    if let Some(Err(error)) = readable.or(replies.first()) {
+        return Err(error.clone());
+    }
     let mut groups: BTreeMap<(String, Option<String>), FollowGroup> = BTreeMap::new();
     let mut next: Vec<(String, Value, String)> = Vec::new();
     let mut gone = Vec::new();
-    for (i, (repo, number, origin, live_admin)) in candidates.iter().enumerate() {
-        let pull = &data[format!("p{i}")]["pullRequest"];
+    for ((repo, number, origin, live_admin), reply) in candidates.iter().zip(&replies) {
+        let data = match reply {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("could not read {repo}#{number}: {error}");
+                continue;
+            }
+        };
+        let me = data["viewer"]["login"].as_str().unwrap_or("");
+        let pull = &data["p0"]["pullRequest"];
         let key = mark_key(repo, *number);
         match pull["state"].as_str() {
             Some("OPEN") if ours(pull, me) => {}
@@ -623,7 +635,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
     }
     let mut sent = false;
     {
-        let mut c = a.db.lock().unwrap();
+        let mut c = a.db();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         // Turned off, admission paused or a repository taken away while GitHub was being asked.
         if !on(&tx, bot)
@@ -711,7 +723,7 @@ pub fn spawn(a: App) {
             if !a.starting_work() || !a.hooks.policy().connector_allowed(&a, "github") {
                 continue;
             }
-            let bots = following(&a.db.lock().unwrap()).unwrap_or_default();
+            let bots = following(&a.db()).unwrap_or_default();
             for bot in bots {
                 match tokio::time::timeout(Duration::from_secs(60), look(&a, &bot)).await {
                     Ok(Ok(true)) => bot_workbench::drain(&a, &bot),
@@ -853,6 +865,30 @@ mod tests {
     fn long_comments_are_cut() {
         let long = "字".repeat(WORDS + 10);
         assert_eq!(cut(&long).chars().count(), WORDS + 1);
+    }
+
+    #[test]
+    fn choosing_what_to_look_at_never_waits_for_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Connection::open(dir.path().join("db.sqlite3")).unwrap();
+        crate::init_db(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/');",
+        )
+        .unwrap();
+        let a = crate::app(c);
+        let (looked, done) = std::sync::mpsc::channel();
+        let writer = a.db();
+        std::thread::spawn({
+            let a = a.clone();
+            move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                looked.send(runtime.block_on(look(&a, "b"))).unwrap();
+            }
+        });
+        let found = done.recv_timeout(Duration::from_secs(20));
+        drop(writer);
+        assert_eq!(found, Ok(Ok(false)));
     }
 
     #[test]

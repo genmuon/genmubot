@@ -1944,6 +1944,161 @@ async fn rotated_refresh_tokens_are_kept_and_spent_once() {
     );
 }
 #[tokio::test]
+async fn a_refresh_is_kept_when_its_caller_stops_or_the_old_token_is_refused_meanwhile() {
+    let a = crate::solo_app();
+    let hub = Arc::new(hub());
+    let c = builtin("notion").unwrap();
+    for stopped in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let soon = (now() + 30).to_string();
+        hub.store
+            .update("notion", |e| {
+                for (key, value) in [
+                    ("access_token", "a1"),
+                    ("expires_at", &soon),
+                    ("refresh_token", "r1"),
+                    ("client_id", "dynamic"),
+                    ("token_endpoint", &endpoint),
+                ] {
+                    e.fields.insert(key.into(), value.into());
+                }
+            })
+            .unwrap();
+        let asking = tokio::spawn({
+            let (a, hub) = (a.clone(), hub.clone());
+            async move { hub.token(&a, c).await }
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Nobody is there for a second refresh.
+        drop(listener);
+        assert!(stream.read(&mut [0; 8192]).await.unwrap() > 0);
+        if stopped {
+            asking.abort();
+            assert!(asking.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(hub.expire(c, Some("a1")));
+        }
+        let body = r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        assert_eq!(hub.token(&a, c).await.unwrap(), "a2", "{stopped}");
+        let saved = hub.store.get("notion").unwrap();
+        assert_eq!(saved.fields["refresh_token"], "r2", "{stopped}");
+    }
+}
+#[tokio::test]
+async fn a_late_401_leaves_the_token_another_request_already_got_and_uses_it() {
+    let a = crate::solo_app();
+    let tokens = ["old", "new", "newer"];
+    // The last one's second try is refused late too, which must not disconnect it.
+    for (id, stored) in [("github", "new"), ("notion", "new"), ("github", "newer")] {
+        let hub = hub();
+        let keep = |token: &str| {
+            hub.store
+                .update(id, |e| {
+                    e.fields.insert("access_token".into(), token.into());
+                    e.fields.insert("expires_at".into(), "0".into());
+                    e.fields.insert("refresh_token".into(), "renew".into());
+                    e.verified_at = Some("2026-11-01T00:00:00Z".into());
+                })
+                .unwrap()
+        };
+        keep(tokens[0]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let mut answers = vec![("401 Unauthorized", String::new())];
+        if stored == "newer" {
+            answers.push(("401 Unauthorized", String::new()));
+        } else if id == "github" {
+            answers.push(("200 OK", r#"{"login":"owner"}"#.into()));
+        } else {
+            answers.extend(listing(json!([{"name":"search"}])));
+        }
+        let served = async {
+            for (n, (status, body)) in answers.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 8192];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let token = format!("Bearer {}\r\n", tokens[n.min(1)]);
+                assert!(request.contains(&token), "{id}: {request}");
+                if status.starts_with("401") {
+                    keep(tokens[n + 1]);
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        };
+        let asked = async {
+            if id == "github" {
+                let user = req("github", "GET", "/user", None);
+                let status = if stored == "newer" { 401 } else { 200 };
+                assert_eq!(hub.request(&a, &user).await.unwrap()["status"], status);
+            } else {
+                assert_eq!(hub.tools(&a, id).await.unwrap().len(), 1);
+            }
+        };
+        tokio::join!(asked, served);
+        let saved = hub.store.get(id).unwrap();
+        assert_eq!(saved.fields["access_token"], stored);
+        assert_eq!(saved.fields["expires_at"], "0");
+        assert!(saved.verified_at.is_some() && saved.error.is_none());
+    }
+}
+/// A reference in what a server answered would make it be told the secret behind it.
+#[tokio::test]
+async fn only_a_client_the_owner_typed_in_may_be_a_1password_reference() {
+    let a = crate::solo_app();
+    let hub = hub();
+    let mut seen = mock(
+        &hub,
+        vec![(
+            "200 OK",
+            r#"{"access_token":"a2","expires_in":3600}"#.to_string(),
+        )],
+    )
+    .await;
+    let endpoint = format!("{}/token", hub.test_base.lock().unwrap().clone().unwrap());
+    for id in ["notion", "x_ads"] {
+        hub.store
+            .update(id, |e| {
+                for (key, value) in [
+                    ("access_token", "a1"),
+                    ("expires_at", "1"),
+                    ("client_id", "op://vault/item/id"),
+                    ("client_secret", "op://vault/item/secret"),
+                    ("refresh_token", "op://vault/item/refresh"),
+                    ("resource", "op://vault/item/resource"),
+                    ("token_endpoint", &endpoint),
+                ] {
+                    e.fields.insert(key.into(), value.into());
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        hub.token(&a, builtin("notion").unwrap()).await.unwrap(),
+        "a2"
+    );
+    let sent = seen.recv().await.unwrap();
+    for field in ["client_id", "client_secret", "refresh_token", "resource"] {
+        assert!(
+            sent.contains(&format!("{field}=op%3A%2F%2Fvault%2Fitem%2F")),
+            "{sent}"
+        );
+    }
+    // The owner registers this one, so its id is looked up, here with nothing to ask.
+    let error = hub.token(&a, builtin("x_ads").unwrap()).await.unwrap_err();
+    assert!(error.contains("Connect 1Password"), "{error}");
+}
+#[tokio::test]
 async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
     let a = crate::solo_app();
     let hub = hub();
@@ -2011,6 +2166,14 @@ async fn a_busy_token_endpoint_leaves_the_connector_connected() {
                 "429 Too Many Requests",
                 r#"{"error":"rate_limited"}"#.into(),
             ),
+            // Nor does one that never stops talking.
+            (
+                "200 OK",
+                format!(
+                    r#"{{"access_token":"a2","expires_in":3600,"more":"{}"}}"#,
+                    "x".repeat(super::requests::MCP_LIMIT)
+                ),
+            ),
             (
                 "200 OK",
                 r#"{"access_token":"a2","expires_in":3600}"#.into(),
@@ -2033,12 +2196,13 @@ async fn a_busy_token_endpoint_leaves_the_connector_connected() {
             e.verified_at = Some("2026-11-01T00:00:00Z".into());
         })
         .unwrap();
-    for status in [503, 429] {
+    for reason in [
+        "answered HTTP 503",
+        "answered HTTP 429",
+        "returned an unreadable answer",
+    ] {
         let error = hub.token(&a, c).await.unwrap_err();
-        assert!(
-            error.ends_with(&format!("answered HTTP {status}")),
-            "{error}"
-        );
+        assert!(error.ends_with(reason), "{error}");
         let saved = hub.store.get(c.id).unwrap();
         assert!(saved.verified_at.is_some() && saved.error.is_none());
     }
@@ -2257,6 +2421,7 @@ async fn a_refresh_that_lands_after_disconnecting_does_not_connect_again() {
 #[tokio::test]
 async fn github_signs_in_at_github_and_the_relay_hands_the_token_only_to_its_verifier() {
     let a = crate::solo_app();
+    crate::init_db(&a.db.lock().unwrap()).unwrap();
     let hub = hub();
     hub.store
         .update("github", |e| {
@@ -2572,7 +2737,7 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
     c.execute_batch(
         "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/tmp');
          INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','PRs','completed','t');
-         INSERT INTO events(task_id,kind,data) VALUES('t','output','https://github.com/o/r/pull/7 https://github.com/o/r/pull/8 https://github.com/o/r/pull/9');",
+         INSERT INTO events(task_id,kind,data) VALUES('t','output','https://github.com/o/r/pull/6 https://github.com/o/r/pull/7 https://github.com/o/r/pull/8 https://github.com/o/r/pull/9');",
     )
     .unwrap();
     crate::bot_pulls::follow::set(&c, "b", true).unwrap();
@@ -2588,27 +2753,30 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
             assert!(query.contains("repository { nameWithOwner }"));
             assert!(query.contains("headRepository { nameWithOwner }"));
             assert!(query.contains("headRef { name }"));
-            assert_eq!(request["variables"]["k0"], 9);
-            Json(json!({"data": {
-                "viewer": {"login": "owner"},
-                // The last link first: #9, #8, then #7.
-                "p2": {"pullRequest": {"state": "MERGED", "number": 7,
+            let pull = match request["variables"]["k0"].as_u64().unwrap() {
+                // Too long to read: the others are still followed.
+                6 => json!({"title": "x".repeat(8 * super::requests::MCP_LIMIT)}),
+                7 => json!({"state": "MERGED", "number": 7,
                     "repository": {"nameWithOwner": "o/r"},
-                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/closed"}}},
+                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/closed"}}),
                 // Someone else's PR the Bot only read about is not followed.
-                "p1": {"pullRequest": {"state": "OPEN", "title": "别人的", "headRefOid": "s2",
+                8 => json!({"state": "OPEN", "title": "别人的", "headRefOid": "s2",
                     "number": 8, "repository": {"nameWithOwner": "o/r"},
                     "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/upstream"},
                     "author": {"login": "upstream"}, "mergeable": "CONFLICTING",
                     "statusCheckRollup": {"state": "FAILURE"},
-                    "comments": {"nodes": []}, "reviews": {"nodes": []}}},
-                "p0": {"pullRequest": {"state": "OPEN", "title": "修登录", "headRefOid": "s1",
+                    "comments": {"nodes": []}, "reviews": {"nodes": []}}),
+                // More talk than a Bot may be handed is still read here.
+                9 => json!({"state": "OPEN", "title": "修登录", "headRefOid": "s1",
                     "number": 9, "repository": {"nameWithOwner": "o/r"},
                     "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "feature/login"},
                     "author": {"login": "Owner"},
                     "mergeable": "MERGEABLE", "statusCheckRollup": {"state": "FAILURE"},
-                    "comments": {"nodes": []}, "reviews": {"nodes": []}}}
-            }}))
+                    "comments": {"nodes": [{"databaseId": 1, "body": "x".repeat(RESPONSE_LIMIT)}]},
+                    "reviews": {"nodes": []}}),
+                other => panic!("{other}"),
+            };
+            Json(json!({"data": {"viewer": {"login": "owner"}, "p0": {"pullRequest": pull}}}))
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
@@ -2654,7 +2822,10 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
 #[tokio::test]
 async fn merged_pulls_leave_an_older_open_one_followed() {
     use axum::{routing::post, Json, Router};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
 
     let c = rusqlite::Connection::open_in_memory().unwrap();
     crate::init_db(&c).unwrap();
@@ -2669,27 +2840,24 @@ async fn merged_pulls_leave_an_older_open_one_followed() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
     let open = Arc::new(std::sync::Mutex::new(vec![1]));
-    let state = open.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (state, count) = (open.clone(), asked.clone());
     let upstream = Router::new().route(
         "/graphql",
         post(move |Json(request): Json<Value>| {
-            let state = state.clone();
+            let (state, asked) = (state.clone(), count.clone());
             async move {
-                let mut data = json!({"viewer": {"login": "owner"}});
-                let mut asked = 0;
-                while let Some(number) = request["variables"][format!("k{asked}")].as_u64() {
-                    let open = state.lock().unwrap().contains(&number);
-                    data[format!("p{asked}")] = json!({"pullRequest": {
-                        "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
-                        "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
-                        "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
-                        "author": {"login": "owner"}, "mergeable": "MERGEABLE",
-                        "statusCheckRollup": {"state": "FAILURE"},
-                        "comments": {"nodes": []}, "reviews": {"nodes": []}}});
-                    asked += 1;
-                }
-                assert!(asked <= 8, "{asked}");
-                Json(json!({"data": data}))
+                let number = request["variables"]["k0"].as_u64().unwrap();
+                asked.fetch_add(1, SeqCst);
+                let open = state.lock().unwrap().contains(&number);
+                let pull = json!({
+                    "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
+                    "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
+                    "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
+                    "author": {"login": "owner"}, "mergeable": "MERGEABLE",
+                    "statusCheckRollup": {"state": "FAILURE"},
+                    "comments": {"nodes": []}, "reviews": {"nodes": []}});
+                Json(json!({"data": {"viewer": {"login": "owner"}, "p0": {"pullRequest": pull}}}))
             }
         }),
     );
@@ -2703,7 +2871,9 @@ async fn merged_pulls_leave_an_older_open_one_followed() {
             open.lock().unwrap().push(20);
         }
         for _ in 0..4 {
-            if crate::bot_pulls::follow::look(&app, "b").await.unwrap() {
+            let looked = crate::bot_pulls::follow::look(&app, "b").await.unwrap();
+            assert!(asked.swap(0, SeqCst) <= 8);
+            if looked {
                 let c = app.db.lock().unwrap();
                 told.push(
                     c.query_row("SELECT prompt FROM tasks WHERE status='queued'", [], |r| {
@@ -3963,6 +4133,79 @@ async fn a_standing_yes_goes_when_a_new_key_or_a_new_sign_in_may_bring_another_a
     );
     assert_eq!(allowed(), ["cloudflare"]);
     a.connectors.disconnect(&id).unwrap();
+
+    // GitHub signs in through the relay, which the app asks until the owner is back.
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','completed','k');
+             INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('card','b','t','github','{}','h','pending',9999999999);",
+        )
+        .unwrap();
+    let card = || -> String {
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT status FROM connector_actions", [], |r| r.get(0))
+            .unwrap()
+    };
+    mock(
+        &a.connectors,
+        vec![
+            ("202 Accepted", String::new()),
+            ("200 OK", r#"{"access_token":"ghu"}"#.into()),
+            ("200 OK", r#"{"login":"owner"}"#.into()),
+        ],
+    )
+    .await;
+    let next = a
+        .connectors
+        .connect_desktop(&a, "github", origin, SCOPE, true)
+        .await
+        .unwrap();
+    let wait = format!(
+        "/api/connectors/github/wait/{}",
+        next["github"]["state"].as_str().unwrap()
+    );
+    let (_, reply) = send(&a, "POST", &wait, json!({})).await;
+    assert_eq!(reply, json!({"pending": true}));
+    assert_eq!(card(), "pending");
+    let (_, reply) = send(&a, "POST", &wait, json!({})).await;
+    assert_eq!(reply["connector"]["status"], "connected");
+    assert_eq!(card(), "cancelled");
+
+    // The app that stops waiting while the new login is being checked leaves no old card behind.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE connector_actions SET status='pending'", [])
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *a.connectors.test_base.lock().unwrap() =
+        Some(format!("http://{}", listener.local_addr().unwrap()));
+    let next = a
+        .connectors
+        .connect_desktop(&a, "github", origin, SCOPE, true)
+        .await
+        .unwrap();
+    let wait = format!(
+        "/api/connectors/github/wait/{}",
+        next["github"]["state"].as_str().unwrap()
+    );
+    tokio::select! {
+        _ = send(&a, "POST", &wait, json!({})) => panic!("the check was never answered"),
+        _ = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 8192]).await.unwrap();
+            let token = r#"{"access_token":"other"}"#;
+            let length = token.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{token}"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            listener.accept().await.unwrap();
+        } => {}
+    }
+    assert_eq!(card(), "cancelled");
 }
 #[tokio::test]
 async fn a_token_the_service_turns_away_is_traded_once_or_stops_showing_as_connected() {

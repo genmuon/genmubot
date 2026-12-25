@@ -163,7 +163,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
             "/bots.info" => json!({"ok":true,"bot":{"app_id":"A"}}),
             "/apps.connections.open" => json!({"ok":true,"url":socket}),
             "/conversations.history" => json!({"ok":true,"messages":[
-                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.3"},
+                {"type":"message","subtype":"thread_broadcast","user":"U","text":"也发到聊天",
+                    "ts":"1.3","thread_ts":"1.1"},
+                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.1"},
                 {"type":"message","user":"U","text":"错过的","ts":"1.2"},
                 {"type":"message","subtype":"message_changed","ts":"1.1"},
             ]}),
@@ -198,9 +200,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
         Some("https://slack.com/app_redirect?app=A&team=T")
     );
     let listening = tokio::spawn(slack::listen(a.clone(), "b".into(), "l".into(), slack));
-    until(|| messages(&a).len() == 2 && !acks.lock().unwrap().is_empty()).await;
+    until(|| messages(&a).len() == 3 && !acks.lock().unwrap().is_empty()).await;
     listening.abort();
-    assert_eq!(messages(&a), ["slack:1.2", "slack:1.4"]);
+    assert_eq!(messages(&a), ["slack:1.2", "slack:1.3", "slack:1.4"]);
     assert_eq!(acks.lock().unwrap()[0], r#"{"envelope_id":"e1"}"#);
     let payload: String =
         a.db.lock()
@@ -784,8 +786,7 @@ async fn revoked_slack_bot_token_marks_link_broken_during_catch_up_and_delivery(
         bot: "xoxb-revoked".into(),
         app: "xapp-valid".into(),
     });
-    let mut typed = None;
-    assert!(!speak_once(&a2, "b", "l", &client, &mut typed).await);
+    assert!(!speak_once(&a2, "b", "l", &client, &mut Speaker::default()).await);
     let (error, cursor): (Option<String>, i64) = a2
         .db
         .lock()
@@ -2742,11 +2743,11 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
                 }
             }
         }
-        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+        assert!(speak_once(&a, "b", "l", &client, &mut Speaker::default()).await);
     }
     assert_eq!(calls.lock().unwrap().len(), 7);
     for _ in 0..2 {
-        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+        assert!(speak_once(&a, "b", "l", &client, &mut Speaker::default()).await);
     }
     assert_eq!(messages(&a), requests);
     let rows = calls.lock().unwrap();
@@ -3339,6 +3340,95 @@ async fn a_part_refused_while_the_chat_is_down_goes_again_alone() {
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1], calls[2]);
     assert_ne!(calls[0], calls[1]);
+}
+
+/// Slack tells its own faults inside a 200. They pass, so the message goes again; one that never
+/// gets through while others do gives way after a while, and an outage loses nothing.
+#[tokio::test]
+async fn a_message_the_chat_never_takes_holds_up_the_rest_only_for_a_while() {
+    use std::sync::atomic::AtomicUsize;
+    // How many more messages the chat is down for.
+    let (calls, down) = (Calls::default(), Arc::new(AtomicUsize::new(usize::MAX)));
+    let base = serve(|_| {
+        let (calls, down) = (calls.clone(), down.clone());
+        Router::new().fallback(move |uri: Uri, body: String| async move {
+            let mut fault = down.load(Ordering::SeqCst) > 0;
+            if uri.path() == "/chat.postMessage" {
+                down.store(
+                    down.load(Ordering::SeqCst).saturating_sub(1),
+                    Ordering::SeqCst,
+                );
+                fault |= body.contains("unsendable");
+                calls.lock().unwrap().push(body);
+            }
+            Json(json!({"ok": !fault, "error": "internal_error", "team_id": "T", "user_id": "U"}))
+        })
+    })
+    .await;
+    let client: Client = Arc::new(Slack {
+        base,
+        bot: "xoxb-1".into(),
+        app: "xapp-1".into(),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), None);
+    for text in ["unsendable", "later"] {
+        let mut c = a.db.lock().unwrap();
+        bot_workbench::enqueue(&a, &mut c, "b", text, "q", "q", "routine").unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [text],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        event(&c, &task, "output", reply).unwrap();
+        event(&c, &task, "completed", json!({})).unwrap();
+    }
+    let mut speaker = Speaker::default();
+    let reached = |text: &str| calls.lock().unwrap().iter().any(|call| call.contains(text));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    let first = speaker.stuck.expect("the first message waits");
+    // Too long ago, but the chat takes nothing at all.
+    speaker.stuck = Some((first.0, first.1 - GIVE_UP));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    assert!(!reached("later"));
+    // Back up right after the message was tried, or not yet for long: it is tried again before
+    // anything else is said.
+    for (faults, since) in [(5, first.1 - GIVE_UP), (0, first.1)] {
+        down.store(faults, Ordering::SeqCst);
+        calls.lock().unwrap().clear();
+        speaker.stuck = Some((first.0, since));
+        assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+        assert_eq!(down.load(Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|call| call.contains("unsendable")),
+            "{calls:?}"
+        );
+    }
+    speaker.stuck = Some((first.0, first.1 - GIVE_UP));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    let calls = calls.lock().unwrap();
+    let [.., notice, later] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert!(
+        !notice.contains("unsendable") && later.contains("later"),
+        "{calls:?}"
+    );
+}
+#[test]
+fn a_large_upload_gets_time_for_a_slow_uplink() {
+    let limit = |size| {
+        let request = upload(HTTP.post("http://127.0.0.1/"), size)
+            .build()
+            .unwrap();
+        *request.timeout().unwrap()
+    };
+    assert_eq!(limit(0), Duration::from_secs(120));
+    assert_eq!(limit(attachments::FILE_LIMIT), Duration::from_secs(920));
 }
 
 #[tokio::test]

@@ -689,6 +689,60 @@ mod tests {
         assert_eq!(project(&c, "ann"), new.join("Bot/Ann").to_string_lossy());
     }
 
+    /// Withdrawing an earlier run's changes compares the folder they were in with the Bot's.
+    #[test]
+    fn an_earlier_runs_changes_can_be_withdrawn_after_the_folder_moved() {
+        use crate::checkpoints;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let (data, ann, bob) = (home.join("data"), home.join("Ann"), home.join("Bob"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ann).unwrap();
+        let c = Connection::open(data.join("genmubot.sqlite3")).unwrap();
+        crate::init_db(&c).unwrap();
+        bot(&c, "ann", "Ann", &ann);
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('t','ann','','completed','t');",
+        )
+        .unwrap();
+        let run = |at: &FsPath, text: &str| {
+            let store = checkpoints::store(&data, at);
+            let before = checkpoints::take(&store, at).unwrap();
+            std::fs::write(at.join("a.txt"), text).unwrap();
+            let after = checkpoints::take(&store, at).unwrap();
+            let changes = checkpoints::changes(&store, at, &before, &after, &[]).unwrap();
+            c.execute(
+                "INSERT INTO events(task_id,kind,data) VALUES('t','file_changes',?1)",
+                [changes.to_string()],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let withdraw = |at: &FsPath, id: i64| {
+            let changes: String = c
+                .query_row("SELECT data FROM events WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            let changes = serde_json::from_str(&changes).unwrap();
+            let (done, left) = checkpoints::revert(&checkpoints::store(&data, at), at, &changes);
+            assert_eq!((done, left), (vec!["a.txt".to_owned()], vec![]));
+            std::fs::read_to_string(at.join("a.txt")).unwrap()
+        };
+        std::fs::write(ann.join("a.txt"), "one").unwrap();
+        let first = run(&ann, "two");
+        let old = checkpoints::store(&data, &ann);
+        rehome(&c, &ann, &bob).unwrap();
+        assert!(!old.exists());
+        let second = run(&bob, "three");
+        // Back to a name that has a store of its own by now.
+        std::fs::create_dir_all(old.join("objects/00")).unwrap();
+        std::fs::write(old.join("objects/00/00ab"), "earlier").unwrap();
+        rehome(&c, &bob, &ann).unwrap();
+        assert!(old.join("objects/00/00ab").exists());
+        assert_eq!(withdraw(&ann, second), "two");
+        assert_eq!(withdraw(&ann, first), "one");
+    }
+
     #[test]
     fn a_move_that_fails_leaves_everything_where_it_was() {
         let dir = tempfile::tempdir().unwrap();

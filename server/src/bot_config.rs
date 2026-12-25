@@ -1747,12 +1747,17 @@ pub async fn delete(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     }
     check_delete(&a, &c, &id)?;
     let tx = c.transaction()?;
-    mark_deleted(&tx, &id)?;
+    let rooms = mark_deleted(&tx, &id)?;
     tx.commit()?;
     a.warm_pool.evict_bot(&id);
     computer::close_bot_shell(&id);
     a.sync.remove_chat(&id);
+    for room in rooms {
+        a.sync.bump_chat(&room);
+    }
     a.sync.bump_bots();
+    // Its widgets went to the main Bot.
+    a.sync.bump_islands();
     a.sync.bump_waiting();
     Ok(Json(json!({"deleted":true,"id":id})))
 }
@@ -1771,7 +1776,8 @@ fn check_delete(a: &App, c: &Connection, id: &str) -> Result<Value, ApiError> {
     Ok(bot)
 }
 
-fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<()> {
+/// Returns the rooms whose plan a card of this Bot was holding up, to refresh after the commit.
+fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
     tx.execute(
         "INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES(?1)",
         [id],
@@ -1786,11 +1792,15 @@ fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<()> {
         "UPDATE islands SET bot_id=COALESCE((SELECT bot_id FROM bot_metadata WHERE is_main=1 AND deleted_at IS NULL),bot_id) WHERE bot_id=?1",
         [id],
     )?;
-    tx.execute(
-        "UPDATE connector_actions SET status='expired' WHERE bot_id=?1 AND status='pending'",
-        [id],
-    )?;
-    Ok(())
+    let cards = tx
+        .prepare("SELECT task_id,id FROM connector_actions WHERE bot_id=?1 AND status='pending'")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let mut rooms = Vec::new();
+    for (task, card) in cards {
+        rooms.extend(approvals::cancel_action_settling(tx, &task, &card)?);
+    }
+    Ok(rooms)
 }
 
 fn workspace_to_delete(
@@ -1879,6 +1889,29 @@ fn moved_aside(c: &Connection, id: &str) -> rusqlite::Result<Aside> {
         .unwrap_or_default())
 }
 
+/// The folders of a deletion that was cut off moved with their root (`backup::rewrite`).
+pub fn move_aside_records(
+    c: &Connection,
+    moved: impl Fn(&str) -> Option<String>,
+) -> rusqlite::Result<()> {
+    if !crate::schema::table_exists(c, "app_settings")? {
+        return Ok(());
+    }
+    let ids = c
+        .prepare("SELECT substr(key,17) FROM app_settings WHERE key GLOB 'bot_files_aside:*'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let follow = |path: PathBuf| moved(&path.to_string_lossy()).map_or(path, PathBuf::from);
+    for id in ids {
+        let aside: Aside = moved_aside(c, &id)?
+            .into_iter()
+            .map(|(path, beside)| (follow(path), follow(beside)))
+            .collect();
+        settings::set(c, &aside_key(&id), &json!(aside).to_string())?;
+    }
+    Ok(())
+}
+
 fn rename_bot_directory(from: &FsPath, to: &FsPath) -> Result<(), ApiError> {
     let pinned = bot_owned_directory(from)?;
     let beside = pinned
@@ -1908,6 +1941,18 @@ fn forget_aside(c: &Connection, id: &str) -> rusqlite::Result<usize> {
     c.execute("DELETE FROM app_settings WHERE key=?1", [aside_key(id)])
 }
 
+/// What is left of a deletion once it is committed: the versions of the Bot's files, then the
+/// folders moved aside.
+fn finish_purge(a: &App, id: &str, aside: &Aside) -> rusqlite::Result<()> {
+    if let Some(keep) = &a.space.live.keep {
+        crate::space::keep::forget(keep, &format!("bots/{id}"));
+    }
+    if settle_aside(aside, true) {
+        forget_aside(&a.db.lock().unwrap(), id)?;
+    }
+    Ok(())
+}
+
 /// Finishes the deletions a crash or a failed erase left half done. Runs before any Bot does.
 pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
     let c = a.db.lock().unwrap();
@@ -1928,9 +1973,7 @@ pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
         }
         let a = a.clone();
         std::thread::spawn(move || {
-            if settle_aside(&aside, true) {
-                let _ = forget_aside(&a.db.lock().unwrap(), &id);
-            }
+            let _ = finish_purge(&a, &id, &aside);
         });
     }
     Ok(())
@@ -2042,6 +2085,19 @@ fn bot_file_directories(
 ) -> Result<Vec<PathBuf>, ApiError> {
     let mut paths = conversation_directories(a, c, id)?;
     paths.push(project.to_owned());
+    // Kept outside them: earlier contents of their files, and the runs' own transcripts.
+    let data = a.data_dir();
+    let stores: Vec<_> = paths
+        .iter()
+        .flat_map(|path| [path.clone(), path.join(attachments::WORK)])
+        .map(|path| crate::checkpoints::store(&data, &path))
+        .chain([
+            crate::runner::api_sessions_dir(&data, Some(id), project),
+            crate::runner::gemini_sessions_dir(&data, Some(id), project),
+        ])
+        .filter(|path| path.exists())
+        .collect();
+    paths.extend(stores);
     // The browser's cookies: its sign-ins go with the Bot.
     if let Ok(profile) = a.virtual_browser.bot_profile_dir(id) {
         if profile.exists() {
@@ -2138,9 +2194,9 @@ async fn purge_files(a: App, id: String) -> ApiResult {
         let saved = serde_json::to_string(&aside)
             .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?;
         settings::set(&c, &aside_key(&id), &saved)?;
-        let deleted = (|| -> Result<(), ApiError> {
+        let deleted = (|| -> Result<Vec<String>, ApiError> {
             let tx = c.transaction()?;
-            mark_deleted(&tx, &id)?;
+            let rooms = mark_deleted(&tx, &id)?;
             tx.execute("DELETE FROM managed_bot_workspaces WHERE bot_id=?1", [&id])?;
             a.hooks.execution().delete_bot_records(&tx, &id)?;
             crate::memory::forget_bot(&tx, &id)?;
@@ -2155,24 +2211,28 @@ async fn purge_files(a: App, id: String) -> ApiResult {
                 .execution()
                 .remove_previous_workspace(&project, &id)
                 .map_err(|error| conflict(&error))?;
-            Ok(tx.commit()?)
+            tx.commit()?;
+            Ok(rooms)
         })();
-        if let Err(error) = deleted {
-            if settle_aside(&aside, false) {
-                forget_aside(&c, &id)?;
+        let rooms = match deleted {
+            Ok(rooms) => rooms,
+            Err(error) => {
+                if settle_aside(&aside, false) {
+                    forget_aside(&c, &id)?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         drop(c);
-        if let Some(keep) = &a.space.live.keep {
-            crate::space::keep::forget(keep, &format!("bots/{id}"));
-        }
-        if settle_aside(&aside, true) {
-            forget_aside(&a.db.lock().unwrap(), &id)?;
-        }
+        finish_purge(&a, &id, &aside)?;
         a.warm_pool.evict_bot(&id);
         a.sync.remove_chat(&id);
+        for room in rooms {
+            a.sync.bump_chat(&room);
+        }
         a.sync.bump_bots();
+        // Its widgets went to the main Bot.
+        a.sync.bump_islands();
         a.sync.bump_waiting();
         Ok(success(&id))
     })
@@ -2735,25 +2795,22 @@ pub async fn patch(
     task_context::enrich(&a, &c, &mut bot)?;
     Ok(Json(bot))
 }
-/// A renamed Bot's own folder takes its new name, unless it is working in it now or one of its
-/// files is open, whose session would bring the old folder back. A team's stays
-/// `bots/<id>`: that is what its sandboxes mount.
+/// A renamed Bot's own folder takes its new name, unless a run holds it, even one whose process
+/// is still ending, or one of its files is open, whose session would bring the old folder back.
+/// A team's stays `bots/<id>`: that is what its sandboxes mount.
 fn follow_name(a: &App, c: &Connection, bot: &str, name: &str) {
     if a.hooks.policy().in_team(a)
-        || a.hooks.execution().moving(a, bot)
+        || !matches!(task_context::change_blocker(a, c, bot), Ok(None))
         || !a.space.live.under(&format!("bots/{bot}")).is_empty()
     {
         return;
     }
-    let Ok((project, busy)) = c.query_row(
-        "SELECT project,EXISTS(SELECT 1 FROM tasks WHERE bot_id=?1 AND status IN ('queued','running'))
-         FROM bots WHERE id=?1",
-        [bot],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-    ) else {
+    let Ok(project) = c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| {
+        r.get::<_, String>(0)
+    }) else {
         return;
     };
-    let Some(from) = managed_project(a, c, bot, &project).filter(|_| !busy) else {
+    let Some(from) = managed_project(a, c, bot, &project) else {
         return;
     };
     let Some(dir) = from.parent() else { return };

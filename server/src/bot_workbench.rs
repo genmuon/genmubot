@@ -21,7 +21,9 @@ pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
-pub(crate) use execution::{ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER};
+pub(crate) use execution::{
+    ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER, READY,
+};
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
@@ -61,33 +63,33 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     titles::init(c)?;
     Ok(())
 }
-/// A completed run's reply is in its final messages, so the deltas that streamed it are only
-/// weight: thousands of rows per run for every later page load. A stopped run and the
-/// attempts before a fallback keep them, because they may contain the only copy of that
-/// model's last words. `task` is the run just finished, found by
-/// its own events; without one, the last week's runs, for a trim that failed or never came
-/// (the server stopped right after a run) — never all of history again at every start.
-pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
-    // A single finished run must not search the output of every other task.
-    // The weekly sweep can cover most of the database, so leave its plan to SQLite.
-    let (runs, by_task) = match task {
-        Some(_) => (
-            "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
-            "INDEXED BY events_task_cursor",
-        ),
-        None => (
-            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-            "",
-        ),
+/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
+/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
+fn deltas(one: bool) -> String {
+    let runs = if one {
+        "SELECT id FROM tasks WHERE id=?1 AND status='completed'"
+    } else {
+        "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
     };
-    let deltas = format!(
-        "SELECT e.id FROM events e {by_task} LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events {by_task}
+    format!(
+        "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
+             SELECT task_id, max(id) AS last FROM events INDEXED BY events_task_cursor
              WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
          ) f ON f.task_id=e.task_id
          WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
-         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
-    );
+         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
+         AND json_extract(e.data,'$.event.type') IS NOT 'message_start'"
+    )
+}
+/// A completed run's reply is in its final messages, so the deltas that streamed it are only
+/// weight: thousands of rows per run for every later page load. A stopped run and the
+/// attempts before a fallback keep them, because they may contain the only copy of that
+/// model's last words. Each message keeps its first frame: clients show the reply under that
+/// entry, so marks and bookmarks point at it. `task` is the run just finished, found by
+/// its own events; without one, the last week's runs, for a trim that failed or never came
+/// (the server stopped right after a run) — never all of history again at every start.
+pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
+    let deltas = deltas(task.is_some());
     let task = || rusqlite::params_from_iter(task);
     let tx = c.unchecked_transaction()?;
     tx.prepare_cached(&format!(
@@ -413,6 +415,8 @@ pub struct ChatQuery {
     /// Fast streaming poll: incremental entries/tasks and current message delivery state.
     #[serde(default)]
     pub delta_only: bool,
+    /// The `details` of the last full reply. Older clients do not send it.
+    details: Option<u64>,
 }
 
 const PAGE: i64 = 250;
@@ -683,11 +687,19 @@ async fn chat_for(
         ));
     }
     let history = q.history_only && q.before.is_some();
+    let viewer = reader.map(|reader| reader.user);
+    // Before the data, so a change in between is read once more instead of missed.
+    let details = a.sync.chat_details(
+        &id,
+        a.hooks
+            .policy()
+            .central_private_thread_owner(&id, &q.thread)
+            .or(viewer),
+    );
     // Read entries and outstanding deliveries from the same snapshot, even if a
     // checkpoint consumes the queue between the two queries.
     let connection = a.read_db();
     let c = connection.unchecked_transaction()?;
-    let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
     let approval_event = |event: &Value| {
         matches!(
@@ -702,8 +714,12 @@ async fn chat_for(
             threads::owned_open(&c, &id, &q.thread)
         }
     };
-    let delta_candidate =
-        q.delta_only && q.after > 0 && !q.latest && q.before.is_none() && !history;
+    let delta_candidate = q.delta_only
+        && q.after > 0
+        && !q.latest
+        && q.before.is_none()
+        && !history
+        && q.details.is_none_or(|seen| seen == details);
     if delta_candidate {
         let team_thread_allowed = match reader {
             Some(r) if a.hooks.policy().shared(&a) && !r.admin => {
@@ -810,6 +826,7 @@ async fn chat_for(
     )?;
     let mut out = json!({});
     if !history {
+        out["details"] = details.into();
         let company_model = a
             .hooks
             .enrichment()

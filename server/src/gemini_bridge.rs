@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const CREDENTIAL_ENV: &str = "GENMUBOT_GEMINI_CREDENTIAL";
@@ -479,7 +479,9 @@ enum AuthMode {
     ApiKey(String),
     ServiceAccount {
         account: ServiceAccount,
-        cached: Option<(String, Instant)>,
+        /// The token and the wall-clock time it expires: `Instant` stands still while the
+        /// computer sleeps.
+        cached: Option<(String, SystemTime)>,
         last_jwt: Option<String>,
     },
 }
@@ -601,7 +603,7 @@ impl AuthState {
                 last_jwt,
             } => {
                 if let Some((token, expires_at)) = cached.as_ref() {
-                    if Instant::now() + TOKEN_REFRESH_MARGIN < *expires_at {
+                    if SystemTime::now() + TOKEN_REFRESH_MARGIN < *expires_at {
                         return Ok(("authorization", format!("Bearer {token}")));
                     }
                 }
@@ -622,7 +624,7 @@ impl AuthState {
                     zeroize_string(prev);
                 }
                 *last_jwt = Some(jwt);
-                let expires_at = Instant::now() + Duration::from_secs(expires_in.max(60));
+                let expires_at = SystemTime::now() + Duration::from_secs(expires_in.max(60));
                 if let Some((prev, _)) = cached.as_mut() {
                     zeroize_string(prev);
                 }
@@ -1572,18 +1574,23 @@ pub(crate) async fn call_gemini(
             CallError::Other(err_msg)
         });
     }
-    if let Some(reason) = assembler
-        .finish_reason
-        .as_deref()
-        .filter(|r| crate::bridge_extras::provider_aborted(r))
-    {
+    // Any end but a normal or a length-limited one broke the answer off, whatever came before it.
+    if let Some(reason) = assembler.finish_reason.as_deref().filter(|r| {
+        !matches!(
+            r.to_ascii_uppercase().as_str(),
+            "STOP" | "MAX_TOKENS" | "CONTINUATION" | "FINISH_REASON_UNSPECIFIED"
+        )
+    }) {
         return Err(CallError::Other(format!(
             "Gemini response stopped by upstream (finishReason: {reason})"
         )));
     }
-    if assembler.block_reason.is_none()
-        && (interrupted || (!assembler.done_marker && assembler.finish_reason.is_none()))
-    {
+    if let Some(reason) = assembler.block_reason {
+        return Err(CallError::Other(format!(
+            "Response blocked by Gemini ({reason})"
+        )));
+    }
+    if interrupted || (!assembler.done_marker && assembler.finish_reason.is_none()) {
         return Err(CallError::Interrupted(
             "API Error: incomplete model stream".into(),
         ));
@@ -1592,27 +1599,6 @@ pub(crate) async fn call_gemini(
     let mut usage = UsageTotals::default();
     if let Some(meta) = &assembler.last_usage {
         usage.add_metadata(meta);
-    }
-
-    let has_tool_calls = assembler
-        .blocks
-        .iter()
-        .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
-    if assembler.answer_text.is_empty() && !has_tool_calls {
-        if let Some(reason) = assembler.block_reason {
-            return Err(CallError::Other(format!(
-                "Response blocked by Gemini ({reason})"
-            )));
-        }
-        if let Some(reason) = assembler
-            .finish_reason
-            .as_deref()
-            .filter(|r| !matches!(*r, "STOP" | "MAX_TOKENS"))
-        {
-            return Err(CallError::Other(format!(
-                "Gemini stopped without a reply (finishReason: {reason})"
-            )));
-        }
     }
 
     let mut content = Vec::new();
@@ -1651,7 +1637,10 @@ pub(crate) async fn call_gemini(
         blocks: assembler.blocks,
         usage,
         malformed_tools: assembler.malformed_tools,
-        truncated: assembler.finish_reason.as_deref() == Some("MAX_TOKENS"),
+        truncated: matches!(
+            assembler.finish_reason.as_deref(),
+            Some("MAX_TOKENS" | "CONTINUATION")
+        ),
     }
     .checked()?;
     Ok((outcome, content, secrets))
@@ -1687,6 +1676,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let credential = std::mem::take(&mut launch.credential.0);
     let cwd = std::env::current_dir()?;
     let config = cli_args_to_run_config(cli);
+    crate::usage::set_context_window(&config.model, launch.context_window);
     let mut stdout = tokio::io::stdout();
     api_bridge::execute_bridge(
         config,

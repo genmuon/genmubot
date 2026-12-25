@@ -11,6 +11,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("backup.rs", "static BACKUP_LOCK", "Personal desktop backup lock; backup routes reject team mode at the top of every handler."),
     ("backup.rs", "static DIR_SIZE_CACHE", "Personal desktop backup directory-size cache keyed by path and mtime; backup routes reject team mode."),
     ("backup.rs", "static LIST_IN_FLIGHT", "Personal desktop backup listing coalescer; backup routes reject team mode."),
+    ("backup.rs", "static RENAMES_LEFT", "Tests only."),
+    ("backup.rs", "thread_local!", "Tests only."),
     ("bot_config.rs", "static ALLOWED", "A fixed list built once from the code."),
     ("bot_config.rs", "static CACHE", "Keyed by absolute path and file stamp (bypassed under shared_fs); caches only static personality label."),
     ("bot_config.rs", "static SOUL_CACHE_REV", "Monotonic invalidation counter bumped on soul cache writes; holds no user data."),

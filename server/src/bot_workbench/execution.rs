@@ -1284,7 +1284,7 @@ fn plan(
                 {} AS claimed
          FROM tasks t
          LEFT JOIN bot_messages m ON m.task_id=t.id
-         LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
+         LEFT JOIN events e INDEXED BY events_task_cursor ON e.task_id=t.id AND e.kind='running'
            AND json_extract(e.data,'$.ephemeral_cli')=1
          WHERE t.bot_id=?1 AND t.id<>?2 AND t.status NOT IN ('queued','running')
          AND (t.status<>'usage' OR e.id IS NOT NULL)
@@ -1589,7 +1589,7 @@ pub fn ephemeral_cli(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<
     let tx = c.unchecked_transaction()?;
     let plan = plan_without_cli_session(&tx, bot, task)?;
     tx.execute(
-        "UPDATE events SET data=json_set(data,'$.ephemeral_cli',json('true'))
+        "UPDATE events INDEXED BY events_task_cursor SET data=json_set(data,'$.ephemeral_cli',json('true'))
          WHERE task_id=?1 AND kind='running'",
         [task],
     )?;
@@ -1640,14 +1640,17 @@ pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
 }
 
 // Keep the report in its existing queue slot while its parent asks a human.
-// An answer can be queued *after* the report. Give that answer the first turn.
-const READY: &str = "t.status='queued' AND NOT EXISTS (
+// An answer can be queued *after* the report. Give that answer the first turn, also when it was
+// given in a chat app (`approvals::channel_approval_request_id`).
+pub(crate) const READY: &str = "t.status='queued' AND NOT EXISTS (
     SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND (
         m.continuation_reason='held' OR (m.origin='report' AND EXISTS (
             SELECT 1 FROM delegations d JOIN connector_actions a ON a.task_id=d.parent_task
             WHERE d.task_id=t.id AND (a.status IN ('pending','approved') OR EXISTS (
                 SELECT 1 FROM bot_messages reply JOIN tasks r ON r.id=reply.task_id
-                WHERE reply.bot_id=t.bot_id AND reply.request_id='action:'||a.id
+                WHERE reply.bot_id=t.bot_id AND (reply.request_id='action:'||a.id
+                    OR (reply.request_id>='action:ch:' AND reply.request_id<'action:ch;'
+                      AND substr(reply.request_id,-length(a.id)-1)=':'||a.id))
                   AND r.status IN ('queued','running')
             ))
         ))

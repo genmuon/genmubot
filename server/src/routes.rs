@@ -313,8 +313,12 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
 }
 
 /// A standing yes was given with one account signed in. A new key or a new sign-in may be another
-/// account's, so each of them starts from asking again, as a disconnect does.
+/// account's, so each of them starts from asking again, as a disconnect does. All that follows a
+/// changed login is here: Notion's cached pages go too, and every client reads the connectors again.
 pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
+    if connector == "notion" {
+        connector_widgets::clear_notion_cache(a);
+    }
     // Replacing one shared login changes the identity behind all of its services.
     let services = json!(a.connectors.login_services(connector)).to_string();
     let c = a.db();
@@ -354,6 +358,7 @@ pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
             bot_workbench::drain(a, &bot);
         }
     }
+    a.sync.bump_boot();
     Ok(())
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
@@ -363,11 +368,7 @@ async fn save_connector(
     Json(values): Json<Map<String, Value>>,
 ) -> ApiResult {
     a.connectors.save(&id, &values).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if a.connectors.status(&a, &id).map_err(bad)?["status"] == "disconnected" {
         return a.connectors.status(&a, &id).map(Json).map_err(bad);
     }
@@ -395,7 +396,10 @@ fn track_connected(a: &App, category: &str, provider: &str) {
     }
 }
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
-    a.connectors.verify(&a, &id).await.map(Json).map_err(bad)
+    let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
+    // A failure is kept with the connector too.
+    a.sync.bump_boot();
+    result
 }
 async fn install_connector_cli(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors
@@ -532,11 +536,7 @@ async fn import_connectors(
 }
 async fn disconnect_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors.disconnect(&id).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if let Ok(status) = a.connectors.status(&a, &id) {
         return Ok(Json(status));
     }
@@ -612,6 +612,18 @@ async fn oauth_callback(
     let language = settings::browser_language(&headers);
     let is_forwarded = forwarded.is_some();
     let scope = hooks::OAuthScope::resolve(&a, forwarded, target);
+    // The code works once, so a closed tab must not stop what it began.
+    tokio::spawn(finish_sign_in(a, back, language, is_forwarded, scope))
+        .await
+        .unwrap_or_else(|_| oauth_html::oauth_receipt(language, false))
+}
+async fn finish_sign_in(
+    a: App,
+    back: OAuthReturn,
+    language: &'static str,
+    is_forwarded: bool,
+    scope: Result<Option<hooks::OAuthScope>, ApiError>,
+) -> Response {
     // A mailbox's Microsoft sign-in comes back here too, under a state of its own.
     let code = back.code.as_deref().filter(|code| {
         !code.is_empty() && code.len() <= 8192 && !code.chars().any(char::is_control)
@@ -643,12 +655,7 @@ async fn oauth_callback(
                         })
                         .await
                         .ok()
-                        .filter(|id| {
-                            if *id == "notion" {
-                                connector_widgets::clear_notion_cache(&a);
-                            }
-                            forget_grants(&a, id).is_ok()
-                        })
+                        .filter(|id| forget_grants(&a, id).is_ok())
                 }
                 (_, Some(state)) => {
                     a.connectors
@@ -707,14 +714,12 @@ async fn github_wait(
         .connectors
         .github_wait(&a, &state, scope, current)
         .await
-        .map(Json)
-        .map_err(bad);
-    if let Ok(Json(ref value)) = reply {
-        if value["status"] == "connected" {
-            track_connected(&a, "github", "github");
-        }
+        .map_err(bad)?;
+    // Nothing here while the owner is still at GitHub.
+    if reply["connector"]["status"] == "connected" {
+        track_connected(&a, "github", "github");
     }
-    reply
+    Ok(Json(reply))
 }
 async fn github_installed(State(a): State<App>, headers: HeaderMap) -> Response {
     let language = settings::browser_language(&headers);

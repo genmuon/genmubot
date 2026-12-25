@@ -729,6 +729,8 @@ fn walls_become_each_clis_own_rules() {
         paths: vec![
             PathBuf::from("/data/credentials.json"),
             PathBuf::from("/data with space/x"),
+            PathBuf::from("/spaces/[dev] bot"),
+            PathBuf::from("/spaces/{a}*"),
         ],
         hosts: vec![
             "127.0.0.1".into(),
@@ -745,6 +747,9 @@ fn walls_become_each_clis_own_rules() {
         let fs = codex.iter().find(|a| a.contains(".filesystem=")).unwrap();
         assert!(fs.contains(r#""/data/credentials.json"="none""#));
         assert!(fs.contains(r#""/data with space/x"="none""#));
+        // A name Codex would read as a pattern is closed with all that is in it.
+        assert!(fs.contains(r#""/spaces/?dev? bot/**"="none","/spaces/?dev? bot"="none""#));
+        assert!(fs.contains(r#""/spaces/?a?*/**"="none","/spaces/?a?*"="none""#));
     }
     let read = args("codex", Access::ReadOnly);
     assert!(!read.join(" ").contains("write"));
@@ -770,6 +775,10 @@ fn walls_become_each_clis_own_rules() {
     );
     let write = rules(&write);
     assert!(write.contains(&json!("Read(//data/credentials.json)")));
+    // Brackets in a folder's name are no character class.
+    for tool in ["Read", "Edit", "Write", "NotebookEdit"] {
+        assert!(write.contains(&json!(format!("{tool}(//spaces/?dev? bot)"))));
+    }
     assert!(write.contains(&json!("WebFetch(domain:primary.example.test)")));
     assert!(write.iter().all(|r| r != "WebFetch(domain:::1)"));
 
@@ -1857,7 +1866,8 @@ async fn antigravity_and_opencode_are_retold_as_claude() {
     );
     assert_eq!(
         out.last().unwrap()["usage"],
-        json!({"input_tokens":18,"output_tokens":7})
+        json!({"input_tokens":15,"cache_read_input_tokens":50,"cache_creation_input_tokens":3,
+            "output_tokens":7,"context_tokens":5})
     );
 
     let (summary, out) = retold("opencode", &[
@@ -2942,22 +2952,76 @@ async fn run_leaving_a_background_shell(result: &str) -> Result<(), String> {
         .trim()
         .parse()
         .unwrap();
-    // Killed with its group, though maybe not yet reaped by the init process.
-    let gone = (0..50).any(|_| {
+    assert!(gone(shell), "the background shell was killed");
+    outcome
+}
+
+/// Whether a process was killed, though maybe not yet reaped by the init process.
+#[cfg(unix)]
+fn gone(pid: i32) -> bool {
+    (0..50).any(|_| {
         // SAFETY: kill with signal 0 only checks whether the pid exists; it sends nothing and touches
         // no memory.
-        let alive = unsafe { libc::kill(shell, 0) } == 0;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
         if alive {
             std::thread::sleep(Duration::from_millis(100));
         }
         !alive
             || std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &shell.to_string()])
+                .args(["-o", "stat=", "-p", &pid.to_string()])
                 .output()
                 .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).starts_with('Z'))
-    });
-    assert!(gone, "the background shell was killed");
-    outcome
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runs_end_reaches_commands_that_left_its_process_group() {
+    use std::os::unix::process::CommandExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // One command in a session and one in a group of its own, under a member of the leader's
+    // group, with the leader still there or already gone.
+    for (end, leader_stays) in [("wait", true), ("exit 0", false)] {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!(
+                    r#"python3 -c 'import os, subprocess
+for own in ({{"start_new_session": True}}, {{"preexec_fn": lambda: os.setpgid(0, 0)}}):
+    print(subprocess.Popen(["sleep", "60"], **own).pid, flush=True)
+os.wait()' &
+{end}"#
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        command.as_std_mut().process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = ProcessTreeGuard(ProcessGroupGuard(child.id()));
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut own = Vec::new();
+        for _ in 0..2 {
+            own.push(lines.next_line().await.unwrap().unwrap().parse().unwrap());
+        }
+        if !leader_stays {
+            child.wait().await.unwrap();
+        }
+        drop(tree);
+        for pid in own {
+            assert!(gone(pid), "left running with the leader {end}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_signal_reaches_everyone_or_the_servers_own_group() {
+    // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
+    let own = unsafe { libc::getpgrp() };
+    assert!([-1, 0, 1, own].into_iter().all(|group| !may_signal(group)));
+    assert_eq!(ProcessGroupGuard(Some(u32::MAX)).leader(), 0);
 }
 
 #[tokio::test]
@@ -3106,6 +3170,13 @@ fn an_argument_the_system_refuses_is_not_called_a_missing_cli() {
     assert!(said.contains("太长") && !said.starts_with("Cannot launch "));
     let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
     assert!(launch_error("agy", &missing).starts_with("Cannot launch agy;"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_command_line_windows_refuses_is_not_called_a_missing_cli() {
+    let refused = std::io::Error::from_raw_os_error(206);
+    assert!(launch_error("agy", &refused).contains("太长"));
 }
 
 #[test]
@@ -3643,6 +3714,32 @@ fn api_bridge_sessions_are_per_bot_protected_and_scoped_desktop_hides_secrets_an
             "ScopedDesktopProfile::Api api-bridge walls.paths missing {}",
             must_hide.display()
         );
+    }
+}
+
+#[test]
+fn a_bridge_is_told_the_models_window_except_on_the_owners_own_server() {
+    let app = crate::solo_app();
+    let choice = ModelChoice::default();
+    for (id, base_url, window) in [
+        ("openai", "https://api.openai.com/v1", Some(200_000)),
+        (crate::providers::OLLAMA, "", None),
+        ("custom", "http://127.0.0.1:8000/v1", None),
+    ] {
+        let vendor = Vendor {
+            protocols: Vec::new(),
+            company: false,
+            id: id.into(),
+            name: id.into(),
+            base_url: base_url.into(),
+            key: String::new(),
+            version: 0,
+        };
+        let launch = account_launch(&app, &choice, "codex", Some(&vendor), None);
+        let prefix = crate::api_bridge::LAUNCH_ENVELOPE_PREFIX;
+        let sent = prepare_bridge_launch(&launch, "gpt-6", "hi", None, prefix, "API").unwrap();
+        let told = crate::bridge_extras::LaunchEnvelope::decode(sent, prefix, "API").unwrap();
+        assert_eq!(told.context_window, window, "{id}");
     }
 }
 

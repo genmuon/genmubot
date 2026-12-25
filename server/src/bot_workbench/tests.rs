@@ -2443,6 +2443,20 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     assert_eq!((events("now"), events("other")), (0, 1));
     drop_deltas(&c, None).unwrap();
     assert_eq!((events("other"), events("old")), (0, 1));
+    // It costs by last week's runs, not by everything ever saved.
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::deltas(false)))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=?)")
+            && !plan.contains("events_kind_created"),
+        "{plan}"
+    );
 }
 #[test]
 fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
@@ -2487,8 +2501,61 @@ fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
         [
             ("message_start".into(), None),
             ("content_block_start".into(), Some("started first".into())),
+            ("message_start".into(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn marks_on_a_streamed_reply_outlive_its_frames() {
+    let (a, _d) = fixture();
+    let task = saved_task(&a, &mut a.db(), "one", "p", "running");
+    let output = |data: Value| {
+        event(&a.db(), &task, "output", data).unwrap();
+        a.db()
+            .query_row("SELECT max(id) FROM bot_chat_entries", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let assistant =
+        |block: Value| json!({"type":"assistant","message":{"id":"m","content":[block]}});
+    // Clients keep showing the reply under the frame that began it.
+    let shown = output(
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}),
+    );
+    let delta = output(json!({"type":"stream_event","event":{"type":"content_block_delta"}}));
+    let headers = axum::http::HeaderMap::new;
+    let bookmark = |entry_id| {
+        bookmarks::add(
+            State(a.clone()),
+            Path("b".into()),
+            headers(),
+            Json(bookmarks::BookmarkRequest { entry_id }),
+        )
+    };
+    let mark = json!({"entry":shown,"emoji":"👍","text":"Final words"});
+    let _ = crate::reactions::set(
+        State(a.clone()),
+        Path("b".into()),
+        headers(),
+        Json(serde_json::from_value(mark).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bookmark(shown).await.unwrap_err().0, StatusCode::NOT_FOUND);
+
+    output(assistant(json!({"type":"text","text":"Final words"})));
+    output(assistant(json!({"type":"tool_use","name":"Read"})));
+    crate::finish_task(&a, &a.db(), &task, Ok(())).unwrap();
+    drop_deltas(&a.db(), Some(&task)).unwrap();
+    let saved = bookmark(shown).await.unwrap();
+    assert_eq!(saved["preview"], "Final words");
+    assert_eq!(bookmark(delta).await.unwrap_err().0, StatusCode::NOT_FOUND);
+    let next = saved_task(&a, &mut a.db(), "two", "p", "queued");
+    assert!(crate::reactions::note(&a.db(), "b", &next)
+        .unwrap()
+        .contains("👍"));
 }
 
 #[tokio::test]
@@ -2721,7 +2788,10 @@ fn settled_silent_checks_never_push_real_turns_out_of_the_handoff() {
             "one new mail"
         };
         event(&c, &task, "output", said(reply)).unwrap();
-        assert_eq!(crate::routines::settle(&c, &task, "codex"), i < 120);
+        assert_eq!(
+            crate::routines::settle(&c, &task, "codex").unwrap(),
+            i < 120
+        );
     }
     let text = handoff(&c, "b", "none").unwrap().unwrap();
     assert!(
@@ -7811,8 +7881,25 @@ async fn personal_receipts_clear_empty_manual_and_legacy_dots_and_skip_silent_or
         crate::finish_task(&a, &c, &stopped, Err(crate::runner::STOPPED.into())).unwrap();
         let quiet = insert_from(&a, &c, "b", "check", "check", "check", "{}", "quiet").unwrap();
         event(&c, &quiet, "output", json!({"type":"item.completed","item":{"type":"agent_message","text":routines::SILENT}})).unwrap();
+        let left = || -> (String, i64, i64, i64) {
+            c.query_row(
+                "SELECT status,(SELECT count(*) FROM bot_chat_entries WHERE task_id=t.id),
+                    (SELECT count(*) FROM personal_unread_entries),
+                    (SELECT count(*) FROM forgotten_turns WHERE task_id=t.id) FROM tasks t WHERE id=?1",
+                [&quiet],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let before = left();
+        // A failed write leaves the turn as it was, with nothing half taken out.
+        c.execute_batch("CREATE TRIGGER locked BEFORE INSERT ON forgotten_turns BEGIN SELECT RAISE(ABORT,'locked'); END;").unwrap();
+        assert!(crate::finish_task(&a, &c, &quiet, Ok(())).is_err());
+        c.execute_batch("DROP TRIGGER locked").unwrap();
+        assert_eq!(left(), before);
+        // The commit that ends the check also takes it out of the chat.
         crate::finish_task(&a, &c, &quiet, Ok(())).unwrap();
-        assert!(routines::settle(&c, &quiet, "codex"));
+        assert_eq!(left(), ("completed".into(), 0, 0, 1));
     }
     assert_eq!(
         personal_receipt_request(&a, "/api/bots", None).await.1["bots"][0]["unread"],
@@ -8588,6 +8675,29 @@ async fn delta_only_chat_poll_streams_fast_while_running_and_falls_back_on_compl
     assert_eq!(delta_idle["delta_only"], true);
     assert_eq!(delta_idle["entries"], json!([]));
     assert_eq!(delta_idle["next_cursor"], cursor1);
+
+    // A client that returns `details` gets a full reply once something but the stream changed.
+    let poll = |details: &Value| {
+        chat(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ChatQuery {
+                after: cursor1,
+                delta_only: true,
+                details: details.as_u64(),
+                ..Default::default()
+            }),
+        )
+    };
+    a.sync.bump_shared("b", true);
+    let streamed = poll(&initial["details"]).await.unwrap();
+    assert_eq!(streamed["delta_only"], true);
+    a.sync.bump_chat("b");
+    let changed = poll(&initial["details"]).await.unwrap();
+    assert!(changed.get("delta_only").is_none());
+    assert!(changed["reactions"].is_array());
+    let settled = poll(&changed["details"]).await.unwrap();
+    assert_eq!(settled["delta_only"], true);
 
     // 3. Non-automatic approval event mid-turn triggers automatic full-payload fallback!
     {
