@@ -98,6 +98,7 @@ struct RenderedCacheKey {
     source_len: usize,
     style_hash: u64,
     typed: bool,
+    arriving: bool,
     reveal: bool,
     from_hash: u64,
     block_keys_hash: u64,
@@ -1333,7 +1334,7 @@ pub(super) fn render_in<S: 'static>(
     let on_copy = std::rc::Rc::new(on_copy);
     let mut body = col().min_w(0.0).gap(size * 0.7);
     let parsed = cached_segments_for(source, streaming);
-    for segment in parsed.iter() {
+    for (index, segment) in parsed.iter().enumerate() {
         if strip_cat_actions
             && let Segment::Code(code) = segment
             && code.language == super::cat_actions::FENCE
@@ -1357,7 +1358,7 @@ pub(super) fn render_in<S: 'static>(
                 let md_src = normalized.as_ref();
                 let on_link = on_link.clone();
                 let mut built = Markdown::new(md_src)
-                    .streaming(streaming)
+                    .streaming(streaming && index + 1 == parsed.len())
                     .selectable(true)
                     .link_targets(|url| !is_tone_url(url))
                     .highlights(collect_tone_highlights(k, md_src))
@@ -1457,6 +1458,7 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         .heading_font(1, heading(h1, l1, w1))
         .heading_font(2, heading(h2, l2, w2))
         .heading_font(3, heading(h3, l3, w3))
+        .tidy_breaks(true)
         // Bullets and numbers stay muted so the words lead.
         .muted(k.c.text_muted)
         .link(k.c.text_accent)
@@ -2432,6 +2434,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             } => {
                 let in_bubble = reply || typed;
                 let quote = *quote && in_bubble;
+                // Words with a block after them have settled, though the reply goes on.
+                let arriving = streaming && index + 1 == parsed.len();
+                let reveal = reveal && arriving;
                 let segment_room = if quote && room > 0.0 {
                     (room - 24.0).max(0.0)
                 } else {
@@ -2457,6 +2462,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     source_len: source.len(),
                     style_hash: seg_style_hash,
                     typed,
+                    arriving,
                     reveal,
                     from_hash,
                     block_keys_hash,
@@ -2518,7 +2524,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     }
                     // Paint the incoming suffix in graphemes, including unspaced CJK and
                     // joined emoji. Layout and selection always see the entire message.
-                    let md = Markdown::borrowed().streaming(streaming);
+                    let md = Markdown::borrowed().streaming(arriving);
                     let md = if reveal {
                         md.reveal_graphemes(0.11)
                     } else {

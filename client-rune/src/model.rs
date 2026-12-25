@@ -1701,6 +1701,9 @@ pub enum AccountRequest {
 
 impl Default for State {
     fn default() -> Self {
+        // Tests measure the text the app shows.
+        #[cfg(test)]
+        crate::app_spec::set_text_rules();
         let hooks = crate::hooks::default_hooks();
         let ext = hooks.init_state();
         Self {

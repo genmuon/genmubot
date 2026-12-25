@@ -22,12 +22,12 @@ launcher = []
 fixtures = []
 
 [dependencies]
-rune = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af", features = ["native-file-dialog", "segmenter-dictionaries"] }
-rune-kit = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af", features = ["markdown", "math", "mermaid"] }
+rune = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3", features = ["native-file-dialog", "segmenter-dictionaries"] }
+rune-kit = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3", features = ["markdown", "math", "mermaid"] }
 # Which fence labels name a real language; rune-kit colours any other label by guesswork.
-rune-highlights = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
-rune-render-core = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af", default-features = false }
-rune-fx = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
+rune-highlights = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3" }
+rune-render-core = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3", default-features = false }
+rune-fx = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3" }
 bytemuck = { version = "1", features = ["derive"] }
 getrandom = "0.4"
 base64 = "0.23"
@@ -69,7 +69,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # System notifications on both, with a reply box; the macOS window helpers besides.
-rune-mac = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
+rune-mac = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3" }
 tray-icon = { version = "=0.25.1", default-features = false }
 # Only mail letters, document previews and the in-app checkout use an embedded browser.
 wry = "=0.57.1"
@@ -113,7 +113,7 @@ genmubot-client-core = { path = "../client-core", features = ["test-support"] }
 # Property tests for the bugs fixed so far (docs/properties.md).
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Exercise Rune's real trace writer; already used by the pinned Rune runtime.
-rune-motion = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af" }
+rune-motion = { git = "https://github.com/genmuon/rune", rev = "5fa02d816419b8ff7783841dae61c8dcd4b623a3" }
 
 [workspace]
 
