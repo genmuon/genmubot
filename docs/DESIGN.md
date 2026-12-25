@@ -258,3 +258,6 @@ A row with a control of its own is a setting, not a line of a table. A chart car
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
 track. A chosen answer's number turns over: its tile takes the theme's colour and the figure the
 ink that reads on it. Where several may be chosen that tile is the tick box, with no box beside it.
+What a card asks and its answers are set as a reply's words are (15), each answer on a row 44
+high. The last row of the list is where the owner writes an answer of their own, a pen where the
+numbers stand: it is always there, with nothing to open, and lights as a field once typed in.
