@@ -216,11 +216,12 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                 .min_w(0.0),
         );
         if d.cc.text.is_empty() && d.cc.preedit().is_none() {
-            cc = cc.child(tool(
+            cc = cc.child(tool_corner(
                 s,
                 "mail-hide-cc",
                 "收起",
                 &crate::view::icons::X,
+                crate::theme::radius::XS,
                 leaving,
                 k,
                 |s| {
@@ -244,11 +245,12 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let rich_text = s.mail.mailbox().is_some_and(Mailbox::supports_rich_text);
     let keep_formatting = !rich_text && d.formatted();
     let attachable = s.mail.mailbox().is_some_and(Mailbox::supports_attachments);
-    let clip = crate::view::icon_key::icon_key(
+    let clip = crate::view::icon_key::icon_key_corner(
         "mail-attach",
         tr("添加附件"),
         &crate::view::icons::PAPERCLIP,
         28.0,
+        crate::theme::radius::XS,
         k,
         crate::view::icon_key::Look::default().disabled(blocked || !attachable),
         |_| {},
@@ -357,11 +359,12 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                     )
                     .child(small(size_label(file.size), k))
                     .child(el().grow(1.0))
-                    .child(tool(
+                    .child(tool_corner(
                         s,
                         format!("mail-unattach-{index}"),
                         "移除附件",
                         &crate::view::icons::X,
+                        crate::theme::radius::XS,
                         blocked,
                         k,
                         move |s| {
@@ -518,11 +521,12 @@ pub(super) fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: 
     ];
     let key =
         |name: &str, label: &str, glyph, on: bool, action: Box<dyn Fn(&mut rune::TextEdit)>| {
-            let button = crate::view::icon_key::icon_key(
+            let button = crate::view::icon_key::icon_key_corner(
                 format!("mail-format-{name}"),
                 tr(label),
                 glyph,
                 28.0,
+                crate::theme::radius::XS,
                 k,
                 if on {
                     crate::view::icon_key::Look::secondary()

@@ -593,15 +593,20 @@ pub(super) fn overlay(s: &State, d: &Data, doc: &Doc) -> Option<El> {
     };
     let key = d.key.clone();
     Some(
-        crate::theme::surface(menu.build(k), s, k, 17)
-            .key("sheet-menu")
-            .role("menu")
-            .label(tr(label))
-            .w(size[0])
-            .h(size[1])
-            .anchored_fit(anchor, side, align, 6.0)
-            .focus_return(KEY)
-            .modal(true, move |s: &mut State| close(s, &key)),
+        crate::theme::surface(
+            crate::view::clip_inside(menu.build(k), [crate::theme::corner(s, 17); 4]),
+            s,
+            k,
+            17,
+        )
+        .key("sheet-menu")
+        .role("menu")
+        .label(tr(label))
+        .w(size[0])
+        .h(size[1])
+        .anchored_fit(anchor, side, align, 6.0)
+        .focus_return(KEY)
+        .modal(true, move |s: &mut State| close(s, &key)),
     )
 }
 
@@ -635,7 +640,7 @@ fn swatches(d: &Data, label: &str, ink: bool, now: Option<u32>) -> El {
             })
             .w(24.0)
             .h(24.0)
-            .radius(crate::theme::radius::SM)
+            .radius(crate::theme::radius::XS)
             .center()
             .fill(if ink {
                 d.paper

@@ -533,8 +533,12 @@ fn is_landed(s: &State, m: &Value) -> bool {
 }
 
 fn highlight_search_match(node: El, k: &Kit) -> El {
-    node.radius(crate::theme::radius::MD)
-        .fill(k.c.bg_accent.alpha(0.16))
+    let node = if node.vis.radii() == [0.0; 4] {
+        node.radius(crate::theme::radius::MD)
+    } else {
+        node
+    };
+    node.fill(k.c.bg_accent.alpha(0.16))
 }
 
 pub(super) struct TimelineIndex {
@@ -2314,25 +2318,21 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 open_row
             }
         })
-        .child(
-            icon_button(
-                format!("file-download-{id}"),
-                format!("{} {name}", tr("下载")),
-                &icons::DOWNLOAD,
-                28.0,
-                k,
-                move |s| {
-                    s.dispatch(Action::Download(crate::model::DownloadTarget::File {
-                        bot: bot.clone(),
-                        id: id.clone(),
-                        name: name.clone(),
-                    }))
-                },
-            )
-            .disabled(!can_download)
-            .focusable(can_download)
-            .focus_halo(k, crate::theme::radius::MD),
-        )
+        .child(icon_button_off(
+            format!("file-download-{id}"),
+            format!("{} {name}", tr("下载")),
+            &icons::DOWNLOAD,
+            28.0,
+            k,
+            !can_download,
+            move |s| {
+                s.dispatch(Action::Download(crate::model::DownloadTarget::File {
+                    bot: bot.clone(),
+                    id: id.clone(),
+                    name: name.clone(),
+                }))
+            },
+        ))
 }
 
 /// A key of the bar over a message: its glyph alone, a round tint under the pointer. It records
@@ -2636,11 +2636,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         return None;
     }
     let off = !s.ready || s.busy;
-    let mut emojis = row()
-        .key("message-reactions")
-        .gap(4.0)
-        .padding(4.0)
-        .center_y();
+    let mut emojis = row().key("message-reactions").gap(4.0).py(2.0).center_y();
     for (index, emoji) in crate::composition::QUICK_REACTIONS
         .iter()
         .copied()
@@ -2652,9 +2648,9 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             .role("button")
             .label(emoji)
             .focusable(!off)
-            .focus_halo(k, crate::theme::radius::SM)
+            .focus_halo(k, crate::theme::radius::MD)
             .size(28.0, 24.0)
-            .radius(crate::theme::radius::SM)
+            .radius(crate::theme::radius::MD)
             .center()
             .child(text(emoji).font(font(k, 14.0, 400.0)));
         if !off {
@@ -3397,11 +3393,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     let send_id = id.clone();
                     let hash = payload_hash.clone();
                     let send_questions = questions.clone();
-                    line = line.pr(8.0).child(super::icon_key::icon_key_in(
+                    line = line.pr(4.0).child(super::icon_key::icon_key_corner(
                         format!("answer-submit-{id}"),
                         tr("发送"),
                         &super::icons::ARROW_UP_SEND,
                         28.0,
+                        crate::theme::radius::XS,
                         k,
                         super::icon_key::Look::accent().disabled(!can_send),
                         move |s: &mut State| {
@@ -3409,7 +3406,6 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                                 submit_answers(s, &send_id, &hash, &send_questions)
                             }
                         },
-                        |base| base,
                     ));
                 }
                 // At rest it is one of the rows above, with no well's shade; typed in, the lit field.

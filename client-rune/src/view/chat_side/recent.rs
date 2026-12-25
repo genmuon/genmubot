@@ -115,7 +115,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             .px(6.)
             .min_h(height)
             .gap(6.)
-            .radius(crate::theme::radius::MD)
+            .radius(crate::theme::radius::XS)
             .center_y()
             .key(format!("chat-side-card-{entry_id}-{ordinal}"))
             .role("button")
@@ -130,7 +130,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
         let pin_action = (s.thread.as_deref() == thread)
             .then(|| crate::view::widget::answers::recent_pin_key(s, k, entry_id, ordinal))
             .flatten();
-        let line = list_row::states(k, button, false);
+        let line = list_row::states_with_corner(k, button, false, crate::theme::radius::XS);
         rows.push(if let Some(pin) = pin_action {
             row()
                 .w_full()

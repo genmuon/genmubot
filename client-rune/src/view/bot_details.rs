@@ -1326,7 +1326,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
             .min_w(0.)
             .px(8.0)
             .py(2.0)
-            .radius(radius::MD)
+            .radius(crate::theme::radius::XS)
             .child(
                 text(name.clone())
                     .font(font(k, 15.0, 600.0))
@@ -1351,7 +1351,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                         start_rename(s, &name);
                     }
                 });
-            title = crate::theme::focus_ring(k, title, radius::MD);
+            title = crate::theme::focus_ring(k, title, crate::theme::radius::XS);
         }
         if main {
             row()
@@ -1365,12 +1365,14 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     };
     let gear = (!side_renaming).then(|| {
         let gear_bot = id;
-        super::round_icon_button(
+        super::icon_key::icon_key_corner(
             "bot-side-settings",
             tr("Bot 设置"),
             &super::icons::GEAR,
             28.0,
+            crate::theme::radius::XS,
             k,
+            super::icon_key::Look::default(),
             move |s| {
                 let width = super::island_dock::window_width(s);
                 let width = if width > 0.0 { width } else { 1180.0 };

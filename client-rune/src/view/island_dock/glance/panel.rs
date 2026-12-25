@@ -117,10 +117,11 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
                 .and_then(|kind| connector_widget::team_icon(kind, k)),
         )
         .on_press(move |s: &mut State| expand(s, &open));
+    let inset = row_inset(s);
     let mut line = flex_row("glance-head", if beside { 6.0 } else { 4.0 })
         .h(if beside { STEP } else { HEAD })
-        .pl(if beside { LABEL_PAD } else { PAD } - 6.0)
-        .pr(PAD)
+        .pl(if beside { LABEL_PAD - 6.0 } else { inset })
+        .pr(inset)
         .child(theme::focus_ring(k, open_btn, radius::MD));
     if !beside && (id != SPACE || has_folders(s)) {
         let entry = id.to_owned();
@@ -411,7 +412,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .focusable(true)
                 .tab_index(tab)
                 .preserve_focus_on_press(KEEPS_FOCUS)
-                .h(44.0)
+                .h(44.0 - 2.0 * LINE_GAP)
                 .grow(1.0)
                 .hover_group()
                 .hover(theme::hover_fill(k))
@@ -446,6 +447,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .tab_index(tab)
             });
             row()
+                .h(44.0)
                 .center_y()
                 .w_full()
                 .gap(PAD)
@@ -503,7 +505,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
     let caption = flex_row("glance-stack-caption", PAD)
         .h(STEP)
         .pl(LABEL_PAD)
-        .pr(PAD)
+        .pr(inset)
         .child(grow_text(
             members[0].name.clone(),
             font(k, 12., 500.),

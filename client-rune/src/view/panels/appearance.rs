@@ -483,12 +483,12 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .role("slider")
         .label(tr("饱和度和亮度"))
         .size(w, fh)
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XS)
         .fill(pure)
         .child(
             el().absolute(0.0, 0.0)
                 .size(w, fh)
-                .radius(crate::theme::radius::MD)
+                .radius(crate::theme::radius::XS)
                 .linear_gradient(
                     std::f32::consts::FRAC_PI_2,
                     [(0.0, Color::WHITE), (1.0, Color::WHITE.alpha(0.0))],
@@ -498,7 +498,7 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .child(
             el().absolute(0.0, 0.0)
                 .size(w, fh)
-                .radius(crate::theme::radius::MD)
+                .radius(crate::theme::radius::XS)
                 .linear_gradient(
                     std::f32::consts::PI,
                     [(0.0, Color::BLACK.alpha(0.0)), (1.0, Color::BLACK)],

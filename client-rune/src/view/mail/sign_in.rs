@@ -148,11 +148,12 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                     .role("button")
                     .label(tr(p.name))
                     .focusable(!blocked)
-                    .disabled(blocked);
+                    .disabled(blocked)
+                    .radius(crate::theme::radius::XS);
                 if blocked {
                     line.opacity(0.45)
                 } else {
-                    line.focus_halo(k, crate::theme::radius::MD)
+                    line.focus_halo(k, crate::theme::radius::XS)
                         .on_press(s.action(move |s: &mut State| {
                             s.mail.login.provider = id.into();
                             s.mail.login.gmail_password = false;

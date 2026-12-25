@@ -424,7 +424,10 @@ pub(super) fn letter_text(
         }
         letter = letter.child(
             crate::view::quiet_disclosure(k, "mail-toggle-quote", tr("引用的原文"), expanded)
-                .px(0.0)
+                .px(4.0)
+                .mx(-4.0)
+                .radius(crate::theme::radius::XS)
+                .focus_halo(k, crate::theme::radius::XS)
                 .on_press(toggle),
         );
         if let Some(quoted) = &parsed.quoted {
@@ -518,11 +521,12 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
             {
                 let id = id.clone();
                 let name = part.name.clone();
-                let key = crate::view::icon_key::icon_key(
+                let key = crate::view::icon_key::icon_key_corner(
                     format!("mail-download-part-{index}"),
                     tr("下载到这台设备"),
                     &crate::view::icons::DOWNLOAD,
                     28.0,
+                    crate::theme::radius::XS,
                     k,
                     crate::view::icon_key::Look::default().disabled(blocked),
                     |_| {},
@@ -546,11 +550,12 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
                     }))
                 });
             }
-            line.child(tool(
+            line.child(tool_corner(
                 s,
                 format!("mail-save-part-{index}"),
                 "存到主服务器",
                 &crate::view::panels::icons::SERVER,
+                crate::theme::radius::XS,
                 blocked,
                 k,
                 move |s| {

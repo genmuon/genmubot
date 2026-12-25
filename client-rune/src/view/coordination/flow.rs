@@ -188,8 +188,8 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                     .role("button")
                     .label(format!("{name}, {assignment}"))
                     .focusable(true)
-                    .focus_halo(k, radius::MD)
-                    .radius(radius::MD)
+                    .focus_halo(k, crate::theme::radius::XS)
+                    .radius(crate::theme::radius::XS)
                     .hover(theme::hover_fill(k))
                     .on_press(move |s: &mut State| inspect(s, idx))
             } else {
@@ -201,7 +201,8 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
         .label(tr("分工图"))
         .w_full()
         .min_h(h)
-        .radius(radius::MD)
+        .radius(crate::theme::radius::MD)
+        .clip_rounded(crate::theme::radius::MD)
         .fill(theme::well_fill(k))
         .scroll_x()
         .on_mount(move |_: &mut State, tx| {

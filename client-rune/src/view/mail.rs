@@ -294,8 +294,31 @@ fn tool(
     k: &Kit,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
+    tool_corner(
+        view,
+        key,
+        label,
+        glyph,
+        crate::theme::radius::MD,
+        disabled,
+        k,
+        action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_corner(
+    view: &View<'_>,
+    key: impl Into<String>,
+    label: &str,
+    glyph: &'static rune::Icon,
+    corner: f32,
+    disabled: bool,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
     let words = tr(label);
-    super::icon_key::icon_key(
+    super::icon_key::icon_key_corner(
         key,
         words.clone(),
         glyph,
@@ -304,6 +327,7 @@ fn tool(
         } else {
             28.0
         },
+        corner,
         k,
         super::icon_key::Look::default().disabled(disabled),
         view.action(action),

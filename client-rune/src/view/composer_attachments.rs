@@ -465,13 +465,14 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
     for repo in s.selected_repositories() {
         let name = repo.rsplit('/').next().unwrap_or(repo);
         let gone = repo.clone();
-        let remove = icon_button_off(
+        let remove = super::icon_key::icon_key_corner(
             format!("composer-repository-remove-{repo}"),
             format!("{} {repo}", tr("移除")),
             &icons::X,
             24.0,
+            crate::theme::radius::SM,
             k,
-            s.busy,
+            super::icon_key::Look::default().disabled(s.busy),
             move |s| {
                 let key = s.draft_key();
                 if let Some(repos) = s.draft_repositories.get_mut(&key) {
@@ -513,17 +514,24 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
         let remove_id = id.to_owned();
         let mail = (crate::attachments::attachment_kind(name) == Some("mail"))
             .then(|| source_card::mail_title(file));
-        let remove = icon_button_off(
+        let remove_disabled = !s.ready
+            || s.busy
+            || s.removing_attachments
+                .get(&key)
+                .is_some_and(|ids| ids.contains(id));
+        let remove_corner = if mail.is_some() {
+            crate::theme::radius::XS
+        } else {
+            crate::theme::radius::SM
+        };
+        let remove = super::icon_key::icon_key_corner(
             format!("attachment-remove-{id}"),
             format!("{} {}", tr("移除附件"), mail.as_deref().unwrap_or(name)),
             &icons::X,
             24.0,
+            remove_corner,
             k,
-            !s.ready
-                || s.busy
-                || s.removing_attachments
-                    .get(&key)
-                    .is_some_and(|ids| ids.contains(id)),
+            super::icon_key::Look::default().disabled(remove_disabled),
             move |s| s.queue_remove_attachment(remove_id.clone()),
         );
         if mail.is_some() {
@@ -693,7 +701,14 @@ fn chip(
             .role("button")
             .label(format!("{} {name}", tr("打开")))
             .focusable(true)
-            .focus_halo(k, crate::theme::radius::MD)
+            .focus_halo(
+                k,
+                if thumb.is_some() {
+                    crate::theme::radius::MD
+                } else {
+                    crate::theme::radius::SM
+                },
+            )
             .on_press(move |s: &mut State| {
                 super::content::open_file(s, bot.clone(), id.clone(), name.clone())
             });
@@ -722,7 +737,7 @@ fn chip(
         chip.child(
             crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
                 .absolute(64.0 - 2.0 - 24.0, 2.0)
-                .radius(crate::theme::radius::MD)
+                .radius(crate::theme::radius::SM)
                 .child(trailing),
         )
     } else {

@@ -238,7 +238,8 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
     let Some(entry) = pane_bookmark(s, id) else {
         return el();
     };
-    let ((cap, row_h, f), pane_id, corner) = (metrics(s), id.to_owned(), theme::glass_radius(s));
+    let ((cap, row_h, f), pane_id, corner) =
+        (metrics(s), id.to_owned(), crate::theme::corner(s, 128));
     let header = theme::focus_ring(
         k,
         flex_row("edge-preview-header", 8.)
@@ -256,8 +257,14 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             }),
         corner,
     );
+    let header = if expanded {
+        header.corners([corner, corner, 0.0, 0.0])
+    } else {
+        header
+    };
     let mut body = col().grow(1.).min_w(0.).child(header);
     if expanded {
+        body = body.child(theme::hairline(k));
         let cached = glance::cached_rows(s, id, 3);
         let fallback;
         let rows: &[glance::Row] = if cached.is_empty() {
@@ -266,31 +273,37 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
         } else {
             &cached
         };
-        let (inset, pad) = (glance::row_inset(s), 12. - glance::row_inset(s));
+        let inset = corner - crate::theme::radius::MD;
+        let pad = 12. - inset;
         let mut list = col()
             .key("edge-preview-rows")
             .w_full()
             .min_w(0.)
             .px(inset)
             .pb(inset);
+        let rows_len = rows.len();
         for (index, item) in rows.iter().enumerate() {
             let (target, pane_id) = (Arc::new(item.clone()), id.to_owned());
+            let bottom_gap = if index + 1 < rows_len { 2.0 } else { 0.0 };
             let row_btn = glance::preview_row(
                 k,
                 format!("edge-preview-row-{index}"),
                 item,
                 (true, pad, (116. * f).ceil()),
                 move |s, tx| on_peek(s, tx, &pane_id, |s| target.visit(s, &pane_id)),
-                |el| el,
+                move |el| el.mt(2.0).mb(bottom_gap),
             );
-            list = list.child(
+            let slot = if index == 0 {
+                col().h(row_h - 1.0).w_full().min_w(0.).child(row_btn)
+            } else {
                 col()
                     .h(row_h)
                     .w_full()
                     .min_w(0.)
                     .child(el().px(pad).child(theme::hairline(k)))
-                    .child(row_btn),
-            );
+                    .child(row_btn)
+            };
+            list = list.child(slot);
         }
         body = body.child(list);
     }

@@ -598,7 +598,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             empty
         }
     } else {
-        contact_list(Rc::new(rows), k, true, width, 0).key("room-rows")
+        contact_list(Rc::new(rows), k, true, width, 0, false).key("room-rows")
     };
     col()
         .key("room-list")
@@ -910,7 +910,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         }
     }
     let shown = Rc::new(contacts_rows);
-    let list = contact_list(Rc::clone(&shown), k, narrow, width, 0).key("bot-rows");
+    let list = contact_list(Rc::clone(&shown), k, narrow, width, 0, false).key("bot-rows");
     // An offscreen heading keeps the rect it was last drawn at; only those in view take a drop.
     let list = list.on_visible_rows(move |s: &mut State, rows| {
         s.bot_groups_shown = shown[rows.start.min(shown.len())..rows.end.min(shown.len())]
@@ -938,7 +938,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .children(pinned_grid(s, k, width, &pinned))
+                .children(pinned_grid(s, k, width, &pinned, crate::theme::radius::MD))
                 .child(list),
         ));
     let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
@@ -1040,14 +1040,21 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
 
 // The team card shares the outer scroll viewport. Its heading and pins precede
 // the virtual rows so the card keeps its continuous outline and only visible Bots mount.
-fn contact_list(rows: Rc<Vec<Contact>>, k: &Kit, narrow: bool, width: f32, start: usize) -> El {
+fn contact_list(
+    rows: Rc<Vec<Contact>>,
+    k: &Kit,
+    narrow: bool,
+    width: f32,
+    start: usize,
+    in_team: bool,
+) -> El {
     let keys = Rc::clone(&rows);
     let kit = k.clone();
     super::virtual_column().gap(2.0).virtual_rows(
         rows.len() - start,
         ROW,
         move |s: &State, i| Cow::Owned(contact_key(s, &keys[start + i])),
-        move |s: &State, i| contact_row(s, &kit, narrow, width, &rows[start + i]),
+        move |s: &State, i| contact_row(s, &kit, narrow, width, &rows[start + i], in_team),
     )
 }
 
@@ -1124,7 +1131,19 @@ fn contact_key(s: &State, contact: &Contact) -> String {
     }
 }
 
-fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) -> El {
+fn contact_row(
+    s: &State,
+    k: &Kit,
+    narrow: bool,
+    width: f32,
+    contact: &Contact,
+    in_team: bool,
+) -> El {
+    let row_corner = if in_team {
+        crate::theme::radius::SM
+    } else {
+        crate::theme::radius::MD
+    };
     match contact {
         Contact::Team { rows, pinned } => {
             let folded = s.folded_groups.contains(TEAM_GROUP);
@@ -1138,21 +1157,23 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
                 .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.42)));
             let heading = &rows[0];
-            card =
-                card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));
+            card = card.child(
+                contact_row(s, k, narrow, width, heading, true).key(contact_key(s, heading)),
+            );
             if !folded {
                 card = card
                     .children(
-                        pinned_grid(s, k, width - 4.0, pinned)
+                        pinned_grid(s, k, width - 4.0, pinned, crate::theme::radius::SM)
                             .map(|grid| grid.key("team-pinned-bots")),
                     )
                     .children((rows.len() > 1).then(|| {
-                        contact_list(Rc::clone(rows), k, narrow, width, 1).key("team-bot-rows")
+                        contact_list(Rc::clone(rows), k, narrow, width, 1, true)
+                            .key("team-bot-rows")
                     }));
             }
             card
         }
-        Contact::Bot(index) => bot_row(s, &s.bots[*index], k, !narrow),
+        Contact::Bot(index) => bot_row(s, &s.bots[*index], k, !narrow, row_corner),
         Contact::Card(n, rowed) => {
             let action = &s.waiting[*n];
             let from = (!rowed)
@@ -1230,8 +1251,8 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                     .h(24.0)
                     .pl(12.0)
             };
-            // The team heading sits 2pt inside its card. Other groups are standalone rows.
-            let corner = if id == TEAM_GROUP {
+            // Team headings sit 2pt inside their card. Other groups are standalone rows.
+            let corner = if in_team || id == TEAM_GROUP {
                 crate::theme::radius::SM
             } else {
                 crate::theme::radius::MD
@@ -1376,6 +1397,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     } else {
         genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()])
     };
+    let md = crate::theme::radius::MD;
     let header = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(toggle_key)
         .role("button")
@@ -1388,7 +1410,8 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         .gap(6.0)
         .center_y()
         .hover(crate::theme::hover_fill(k))
-        .focus_halo(k, crate::theme::radius::MD)
+        .corners(if open { [md, md, 0.0, 0.0] } else { [md; 4] })
+        .focus_ring(1.5, -1.5, k.c.border_focus)
         .child(
             text(title)
                 .font(font(k, 12.0, 600.0))
@@ -1450,55 +1473,55 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
             .to_owned();
         let summary = tray_action_summary(s, action);
         let a11y_label = format!("{bot_name}: {summary}");
-        card = card.child(crate::theme::hairline(k)).child(
-            col()
-                .key(format!("{item_prefix}-{id}"))
-                .role("button")
-                .label(a11y_label)
-                .focusable(true)
-                .w_full()
-                .min_h(28.0)
-                .px(10.0)
-                .py(6.0)
-                .gap(2.0)
-                .hover(crate::theme::hover_fill(k))
-                .press(k.c.pressed)
-                .focus_halo(k, crate::theme::radius::MD)
-                .child(
-                    text(bot_name)
-                        .font(font(k, 12.0, 600.0))
-                        .color(k.c.text_base)
-                        .max_lines(1),
-                )
-                .child(
-                    text(summary)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1),
-                )
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    reveal_from(s, pane);
-                    // A click in the chat already open should scroll to the actual question
-                    // or approval, even when the reader is looking at older messages.
-                    let target_thread = s.normalize_bot_thread(&home, thread.as_deref());
-                    if s.selected.as_deref() == Some(home.as_str())
-                        && s.thread.as_deref() == target_thread
-                        && let Some(entry_id) = s
-                            .messages
-                            .iter()
-                            .find(|m| m["action"]["id"] == id)
-                            .and_then(crate::model::message_entry_id)
-                    {
-                        super::chat_side::jump_to_waiting(s, tx, &home, entry_id);
-                    } else {
-                        s.select_bot_and_thread(&home, thread.as_deref());
-                        if s.is_room_selected() {
-                            super::coordination::open_records(s);
+        card = card
+            .child(crate::theme::hairline(k))
+            .child(super::list_row::boxed(
+                k,
+                col()
+                    .key(format!("{item_prefix}-{id}"))
+                    .role("button")
+                    .label(a11y_label)
+                    .focusable(true)
+                    .w_full()
+                    .min_h(28.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(2.0)
+                    .child(
+                        text(bot_name)
+                            .font(font(k, 12.0, 600.0))
+                            .color(k.c.text_base)
+                            .max_lines(1),
+                    )
+                    .child(
+                        text(summary)
+                            .font(font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                            .max_lines(1),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        reveal_from(s, pane);
+                        // A click in the chat already open should scroll to the actual question
+                        // or approval, even when the reader is looking at older messages.
+                        let target_thread = s.normalize_bot_thread(&home, thread.as_deref());
+                        if s.selected.as_deref() == Some(home.as_str())
+                            && s.thread.as_deref() == target_thread
+                            && let Some(entry_id) = s
+                                .messages
+                                .iter()
+                                .find(|m| m["action"]["id"] == id)
+                                .and_then(crate::model::message_entry_id)
+                        {
+                            super::chat_side::jump_to_waiting(s, tx, &home, entry_id);
+                        } else {
+                            s.select_bot_and_thread(&home, thread.as_deref());
+                            if s.is_room_selected() {
+                                super::coordination::open_records(s);
+                            }
                         }
-                    }
-                    super::conversation::type_next(s, tx);
-                }),
-        );
+                        super::conversation::type_next(s, tx);
+                    }),
+            ));
     }
     if decidable_reject_items.len() >= 2 {
         let disabled = !s.ready || s.busy;
@@ -1638,7 +1661,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     col().w_full().pb(4.0).child(card)
 }
 
-fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
+fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize], corner: f32) -> Option<El> {
     (!pinned.is_empty()).then(|| {
         let mut grid = row()
             .key("pinned-bots")
@@ -1670,12 +1693,12 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                 // gap 4, plus the 6pt of line box around the inline avatar.
                 .gap(10.0)
                 .items_center()
-                .radius(crate::theme::radius::MD)
+                .radius(corner)
                 .fill(Color::TRANSPARENT)
                 .transition(rune::Transition::none())
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
-                .focus_halo(k, crate::theme::radius::MD)
+                .focus_halo(k, corner)
                 .child(super::motion::pinned_avatar(
                     s,
                     &id,
@@ -2173,7 +2196,7 @@ pub(super) fn bot_subtitle(bot: &Value) -> String {
     }
 }
 
-fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
+fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool, corner: f32) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let menu_id = id.clone();
     let hover_id = format!("sidebar:{id}:{AVATAR}");
@@ -2191,7 +2214,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         &id,
     );
     s.motion.mark_mounted_anchor(&anchor_id);
-    let line = super::list_row::pressable(k, false)
+    let line = super::list_row::pressable_with_corner(k, false, corner)
         .on_hover_change(move |s: &mut State, inside, tx| {
             crate::art::hover_control(s, &hover_id, inside);
             tx.wake_after(std::time::Duration::ZERO);
@@ -2232,7 +2255,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
             .child(super::motion::selection(
                 crate::theme::chosen(k, rune::el()),
                 "bot-list",
-                crate::theme::radius::MD,
+                corner,
             ))
     } else {
         line
@@ -2669,7 +2692,12 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
     } else {
         (32., "owner:32")
     };
-    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size).radius(crate::theme::radius::MD);
+    let avatar_corner = if rail {
+        crate::theme::radius::XS
+    } else {
+        crate::theme::radius::SM
+    };
+    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size).radius(avatar_corner);
     let hover = move |s: &mut State, inside, tx: &mut rune::Tx| {
         crate::art::hover_control(s, role, inside);
         tx.wake_after(Duration::ZERO);

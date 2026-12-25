@@ -648,12 +648,13 @@ fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
-fn window_options(mode: Mode, preview: bool) -> rune::WindowOptions {
+fn window_options(s: &State, mode: Mode, preview: bool) -> rune::WindowOptions {
     let base = popout::frameless()
         .click_through(preview)
         .always_on_top(preview);
     if mode == Mode::Full {
-        base.min_size(FULL_MIN)
+        base.macos(|m| m.corner_radius(theme::corner(s, 5) * theme::zoom(s)))
+            .min_size(FULL_MIN)
     } else {
         base.macos(|m| {
             m.corner_radius(ISLAND / 2.0)
@@ -686,7 +687,7 @@ fn create(
         .filter(|_| !entry.compact())
         .map_or_else(|| mode.size(), WindowPlacement::logical_content_size);
     let parked = entry.mode == Mode::Icon && entry.side.is_some();
-    let options = window_options(mode, preview).always_on_top(preview || parked);
+    let options = window_options(s, mode, preview).always_on_top(preview || parked);
     let render = if preview {
         |s: &State, cx: &mut rune::Cx<State>| {
             view(s, cx).on_mount(|s: &mut State, tx| {
@@ -1099,13 +1100,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let window = sidebar::guard_decisions(
         s,
         cx,
-        col()
-            .key("widget-window")
-            .w_full()
-            .h_full()
-            .hover_group()
-            .clip_rounded(theme::corner(s, 5))
-            .fill(k.c.page),
+        col().key("widget-window").w_full().h_full().hover_group(),
     );
     let ((w, h), zoom) = (cx.window_size(), theme::zoom(s));
     let size = [w / zoom, h / zoom];
@@ -1119,7 +1114,9 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         s,
         &k,
         size,
-    );
+    )
+    .radius(theme::corner(s, 5))
+    .clip_rounded(theme::corner(s, 5));
     if matches!(id.as_str(), BOT | COLLAB) {
         s.characters.begin_view();
     }
@@ -1517,13 +1514,14 @@ mod tests {
 
     #[test]
     fn windows_popouts_skip_the_taskbar_without_changing_activation() {
+        let s = State::default();
         for options in [
             crate::app_spec::auxiliary_window(),
             popout::frameless(),
-            window_options(Mode::Full, false),
-            window_options(Mode::Full, true),
-            window_options(Mode::Icon, false),
-            window_options(Mode::Island, false),
+            window_options(&s, Mode::Full, false),
+            window_options(&s, Mode::Full, true),
+            window_options(&s, Mode::Icon, false),
+            window_options(&s, Mode::Island, false),
         ] {
             let windows = options
                 .extra
@@ -1536,13 +1534,14 @@ mod tests {
 
     #[test]
     fn desktop_modes_have_no_system_caption_or_permanent_topmost_flag() {
+        let s = State::default();
         for mode in [Mode::Full, Mode::Icon, Mode::Island] {
-            let options = window_options(mode, false);
+            let options = window_options(&s, mode, false);
             assert!(options.borderless && options.transparent);
             assert_eq!(options.resizable, mode == Mode::Full);
             assert!(!options.click_through && !options.always_on_top);
         }
-        let preview = window_options(Mode::Full, true);
+        let preview = window_options(&s, Mode::Full, true);
         assert!(preview.borderless && preview.click_through && preview.always_on_top);
     }
 

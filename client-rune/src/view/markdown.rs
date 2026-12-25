@@ -1470,7 +1470,7 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         // DataTable text tables: one slab, separator rules between rows and columns. A
         // bubble's has the size, the heads and the cells of a card's table; a page's has a
         // caption header in ink-3 at 500.
-        .table_frame(slab, crate::theme::separator(k), 0.0)
+        .table_frame(slab, crate::theme::separator(k), crate::theme::radius::SM)
         .table_header_fill(head)
         .table_header_text(if doc { k.c.text_faint } else { k.c.text_base })
         .table_header_weight(if doc { 500.0 } else { 600.0 })
@@ -2511,8 +2511,11 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         style = style.text_width(needs);
                     } else if alone {
                         // Its frame stays put around the rows that move: see below.
-                        style =
-                            style.table_frame(crate::theme::inset_fill(k), Color::TRANSPARENT, 0.0);
+                        style = style.table_frame(
+                            crate::theme::inset_fill(k),
+                            Color::TRANSPARENT,
+                            crate::theme::radius::SM,
+                        );
                     } else if table_room > 0.0 {
                         style = style.table_min_column(TABLE_SIZE * 4.0);
                     }

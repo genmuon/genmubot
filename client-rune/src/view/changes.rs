@@ -1046,7 +1046,7 @@ fn rollback_preview_card(
         .min_w(0.0)
         .gap(6.0)
         .padding(8.0)
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .fill(crate::theme::well_fill(k));
     let cancel = || {
         ghost(

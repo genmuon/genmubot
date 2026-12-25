@@ -2113,7 +2113,12 @@ pub fn disclosure(
         .gap(6.0)
         .center_y()
         .hover(crate::theme::hover_fill(k))
-        .focus_halo(k, crate::theme::radius::MD)
+        .corners(if open {
+            [crate::theme::radius::MD, crate::theme::radius::MD, 0.0, 0.0]
+        } else {
+            [crate::theme::radius::MD; 4]
+        })
+        .focus_ring(1.5, -1.5, k.c.border_focus)
         .child(summary.grow(1.0).min_w(0.0));
     if let Some(meta) = meta {
         bar = bar.child(
@@ -2606,6 +2611,28 @@ pub fn icon_button(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn icon_button_corner(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    corner: f32,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    icon_key::icon_key_corner(
+        key,
+        label,
+        glyph,
+        size,
+        corner,
+        k,
+        icon_key::Look::default(),
+        action,
+    )
+}
+
 fn round_icon_button(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -2656,6 +2683,21 @@ pub fn icon_button_off(
 ) -> El {
     let look = icon_key::Look::default().disabled(disabled);
     icon_key::icon_key(key, label, glyph, size, k, look, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn icon_button_off_corner(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    corner: f32,
+    k: &Kit,
+    disabled: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let look = icon_key::Look::default().disabled(disabled);
+    icon_key::icon_key_corner(key, label, glyph, size, corner, k, look, action)
 }
 
 /// Use the same menu priority on focus loss, outside press and Escape.

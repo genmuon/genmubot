@@ -607,8 +607,11 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
     // Always there, clear until the field has focus. A layer that came and went with focus would
     // renumber what a caller adds after it, and those would be drawn afresh beside their old selves.
     let lit = state.focused && !state.disabled;
-    let field =
-        field.child(halo_layer(8.0).outline(3.5, 1.5, if lit { halo } else { Color::TRANSPARENT }));
+    let field = field.child(halo_layer(radius::MD).outline(
+        3.5,
+        1.5,
+        if lit { halo } else { Color::TRANSPARENT },
+    ));
     if state.disabled {
         return field.fill(well_fill(k));
     }
@@ -1282,7 +1285,7 @@ impl Button {
             };
             e = e
                 .press_group()
-                .child(flow_band(highlight))
+                .child(flow_band_corner(highlight, corner))
                 .child(key_sunk(fill, corner));
         }
         e = if self.loading {
@@ -1346,6 +1349,10 @@ pub(crate) fn action_highlight(k: &Kit) -> Color {
 
 /// A faint band drifts across a primary key, one tile a loop (9s).
 pub(crate) fn flow_band(highlight: Color) -> El {
+    flow_band_corner(highlight, radius::PILL)
+}
+
+pub(crate) fn flow_band_corner(highlight: Color, corner: f32) -> El {
     use crate::view::motion::{BAND_TILE, band};
     let clear = highlight.alpha(0.0);
     let tile = |_| {
@@ -1356,7 +1363,7 @@ pub(crate) fn flow_band(highlight: Color) -> El {
     };
     rune::el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .clip_rounded(radius::PILL)
+        .clip_rounded(corner)
         .child(
             rune::el().w_full().h_full().clip_x().child(
                 rune::row()
@@ -2197,7 +2204,7 @@ pub fn corner(s: &crate::model::State, id: u32) -> f32 {
     match id {
         3 | 8 | 19 | MESSAGE_TOOLS.. => radius::PILL,
         4 | 21 => radius::XL,
-        10 | 12 | 16 | 17 | 129 | 131 => radius::LG,
+        10 | 12 | 16 | 17 | 20 | 129 | 131 => radius::LG,
         200 => radius::MD,
         _ => glass_radius(s),
     }
@@ -2430,7 +2437,7 @@ mod tests {
                 glass_mode: mode.into(),
                 ..State::default()
             };
-            for id in [10, 12, 16, 17] {
+            for id in [10, 12, 16, 17, 20] {
                 assert_eq!(corner(&s, id) - 4.0, radius::MD, "{mode} surface {id}");
             }
         }
@@ -2459,7 +2466,7 @@ mod tests {
                     &[1, 2, 5, 7, 9, 11, 13, 15, 18, 64, 127, 128, 132, 199][..],
                     panel,
                 ),
-                (&[10, 12, 16, 17, 131], radius::LG),
+                (&[10, 12, 16, 17, 20, 129, 131], radius::LG),
                 (&[4, 21], radius::XL),
                 (&[3, 8, 19, MESSAGE_TOOLS], radius::PILL),
                 (&[200], radius::MD),
@@ -3131,5 +3138,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn button_with_custom_corner_clips_its_flow_band_and_halo_to_the_same_corner() {
+        let s = State::default();
+        let k = with_system(&s, false);
+        let btn = Button::new("Send")
+            .variant(rune_kit::ButtonVariant::Submit)
+            .on_press(|_| {})
+            .build_with_corner(&k, radius::XS);
+        assert_eq!(btn.vis.radii(), [radius::XS; 4]);
+        let clipped_band = btn
+            .children
+            .iter()
+            .find(|c| c.vis.cold.get().and_then(|cold| cold.clip_radius).is_some())
+            .expect("flow_band clip layer");
+        assert_eq!(
+            clipped_band
+                .vis
+                .cold
+                .get()
+                .and_then(|cold| cold.clip_radius),
+            Some(radius::XS)
+        );
+        assert!(
+            btn.children
+                .iter()
+                .any(|c| c.vis.radii() == [radius::XS; 4]),
+            "halo and key_sunk must inherit custom corner"
+        );
     }
 }

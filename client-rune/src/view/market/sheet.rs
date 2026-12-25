@@ -605,7 +605,7 @@ fn starter_template_row(
     );
     let face = el()
         .size(32.0, 32.0)
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XS)
         .fill(k.c.layer_02)
         .center()
         .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
@@ -720,7 +720,7 @@ fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> El {
             .map(|skill| {
                 row()
                     .w_full()
-                    .px(8.0)
+                    .pr(8.0)
                     .child(skill_row(s, skill, k, can_share))
             })
             .collect(),
@@ -903,7 +903,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
 fn skill_lead(s: &State, k: &Kit, title: String, description: &str, enabled: bool) -> (El, El) {
     let icon_box = el()
         .size(32.0, 32.0)
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XS)
         .fill(k.c.layer_02)
         .center()
         .child(
@@ -1000,11 +1000,12 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     });
                 },
             ))
-            .child(super::super::icon_button_off(
+            .child(super::super::icon_button_off_corner(
                 format!("shared-skill-delete-{name}"),
                 tr("删除"),
                 &icons::TRASH_2,
                 28.0,
+                crate::theme::radius::XS,
                 k,
                 busy || name.is_empty(),
                 move |s: &mut State| {
@@ -1095,29 +1096,32 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let can_mutate = !s.busy && !bot.is_empty() && !stem.is_empty();
     let open_path = path.clone();
     let (icon_box, body) = skill_lead(s, k, name.clone(), description, enabled);
-    let open = crate::view::list_row::pressable(k, false)
-        .key(format!("skill-open-{path}"))
-        .role("button")
-        .label(name)
-        .min_h(46.0)
-        .min_w(0.0)
-        .grow(1.0)
-        .w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon_box)
-        .child(body)
-        .child(
-            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(k.c.icon_base)
-                .a11y_hidden(),
-        )
-        .on_press(move |s: &mut State| {
-            if shown(s) {
-                super::super::stage::close(s);
-            }
-            crate::view::space::show(s, &open_path);
-        });
+    let open = crate::view::list_row::boxed(
+        k,
+        row().px(8.0).focusable(true).cursor(rune::Cursor::Pointer),
+    )
+    .key(format!("skill-open-{path}"))
+    .role("button")
+    .label(name)
+    .min_h(46.0)
+    .min_w(0.0)
+    .grow(1.0)
+    .w(0.0)
+    .gap(8.0)
+    .center_y()
+    .child(icon_box)
+    .child(body)
+    .child(
+        rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+            .color(k.c.icon_base)
+            .a11y_hidden(),
+    )
+    .on_press(move |s: &mut State| {
+        if shown(s) {
+            super::super::stage::close(s);
+        }
+        crate::view::space::show(s, &open_path);
+    });
     let share = can_share.then(|| {
         let (share_bot, share_stem) = (bot.clone(), stem.clone());
         let key = format!("skill-share-{path}");
@@ -1136,7 +1140,16 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
         // A phone's row keeps its room for the skill's name.
         if super::super::island_dock::narrow(s) {
             let glyph = &super::super::panels::icons::USERS_GROUP;
-            super::super::icon_button_off(key, tr("设为共享"), glyph, 28.0, k, !can_mutate, press)
+            super::super::icon_button_off_corner(
+                key,
+                tr("设为共享"),
+                glyph,
+                28.0,
+                crate::theme::radius::XS,
+                k,
+                !can_mutate,
+                press,
+            )
         } else {
             super::super::panels::small_action(k, &key, "设为共享", !can_mutate, press)
         }

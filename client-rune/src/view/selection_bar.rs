@@ -586,6 +586,16 @@ pub(crate) enum Do {
     AskCat(String),
 }
 
+fn step_to_xs(mut e: El) -> El {
+    e = e.radius(crate::theme::radius::XS);
+    for child in &mut e.children {
+        if child.vis.radii() != [0.0; 4] {
+            *child = std::mem::replace(child, rune::el()).radius(crate::theme::radius::XS);
+        }
+    }
+    e
+}
+
 /// The small window over another app: the Bot and the words up top, its replies, then a line
 /// to ask more. `s` gives the look and the Bots.
 pub(crate) fn window<S: 'static>(
@@ -603,7 +613,7 @@ pub(crate) fn window<S: 'static>(
         .unwrap_or_default()
         .to_owned();
     let key = |id: &str, label: &str, glyph, what: fn() -> Do| {
-        icon_key_in(
+        step_to_xs(icon_key_in(
             id,
             tr(label),
             glyph,
@@ -612,7 +622,7 @@ pub(crate) fn window<S: 'static>(
             Look::default(),
             move |s: &mut S| act(s, what()),
             |base| base,
-        )
+        ))
     };
     let mut head = row().gap(8.0).center_y();
     if let Some(bot) = bot {
@@ -802,7 +812,7 @@ pub(crate) fn window<S: 'static>(
             }
             false
         });
-    let field = crate::theme::well(
+    let field = step_to_xs(crate::theme::well(
         k,
         rune::el()
             .w_full()
@@ -810,28 +820,32 @@ pub(crate) fn window<S: 'static>(
             .py(5.0)
             .child(rune::auto_grow(field_inner, 1, 4)),
         w.edit.focused,
-    )
+    ))
     .pl(8.0)
     .key("aside-question")
     .grow(1.0)
     .min_w(0.0);
     let can_send = !w.asking && w.edit.preedit().is_none() && !w.edit.text.trim().is_empty();
-    let mut line = row().gap(6.0).center_y().child(field).child(icon_key_in(
-        "aside-send",
-        tr("发送"),
-        &icons::ARROW_UP_SEND,
-        28.0,
-        k,
-        Look::accent().disabled(!can_send),
-        move |s: &mut S| {
-            if can_send {
-                act(s, Do::Send);
-            }
-        },
-        |base| base,
-    ));
+    let mut line = row()
+        .gap(6.0)
+        .center_y()
+        .child(field)
+        .child(step_to_xs(icon_key_in(
+            "aside-send",
+            tr("发送"),
+            &icons::ARROW_UP_SEND,
+            28.0,
+            k,
+            Look::accent().disabled(!can_send),
+            move |s: &mut S| {
+                if can_send {
+                    act(s, Do::Send);
+                }
+            },
+            |base| base,
+        )));
     if let Some(last) = last {
-        line = line.child(icon_key_in(
+        line = line.child(step_to_xs(icon_key_in(
             "aside-copy",
             tr("复制"),
             &icons::COPY,
@@ -840,7 +854,7 @@ pub(crate) fn window<S: 'static>(
             Look::default(),
             move |s: &mut S| act(s, Do::Copy(last.clone())),
             |base| base,
-        ));
+        )));
     }
     let list = col()
         .key(REPLIES)
@@ -858,7 +872,7 @@ pub(crate) fn window<S: 'static>(
             "功能条"
         }))
         .size(w.size[0], w.size[1])
-        .padding(12.0)
+        .padding(8.0)
         .gap(10.0)
         .on_key(move |s: &mut S, event: &rune::KeyEvent, _| {
             if event.key == rune::Key::Escape {
@@ -875,7 +889,8 @@ pub(crate) fn window<S: 'static>(
         .child(list);
     if let Some(notice) = w.notice {
         let ask = move |s: &mut S, question| act(s, Do::AskCat(question));
-        body = body.child(super::notice::danger_in(k, notice, true, ask));
+        body = body
+            .child(super::notice::danger_in(k, notice, true, ask).radius(crate::theme::radius::XS));
     }
     crate::theme::surface(body.child(line), s, k, 16)
 }

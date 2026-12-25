@@ -707,7 +707,7 @@ fn named(
         .px(6.0)
         .gap(6.0)
         .center_y()
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XS)
         .child(super::icons::hover_glyph(
             glyph,
             16.0,
@@ -724,7 +724,7 @@ fn named(
                 .shrink(),
         )
         .on_press(press);
-    super::list_row::states(k, e, false)
+    super::list_row::states_with_corner(k, e, false, crate::theme::radius::XS)
 }
 
 pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry_id: i64) {
@@ -897,7 +897,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
             thread,
         };
         let del_bot = bot_id.to_owned();
-        let entry_btn = super::list_row::states(
+        let entry_btn = super::list_row::states_with_corner(
             k,
             super::icon_key::keeps_typing(row(), super::quota::PHONE)
                 .key(format!("chat-side-bookmark-{entry_id}"))
@@ -911,7 +911,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .center_y()
                 .grow(1.0)
                 .min_w(0.0)
-                .radius(crate::theme::radius::MD)
+                .radius(crate::theme::radius::XS)
                 .child(super::icons::hover_glyph(
                     &icons::BOOKMARK,
                     16.0,
@@ -930,14 +930,16 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 )
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| jump_to_entry(s, tx, &hit, None)),
             false,
+            crate::theme::radius::XS,
         );
-        let remove_btn = icon_button_off(
+        let remove_btn = super::icon_key::icon_key_corner(
             format!("chat-side-bookmark-remove-{entry_id}"),
             tr("取消收藏"),
             &icons::X,
             24.0,
+            crate::theme::radius::XS,
             k,
-            disabled,
+            super::icon_key::Look::default().disabled(disabled),
             move |s: &mut State| {
                 if s.ready && !s.busy {
                     s.dispatch(Action::ToggleBookmark {
@@ -1234,6 +1236,7 @@ fn context_stacked_bar(
     .h(8.0)
     .gap(1.5)
     .radius(crate::theme::radius::PILL)
+    .clip_rounded(crate::theme::radius::PILL)
     .fill(crate::theme::well_fill(k))
     .box_shadow(crate::theme::well_shade(k));
     for cat in active {
@@ -1399,9 +1402,9 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .expanded(open)
                     .focusable(true)
                     .min_h(32.)
-                    .radius(crate::theme::radius::MD)
+                    .radius(crate::theme::radius::XS)
                     .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::MD)
+                    .focus_halo(k, crate::theme::radius::XS)
                     .child(disclosure_chevron(k, open))
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&toggle_key);

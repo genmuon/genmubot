@@ -34,14 +34,19 @@ pub fn avatar(s: &State, value: &str, name: &str, size: f32, k: &Kit) -> El {
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_accent)
     };
+    let corner = if size <= 28.0 {
+        crate::theme::radius::XS
+    } else {
+        crate::theme::radius::MD
+    };
     let base = crate::theme::raise_on(
         k,
         el(),
         crate::theme::accent_wash(k, crate::theme::lifted_fill(k)),
     )
     .size(size, size)
-    .radius(crate::theme::radius::MD)
-    .clip_rounded(crate::theme::radius::MD);
+    .radius(corner)
+    .clip_rounded(corner);
     if value.is_empty() || value.len() > 48 * 1024 {
         return base.center().child(initial());
     }

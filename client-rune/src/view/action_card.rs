@@ -22,7 +22,7 @@ pub(crate) static QUESTION: Icon = Icon {
 pub(crate) fn app_mark(mark: El, k: &Kit) -> El {
     crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
         .size(32.0, 32.0)
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XS)
         .center()
         .child(mark)
         .a11y_hidden()

@@ -402,13 +402,12 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
             (*marker, Some(w))
         }
     };
-    let ind = abs_el("dock-drop-indicator", rect)
-        .radius(radius::XS)
-        .a11y_hidden();
+    let ind = abs_el("dock-drop-indicator", rect).a11y_hidden();
     Some(if matches!(dest, Drop::Place { .. }) {
-        ind.fill(k.c.bg_accent)
+        ind.radius(crate::theme::radius::XS).fill(k.c.bg_accent)
     } else {
-        ind.fill(k.c.bg_accent.alpha(0.06))
+        ind.radius(crate::theme::glass_radius(s))
+            .fill(k.c.bg_accent.alpha(0.06))
             .border(2.0, k.c.bg_accent)
             .raise()
             .justify_center()

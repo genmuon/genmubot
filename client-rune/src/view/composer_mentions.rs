@@ -628,8 +628,8 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
     let mut line = row()
         .key("composer-mentions")
         .gap(4.0)
-        .px(12.0)
-        .pt(6.0)
+        .px(8.0)
+        .pt(8.0)
         .flex_wrap();
     if let Some(model) = &mentions.model {
         line = line.child(chip(

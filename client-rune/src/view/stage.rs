@@ -111,30 +111,35 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         // Nothing floats on a phone.
         s.stage.card.set([0.0; 4]);
     }
+    let corner = if narrow {
+        0.0
+    } else {
+        crate::theme::corner(s, 5)
+    };
+    let content = super::readable::readable(
+        col()
+            .key(if market {
+                "stage-market"
+            } else {
+                "stage-company"
+            })
+            .role("region")
+            .label(title(s))
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .clip_rounded(corner)
+            .child(if market {
+                super::market::sheet::page(s, k, narrow)
+            } else {
+                s.hooks
+                    .navigation()
+                    .company_stage()
+                    .map_or_else(rune::el, |c| c.page(s, k, narrow))
+            }),
+    );
     Some(crate::theme::surface(
-        super::readable::readable(
-            col()
-                .key(if market {
-                    "stage-market"
-                } else {
-                    "stage-company"
-                })
-                .role("region")
-                .label(title(s))
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .child(if market {
-                    super::market::sheet::page(s, k, narrow)
-                } else {
-                    s.hooks
-                        .navigation()
-                        .company_stage()
-                        .map_or_else(rune::el, |c| c.page(s, k, narrow))
-                }),
-        ),
-        s,
-        k,
+        content, s, k,
         // A card over the chat is paper as settings is, so the chat's words don't show through.
         5,
     ))
@@ -165,7 +170,7 @@ pub(crate) fn card(s: &State, k: &Kit, window: [f32; 2], zoom: f32, rail_right: 
         rect[1] = rect[1].min(bottom - rect[3]).max(MARGIN);
     }
     s.stage.card.set(rect);
-    let radius = crate::theme::glass_radius(s);
+    let radius = crate::theme::corner(s, 5);
     let card = page(s, k, false)?
         .key("stage")
         .corners([radius; 4])

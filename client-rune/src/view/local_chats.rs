@@ -947,11 +947,12 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
             row()
                 .key(format!("migration-file-{}", file.id))
                 .w_full()
-                .px(8.0)
-                .py(5.0)
+                .pl(8.0)
+                .pr(4.0)
+                .py(4.0)
                 .gap(6.0)
                 .center_y()
-                .radius(crate::theme::radius::SM)
+                .radius(crate::theme::radius::MD)
                 .fill(crate::theme::well_fill(k))
                 .child(rune::icon(&super::panels::icons::FILE_TEXT, 14.0).color(k.c.icon_base))
                 .child(
@@ -968,26 +969,16 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                         .font(crate::theme::font(k, 12.0, 400.0))
                         .color(k.c.text_muted),
                 )
-                .child({
-                    let remove_btn = el()
-                        .key(format!("migration-file-remove-{}", file.id))
-                        .role("button")
-                        .label(tr("移除文件"))
-                        .focusable(!blocked)
-                        .disabled(blocked)
-                        .size(24.0, 24.0)
-                        .center()
-                        .radius(crate::theme::radius::SM)
-                        .child(rune::icon(&icons::X, 13.0).color(k.c.icon_base));
-                    if blocked {
-                        remove_btn.opacity(0.45)
-                    } else {
-                        remove_btn
-                            .hover(crate::theme::key_hover(k))
-                            .focus_halo(k, crate::theme::radius::SM)
-                            .on_press(move |s: &mut State| remove_file(s, &id))
-                    }
-                }),
+                .child(crate::view::icon_button_off_corner(
+                    format!("migration-file-remove-{}", file.id),
+                    tr("移除文件"),
+                    &icons::X,
+                    24.0,
+                    crate::theme::radius::XS,
+                    k,
+                    blocked,
+                    move |s: &mut State| remove_file(s, &id),
+                )),
         );
     }
     col()

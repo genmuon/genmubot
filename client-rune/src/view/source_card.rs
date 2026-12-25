@@ -172,7 +172,6 @@ fn compact(
             format!("{title}, {detail}")
         })
         .focusable(true)
-        .focus_halo(k, crate::theme::radius::MD)
         .min_w(0.0)
         .grow(1.0)
         .center_y()
@@ -200,7 +199,12 @@ fn compact(
             .shrink()
             .center_y()
             .radius(crate::theme::radius::MD)
-            .child(super::list_row::states(k, button, false))
+            .child(super::list_row::states(k, button, false).corners([
+                crate::theme::radius::MD,
+                0.0,
+                0.0,
+                crate::theme::radius::MD,
+            ]))
             .child(key.mr(4.0))
     } else {
         crate::theme::inset(k)
@@ -410,7 +414,7 @@ pub(super) fn widget_card(
             }
         });
     let remove = draft.then(|| {
-        icon_button(
+        super::icon_button_corner(
             if index == 0 {
                 "composer-cancel-reply".into()
             } else {
@@ -419,6 +423,7 @@ pub(super) fn widget_card(
             format!("{} {}", tr("移除"), card.title),
             &icons::X,
             24.0,
+            crate::theme::radius::XS,
             k,
             move |s| {
                 if s.chat_view == view && s.backend_session == session {

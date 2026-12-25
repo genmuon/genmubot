@@ -281,7 +281,7 @@ fn confirmation(
         .label(tr(LUCKY))
         .w_full()
         .max_w(340.0)
-        .child(reroll(s, k, disabled, edit, use_robot).clip_rounded(crate::theme::glass_radius(s)))
+        .child(reroll(s, k, disabled, edit, use_robot).clip_rounded(crate::theme::corner(s, 7)))
         .modal(true, move |s: &mut State| edit(s).asking = false);
     Some(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

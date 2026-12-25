@@ -1007,8 +1007,8 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
         el().w_full()
             .grow(1.0)
             .min_h(0.0)
-            .radius(crate::theme::radius::SM)
-            .clip_rounded(crate::theme::radius::SM)
+            .radius(crate::theme::radius::MD)
+            .clip_rounded(crate::theme::radius::MD)
             .border(1.0, data.edge)
             .child(grid),
     );
@@ -1101,7 +1101,7 @@ fn bar(d: &Data, doc: &Doc, key: &str) -> El {
         .w_full()
         .h(32.0)
         .center_y()
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .border(1.0, d.edge)
         .child(lead)
         .child(el().w(1.0).h_full().fill(d.edge))

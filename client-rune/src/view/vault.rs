@@ -2376,7 +2376,7 @@ fn ssh_authorizations(s: &State, k: &Kit, scope: Scope<'_>, draft: &Draft) -> Op
             .px(10.0)
             .py(8.0)
             .gap(4.0)
-            .radius(theme::radius::SM)
+            .radius(theme::radius::XS)
             .fill(theme::well_fill(k))
             .child(
                 text(tr("已授权的 Bot"))
@@ -2976,7 +2976,7 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
     let lead = row()
         .size(28.0, 28.0)
         .center()
-        .radius(theme::radius::MD)
+        .radius(theme::radius::XS)
         .fill(k.c.bg_accent.alpha(0.12))
         .child(rune::icon(kind.glyph(), 16.0).color(k.c.icon_base))
         .a11y_hidden();

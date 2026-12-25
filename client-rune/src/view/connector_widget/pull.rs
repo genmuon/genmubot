@@ -1124,6 +1124,7 @@ fn composer(
         .w_full();
     let state = super::super::field::state(s, edit_key, &draft).disabled(disabled);
     let editor = theme::well_state(k, area, state)
+        .radius(radius::XS)
         .px(8.0)
         .key(el_key)
         .w_full();
@@ -1259,7 +1260,9 @@ fn thread_card(
     thread: &Value,
     show_path: bool,
 ) -> El {
-    card::sheet(k).child(thread_body(s, k, pull, pull_data, thread, show_path))
+    card::sheet(k)
+        .radius(radius::XS)
+        .child(thread_body(s, k, pull, pull_data, thread, show_path))
 }
 
 fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
@@ -1653,7 +1656,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         .key("pull-inline-editor")
         .px(10.0)
         .py(8.0)
-        .radius(radius::MD)
+        .radius(radius::XS)
         .border(1.0, k.c.border_base)
         .child(
             text(format!("{}:{} ({side_label})", target.path, target.line))
@@ -2040,12 +2043,12 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
             .min_h(32.0)
             .px(4.0)
             .py(4.0)
-            .radius(radius::MD)
+            .radius(radius::XS)
             .child(rune::icon(glyph, 14.0).color(color))
             .child(card::wrap_text(name, font(k, 13.0, 500.0), k.c.text_base))
             .children(exception);
         match card::https_url(check, "url").map(str::to_owned) {
-            Some(url) => card::interactive(line, k, "link", name.to_owned(), true, radius::MD)
+            Some(url) => card::interactive(line, k, "link", name.to_owned(), true, radius::XS)
                 .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.icon_base))
                 .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone()))),
             None => line,
