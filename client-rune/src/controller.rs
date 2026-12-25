@@ -3698,6 +3698,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     interrupt_model_changes(state);
                     state.handoff_in_flight = None;
                     state.handoff_is_fork = false;
+                    state.pending_compact_task = None;
                     state.last_seen_compact.clear();
                     if let Some(preview) = state.changes.preview.as_mut()
                         && std::mem::take(&mut preview.loading)
@@ -3937,6 +3938,7 @@ pub(crate) fn apply_thread_compact(
         Ok(value) if value["in_place"] == true => {
             let bot = scope.conversation.bot;
             let source_thread = scope.conversation.thread;
+            state.pending_compact_task = value.str_nonempty("task_id").map(str::to_owned);
             state.notice = Some(crate::theme::tr("正在压缩上下文…"));
             if state.selected.as_deref() == Some(bot.as_str())
                 && state.thread.as_deref().unwrap_or("") == source_thread.as_str()
@@ -4905,6 +4907,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.changes = Default::default();
     state.handoff_in_flight = None;
     state.handoff_is_fork = false;
+    state.pending_compact_task = None;
     state.last_seen_compact.clear();
     state.notice = None;
     crate::view::vault::discard(state);
@@ -5762,6 +5765,20 @@ pub(crate) fn apply_prepared_chat(
     // A finished run may have spent past the budget (`poll_budget`).
     if was_running && !state.running {
         state.budget_reads.0 = 2;
+    }
+    let compact_notice = crate::theme::tr("正在压缩上下文…");
+    let compact_settled = match state.pending_compact_task.as_deref() {
+        Some(task_id) => state
+            .messages
+            .iter()
+            .any(|m| m["task_id"] == task_id && m["running"] != true),
+        None => compact_changed || (was_running && !state.running),
+    };
+    if !state.compact_running() && (compact_settled || (was_running && !state.running)) {
+        state.pending_compact_task = None;
+        if state.notice.as_deref() == Some(compact_notice.as_str()) {
+            state.notice = None;
+        }
     }
     if let Some(pending) = state.pending.get_mut(&bot) {
         pending.retain(|id| !state.threads.iter().any(|t| t["id"] == id.as_str()));
@@ -7155,6 +7172,7 @@ fn reset_business_state(state: &mut State) {
     state.changes = Default::default();
     state.handoff_in_flight = None;
     state.handoff_is_fork = false;
+    state.pending_compact_task = None;
     state.last_seen_compact.clear();
     state.notice = None;
     state.budget_alert = None;

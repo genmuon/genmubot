@@ -587,7 +587,7 @@ pub(super) fn visible_rows(
             let ev_kind = kind(entry);
             if (user && entry["origin"] == "quiet")
                 || (!user && entry["origin"] == "setup" && ev_kind != "bot_file")
-                || (!user && entry["origin"] == "compact")
+                || (!user && entry["origin"] == "compact" && ev_kind != "file_changes")
             {
                 return None;
             }

@@ -1555,6 +1555,8 @@ pub struct State {
     pub(crate) budget_reads: (u8, Option<Instant>),
     pub(crate) handoff_in_flight: Option<crate::composition::Scope>,
     pub(crate) handoff_is_fork: bool,
+    /// In-place compact task ID currently announced by `state.notice`, cleared once settled.
+    pub(crate) pending_compact_task: Option<String>,
     /// Latest completed in-place compact message ID seen per dev-context path, used to invalidate
     /// cached context meters even if compaction finished in the background or before a running poll.
     pub(crate) last_seen_compact: HashMap<String, String>,
@@ -1883,6 +1885,7 @@ impl Default for State {
             budget_reads: (0, None),
             handoff_in_flight: None,
             handoff_is_fork: false,
+            pending_compact_task: None,
             last_seen_compact: HashMap::new(),
             actions: vec![],
             panel: None,
