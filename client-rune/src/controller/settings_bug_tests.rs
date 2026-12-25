@@ -645,3 +645,95 @@ fn i6_and_a1_sidebar_settings_highlight_and_unified_open_clear_error() {
             .contains_key("settings-mobile-reading")
     );
 }
+
+#[test]
+fn reconnecting_keeps_what_is_typed_in_bot_settings() {
+    use crate::view::bot_details::Tab;
+    let typed = |tab| {
+        let mut state = State {
+            ready: true,
+            backend_session: Some(1),
+            panel: Some("bot-settings".into()),
+            bots: vec![json!({"id": "b1", "name": "Alpha"})],
+            ..State::default()
+        };
+        state.bot_details.bot = Some("b1".into());
+        state.bot_details.tab = Some(tab);
+        state.bot_details.name = TextEdit::new("Half a na");
+        state.bot_details.renaming = true;
+        state
+            .edits
+            .insert("bot-skill-search".into(), TextEdit::new("notes"));
+        state
+    };
+    let ready = |state: &mut State, ready| {
+        let message = String::new();
+        apply(state, Event::Status { ready, message }, &mut Tx::default());
+    };
+
+    // Two failed list reads, then one that works: the session is the same.
+    let mut state = typed(Tab::Memory);
+    state.bot_details.avatar_editing = true;
+    state
+        .edits
+        .insert("bot-avatar-body-custom".into(), TextEdit::new("a fox"));
+    ready(&mut state, false);
+    ready(&mut state, true);
+    assert!(state.bot_details.renaming);
+    assert_eq!(state.bot_details.name.text, "Half a na");
+    assert!(state.bot_details.avatar_editing);
+    assert_eq!(state.edits["bot-avatar-body-custom"].text, "a fox");
+    assert_eq!(state.edits["bot-skill-search"].text, "notes");
+    assert!(
+        state
+            .actions
+            .iter()
+            .any(|a| matches!(unwrap_action(a), Action::ReadPanel(_)))
+    );
+
+    // The backend started again: a new session.
+    let mut state = typed(Tab::Profile);
+    apply(&mut state, Event::SessionReset, &mut Tx::default());
+    apply(&mut state, Event::Connected(2), &mut Tx::default());
+    ready(&mut state, true);
+    assert!(state.bot_details.renaming);
+    assert_eq!(state.bot_details.name.text, "Half a na");
+}
+
+#[test]
+fn a_language_changed_elsewhere_reads_the_open_storage_page_again() {
+    let (mut state, commands, events) = tests::connected();
+    // Ends on zh, as the tests beside this one expect.
+    state.language = "ja".into();
+    state.panel = Some("usage".into());
+    state.usage.storage = true;
+    state
+        .panel_cache
+        .insert(USAGE_STORAGE.into(), json!({"kinds": []}));
+    state
+        .bridge
+        .as_mut()
+        .unwrap()
+        .set_preferences_loaded_for_test();
+    let expected = saved(&state);
+    let mut value = expected.clone();
+    value["language"] = json!("zh");
+    events
+        .send(Event::SharedPreferences {
+            session: 0,
+            expected,
+            value,
+        })
+        .unwrap();
+    poll_once(&mut state);
+    assert!(!state.panel_cache.contains_key(USAGE_STORAGE));
+    assert!(state.usage.storage_pending);
+    let reads = commands
+        .try_iter()
+        .filter(|command| {
+            matches!(command, Command::Action(Action::Scoped { action, .. })
+                if matches!(action.as_ref(), Action::ReadPanel(path) if path == USAGE_STORAGE))
+        })
+        .count();
+    assert_eq!(reads, 1);
+}

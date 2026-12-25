@@ -2790,6 +2790,9 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         action: Box::new(Action::SetLanguage(state.language.clone())),
                     }));
                     reread_open_panel(state);
+                    if state.usage_shown() {
+                        state.read_usage_panel();
+                    }
                 }
                 changed = true;
             }
@@ -4237,7 +4240,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 && state.panel.as_deref() == Some("bot-settings")
                 && let Some(tab) = state.bot_details.tab
             {
-                crate::view::bot_details::select_tab(state, tab);
+                crate::view::bot_details::read_tab(state, tab);
             }
             if ready
                 && state.selected.is_some()
@@ -4625,7 +4628,7 @@ fn reread_open_panel(state: &mut State) {
         }
         Some("bot-settings") => {
             if let Some(tab) = state.bot_details.tab {
-                crate::view::bot_details::select_tab(state, tab);
+                crate::view::bot_details::read_tab(state, tab);
             }
         }
         // Started again after a move, the space is somewhere else now.
