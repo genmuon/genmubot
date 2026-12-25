@@ -135,6 +135,22 @@ fn reconnect_stays_in_the_original_scope_and_preserves_an_open_editor() {
     assert_eq!(item(&s).unwrap()["name"], "shared");
 }
 
+#[test]
+fn a_service_a_bot_asks_for_opens_over_another_page_but_not_over_typed_words() {
+    let mut s = State {
+        ready: true,
+        boot: json!({"connectors":[{"id":"notion","name":"Notion"},{"id":"linear","name":"Linear"}]}),
+        ..State::default()
+    };
+    open_asked(&mut s, "notion");
+    assert_eq!(item(&s).unwrap()["id"], "notion");
+    open_asked(&mut s, "linear");
+    assert_eq!(item(&s).unwrap()["id"], "linear");
+    s.connections.edits.entry("token".into()).or_default().text = "typed".into();
+    open_asked(&mut s, "notion");
+    assert_eq!(item(&s).unwrap()["id"], "linear");
+}
+
 fn take_write(s: &mut State) -> Request {
     let Some(Action::Scoped { session: 7, action }) = s.actions.pop() else {
         panic!("expected scope");

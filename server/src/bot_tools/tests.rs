@@ -823,7 +823,7 @@ async fn ask_user_offers_a_connection_only_where_signing_in_is_all_that_is_missi
             json!({"questions":[{"question":"连上才能查","options":[],"connector":service}]}),
         )
     };
-    for (said, id) in [("Notion", "notion"), ("google 日历", "calendar")] {
+    for (said, id) in [("Notion", "notion"), ("谷歌日历", "calendar")] {
         let asked = ask(said).await.unwrap();
         let card = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
         let card = card.iter().find(|c| c["id"] == asked["action_id"]).unwrap();
@@ -832,6 +832,8 @@ async fn ask_user_offers_a_connection_only_where_signing_in_is_all_that_is_missi
     for (said, instead) in [
         ("Adjust", "secret"),
         ("Google Calendar", "calendar（Google 日历）"),
+        ("谷歌云盘", "drive（Google 云端硬盘）"),
+        ("邮件", "权限和连接"),
         ("mail", "权限和连接"),
     ] {
         let error = ask(said).await.unwrap_err();
@@ -857,6 +859,10 @@ async fn ask_user_offers_a_connection_only_where_signing_in_is_all_that_is_missi
     connect_notion(&a);
     let error = ask("notion").await.unwrap_err();
     assert!(error.contains("已经连接"), "{error}");
+    let named = tools("connector_list".into(), json!({"connector":"Notion"}))
+        .await
+        .unwrap();
+    assert_eq!(named["connectors"][0]["id"], "notion");
     // The owner picked this Bot's connectors, and signing in would not add one.
     let (_a, tools) = fixture(Access::Full, Some(vec!["github".into()]));
     let picked = json!({"questions":[{"question":"连上才能查","connector":"notion"}]});
@@ -864,6 +870,65 @@ async fn ask_user_offers_a_connection_only_where_signing_in_is_all_that_is_missi
         tools("ask_user".into(), picked).await.unwrap_err(),
         "This bot has not been given that connector"
     );
+}
+
+/// A company's added services are named only to a run that may use them, here as in the list.
+#[tokio::test]
+async fn a_team_bot_is_not_told_of_an_added_service_it_was_not_given() {
+    struct Team;
+    impl crate::hooks::LifecycleHooks for Team {}
+    impl crate::hooks::EnrichmentHooks for Team {}
+    impl crate::hooks::ExecutionHooks for Team {}
+    impl crate::hooks::VaultHooks for Team {}
+    impl crate::hooks::PolicyHooks for Team {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ServerHooks for Team {
+        fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+            Arc::new(Team)
+        }
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            self
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            self
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+    }
+    for shared in [false, true] {
+        let (mut a, _) = fixture(Access::Full, None);
+        let store = credentials::Store::memory();
+        store
+            .update("custom-0123456789ab", |entry| {
+                entry.fields.insert("name".into(), "Harbor".into());
+                entry
+                    .fields
+                    .insert("url".into(), "https://example.invalid/mcp".into());
+            })
+            .unwrap();
+        a.connectors = Arc::new(connectors::Hub::new(store));
+        if shared {
+            a.hooks = Arc::new(Team);
+        }
+        let tools = executor(a, "b".into(), "t".into(), Access::Full, None, true, None);
+        for said in ["custom", "Harbor", "harbor service"] {
+            let error = tools("connector_list".into(), json!({"connector":said}))
+                .await
+                .unwrap_err();
+            let named = error.replace(&format!("「{said}」"), "").contains("Harbor");
+            assert_eq!(named, !shared, "{said}: {error}");
+        }
+    }
 }
 
 fn connect_notion(a: &App) {
@@ -919,7 +984,48 @@ async fn a_bot_goes_on_by_itself_once_its_service_is_connected() {
     assert_eq!(status(), "answered");
     let told = told();
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].0.contains("已连接 Notion") && told[0].1, "{told:?}");
+    assert!(
+        told[0].0.contains("已连接 Notion（notion）") && told[0].1,
+        "{told:?}"
+    );
+}
+
+/// Nobody spoke, so nothing that runs is cut short, and a turn asked only to plan still only plans.
+#[tokio::test]
+async fn a_connection_interrupts_nothing_and_keeps_plan_mode() {
+    let (a, tools) = fixture(Access::Full, None);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,origin,continuation,continuation_reason)
+             VALUES('m1','b','r1','t','{\"mode\":\"plan\"}','user','fresh','');",
+        )
+        .unwrap();
+    }
+    tools(
+        "ask_user".into(),
+        json!({"questions":[{"question":"连上才能查","connector":"notion"}]}),
+    )
+    .await
+    .unwrap();
+    a.shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    connect_notion(&a);
+    crate::connection_changed(&a);
+    let c = a.db.lock().unwrap();
+    let running: String = c
+        .query_row("SELECT status FROM tasks WHERE id='t'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(running, "running");
+    let (status, mode): (String, String) = c
+        .query_row(
+            "SELECT t.status,json_extract(m.payload,'$.mode') FROM bot_messages m
+             JOIN tasks t ON t.id=m.task_id WHERE m.id<>'m1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((status.as_str(), mode.as_str()), ("queued", "plan"));
 }
 
 #[tokio::test]

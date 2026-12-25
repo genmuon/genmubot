@@ -3846,8 +3846,8 @@ fn connect_card(
     footer.push(
         crate::theme::Button::new(genmubot_client_core::i18n::t("连接 {0}", &[&name]))
             .variant(rune_kit::ButtonVariant::Submit)
-            .disabled(off || !connections::can_reconnect(s, false))
-            .on_press(move |s: &mut State| connections::reconnect(s, false, Some(&service)))
+            .disabled(off)
+            .on_press(move |s: &mut State| connections::open_asked(s, &service))
             .build_wrapped(k)
             .key(format!("connect-open-{id}")),
     );

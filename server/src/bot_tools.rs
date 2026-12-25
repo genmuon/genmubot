@@ -2158,21 +2158,37 @@ impl Scope {
         }))
     }
 
+    /// `Hub::find` over what this run may hear of: a team's added services stay unnamed where
+    /// `connector_directory` would leave them out.
+    #[allow(clippy::type_complexity)]
+    fn service(
+        &self,
+        said: &str,
+    ) -> Result<Result<(&'static str, &'static str), Vec<String>>, String> {
+        let a = &self.app;
+        let allowed = self.allowed_connectors()?;
+        Ok(a.connectors.find(said, |id| {
+            !(a.hooks.policy().shared(a) && crate::connectors::added(id))
+                || (crate::connectors::allowed_by_selection(a, allowed.as_deref(), id)
+                    && team_custom_context(a, &self.task, id).is_ok())
+        }))
+    }
+
     /// The service a Bot asks to have connected, as (ID, name), when signing in is all it lacks.
     /// Otherwise what to do instead.
     fn unconnected(&self, service: &str) -> Result<(&'static str, &'static str), String> {
         let a = &self.app;
-        let (id, name) = a.connectors.find(service).map_err(|near| {
+        let (id, name) = self.service(service)?.map_err(|near| {
             let near = near.join("、");
             if near.is_empty() {
-                format!("Genmubot 没有「{service}」的连接器。改用 ask_user 的 secret 请用户填写密钥。")
+                format!("Genmubot 没有「{service}」的连接器（它有别的正式名称或英文名就换那个名字再查一次）。确实没有时，改用 ask_user 的 secret 请用户填写密钥。")
             } else {
                 format!("没有叫「{service}」的连接器，相近的有：{near}。是其中之一就用它的 ID 再试；都不是就改用 ask_user 的 secret 请用户填写密钥。")
             }
         })?;
         let directory = connector_directory(a, &self.bot, &self.task, self.connectors.clone())?;
         if directory.iter().any(|entry| entry["id"] == id) {
-            return Err(format!("{name} 已经连接，可以直接用。"));
+            return Err(format!("{name}（{id}）已经连接，可以直接用。"));
         }
         // Who may read a mailbox is the owner's choice for each Bot, so signing in is not enough.
         if id == crate::mail::CONNECTOR {
@@ -2196,9 +2212,10 @@ impl Scope {
         let Some(connector) = arguments.get("connector") else {
             return Ok(result);
         };
-        let id = connector.as_str().ok_or("Give the connector id")?;
+        let said = connector.as_str().ok_or("Give the connector id")?;
+        let id = self.service(said)?.map_or(said, |(id, _)| id);
         let Some(entry) = entries.iter().find(|entry| entry["id"] == id) else {
-            let (id, name) = self.unconnected(id)?;
+            let (id, name) = self.unconnected(said)?;
             return Err(format!(
                 "{name} 还没有连接。需要它就用 ask_user 的 connector（填 {id}）请用户去连接。"
             ));

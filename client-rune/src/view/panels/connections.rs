@@ -206,6 +206,22 @@ fn open_catalog(s: &mut State, team: bool, id: Option<&str>, bot: Option<&str>) 
     }
 }
 
+/// Opens the service a Bot asked for, over another one's page too. Something typed there, a
+/// question or a sign-in under way stays, and only comes to the front.
+pub(in crate::view) fn open_asked(s: &mut State, id: &str) {
+    crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
+    let state = &s.connections;
+    let there = state.selected.as_deref() == Some(id) && !state.team;
+    let busy = state.pending.is_some()
+        || state.authorization.is_some()
+        || state.confirm
+        || state.edits.values().any(|edit| !edit.text.is_empty());
+    if !there && !busy {
+        show_team(s, false);
+        select(s, Some(id.to_owned()));
+    }
+}
+
 /// Opens the page of an app that "New widget" needs connected first. Its widget follows.
 pub(in crate::view) fn connect_widget(s: &mut State, kind: &'static str) {
     crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);

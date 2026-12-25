@@ -1832,7 +1832,7 @@ pub fn resume_connected(a: &App) {
             continue;
         }
         let name = a.connectors.display_name(&service).unwrap_or(&service);
-        match decisions::answer_connected(a, &id, &hash, name) {
+        match decisions::answer_connected(a, &id, &hash, &format!("{name}（{service}）")) {
             Ok(Json(reply)) => bump_action_sync(a, &reply),
             Err(error) => eprintln!("could not go on after connecting {service}: {}", error.1),
         }

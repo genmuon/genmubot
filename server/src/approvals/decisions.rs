@@ -52,10 +52,10 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
 }
 /// The service a question waits for works now: the Bot hears so, without the owner answering.
 /// What it may do and for whom stays as in the turn that asked.
-pub(super) fn answer_connected(a: &App, id: &str, hash: &str, name: &str) -> ApiResult {
+pub(super) fn answer_connected(a: &App, id: &str, hash: &str, service: &str) -> ApiResult {
     let answer = Answer {
         payload_hash: hash.to_owned(),
-        text: format!("（主人已连接 {name}，接着做需要它的事。）"),
+        text: format!("（主人已连接 {service}，接着做需要它的事。）"),
         secret: None,
         secrets: None,
         skip: false,
@@ -197,7 +197,8 @@ fn answer_from(a: App, id: String, answer: Answer, headers: Option<&HeaderMap>) 
         // A run that goes on from an earlier one (a handed-on job, its report, a PR follow-up's
         // approval result) is not cut short: the answer joins its lineage, and a stopped
         // ancestor would stop everything after it (`fleet::stopped`).
-        let (prompt, halted) = if fleet::lineage(&tx, task)?.len() > 1 {
+        // Nor is any run when nobody answered: the news waits its turn.
+        let (prompt, halted) = if by_itself || fleet::lineage(&tx, task)?.len() > 1 {
             (text.clone(), None)
         } else {
             let owner = a.hooks.policy().author_of(&tx, task)?;
@@ -224,6 +225,12 @@ fn answer_from(a: App, id: String, answer: Answer, headers: Option<&HeaderMap>) 
             // Where the key went is for the bot; the owner sees the card answered.
             tx.execute(
                 "UPDATE bot_messages SET payload=json_set(payload,'$.hidden',1) WHERE id=?1",
+                [&message],
+            )?;
+        }
+        if by_itself && bot_workbench::turn_plan_mode(&tx, task) {
+            tx.execute(
+                "UPDATE bot_messages SET payload=json_set(payload,'$.mode','plan') WHERE id=?1",
                 [&message],
             )?;
         }

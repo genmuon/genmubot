@@ -660,21 +660,33 @@ impl Hub {
     }
     /// The service a Bot means by an ID or a name, as (ID, name); or those with a similar name,
     /// for it to choose from, since a guess would ask the owner to sign in to the wrong one.
-    pub fn find(&self, said: &str) -> Result<(&'static str, &'static str), Vec<String>> {
+    /// Only those `known` to the asker are named.
+    pub fn find(
+        &self,
+        said: &str,
+        known: impl Fn(&str) -> bool,
+    ) -> Result<(&'static str, &'static str), Vec<String>> {
         let plain = |words: &str| -> String {
             let letters = words.chars().filter(|c| c.is_alphanumeric());
-            letters.flat_map(char::to_lowercase).collect()
+            let plain: String = letters.flat_map(char::to_lowercase).collect();
+            plain.replace("谷歌", "google").replace("邮件", "邮箱")
         };
         let said = plain(said);
         let mut near = Vec::new();
         let mail = (crate::mail::CONNECTOR, "邮箱");
         for (id, name) in self.all().into_iter().map(|c| (c.id, c.name)).chain([mail]) {
-            let known = [plain(id), plain(name)];
-            if known.contains(&said) {
+            let names = [plain(id), plain(name)];
+            if !known(id) {
+                continue;
+            }
+            if names.contains(&said) {
                 return Ok((id, name));
             }
-            let close = |a: &str, b: &str| a.len() >= 4 && b.contains(a);
-            if known.iter().any(|k| close(k, &said) || close(&said, k)) {
+            let same_start = |a: &str, b: &str| {
+                a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count() >= 5
+            };
+            let close = |a: &str, b: &str| (a.len() >= 4 && b.contains(a)) || same_start(a, b);
+            if names.iter().any(|k| close(k, &said) || close(&said, k)) {
                 near.push(format!("{id}（{name}）"));
             }
         }
