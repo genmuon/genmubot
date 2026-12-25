@@ -2463,7 +2463,12 @@ fn large_folders_mount_visible_rows_and_select_by_path_after_reordering() {
         s.space.insert_listing("mine".into(), Ok((files, true)));
     });
     rt.frame(0.0);
+    assert!(rt.find("space-folder-toolbar").is_none());
+    right_click(&mut rt, "space-item-mine/0.md");
     tap(&mut rt, "space-select-toggle");
+    assert_eq!(selected_for_batch(&rt.state), ["mine/0.md"]);
+    tap(&mut rt, "space-item-mine/0.md");
+    assert!(selected_for_batch(&rt.state).is_empty());
     assert!(rt.find("space-item-mine/0.md").is_some());
     assert!(rt.find("space-item-mine/499.md").is_none());
     rt.update(|_, tx| tx.scroll_into_view("space-item-mine/499.md"));
@@ -2481,17 +2486,36 @@ fn large_folders_mount_visible_rows_and_select_by_path_after_reordering() {
 #[test]
 fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
     let mut rt = shelf((1180.0, 800.0));
-    // Root folder does not show multi-select toggle.
+    // No folder ever shows a floating multi-select bar above the list.
     rt.update(|s, _| fixture(s, ""));
     rt.frame(0.0);
     assert!(rt.find("space-select-toggle").is_none());
+    assert!(rt.find("space-folder-toolbar").is_none());
 
-    // Read-only Bot fixed folder does not show multi-select toggle.
+    // Read-only Bot fixed folder does not expose multi-select.
     rt.update(|s, _| fixture(s, "bot"));
     rt.frame(0.0);
     assert!(rt.find("space-select-toggle").is_none());
 
-    // Editable folder shows multi-select toggle.
+    // Single-item editable folder hides multi-select in the item context menu.
+    rt.update(|s, _| {
+        fixture(s, "mine");
+        s.space.insert_listing(
+            "mine".into(),
+            Ok((
+                vec![json!({"path": "mine/唯一.xlsx", "name": "唯一.xlsx", "kind": "file"})],
+                true,
+            )),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("space-folder-toolbar").is_none());
+    right_click(&mut rt, "space-item-mine/唯一.xlsx");
+    assert!(rt.find("space-select-toggle").is_none());
+    rt.update(|s, _| super::super::panels::close(s));
+
+    // Editable folder with 2+ items exposes multi-select in the item menu and pre-selects the row,
+    // transforming the header in place with zero vertical shift of the file list.
     rt.update(|s, _| {
         fixture(s, "mine");
         s.space.recent = Some(Ok(Vec::new()));
@@ -2499,13 +2523,20 @@ fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
             .insert_listing("mine/项目".into(), Ok((Vec::new(), true)));
     });
     rt.frame(0.0);
+    assert!(rt.find("space-folder-toolbar").is_none());
+    let before_top = rt.presented("space-item-mine/项目").unwrap().0[1];
+    right_click(&mut rt, "space-item-mine/周报.md");
     assert!(rt.find("space-select-toggle").is_some());
 
-    // Enter multi-select, toggle two items, and verify select-all / deselect-all.
     tap(&mut rt, "space-select-toggle");
     assert!(rt.state.space.selecting);
     assert!(rt.find("space-selection-bar").is_some());
-    tap(&mut rt, "space-item-mine/周报.md");
+    let after_top = rt.presented("space-item-mine/项目").unwrap().0[1];
+    assert!(
+        (after_top - before_top).abs() < 0.5,
+        "entering selection must not shift rows vertically ({before_top} -> {after_top})"
+    );
+    assert_eq!(selected_for_batch(&rt.state), ["mine/周报.md"]);
     tap(&mut rt, "space-item-mine/报价单.pdf");
     assert_eq!(rt.state.space.selected_paths.len(), 2);
 
@@ -2514,10 +2545,30 @@ fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
     tap(&mut rt, "space-select-all");
     assert!(rt.state.space.selected_paths.is_empty());
 
+    // Cmd-click enters selection directly and Shift-click extends a contiguous range.
+    tap(&mut rt, "space-select-done");
+    assert!(!rt.state.space.selecting);
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::CMD));
     tap(&mut rt, "space-item-mine/周报.md");
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
+    assert!(rt.state.space.selecting);
+    assert_eq!(selected_for_batch(&rt.state), ["mine/周报.md"]);
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::SHIFT));
     tap(&mut rt, "space-item-mine/报价单.pdf");
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
+    assert_eq!(
+        selected_for_batch(&rt.state),
+        ["mine/周报.md", "mine/客户名单.table", "mine/报价单.pdf"]
+    );
+    // Uncheck the middle item so the move batch assertion sends the original 2 paths.
+    tap(&mut rt, "space-item-mine/客户名单.table");
+    assert_eq!(
+        selected_for_batch(&rt.state),
+        ["mine/周报.md", "mine/报价单.pdf"]
+    );
+
     tap(&mut rt, "space-batch-move");
-    assert!(rt.state.space.batch_moving);
+    assert_eq!(rt.state.panel.as_deref(), Some(BATCH_MOVE));
     assert!(rt.find("space-batch-move-to-mine/项目").is_some());
     tap(&mut rt, "space-batch-move-to-mine/项目");
     assert_eq!(
@@ -2550,14 +2601,14 @@ fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
             .is_some_and(|e| e.contains("报价单.pdf"))
     );
 
-    // Re-populate listing, select an item, confirm batch delete.
+    // Re-populate listing, select an item via right-click -> Select, confirm batch delete dialog.
     rt.update(|s, _| {
         fixture(s, "mine");
         s.space.error = None;
     });
     rt.frame(0.0);
+    right_click(&mut rt, "space-item-mine/周报.md");
     tap(&mut rt, "space-select-toggle");
-    tap(&mut rt, "space-item-mine/周报.md");
     tap(&mut rt, "space-batch-delete");
     assert!(rt.state.space.batch_confirm_delete);
     assert!(rt.find("space-batch-delete-confirm").is_some());
@@ -2577,19 +2628,34 @@ fn multi_select_mode_batches_move_and_delete_and_clears_on_folder_switch() {
     assert!(!rt.state.space.selecting);
     assert!(rt.state.space.error.is_none());
 
-    // Switching folder clears selection state immediately.
+    // Escape exits active selection, and switching folder clears selection + closes move menu.
     rt.update(|s, _| fixture(s, "mine"));
     rt.frame(0.0);
+    right_click(&mut rt, "space-item-mine/周报.md");
     tap(&mut rt, "space-select-toggle");
-    tap(&mut rt, "space-item-mine/周报.md");
+    assert!(rt.state.space.selecting);
+    rt.update(|s, tx| {
+        let _ = crate::view::window_key(
+            s,
+            &rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert!(!rt.state.space.selecting);
+
+    right_click(&mut rt, "space-item-mine/周报.md");
+    tap(&mut rt, "space-select-toggle");
     tap(&mut rt, "space-batch-move");
     assert!(rt.state.space.selecting);
     assert!(!rt.state.space.selected_paths.is_empty());
-    assert!(rt.state.space.batch_moving);
-    tap(&mut rt, "space-back");
+    assert_eq!(rt.state.panel.as_deref(), Some(BATCH_MOVE));
+    rt.update(|s, _| back(s));
     assert!(!rt.state.space.selecting);
     assert!(rt.state.space.selected_paths.is_empty());
-    assert!(!rt.state.space.batch_moving);
+    assert!(rt.state.panel.is_none());
     assert!(!rt.state.space.batch_confirm_delete);
 }
 

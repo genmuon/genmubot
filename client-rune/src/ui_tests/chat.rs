@@ -1455,7 +1455,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
             }}),
         ];
     }
-    let scenes: [fn(&mut State); 28] = [
+    let scenes: [fn(&mut State); 29] = [
         fixtures::chat,
         fixtures::questions,
         fixtures::reply_cards,
@@ -1474,6 +1474,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         },
         |s| fixtures::space(s, ""),
         |s| fixtures::space(s, "mine"),
+        |s| fixtures::space(s, "select"),
         |s| fixtures::space(s, "deep"),
         |s| fixtures::space(s, "trash"),
         fixtures::github_bot_status,
@@ -1583,7 +1584,10 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         "side-changes-t1-revert",
         "side-changes-t1-a.rs",
         "usage-budget-edit",
-        "space-select-toggle",
+        "space-select-all",
+        "space-batch-move",
+        "space-batch-delete",
+        "space-select-done",
         "space-restore-a1",
         "dev-overview-fold",
         "connector-retry-calendar",
@@ -1743,20 +1747,42 @@ fn choosing_files_in_the_space_leaves_the_keyboard_in_the_message_box() {
     let mut rt = open_rt((1280.0, 860.0), |s| fixtures::space(s, "mine"));
     rt.tap_key(MESSAGE_BOX);
     let mut typed = String::new();
+    let (x, y) = rt.find("space-item-mine/周报.md").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle_rt(&mut rt);
+    rt.tap_key("space-select-toggle");
+    settle_rt(&mut rt);
+    type_on(&mut rt, "on ");
+    typed += "on ";
+    assert_eq!(rt.state.composer.text, typed, "space-select-toggle");
+
     for key in [
-        "space-select-toggle",
         "space-select-all",
+        "space-item-mine/周报.md",
         "space-batch-move",
-        "space-batch-move-cancel",
-        "space-batch-delete",
-        "space-batch-delete-cancel",
-        "space-select-done",
+        "space-batch-move",
     ] {
         rt.tap_key(key);
-        type_on(&mut rt, "on ");
-        typed += "on ";
-        assert_eq!(rt.state.composer.text, typed, "{key}");
+        settle_rt(&mut rt);
     }
+    type_on(&mut rt, "on ");
+    typed += "on ";
+    assert_eq!(rt.state.composer.text, typed, "space-batch-move");
+
+    rt.tap_key("space-batch-delete");
+    settle_rt(&mut rt);
+    rt.tap_key("space-batch-delete-cancel");
+    settle_rt(&mut rt);
+    type_on(&mut rt, "on ");
+    typed += "on ";
+    assert_eq!(rt.state.composer.text, typed, "space-batch-delete-cancel");
+
+    rt.tap_key("space-select-done");
+    settle_rt(&mut rt);
+    type_on(&mut rt, "on ");
+    typed += "on ";
+    assert_eq!(rt.state.composer.text, typed, "space-select-done");
 }
 
 #[test]
