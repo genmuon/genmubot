@@ -3590,44 +3590,55 @@ mod tests {
         assert_eq!(heads[0].2, "Real Code Title");
         assert_eq!(heads[1].2, "Second $100");
 
-        // 6. LOW-13: 375x800 CJK inline code (`pomo start 25`) must not overflow the 263pt bubble
-        // text column.
-        for lang in ["zh", "ja"] {
-            let mut gallery = State {
-                fixture: true,
-                ready: true,
-                language: lang.into(),
-                ..State::default()
-            };
-            crate::fixtures::chat_gallery_page(&mut gallery, Some("0"));
-            let mut grt = Runtime::new(
-                gallery,
-                crate::view::view,
-                (375.0, 800.0),
-                Env::new(false, 1.0),
-            );
-            for _ in 0..4 {
-                grt.frame(0.0);
-            }
-            grt.settle_all();
+        // 6. LOW-13, in the language every other test reads.
+        inline_code_fits_the_phone_bubble("zh");
+    }
+
+    /// LOW-13: 375x800 CJK inline code (`pomo start 25`) must not overflow the 263pt bubble text
+    /// column. The gallery switches the whole process to its language.
+    fn inline_code_fits_the_phone_bubble(lang: &str) {
+        use rune::{Env, Runtime};
+        let mut gallery = State {
+            fixture: true,
+            ready: true,
+            language: lang.into(),
+            ..State::default()
+        };
+        crate::fixtures::chat_gallery_page(&mut gallery, Some("0"));
+        let mut grt = Runtime::new(
+            gallery,
+            crate::view::view,
+            (375.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        for _ in 0..4 {
             grt.frame(0.0);
-            let mut found_b0 = false;
-            for e in grt.elements() {
-                if e.key.as_deref() == Some("b0")
-                    && e.text
-                        .as_deref()
-                        .is_some_and(|t| t.contains("pomo start 25"))
-                {
-                    found_b0 = true;
-                    assert!(
-                        e.rect[2] <= 263.1,
-                        "{lang}: inline code paragraph overflowed 263pt bubble text width: {:?}",
-                        e.rect
-                    );
-                }
-            }
-            assert!(found_b0, "{lang}: expected b0 paragraph with inline code");
         }
+        grt.settle_all();
+        grt.frame(0.0);
+        let mut found_b0 = false;
+        for e in grt.elements() {
+            if e.key.as_deref() == Some("b0")
+                && e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("pomo start 25"))
+            {
+                found_b0 = true;
+                assert!(
+                    e.rect[2] <= 263.1,
+                    "{lang}: inline code paragraph overflowed 263pt bubble text width: {:?}",
+                    e.rect
+                );
+            }
+        }
+        assert!(found_b0, "{lang}: expected b0 paragraph with inline code");
+    }
+
+    #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn localization_tests_inline_code_fits_the_phone_bubble_in_japanese() {
+        inline_code_fits_the_phone_bubble("ja");
+        genmubot_client_core::i18n::set_language("zh");
     }
 
     /// A formula is set again for every ink, size and scale it is drawn in, and after its picture
