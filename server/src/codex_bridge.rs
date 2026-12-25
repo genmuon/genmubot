@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const VAULT_PROFILE_UNVERIFIED: &str = "Codex 没有启用本机保险箱所需的权限配置，已停止启动。";
+/// Matches `COMMAND_WAIT (615) + 30` in `runner/command.rs` so approval-gated MCP calls do not time out at 120s.
+const MANAGED_MCP_TOOL_TIMEOUT_SEC: u64 = 645;
 
 /// What the runner asked exec for: its global flags, then `exec [resume ID] -- PROMPT`.
 #[derive(Debug, PartialEq)]
@@ -351,7 +353,7 @@ impl Bridge {
                             "args": args,
                             "enabled": true,
                             "required": true,
-                            "tool_timeout_sec": 120,
+                            "tool_timeout_sec": MANAGED_MCP_TOOL_TIMEOUT_SEC,
                             "default_tools_approval_mode": "approve",
                         }),
                     );
@@ -1094,9 +1096,17 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     configure_app_server(&mut command, &ask);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     let mut child = command
         .spawn()
         .map_err(|_| "Cannot launch codex; install and authenticate the official CLI")?;
+    #[cfg(unix)]
+    let _process_group =
+        crate::runner::ProcessTreeGuard(crate::runner::ProcessGroupGuard(child.id()));
     let mut stdin = child.stdin.take().ok_or("No app server stdin")?;
     let lines = BufReader::new(child.stdout.take().ok_or("No app server stdout")?).lines();
     let mut out = tokio::io::stdout();
@@ -1595,7 +1605,7 @@ mod tests {
                 json!({
                     "genmubot":{
                         "command":"fixture", "args":[], "enabled":true, "required":true,
-                        "tool_timeout_sec":120, "default_tools_approval_mode":"approve"
+                        "tool_timeout_sec":MANAGED_MCP_TOOL_TIMEOUT_SEC, "default_tools_approval_mode":"approve"
                     },
                     "personal.github":{"enabled":false},
                     "repo":{"enabled":false}

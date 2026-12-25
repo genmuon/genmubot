@@ -472,8 +472,9 @@ async fn widget_tools_follow_the_current_bot_permission() {
             [],
         )
         .unwrap();
+    // Reply cards need no widget permission, and this is where their format is written down.
+    assert!(run("island_guide".into(), json!({})).await.is_ok());
     for name in [
-        "island_guide",
         "island_list",
         "island_read",
         "island_save",
@@ -2443,4 +2444,131 @@ async fn main_thread_bot_ask_unlocks_owner_outputs_writes_without_cross_bot_leak
         err.contains("always say Acme"),
         "expected memory alignment block for unrelated bot, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn direct_plan_mode_blocks_mutating_tools_while_keeping_read_and_planning_tools() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("README.md"), "hello").unwrap();
+    let (a, _run) = fixture(Access::Full, None);
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [d.path().to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
+            [d.path().to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('peer','PeerBot','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('t_plan','b','draft plan','running','k_plan')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m_plan','b','r_plan','t_plan','{\"mode\":\"plan\"}','queued','','user')",
+            [],
+        )
+        .unwrap();
+    }
+    a.connectors
+        .store
+        .update("github", |entry| {
+            entry.fields.insert("token".into(), "ghs_plan_test".into());
+            entry.verified_at = Some("2026-12-25T00:00:00Z".into());
+        })
+        .unwrap();
+
+    let run = executor(
+        a.clone(),
+        "b".into(),
+        "t_plan".into(),
+        Access::Full,
+        None,
+        true,
+        None,
+    );
+
+    // Planning, user clarification, and read-only inspection tools remain allowed in 1:1 plan mode.
+    assert!(run("island_guide".into(), json!({})).await.is_ok());
+    assert!(run("bot_list".into(), json!({})).await.is_ok());
+    assert!(run("routine_list".into(), json!({})).await.is_ok());
+    assert!(run("island_list".into(), json!({})).await.is_ok());
+    assert!(run("space_list".into(), json!({})).await.is_ok());
+    assert!(run(
+        "task_plan".into(),
+        json!({"steps":[{"text":"Inspect","status":"in_progress"}]})
+    )
+    .await
+    .is_ok());
+    assert!(run(
+        "ask_user".into(),
+        json!({"questions":[{"question":"Target format?","options":["PDF","CSV"]}]})
+    )
+    .await
+    .is_ok());
+
+    // Every mutating tool and connector write/save_to is blocked in 1:1 plan mode.
+    for (tool, args) in [
+        (
+            "routine_create",
+            json!({"name":"Daily","cron":"0 9 * * *","prompt":"ping"}),
+        ),
+        ("routine_delete", json!({"id":"r1"})),
+        (
+            "island_save",
+            json!({"title":"W","html":"<div/>","data":{}}),
+        ),
+        ("island_patch_data", json!({"id":"w1","patch":{}})),
+        ("island_delete", json!({"id":"w1"})),
+        ("memory_share", json!({"note":"team fact"})),
+        (
+            "bot_ask",
+            json!({"bot":"PeerBot","question":"do work for me"}),
+        ),
+        ("background_start", json!({"title":"bg","steps":["step 1"]})),
+        ("background_add", json!({"id":"bg1","instruction":"more"})),
+        ("background_stop", json!({"id":"bg1"})),
+        (
+            "space_write",
+            json!({"path":"bots/b/outputs/out.md","text":"nope"}),
+        ),
+        ("space_delete", json!({"path":"bots/b/outputs/out.md"})),
+        (
+            "space_move",
+            json!({"path":"bots/b/outputs/a.md","to":"bots/b/outputs/b.md"}),
+        ),
+        (
+            "table_edit",
+            json!({"path":"bots/b/outputs/t.table.json","ops":[]}),
+        ),
+        ("github_clone", json!({"repo":"org/app"})),
+        ("github_push", json!({"path":"app"})),
+        (
+            "connector_request",
+            json!({"connector":"github","method":"POST","path":"/repos/org/app/issues","body":{}}),
+        ),
+        (
+            "connector_request",
+            json!({"connector":"github","method":"GET","path":"/repos/org/app","save_to":"repo.json"}),
+        ),
+    ] {
+        let err = run(tool.into(), args)
+            .await
+            .expect_err(&format!("{tool} must be blocked in 1:1 plan mode"));
+        assert!(
+            err.contains("方案模式"),
+            "{tool} returned unexpected error: {err}"
+        );
+    }
 }

@@ -931,7 +931,7 @@ async fn a_turn_survives_a_panic_that_held_the_database_lock() {
         });
         assert!(panicked.join().is_err());
     };
-    let mut meta = load_worker_task_meta(&a, "t", "b");
+    let mut meta = load_worker_task_meta(&a, "t", "b").unwrap();
     let (_stop, rx) = watch::channel(false);
     poison();
     assert!(launch(a.clone(), "t".into()));
@@ -1886,7 +1886,7 @@ async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
                 .unwrap();
             }
         }
-        let mut meta = load_worker_task_meta(&a, "t", "b");
+        let mut meta = load_worker_task_meta(&a, "t", "b").unwrap();
         let (_stop, rx) = watch::channel(false);
         let mut claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
         claimed.plan.resume_id = Some("session".into());
@@ -2093,7 +2093,7 @@ async fn an_explicit_http_turn_is_independent_of_an_upgrading_cli() {
          INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','hi');"
     ).unwrap();
     a.cli.begin("codex", "upgrading").unwrap();
-    let mut meta = load_worker_task_meta(&a, "t", "b");
+    let mut meta = load_worker_task_meta(&a, "t", "b").unwrap();
     let (_stop, rx) = watch::channel(false);
     let claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
     let ready = prepare_turn_launch(&a, "b", &meta.provider, claimed)
@@ -3098,7 +3098,7 @@ fn compact_mode_clamps_local_access_strips_connectors_and_skips_prompt_notes() {
         );
         assert_eq!(prompt, "raw compact instructions");
     }
-    let mut meta = load_worker_task_meta(&a, "t-cmp", "b");
+    let mut meta = load_worker_task_meta(&a, "t-cmp", "b").unwrap();
     let (_stop_tx, stop_rx) = watch::channel(false);
     let claimed = claim_and_plan_turn(&a, "t-cmp", "b", &mut meta, &stop_rx)
         .expect("compact turn should claim cleanly");
@@ -3129,7 +3129,7 @@ fn a_plan_mode_turn_carries_one_plan_mode_block() {
             )
             .unwrap();
         }
-        let mut meta = load_worker_task_meta(&a, "t", "b");
+        let mut meta = load_worker_task_meta(&a, "t", "b").unwrap();
         let (_stop, rx) = watch::channel(false);
         let claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
         assert_eq!(claimed.plan_mode, blocks == 1, "{mode:?}");
@@ -4073,13 +4073,32 @@ async fn persist_output_coalesces_stream_deltas_into_fewer_commits() {
     drop(tx);
     writer.await.unwrap().unwrap();
 
-    let count: i64 = a
-        .db()
-        .query_row("SELECT COUNT(*) FROM events WHERE task_id='st1'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 21);
+    let (count, merged_deltas): (i64, String) = {
+        let c = a.db();
+        let count: i64 = c
+            .query_row("SELECT COUNT(*) FROM events WHERE task_id='st1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut stmt = c
+            .prepare("SELECT data FROM events WHERE task_id='st1' ORDER BY id ASC")
+            .unwrap();
+        let merged = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| v["type"] == "stream_event")
+            .filter_map(|v| v["event"]["delta"]["text"].as_str().map(str::to_owned))
+            .collect::<String>();
+        (count, merged)
+    };
+    let expected_text: String = (0..20).map(|i| format!("tok{i} ")).collect();
+    assert_eq!(merged_deltas, expected_text);
+    assert!(
+        (2..=4).contains(&count),
+        "expected 20 rapid stream deltas + 1 assistant message to coalesce into 2..=4 event rows, got {count}"
+    );
 
     let rev_after = a.sync.chat_revision("sb1");
     let bumps = rev_after - rev_before;

@@ -102,11 +102,13 @@ pub fn delete(a: &App, path: &str) -> Result<Value, String> {
 }
 
 /// The file or folder at `path` renamed to `name`, then moved into the folder `to`.
+#[cfg(test)]
 pub fn moved(a: &App, path: &str, to: Option<&str>, name: Option<&str>) -> Result<Value, String> {
     moved_by(a, path, to, name, live::ChangeAuthor::Other)
 }
 
-/// `moved` by `who`: a Bot that moves what its routine watches does not wake that routine.
+/// Renames `path` to `name` and/or moves it into `to` on behalf of `who`; a Bot that moves what
+/// its routine watches does not wake that routine.
 pub fn moved_by(
     a: &App,
     path: &str,

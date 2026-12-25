@@ -596,13 +596,15 @@ fn seatbelt(
         for (index, file) in readable.iter().enumerate() {
             path_parameter(&mut args, &format!("HIDDEN_READ_{index}"), file);
         }
-        // The vault root keeps its own rule above, which lets this turn's vault and lease through.
+        // Paths inside `PROTECTED_ROOT` are already covered above; if `hidden` covers an
+        // ancestor (such as `data` above `data/vault-runs`), preserve `VAULT_OWN` as well.
         let mut hidden_index = 0usize;
         for path in writes.hidden {
             let hidden_real = real_path(path);
-            if root_real.starts_with(&hidden_real) || hidden_real.starts_with(&root_real) {
+            if hidden_real.starts_with(&root_real) {
                 continue;
             }
+            let covers_vault_root = root_real.starts_with(&hidden_real);
             let name = format!("HIDDEN_{hidden_index}");
             hidden_index += 1;
             let state_exceptions: Vec<usize> = allowed[..state_count]
@@ -631,6 +633,9 @@ fn seatbelt(
             profile.push_str(&format!(
                 "\n(deny file-read* (require-all (subpath (param \"{name}\"))"
             ));
+            if covers_vault_root && own.is_some() {
+                profile.push_str(" (require-not (subpath (param \"VAULT_OWN\")))");
+            }
             for idx in &read_exceptions {
                 profile.push_str(&format!(
                     " (require-not (literal (param \"HIDDEN_READ_{idx}\")))"

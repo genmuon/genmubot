@@ -185,8 +185,25 @@ fn a_bot_stops_at_its_daily_cap() {
         [],
     )
     .unwrap();
-    assert!(over_cap(&c, "a", false).unwrap().contains("Bot 设置"));
-    assert!(over_cap(&c, "a", true).unwrap().contains("公司 → 用量"));
+    let personal_300 = over_cap(&c, "a", false).unwrap();
+    let team_300 = over_cap(&c, "a", true).unwrap();
+    assert!(
+        personal_300.contains("（300 Token）") && personal_300.contains("Bot 设置"),
+        "{personal_300}"
+    );
+    assert!(
+        team_300.contains("（300 Token）") && team_300.contains("公司 → 用量"),
+        "{team_300}"
+    );
+    assert!(!personal_300.contains("0 万"), "{personal_300}");
+    assert_eq!(format_token_cap(300), "300");
+    assert_eq!(format_token_cap(9_999), "9999");
+    assert_eq!(format_token_cap(10_000), "1 万");
+    assert_eq!(format_token_cap(15_000), "1.5 万");
+    assert_eq!(format_token_cap(20_000), "2 万");
+    // others_names returns pure SQL (id, name) pairs without reading AGENTS.md.
+    let names = others_names(&c, "a").unwrap();
+    assert_eq!(names, vec![json!({"id": "b", "name": "Bob"})]);
     // Antigravity reports its tokens too (agy 1.5.25), so its cap holds the same way.
     c.execute("UPDATE bots SET provider='antigravity' WHERE id='a'", [])
         .unwrap();
@@ -443,7 +460,7 @@ async fn an_unreadable_turn_fails_alone_and_only_an_unwritable_database_pauses_w
     };
     let (bob, carol, dave) = (queued("Bob"), queued("Carol"), queued("Dave"));
     let claim = |task: &str, bot: &str| {
-        let mut meta = crate::load_worker_task_meta(&a, task, bot);
+        let mut meta = crate::load_worker_task_meta(&a, task, bot).unwrap();
         let (_stop, rx) = tokio::sync::watch::channel(false);
         crate::claim_and_plan_turn(&a, task, bot, &mut meta, &rx).is_some()
     };

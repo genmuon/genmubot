@@ -77,17 +77,17 @@ pub fn running(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
 }
 fn cleaning_up(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
     let tasks: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
-    for task in tasks {
-        let owner: Option<String> = c
-            .query_row("SELECT bot_id FROM tasks WHERE id=?1", [&task], |r| {
-                r.get(0)
-            })
-            .ok();
-        if owner.as_deref() == Some(bot) {
-            return Ok(true);
-        }
+    if tasks.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    let ids_json = serde_json::to_string(&tasks).unwrap_or_else(|_| "[]".into());
+    c.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks
+             WHERE bot_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+         )",
+    )?
+    .query_row(params![bot, ids_json], |r| r.get(0))
 }
 const TASKS_ACTIVE: &str = "等这个 Bot 正在处理和排队的消息都完成";
 const CLEANING_UP: &str = "等这个 Bot 的后台清理完成";

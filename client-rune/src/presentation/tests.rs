@@ -3741,10 +3741,10 @@ mod http_error_properties {
                     .to_owned()
             };
 
-            // Unclassified 4xx statuses (400, 402) on direct CLI runs keep body classification.
+            // Unclassified 4xx statuses (400, 409) on direct CLI runs keep body classification.
             for (raw, expected) in [
                 ("API Error: 400: quota exceeded", &rate_limit_msg),
-                ("HTTP 402: usage limit", &rate_limit_msg),
+                ("HTTP 409: usage limit", &rate_limit_msg),
                 ("unexpected status 400: server_error", &outage_msg),
             ] {
                 let note = run_non_vendor(raw);
@@ -3753,6 +3753,18 @@ mod http_error_properties {
                     "via_stderr={via_stderr} raw={raw:?} note={note:?}"
                 );
             }
+
+            // HTTP 402 maps to SPEND_LIMIT and HTTP 413 maps to CONTEXT_FULL while suppressing raw bodies.
+            let spend_msg = t("当前 API 项目的额度或消费已达上限，请检查用量和账单", &[]);
+            let full_msg = t(CONTEXT_FULL, &[]);
+            let note_402 =
+                run_non_vendor("HTTP 402: usage limit privbody_402 https://secret.example/402");
+            assert!(note_402.contains(&spend_msg), "{note_402}");
+            assert!(!note_402.contains("privbody_402"), "{note_402}");
+            let note_413 =
+                run_non_vendor("HTTP 413: server_error privbody_413 https://secret.example/413");
+            assert!(note_413.contains(&full_msg), "{note_413}");
+            assert!(!note_413.contains("privbody_413"), "{note_413}");
 
             // Classified statuses (505, 401) still suppress raw provider bodies and trap phrases.
             let note_505 = run_non_vendor(
@@ -4185,4 +4197,124 @@ fn replies_under_one_prompt_keep_the_order_they_began_in() {
             [json!(1), json!(3), json!("reply:t1:0"), json!("reply:t2:0")]
         );
     }
+}
+
+#[test]
+fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream_timeout() {
+    let spend = t(web_rules::SPEND_LIMIT, &[]);
+    let full = t(web_rules::CONTEXT_FULL, &[]);
+    let output_limit = t(web_rules::OUTPUT_LIMIT, &[]);
+    let not_found = t(web_rules::VENDOR_NOT_FOUND, &[]);
+    let bad_params = t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]);
+    let filtered = t(web_rules::CONTENT_FILTERED, &[]);
+    let non_sse = t(web_rules::NON_SSE_RESPONSE, &[]);
+    let vendor_glitch = t("模型供应商服务暂时异常，请稍后重试或切换其他模型", &[]);
+    let cli_glitch = t("模型服务暂时异常，请稍后重试", &[]);
+
+    let run_case = |vendor: bool, raw: &str| -> Vec<String> {
+        let records = [
+            event(
+                1,
+                "t",
+                "running",
+                json!({
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-6",
+                    "vendor": if vendor { json!("relay") } else { Value::Null },
+                }),
+            ),
+            output(
+                2,
+                "t",
+                json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": raw}),
+            ),
+            event(3, "t", "failed", json!({})),
+        ];
+        let refs: Vec<&Value> = records.iter().collect();
+        web_rules::ending(&refs).expect("ending").reasons
+    };
+
+    for vendor in [false, true] {
+        for raw in [
+            "API Error: 402 Payment Required",
+            "API Error: 400 Insufficient balance in account",
+            "API Error: insufficient_balance",
+        ] {
+            let reasons = run_case(vendor, raw);
+            assert!(
+                reasons.contains(&spend),
+                "vendor={vendor} {raw} -> {reasons:?}"
+            );
+        }
+
+        let r413 = run_case(vendor, "API Error: 413 Request Entity Too Large");
+        assert!(r413.contains(&full), "vendor={vendor} 413 -> {r413:?}");
+
+        let rout = run_case(
+            vendor,
+            "Output limit reached before the tool input finished; write it in smaller parts.",
+        );
+        assert!(
+            rout.contains(&output_limit),
+            "vendor={vendor} out -> {rout:?}"
+        );
+
+        let rtimeout = run_case(vendor, "API Error: stream timed out");
+        let expected_glitch = if vendor { &vendor_glitch } else { &cli_glitch };
+        assert!(
+            rtimeout.contains(expected_glitch),
+            "vendor={vendor} stream timed out -> {rtimeout:?}"
+        );
+
+        for safety_raw in [
+            "API Error: response stopped by upstream (content_filter)",
+            "API Error: response refused by upstream: cannot assist",
+            "Response blocked by Gemini (SAFETY)",
+            "Gemini response stopped by upstream (finishReason: SAFETY)",
+            "API Error: 400 content_filter",
+        ] {
+            let reasons = run_case(vendor, safety_raw);
+            assert!(
+                reasons.contains(&filtered),
+                "vendor={vendor} {safety_raw} -> {reasons:?}"
+            );
+        }
+
+        let html_raw =
+            "API Error: unexpected non-SSE response: <!DOCTYPE html><html>Sign in</html>";
+        let reasons = run_case(vendor, html_raw);
+        assert!(
+            reasons.contains(&non_sse),
+            "vendor={vendor} {html_raw} -> {reasons:?}"
+        );
+
+        // A hiccup at the vendor is neither the owner's prompt nor a wrong address.
+        for hiccup in [
+            "API Error: upstream returned an empty or non-SSE stream",
+            "Gemini response stopped by upstream (finishReason: MALFORMED_FUNCTION_CALL)",
+            "API Error: response stopped by upstream (insufficient_system_resource)",
+        ] {
+            let reasons = run_case(vendor, hiccup);
+            assert!(
+                reasons.contains(expected_glitch)
+                    && !reasons.contains(&filtered)
+                    && !reasons.contains(&non_sse),
+                "vendor={vendor} {hiccup} -> {reasons:?}"
+            );
+        }
+    }
+
+    let r404 = run_case(true, "API Error: 404 model_not_found priv_secret");
+    assert!(r404.contains(&not_found), "{r404:?}");
+    assert!(r404.contains(&"HTTP 404".to_owned()), "{r404:?}");
+    assert!(
+        !r404
+            .iter()
+            .any(|s| s.contains("API Key") || s.contains("priv_secret"))
+    );
+
+    let r422 = run_case(true, "API Error: 422 unprocessable entity priv_secret");
+    assert!(r422.contains(&bad_params), "{r422:?}");
+    assert!(r422.contains(&"HTTP 422".to_owned()), "{r422:?}");
+    assert!(!r422.iter().any(|s| s.contains("priv_secret")));
 }

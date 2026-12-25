@@ -231,6 +231,49 @@ fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
+type WorkspaceFileHashCache = Mutex<HashMap<PathBuf, (u64, u128, [u8; 32])>>;
+
+const WORKSPACE_FILE_HASH_CACHE_CAP: usize = 2048;
+
+fn workspace_file_hash_cache() -> &'static WorkspaceFileHashCache {
+    static CACHE: std::sync::OnceLock<WorkspaceFileHashCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_regular_file_digest(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    limit: usize,
+) -> Option<[u8; 32]> {
+    let len = meta.len();
+    let mtime = mtime_nanos(meta);
+    if mtime > 0 {
+        if let Some(&(cached_len, cached_mtime, digest)) = workspace_file_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+        {
+            if cached_len == len && cached_mtime == mtime {
+                return Some(digest);
+            }
+        }
+    }
+    let bytes = read_regular_bounded_no_follow(path, limit)?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if mtime > 0 {
+        let mut cache = workspace_file_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= WORKSPACE_FILE_HASH_CACHE_CAP && !cache.contains_key(path) {
+            if let Some(first_key) = cache.keys().next().cloned() {
+                cache.remove(&first_key);
+            }
+        }
+        cache.insert(path.to_path_buf(), (len, mtime, digest));
+    }
+    Some(digest)
+}
+
 /// Fast fingerprint over `<project>/AGENTS.md` (metadata + bounded content) and
 /// `<project>/skills/*.md` (sorted filenames + metadata + bounded content) so editing
 /// instructions, switching Personality, or adding/editing/deleting workspace skills
@@ -247,9 +290,10 @@ pub fn workspace_digest(project: &Path) -> u64 {
             hasher.update([1]);
             hasher.update(meta.len().to_le_bytes());
             hasher.update(mtime_nanos(&meta).to_le_bytes());
-            if let Some(bytes) = read_regular_bounded_no_follow(&agents_path, AGENTS_READ_LIMIT) {
+            if let Some(digest) = cached_regular_file_digest(&agents_path, &meta, AGENTS_READ_LIMIT)
+            {
                 hasher.update([1]);
-                update_len_bytes(&mut hasher, &bytes);
+                hasher.update(digest);
             } else {
                 hasher.update([0]);
             }
@@ -294,9 +338,10 @@ pub fn workspace_digest(project: &Path) -> u64 {
                 hasher.update(meta.len().to_le_bytes());
                 hasher.update(mtime_nanos(&meta).to_le_bytes());
                 if idx < MAX_SKILL_CONTENT_READS && meta.len() <= SKILL_READ_LIMIT as u64 {
-                    if let Some(bytes) = read_regular_bounded_no_follow(&path, SKILL_READ_LIMIT) {
+                    if let Some(digest) = cached_regular_file_digest(&path, &meta, SKILL_READ_LIMIT)
+                    {
                         hasher.update([1]);
-                        update_len_bytes(&mut hasher, &bytes);
+                        hasher.update(digest);
                         continue;
                     }
                 }

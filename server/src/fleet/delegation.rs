@@ -101,8 +101,15 @@ pub(super) const JOB: &str = "WITH RECURSIVE
             WHERE m.task_id=d.task_id AND m.origin IN ('delegate','background'))
         FROM job JOIN delegations d ON d.parent_task=job.id)";
 
+const ROOT_SQL: &str = "WITH RECURSIVE
+    up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
+        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+            WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
+    root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1)
+    SELECT id FROM root";
+
 pub(super) fn root(c: &Connection, task: &str) -> rusqlite::Result<String> {
-    c.query_row(&format!("{JOB} SELECT id FROM root"), [task], |r| r.get(0))
+    c.prepare_cached(ROOT_SQL)?.query_row([task], |r| r.get(0))
 }
 
 /// Whether anything in the job of the finished turn `task` is still to come: another turn, an
@@ -327,7 +334,7 @@ pub fn ask(
     if !current || stopped(c, task).map_err(|e| e.to_string())? {
         return Err("The source task is no longer running".into());
     }
-    let others = others(c, bot).map_err(|_| "Could not read the bots".to_string())?;
+    let others = others_names(c, bot).map_err(|_| "Could not read the bots".to_string())?;
     let target = target(&others, to)?;
     let hops = hops(c, task) + 1;
     if hops >= MAX_HOPS {
