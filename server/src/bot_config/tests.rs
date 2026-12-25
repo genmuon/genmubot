@@ -690,7 +690,6 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     assert!(project.join("new.txt").is_file());
 }
 
-#[cfg(unix)]
 fn moved_aside_in(root: &FsPath) -> Vec<PathBuf> {
     std::fs::read_dir(root)
         .unwrap()
