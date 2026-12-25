@@ -2420,7 +2420,7 @@ pub(super) fn project_rows(
             card::memo_env(s, k),
         ),
     );
-    rune::memo(format!("{id}-{key}"), ver, build)
+    super::readable::readable_memo(format!("{id}-{key}"), ver, build)
 }
 
 fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Option<El>, El) {

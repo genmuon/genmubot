@@ -95,7 +95,7 @@ impl<'a> Confirm<'a> {
             } else {
                 action.default_button()
             });
-        col()
+        let dialog = col()
             .w_full()
             .h_full()
             .padding(PAD)
@@ -104,11 +104,14 @@ impl<'a> Confirm<'a> {
                     .role("heading")
                     .font(crate::theme::title_font(s, k))
                     .color(k.c.text_base)
+                    // As wide as its words: what is left of the row drags the window.
+                    .self_start()
                     .wrap_anywhere(),
             )
             .child(col().w_full().mt(6.0).gap(10.0).child(self.body))
             .child(el().grow(1.0))
-            .child(footer)
+            .child(footer);
+        super::readable::readable(dialog)
     }
 
     pub(in crate::view) fn alert(

@@ -256,7 +256,7 @@ pub(crate) fn startup(s: &State, k: &Kit, reduced: bool, (width, height): (f32, 
 pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El> {
     let body = content(s, k, width).or_else(|| super::old_data::card(s, k, width))?;
     Some(
-        crate::theme::surface(body, s, k, 15)
+        crate::theme::surface(super::readable::readable(body), s, k, 15)
             .key("desktop-update-notice")
             .transition(super::motion::overlay_transition(
                 rune::Transition::opacity(),
@@ -677,6 +677,8 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .role("heading")
         .font(crate::theme::title_font(s, k))
         .color(k.c.text_base)
+        // The window is dragged by its title.
+        .unselectable()
         .wrap_anywhere();
     let heading = match date {
         Some(day) => super::titled(k, heading, &day, k.c.text_muted),
@@ -752,15 +754,15 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .padding(NEWS_CARD_PAD)
         .child(header)
         .child(col().w_full().grow(1.0).min_h(0.0).mt(14.0).child(list))
-        .child(footer)
-        .on_secondary_press(|s: &mut State, at, tx| {
-            let target = super::context_menu::Target::Card {
-                selected: super::context_menu::selection(tx),
-                link: None,
-                news: true,
-            };
-            super::context_menu::open(s, target, at)
-        });
+        .child(footer);
+    let card = super::readable::readable(card).on_secondary_press(|s: &mut State, at, tx| {
+        let target = super::context_menu::Target::Card {
+            selected: super::context_menu::selection(tx),
+            link: None,
+            news: true,
+        };
+        super::context_menu::open(s, target, at)
+    });
 
     if super::popout::in_prompt(s) {
         return vec![

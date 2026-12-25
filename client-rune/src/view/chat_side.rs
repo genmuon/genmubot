@@ -2049,7 +2049,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                         .sequence(super::motion::side_arrival(
                             active_tab == ChatSideTab::Overview,
                         ))
-                        .child(body.px(BODY_PAD).pb(BODY_PAD)),
+                        .child(super::readable::readable(body).px(BODY_PAD).pb(BODY_PAD)),
                 );
             let inner = inner.shrink();
             match pulled {

@@ -498,7 +498,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 .pt(if bleed { super::reader::TOP } else { 0.0 })
                 // The card's lower corners are rounded: the preview stops above them.
                 .pb(12.0)
-                .child(slot),
+                .child(super::readable::readable(slot)),
         );
     if widget.is_some() {
         return body;

@@ -229,11 +229,16 @@ pub(super) fn render_body(
     let digits = (parsed.max_num.ilog10() + 1) as f32;
     let gutter_w = digits * 7.5 + 12.0;
     let gutter = |n: Option<u32>| {
-        row().w(gutter_w).pr(6.0).justify_end().child(
-            text(n.map(|n| n.to_string()).unwrap_or_default())
-                .font(mono)
-                .color(k.c.text_muted),
-        )
+        row()
+            .w(gutter_w)
+            .pr(6.0)
+            .justify_end()
+            .unselectable()
+            .child(
+                text(n.map(|n| n.to_string()).unwrap_or_default())
+                    .font(mono)
+                    .color(k.c.text_muted),
+            )
     };
     let mut rows = col().py(4.0);
     rows = if wrap { rows.w_full() } else { rows.grow(1.0) };
@@ -307,11 +312,16 @@ pub(super) fn render_card(
     let digits = (parsed.max_num.ilog10() + 1) as f32;
     let gutter_w = digits * 7.5 + 12.0;
     let gutter = |n: Option<u32>| {
-        row().w(gutter_w).pr(6.0).justify_end().child(
-            text(n.map(|n| n.to_string()).unwrap_or_default())
-                .font(mono)
-                .color(k.c.text_muted),
-        )
+        row()
+            .w(gutter_w)
+            .pr(6.0)
+            .justify_end()
+            .unselectable()
+            .child(
+                text(n.map(|n| n.to_string()).unwrap_or_default())
+                    .font(mono)
+                    .color(k.c.text_muted),
+            )
     };
     let mut card = col()
         .w_full()

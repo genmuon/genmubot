@@ -663,7 +663,8 @@ impl CodeBlock {
             .child(bar)
             // CodeBlock.css: the bar's 1px separator underneath (24pt in all).
             .child(el().h(1.0).w_full().fill(crate::theme::separator(k)))
-            .child(body)
+            // Select all in code takes the code alone.
+            .child(body.selection_group(true))
             .children(footer)
     }
 }
