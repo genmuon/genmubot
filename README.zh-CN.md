@@ -48,8 +48,8 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 1. **打开 Genmubot Personal**。它会自己启动本地服务，不用注册。
 2. **连接一个模型供应商**。Genmubot 可以沿用本机已登录的 CLI。需要配置时，选一个 CLI 登录，填写 API Key，或选用 OpenCode 免费模型。接着确认外观并设置主 Bot。之后可在「设置 → 模型供应商」添加其他供应商。
 3. **跟主 Bot 聊天**（带星标的那个）。试试：“帮我做一个每日待办挂件，支持勾选完成和记录截止时间。”
-4. **多建几个 Bot**：点「新建 → 创建新 Bot」，一件事一个 Bot。想带上在其他 AI 里的背景，选「从其他 AI 迁移」。
-5. **让多个 Bot 分工**。点「新建 → 创建协作」，选择 2–6 个 Bot，指定一位指挥官。把需求发给指挥官，查看分工图后点「确认开工」。
+4. **多建几个 Bot**：点「新建 → 新建 Bot」，一件事一个 Bot。想带上在其他 AI 里的背景，选「从其他 AI 迁移」。
+5. **让多个 Bot 分工**。点「新建 → 新建协作」，选择 2–6 个 Bot，指定一位指挥官。把需求发给指挥官，查看分工图后点「确认开工」。
 
 需要帮助时，点头像菜单或报错旁的「问小猫」。点「返回」回到原对话。
 
@@ -105,7 +105,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
 - **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
 - **灵动岛与桌面挂件** — Bot 列表和任意挂件都能拖出主窗口放到桌面，还能缩成圆形图标。Bot 列表、用量、邮箱、GitHub 和日历也可以变成灵动岛。Bot 在工作或有事等你处理时，Bot 列表的灵动岛会展开，显示“工作中”或待处理数量；点一下打开列表，再进入对话处理。
-- **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
+- **零门槛「从其他 AI 迁移」** — 在「新建 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
   2. **导入文件**：原生解析 ChatGPT / Claude 官方 `.zip`、`conversations.json`、`memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules` 及开放社区迁移 JSON；
   3. **本机 CLI**：只读解析本机 Codex / Claude Code JSONL 会话记录，自动扫描并脱敏密钥。

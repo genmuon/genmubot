@@ -1518,7 +1518,7 @@ fn row_context_menu_and_multiselect_actions() {
         .collect();
     assert_eq!(
         unread_labels,
-        ["标为已读", "标星", "归档", "引用摘要到聊天", "删除"]
+        ["标为已读", "标星", "归档", "引用到对话", "删除"]
     );
 
     let read_starred_labels: Vec<&str> = menu_items(&s, "mail-1", "2")
@@ -1527,7 +1527,7 @@ fn row_context_menu_and_multiselect_actions() {
         .collect();
     assert_eq!(
         read_starred_labels,
-        ["标为未读", "取消标星", "归档", "引用摘要到聊天", "删除"]
+        ["标为未读", "取消标星", "归档", "引用到对话", "删除"]
     );
 
     // POP3 mailboxes omit read/unread, star, and archive actions.
@@ -1544,7 +1544,7 @@ fn row_context_menu_and_multiselect_actions() {
         .into_iter()
         .map(|(label, _, _)| label)
         .collect();
-    assert_eq!(pop_labels, ["引用摘要到聊天", "彻底删除"]);
+    assert_eq!(pop_labels, ["引用到对话", "彻底删除"]);
 
     // quote_mails_to_chat must not match a same-UID summary from another folder.
     let mut cross_folder = docked_inbox();
@@ -1574,7 +1574,7 @@ fn row_context_menu_and_multiselect_actions() {
 
     let (_, enabled, quote_pick) = menu_items(&s, "mail-1", "1")
         .into_iter()
-        .find(|(label, _, _)| *label == "引用摘要到聊天")
+        .find(|(label, _, _)| *label == "引用到对话")
         .unwrap();
     assert!(enabled);
     let mut tx = rune::Tx::default();
@@ -1603,6 +1603,7 @@ fn row_context_menu_and_multiselect_actions() {
         "mail-select-archive",
         "mail-delete",
         "mail-select-to-chat",
+        "mail-minimize",
     ] {
         assert!(rt.find(key).is_some(), "missing {key}");
     }

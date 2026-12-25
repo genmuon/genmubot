@@ -268,10 +268,6 @@ pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El
 
 pub(super) fn unhidden(s: &State) -> bool {
     s.panel.is_none()
-        || matches!(
-            s.context_menu,
-            Some(super::context_menu::Target::Card { news: true, .. })
-        )
 }
 
 pub(super) fn notice_dismissed(s: &State) -> bool {
@@ -760,14 +756,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .child(header)
         .child(col().w_full().grow(1.0).min_h(0.0).mt(14.0).child(list))
         .child(footer);
-    let card = super::readable::readable(card).on_secondary_press(|s: &mut State, at, tx| {
-        let target = super::context_menu::Target::Card {
-            selected: super::context_menu::selection(tx),
-            link: None,
-            news: true,
-        };
-        super::context_menu::open(s, target, at)
-    });
+    let card = super::readable::readable(card);
 
     if super::popout::in_prompt(s) {
         return vec![
@@ -1271,7 +1260,8 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert!(rt.find("release-notes").is_some());
-        let (x, y) = rt.find("context-item-1").expect("关闭");
+        assert!(rt.state.panel.is_none());
+        let (x, y) = rt.find("release-notes-close").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);

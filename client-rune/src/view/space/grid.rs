@@ -1305,7 +1305,7 @@ fn field_menu(s: &State, k: &Kit, path: &str, field: &Field) -> Menu {
     let id = field.id.clone();
     let (done, path) = ((path.to_owned(), id.clone()), path.to_owned());
     let mut menu = Menu::new(220.0).raw(
-        name_input(s, k, "grid-field-name", tr("字段名称"), move |s, _| {
+        name_input(s, k, "grid-field-name", tr("列名称"), move |s, _| {
             rename(s, &done.0, &done.1);
             close(s);
         }),
@@ -1356,7 +1356,7 @@ fn field_menu(s: &State, k: &Kit, path: &str, field: &Field) -> Menu {
             close(s);
         })
     } else {
-        menu.item("grid-field-delete", tr("删除字段"), |s| {
+        menu.item("grid-field-delete", tr("删除这一列"), |s| {
             s.grid.sure = true
         })
     })
@@ -2570,7 +2570,7 @@ fn new_field_menu(s: &State, k: &Kit, path: &str) -> Menu {
     };
     let submit = add.clone();
     let mut menu = Menu::new(220.0).raw(
-        name_input(s, k, "grid-new-name", tr("字段名称"), move |s, _| {
+        name_input(s, k, "grid-new-name", tr("列名称"), move |s, _| {
             submit(s)
         }),
         200.0,

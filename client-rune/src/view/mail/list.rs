@@ -790,7 +790,7 @@ pub(in crate::view) fn menu_items(
     {
         let (island, id) = (island.to_owned(), id.to_owned());
         items.push((
-            "引用摘要到聊天",
+            "引用到对话",
             s.ready && (s.backend_session.is_some() || s.fixture),
             Box::new(move |s: &mut State, _: &mut rune::Tx| {
                 quote_mails_to_chat(s, &island, std::slice::from_ref(&id));

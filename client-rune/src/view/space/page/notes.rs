@@ -259,6 +259,33 @@ pub(super) fn toggle_sized(
         n => t("评论 {0}", &[&n.to_string()]),
     };
     let path = path.to_owned();
+    let press = move |s: &mut State| match s.pages.get_mut(&path) {
+        Some(ed) if ed.notes.open => ed.notes.open = false,
+        Some(_) => open(s, &path),
+        None => {}
+    };
+    // Open comments keep their count in sight.
+    if unsettled > 0 {
+        return Some(
+            crate::theme::Button::new(label.clone())
+                .compact()
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .label_with(move |style, ink| {
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(rune::icon(&crate::view::icons::REPLY, 14.0).color(ink))
+                        .child(text(unsettled.to_string()).font(style).color(ink))
+                })
+                .on_press(press)
+                .build(k)
+                .label(label.clone())
+                .help(label)
+                .px(8.0)
+                .keeps_text_selection()
+                .key("page-notes"),
+        );
+    }
     let look = if ed.notes.open {
         crate::view::icon_key::Look::secondary()
     } else {
@@ -272,11 +299,7 @@ pub(super) fn toggle_sized(
             size,
             k,
             look,
-            move |s: &mut State| match s.pages.get_mut(&path) {
-                Some(ed) if ed.notes.open => ed.notes.open = false,
-                Some(_) => open(s, &path),
-                None => {}
-            },
+            press,
         )
         .help(label)
         .keeps_text_selection(),

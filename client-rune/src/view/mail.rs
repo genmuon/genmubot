@@ -228,8 +228,9 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
     let mut tools = signed_in(&view).then(|| {
         super::island_dock::glance::toolbar(state, id, list_tools(&view, k, width).px(12.0).pt(4.0))
     });
-    // Keep the whole pane scrollable when the user stacks the mailbox in a very short space.
-    let pinned = height >= 260.0;
+    // Multi-select can grow the header to several rows. Keep the whole pane scrollable then,
+    // and when the user stacks the mailbox in a very short space.
+    let pinned = height >= 260.0 && view.mail.mailbox().is_some_and(|b| !b.selecting);
     let fixed = if pinned { tools.take() } else { None };
     let gap = if fixed.is_some() { 8.0 } else { 4.0 };
     let body = col()
@@ -602,7 +603,8 @@ fn card_header_tool(
     )
 }
 
-fn selection_header(s: &View<'_>, k: &Kit, name: &str, b: &Mailbox) -> El {
+/// What is chosen, for the title row, and what to do with it, for the row under it.
+fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
     let none = blocked || b.selected.is_empty();
     let visible_ids: Vec<String> = b
@@ -813,7 +815,7 @@ fn selection_header(s: &View<'_>, k: &Kit, name: &str, b: &Mailbox) -> El {
         .child(tool(
             s,
             "mail-select-to-chat",
-            "引用摘要到聊天",
+            "引用到对话",
             &super::icons::QUOTE_TEXT,
             none,
             k,
@@ -828,12 +830,7 @@ fn selection_header(s: &View<'_>, k: &Kit, name: &str, b: &Mailbox) -> El {
                 }
             },
         ));
-    super::island_dock::header("mail-widget-header")
-        .label(name.to_owned())
-        .pr(12.0)
-        .flex_wrap()
-        .child(summary)
-        .child(actions)
+    (summary, actions)
 }
 
 fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
@@ -1020,7 +1017,23 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     if signed_in(s)
         && let Some(b) = s.mail.mailbox().filter(|b| b.selecting && !b.pop())
     {
-        return selection_header(s, k, name, b);
+        // The window keeps its menu, its minimize key and its handle while mail is chosen.
+        let (summary, actions) = selection_header(s, k, b);
+        let bar = super::island_dock::header_actions(
+            s,
+            k,
+            id,
+            "mail-widget-header",
+            super::island_dock::header("mail-widget-header")
+                .label(name.to_owned())
+                .child(summary),
+            None,
+            "mail-minimize",
+        );
+        return col()
+            .w_full()
+            .child(bar)
+            .child(actions.w_full().px(12.0).pb(4.0));
     }
     let mut head = super::island_dock::header("mail-widget-header")
         .label(name.to_owned())

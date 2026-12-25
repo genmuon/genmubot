@@ -3023,20 +3023,12 @@ fn a_pr_row_opens_its_card_in_the_app_and_github_stays_one_key_away() {
     right_click(&mut rt);
     assert_eq!(rt.panel(), Some(super::context_menu::PANEL));
     assert!(rt.has("pull-card-close"), "the card stays under it");
-    assert_shows(&rt, &["复制", "在 GitHub 打开", "复制链接", "关闭"]);
-    rt.tap_key("context-item-1");
+    assert_shows(&rt, &["在 GitHub 打开", "复制链接"]);
+    assert!(!rt.has_text("复制") && !rt.has_text("关闭"));
+    rt.tap_key("context-item-0");
     assert!(matches!(last_act(&rt),
         Some(Action::OpenUrl(url)) if url == "https://github.com/genmuon/genmubot/pull/700"));
     assert_eq!(rt.panel(), Some(pull::CARD));
-    right_click(&mut rt);
-    rt.tap_key("context-item-3");
-    assert_eq!(rt.state.panel, None);
-    assert!(pull::open(
-        &mut rt.state,
-        "fixture-github",
-        &json!({"repo":"genmuon/genmubot","number":700})
-    ));
-    rt.frame(0.0);
     rt.tap_key("pull-card-github");
     assert!(matches!(last_act(&rt),
         Some(Action::OpenUrl(url)) if url == "https://github.com/genmuon/genmubot/pull/700"));
@@ -3430,7 +3422,6 @@ fn a_shared_github_widget_tracks_the_grant_and_discards_in_flight_private_data()
         s.context_menu = Some(super::context_menu::Target::Card {
             selected: Some("old private notes".into()),
             link: None,
-            news: false,
         });
         s.connector_widgets.reading.insert(feed.into());
         answer(
@@ -3548,7 +3539,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     assert!(rt.has("island-pane-gh"), "the new widget opens");
     assert!(
         rt.no("island-edit-gh"),
-        "no 让 AI 改 on an app's own widget"
+        "no 让 Bot 修改 on an app's own widget"
     );
     assert!(rt.no("island-refresh-gh"));
     rt.tap_key("island-more-gh");

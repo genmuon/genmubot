@@ -45,7 +45,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
             alert = alert.child(compact_btn(
                 s,
                 "mail-settings-retry",
-                "重试",
+                "刷新",
                 blocked,
                 k,
                 |s| {

@@ -390,7 +390,7 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         Drop::Place { marker, .. } | Drop::Rail(marker) => (*marker, None),
         Drop::Quote(marker) => (*marker, Some(tr("引用到对话"))),
         Drop::Edit(marker) => {
-            let mut w = tr("让 AI 改");
+            let mut w = tr("让 Bot 修改");
             if s.selected != c.owner
                 && let Some(bot) = s
                     .bots

@@ -320,7 +320,7 @@ pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
             menu = menu
                 .item(
                     "owner-menu-routines",
-                    tr("自动化中心"),
+                    tr("定时任务"),
                     panels::routines::open,
                 )
                 .icon(&panels::icons::CALENDAR_CLOCK)
@@ -341,17 +341,17 @@ pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
 }
 
 pub(super) fn add_menu(s: &State) -> super::menu::Menu {
-    let mut menu = super::menu::Menu::new(260.0).item("bot-add-new", tr("创建新 Bot"), |s| {
+    let mut menu = super::menu::Menu::new(260.0).item("bot-add-new", tr("新建 Bot"), |s| {
         super::panels::close(s);
         open_new_bot(s);
     });
     if s.hooks.session().can_create_team_bot(s) {
-        menu = menu.item("bot-add-team", tr("创建团队 Bot"), |s| {
+        menu = menu.item("bot-add-team", tr("新建团队 Bot"), |s| {
             super::panels::close(s);
             s.with_hooks(|h, s| h.navigation().open_new_team_bot(s));
         });
     }
-    menu.item("bot-add-room", tr("创建协作"), |s| {
+    menu.item("bot-add-room", tr("新建协作"), |s| {
         super::panels::close(s);
         if super::room::can_create(s) {
             super::room::open(s, None);
@@ -457,7 +457,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         )
         .child(icon_button_off(
             "rooms-new",
-            tr("创建协作"),
+            tr("新建协作"),
             &icons::PLUS,
             key,
             k,
@@ -581,7 +581,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if query.is_empty() && !can_create {
             empty.child(button_off(
                 "rooms-create-bot",
-                tr("创建新 Bot"),
+                tr("新建 Bot"),
                 k,
                 s.busy || !s.ready,
                 open_new_bot,
@@ -590,7 +590,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             // A phone shows no tooltip for the plus above.
             empty.child(button_off(
                 "rooms-create",
-                tr("创建协作"),
+                tr("新建协作"),
                 k,
                 s.busy || !s.ready,
                 |s| super::room::open(s, None),
@@ -1034,7 +1034,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if narrow {
             note = note.child(button_off(
                 "sidebar-empty-new",
-                tr("创建新 Bot"),
+                tr("新建 Bot"),
                 k,
                 s.busy || !s.ready,
                 open_new_bot,

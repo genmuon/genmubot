@@ -82,15 +82,17 @@ window titles and the remote terminal, which takes typing, are left out. A text 
 such as a line number, says `unselectable()` so it stays out of what is copied.
 
 The usage bar at the screen's edge (`desktop/edge.rs`) opens into a card after the pointer has
-rested on it for 300 ms, so a pointer passing along the edge opens nothing. The card opens in
-three moves on one 780 ms clock, each setting off before the last settles: the slab widens to
-288 with the rings in place; each ring travels left and shrinks into its CLI's mark, rings of one
+rested on it for 300 ms, so a pointer passing along the edge opens nothing. The card opens in three
+moves on one 780 ms clock, each setting off before the last settles: the slab widens to the card's
+width with the rings in place; each ring travels left and shrinks into its CLI's mark, rings of one
 CLI merging, the CLI's name riding in beside it while the slab tightens to that list around the
-pointer; then each CLI's windows unfold downward under its name, the upper CLI first, in the main
-window's hover-card rows (window and reset time, share left, a bar). Leaving runs it backwards in
-280 ms. The slab always covers the resting pointer and the window never resizes while it moves.
-Another computer's limits name the computer over the first CLI. A click on the bar grows it into
-the usage page; nothing sticks out of its inner edge.
+pointer; then each CLI's limits unfold downward under its name, the upper CLI first, as a table: its
+columns (limit, reset, share left) named on a tinted band, a row a window, a line between rows and
+between columns, every cell at its column's left, and no bar. Leaving runs it backwards in 280 ms.
+The slab always covers the resting pointer and the window never resizes while it moves. Every CLI's
+table has the same columns so their lines meet, and the card is as wide as the tables need, between
+168 and 488. Another computer's limits name the computer over the first CLI. A click on the bar
+grows it into the usage page; nothing sticks out of its inner edge.
 
 ## Scales the tests enforce
 

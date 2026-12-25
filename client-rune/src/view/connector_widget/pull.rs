@@ -2053,6 +2053,7 @@ fn checks_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                             .gap(6.0)
                             .center_y()
                             .grow(1.0)
+                            .flex_basis(160.0)
                             .min_w(0.0)
                             .child(rune::icon(&icons::CIRCLE_ALERT, 15.0).color(k.c.danger.fg))
                             .child(card::wrap_text(

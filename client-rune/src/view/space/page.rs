@@ -6,7 +6,7 @@
 //! persona, memory, skills and the shared memory open here too: they are pages to the server.
 use crate::model::JsonExt;
 use crate::model::{Action, State, TeamChange, TeamReply};
-use crate::theme::{font, line, radius, tr};
+use crate::theme::{FocusHalo as _, font, line, radius, tr};
 use genmubot_client_core::collab::{self, Kind, live::Replica, yrs::Doc};
 use genmubot_client_core::i18n::t;
 use rune::{Color, El, ScrollSpec, TextEdit, TextHighlight, col, el, row, text};
@@ -2155,6 +2155,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                                 enter(ed, target);
                             }
                         });
+                    // A memory page is edited section by section, from the keyboard too.
+                    if mem_scope.is_some() {
+                        block = block.focusable(true).focus_halo(k, radius::XS);
+                    }
                 }
                 block
             }

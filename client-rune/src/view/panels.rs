@@ -1193,7 +1193,7 @@ fn title(panel: &str) -> &str {
         "providers" => "模型供应商",
         vault::PERSONAL_PAGE => "保险箱",
         "usage" => "用量",
-        routines::PAGE => "自动化中心",
+        routines::PAGE => "定时任务",
         super::conversation::READINESS_PANEL => "检查开发环境",
         super::conversation::COMPUTER_GRANTS_PANEL => super::conversation::COMPUTER_GRANTS_TITLE,
         "mail" => "邮箱",
@@ -1679,7 +1679,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                     super::nav_row(
                         k,
                         "settings-routines",
-                        &tr("自动化中心"),
+                        &tr("定时任务"),
                         &icons::CALENDAR_CLOCK,
                         false,
                         MOBILE_ROW,
@@ -2001,9 +2001,9 @@ fn new_bot(s: &State, k: &Kit) -> El {
         k,
         "new-bot-dialog",
         &tr(if team {
-            "创建团队 Bot"
+            "新建团队 Bot"
         } else {
-            "创建新 Bot"
+            "新建 Bot"
         }),
         body,
         (!team && crate::capabilities::local_chat_import(s))
@@ -3004,7 +3004,7 @@ mod tests {
                     }
                     if id == "usage"
                         && let Some(prev) =
-                            seen.insert(icons::CALENDAR_CLOCK.name, "routines(自动化中心)".into())
+                            seen.insert(icons::CALENDAR_CLOCK.name, "routines(定时任务)".into())
                     {
                         panic!(
                             "duplicate mobile settings icon {}: {prev} and routines",

@@ -1323,7 +1323,9 @@ fn groups(board: Option<&Value>) -> &[Value] {
         .unwrap_or_default()
 }
 
-/// A limit group: the account's name 13/600, then each of its windows.
+/// A limit group: the account's name 13/600, then each window: its label in ink-2 with what is
+/// left in ink 500 (warning or danger only once low), a 6pt bar in the account's colour, and
+/// when it resets.
 fn limit_group(group: &Value, k: &Kit) -> El {
     let name = group["name"].as_str().unwrap_or("");
     let color = group["color"]
@@ -1338,75 +1340,57 @@ fn limit_group(group: &Value, k: &Kit) -> El {
         .gap(8.0)
         .child(text(name).font(font(k, 13.0, 600.0)).color(k.c.text_base))
         .children(group.list("rows").iter().enumerate().map(|(i, value)| {
-            let (left, _) = left_of(value, k);
+            let (left, low) = left_of(value, k);
             let label = value["label"].as_str().unwrap_or("");
-            let reset = value.str_nonempty("reset").unwrap_or("");
-            limit_window(k, i, name, label, reset, left, color)
-        }))
-}
-
-/// A window of a limit: its label in ink-2, with when it resets on the same line, what is left
-/// in ink 500 (warning or danger only once low), and a 6pt bar in the account's colour.
-pub(crate) fn limit_window(
-    k: &Kit,
-    i: usize,
-    account: &str,
-    label: &str,
-    reset: &str,
-    left: i64,
-    color: Color,
-) -> El {
-    let low = low_ink(left, k);
-    let remaining = t("剩 {0}%", &[&left.to_string()]);
-    let label = match (label.is_empty(), reset.is_empty()) {
-        (_, true) => label.to_owned(),
-        (true, false) => reset.to_owned(),
-        (false, false) => format!("{label}\u{2003}{reset}"),
-    };
-    col()
-        .key(format!("window-{i}"))
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
+            let remaining = t("剩 {0}%", &[&left.to_string()]);
+            // When it resets rides on the window's own line, not one of its own.
+            let label = match value.str_nonempty("reset") {
+                Some(reset) => format!("{label}\u{2003}{reset}"),
+                None => label.to_owned(),
+            };
+            col()
+                .key(format!("window-{i}"))
                 .w_full()
-                .gap(12.0)
-                .justify_between()
+                .gap(6.0)
                 .child(
-                    text(&label)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_weak)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .justify_between()
+                        .child(
+                            text(&label)
+                                .font(font(k, 12.0, 400.0))
+                                .color(k.c.text_weak)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            text(&remaining)
+                                .font(tnum(font(k, 12.0, 500.0)))
+                                .color(low.unwrap_or(k.c.text_base)),
+                        ),
                 )
-                .child(
-                    text(&remaining)
-                        .font(tnum(font(k, 12.0, 500.0)))
-                        .color(low.unwrap_or(k.c.text_base)),
-                ),
-        )
-        .child(crate::view::parts::progress(
-            k,
-            left as f32 / 100.0,
-            low.unwrap_or(color),
-            format!("{account} {label}"),
-        ))
+                .child(crate::view::parts::progress(
+                    k,
+                    left as f32 / 100.0,
+                    low.unwrap_or(color),
+                    format!("{name} {label}"),
+                ))
+        }))
 }
 
 /// What is left of a window, 0 to 100, and the ink it takes once low.
 fn left_of(window: &Value, k: &Kit) -> (i64, Option<Color>) {
     let left = window["left"].as_i64().unwrap_or_default().clamp(0, 100);
-    (left, low_ink(left, k))
-}
-
-/// Red at 10% or less, amber at 25% or less.
-fn low_ink(left: i64, k: &Kit) -> Option<Color> {
-    match left {
-        ..=10 => Some(crate::theme::danger(k)),
-        11..=25 => Some(k.c.warning.fg),
-        _ => None,
-    }
+    let low = if left <= 10 {
+        Some(crate::theme::danger(k))
+    } else if left <= 25 {
+        Some(k.c.warning.fg)
+    } else {
+        None
+    };
+    (left, low)
 }
 
 /// Limits as claude.ai's usage page lists it, in one card: each window a row of the account's

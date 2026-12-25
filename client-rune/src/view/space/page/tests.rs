@@ -930,6 +930,29 @@ fn memory_page_groups_h2_sections_into_editable_cards_while_regular_docs_stay_pa
     assert!(rt.find("page-block-2").is_some());
     assert!(rt.find("page-toc").is_some());
 
+    // The blocks are in the Tab order: Space on one starts writing, as a press does.
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    let key = |key| rune::KeyEvent {
+        key,
+        mods: rune::Mods::default(),
+    };
+    for _ in 0..12 {
+        rt.key(key(rune::Key::Tab));
+        rt.frame(0.0);
+        rt.key(key(rune::Key::Text(" ".into())));
+        rt.frame(0.0);
+        if rt.find("page-field").is_some() {
+            break;
+        }
+    }
+    assert!(
+        rt.find("page-field").is_some(),
+        "no block takes the keyboard"
+    );
+    rt.state.pages.get_mut(MEM).unwrap().block.focused = false;
+    rt.frame(0.0);
+
     // Clicking a section body block enters inline editing directly without a hover edit button.
     assert!(rt.find("memory-section-edit-0").is_none());
     let (ex, ey) = rt.find("page-block-2").expect("section first body block");
