@@ -2203,6 +2203,44 @@ fn import_failure_restores_live_database_files_and_account() {
     }
 }
 
+/// A start undoes everything but the sign-ins, so they may only change once none would.
+#[test]
+fn an_import_replaces_the_sign_ins_only_once_no_start_undoes_it() {
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&incoming).unwrap();
+    drop(incoming);
+    fs::create_dir_all(staged.path().join(WORKSPACES).join("new")).unwrap();
+    fs::write(staged.path().join(CREDENTIALS), b"{}").unwrap();
+    let signins = validate_staged_backup(staged.path()).unwrap();
+    let data = a.data_dir();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // The import stops where it comes to write the sign-ins.
+            a.connectors.store.update_entries("test", move |_| {
+                held.send(()).unwrap();
+                let _ = released.recv();
+                Ok(false)
+            })
+        });
+        holding.recv().unwrap();
+        let import =
+            s.spawn(|| import_staged_into_live_app(&a, staged.path(), signins, &app_dir(&a)));
+        let settled = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            a.workspace_root.join("new").exists() && !unfinished(&data)
+        });
+        let waits = !import.is_finished();
+        release.send(()).unwrap();
+        assert!(import.join().unwrap().is_ok());
+        assert!(settled && waits, "{settled} {waits}");
+    });
+}
+
 #[test]
 fn import_waits_for_the_last_wal_reader_before_replacing_files() {
     let home = tempfile::tempdir().unwrap();
@@ -2566,6 +2604,7 @@ fn an_import_cut_off_is_undone_once_its_disk_is_back() {
     let away = home.path().join("away");
     fs::rename(&disk, &away).unwrap();
     recover(&data).unwrap();
+    recover(&data).unwrap();
     assert_eq!(read_value(data.join(FILES[0])), "old");
     assert!(unfinished(&data) && import().is_err());
     let sweep = || sweep_imports(data.clone(), home.path().join("backups")).join();
@@ -2576,11 +2615,20 @@ fn an_import_cut_off_is_undone_once_its_disk_is_back() {
         .execute("UPDATE t SET v='used since'", [])
         .unwrap();
     fs::rename(&away, &disk).unwrap();
+    // The disk came back while the server ran, and a Bot worked in what was there.
+    fs::write(workspaces.join("new/work.md"), "work").unwrap();
     recover(&data).unwrap();
+    sweep().unwrap();
     sweep().unwrap();
     assert_eq!(read_value(data.join(FILES[0])), "used since");
     assert_eq!(names(&workspaces), ["ann"]);
-    assert_eq!(names(&disk.join("Genmubot")), ["Bot"]);
+    let found = names(&disk.join("Genmubot"));
+    assert!(
+        found.len() == 2 && found[0] == "Bot" && found[1].starts_with("Bot-"),
+        "{found:?}"
+    );
+    let work = disk.join("Genmubot").join(&found[1]).join("new/work.md");
+    assert_eq!(fs::read_to_string(work).unwrap(), "work");
     assert!(!data.join(UNFINISHED).exists());
 }
 

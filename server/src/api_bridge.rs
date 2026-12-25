@@ -1184,6 +1184,8 @@ struct OpenAiCompat {
     /// Every assistant message of a Chat request carries `reasoning_content`, empty when none is
     /// saved. DeepSeek refuses a history without it; others get it only for the running turn.
     every_reasoning: bool,
+    /// The host refuses `reasoning_content`, so no message carries it.
+    no_reasoning: bool,
     reasoning_effort: bool,
     stream_options: bool,
     pdf_documents: bool,
@@ -1210,6 +1212,7 @@ impl Default for OpenAiCompat {
         Self {
             replay: Default::default(),
             every_reasoning: false,
+            no_reasoning: false,
             reasoning_effort: true,
             stream_options: true,
             pdf_documents: true,
@@ -2059,7 +2062,7 @@ async fn call_openai(
         compat,
         call,
         |compat| {
-            let (messages, had_pdf) = build_openai_messages(
+            let (mut messages, had_pdf) = build_openai_messages(
                 system,
                 turns,
                 active_attachments,
@@ -2067,6 +2070,11 @@ async fn call_openai(
                 responses.then_some(&compat.replay),
                 compat.every_reasoning,
             );
+            if compat.no_reasoning {
+                for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+                    message.remove("reasoning_content");
+                }
+            }
             let effort = config.effort.as_deref().filter(|_| compat.reasoning_effort);
             let mut body = json!({"model": config.model,"stream":true});
             if compat.prompt_cache_key {
@@ -2127,6 +2135,25 @@ async fn call_openai(
             {
                 compat.pdf_documents = false;
             } else if !responses
+                && !compat.no_reasoning
+                && error.contains("reasoning_content")
+                && [
+                    "unsupported",
+                    "not supported",
+                    "not permitted",
+                    "not allowed",
+                    "unknown",
+                    "unrecognized",
+                    "unexpected",
+                    "extra",
+                    "additional propert",
+                ]
+                .iter()
+                .any(|kw| error.contains(kw))
+            {
+                compat.no_reasoning = true;
+            } else if !responses
+                && !compat.no_reasoning
                 && !compat.every_reasoning
                 && error.contains("reasoning_content")
                 && ["passed back", "missing", "required"]

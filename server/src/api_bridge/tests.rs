@@ -6090,11 +6090,26 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
 
 #[tokio::test]
 async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wanted() {
-    // The model, whether the server insists, and the requests the second message takes.
-    for (model, insists, sent) in [
-        ("DeepSeek-V4", true, 1),
-        ("relayed", true, 2),
-        ("relayed", false, 1),
+    const WANTED: &str =
+        "The `reasoning_content` in the thinking mode must be passed back to the API.";
+    // The model, what the server says without the field and with it, and the requests the second
+    // message takes.
+    for (model, without, with, sent) in [
+        ("DeepSeek-V4", Some(WANTED), None, 1),
+        ("relayed", Some(WANTED), None, 2),
+        ("relayed", None, None, 1),
+        (
+            "deepseek-hosted",
+            None,
+            Some("'messages.1' : property 'reasoning_content' is unsupported"),
+            2,
+        ),
+        (
+            "deepseek-hosted",
+            None,
+            Some("messages.1.assistant.reasoning_content: Extra inputs are not permitted"),
+            2,
+        ),
     ] {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
@@ -6108,11 +6123,13 @@ async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wa
                         .unwrap()
                         .iter()
                         .any(|m| m["role"] == "assistant" && m.get("reasoning_content").is_none());
+                    let carried = body["messages"].to_string().contains("reasoning_content");
                     seen.lock().unwrap().push(body);
-                    if insists && lacking {
+                    let refused = without.filter(|_| lacking).or(with.filter(|_| carried));
+                    if let Some(message) = refused {
                         return (
                             StatusCode::BAD_REQUEST,
-                            Json(json!({"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API."}})),
+                            Json(json!({"error": {"message": message}})),
                         )
                             .into_response();
                     }
@@ -6140,7 +6157,7 @@ async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wa
             .unwrap();
         server.abort();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1 + sent, "{model} {insists}");
+        assert_eq!(seen.len(), 1 + sent, "{model} {with:?}");
         let last = seen.last().unwrap();
         let reply = last["messages"]
             .as_array()
@@ -6148,7 +6165,7 @@ async fn a_second_chat_message_returns_the_earlier_reasoning_only_where_it_is_wa
             .iter()
             .find(|m| m["role"] == "assistant")
             .unwrap();
-        let expected = insists.then(|| json!("why"));
+        let expected = without.map(|_| json!("why"));
         assert_eq!(reply.get("reasoning_content"), expected.as_ref(), "{model}");
         assert_eq!(last["reasoning_effort"], "high");
     }

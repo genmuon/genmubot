@@ -510,7 +510,7 @@ fn copy_to_pinned(from: &Path, target: &Path, skip_unreadable: bool) -> std::io:
 /// One thing an import replaces. What comes in waits in `staging` on the same disk, so both ways
 /// are renames, and which of them happened shows on disk: `undo` works from any point and may
 /// run again.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Swap {
     live: PathBuf,
     staging: PathBuf,
@@ -566,6 +566,10 @@ impl Swap {
 struct Import {
     staging: Vec<PathBuf>,
     swaps: Vec<Swap>,
+    /// Whether the server has started without the disk that holds `swaps`. Once that is back,
+    /// what came in may be written to before it is undone (`keep_used`).
+    #[serde(default)]
+    used: bool,
 }
 
 impl Import {
@@ -586,19 +590,19 @@ impl Import {
         Ok(())
     }
 
-    /// Puts back all it can reach. False when a disk with some of it is away.
-    fn undo(&self) -> io::Result<bool> {
-        let (mut all, mut failed) = (true, None);
+    /// Puts back all it can reach, and returns what is on a disk that is away.
+    fn undo(&self) -> io::Result<Vec<Swap>> {
+        let (mut away, mut failed) = (Vec::new(), None);
         for swap in self.swaps.iter().rev() {
             if !present(&swap.staging) {
                 eprintln!("backup: {} is not reachable", swap.live.display());
-                all = false;
+                away.insert(0, swap.clone());
             } else if let Err(e) = swap.undo() {
                 eprintln!("backup: could not put back {}: {e}", swap.live.display());
                 failed = failed.or(Some(e));
             }
         }
-        failed.map_or(Ok(all), Err)
+        failed.map_or(Ok(away), Err)
     }
 
     /// From here on what is live stays: no later start undoes it.
@@ -608,13 +612,31 @@ impl Import {
         }
         let left = Self {
             staging: self.staging.clone(),
-            swaps: Vec::new(),
+            ..Self::default()
         };
         // On a full disk the list of what to delete is given up, never the outcome.
         left.write(data)
             .or_else(|_| fs::remove_file(data.join(UNFINISHED)))?;
         sync_dir(data);
         Ok(())
+    }
+
+    /// After `settle`, with the staging folders of `swaps` no longer listed, so that nothing
+    /// deletes them: what undoing took out of use stays, dated, beside what is back.
+    fn keep_used(&self) {
+        for swap in &self.swaps {
+            let new = swap.staging.join("new");
+            for entry in fs::read_dir(&new).into_iter().flatten().flatten() {
+                let kept = dated(&swap.live).and_then(|to| Ok(rename(&entry.path(), &to)?));
+                if let Err(e) = kept {
+                    eprintln!("backup: {} was left: {e}", entry.path().display());
+                }
+            }
+            // Only empty ones go.
+            for dir in [&new, &swap.staging.join("old"), &swap.staging] {
+                let _ = fs::remove_dir(dir);
+            }
+        }
     }
 
     /// After `settle`. A folder that will not go stays listed for the next start.
@@ -707,9 +729,21 @@ pub(crate) fn unfinished(data: &Path) -> bool {
 /// At start, before the database is opened: puts back what an import that was cut off had
 /// replaced. What is on a disk that is away stays noted and goes back at a start that has it.
 pub(crate) fn recover(data: &Path) -> io::Result<()> {
-    let import = Import::read(data)?;
-    if import.undo()? {
-        import.settle(data)?;
+    let mut import = Import::read(data)?;
+    let away = import.undo()?;
+    if !away.is_empty() {
+        (import.swaps, import.used) = (away, true);
+        return import.write(data);
+    }
+    if import.used {
+        let swaps = &import.swaps;
+        import
+            .staging
+            .retain(|dir| !swaps.iter().any(|swap| swap.staging == *dir));
+    }
+    import.settle(data)?;
+    if import.used {
+        import.keep_used();
     }
     Ok(())
 }
@@ -751,7 +785,7 @@ struct Kept {
 
 /// Puts back what `restore` replaced. If that fails, the next start tries again (`recover`).
 fn put_back(kept: Kept, data: &Path) -> Result<(), Box<dyn Error>> {
-    if !kept.import.undo()? {
+    if !kept.import.undo()?.is_empty() {
         return Err("a disk went away during the import".into());
     }
     if kept.new_vault_key && regular_vault_file(data, "bin")?.is_none() {
@@ -2871,14 +2905,20 @@ fn import_staged_into_live_app(
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
+        kept.import.settle(&data).map_err(|e| e.to_string())?;
+        // No start can undo these, so they come once none undoes the rest.
         if let Some(signins) = signins {
-            a.connectors.store.update_entries("1password", |entries| {
+            let saved = a.connectors.store.update_entries("1password", |entries| {
                 entries.retain(|id, _| MACHINE.contains(&id.as_str()));
                 entries.extend(signins);
                 Ok(true)
-            })?;
+            });
+            if let Err(e) = saved {
+                // The rollback that follows may be cut off too.
+                let _ = kept.import.write(&data);
+                return Err(e);
+            }
         }
-        kept.import.settle(&data).map_err(|e| e.to_string())?;
         Ok(conn)
     })();
 
