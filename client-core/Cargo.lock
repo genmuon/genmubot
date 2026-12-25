@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-client-core"
-version = "1.0.19"
+version = "1.0.20"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-collab"
-version = "1.0.19"
+version = "1.0.20"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
