@@ -77,9 +77,18 @@ pub enum ScheduleSpec {
     Watch(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OriginalTrigger {
+    Cron(String),
+    Once { date: String, time: String },
+    Watch(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct RoutineForm {
     pub editing_id: Option<String>,
+    pub return_to_bot: Option<String>,
+    original_trigger: Option<OriginalTrigger>,
     pub bot_id: String,
     pub bot_locked: bool,
     pub name: TextEdit,
@@ -105,16 +114,20 @@ pub struct RoutinesState {
 
 impl RoutineForm {
     pub fn new(bot_id: String, bot_locked: bool) -> Self {
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let tomorrow = (Local::now().date_naive() + chrono::Days::new(1))
+            .format("%Y-%m-%d")
+            .to_string();
         Self {
             editing_id: None,
+            return_to_bot: None,
+            original_trigger: None,
             bot_id,
             bot_locked,
             name: TextEdit::new(""),
             mode: ScheduleMode::Daily,
             time: TextEdit::new("09:00"),
             weekday: 1,
-            date: TextEdit::new(&today),
+            date: TextEdit::new(&tomorrow),
             watch_path: TextEdit::new("mine/"),
             custom_cron: TextEdit::new("0 9 * * *"),
             prompt: TextEdit::new(""),
@@ -136,6 +149,7 @@ impl RoutineForm {
         {
             form.mode = ScheduleMode::Watch;
             form.watch_path = TextEdit::new(watch);
+            form.original_trigger = Some(OriginalTrigger::Watch(watch.trim().to_owned()));
             return form;
         }
 
@@ -149,9 +163,14 @@ impl RoutineForm {
                 form.date = TextEdit::new(local.format("%Y-%m-%d").to_string());
                 form.time = TextEdit::new(local.format("%H:%M").to_string());
             }
+            form.original_trigger = Some(OriginalTrigger::Once {
+                date: form.date.text.trim().to_owned(),
+                time: form.time.text.trim().to_owned(),
+            });
             return form;
         }
 
+        form.original_trigger = Some(OriginalTrigger::Cron(raw_schedule.to_owned()));
         if raw_schedule == "0 * * * *" {
             form.mode = ScheduleMode::Hourly;
             return form;
@@ -194,8 +213,38 @@ impl RoutineForm {
         form
     }
 
+    fn trigger_unchanged(&self) -> bool {
+        if self.editing_id.is_none() {
+            return false;
+        }
+        match (&self.original_trigger, self.mode) {
+            (Some(OriginalTrigger::Once { date, time }), ScheduleMode::Once) => {
+                self.date.text.trim() == date && self.time.text.trim() == time
+            }
+            (Some(OriginalTrigger::Watch(orig)), ScheduleMode::Watch) => {
+                self.watch_path.text.trim() == orig
+            }
+            (
+                Some(OriginalTrigger::Cron(orig)),
+                ScheduleMode::Daily
+                | ScheduleMode::Workdays
+                | ScheduleMode::Weekly
+                | ScheduleMode::Hourly
+                | ScheduleMode::Custom,
+            ) => matches!(
+                self.build_schedule_inner(None),
+                Ok(ScheduleSpec::Cron(ref cron)) if cron == orig
+            ),
+            _ => false,
+        }
+    }
+
     /// Generates the schedule spec (`schedule`, `at`, or `watch`) for the current preset.
     pub fn build_schedule(&self) -> Result<ScheduleSpec, String> {
+        self.build_schedule_inner(Some(Local::now().timestamp()))
+    }
+
+    fn build_schedule_inner(&self, validate_once_now: Option<i64>) -> Result<ScheduleSpec, String> {
         match self.mode {
             ScheduleMode::Daily => {
                 let (h, m) = parse_hh_mm(&self.time.text)?;
@@ -215,6 +264,19 @@ impl RoutineForm {
                 let date = NaiveDate::parse_from_str(self.date.text.trim(), "%Y-%m-%d")
                     .map_err(|_| tr("请输入有效的日期（YYYY-MM-DD）"))?;
                 let (h, m) = parse_hh_mm(&self.time.text)?;
+                if let Some(now) = validate_once_now {
+                    let ndt = date
+                        .and_hms_opt(h, m, 0)
+                        .ok_or_else(|| tr("请输入有效时间（HH:MM）"))?;
+                    let dt = Local
+                        .from_local_datetime(&ndt)
+                        .earliest()
+                        .ok_or_else(|| tr("请输入有效时间（HH:MM）"))?;
+                    let ts = dt.timestamp();
+                    if ts <= now || ts > now + 366 * 86400 {
+                        return Err(t_server("单次运行时间必须在未来一年内"));
+                    }
+                }
                 Ok(ScheduleSpec::At(format!(
                     "{} {:02}:{:02}",
                     date.format("%Y-%m-%d"),
@@ -226,9 +288,14 @@ impl RoutineForm {
                 let path = self.watch_path.text.trim();
                 let valid_prefix = path == "mine" || path.starts_with("mine/");
                 let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                let is_bots_dir = segments.len() >= 2
+                    && segments[0] == "mine"
+                    && segments[1]
+                        .trim_end_matches(['.', ' '])
+                        .eq_ignore_ascii_case("bots");
                 let has_bad_segment = path.contains('\\')
                     || segments.iter().any(|seg| matches!(*seg, "." | ".."))
-                    || (segments.len() >= 2 && segments[0] == "mine" && segments[1] == "bots");
+                    || is_bots_dir;
                 if !valid_prefix || has_bad_segment {
                     return Err(t_server("只能盯我的资料里的内容"));
                 }
@@ -245,7 +312,15 @@ impl RoutineForm {
     }
 
     pub fn preview(&self) -> Result<String, String> {
-        match self.build_schedule()? {
+        let spec = if self.trigger_unchanged() {
+            match &self.original_trigger {
+                Some(OriginalTrigger::Watch(path)) => ScheduleSpec::Watch(path.clone()),
+                _ => self.build_schedule_inner(None)?,
+            }
+        } else {
+            self.build_schedule()?
+        };
+        match spec {
             ScheduleSpec::Cron(cron) => Ok(shared::schedule(&cron)),
             ScheduleSpec::At(at) => {
                 let formatted = chrono::NaiveDateTime::parse_from_str(&at, "%Y-%m-%d %H:%M")
@@ -267,11 +342,16 @@ impl RoutineForm {
         if name.is_empty() {
             return Err(tr("请输入任务名称"));
         }
+        if name.len() > 100 {
+            return Err(t_server("定时任务名称不能为空，且不能超过 100 字节"));
+        }
         let prompt = self.prompt.text.trim();
         if prompt.is_empty() {
             return Err(tr("请输入任务内容"));
         }
-        let spec = self.build_schedule()?;
+        if prompt.len() > 8000 {
+            return Err(t_server("定时任务指令不能为空，且不能超过 8000 字节"));
+        }
         let mut body = if self.editing_id.is_some() {
             json!({
                 "name": name,
@@ -286,10 +366,12 @@ impl RoutineForm {
                 "quiet": self.quiet,
             })
         };
-        match spec {
-            ScheduleSpec::Cron(cron) => body["schedule"] = cron.into(),
-            ScheduleSpec::At(at) => body["at"] = at.into(),
-            ScheduleSpec::Watch(watch) => body["watch"] = watch.into(),
+        if !self.trigger_unchanged() {
+            match self.build_schedule()? {
+                ScheduleSpec::Cron(cron) => body["schedule"] = cron.into(),
+                ScheduleSpec::At(at) => body["at"] = at.into(),
+                ScheduleSpec::Watch(watch) => body["watch"] = watch.into(),
+            }
         }
         Ok(body)
     }
@@ -388,21 +470,53 @@ fn build_body_for(s: &State, form: &RoutineForm) -> Result<Value, String> {
     form.build_body()
 }
 
-pub(crate) fn close_bot_picker(s: &mut State) {
+fn dismiss_bot_picker(s: &mut State) {
     if super::super::select_open(s, BOT_PICKER_KEY) {
         s.edits.remove(super::super::SELECT_OPEN);
     }
 }
 
+fn return_to_bot_settings(s: &mut State, bot_id: &str) {
+    let width = super::super::island_dock::window_width(s);
+    let width = if width > 0.0 { width } else { 1180.0 };
+    super::super::bot_details::open(s, bot_id, width);
+    if s.panel.as_deref() == Some("bot-settings") {
+        super::super::bot_details::select_tab(s, super::super::bot_details::Tab::Routines);
+    }
+}
+
+/// Called by the controller when a routine create/update completes, right before clearing the form.
+pub(crate) fn close_bot_picker(s: &mut State) {
+    dismiss_bot_picker(s);
+    if s.panel.as_deref() == Some(PAGE)
+        && let Some(bot_id) = s
+            .routines
+            .form
+            .as_mut()
+            .and_then(|f| f.return_to_bot.take())
+    {
+        return_to_bot_settings(s, &bot_id);
+    }
+}
+
 pub(crate) fn open(s: &mut State) {
-    close_bot_picker(s);
+    dismiss_bot_picker(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
     super::open(s, PAGE, Some(PATH));
 }
 
 pub(crate) fn open_create(s: &mut State, bot_id: Option<&str>) {
-    close_bot_picker(s);
+    dismiss_bot_picker(s);
+    let return_to_bot = (s.panel.as_deref() == Some("bot-settings"))
+        .then(|| {
+            bot_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| s.bot_details.bot.clone())
+        })
+        .flatten()
+        .filter(|id| !id.is_empty());
     let (chosen_bot, locked) = match bot_id {
         Some(id) if !id.is_empty() => (id.to_owned(), true),
         _ => {
@@ -426,6 +540,7 @@ pub(crate) fn open_create(s: &mut State, bot_id: Option<&str>) {
         }
     };
     let mut form = RoutineForm::new(chosen_bot, locked);
+    form.return_to_bot = return_to_bot;
     form.name.focused = true;
     s.routines.confirm_delete = None;
     s.routines.form = Some(form);
@@ -437,8 +552,19 @@ pub(crate) fn open_create(s: &mut State, bot_id: Option<&str>) {
 }
 
 pub(crate) fn open_edit(s: &mut State, routine: &Value) {
-    close_bot_picker(s);
+    dismiss_bot_picker(s);
+    let return_to_bot = (s.panel.as_deref() == Some("bot-settings"))
+        .then(|| {
+            routine["bot_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| s.bot_details.bot.clone())
+        })
+        .flatten()
+        .filter(|id| !id.is_empty());
     let mut form = RoutineForm::from_routine(routine);
+    form.return_to_bot = return_to_bot;
     form.name.focused = true;
     s.routines.confirm_delete = None;
     s.routines.form = Some(form);
@@ -446,9 +572,12 @@ pub(crate) fn open_edit(s: &mut State, routine: &Value) {
 }
 
 pub(crate) fn close_form(s: &mut State) {
-    close_bot_picker(s);
-    s.routines.form = None;
+    dismiss_bot_picker(s);
+    let return_to = s.routines.form.take().and_then(|f| f.return_to_bot);
     s.error = None;
+    if let Some(bot_id) = return_to {
+        return_to_bot_settings(s, &bot_id);
+    }
 }
 
 pub(crate) fn refresh(s: &mut State) {
@@ -468,20 +597,24 @@ pub(crate) fn step_back(s: &mut State) -> bool {
         return true;
     }
     if super::super::select_open(s, BOT_PICKER_KEY) {
-        close_bot_picker(s);
+        dismiss_bot_picker(s);
         return true;
     }
-    s.routines.form.take().is_some()
+    if s.routines.form.is_some() {
+        close_form(s);
+        return true;
+    }
+    false
 }
 
 pub(crate) fn close(s: &mut State) {
-    close_bot_picker(s);
+    dismiss_bot_picker(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
 }
 
 pub(crate) fn reset(s: &mut State) {
-    close_bot_picker(s);
+    dismiss_bot_picker(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
     s.routines.runs.clear();
@@ -1146,7 +1279,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             s.busy,
             close_form,
         ))
-        .child(super::primary(
+        .child(super::submit(
             k,
             "routines-form-submit",
             if editing { "保存" } else { "创建" },
@@ -1190,12 +1323,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         .w_full()
         .gap(6.0)
         .children(footer_hint.map(|hint| {
-            text(hint)
-                .key("routines-form-validation-hint")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap_anywhere()
+            super::super::field::field_error(k, hint).key("routines-form-validation-hint")
         }))
         .child(buttons);
 
@@ -1378,15 +1506,31 @@ mod tests {
         assert_eq!(form.preview().unwrap(), tr("每小时"));
 
         form.mode = ScheduleMode::Once;
-        form.date = TextEdit::new("2026-12-20");
+        let future_date = (Local::now().date_naive() + chrono::Days::new(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        form.date = TextEdit::new(&future_date);
         form.time = TextEdit::new("14:05");
+        let expected_at = format!("{future_date} 14:05");
         assert_eq!(
             form.build_schedule().unwrap(),
-            ScheduleSpec::At("2026-12-20 14:05".into())
+            ScheduleSpec::At(expected_at.clone())
         );
         let once_body = form.build_body().unwrap();
-        assert_eq!(once_body["at"], "2026-12-20 14:05");
+        assert_eq!(once_body["at"], expected_at);
         assert!(once_body.get("schedule").is_none() && once_body.get("watch").is_none());
+
+        // Past or beyond-one-year @once dates are rejected.
+        let past_date = (Local::now().date_naive() - chrono::Days::new(2))
+            .format("%Y-%m-%d")
+            .to_string();
+        form.date = TextEdit::new(&past_date);
+        assert!(form.build_schedule().is_err());
+        let too_far = (Local::now().date_naive() + chrono::Days::new(400))
+            .format("%Y-%m-%d")
+            .to_string();
+        form.date = TextEdit::new(&too_far);
+        assert!(form.build_schedule().is_err());
 
         form.mode = ScheduleMode::Watch;
         form.watch_path = TextEdit::new("mine/notes");
@@ -1403,6 +1547,10 @@ mod tests {
             "mine\\notes",
             "mine/bots",
             "mine/bots/alpha",
+            "mine/Bots",
+            "mine/BOTS/alpha",
+            "mine/bots.",
+            "mine/bots. /alpha",
         ] {
             form.watch_path = TextEdit::new(bad);
             assert!(form.build_schedule().is_err(), "expected err for {bad}");
@@ -1911,5 +2059,85 @@ mod tests {
                 change: RoutineChange::Retry(id),
             } if bot_id == "bot-b" && id == "r-fail"
         )));
+    }
+
+    #[test]
+    fn once_defaults_to_future_editing_omits_unchanged_trigger_and_byte_limits_match_server() {
+        let mut fresh = RoutineForm::new("bot-a".into(), false);
+        fresh.mode = ScheduleMode::Once;
+        assert!(
+            fresh.build_schedule().is_ok(),
+            "new Once routine default date/time must be strictly in the future"
+        );
+
+        // Editing a past @once routine without changing date/time succeeds and omits `at`.
+        let past_ts = Local::now().timestamp() - 86_400;
+        let past_routine = json!({
+            "id": "r-once-past",
+            "bot_id": "bot-a",
+            "name": "旧提醒",
+            "schedule": "@once",
+            "next_run_at": past_ts,
+            "prompt": "提醒内容",
+            "quiet": false
+        });
+        let mut edit = RoutineForm::from_routine(&past_routine);
+        edit.name = TextEdit::new("旧提醒改名");
+        assert!(edit.preview().is_ok());
+        let body = edit.build_body().unwrap();
+        assert_eq!(body["name"], "旧提醒改名");
+        assert!(body.get("at").is_none());
+        assert!(body.get("schedule").is_none());
+        assert!(body.get("watch").is_none());
+
+        // UTF-8 byte limits mirror server (100 bytes for name, 8000 bytes for prompt).
+        edit.name = TextEdit::new("中".repeat(34)); // 102 UTF-8 bytes
+        assert!(edit.build_body().is_err());
+        edit.name = TextEdit::new("ok");
+        edit.prompt = TextEdit::new("a".repeat(8001));
+        assert!(edit.build_body().is_err());
+    }
+
+    #[test]
+    fn opening_routine_form_from_bot_settings_returns_on_cancel_and_save() {
+        let mut s = sample_state();
+        s.panel = Some("bot-settings".into());
+        s.bot_details.bot = Some("bot-a".into());
+
+        open_create(&mut s, Some("bot-a"));
+        assert_eq!(s.panel.as_deref(), Some(PAGE));
+        assert_eq!(
+            s.routines
+                .form
+                .as_ref()
+                .and_then(|f| f.return_to_bot.as_deref()),
+            Some("bot-a")
+        );
+        close_form(&mut s);
+        assert_eq!(s.panel.as_deref(), Some("bot-settings"));
+        assert_eq!(
+            s.bot_details.tab,
+            Some(crate::view::bot_details::Tab::Routines)
+        );
+
+        // Saving via controller hook (close_bot_picker) also returns to bot-settings.
+        let routine = json!({
+            "id": "r-daily",
+            "bot_id": "bot-a",
+            "name": "早报",
+            "schedule": "0 9 * * *",
+            "prompt": "汇总",
+            "quiet": false
+        });
+        open_edit(&mut s, &routine);
+        crate::view::panels::open(&mut s, PAGE, Some(PATH));
+        assert_eq!(s.panel.as_deref(), Some(PAGE));
+        close_bot_picker(&mut s);
+        s.routines.form = None;
+        assert_eq!(s.panel.as_deref(), Some("bot-settings"));
+        assert_eq!(
+            s.bot_details.tab,
+            Some(crate::view::bot_details::Tab::Routines)
+        );
     }
 }

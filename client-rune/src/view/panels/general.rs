@@ -19,9 +19,13 @@ impl State {
     }
 }
 
-fn clear_avatar_editor(s: &mut State) {
+pub(super) fn clear_avatar_editor(s: &mut State) {
     s.edits.remove("general-avatar-open");
     s.edits.remove("general-avatar");
+}
+
+pub(super) fn avatar_editor_open(s: &State) -> bool {
+    is_open(s, "general-avatar-open")
 }
 
 pub fn label_font(k: &Kit) -> rune::TextStyle {
@@ -403,31 +407,37 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
         || machine["os"].as_str().is_some()
         || machine["currency"].as_str().is_some();
     if !machine_loaded {
-        body = body.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    note(
-                        if s.busy {
-                            "正在读取这台电脑的设置…"
-                        } else {
-                            "尚未读取这台电脑的设置"
-                        },
-                        k,
-                    )
-                    .grow(1.0),
+        let loading = s.busy || (s.ready && s.error.is_none());
+        let status_row = row()
+            .w_full()
+            .min_h(32.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .children(loading.then(|| crate::view::parts::spinner(k, 14.0)))
+            .child(
+                note(
+                    if loading {
+                        "正在读取这台电脑的设置…"
+                    } else {
+                        "尚未读取这台电脑的设置"
+                    },
+                    k,
                 )
-                .child(
-                    crate::theme::Button::new(tr("重试"))
-                        .control_size(ControlSize::Mini)
-                        .disabled(!s.ready || s.busy)
-                        .on_press(|s: &mut State| s.dispatch(Action::ReadPanel("/settings".into())))
-                        .build(k)
-                        .key("general-machine-retry"),
-                ),
-        );
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .children((!loading).then(|| {
+                crate::theme::Button::new(tr("重试"))
+                    .control_size(ControlSize::Mini)
+                    .disabled(!s.ready || s.busy)
+                    .on_press(|s: &mut State| s.dispatch(Action::ReadPanel("/settings".into())))
+                    .build(k)
+                    .key("general-machine-retry")
+            }));
+        body = body.child(group(k).key("general-machine-status").child(status_row));
     }
     let developer_card = group(k).key("general-developer-group").child(developer_row);
     let body = body.child(developer_card);
@@ -538,27 +548,33 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
             s.dispatch(Action::SaveSettings(json!({"owner_avatar": saved.clone()})));
         },
     );
-    let sheet = super::dialog_sheet(
-        s,
-        k,
-        "general-avatar-dialog",
-        &tr("更改我的头像"),
-        super::super::emoji_picker::embedded(
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .child(super::super::emoji_picker::embedded(
             s,
             k,
             super::super::emoji_picker::Target::Owner,
             &chosen,
             376.0,
             s.busy,
-        ),
+        ))
+        .children(
+            s.error
+                .as_deref()
+                .map(|error| super::super::notice::danger(k, error).key("general-avatar-error")),
+        );
+    let sheet = super::dialog_sheet(
+        s,
+        k,
+        "general-avatar-dialog",
+        &tr("更改我的头像"),
+        body,
         vec![
-            super::ghost_action(
-                k,
-                "general-avatar-cancel",
-                "取消",
-                s.busy,
-                clear_avatar_editor,
-            ),
+            super::ghost_action(k, "general-avatar-cancel", "取消", s.busy, |s| {
+                clear_avatar_editor(s);
+                s.error = None;
+            }),
             save,
         ],
         None,
@@ -569,7 +585,11 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
         "general-avatar-editor",
         sheet,
         (400.0, true),
-        clear_avatar_editor,
+        |s| {
+            if !s.busy {
+                clear_avatar_editor(s);
+            }
+        },
     ))
 }
 
@@ -973,5 +993,57 @@ mod tests {
                 .is_some_and(|key| key.starts_with("general-currency-"))
                 || !item.focusable
         }));
+    }
+
+    #[test]
+    fn machine_settings_card_shows_loading_until_failed_or_offline() {
+        let mut rt = Runtime::new(
+            State {
+                ready: true,
+                ..State::default()
+            },
+            |s, _| general(s, &crate::theme::for_state(s)),
+            (540.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("general-machine-status").is_some());
+        assert!(rt.find("general-machine-retry").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(tr("正在读取这台电脑的设置…").as_str()))
+        );
+
+        rt.update(|s, _| s.error = Some("failed".into()));
+        rt.frame(0.0);
+        assert!(rt.find("general-machine-retry").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(tr("尚未读取这台电脑的设置").as_str()))
+        );
+    }
+
+    #[test]
+    fn avatar_editor_shows_save_error_inside_modal() {
+        let mut s = State {
+            ready: true,
+            error: Some("save failed".into()),
+            ..State::default()
+        };
+        s.edits
+            .insert("general-avatar-open".into(), TextEdit::new("on"));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::for_state(s);
+                avatar_editor(s, &k).map_or_else(rune::el, |(el, _)| el)
+            },
+            (480.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("general-avatar-error").is_some());
     }
 }

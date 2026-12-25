@@ -552,7 +552,7 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
                 TextInput::new(edit)
                     .label(tr("自定义"))
                     .width(None)
-                    .on_edit(move |s: &mut State| s.edits.get_mut(CUSTOM).unwrap())
+                    .on_edit(move |s: &mut State| s.edits.entry(CUSTOM.into()).or_default())
                     .on_submit(|s: &mut State, _| apply_custom(s))
                     .plain()
                     .build(k),
@@ -994,5 +994,25 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.ui_size, 130.0);
         assert_eq!(rt.state.ui_size_held, None);
+    }
+
+    #[test]
+    fn custom_colour_hex_edit_does_not_panic_if_entry_was_removed() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        tap(&mut rt, "colour-picker");
+        tap(&mut rt, CUSTOM);
+        // Simulate closing or clearing the edit entry right before a late text event arrives.
+        rt.state.edits.remove(CUSTOM);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
     }
 }
