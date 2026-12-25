@@ -1850,6 +1850,31 @@ async fn antigravity_and_opencode_are_retold_as_claude() {
         .collect();
     assert_eq!(agy_final, ["## Sample campaign report\nSpend was $1,234"]);
 
+    // A refused question asked nothing: what the Bot says instead is its reply.
+    let (_, out) = retold("antigravity", &[
+        r#"{"event":"init","conversation_id":"11111111-1111-4111-8111-111111111111"}"#,
+        r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Hello."}}"#,
+        r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"genmubot","ToolName":"ask_user"},"error":{"message":"use words"}}}}"#,
+        r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Open Mailbox first."}}"#,
+        r#"{"event":"result","result":{"conversation_id":"11111111-1111-4111-8111-111111111111","status":"SUCCESS","num_turns":1}}"#,
+    ])
+    .await;
+    assert_eq!(
+        final_reply("antigravity", out.last().unwrap()).unwrap(),
+        "Open Mailbox first."
+    );
+    let (_, out) = retold("opencode", &[
+        r#"{"type":"text","sessionID":"ses_x","part":{"id":"p1","type":"text","text":"Hello."}}"#,
+        r#"{"type":"tool_use","sessionID":"ses_x","part":{"type":"tool","tool":"genmubot__ask_user","callID":"c","state":{"status":"error","input":{},"error":"use words"}}}"#,
+        r#"{"type":"text","sessionID":"ses_x","part":{"id":"p2","type":"text","text":"Open Mailbox first."}}"#,
+        r#"{"type":"step_finish","sessionID":"ses_x","part":{"reason":"stop","tokens":{"input":5,"output":4}}}"#,
+    ])
+    .await;
+    assert_eq!(
+        final_reply("opencode", out.last().unwrap()).unwrap(),
+        "Open Mailbox first."
+    );
+
     let (summary, out) = retold("opencode", &[
         r#"{"type":"step_start","sessionID":"ses_e60b812a4ffeMQTrk8O3S2wL21","part":{"type":"step-start"}}"#,
         r#"{"type":"tool_use","sessionID":"ses_e60b812a4ffeMQTrk8O3S2wL21","part":{"type":"tool","tool":"read","callID":"call_1","state":{"status":"completed","input":{"path":"a"},"output":"hi"}}}"#,

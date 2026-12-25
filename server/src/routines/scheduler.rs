@@ -408,6 +408,8 @@ pub fn spawn_scheduler(a: App) {
             if let Err(e) = approvals::sweep_app(&a) {
                 eprintln!("could not expire old approvals: {e}");
             }
+            // Also covers a connection made while the app was closed or the card was being made.
+            approvals::resume_connected(&a);
         }
     });
 }

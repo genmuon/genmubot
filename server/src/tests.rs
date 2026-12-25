@@ -2951,20 +2951,35 @@ async fn bot_creation_retries_are_idempotent() {
         project: Some(d.path().to_string_lossy().into()),
         idempotency_key: Some("bot-1".into()),
     };
-    let first = new_bot(State(a.clone()), Query(Made { quiet: false }), Json(make()))
-        .await
-        .unwrap();
-    let second = new_bot(State(a.clone()), Query(Made { quiet: false }), Json(make()))
-        .await
-        .unwrap();
+    let first = new_bot(
+        State(a.clone()),
+        Query(Made { quiet: false }),
+        HeaderMap::new(),
+        Json(make()),
+    )
+    .await
+    .unwrap();
+    let second = new_bot(
+        State(a.clone()),
+        Query(Made { quiet: false }),
+        HeaderMap::new(),
+        Json(make()),
+    )
+    .await
+    .unwrap();
     assert_eq!(first["id"], second["id"]);
     let mut changed = make();
     changed.name = "different".into();
     assert_eq!(
-        new_bot(State(a), Query(Made { quiet: false }), Json(changed))
-            .await
-            .unwrap_err()
-            .0,
+        new_bot(
+            State(a),
+            Query(Made { quiet: false }),
+            HeaderMap::new(),
+            Json(changed)
+        )
+        .await
+        .unwrap_err()
+        .0,
         StatusCode::CONFLICT
     );
 }

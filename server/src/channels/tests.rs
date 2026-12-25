@@ -3178,6 +3178,16 @@ async fn secret_and_command_questions_prompt_in_app_and_do_not_hijack_inbound_or
             json!([{"question":"Run sudo installer","options":[],"command":"sudo make install"}]),
         )
         .unwrap();
+        for (question, in_app) in [
+            (
+                json!({"question":"Connect it","options":[],"connector":"notion"}),
+                true,
+            ),
+            (json!({"question":"Which page?","options":[]}), false),
+        ] {
+            let request = json!({"body": {"questions": [question]}});
+            assert_eq!(question_items_app_only(&request), in_app, "{request}");
+        }
 
         let req = json!({
             "connector": "permission",

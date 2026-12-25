@@ -117,7 +117,9 @@ pub use routes::{
     bootstrap, business_router, forget_grants, halt_with_reason, new_bot, retire, retire_now,
     router, stop, unlist_connector, workbench_router, Made, NewBot, RetireQuery, RETIRE,
 };
-pub(crate) use routes::{halt, halt_tasks, mcp_callback, signal_stop, task_bot, STOP_REQUESTED};
+pub(crate) use routes::{
+    connection_changed, halt, halt_tasks, mcp_callback, signal_stop, task_bot, STOP_REQUESTED,
+};
 #[cfg(unix)]
 pub use turn_engine::resume_runs;
 #[cfg(test)]

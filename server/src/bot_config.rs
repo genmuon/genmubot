@@ -1388,8 +1388,12 @@ pub async fn welcome_main(a: &App) -> Result<(), ApiError> {
 pub async fn create(a: App, b: NewBot) -> ApiResult {
     create_inner(a, b, false, false, |_| Ok(())).await
 }
+/// What a new Bot does once it knows its job: gets the service it needs connected without waiting
+/// to be told, so the owner's first request does not fail for want of a login.
+pub(crate) const CONNECT_FIRST: &str = "如果这些事离不开某个外部服务（账号、后台、接口、线上仓库等），同一轮接着办好接入，不要等主人开口：已经连好的，用一次只读请求确认能用；没连好的，调用 ask_user，connector 填服务名，请主人点一下去连接；Genmubot 没有这个连接器时，改用 secret 弹安全输入框，question 里写清这个值在哪里拿。要接好几个就先接最要紧的，接好再问下一个。主人连好或填好后，马上用一次只读请求验证，一句话说结果；主人跳过就一句话说清缺了它哪些事做不了，不再追问。用不到外部服务就别提。";
 /// A new Bot opens its chat by itself: from its name and what it knows of the owner it guesses
-/// what it is for, says hello and asks, as a question card, what it should take on. Asked once
+/// what it is for, says hello and asks, as a question card, what it should take on. Then it asks
+/// for the connection that needs (`CONNECT_FIRST`). Asked once
 /// per Bot; a retried create finds the message already there. A team Bot asks the admin who made
 /// it (`author`), so their answer typed in the chat closes the question too. The freshly made
 /// Bot may carry the initial `thread` selected by the creator.
@@ -1399,6 +1403,16 @@ pub fn greet(
     author: Option<&(String, String)>,
     purpose: &str,
 ) -> Result<(), ApiError> {
+    greet_from(a, bot, author, None, purpose)
+}
+/// `guest`: whether someone other than the workbench's owner made it (`workbench_guest`).
+pub fn greet_from(
+    a: &App,
+    bot: &Value,
+    author: Option<&(String, String)>,
+    guest: Option<bool>,
+    purpose: &str,
+) -> Result<(), ApiError> {
     let (Some(id), Some(name)) = (bot["id"].as_str(), bot["name"].as_str()) else {
         return Ok(());
     };
@@ -1406,11 +1420,11 @@ pub fn greet(
     let purpose: String = purpose.trim().chars().take(4000).collect();
     let prompt = if !purpose.is_empty() {
         format!(
-            "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。主人建你时写了要你帮忙做的事：\n\n{purpose}\n\n把这些职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你）。然后用你自己的口吻打个招呼，一两句说你会负责什么。不要调用 ask_user，也不要动手做别的事。"
+            "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。主人建你时写了要你帮忙做的事：\n\n{purpose}\n\n把这些职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你）。然后用你自己的口吻打个招呼，一两句说你会负责什么，不要问主人还想让你做什么。{CONNECT_FIRST}除此之外不要动手做别的事。"
         )
     } else {
         format!(
-        "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。结合名字和你知道的主人情况（共享记忆），想想主人建你大概要做什么。然后只调用一次 ask_user，只问一个问题：question 用你自己的口吻先打个招呼，用一两句说你理解的用途，再问主人具体想让你负责哪些事；options 给 3 到 4 个具体的负责内容，每个几个字，multiple 设为 true。不要另写文字，也不要动手做别的事。主人回答后，把定下来的职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你），再简短确认一句。"
+        "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。结合名字和你知道的主人情况（共享记忆），想想主人建你大概要做什么。然后只调用一次 ask_user，只问一个问题：question 用你自己的口吻先打个招呼，用一两句说你理解的用途，再问主人具体想让你负责哪些事；options 给 3 到 4 个具体的负责内容，每个几个字，multiple 设为 true。不要另写文字，也不要动手做别的事。主人回答后，把定下来的职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你），再简短确认一句。{CONNECT_FIRST}"
     )
     };
     let mut c = a.db.lock().unwrap();
@@ -1420,6 +1434,7 @@ pub fn greet(
         id,
         &prompt,
         author,
+        guest,
         bot["thread"].as_str().unwrap_or_default(),
     )?;
     drop(c);

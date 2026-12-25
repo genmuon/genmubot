@@ -156,12 +156,14 @@ pub struct Made {
 pub async fn new_bot(
     State(a): State<App>,
     Query(made): Query<Made>,
+    headers: HeaderMap,
     Json(b): Json<NewBot>,
 ) -> ApiResult {
     let purpose = b.purpose.clone();
     let bot = bot_config::create(a.clone(), b).await?;
     if !made.quiet {
-        bot_config::greet(&a, &bot, None, &purpose)?;
+        let guest = a.hooks.policy().workbench_guest(&a, &headers);
+        bot_config::greet_from(&a, &bot, None, guest, &purpose)?;
         if a.hooks.telemetry().enabled(&a) {
             let count = hooks::count_active_bots(&a.read_db());
             a.hooks.telemetry().track(
@@ -358,8 +360,13 @@ pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
             bot_workbench::drain(a, &bot);
         }
     }
-    a.sync.bump_boot();
+    connection_changed(a);
     Ok(())
+}
+/// Every client reads the connectors again, and a Bot that waits for one that now works goes on.
+pub fn connection_changed(a: &App) {
+    a.sync.bump_boot();
+    approvals::resume_connected(a);
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
 async fn save_connector(
@@ -373,7 +380,7 @@ async fn save_connector(
         return a.connectors.status(&a, &id).map(Json).map_err(bad);
     }
     let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
-    a.sync.bump_boot();
+    connection_changed(&a);
     if result.is_ok() {
         let category = if id == "github" {
             "github"
@@ -398,7 +405,7 @@ fn track_connected(a: &App, category: &str, provider: &str) {
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
     // A failure is kept with the connector too.
-    a.sync.bump_boot();
+    connection_changed(&a);
     result
 }
 async fn install_connector_cli(State(a): State<App>, Path(id): Path<String>) -> ApiResult {

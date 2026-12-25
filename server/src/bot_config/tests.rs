@@ -117,7 +117,9 @@ async fn a_new_bot_asks_once_what_it_is_for() {
         (1, "quiet", "u1")
     );
     assert!(
-        prompt.contains("「记账」") && prompt.contains("ask_user"),
+        prompt.contains("「记账」")
+            && prompt.contains("ask_user")
+            && prompt.contains(CONNECT_FIRST),
         "{prompt}"
     );
 }
@@ -131,18 +133,22 @@ async fn a_bot_told_what_it_is_for_writes_that_down_instead_of_asking() {
     let purpose = new.purpose.clone();
     let Json(bot) = create(a.clone(), new).await.unwrap();
     a.shutting_down.store(true, Ordering::SeqCst);
-    greet(&a, &bot, None, &purpose).unwrap();
-    let prompt: String = a.db.lock().unwrap()
+    greet_from(&a, &bot, None, Some(false), &purpose).unwrap();
+    let (prompt, payload): (String, String) = a.db.lock().unwrap()
         .query_row(
-            "SELECT t.prompt FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.bot_id=?1 AND m.request_id='greet'",
+            "SELECT t.prompt,m.payload FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.bot_id=?1 AND m.request_id='greet'",
             [bot["id"].as_str().unwrap()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     assert!(
-        prompt.contains("每月对账") && prompt.contains("不要调用 ask_user"),
+        prompt.contains("每月对账")
+            && prompt.contains("不要问主人还想让你做什么")
+            && prompt.contains(CONNECT_FIRST),
         "{prompt}"
     );
+    // The first turn may ask for a key only when it is known whose request made the Bot.
+    assert_eq!(payload, r#"{"workbench_guest":false}"#);
 }
 #[tokio::test]
 async fn backup_engines_keep_their_order_and_clear() {

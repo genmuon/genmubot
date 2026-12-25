@@ -1494,7 +1494,7 @@ mod status_and_tool_isolation_tests {
         assert!(props.contains_key("question"));
         assert!(props.contains_key("options"));
         assert!(props.contains_key("multiple"));
-        for forbidden in ["secret", "secret_fields", "command", "cwd"] {
+        for forbidden in ["secret", "secret_fields", "command", "cwd", "connector"] {
             assert!(
                 !props.contains_key(forbidden),
                 "cat ask_user schema must omit {forbidden}"
