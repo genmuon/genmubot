@@ -3699,15 +3699,18 @@ impl State {
         self.mail.cancel_assistant();
         self.panel = Some("usage".into());
         // The last report shows at once, its range with it, while a fresh one is read.
-        self.usage = UsageState {
-            edge: self.usage.edge,
-            wide: self.usage.wide,
-            days: self.usage.days,
-            unit: self.usage.unit,
-            report: std::mem::take(&mut self.usage.report),
-            storage_pending: self.usage.storage_pending,
-            ..UsageState::default()
-        };
+        self.usage.report_stale = false;
+        self.usage.error = None;
+        self.usage.pending = false;
+        self.usage.next_scan = None;
+        self.usage.next_today = None;
+        self.usage.today_stopped = false;
+        self.usage.today_open = false;
+        self.usage.peek = false;
+        self.usage.storage_error = None;
+        if !self.usage.budget_editing && !self.usage.budget_busy {
+            self.usage.budget_error = None;
+        }
         self.read_usage_panel();
     }
 
@@ -3756,6 +3759,7 @@ impl State {
         self.usage.report_stale = false;
         self.usage.next_scan = None;
         if !self.fixture && self.backend_session.is_none() {
+            self.usage.pending = false;
             return;
         }
         self.usage.error = None;

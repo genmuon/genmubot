@@ -440,6 +440,14 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
     s.bot_details.repos_open = false;
     reset_access_view(s);
     s.bot_details.open_tool_grant = None;
+    if tab == Tab::Memory {
+        s.edits.remove(super::market::sheet::BOT_SKILL_SEARCH);
+    }
+    read_tab(s, tab);
+}
+
+/// Reads what a page shows and leaves what is being typed on it, as when the connection returns.
+pub(crate) fn read_tab(s: &mut State, tab: Tab) {
     let Some(bot) = s.bot_details.bot.clone() else {
         return;
     };
@@ -491,7 +499,6 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
         Tab::Memory => {
             let path = super::market::sheet::bot_skills_path(&bot);
             s.bot_details.errors.remove(&path);
-            s.edits.remove(super::market::sheet::BOT_SKILL_SEARCH);
             s.dispatch(Action::ReadPanel(path));
         }
         Tab::Profile => {}
