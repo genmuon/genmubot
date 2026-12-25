@@ -112,7 +112,21 @@ const CLEAR_FROST: f32 = 0.3;
 /// The deepest a clear lens bends, in pt: the composer's own (about 80pt tall).
 const MAX_DEPTH: f32 = 24.0;
 
-/// The lens for one slot of `size` pt. `tint` is the glass-tint setting (0..1); `clear` glass
+/// The opacity a new profile starts with, as a share: where the glass is the usual frosted sheet.
+const USUAL: f32 = 0.3;
+
+/// The glass opacity setting (0..1) as `from` at clear, `usual` at the default and `to` at
+/// opaque. Glass that is seen through shows what is behind it in focus, so below the default
+/// the frost thins with the milk; above it the milk closes over the lens.
+fn opacity(tint: f32, from: f32, usual: f32, to: f32) -> f32 {
+    if tint < USUAL {
+        from + (usual - from) * (tint / USUAL).max(0.0)
+    } else {
+        usual + (to - usual) * ((tint - USUAL) / (1.0 - USUAL)).min(1.0)
+    }
+}
+
+/// The lens for one slot of `size` pt. `tint` is the glass opacity setting (0..1); `clear` glass
 /// (`theme::clear`) blurs and dims less.
 fn lens(tint: f32, dark: bool, clear: bool, size: [f32; 2]) -> LensParams {
     // The bevel reaches the middle, so the whole face is curved, not a flat sheet with a bent
@@ -127,14 +141,16 @@ fn lens(tint: f32, dark: bool, clear: bool, size: [f32; 2]) -> LensParams {
         magnification: 1.12,
         // Frosted: it blurs what is behind and splits no colour, so text on it reads.
         dispersion: 0.0,
-        frost: if clear { CLEAR_FROST } else { 0.7 },
+        // A trace stays at clear, so words passing under a key do not read as its own.
+        frost: if clear { CLEAR_FROST } else { 0.7 } * opacity(tint, 0.12, 1.0, 1.0),
         shadow: 0.0,
         rim: rim(dark),
         // Light from the upper left, so only that corner and its opposite catch it.
         light_angle: -2.36,
         // Dark glass dims what it shows, as iOS's clear glass does, so white text needs no milk.
         tint_amount: if dark {
-            (0.55 + 0.55 * tint).min(1.0) * if clear { CLEAR } else { 1.0 }
+            // Clear dark glass still dims: white text over a bright picture has nothing else.
+            opacity(tint, 0.42, 0.715, 1.0) * if clear { CLEAR } else { 1.0 }
         } else {
             0.0
         },
@@ -170,7 +186,11 @@ fn drop(dark: bool, size: [f32; 2], column: bool) -> LensParams {
 /// The paper-white body above a lens. Dark glass dims the backdrop in the lens itself, and a
 /// thin veil then lifts it off the page.
 fn milk(tint: f32, dark: bool) -> f32 {
-    if dark { 0.12 } else { 0.2 + 0.6 * tint }
+    if dark {
+        opacity(tint, 0.03, 0.12, 0.8)
+    } else {
+        opacity(tint, 0.05, 0.38, 0.92)
+    }
 }
 
 /// What the frame paints over each glass slot, under its content.
@@ -290,10 +310,12 @@ impl Paint {
         if let Some([a, b]) = self.colors.filter(|_| !menu && !crate::theme::clear(id)) {
             // Light caught in two corners, the middle left clear: spread over the whole sheet a
             // colour hides the glass and reads as painted card.
+            // Clear glass has little to catch it on.
+            let caught = opacity(self.tint, 0.35, 1.0, 1.0);
             let (near, far) = if self.dark {
-                (0.22, 0.16)
+                (0.22 * caught, 0.16 * caught)
             } else {
-                (0.30, 0.24)
+                (0.30 * caught, 0.24 * caught)
             };
             let reach = [w * 1.2, h * 0.7];
             out.push(gradient(

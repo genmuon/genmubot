@@ -143,12 +143,39 @@ fn ids_are_stable_weighted_and_do_not_collide() {
 }
 
 #[test]
+fn the_opacity_setting_changes_what_shows_through_and_not_only_how_light_the_glass_is() {
+    for dark in [false, true] {
+        let at = |tint: f32| {
+            let lens = lens(tint, dark, false, [200.0, 200.0]);
+            (lens.frost, milk(tint, dark), lens.tint_amount)
+        };
+        let (clear, usual, opaque) = (at(0.0), at(USUAL), at(1.0));
+        // The default is the frosted sheet it has always been.
+        let was = if dark {
+            (0.7, 0.12, 0.715)
+        } else {
+            (0.7, 0.38, 0.0)
+        };
+        for (now, was) in [(usual.0, was.0), (usual.1, was.1), (usual.2, was.2)] {
+            assert!((now - was).abs() < 1e-5, "dark {dark}: {now} was {was}");
+        }
+        // Clear: what is behind comes into focus under almost no milk.
+        assert!(
+            clear.0 < usual.0 * 0.2 && clear.1 < usual.1 * 0.3,
+            "dark {dark}"
+        );
+        // Opaque: the sheet closes over it.
+        assert!(opaque.1 >= 0.8 && opaque.0 >= usual.0, "dark {dark}");
+    }
+}
+
+#[test]
 fn the_tint_setting_dims_dark_glass_and_milks_light_glass() {
     let size = [300.0, 200.0];
     assert!(lens(1.0, true, false, size).tint_amount > lens(0.0, true, false, size).tint_amount);
     assert!(
-        milk(1.0, true) < milk(0.0, false),
-        "dark glass has only a veil"
+        milk(USUAL, true) < milk(USUAL, false),
+        "dark glass has only a veil until it is made opaque"
     );
     assert!(milk(1.0, false) > milk(0.0, false));
     assert_eq!(
