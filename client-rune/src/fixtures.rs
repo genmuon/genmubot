@@ -2195,7 +2195,6 @@ pub fn pull_card_menu(s: &mut State) {
     s.context_menu = Some(view::context_menu::Target::Card {
         selected: Some(loc(s, "卡片窗", "Card window", "カードウィンドウ").into()),
         link: view::connector_widget::pull::link(s).zip(Some("在 GitHub 打开")),
-        news: false,
     });
 }
 

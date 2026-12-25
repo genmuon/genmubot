@@ -78,7 +78,7 @@ pub(in crate::view) fn close_thread_panel(s: &State, k: &Kit) -> El {
         body = body.child(super::notice::danger(k, error));
     }
     super::confirm_dialog::Confirm::body(
-        (&tr(CLOSE_THREAD_TITLE), body, &tr("关掉这个对话")),
+        (&tr(CLOSE_THREAD_TITLE), body, &tr("关闭对话")),
         ("thread-close-cancel", "thread-close-confirm"),
         (false, s.busy, !available),
     )
@@ -311,7 +311,7 @@ fn close_thread_item(
     disabled: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> menu::Menu {
-    list.item(key, tr("关掉这个对话"), on_press)
+    list.item(key, tr("关闭对话"), on_press)
         .icon(&icons::X)
         .disabled(disabled)
 }
@@ -377,11 +377,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                 actions = actions
                     .item(
                         format!("thread-pin-{tid}"),
-                        tr(if pinned {
-                            "取消置顶"
-                        } else {
-                            "置顶对话"
-                        }),
+                        tr(if pinned { "取消置顶" } else { "置顶" }),
                         move |s| {
                             s.thread_tools = None;
                             s.dispatch(Action::UpdateThreadMeta {
@@ -394,17 +390,13 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                     )
                     .icon(&icons::PIN)
                     .disabled(disabled)
-                    .item(
-                        format!("thread-rename-{tid}"),
-                        tr("重命名对话"),
-                        move |s| {
-                            if let Some(tools) = &mut s.thread_tools {
-                                let mut edit = rune::TextEdit::new(&raw_title);
-                                edit.focused = true;
-                                tools.rename = Some(edit);
-                            }
-                        },
-                    )
+                    .item(format!("thread-rename-{tid}"), tr("重命名"), move |s| {
+                        if let Some(tools) = &mut s.thread_tools {
+                            let mut edit = rune::TextEdit::new(&raw_title);
+                            edit.focused = true;
+                            tools.rename = Some(edit);
+                        }
+                    })
                     .icon(&super::panels::icons::PENCIL)
                     .disabled(disabled);
             }
@@ -760,7 +752,7 @@ pub(in crate::view) fn more_menu(
         list = panel_action(
             list,
             "chat-export-copy",
-            tr("复制整段对话 (Markdown)"),
+            tr("复制整段对话"),
             &icons::COPY,
             move |s| {
                 if s.ready && !s.messages.is_empty() {
@@ -775,7 +767,7 @@ pub(in crate::view) fn more_menu(
             list = panel_action(
                 list,
                 "chat-export-space",
-                tr("导出对话到资料空间"),
+                tr("存到资料空间"),
                 &icons::DOWNLOAD,
                 move |s| {
                     if s.ready && !s.busy && !s.messages.is_empty() {

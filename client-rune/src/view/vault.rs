@@ -2939,7 +2939,7 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
             .icon(kind.glyph())
             .disabled(disabled)
         });
-        return Some((menu, "新项目"));
+        return Some((menu, "添加"));
     }
     let selected = selected_bot(s, answer)?["id"].as_str()?;
     let menu = bot_entries(answer).fold(menu, |menu, (id, bot)| {
@@ -3050,13 +3050,7 @@ fn category_label(category: Option<Kind>, items: &[Item<'_>]) -> String {
         .iter()
         .filter(|item| category.is_none_or(|kind| item.kind == kind))
         .count();
-    let label = category.map_or("全部", |kind| {
-        if kind == Kind::Card {
-            "支付"
-        } else {
-            kind.label()
-        }
-    });
+    let label = category.map_or("全部", Kind::label);
     format!("{} {count}", tr(label))
 }
 
@@ -3097,7 +3091,7 @@ fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>)
         panels::primary_key(
             k,
             ADD_TRIGGER,
-            "新项目",
+            "添加",
             &icons::PLUS,
             !scope.may_manage(s),
             |s| {

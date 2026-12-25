@@ -147,18 +147,6 @@ fn a_group_created_before_session_change_is_not_moved_using_a_new_session() {
     assert!(s.actions.is_empty());
     assert!(s.error.is_some());
 }
-#[test]
-fn copy_id_uses_an_in_memory_clipboard_and_copies_context_target_only() {
-    let mut rt = Runtime::new(state(), view, (300.0, 650.0), Env::new(false, 1.0));
-    let clipboard = rune::clipboard::memory();
-    rt.use_clipboard(&clipboard);
-    tap(&mut rt, "bot-menu-copy-id");
-    assert_eq!(
-        clipboard.text().as_deref().map(String::as_str),
-        Some("target")
-    );
-    assert!(rt.state.actions.is_empty());
-}
 
 #[test]
 fn group_delete_requires_two_steps_resets_on_close_and_room_delete_hides_delete_files() {

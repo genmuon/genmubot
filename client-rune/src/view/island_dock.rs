@@ -1553,14 +1553,27 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let mut window = super::menu::Menu::new(256.);
     if desktop {
         if has_status(s, id) {
-            window = window.item_tx("widget-island", tr("灵动岛"), windows::show_island);
+            let is_island = s
+                .island_dock
+                .windows
+                .get(id)
+                .is_some_and(windows::WidgetWindow::is_island);
+            window = window.item_tx(
+                "widget-island",
+                tr(if is_island {
+                    "展开窗口"
+                } else {
+                    "缩为灵动岛"
+                }),
+                windows::show_island,
+            );
         }
         window = window.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
     } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let (target, session) = (id.clone(), s.backend_session);
         window = window.item_tx(
             "island-popout",
-            tr("在新窗口中打开"),
+            tr("新窗口打开"),
             move |s: &mut State, tx| {
                 if s.backend_session != session {
                     return;
@@ -1673,7 +1686,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             .disabled(!s.ready);
     }
     if page {
-        list = act(list, "island-ask", "让 AI 改", open_ask);
+        list = act(list, "island-ask", "让 Bot 修改", open_ask);
     }
     let settings = act(
         act(
@@ -3806,7 +3819,7 @@ fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
         )
         .help_when_descendant_truncated("name", name, None);
     let action = tr(if saved {
-        "移除书签"
+        "从边栏移除"
     } else {
         "取消固定"
     });
@@ -3867,7 +3880,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                 Menu::Actions => return None,
                 Menu::Rename => (tr("重命名挂件"), 360.0, 180.0),
                 Menu::Icon => (tr("更换图标"), 344.0, 480.0),
-                Menu::Ask => (tr("让 AI 改"), 360.0, 220.0),
+                Menu::Ask => (tr("让 Bot 修改"), 360.0, 220.0),
                 Menu::Clear | Menu::Delete => unreachable!(),
             };
             let header_dismiss = matches!(menu, Menu::Icon | Menu::Ask);
@@ -6051,7 +6064,7 @@ mod tests {
 
     #[test]
     fn the_chat_says_what_a_dropped_widget_becomes_or_shows_no_target() {
-        let (quote, edit) = (tr("引用到对话"), tr("让 AI 改"));
+        let (quote, edit) = (tr("引用到对话"), tr("让 Bot 修改"));
         let author = "W".repeat(30);
         for (id, covered, archived, words) in [
             ("one", false, false, Some(format!("{edit}\u{2003}{author}"))),

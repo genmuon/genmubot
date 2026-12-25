@@ -4528,7 +4528,7 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
     assert!(state.threads.iter().any(|t| t["id"] == "t-forked-1"));
     assert_eq!(
         state.notice.as_deref(),
-        Some(crate::theme::tr("已从此处分叉出新对话").as_str())
+        Some(crate::theme::tr("已从这里新开对话").as_str())
     );
 }
 

@@ -1133,8 +1133,8 @@ fn more_menu_exposes_markdown_export_actions() {
     rt.frame(0.0);
 
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(texts.iter().any(|t| t == &tr("复制整段对话 (Markdown)")));
-    assert!(texts.iter().any(|t| t == &tr("导出对话到资料空间")));
+    assert!(texts.iter().any(|t| t == &tr("复制整段对话")));
+    assert!(texts.iter().any(|t| t == &tr("存到资料空间")));
 
     let (cx, cy) = rt.find("chat-export-copy").expect("copy export item");
     rt.pointer_down(cx, cy);

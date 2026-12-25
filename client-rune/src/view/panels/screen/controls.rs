@@ -714,7 +714,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
         let mut menu = Menu::new(240.0)
             .item_tx(
                 "screen-clip-send",
-                tr("发送剪贴板"),
+                tr("发到远程电脑"),
                 |s: &mut State, tx| {
                     toggle_select(s, CLIPBOARD_MENU);
                     if !can_input(s) || s.screen.clipboard_in_flight {
@@ -736,7 +736,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
         menu = menu
             .item(
                 "screen-clip-pull",
-                tr("拉取剪贴板"),
+                tr("复制到本机"),
                 |s: &mut State| {
                     toggle_select(s, CLIPBOARD_MENU);
                     super::request_clipboard_read(s, false);
@@ -747,7 +747,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
             .sep()
             .item_tx(
                 "screen-clip-auto",
-                tr("自动同步剪贴板"),
+                tr("自动同步"),
                 |s: &mut State, tx| {
                     toggle_select(s, CLIPBOARD_MENU);
                     if can_input(s) {
@@ -814,6 +814,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
                 toggle_select(s, ACTIONS_MENU);
                 send(s, serde_json::json!({"kind":"key","key":copy_key}));
             })
+            .detail(if remote_mac { "Cmd+C" } else { "Ctrl+C" })
             .disabled(!held),
         );
         menu = with_help(
@@ -821,6 +822,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
                 toggle_select(s, ACTIONS_MENU);
                 send(s, serde_json::json!({"kind":"key","key":paste_key}));
             })
+            .detail(if remote_mac { "Cmd+V" } else { "Ctrl+V" })
             .disabled(!held),
         );
         menu = with_help(
