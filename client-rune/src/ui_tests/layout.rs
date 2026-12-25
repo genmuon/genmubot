@@ -591,6 +591,74 @@ fn a_widget_card_is_named_on_top_and_its_figures_and_rows_line_up() {
 }
 
 #[test]
+fn a_widget_keeps_its_columns_edges_and_control_heights() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => [card({ title: "日程" },
+  rows(row({ title: "周会", value: "10:00" }), row({ title: "对账", value: "13:30" }, badge("下一个", "iris")))),
+  card({ title: "待办" }, check({ label: "续费域名", value: false, change: () => {} }),
+    columns(input({ value: "", placeholder: "加一件事", change: () => {} }), button("添加", () => {}))),
+  card({ title: "占比" }, columns(spacer(), draw({ width: 100, height: 100, shapes: [{ label: [50, 50, "60%"], size: 16 }] }), spacer())),
+  card({ title: "明天" }, empty("没有安排"))] })"#,
+    );
+    let all = rt.elements();
+    let end = |words: &str| {
+        let at = el_text_rect(&all, words);
+        at[0] + at[2]
+    };
+    // One row with a badge does not push its time out of the column.
+    assert!((end("10:00") - end("13:30")).abs() < 1.0);
+    // It does where that would cut another row's title.
+    let long = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ title: "日程" }, rows(
+  row({ title: "和发行方一起核对上个季度的账", value: "10:00" }), row({ title: "对账", value: "13:30" }, badge("下一个", "iris")))) })"#,
+    );
+    let full = el_text_rect(&long.elements(), "10:00");
+    assert!(full[0] > el_text_rect(&long.elements(), "13:30")[0] + 20.0);
+    // Nor does it squeeze a title between its place and what is said about it, and whatever a
+    // list holds starts where the card's name does.
+    let said = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => [card({ title: "账" }, rows(
+  row({ title: "核对上季度的渠道账单", meta: "2h", value: "3" }), row({ title: "对账", value: "4" }, badge("新")))),
+  card({ title: "空" }, rows(empty("没有任务"))),
+  card({ title: "混" }, rows(row({ title: "甲" }), text("乙")))] })"#,
+    );
+    let said = said.elements();
+    let title = "核对上季度的渠道账单";
+    let whole = rune::text::measure(
+        title,
+        &[],
+        crate::theme::font(&crate::theme::kit(false), 13.0, 500.0),
+        None,
+    )
+    .0;
+    assert!(el_text_rect(&said, title)[2] + 0.5 >= whole);
+    let left = |words: &str| el_text_rect(&said, words)[0];
+    assert_eq!(left("没有任务"), left("空"));
+    assert_eq!((left("甲"), left("乙")), (left("混"), left("混")));
+    // A field and the button beside it are one height.
+    let height = |key: &str| el_key_rect(&all, key)[3];
+    assert_eq!(height("widget-input-r.1.1.0"), 32.0);
+    // An empty part starts where the words above it do.
+    assert_eq!(
+        el_text_rect(&all, "没有安排")[0],
+        el_text_rect(&all, "明天")[0]
+    );
+    // A drawing's words sit where its shapes do.
+    let (chart, label) = (
+        el_key_rect(&all, "widget-draw-r.2.0.1"),
+        el_text_rect(&all, "60%"),
+    );
+    let middle = |at: [f32; 4]| at[0] + at[2] * 0.5;
+    assert!(
+        (middle(chart) - middle(label)).abs() < 2.0,
+        "{chart:?} {label:?}"
+    );
+}
+
+#[test]
 fn awkward_words_in_a_widget_stay_inside_their_card_and_off_their_neighbours() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),

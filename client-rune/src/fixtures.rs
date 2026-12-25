@@ -3156,6 +3156,7 @@ widget({{ view: () => card({{ title: g.status().text }}, g.view({{ {you}move: ()
         );
         view::widget::fixture_load(s, id, &code, json!({}));
     }
+    view::widget::fixture_docked(s);
 }
 
 /// Widgets as a Bot writes them for everyday asks, two panes at a time.
@@ -3206,8 +3207,7 @@ widget({ view: () => [
 const habits = [["Wake early", 5, 7], ["Read 30 min", 3, 7], ["Run", 3, 3]];
 widget({ view: () => [
   card({ source: "Habits · This week", icon: "repeat", title: "10 completed" }, bars([2, 1, 2, 0, 3, 1, 1], ["M", "T", "W", "T", "F", "S", "S"])),
-  card({ source: "Progress" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal}` }, check({ label: name, value: done >= goal, change: () => {} })))),
-    ...habits.map(([name, done, goal]) => progress({ value: done, max: goal, label: name, tone: done >= goal ? "success" : undefined }))),
+  card({ source: "Progress" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal}` }, check({ label: name, value: done >= goal, change: () => {} }))))),
 ] });"##,
             ),
             (
@@ -3236,7 +3236,7 @@ widget({ view: () => [
                 r##"
 const m = [["T1", "GEN", "3 : 1", "Final"], ["BLG", "HLE", "2 : 3", "Final"], ["T1", "HLE", "20:00", "Tonight"]];
 widget({ view: () => [
-  card({ source: "Worlds · Semifinal", icon: "trophy", title: "T1 3 : 1 GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 wins · 2h 41m", { tone: "muted", align: "center" })),
+  card({ source: "Worlds · Semifinal", icon: "trophy", title: "T1 vs GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 wins · 2h 41m", { tone: "muted", align: "center" })),
   card({ source: "Schedule" }, rows(...m.map(([a, b, s2, st]) => row({ title: `${a} vs ${b}`, meta: st, value: s2 })))),
 ] });"##,
             ),
@@ -3247,12 +3247,12 @@ widget({ view: () => [
 let amount = "", kind = "Dining";
 widget({ view: (ctx) => [
   card({ source: "This month", icon: "credit-card", hero: money(84210), title: "Down 12% vs last month" }, bars([12, 8, 15, 6, 9, 21, 13], ["Wk 1", "Now"]),
-    columns(spacer(), draw({ width: 100, height: 100, shapes: [
+    progress({ value: 84210, max: 120000, label: "Monthly budget", tone: "warning" })),
+  card({ source: "Where it went" }, columns(spacer(), draw({ width: 100, height: 100, shapes: [
       { arc: [50, 50, 38, 0, 360], stroke: ctx.dark ? "#3a3a46" : "#e6e4f2", width: 12 },
       { arc: [50, 50, 38, 0, 217], stroke: "accent", width: 12 }, { arc: [50, 50, 38, 217, 303], stroke: "success", width: 12 }, { arc: [50, 50, 38, 303, 360], stroke: "warning", width: 12 },
       { label: [50, 50, "60%"], size: 16, fill: "text" }] }), spacer()),
-    pairs([["Dining", money(32100), "accent"], ["Subscriptions", money(12800), "success"], ["Transit", money(8400), "warning"]]),
-    progress({ value: 84210, max: 120000, label: "Monthly budget", tone: "warning" })),
+    pairs([["Dining", money(32100), "accent"], ["Subscriptions", money(12800), "success"], ["Transit", money(8400), "warning"]])),
   card({ source: "Log expense" }, columns(input({ value: amount, placeholder: "Amount", kind: "number", change: (v) => { amount = v; } }), select({ value: kind, options: ["Dining", "Transit", "Subscriptions"], change: (v) => { kind = v; } })), button("Save", () => {}, { variant: "primary" })),
 ] });"##,
             ),
@@ -3340,8 +3340,7 @@ widget({ view: () => [
 const habits = [["早起き", 5, 7], ["読書 30 分", 3, 7], ["ランニング", 3, 3]];
 widget({ view: () => [
   card({ source: "習慣 · 今週", icon: "repeat", title: "10 回達成" }, bars([2, 1, 2, 0, 3, 1, 1], ["月", "火", "水", "木", "金", "土", "日"])),
-  card({ source: "進捗" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal} 回` }, check({ label: name, value: done >= goal, change: () => {} })))),
-    ...habits.map(([name, done, goal]) => progress({ value: done, max: goal, label: name, tone: done >= goal ? "success" : undefined }))),
+  card({ source: "進捗" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal} 回` }, check({ label: name, value: done >= goal, change: () => {} }))))),
 ] });"##,
             ),
             (
@@ -3370,7 +3369,7 @@ widget({ view: () => [
                 r##"
 const m = [["T1", "GEN", "3 : 1", "終了"], ["BLG", "HLE", "2 : 3", "終了"], ["T1", "HLE", "20:00", "今夜"]];
 widget({ view: () => [
-  card({ source: "Worlds · 準決勝", icon: "trophy", title: "T1 3 : 1 GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 勝利 · 2 時間 41 分", { tone: "muted", align: "center" })),
+  card({ source: "Worlds · 準決勝", icon: "trophy", title: "T1 vs GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 勝利 · 2 時間 41 分", { tone: "muted", align: "center" })),
   card({ source: "日程" }, rows(...m.map(([a, b, s2, st]) => row({ title: `${a} vs ${b}`, meta: st, value: s2 })))),
 ] });"##,
             ),
@@ -3381,12 +3380,12 @@ widget({ view: () => [
 let amount = "", kind = "食費";
 widget({ view: (ctx) => [
   card({ source: "今月の支出", icon: "credit-card", hero: money(84210), title: "先月より 12% 減少" }, bars([12, 8, 15, 6, 9, 21, 13], ["1 週", "今週"]),
-    columns(spacer(), draw({ width: 100, height: 100, shapes: [
+    progress({ value: 84210, max: 120000, label: "今月の予算", tone: "warning" })),
+  card({ source: "内訳" }, columns(spacer(), draw({ width: 100, height: 100, shapes: [
       { arc: [50, 50, 38, 0, 360], stroke: ctx.dark ? "#3a3a46" : "#e6e4f2", width: 12 },
       { arc: [50, 50, 38, 0, 217], stroke: "accent", width: 12 }, { arc: [50, 50, 38, 217, 303], stroke: "success", width: 12 }, { arc: [50, 50, 38, 303, 360], stroke: "warning", width: 12 },
       { label: [50, 50, "60%"], size: 16, fill: "text" }] }), spacer()),
-    pairs([["食費", money(32100), "accent"], ["サブスク", money(12800), "success"], ["交通費", money(8400), "warning"]]),
-    progress({ value: 84210, max: 120000, label: "今月の予算", tone: "warning" })),
+    pairs([["食費", money(32100), "accent"], ["サブスク", money(12800), "success"], ["交通費", money(8400), "warning"]])),
   card({ source: "支出を記録" }, columns(input({ value: amount, placeholder: "金額", kind: "number", change: (v) => { amount = v; } }), select({ value: kind, options: ["食費", "交通費", "サブスク"], change: (v) => { kind = v; } })), button("保存", () => {}, { variant: "primary" })),
 ] });"##,
             ),
@@ -3474,8 +3473,7 @@ widget({ view: () => [
 const habits = [["早起", 5, 7], ["读书 30 分钟", 3, 7], ["跑步", 3, 3]];
 widget({ view: () => [
   card({ source: "习惯 · 本周", icon: "repeat", title: "已完成 10 次" }, bars([2, 1, 2, 0, 3, 1, 1], ["一", "二", "三", "四", "五", "六", "日"])),
-  card({ source: "各项进度" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal} 次` }, check({ label: name, value: done >= goal, change: () => {} })))),
-    ...habits.map(([name, done, goal]) => progress({ value: done, max: goal, label: name, tone: done >= goal ? "success" : undefined }))),
+  card({ source: "各项进度" }, rows(...habits.map(([name, done, goal]) => row({ title: name, meta: `${done} / ${goal} 次` }, check({ label: name, value: done >= goal, change: () => {} }))))),
 ] });"##,
             ),
             (
@@ -3504,7 +3502,7 @@ widget({ view: () => [
                 r##"
 const m = [["T1", "GEN", "3 : 1", "已结束"], ["BLG", "HLE", "2 : 3", "已结束"], ["T1", "HLE", "20:00", "今晚"]];
 widget({ view: () => [
-  card({ source: "S 赛 · 半决赛", icon: "trophy", title: "T1 3 : 1 GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 胜 · 用时 2 小时 41 分", { tone: "muted", align: "center" })),
+  card({ source: "S 赛 · 半决赛", icon: "trophy", title: "T1 vs GEN" }, text("3 : 1", { size: "hero", align: "center" }), text("T1 胜 · 用时 2 小时 41 分", { tone: "muted", align: "center" })),
   card({ source: "赛程" }, rows(...m.map(([a, b, s2, st]) => row({ title: `${a} vs ${b}`, meta: st, value: s2 })))),
 ] });"##,
             ),
@@ -3515,12 +3513,12 @@ widget({ view: () => [
 let amount = "", kind = "餐饮";
 widget({ view: (ctx) => [
   card({ source: "本月支出", icon: "credit-card", hero: money(84210), title: "比上月少 12%" }, bars([12, 8, 15, 6, 9, 21, 13], ["1 周", "本周"]),
-    columns(spacer(), draw({ width: 100, height: 100, shapes: [
+    progress({ value: 84210, max: 120000, label: "本月预算", tone: "warning" })),
+  card({ source: "花在哪里" }, columns(spacer(), draw({ width: 100, height: 100, shapes: [
       { arc: [50, 50, 38, 0, 360], stroke: ctx.dark ? "#3a3a46" : "#e6e4f2", width: 12 },
       { arc: [50, 50, 38, 0, 217], stroke: "accent", width: 12 }, { arc: [50, 50, 38, 217, 303], stroke: "success", width: 12 }, { arc: [50, 50, 38, 303, 360], stroke: "warning", width: 12 },
       { label: [50, 50, "60%"], size: 16, fill: "text" }] }), spacer()),
-    pairs([["餐饮", money(32100), "accent"], ["订阅", money(12800), "success"], ["交通", money(8400), "warning"]]),
-    progress({ value: 84210, max: 120000, label: "本月预算", tone: "warning" })),
+    pairs([["餐饮", money(32100), "accent"], ["订阅", money(12800), "success"], ["交通", money(8400), "warning"]])),
   card({ source: "记一笔" }, columns(input({ value: amount, placeholder: "金额", kind: "number", change: (v) => { amount = v; } }), select({ value: kind, options: ["餐饮", "交通", "订阅"], change: (v) => { kind = v; } })), button("保存", () => {}, { variant: "primary" })),
 ] });"##,
             ),

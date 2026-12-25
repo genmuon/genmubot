@@ -51,8 +51,10 @@ struct Cx<'a> {
 #[derive(Clone, Copy, Default)]
 struct RowFit {
     value: f32,
-    /// The width of a text or a badge every row ends with.
+    /// The width of the text or badge rows end with.
     end: f32,
+    /// Whether a figure keeps the place of an end its own row lacks.
+    hold: bool,
     under: bool,
 }
 
@@ -1587,7 +1589,8 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     let reply = cx.is_reply();
     let nested = reply && tag(node) == "details";
     let vertical = nested || matches!(tag(node), "card" | "stack");
-    let is_ctrl = |p: &Value| matches!(tag(p), "input" | "select" | "toggle" | "check" | "slider");
+    // A field with a box of its own needs no line to set it apart.
+    let is_ctrl = |p: &Value| matches!(tag(p), "toggle" | "check" | "slider");
     let (mut prev_field, mut items, visible) = (false, Vec::new(), node.list("c"));
     let has_empty = vertical
         && reply
@@ -1891,6 +1894,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             let msg = wmuted(k, 13.0, prop_str(node, "value"));
             if reply {
                 cx.block().px(SIDE).py(10.0).child(msg)
+            } else if cx.card.is_some() {
+                msg
             } else {
                 col()
                     .w_full()
@@ -1907,13 +1912,26 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
 }
 
 fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
-    let (k, inset) = (cx.k, if cx.is_reply() { 0.0 } else { 8.0 });
+    let k = cx.k;
+    // Rows bring room of their own around their words, which the list takes back from the card.
+    let roomy = !cx.is_reply() && node.list("c").iter().any(|n| tag(n) == "row");
+    let inset = if roomy { 8.0 } else { 0.0 };
+    // What stands among them gets the same.
+    let among = move |n: &Value, e: El| {
+        if roomy && tag(n) != "row" {
+            col().w_full().px(8.0).py(4.0).child(e)
+        } else {
+            e
+        }
+    };
     let lined = props(node)["lined"].as_bool().unwrap_or_else(|| {
         node["c"]
             .as_array()
             .is_some_and(|xs| xs.iter().all(|i| tag(i) == "row"))
     });
-    let stack = |c: El| c.self_stretch().mx(-inset);
+    // A row's own margin is not added to the card's.
+    let above = if cx.card.is_some() { inset / 2.0 } else { 0.0 };
+    let stack = |c: El| c.self_stretch().mx(-inset).my(-above);
     let build = || {
         let cx = &Cx {
             rows: (!cx.is_reply()).then(|| row_fit(cx, node.list("c"))),
@@ -1943,16 +1961,27 @@ fn rows_part(cx: &Cx, node: &Value, path: &str, key: &str) -> El {
                             (lined && i > 0)
                                 .then(|| el().w_full().px(8.0).child(T::hairline(&kit))),
                         )
-                        .child(part(&cx, r, &child_path(&path, i, r)))
+                        .child(among(r, part(&cx, r, &child_path(&path, i, r))))
                 },
             );
         }
+        let parts = children(cx, node, path);
+        let parts = if roomy {
+            node.list("c")
+                .iter()
+                .filter(|n| placed(cx, n))
+                .zip(parts)
+                .map(|(n, e)| among(n, e))
+                .collect()
+        } else {
+            parts
+        };
         if lined {
-            intersperse(stack(col()), children(cx, node, path), || {
+            intersperse(stack(col()), parts, || {
                 el().w_full().px(inset).child(T::hairline(k))
             })
         } else {
-            stack(col()).children(children(cx, node, path))
+            stack(col()).children(parts)
         }
     };
     if !cx.is_reply()
@@ -2557,8 +2586,11 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
         e = e
             .w_full()
             .min_h(if reply { 32.0 } else { 28.0 })
-            .px(if reply { 0.0 } else { 4.0 })
             .child(words.shrink());
+        if !reply {
+            // Its box lines up with the words around it; what the pointer lights stands wider.
+            e = e.px(4.0).ml(-4.0);
+        }
     } else if reply {
         e = e.size(32.0, 32.0).center();
     }
@@ -2570,13 +2602,15 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
 
 /// The text of the one text or badge a row ends with, and its width.
 fn row_end(cx: &Cx, row: &Value) -> Option<f32> {
-    let [end] = row.list("c") else {
-        return None;
+    let end = match row.list("c") {
+        [] => return Some(0.0),
+        [end] => end,
+        _ => return None,
     };
     let words = str_of(end, "value")?;
     match tag(end) {
         "text" => Some(text_width_ceil(words, font(cx.k, 13.0, 500.0))),
-        "badge" => Some(text_width_ceil(words, font(cx.k, 12.0, 500.0)) + 24.0),
+        "badge" => Some(text_width_ceil(words, font(cx.k, 12.0, 600.0)) + 14.0),
         _ => None,
     }
 }
@@ -2594,12 +2628,26 @@ fn row_fit(cx: &Cx, rows: &[Value]) -> RowFit {
     let value = rows().map(figure).fold(0.0, column);
     let ends: Option<Vec<f32>> = rows().map(|n| row_end(cx, n)).collect();
     let end = ends.map_or(0.0, |ends| ends.into_iter().fold(0.0, column));
-    let under = rows().any(|n| {
-        let marks: f32 = [("icon", 24.0), ("logo", 28.0), ("image", 48.0)]
+    // A figure keeps the place of an end its row lacks, unless a title would be cut for it.
+    let lacks = |n: &Value| row_end(cx, n) == Some(0.0) && str_of(n, "value").is_some();
+    let marks = |n: &Value| -> f32 {
+        [("icon", 24.0), ("logo", 28.0), ("image", 48.0)]
             .iter()
             .filter(|(key, _)| str_of(n, key).is_some())
             .map(|(_, w)| w)
-            .sum();
+            .sum()
+    };
+    let tag_w = |n: &Value| match width(n, "tag", small) {
+        0.0 => 0.0,
+        w => w + 24.0,
+    };
+    let title = |n: &Value| width(n, "title", font(k, 13.0, 500.0));
+    let hold = end > 0.0
+        && rows()
+            .filter(|n| lacks(n))
+            .all(|n| marks(n) + tag_w(n) + title(n) + figure(n).max(value) + end + 24.0 <= cx.room);
+    let holds = |n: &Value| hold && lacks(n);
+    let under = rows().any(|n| {
         let notes: f32 = props(n)
             .list("notes")
             .iter()
@@ -2607,16 +2655,27 @@ fn row_fit(cx: &Cx, rows: &[Value]) -> RowFit {
             .map(|note| text_width_ceil(note, small) + 8.0)
             .sum();
         let said = width(n, "meta", small) + notes;
-        let tail = row_end(cx, n).map_or(48.0 * n.list("c").len() as f32, |w| w.max(end) + 8.0);
-        let tag_w = match width(n, "tag", small) {
-            0.0 => 0.0,
-            w => w + 24.0,
+        let tail = match row_end(cx, n) {
+            // Only a figure keeps the place of an end its row does not have.
+            Some(w) if w > 0.0 || holds(n) => w.max(end) + 8.0,
+            Some(_) => 0.0,
+            None => 48.0 * n.list("c").len() as f32,
         };
-        let title = width(n, "title", font(k, 13.0, 500.0)).min(120.0);
+        // Where a place is kept, what is said folds before the title is cut.
+        let least = if holds(n) {
+            title(n)
+        } else {
+            title(n).min(120.0)
+        };
         let value = figure(n).max(value) + 8.0;
-        said > 0.0 && cx.room - marks - tag_w - tail - value - (said + 8.0) < title
+        said > 0.0 && cx.room - marks(n) - tag_w(n) - tail - value - (said + 8.0) < least
     });
-    RowFit { value, end, under }
+    RowFit {
+        value,
+        end,
+        hold,
+        under,
+    }
 }
 
 fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
@@ -2817,6 +2876,9 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
                 .min_w(fit.value)
                 .align(Align::End)
         }));
+    if ends.is_empty() && fit.hold && end_w > 0.0 {
+        e = e.child(el().w(fit.end).shrink_by(0.0));
+    }
     let separate = reply && (ends.len() > 1 || (has_btn && cx.room < 320.0));
     let (mut line, above) = if separate {
         (
@@ -3298,9 +3360,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
             field = field.secure();
         }
         if local {
-            field = field.height(32.0).plain();
+            field = field.plain();
         }
-        field.build(cx.k)
+        // As tall as the buttons and menus it stands beside.
+        field.height(32.0).build(cx.k)
     };
     if local {
         let mut well = T::well(cx.k, built.w_full(), edit.focused);
@@ -4696,16 +4759,20 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
     );
     // A reply's drawing fills the bubble, but not the whole screen with it.
     let drawn = (cx.room - 20.0).max(40.0).min(DRAWN * width / height);
-    let scale = cx.s.widgets.cards.get(&mkey).copied().map_or(
+    // Until it has been laid out, a widget's drawing takes the width its place has.
+    let first = if cx.is_reply() {
+        drawn
+    } else if cx.s.widgets.live.contains_key(cx.id) {
+        cx.room.max(1.0)
+    } else {
+        width
+    };
+    let scale =
         cx.s.widgets
-            .live
-            .get(cx.id)
-            .map_or(if cx.is_reply() { drawn } else { width }, |l| {
-                (l.width - 24.0).max(40.0)
-            })
-            / width,
-        |r| r[2] / T::zoom(cx.s) / width,
-    );
+            .cards
+            .get(&mkey)
+            .copied()
+            .map_or(first / width, |r| r[2] / T::zoom(cx.s) / width);
     let rev = match cx.reply {
         Some((root, _)) => Some((1u8, cx.s.replies.revision, Arc::as_ptr(root) as u64)),
         None => {
@@ -4985,10 +5052,9 @@ mod tests {
             .into_iter()
             .filter(|e| e.rect[3] == 1.0 && e.rect[2] > 200.0 && e.fill.a > 0.0)
             .collect();
-        assert_eq!(lines.len(), 2);
-        let [_, input_y, _, _] = rt.presented("widget-input-r.3.0").unwrap().0;
-        let [_, button_y, _, _] = rt.presented("widget-button-r.3.1").unwrap().0;
-        assert!(lines[1].rect[1] > next && lines[1].rect[1] < input_y.min(button_y));
+        // Between the two checks alone: a field with a box of its own takes no line.
+        assert_eq!(lines.len(), 1);
+        assert!(rt.presented("widget-input-r.3.0").is_some());
         assert!((next - y - height - GAP).abs() < 0.1);
         assert!((lines[0].rect[1] + 0.5 - (next - GAP / 2.0)).abs() < 0.1);
     }
