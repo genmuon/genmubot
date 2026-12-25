@@ -1848,9 +1848,12 @@ fn mail_recipients(rows: &mut CardBuilder, to: &str, cc: &str, bcc: &str) {
 }
 
 fn push_mail_files(rows: &mut CardBuilder, files: &[Value], skip_non_str: bool) {
+    // A file without a name is still sent, so it is still said.
+    let unnamed = tr("未命名");
     let names = files
         .iter()
-        .filter_map(|item| item.as_str().or((!skip_non_str).then_some("")));
+        .filter_map(|item| item.as_str().or((!skip_non_str).then_some("")))
+        .map(|name| if name.is_empty() { &unnamed } else { name });
     for (i, name) in names.enumerate() {
         rows.fact(format!("approval-mail-file-{i}"), "附件", name);
     }

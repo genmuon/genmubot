@@ -119,11 +119,13 @@ fn highlight_color_spans(
     }
 }
 
-/// Changed lines are drawn as a card's `diff` draws them, numbered and on their tints.
-fn is_diff(language: &str) -> bool {
+/// Changed lines are drawn as a card's `diff` draws them, numbered and on their tints. That drawing
+/// stops after some lines, so a longer change is coloured as code and read to its end.
+fn is_diff(language: &str, source: &str) -> bool {
     ["diff", "patch"]
         .iter()
         .any(|name| lang_token(language).eq_ignore_ascii_case(name))
+        && super::diff::fits(source)
 }
 
 pub(crate) use crate::content_host::CodePreviewKind;
@@ -459,7 +461,7 @@ impl CodeBlock {
                 .on_press(move |s: &mut S| toggle(s))
             });
 
-        let diff = is_diff(&self.language);
+        let diff = is_diff(&self.language, &self.source);
         // A diff's lines always wrap.
         let wrappable = !diff && (!self.fits || self.wrap);
         let wrap_button = on_wrap.filter(|_| wrappable).map(|toggle| {
@@ -1174,6 +1176,8 @@ mod tests {
         for words in ["1", "2", "-old", "+new"] {
             assert!(said.iter().any(|line| line == words), "{words}: {said:?}");
         }
+        let lines = |n: usize| "+new\n".repeat(n);
+        assert!(is_diff("diff", &lines(400)) && !is_diff("diff", &lines(401)));
     }
 
     #[test]

@@ -257,7 +257,7 @@ fn cached_segments_for(source: &str, streaming: bool) -> Arc<[Segment]> {
         {
             return Arc::clone(cached_segments);
         }
-        let parsed: Arc<[Segment]> = Arc::from(segments(source));
+        let parsed: Arc<[Segment]> = Arc::from(segments(before_open_formula(source)));
         if source.len() <= SEGMENTS_ENTRY_MAX_BYTES {
             *slot = Some((key, (Arc::from(source), Arc::clone(&parsed))));
         }
@@ -327,6 +327,43 @@ fn display_math(source: &str) -> Option<(&str, usize)> {
     let alone = indent < 4 && line.trim().is_empty();
     let whole = !tex.trim().is_empty() && !tex.trim().lines().any(|line| line.trim().is_empty());
     (alone && whole).then(|| (tex.trim(), end + line.len()))
+}
+
+/// What of a reply still arriving stands before a formula that is not closed yet: half of one
+/// cannot be set, and its source is not what the reply says.
+fn before_open_formula(source: &str) -> &str {
+    let (mut at, mut skip, mut fence, mut formula_at) = (0, 0, None, None);
+    for line in source.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if start < skip {
+            continue;
+        }
+        if let Some(open) = fence {
+            if fence_closes(line, open) {
+                fence = None;
+            }
+        } else if let Some((_, end)) = display_math(&source[start..]) {
+            skip = start + end;
+        } else if let Some(open) = fence_opens(line) {
+            fence = Some(open);
+            let language = spaced(line).0[open.1..].split_whitespace().next();
+            formula_at = language.is_some_and(formula).then_some(start);
+        } else {
+            let rest = source[start..].trim_start_matches(' ');
+            let open = |mark, close| {
+                rest.strip_prefix(mark)
+                    .is_some_and(|tex: &str| !tex.contains(close) && !tex.contains("\n\n"))
+            };
+            if open("$$", "$$") || open("\\[", "\\]") {
+                return &source[..start];
+            }
+        }
+    }
+    match formula_at.filter(|_| fence.is_some()) {
+        Some(start) => &source[..start],
+        None => source,
+    }
 }
 
 /// Every cell starts at the left, whatever side the source asks for: a table reads the same way
@@ -428,13 +465,23 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Parses one prose chunk in a single pulldown-cmark pass (plus optional inline-math expansion):
-/// splits top-level tables, starts their cells at the left, and inserts zero-width breaks
-/// around inline code spans.
+/// A quote's own words: every line without its outer `>`.
+fn without_quote_marks(quote: &str) -> String {
+    quote
+        .split_inclusive('\n')
+        .map(|line| match line.trim_start().strip_prefix('>') {
+            Some(words) => words.strip_prefix(' ').unwrap_or(words),
+            None => line,
+        })
+        .collect()
+}
+
 fn may_quote(prose: &str) -> bool {
     prose.lines().any(|line| line.trim_start().starts_with('>'))
 }
 
+/// Parses one prose chunk in a single pulldown-cmark pass: splits top-level tables and quotes,
+/// starts a table's cells at the left, and inserts zero-width breaks around inline code spans.
 fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
     let has_pipe = prose.contains('|');
@@ -461,10 +508,14 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     let mut active_table: Option<std::ops::Range<usize>> = None;
     let mut nested_table_starts: Vec<usize> = Vec::new();
 
-    for (event, range) in Parser::new_ext(&prose, options).into_offset_iter() {
+    let events = Parser::new_ext(&prose, options).into_offset_iter();
+    // `[words][1]` finds its address only within its own part, so prose with such links keeps
+    // what it quotes.
+    let linked = events.reference_definitions().iter().next().is_some();
+    for (event, range) in events {
         match event {
             Event::Start(Tag::BlockQuote(_)) => {
-                if depth == 0 {
+                if depth == 0 && !linked {
                     top_blocks.push((range, true));
                 }
                 depth += 1;
@@ -1156,7 +1207,6 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
 /// than its bubble has is given this width and scrolls; any other takes the bubble's own.
 fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    let cjk = |c: char| c >= '\u{2e80}';
     let wide = |words: &str| rune::text::measure(words, &[], face, None).0;
     let mut columns: Vec<f32> = Vec::new();
     let (mut column, mut words, mut code, mut needs) = (0, String::new(), 0.0, 0.0_f32);
@@ -1188,6 +1238,10 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
     needs.ceil()
 }
 
+fn cjk(c: char) -> bool {
+    c >= '\u{2e80}'
+}
+
 fn formula(language: &str) -> bool {
     ["latex", "tex", "math"]
         .iter()
@@ -1215,12 +1269,7 @@ fn diagram(
     };
     let wide = drawn.size[0] > room;
     let picture = drawn.el.label(tr("图表"));
-    let block = crate::theme::inset(k)
-        .key(format!(
-            "diagram-{:016x}",
-            crate::fnv1a_64(source.as_bytes())
-        ))
-        .padding(PAD);
+    let block = crate::theme::inset(k).padding(PAD);
     let block = if wide {
         block.child(row().min_w(0.0).scroll_x().child(picture))
     } else {
@@ -1313,6 +1362,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             body = body.child(outline);
         }
     }
+    // As wide as a card: the reply opens to its whole width for a table or a drawing.
+    let whole_width = |block: El| {
+        if reply && room > 0.0 {
+            col().w(room).max_w_frac(1.0).child(block)
+        } else {
+            block
+        }
+    };
     let mut rendered_cat_actions = false;
     let mut card_ordinal = 0;
     for (index, segment) in parsed.iter().enumerate() {
@@ -1380,13 +1437,17 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else {
                     #[cfg(test)]
                     MARKDOWN_RENDER_MISSES.with(|n| n.set(n.get() + 1));
+                    // The ground says that it is quoted; what it quotes in turn keeps its bar.
+                    let written = source;
+                    let unquoted = quote.then(|| without_quote_marks(source));
+                    let source = unquoted.as_deref().unwrap_or(source);
                     let hard_breaks;
                     let md_src = if typed && source.contains('\n') {
                         // Two spaces before a line's end are Markdown's hard break.
                         hard_breaks = source.replace('\n', "  \n");
                         hard_breaks.as_str()
                     } else {
-                        source.as_ref()
+                        source
                     };
                     let needs = if room > 0.0 {
                         table_needs(source, crate::theme::tnum(font(k, TABLE_SIZE, 600.0)))
@@ -1395,9 +1456,6 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     };
                     let wide = needs > room;
                     let mut style = style.clone();
-                    if quote {
-                        style = style.quote(Color::TRANSPARENT, 0.0, 0.0, k.c.text_base);
-                    }
                     if wide {
                         style = style.text_width(needs);
                     } else if room > 0.0 {
@@ -1469,15 +1527,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     render_cache.with(|cache| {
                         cache
                             .borrow_mut()
-                            .insert(cache_key, source, from, block_keys, &built);
+                            .insert(cache_key, written, from, block_keys, &built);
                     });
                     built
                 };
                 if quote {
                     crate::theme::inset(k).px(12.0).py(8.0).child(words)
-                } else if reply && *has_table && room > 0.0 {
-                    // As wide as a card's table: the reply opens to its whole width for it.
-                    col().w(room).max_w_frac(1.0).child(words)
+                } else if *has_table {
+                    whole_width(words)
                 } else {
                     words
                 }
@@ -1524,7 +1581,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             }
             // A fence whose first line is still arriving is not yet a code block, or a card.
             Segment::Code(code) if streaming && code.source().is_empty() => el(),
-            Segment::Code(code) if formula(&code.language) => {
+            // Known limit: the typesetter's fonts have no CJK, so such a formula keeps its source
+            // and the key that previews it.
+            Segment::Code(code) if formula(&code.language) && !code.source().contains(cjk) => {
                 let tex = format!("```latex\n{}\n```", code.source());
                 let style = style
                     .clone()
@@ -1534,16 +1593,17 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else {
                     style
                 };
-                crate::theme::inset(k).px(12.0).py(4.0).child(
-                    Markdown::new(&tex)
-                        .scroll_wide(true)
-                        .selectable(true)
-                        .render(&style),
-                )
+                let set = Markdown::new(&tex)
+                    .scroll_wide(true)
+                    .selectable(true)
+                    .render(&style);
+                whole_width(crate::theme::inset(k).px(12.0).py(4.0).child(set))
             }
             Segment::Code(code) if code.language.eq_ignore_ascii_case("mermaid") => {
-                let arriving = streaming && index + 1 == parsed.len();
+                let last = index + 1 == parsed.len();
+                let arriving = streaming && last && !source.trim_end().ends_with("```");
                 diagram(k, &style, code.source(), arriving, room)
+                    .map(|drawn| whole_width(drawn.key(format!("diagram-{index}"))))
                     .unwrap_or_else(|| code.markdown(s, k, message_key, streaming, room))
             }
             Segment::Code(code) => code.markdown(s, k, message_key, streaming, room),
@@ -2111,6 +2171,41 @@ mod tests {
             assert!(drawn(arriving, true), "{arriving}");
         }
         assert!(!drawn("not a diagram", false) && !drawn("not a diagram", true));
+    }
+
+    #[test]
+    fn a_formula_still_arriving_is_held_back_and_the_words_after_a_whole_one_are_not() {
+        for (source, shown) in [
+            ("So:\n\n$$M = \\frac{", "So:\n\n"),
+            ("So:\n\n\\[\nM", "So:\n\n"),
+            ("$$", ""),
+            ("So:\n\n```latex\nM = ", "So:\n\n"),
+        ] {
+            assert_eq!(before_open_formula(source), shown);
+        }
+        for whole in [
+            "$$\na = b\n$$\nand then",
+            "$$a$$\n\nand $5 more",
+            "$$ never closed\n\nwords",
+            "```sh\necho\n$$\n",
+            "```latex\na = b\n```",
+        ] {
+            assert_eq!(before_open_formula(whole), whole);
+        }
+    }
+
+    #[test]
+    fn a_quote_stands_apart_unless_links_need_the_words_around_it() {
+        let quotes = |source: &str| {
+            let quoted = |s: &&Segment| matches!(s, Segment::Markdown { quote: true, .. });
+            segments(source).iter().filter(quoted).count()
+        };
+        assert_eq!(quotes("See:\n\n> said\n\nso"), 1);
+        assert_eq!(without_quote_marks("> a\n>\n> > b\nc"), "a\n\n> b\nc");
+        assert_eq!(
+            quotes("See [it][1].\n\n> said\n\n[1]: https://a.example"),
+            0
+        );
     }
 
     #[test]

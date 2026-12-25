@@ -3811,6 +3811,8 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
                 None if i + 1 == values.len() => accent,
                 _ => accent.alpha(0.38),
             };
+            // Beside an axis nothing is drawn for nothing.
+            let h = if slim.is_some() && *v == 0.0 { 0.0 } else { h };
             let bar = el().h(h).radius(R::XS).fill(fill);
             bind_chart_hover(
                 flex(el().key(format!("{key}-bar-{i}")).center_y())

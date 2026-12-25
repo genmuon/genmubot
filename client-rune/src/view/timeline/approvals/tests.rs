@@ -988,6 +988,21 @@ fn forwarded_mail_and_primary_files_render_before_decision() {
                 "files":["/Users/me/报价.pdf"]}}}),
     );
     assert!(files.find("edit-letter-p").is_none());
+    // A file whose name could not be read is still named as one that goes along.
+    let unnamed = runtime(
+        json!({"id":"g","connector":"gmail","status":"pending","payload_hash":"h",
+            "gmail_preview":{"to":"to@example.invalid","files":["a.pdf",null],
+                "body":{"plain":"see it"}},
+            "request":{"method":"POST","path":"/users/me/messages/send","body":{"raw":"RnJvbTo"}}}),
+    );
+    assert_eq!(
+        shown(&unnamed, "approval-mail-file-0").as_deref(),
+        Some("a.pdf")
+    );
+    assert_eq!(
+        shown(&unnamed, "approval-mail-file-1").as_deref(),
+        Some("未命名")
+    );
     assert!(files.find("approval-mail-change").is_none());
 }
 
