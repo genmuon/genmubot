@@ -1338,6 +1338,8 @@
     "已发出，但原来的草稿没能删掉": "Verzonden, maar het oude concept kon niet worden verwijderd",
     "已发出，但没能存进「已发送」": "Verzonden. Een kopie opslaan in ‘Verzonden’ is mislukt.",
     "已发出，但没能存进「已发送」，原来的草稿也没能删掉": "Verzonden. Een kopie opslaan in ‘Verzonden’ en het oorspronkelijke concept verwijderen zijn beide mislukt.",
+    "已发消息给 {0}": "Bericht aan {0}",
+    "已发消息给 {0} 个 Bot": "Bericht aan {0} Bots",
     "已发送": "Verzonden",
     "已发送 {0}": "{0} verzonden",
     "已发送 {0} 个文件": "{0} bestanden verzonden",

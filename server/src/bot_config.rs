@@ -659,6 +659,8 @@ impl BatchData {
                      WHERE ce2.bot_id = b.id
                        AND (ce2.kind = 'user_message' OR e2.kind IN ('output', 'failed'))
                        AND json_extract(e2.data, '$.type') IS NOT 'stream_event'
+                       AND NOT EXISTS(SELECT 1 FROM delegations d
+                           WHERE d.task_id=ce2.task_id AND d.from_bot<>ce2.bot_id)
                      ORDER BY ce2.id DESC LIMIT 1
                  )
                  LEFT JOIN events e ON e.id = ce.event_id
@@ -901,7 +903,9 @@ pub(crate) fn enrich_batched(
             "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at FROM bot_chat_entries ce
              LEFT JOIN events e ON e.id=ce.event_id
              WHERE ce.bot_id=?1 AND (?2 IS NULL OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'')=?2)
-             AND json_extract(e.data,'$.type') IS NOT 'stream_event' ORDER BY ce.id DESC LIMIT 50",
+             AND json_extract(e.data,'$.type') IS NOT 'stream_event'
+             AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=ce.task_id AND d.from_bot<>ce.bot_id)
+             ORDER BY ce.id DESC LIMIT 50",
         )?;
     for row in q.query_map(params![id, shared_main], |r| {
         Ok((

@@ -12,6 +12,7 @@ pub mod action_card;
 pub mod badge;
 pub mod bot_avatar;
 pub mod bot_details;
+pub(crate) mod bot_exchange;
 pub mod bot_intro;
 pub mod bot_menu;
 mod card_window;
@@ -2416,6 +2417,8 @@ fn sheet_title(s: &State, panel: &str) -> String {
             "邮件"
         } else if panel == connector_widget::pull::CARD {
             "PR"
+        } else if panel == bot_exchange::CARD {
+            "对话"
         } else if panel == connector_widget::notion::CARD {
             "Notion"
         } else if panel == connector_widget::calendar::CARD {
@@ -2461,6 +2464,8 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
         mail::card(s, k, w)
     } else if panel == connector_widget::pull::CARD {
         connector_widget::pull::card(s, k)
+    } else if panel == bot_exchange::CARD {
+        bot_exchange::card(s, k)
     } else if panel == connector_widget::notion::CARD {
         connector_widget::notion::card(s, k)
     } else if panel == connector_widget::calendar::CARD {

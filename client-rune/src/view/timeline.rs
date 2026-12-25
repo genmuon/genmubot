@@ -33,11 +33,11 @@ fn stamp(message: &Value) -> Option<&str> {
 }
 
 #[derive(Clone)]
-struct CachedTimestamp {
-    date: Option<chrono::NaiveDate>,
-    hhmm: Option<std::sync::Arc<str>>,
+pub(super) struct CachedTimestamp {
+    pub(super) date: Option<chrono::NaiveDate>,
+    pub(super) hhmm: Option<std::sync::Arc<str>>,
     /// Local minutes since the epoch.
-    minutes: Option<i64>,
+    pub(super) minutes: Option<i64>,
 }
 
 const TIMESTAMP_CACHE_CAP: usize = 512;
@@ -111,7 +111,7 @@ thread_local! {
         std::cell::RefCell::new(TimestampCache::default());
 }
 
-fn cached_timestamp(message: &Value) -> Option<CachedTimestamp> {
+pub(super) fn cached_timestamp(message: &Value) -> Option<CachedTimestamp> {
     let raw = stamp(message)?;
     Some(TIMESTAMP_CACHE.with(|cache| cache.borrow_mut().get_or_parse(raw)))
 }
@@ -439,7 +439,26 @@ pub(crate) fn message_search_target(
     entry: i64,
     card: Option<usize>,
 ) -> String {
+    // What is in a job between Bots is behind its line.
+    if let Some(line) = exchange_job(&s.messages[index])
+        .and_then(|job| s.messages.iter().position(|m| exchange_job(m) == Some(job)))
+    {
+        return s.message_key_at(line).into_owned();
+    }
     let message = &s.messages[index];
+    // What another Bot brought back is not shown: its Bot's words on it are, or the line that
+    // says whom it asked.
+    if message["reported"] == true {
+        let said = |m: &Value| {
+            m["role"] == "assistant" && m["task_id"] == message["task_id"] && !process_only(m)
+        };
+        let near = s.messages.iter().position(said).or_else(|| {
+            s.messages[..index]
+                .iter()
+                .rposition(|m| m["origin"] == "asked")
+        });
+        return s.message_key_at(near.unwrap_or(index)).into_owned();
+    }
     let row = s.message_key_at(index);
     let parts = message.list("parts");
     if card.is_none() && reply_part(message, entry).is_none() {
@@ -581,6 +600,8 @@ impl TimelineIndexKey {
         for message in &s.messages {
             let role = message["role"].as_str();
             role.hash(&mut hash);
+            message["exchange"]["job"].as_str().hash(&mut hash);
+            (message["reported"] == true).hash(&mut hash);
             match role {
                 Some("assistant" | "plan") => {
                     message["task_id"].as_str().hash(&mut hash);
@@ -793,8 +814,15 @@ impl TimelineIndex {
         }
         let mut visible_rows = Vec::with_capacity(s.messages.len());
         let mut visible_set = std::collections::HashSet::with_capacity(s.messages.len());
+        let mut jobs = std::collections::HashSet::new();
         for (i, m) in s.messages.iter().enumerate() {
-            if !process_only(m) || promoted_rows.contains(&i) {
+            // A job from another Bot is one line here, whatever it took: the first row loaded.
+            // What it asks the owner stays.
+            let shown = match exchange_job(m) {
+                Some(job) => jobs.insert(job),
+                None => m["reported"] != true && (!process_only(m) || promoted_rows.contains(&i)),
+            };
+            if shown {
                 visible_rows.push(i);
                 visible_set.insert(i);
             }
@@ -999,6 +1027,25 @@ pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> 
     message_row_indexed(s, i, k, settings_width, None)
 }
 
+/// The job another Bot handed this one that `m` belongs to, unless `m` waits for the owner or is
+/// what the owner said (the answer to a question goes on with the job).
+fn exchange_job(m: &Value) -> Option<&str> {
+    if matches!(m["role"].as_str(), Some("approval" | "question" | "user"))
+        || m["execution_permission"] == true
+        || m["ssh_deployment_setup"] == true
+    {
+        return None;
+    }
+    m["exchange"]["job"].as_str()
+}
+
+/// The rows of the job whose line is drawn for `m`.
+fn exchange_rows<'a>(s: &'a State, job: &'a str) -> impl Iterator<Item = &'a Value> {
+    s.messages
+        .iter()
+        .filter(move |m| m["exchange"]["job"] == job)
+}
+
 fn assistant_has_work_evidence(m: &Value) -> bool {
     !m.list("run_steps").is_empty()
         || !m.list("steps").is_empty()
@@ -1086,6 +1133,7 @@ pub(super) fn message_row_indexed(
     if !idx.is_visible(i) {
         return col();
     }
+    let job = exchange_job(m);
     let promoted_process = process_only(m);
     let on_the_way = idx.on_the_way(s, i);
     // What one turn says stands closer together than two turns do.
@@ -1099,7 +1147,13 @@ pub(super) fn message_row_indexed(
     let highlight_card = s.search.highlight_card.filter(|_| search_hit.is_some());
     let matched_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
     let highlighted_part = matched_part.filter(|_| highlight_card.is_none());
-    let hit = is_landed(s, m);
+    let hit = match job {
+        Some(job) => search_hit.is_some_and(|id| {
+            exchange_rows(s, job)
+                .any(|m| exchange_job(m).is_some() && crate::presentation::has_entry(m, id))
+        }),
+        None => is_landed(s, m),
+    };
     let timestamp = cached_timestamp(m);
     let is_first_visible = idx.visible_rows.first().copied() == Some(i);
     let task_of = |m: &'_ Value| -> Option<String> {
@@ -1113,10 +1167,11 @@ pub(super) fn message_row_indexed(
             .iter()
             .rev()
             .map(|&row| &s.messages[row])
-            .filter(|m| m["role"] != "system")
+            .filter(|m| m["role"] != "system" || exchange_job(m).is_some())
     };
     // A turn starts with the owner's message, or with what a Bot says unasked.
     let starts_turn = role == "user"
+        || job.is_some()
         || role != "system"
             && earlier()
                 .next()
@@ -1143,12 +1198,7 @@ pub(super) fn message_row_indexed(
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
                 .self_center()
-                // Over the composer, which leaves the avatar's column out unless it is narrow.
-                .mr(if super::island_dock::narrow(s) {
-                    0.0
-                } else {
-                    owner_gutter(s)
-                }),
+                .mr(off_centre(s)),
         );
     } else if is_first_visible {
         // Room for the hover tools over the first visible bubble, where the date line would be.
@@ -1157,9 +1207,13 @@ pub(super) fn message_row_indexed(
     if idx.unread_divider_row == Some(i) {
         entry = entry.child(unread_divider(k));
     }
-    if role == "system" {
+    if role == "system" || job.is_some() {
         // Under the replies, past the avatar column, like a finished task's list.
-        let note = system_note(s, m, k);
+        let note = match job {
+            Some(job) => super::bot_exchange::handed_line(s, m, exchange_rows(s, job), k),
+            None if m["origin"] == "asked" => super::bot_exchange::asked_line(s, m, k),
+            None => system_note(s, m, k),
+        };
         return entry.child(if hit {
             highlight_search_match(note, k)
         } else {
@@ -2098,6 +2152,16 @@ pub(super) fn asked_row(s: &State) -> Option<String> {
     let task = asked.str_nonempty("task_id")?;
     let live = s.thinking.iter().any(|(live, ..)| live == task);
     live.then(|| s.message_key_at(i).into_owned())
+}
+
+/// What stands in the middle of the chat stands over the composer, which leaves the avatar's
+/// column out unless it is narrow.
+pub(super) fn off_centre(s: &State) -> f32 {
+    if super::island_dock::narrow(s) {
+        0.0
+    } else {
+        owner_gutter(s)
+    }
 }
 
 /// The owner's bubble: the Bot's, with a breath of the theme in it, so what was asked is found
@@ -3929,7 +3993,7 @@ fn secret_card(s: &State, k: &Kit, action: &Value, body: &mut Vec<El>, footer: &
 }
 
 /// What a failed turn said: its end note and the engine's own words, or else its text.
-fn failure_words(m: &Value) -> String {
+pub(super) fn failure_words(m: &Value) -> String {
     let said = m["end_note"]
         .as_str()
         .map(str::trim)
