@@ -4,7 +4,8 @@ use crate::composition::{MessageReply, ReplyFrom};
 
 pub(crate) mod approvals;
 
-pub(super) const REPLY_WIDTH: f32 = 740.0;
+/// A reply at its widest: about 41 CJK characters, or 90 Latin ones, to a line.
+pub(super) const REPLY_WIDTH: f32 = 640.0;
 
 pub(super) fn owner_gutter(s: &State) -> f32 {
     if s.avatars_owner { 40.0 } else { 0.0 }
@@ -35,6 +36,8 @@ fn stamp(message: &Value) -> Option<&str> {
 struct CachedTimestamp {
     date: Option<chrono::NaiveDate>,
     hhmm: Option<std::sync::Arc<str>>,
+    /// Local minutes since the epoch.
+    minutes: Option<i64>,
 }
 
 const TIMESTAMP_CACHE_CAP: usize = 512;
@@ -92,7 +95,12 @@ impl TimestampCache {
         });
         let hhmm = naive
             .map(|t| std::sync::Arc::<str>::from(format!("{:02}:{:02}", t.hour(), t.minute())));
-        let parsed = CachedTimestamp { date, hhmm };
+        let minutes = naive.map(|t| t.and_utc().timestamp().div_euclid(60));
+        let parsed = CachedTimestamp {
+            date,
+            hhmm,
+            minutes,
+        };
         self.entries.insert(raw.to_owned(), parsed.clone(), 0);
         parsed
     }
@@ -106,10 +114,6 @@ thread_local! {
 fn cached_timestamp(message: &Value) -> Option<CachedTimestamp> {
     let raw = stamp(message)?;
     Some(TIMESTAMP_CACHE.with(|cache| cache.borrow_mut().get_or_parse(raw)))
-}
-
-fn message_day(message: &Value) -> Option<chrono::NaiveDate> {
-    cached_timestamp(message).and_then(|ts| ts.date)
 }
 
 /// One to three emoji and nothing else: said large, with no bubble around them.
@@ -525,7 +529,6 @@ pub(super) struct TimelineIndex {
     task_authors: std::collections::HashMap<String, Vec<usize>>,
     reactions_by_entry: std::collections::HashMap<i64, Vec<usize>>,
     last_user: Option<usize>,
-    prev_assistant: Vec<Option<usize>>,
     /// Rows a Bot went on from in the same turn: more of its words, a question or an approval.
     followed: std::collections::HashSet<usize>,
     selected_bot: Option<usize>,
@@ -790,17 +793,10 @@ impl TimelineIndex {
         }
         let mut visible_rows = Vec::with_capacity(s.messages.len());
         let mut visible_set = std::collections::HashSet::with_capacity(s.messages.len());
-        let mut prev_assistant = Vec::with_capacity(s.messages.len());
-        let mut last_assistant = None;
         for (i, m) in s.messages.iter().enumerate() {
-            prev_assistant.push(last_assistant);
-            let visible = !process_only(m) || promoted_rows.contains(&i);
-            if visible {
+            if !process_only(m) || promoted_rows.contains(&i) {
                 visible_rows.push(i);
                 visible_set.insert(i);
-                if matches!(m["role"].as_str(), Some("assistant" | "changes")) {
-                    last_assistant = Some(i);
-                }
             }
         }
         let mut followed = std::collections::HashSet::new();
@@ -853,7 +849,6 @@ impl TimelineIndex {
             task_authors,
             reactions_by_entry,
             last_user,
-            prev_assistant,
             followed,
             selected_bot,
             unread_divider_row,
@@ -1105,23 +1100,45 @@ pub(super) fn message_row_indexed(
     let matched_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
     let highlighted_part = matched_part.filter(|_| highlight_card.is_none());
     let hit = is_landed(s, m);
-    // Over a bot's first reply of each day: the date and when it answered.
-    let prev_assistant_msg = idx
-        .prev_assistant
-        .get(i)
-        .copied()
-        .flatten()
-        .and_then(|j| s.messages.get(j));
     let timestamp = cached_timestamp(m);
     let is_first_visible = idx.visible_rows.first().copied() == Some(i);
-    if matches!(role, "assistant" | "changes")
-        && let Some(ts) = &timestamp
-        && let (Some(date), Some(hhmm)) = (ts.date, ts.hhmm.as_deref())
-        && Some(date) != prev_assistant_msg.and_then(message_day)
-    {
-        let day = super::written_day(date, &s.language, true);
+    let task_of = |m: &'_ Value| -> Option<String> {
+        m.str_nonempty("task_id")
+            .or_else(|| m["action"].str_nonempty("task_id"))
+            .map(str::to_owned)
+    };
+    let at = idx.visible_rows.partition_point(|&row| row < i);
+    let earlier = || {
+        idx.visible_rows[..at]
+            .iter()
+            .rev()
+            .map(|&row| &s.messages[row])
+            .filter(|m| m["role"] != "system")
+    };
+    // A turn starts with the owner's message, or with what a Bot says unasked.
+    let starts_turn = role == "user"
+        || role != "system"
+            && earlier()
+                .next()
+                .is_none_or(|m| task_of(m) != task_of(&s.messages[i]));
+    // Over a turn, never inside one: the date on the first of each day, the time alone after an
+    // hour's silence.
+    let stamped = earlier().find_map(|m| cached_timestamp(m).filter(|ts| ts.date.is_some()));
+    let when = timestamp.as_ref().filter(|_| starts_turn).and_then(|ts| {
+        let (date, hhmm) = (ts.date?, ts.hhmm.as_deref()?);
+        if Some(date) != stamped.as_ref().and_then(|ts| ts.date) {
+            let day = super::written_day(date, &s.language, true);
+            return Some(format!("{day} {hhmm}"));
+        }
+        (ts.minutes? - stamped.as_ref()?.minutes? >= 60).then(|| hhmm.to_owned())
+    });
+    if !is_first_visible && starts_turn {
+        // Turns stand further apart than what is said in one.
+        entry = entry.pt(8.0);
+    }
+    if let Some(when) = when {
         entry = entry.child(
-            text(format!("{day} {hhmm}"))
+            text(when)
                 .key("message-day")
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
@@ -1212,7 +1229,11 @@ pub(super) fn message_row_indexed(
         (10.0, 6.0)
     };
     if !bare {
-        let face = crate::theme::raised_fill(k);
+        let face = if user {
+            owner_fill(k)
+        } else {
+            crate::theme::raised_fill(k)
+        };
         let face = if hit { landed(face, k) } else { face };
         content = crate::theme::raised_on(k, content.px(side).py(rise), face);
     } else if hit {
@@ -1867,8 +1888,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
         crate::theme::radius::MD,
     ]);
     if !bare {
-        content =
-            crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
+        content = crate::theme::raised_on(k, content.px(10.0).py(6.0), owner_fill(k));
     }
     let reference = m
         .get("reply")
@@ -1928,9 +1948,8 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
         );
     }
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
-    if first_visible {
-        entry = entry.pt(26.0);
-    }
+    // As the row it becomes once it is sent.
+    entry = entry.pt(if first_visible { 26.0 } else { 8.0 });
     entry.child(line)
 }
 
@@ -2067,6 +2086,26 @@ fn face_for(
                 super::bot_details::open(s, &id, settings_width);
             }
         })
+}
+
+/// The row of the owner's message a running turn answers. The view follows the newest words
+/// until that row reaches the top, then stops, so the start of a long answer stays in view.
+pub(super) fn asked_row(s: &State) -> Option<String> {
+    let (i, asked) = s
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m["role"] == "user")?;
+    let task = asked.str_nonempty("task_id")?;
+    let live = s.thinking.iter().any(|(live, ..)| live == task);
+    live.then(|| s.message_key_at(i).into_owned())
+}
+
+/// The owner's bubble: the Bot's, with a breath of the theme in it, so what was asked is found
+/// again when reading back.
+fn owner_fill(k: &Kit) -> Color {
+    crate::theme::accent_wash(k, crate::theme::raised_fill(k))
 }
 
 fn large(body: &str, k: &Kit) -> El {

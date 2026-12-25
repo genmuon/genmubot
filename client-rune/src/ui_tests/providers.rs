@@ -1261,6 +1261,101 @@ fn words_on_the_way_wear_no_keys_and_an_answered_question_is_a_sentence_again() 
 }
 
 #[test]
+fn a_turn_is_dated_above_its_question_and_stands_apart_from_the_last() {
+    let said = |id: i64, role: &str, task: &str, at: &str| {
+        json!({"id":id,"entry":id,"role":role,"task_id":task,"text":format!("{role} {id}"),
+            "created_at":at})
+    };
+    let mut s = state();
+    s.messages = vec![
+        said(1, "user", "a", "2026-11-06T10:00:00Z"),
+        said(2, "assistant", "a", "2026-11-06T10:00:20Z"),
+        said(3, "user", "b", "2026-11-06T10:10:00Z"),
+        said(4, "assistant", "b", "2026-11-06T10:10:20Z"),
+        said(5, "user", "c", "2026-11-06T12:30:00Z"),
+        said(6, "assistant", "c", "2026-11-06T12:30:20Z"),
+    ];
+    s.messages[5]["text"] = json!("一句很长的回答。".repeat(30));
+    let rt = runtime(s, (1280.0, 900.0));
+    let all = rt.elements();
+    let of = |key: &str| -> Vec<[f32; 4]> {
+        let found = all.iter().filter(|e| e.key.as_deref() == Some(key));
+        found.map(|e| e.rect).collect()
+    };
+    let (days, said, keys) = (of("message-day"), of("message-bubble"), of("reply-actions"));
+    let under = |r: [f32; 4]| r[1] + r[3];
+    // The date over the first question, and a time over the one asked hours later: never
+    // between a question and its answer.
+    assert_eq!(days.len(), 2);
+    assert!(days[0][1] < said[0][1]);
+    assert!(days[1][1] > under(keys[1]) && days[1][1] < said[4][1]);
+    // 16 inside a turn, 24 between two.
+    assert!((said[1][1] - under(said[0]) - 16.0).abs() < 0.6, "{said:?}");
+    assert!(
+        (said[2][1] - under(keys[0]) - 24.0).abs() < 0.6,
+        "{said:?} {keys:?}"
+    );
+    // A reply's lines stay short enough to read.
+    let wide = said[5][2];
+    assert!(
+        wide > 600.0 && wide <= crate::view::timeline::REPLY_WIDTH + 0.5,
+        "{wide}"
+    );
+}
+
+#[test]
+fn a_long_answer_stops_following_once_its_question_reaches_the_top() {
+    let mut s = state();
+    s.thinking = vec![("now".into(), "alpha".into(), String::new())];
+    s.messages = (0..12)
+        .map(|i| json!({"id":i,"entry":i,"role":"assistant","text":format!("earlier {i}")}))
+        .chain([
+            json!({"id":40,"entry":40,"role":"user","task_id":"now","text":"问一个问题"}),
+            json!({"id":41,"entry":41,"role":"assistant","task_id":"now","text":"先说一句。",
+                "streaming":true}),
+        ])
+        .collect();
+    let mut rt = runtime(s, (1120.0, 620.0));
+    let grow = |rt: &mut Runtime<State>, lines: usize| {
+        rt.upd(|s| {
+            let mut messages = s.messages.clone();
+            messages[13]["text"] = json!("又写了一段。\n\n".repeat(lines));
+            s.replace_messages(messages);
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let asked = |rt: &Runtime<State>| {
+        let all = rt.elements();
+        let found = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("message-bubble") && e.path.contains("message-40/"));
+        found.map(|e| e.rect[1])
+    };
+    grow(&mut rt, 3);
+    // Still room: the view follows the newest words.
+    assert!(!rt.state.chat_away && rt.no("chat-latest"));
+    // Words arrive a little at a time.
+    for lines in (8..=60).step_by(4) {
+        grow(&mut rt, lines);
+    }
+    let top = rect(&rt, "chat-scroll")[1];
+    let at = asked(&rt).expect("the question is still in view");
+    assert!(rt.state.chat_away && rt.has("chat-latest"));
+    assert!(at >= top && at < top + 40.0, "{at} {top}");
+    // Going back to the newest words follows them again, and is not pulled back.
+    rt.update(|_, tx| tx.scroll_to_bottom("chat-scroll"));
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    for lines in (64..=80).step_by(4) {
+        grow(&mut rt, lines);
+    }
+    assert!(!rt.state.chat_away && asked(&rt).is_none_or(|at| at < top));
+}
+
+#[test]
 fn question_prompt_links_are_clickable_right_clickable_and_copyable() {
     const URL: &str = "https://example.com/assets/release-notes-20261210.js";
     let mut s = state();

@@ -771,6 +771,8 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
+        // Once for each turn; "Back to latest" follows the end again.
+        .stick_bottom_stop_at(super::timeline::asked_row(s).unwrap_or_default(), 8.0)
         .on_at_bottom_if(|s: &mut State, at| {
             if s.chat_away != at {
                 return false;

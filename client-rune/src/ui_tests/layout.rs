@@ -3067,7 +3067,7 @@ fn reply_card_reads_top_down_as_one_form() {
     let long = "A sentence that runs well past the width of the card under it. ".repeat(4);
     for sentence in ["Short.", &long] {
         let (card, words) = width(sentence);
-        assert!(words > 700. && (card - words).abs() < 0.5, "{card} {words}");
+        assert!(words > 600. && (card - words).abs() < 0.5, "{card} {words}");
     }
 }
 
