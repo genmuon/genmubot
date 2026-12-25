@@ -221,8 +221,9 @@ impl<'a> Checklist<'a> {
         history: bool,
         headed: bool,
         show_slots: bool,
-        width: f32,
+        s: &State,
     ) -> El {
+        let (width, reduced) = (island_dock::window_width(s), s.motion.reduced_motion());
         let total = self.rows.len();
         let done = self.done;
         let label = format!("{} {done}/{total}", tr("任务清单"));
@@ -247,15 +248,35 @@ impl<'a> Checklist<'a> {
             let start = focus
                 .saturating_sub(capacity - 1)
                 .min(total.saturating_sub(capacity));
-            let slots = (start..total.min(start + capacity)).map(|i| {
-                let status = &self.rows[i].1;
-                if status == "completed" {
-                    self.token(k, id, i, true)
+            let at_work = |i: usize| self.active && self.rows[i].1 == "in_progress";
+            let window = start..total.min(start + capacity);
+            let stops = window.clone().map(|i| {
+                let stop = if self.rows[i].1 == "completed" {
+                    working::Stop::Done
+                } else if at_work(i) {
+                    working::Stop::Now(format!("{}/{total}", i + 1))
                 } else {
-                    dot(k, self.active && status == "in_progress")
-                }
+                    working::Stop::Ahead
+                };
+                (i, stop)
             });
-            control = control.child(counter(k, done, total, slots));
+            control = control.child(working::trail(k, id, stops, reduced));
+            // The pill says where the plan stands; with none at work the count does.
+            if !window.clone().any(at_work) {
+                control = control.child(
+                    text(format!("{done}/{total}"))
+                        .font(theme::tnum(font(k, 12.0, 600.0)))
+                        .color(k.c.text_accent)
+                        .max_lines(1)
+                        .ml(6.0)
+                        .key(format!("{id}-count"))
+                        .transition(rune::Transition::opacity())
+                        .transition_motion(
+                            rune::Curve::tween(0.3, rune::Easing::EASE_IN),
+                            rune::Anim::INSTANT,
+                        ),
+                );
+            }
         } else {
             control = control
                 .min_h(24.0)
@@ -374,14 +395,7 @@ impl<'a> Checklist<'a> {
             .filter(|_| self.complete)
             .map(|&(i, _)| i);
         let show_slots = (self.live && self.done < self.rows.len()) || landing.is_some();
-        let control = self.control(
-            k,
-            &id,
-            history,
-            headed,
-            show_slots,
-            island_dock::window_width(s),
-        );
+        let control = self.control(k, &id, history, headed, show_slots, s);
         if !show_slots {
             let rows = history.then(|| self.items(k, &id, history, landing));
             return (None, Some((control, rows)));

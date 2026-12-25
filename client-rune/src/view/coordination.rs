@@ -715,9 +715,16 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
                 .grow(1.0),
         )
         .children((!narrow).then(|| {
-            parts::progress(k, ratio, k.c.success.fg, count.into())
-                .w(96.0)
-                .self_center()
+            working::ticks(
+                k,
+                ratio,
+                16,
+                k.c.success.fg,
+                count.into(),
+                s.motion.reduced_motion(),
+            )
+            .w(96.0)
+            .self_center()
         }))
         .child(caption(k, count).self_center());
     if narrow {

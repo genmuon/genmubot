@@ -34,6 +34,79 @@ fn plan_step(text: &str, status: &str, secs: u64, tools: &[&str]) -> crate::pres
     )
 }
 
+/// GENMUBOT_SCENE_PLAY=call|fan|plan|update: a scene's work moves on by the clock, for a
+/// `--strip` or `--video` of the marks in `view::working`. `call` has the first Bot at work
+/// call one tool after another, `fan` has it hand out three subtasks, `plan` walks its plan
+/// step by step with the chat's side panel open, and `update` fills a download.
+pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(mode) = MODE.get_or_init(|| std::env::var("GENMUBOT_SCENE_PLAY").ok()) else {
+        return false;
+    };
+    if !s.fixture {
+        return false;
+    }
+    tx.wake_after(std::time::Duration::from_millis(50));
+    let from = s.boot["_rune_fixture_play_from"].as_f64().unwrap_or(time);
+    s.boot["_rune_fixture_play_from"] = from.into();
+    let t = time - from;
+    let beat = (t * 20.0) as i64;
+    if s.boot["_rune_fixture_play_beat"] == beat {
+        return false;
+    }
+    s.boot["_rune_fixture_play_beat"] = beat.into();
+    let task = s.thinking.first().map(|(task, ..)| task.clone());
+    match (mode.as_str(), task) {
+        ("call", Some(_)) => {
+            const KINDS: [&str; 4] = ["search", "read", "command", "github"];
+            let turn = (t / 2.0) as usize;
+            s.thinking[0].2 = format!("{}:{turn}", KINDS[turn % KINDS.len()]);
+        }
+        ("fan", Some(task)) => {
+            let status = |end: f64| if t >= end { "done" } else { "running" };
+            let steps = json!([
+                {"kind":"read","text":"src/money.rs","status":"done"},
+                {"kind":"subtask","text":"Check the ledger export","status":status(2.6)},
+                {"kind":"subtask","text":"Review the rounding tests","status":status(1.8)},
+                {"kind":"subtask","text":"Read the tax rules","status":status(3.4)}
+            ]);
+            let mut messages = s.messages.clone();
+            if let Some(reply) = messages
+                .iter_mut()
+                .find(|m| m["task_id"] == task.as_str() && m["role"] == "assistant")
+            {
+                reply["run_steps"] = steps;
+            }
+            crate::view::working::advance(s, &messages, tx);
+            s.messages = messages;
+            s.thinking[0].2 = "subtask:1".into();
+        }
+        ("plan", Some(task)) => {
+            s.chat_side = true;
+            let done = ((t - 0.6).max(0.0) / 1.4) as usize;
+            let plan = ["Plan", "Search", "Check", "Write"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let status = match i.cmp(&done) {
+                        std::cmp::Ordering::Less => "completed",
+                        std::cmp::Ordering::Equal => "in_progress",
+                        std::cmp::Ordering::Greater => "pending",
+                    };
+                    plan_step(name, status, 0, &[])
+                })
+                .collect();
+            let mut plans = s.plans.clone();
+            plans.insert(task, plan);
+            crate::view::steps::advance(s, &plans, &[], tx);
+            s.plans = plans;
+        }
+        ("update", _) => s.update_percent = (t * 20.0).min(100.0) as _,
+        _ => return false,
+    }
+    true
+}
+
 pub fn signed_in_genmu(s: &mut State) {
     shared::signed_in_genmu_with(s, settings);
 }
