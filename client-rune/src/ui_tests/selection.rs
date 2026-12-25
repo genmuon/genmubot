@@ -217,7 +217,7 @@ fn select_all_in_a_code_block_takes_its_code_alone() {
         key: Key::Command('a'),
         mods: Mods {
             cmd: true,
-            logo: true,
+            ctrl: !cfg!(target_os = "macos"),
             ..Mods::default()
         },
     });
