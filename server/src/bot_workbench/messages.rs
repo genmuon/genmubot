@@ -342,17 +342,8 @@ pub fn go_first(c: &Connection, halted: &str, task: &str) -> rusqlite::Result<us
 /// A member's turn in a room. Its brief is written when the turn starts. It runs in a tab of the
 /// member's for that room ([`rooms::thread`]), which no list shows: the group's session and the
 /// member's own chats never pick each other up or cut each other short.
+/// `note` is a word for the member after its brief.
 pub fn room_turn(
-    a: &crate::App,
-    tx: &Connection,
-    bot: &str,
-    room: &str,
-    hops: i64,
-) -> Result<String, ApiError> {
-    room_turn_told(a, tx, bot, room, hops, "")
-}
-/// [`room_turn`] with a word for the member after its brief.
-pub fn room_turn_told(
     a: &crate::App,
     tx: &Connection,
     bot: &str,

@@ -373,7 +373,7 @@ async fn save_connector(
     }
     let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
     a.sync.bump_boot();
-    if result.is_ok() && a.hooks.telemetry().enabled(&a) {
+    if result.is_ok() {
         let category = if id == "github" {
             "github"
         } else if connectors::added(&id) {
@@ -381,13 +381,18 @@ async fn save_connector(
         } else {
             "oauth_connector"
         };
-        a.hooks.telemetry().track(
-            &a,
-            "connector.connected",
-            json!({"category": category, "provider": id}),
-        );
+        track_connected(&a, category, &id);
     }
     result
+}
+fn track_connected(a: &App, category: &str, provider: &str) {
+    if a.hooks.telemetry().enabled(a) {
+        a.hooks.telemetry().track(
+            a,
+            "connector.connected",
+            json!({"category": category, "provider": provider}),
+        );
+    }
 }
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors.verify(&a, &id).await.map(Json).map_err(bad)
@@ -458,13 +463,7 @@ async fn add_connector(
             .map_err(bad);
         if result.is_ok() {
             a.sync.bump_boot();
-            if a.hooks.telemetry().enabled(&a) {
-                a.hooks.telemetry().track(
-                    &a,
-                    "connector.connected",
-                    json!({"category": "mcp_custom", "provider": "mcp_stdio"}),
-                );
-            }
+            track_connected(&a, "mcp_custom", "mcp_stdio");
         }
         return result;
     }
@@ -486,13 +485,7 @@ async fn add_connector(
         .map_err(bad);
     if result.is_ok() {
         a.sync.bump_boot();
-        if a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "mcp_custom", "provider": "mcp_http"}),
-            );
-        }
+        track_connected(&a, "mcp_custom", "mcp_http");
     }
     result
 }
@@ -533,13 +526,7 @@ async fn import_connectors(
     let result = a.connectors.import_mcp_json(&a, &raw).await.map_err(bad)?;
     if result["added"].as_array().is_some_and(|a| !a.is_empty()) {
         a.sync.bump_boot();
-        if a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "mcp_custom", "provider": "mcp_import"}),
-            );
-        }
+        track_connected(&a, "mcp_custom", "mcp_import");
     }
     Ok(Json(result))
 }
@@ -634,12 +621,8 @@ async fn oauth_callback(
         Ok(Some(scope)) => {
             if let Some(state) = back.state.as_deref() {
                 if let Some(done) = mail::microsoft::finish(&a, code, state, Some(&scope)).await {
-                    if done && a.hooks.telemetry().enabled(&a) {
-                        a.hooks.telemetry().track(
-                            &a,
-                            "connector.connected",
-                            json!({"category": "mail", "provider": "outlook"}),
-                        );
+                    if done {
+                        track_connected(&a, "mail", "outlook");
                     }
                     return if is_forwarded {
                         Json(json!({"connected": done.then_some(mail::CONNECTOR)})).into_response()
@@ -675,18 +658,12 @@ async fn oauth_callback(
                 _ => None,
             };
             if let Some(id) = connected {
-                if a.hooks.telemetry().enabled(&a) {
-                    let category = if id == "github" {
-                        "github"
-                    } else {
-                        "oauth_connector"
-                    };
-                    a.hooks.telemetry().track(
-                        &a,
-                        "connector.connected",
-                        json!({"category": category, "provider": id}),
-                    );
-                }
+                let category = if id == "github" {
+                    "github"
+                } else {
+                    "oauth_connector"
+                };
+                track_connected(&a, category, id);
             }
             // Desktop callbacks never send vendor errors, codes, state or tokens to a page/log.
             return if is_forwarded {
@@ -733,12 +710,8 @@ async fn github_wait(
         .map(Json)
         .map_err(bad);
     if let Ok(Json(ref value)) = reply {
-        if value["status"] == "connected" && a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "github", "provider": "github"}),
-            );
+        if value["status"] == "connected" {
+            track_connected(&a, "github", "github");
         }
     }
     reply

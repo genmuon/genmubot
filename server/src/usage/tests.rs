@@ -684,29 +684,6 @@ fn calls_on_a_vendors_key_are_counted_and_reported_apart() {
 }
 
 #[test]
-fn a_database_from_before_the_vendor_mark_is_counted_again() {
-    let (dir, usage) = fixture();
-    let c = Connection::open(dir.path().join("usage.sqlite3")).unwrap();
-    c.execute_batch(
-        "CREATE TABLE calls(id TEXT PRIMARY KEY,provider TEXT NOT NULL,model TEXT NOT NULL,speed TEXT NOT NULL,at INTEGER NOT NULL,input INTEGER NOT NULL,cached INTEGER NOT NULL,cache_write INTEGER NOT NULL,output INTEGER NOT NULL,api INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-         INSERT INTO calls VALUES('x','claude','m','',0,1,0,0,1,0);
-         CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,mtime INTEGER NOT NULL,offset INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID;
-         INSERT INTO files VALUES('f',1,1,1,'');",
-    )
-    .unwrap();
-    drop(c);
-    let c = usage.open().unwrap();
-    let left: i64 = c
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM calls)+(SELECT COUNT(*) FROM files)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(left, 0);
-}
-
-#[test]
 fn merge_multi_year_daily_usage() {
     let mut daily = Vec::new();
     for day in 0..1095 {
@@ -783,12 +760,8 @@ fn another_computers_usage_adds_into_the_same_days_and_models() {
 fn only_the_earlier_primaries_calls_are_left_out() {
     let data = tempfile::tempdir().unwrap();
     assert!(cut_off(data.path()).is_empty());
-    // B took over from A, and now hands on to the next: both A's and its own.
     std::fs::write(data.path().join(PRIMARY_SINCE), r#"{"mac-a":5}"#).unwrap();
-    let handed = handed_on(data.path(), Some("mac-b".into()), 9);
-    assert_eq!(handed.len(), 2);
-    assert_eq!((handed["mac-a"], handed["mac-b"]), (5, 9));
-    assert!(!handed.contains_key("mac-c"));
+    assert_eq!(cut_off(data.path()), HashMap::from([("mac-a".into(), 5)]));
 }
 
 #[tokio::test]

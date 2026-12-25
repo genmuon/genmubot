@@ -198,6 +198,7 @@ fn write_object_atomic(
 
 /// The workspace now. `None` when it is past the limits or cannot be read.
 /// An oversized workspace keeps its previous snapshot under the usual retention policy.
+#[cfg(test)]
 pub fn take(store: &Path, root: &Path) -> Option<Snapshot> {
     take_with_read_dir(store, root, true, |dir| std::fs::read_dir(dir))
 }
@@ -1043,47 +1044,17 @@ fn read_checkpoint_events(
     created_at: String,
 ) -> rusqlite::Result<Option<TurnCheckpoint>> {
     let mut events = c.prepare(
-        "SELECT e.id, e.kind, e.data FROM events e
-         WHERE e.task_id=?1 AND e.kind IN ('file_changes','files_reverted')
-         ORDER BY e.id ASC",
+        "SELECT id, data FROM events WHERE task_id=?1 AND kind='file_changes' ORDER BY id DESC",
     )?;
-    let mut event_id = None;
-    let mut changes: Option<Value> = None;
-    let mut reverted_files = BTreeSet::new();
-    for row in events.query_map([task], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (id, kind, data) = row?;
-        let Ok(parsed) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        if kind == "file_changes" {
-            event_id = Some(id);
-            reverted_files.clear();
-            if let Some(arr) = parsed.get("reverted_files").and_then(Value::as_array) {
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            }
-            changes = Some(parsed);
-        } else if kind == "files_reverted" {
-            if let Some(arr) = parsed.get("reverted_files").and_then(Value::as_array) {
-                reverted_files.clear();
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            } else if let Some(arr) = parsed.get("reverted").and_then(Value::as_array) {
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            }
+    let mut last = None;
+    for row in events.query_map([task], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+        let (id, data) = row?;
+        if let Ok(changes) = serde_json::from_str::<Value>(&data) {
+            last = Some((id, changes));
+            break;
         }
     }
-    let Some((event_id, changes)) = event_id.zip(changes) else {
+    let Some((event_id, changes)) = last else {
         return Ok(None);
     };
     if changes["view_only"] == true {
@@ -1098,6 +1069,12 @@ fn read_checkpoint_events(
     if all_paths.is_empty() {
         return Ok(None);
     }
+    let reverted_files = changes["reverted_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
     Ok(Some(TurnCheckpoint {
         task_id: task.to_owned(),
         event_id,
@@ -1334,6 +1311,16 @@ struct PreparedRollback {
     target_thread: String,
 }
 
+/// Whether the Bot that ran `task` has a turn queued or going.
+fn bot_busy(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
+         AND status IN ('queued','running'))",
+        [task],
+        |r| r.get(0),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_turn_rollback(
     a: &App,
@@ -1408,13 +1395,7 @@ fn prepare_turn_rollback(
         }
         if !dry_run {
             // In a group the turn is a member's run: that Bot is the one that must be idle.
-            let busy: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-                 AND status IN ('queued','running'))",
-                [task],
-                |r| r.get(0),
-            )?;
-            if busy {
+            if bot_busy(&c, task)? {
                 return Err(conflict(busy_msg));
             }
         }
@@ -1422,13 +1403,7 @@ fn prepare_turn_rollback(
         let plan = build_rollback_plan(a, &c, headers, target_cp, target_paths, cumulative)?;
         if !dry_run && plan.len() > 1 {
             for (cp, _) in &plan {
-                let busy: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-                     AND status IN ('queued','running'))",
-                    [&cp.task_id],
-                    |r| r.get(0),
-                )?;
-                if busy {
+                if bot_busy(&c, &cp.task_id)? {
                     return Err(conflict(busy_msg));
                 }
             }

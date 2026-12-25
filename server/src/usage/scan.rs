@@ -3,34 +3,10 @@ use super::*;
 
 /// Milliseconds since the epoch for `2026-11-01T08:45:38.318Z`, or the same time in `+00:00`.
 pub fn millis(text: &str) -> Option<i64> {
-    let text = text
-        .strip_suffix('Z')
-        .or_else(|| text.strip_suffix("+00:00"))?;
-    let (stamp, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if stamp.len() != 19 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * m + 2) / 5 + day - 1;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
-    let milliseconds = fraction
-        .bytes()
-        .take(3)
-        .zip([100, 10, 1])
-        .map(|(digit, scale)| i64::from(digit - b'0') * scale)
-        .sum::<i64>();
-    Some(seconds * 1000 + milliseconds)
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .filter(|at| at.offset().local_minus_utc() == 0)
+        .map(|at| at.timestamp_millis())
 }
 
 fn token(value: &Value) -> i64 {

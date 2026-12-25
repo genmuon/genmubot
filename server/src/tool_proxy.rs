@@ -547,52 +547,15 @@ impl WarmToolLease {
         }
     }
 
-    fn active_turn(&self) -> Option<Arc<ActiveTurn>> {
-        if *self.shutdown.borrow() {
-            return None;
-        }
-        let turn = self.active.read().unwrap().clone()?;
-        turn.is_active().then_some(turn)
-    }
-
-    /// Execute a tool directly in-process against the currently armed turn.
-    pub async fn execute(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        let Some(turn) = self.active_turn() else {
-            return Err("Tool capability denied".into());
-        };
-        let shutdown = self.shutdown.subscribe();
-        let fut = async move {
-            let _permit = permit(&turn.busy, name).await;
-            if !turn.is_active() || *shutdown.borrow() {
-                return Err("Tool capability denied".into());
-            }
-            if !turn.grants(name) {
-                return Err("This tool was not granted to this run".into());
-            }
-            if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
-                return Err("Tool call limit reached for this run".into());
-            }
-            let result = turn
-                .invoke(shutdown.clone(), name.to_owned(), arguments)
-                .await;
-            if !turn.is_active() || *shutdown.borrow() {
-                return Err("Tool capability denied".into());
-            }
-            result
-        };
-        tokio::time::timeout(limit(name), fut)
-            .await
-            .map_err(|_| "Tool request timed out".to_string())?
-    }
-
     /// Put an approval card through the currently armed turn's executor.
     pub async fn ask_permission(&self, tool_name: &str, input: Value) -> bool {
-        self.execute(
-            crate::approvals::permission::TOOL,
-            json!({"tool_name": tool_name, "input": input}),
-        )
-        .await
-        .is_ok_and(|answer| answer["behavior"] == "allow")
+        self.config
+            .call(
+                crate::approvals::permission::TOOL,
+                json!({"tool_name": tool_name, "input": input}),
+            )
+            .await
+            .is_ok_and(|answer| answer["behavior"] == "allow")
     }
 }
 
@@ -1201,9 +1164,9 @@ pub(crate) mod tests {
             post_status("/call", json!({"name":"echo","arguments":{}})).await,
             StatusCode::FORBIDDEN
         );
-        assert!(lease.execute("echo", json!({})).await.is_err());
+        assert!(!lease.ask_permission("Bash", json!({})).await);
 
-        // Armed via TurnGuard: /list, /call, in-process execute, and ask_permission all succeed.
+        // Armed via TurnGuard: /list, /call and ask_permission all succeed.
         let execute: Executor = Arc::new(|name, args| {
             Box::pin(async move {
                 if name == crate::approvals::permission::TOOL {
@@ -1223,14 +1186,9 @@ pub(crate) mod tests {
             let _guard = lease.arm(tools.clone(), execute.clone(), stop_rx.clone());
             assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
             assert!(config.call("unlisted", json!({})).await.is_err());
-            assert!(lease.execute("unlisted", json!({})).await.is_err());
             assert_eq!(
                 config.call("echo", json!({"v": 1})).await.unwrap()["args"]["v"],
                 1
-            );
-            assert_eq!(
-                lease.execute("echo", json!({"v": 2})).await.unwrap()["args"]["v"],
-                2
             );
             assert!(lease.ask_permission("Bash", json!({"command": "ls"})).await);
             assert!(!lease.ask_permission("Files", json!({})).await);
@@ -1242,7 +1200,7 @@ pub(crate) mod tests {
             post_status("/call", json!({"name":"echo","arguments":{}})).await,
             StatusCode::FORBIDDEN
         );
-        assert!(lease.execute("echo", json!({})).await.is_err());
+        assert!(!lease.ask_permission("Bash", json!({})).await);
 
         // Stop signal revokes an armed turn immediately before TurnGuard drops.
         {

@@ -40,8 +40,8 @@ pub fn failed(data: &FsPath) -> Option<String> {
     std::fs::read_to_string(data.join(FAILED)).ok()
 }
 
-/// At start, before anything opens: a move asked for, then every Bot folder still elsewhere
-/// (older releases kept them in the data folder) into `Bot/`. The space to use is returned.
+/// At start, before anything opens: a move asked for, then `Bot/`, where new Bots are made. The
+/// space to use is returned.
 /// `wait` tells the app, which gives a start two minutes, that a long copy is still going.
 pub fn settle(c: &Connection, data: &FsPath, home: &FsPath, wait: bool) -> PathBuf {
     std::thread::scope(|s| {
@@ -148,8 +148,13 @@ fn settle_now(c: &Connection, data: &FsPath, home: &FsPath) -> PathBuf {
         }
         let _ = std::fs::remove_file(data.join(MOVING));
     }
-    if let Err(error) = adopt(c, data, &root.join(BOTS)) {
-        eprintln!("Some Bot folders stayed where they were: {error}");
+    match crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+        .create(root.join(BOTS))
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            eprintln!("The Bots' folder was not made: {e}");
+        }
+        _ => {}
     }
     root
 }
@@ -395,7 +400,7 @@ fn same(from: &FsPath, to: &FsPath) -> Result<(), String> {
             if meta.file_type().is_symlink() {
                 continue;
             }
-            // Neither `mirror` nor `copy_tree` brings one.
+            // `mirror` brings none.
             if crate::attachments::workspace_files::is_special(meta.file_type()) {
                 continue;
             }
@@ -503,104 +508,13 @@ pub fn free(dir: &FsPath, name: &str, own: Option<&FsPath>) -> PathBuf {
         .unwrap_or_else(|| dir.join(base))
 }
 
-fn is_cross_device(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::CrossesDevices {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(18)
-    }
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(17)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-/// Moves a Bot's folder to `to` and has everything that named it follow.
+/// Moves a Bot's folder to `to`, on the same disk, and has everything that named it follow.
 pub fn rehome(c: &Connection, from: &FsPath, to: &FsPath) -> Result<(), String> {
-    match std::fs::rename(from, to) {
-        Ok(()) => {
-            return crate::backup::rewrite(c, |path| moved(path, from, to), false).map_err(|e| {
-                let _ = std::fs::rename(to, from);
-                e.to_string()
-            });
-        }
-        Err(e) if !is_cross_device(&e) => return Err(e.to_string()),
-        Err(_) => {}
-    }
-    crate::backup::copy_tree(from, to)
-        .and_then(|()| same(from, to).map_err(std::io::Error::other))
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(to);
-            e.to_string()
-        })?;
-    if let Err(e) = crate::backup::rewrite(c, |path| moved(path, from, to), false) {
-        let _ = std::fs::remove_dir_all(to);
-        return Err(e.to_string());
-    }
-    if let Err(error) = std::fs::remove_dir_all(from) {
-        eprintln!("The old Bot folder was not all deleted: {error}");
-    }
-    Ok(())
-}
-
-/// Every live Bot's folder Genmubot made, moved under `bots` and named after the Bot. A copy of
-/// what they were is taken first.
-fn adopt(c: &Connection, data: &FsPath, bots: &FsPath) -> Result<(), String> {
-    // New Bots are made in it, even on a first start with none to move.
-    match crate::service::private_dir(std::fs::DirBuilder::new().recursive(true)).create(bots) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    let rows = c
-        .prepare(
-            "SELECT b.name,w.project FROM managed_bot_workspaces w JOIN bots b ON b.id=w.bot_id
-             LEFT JOIN bot_metadata m ON m.bot_id=b.id
-             WHERE m.deleted_at IS NULL ORDER BY b.created_at,b.id",
-        )
-        .and_then(|mut q| {
-            q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|e| e.to_string())?;
-    let here = bots.canonicalize().ok().map(|p| plain(&p));
-    let away: Vec<_> = rows
-        .into_iter()
-        .filter(|(_, project)| {
-            let project = FsPath::new(project);
-            project.is_dir()
-                && !here
-                    .as_deref()
-                    .is_some_and(|h| project.parent().is_some_and(|p| same_path(p, h)))
-        })
-        .collect();
-    if away.is_empty() {
-        return Ok(());
-    }
-    let bots = bots
-        .canonicalize()
-        .map(|p| plain(&p))
-        .map_err(|e| e.to_string())?;
-    crate::backup::take(
-        data,
-        &data.join("bot-workspaces"),
-        // `backup::dir`, beside this data folder.
-        &data.with_file_name("backups"),
-        "before-space",
-        crate::backup::Scope::Daily,
-    )
-    .map_err(|e| e.to_string())?;
-    for (name, project) in away {
-        let to = free(&bots, &name, None);
-        rehome(c, FsPath::new(&project), &to)?;
-    }
-    Ok(())
+    std::fs::rename(from, to).map_err(|e| e.to_string())?;
+    crate::backup::rewrite(c, |path| moved(path, from, to), false).map_err(|e| {
+        let _ = std::fs::rename(to, from);
+        e.to_string()
+    })
 }
 
 #[derive(Deserialize)]
@@ -747,11 +661,7 @@ mod tests {
         std::fs::write(old.join("mine.md"), "mine").unwrap();
         std::fs::write(old.join("Bot/Ann/MEMORY.md"), "ann").unwrap();
         bot(&c, "ann", "Ann", &old.join("Bot/Ann"));
-        // An older release kept this one in the data folder, under its id.
-        let id = "0b9d6c5e-6b36-4b1e-9b3a-2f4a52b0c001";
-        std::fs::create_dir_all(data.join("bot-workspaces").join(id)).unwrap();
-        std::fs::write(data.join("bot-workspaces").join(id).join("MEMORY.md"), "bo").unwrap();
-        bot(&c, id, "Bo/Bo", &data.join("bot-workspaces").join(id));
+        std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join(CHOSEN), old.to_string_lossy().as_bytes()).unwrap();
         std::fs::write(
             data.join(MOVING),
@@ -767,24 +677,12 @@ mod tests {
             "mine"
         );
         assert_eq!(project(&c, "ann"), new.join("Bot/Ann").to_string_lossy());
-        assert_eq!(
-            std::fs::read_to_string(new.join("Bot/Bo Bo/MEMORY.md")).unwrap(),
-            "bo"
-        );
-        assert_eq!(project(&c, id), new.join("Bot/Bo Bo").to_string_lossy());
         let managed: String = c
-            .query_row(
-                "SELECT project FROM managed_bot_workspaces WHERE bot_id=?1",
-                [id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT project FROM managed_bot_workspaces", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(managed, project(&c, id));
-        // A copy of how they were is kept first.
-        assert!(std::fs::read_dir(home.join("backups"))
-            .unwrap()
-            .next()
-            .is_some());
+        assert_eq!(managed, project(&c, "ann"));
 
         // Done already, the next start leaves it all as it is.
         assert_eq!(settle(&c, &data, &home, false), new);

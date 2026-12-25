@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod change;
-mod csv;
+pub(crate) mod csv;
 mod format;
 mod formula;
 

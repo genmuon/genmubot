@@ -105,8 +105,6 @@ struct Price {
     standard: Rates,
     fast: Option<Rates>,
     ultrafast: Option<Rates>,
-    #[serde(default)]
-    max_input_tokens: Option<u64>,
 }
 
 /// Public LiteLLM model context-window catalog (model name -> max input tokens).
@@ -114,64 +112,13 @@ struct Price {
 static CONTEXT_WINDOWS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Keep the catalog streaming even when a numeric field unexpectedly contains nested data.
-fn catalog_number<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<serde_json::Number>, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Option<serde_json::Number>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional number")
-        }
-        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(serde_json::Number::from_f64(v))
-        }
-        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(Some(v.into()))
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Some(v.into()))
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(Visitor)
-}
-
+/// Nothing where a numeric field unexpectedly holds something else.
 fn de_opt_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-    Ok(catalog_number(d)?.and_then(|n| n.as_f64()))
+    Ok(Value::deserialize(d)?.as_f64())
 }
 
 fn de_opt_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    Ok(catalog_number(d)?.and_then(|n| n.as_u64()))
+    Ok(Value::deserialize(d)?.as_u64())
 }
 
 #[derive(Default, Deserialize)]
@@ -206,59 +153,6 @@ struct RawPriceEntry {
     max_input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64")]
     max_tokens: Option<u64>,
-}
-
-/// Skip non-object entries in the pricing catalog.
-#[derive(Default)]
-struct CatalogObject(Option<RawPriceEntry>);
-
-impl<'de> Deserialize<'de> for CatalogObject {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = CatalogObject;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a catalog object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let entry =
-                    RawPriceEntry::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                Ok(CatalogObject(Some(entry)))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(CatalogObject(None))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(CatalogObject(None))
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
 }
 
 impl RawPriceEntry {
@@ -303,20 +197,18 @@ impl RawPriceEntry {
             self.cache_creation_input_token_cost_ultrafast,
             Some(&standard),
         );
-        let max_input_tokens = self.context_window();
         Some(Price {
             standard,
             fast,
             ultrafast,
-            max_input_tokens,
         })
     }
 }
 
 type PriceCatalog = (HashMap<String, Price>, HashMap<String, u64>);
 
-/// Streams the LiteLLM catalog JSON into compact pricing and context-window tables without
-/// materializing a full `serde_json::Value` DOM.
+/// Streams the LiteLLM catalog JSON into compact pricing and context-window tables, holding one
+/// entry at a time as a `serde_json::Value`.
 fn parse_price_catalog(bytes: &[u8]) -> Result<PriceCatalog, String> {
     struct Catalog {
         prices: HashMap<String, Price>,
@@ -336,10 +228,11 @@ fn parse_price_catalog(bytes: &[u8]) -> Result<PriceCatalog, String> {
                 ) -> Result<Self::Value, A::Error> {
                     let mut prices = HashMap::new();
                     let mut windows = HashMap::new();
-                    while let Some((name, CatalogObject(entry))) =
-                        map.next_entry::<String, CatalogObject>()?
-                    {
-                        let Some(entry) = entry else {
+                    while let Some((name, entry)) = map.next_entry::<String, Value>()? {
+                        if !entry.is_object() {
+                            continue;
+                        }
+                        let Ok(entry) = serde_json::from_value::<RawPriceEntry>(entry) else {
                             continue;
                         };
                         let key = name.trim().to_lowercase();
@@ -714,15 +607,6 @@ impl Usage {
         let _one = self.opening.lock().unwrap();
         let c = Connection::open(&self.path)?;
         c.busy_timeout(Duration::from_secs(5))?;
-        // From before calls said which vendor's key paid for them: counted again from the start.
-        let unmarked: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='calls') AND NOT EXISTS(SELECT 1 FROM pragma_table_info('calls') WHERE name='vendor')",
-            [],
-            |r| r.get(0),
-        )?;
-        if unmarked {
-            c.execute_batch("DROP TABLE calls; DROP TABLE IF EXISTS files;")?;
-        }
         c.execute_batch(SCHEMA)?;
         Ok(UsageConnection {
             db: c,
@@ -855,21 +739,7 @@ impl Usage {
                         |r| r.get::<_, String>(0),
                     )
                     .ok()
-                    .and_then(|text| serde_json::from_str::<HashMap<String, u64>>(&text).ok())
-                    .filter(|m| !m.is_empty())
-                    .or_else(|| {
-                        c.query_row("SELECT value FROM meta WHERE key='prices'", [], |r| {
-                            r.get::<_, String>(0)
-                        })
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<HashMap<String, Price>>(&text).ok())
-                        .map(|prices| {
-                            prices
-                                .into_iter()
-                                .filter_map(|(k, p)| p.max_input_tokens.map(|t| (k, t)))
-                                .collect::<HashMap<_, _>>()
-                        })
-                    });
+                    .and_then(|text| serde_json::from_str::<HashMap<String, u64>>(&text).ok());
                 if let Some(windows) = loaded {
                     cache_context_windows(&windows);
                 }
@@ -1677,9 +1547,8 @@ pub struct Range {
 /// Whose calls before when (milliseconds) are already counted here, as `{"<computer>": since}`:
 /// each primary this one took the place of, with the usage it brought along. Other desktops'
 /// earlier calls never came here, so they still count.
+/// No current version writes it: it stays from desktops that took over before 1.0.10.
 pub const PRIMARY_SINCE: &str = "primary-since";
-/// In a primary's copy for its successor: its own [`PRIMARY_SINCE`] and itself as of now.
-pub const MOVED_FROM: &str = "moved-from";
 
 /// [`PRIMARY_SINCE`] in `data`: none when it never took another's place.
 pub fn cut_off(data: &std::path::Path) -> HashMap<String, i64> {
@@ -1688,12 +1557,6 @@ pub fn cut_off(data: &std::path::Path) -> HashMap<String, i64> {
     said.unwrap_or_default()
 }
 
-/// What a primary hands on with its usage: what it had taken over, and its own until `now`.
-pub fn handed_on(data: &std::path::Path, me: Option<String>, now: i64) -> HashMap<String, i64> {
-    let mut cut = cut_off(data);
-    cut.extend(me.map(|me| (me, now)));
-    cut
-}
 /// This computer's usage, with every other desktop's of the owner's added in (work computers): a
 /// Bot that ran there left its transcripts there. `computers` is each one's own totals.
 pub async fn route(
@@ -2233,11 +2096,6 @@ mod context_window_tests {
                 "max_tokens": 64000
             }
         });
-        let parsed = parse_prices(&doc);
-        assert_eq!(
-            parsed["custom-test-model-alpha"].max_input_tokens,
-            Some(350_000)
-        );
         let windows = parse_context_windows(&doc);
         cache_context_windows(&windows);
 

@@ -56,7 +56,7 @@ pub async fn turn_steps(
 
         let mut stmt = c.prepare(
             "SELECT id, kind, data FROM events
-             WHERE task_id = ?1 AND kind IN ('running','fallback','output', 'tool_result', 'stderr')
+             WHERE task_id = ?1 AND kind IN ('running','fallback','output', 'stderr')
              ORDER BY id ASC",
         )?;
         let rows: Vec<(i64, String, String)> = stmt
@@ -563,31 +563,6 @@ fn build_turn_steps(raw_events: &[(i64, String, String)], usage: &crate::usage::
                         }
                     }
                     _ => {}
-                }
-            }
-            "tool_result" => {
-                let Some(value) = envelope(&parsed) else {
-                    continue;
-                };
-                if let Some(tool_use_id) = value["tool_use_id"].as_str().filter(|s| !s.is_empty()) {
-                    apply_tool_result(&mut steps, tool_use_id, &value);
-                } else if let Some(call_id) = value["call_id"].as_str().filter(|s| !s.is_empty()) {
-                    if let Some(step) = steps.iter_mut().rev().find(|s| s.id == call_id) {
-                        match value["status"].as_str() {
-                            Some("succeeded") => step.status = "done",
-                            Some("failed" | "denied") => step.status = "failed",
-                            _ => {}
-                        }
-                        if step.output.is_none() {
-                            step.output = value["result_pull"]
-                                .as_str()
-                                .map(str::to_owned)
-                                .or_else(|| extract_result_text(&value["content"], false));
-                        }
-                        if step.status == "failed" && step.error.is_none() {
-                            step.error = extract_result_text(&value["error"], true);
-                        }
-                    }
                 }
             }
             "stderr" => {

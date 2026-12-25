@@ -4616,9 +4616,7 @@ async fn stdio_response_skips_server_requests_and_enforces_limits() {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
     );
     let mut reader = tokio::io::BufReader::new(stream.as_bytes());
-    let resp = read_stdio_response(&mut reader, 1, "stub", Duration::from_secs(2))
-        .await
-        .unwrap();
+    let resp = read_stdio_response(&mut reader, 1, "stub").await.unwrap();
     assert_eq!(resp["result"]["ok"], true);
 
     // 2. Error object without string `message` falls back to JSON string, while null error is ignored.
@@ -4637,7 +4635,7 @@ async fn stdio_response_skips_server_requests_and_enforces_limits() {
         "x".repeat(MCP_LIMIT)
     );
     let mut reader = tokio::io::BufReader::new(oversized_line.as_bytes());
-    let err = read_stdio_response(&mut reader, 2, "stub", Duration::from_secs(2))
+    let err = read_stdio_response(&mut reader, 2, "stub")
         .await
         .unwrap_err();
     assert!(err.contains("limit"), "unexpected error: {err}");
@@ -4647,7 +4645,7 @@ async fn stdio_response_skips_server_requests_and_enforces_limits() {
     let repeats = (STDIO_MAX_TOTAL_BYTES / chunk_line.len()) + 2;
     let flood = chunk_line.repeat(repeats);
     let mut reader = tokio::io::BufReader::new(flood.as_bytes());
-    let err = read_stdio_response(&mut reader, 2, "stub", Duration::from_secs(2))
+    let err = read_stdio_response(&mut reader, 2, "stub")
         .await
         .unwrap_err();
     assert!(err.contains("cumulative"), "unexpected error: {err}");
@@ -4655,7 +4653,7 @@ async fn stdio_response_skips_server_requests_and_enforces_limits() {
     // 5. Line count exceeding STDIO_MAX_LINES without a matching response is rejected.
     let many_lines = "noise\n".repeat(STDIO_MAX_LINES + 1);
     let mut reader = tokio::io::BufReader::new(many_lines.as_bytes());
-    let err = read_stdio_response(&mut reader, 2, "stub", Duration::from_secs(2))
+    let err = read_stdio_response(&mut reader, 2, "stub")
         .await
         .unwrap_err();
     assert!(err.contains("lines"), "unexpected error: {err}");

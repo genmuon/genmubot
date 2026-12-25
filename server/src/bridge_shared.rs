@@ -348,9 +348,6 @@ pub(crate) struct ReadFileOpts {
     pub(crate) max_file_bytes: usize,
     pub(crate) max_scan_bytes: usize,
     pub(crate) max_output_bytes: usize,
-    pub(crate) always_numbered: bool,
-    pub(crate) strict_plain_cap: bool,
-    pub(crate) scan_limit_label: &'static str,
 }
 
 pub(crate) struct ReadFileOutcome {
@@ -370,7 +367,7 @@ pub(crate) fn read_file_sync(
     let path = resolve_tool_path(workspace, raw_path, access, true)?;
     let offset = positive_argument(input, "offset", usize::MAX)?;
     let limit = positive_argument(input, "limit", usize::MAX)?;
-    let read_cap = if opts.always_numbered || offset.is_some() || limit.is_some() {
+    let read_cap = if offset.is_some() || limit.is_some() {
         opts.max_scan_bytes
     } else {
         opts.max_file_bytes
@@ -388,10 +385,6 @@ pub(crate) fn read_file_sync(
             .unwrap_or_default();
         files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
-    } else if opts.strict_plain_cap {
-        let bytes = read_file_bounded(&path, read_cap as u64, "4 MiB read")?;
-        files.observe(&path, &bytes, None);
-        (String::from_utf8_lossy(&bytes).into_owned(), false)
     } else {
         let mut file =
             std::fs::File::open(&path).map_err(|e| format!("Failed to open file: {e}"))?;
@@ -414,17 +407,11 @@ pub(crate) fn read_file_sync(
     };
 
     let text = text_owned.as_str();
-    let total_lines = if opts.always_numbered {
-        text.lines().count()
-    } else {
-        0
-    };
-    let content = if opts.always_numbered || offset.is_some() || limit.is_some() {
+    let content = if offset.is_some() || limit.is_some() {
         let start = offset.unwrap_or(1).saturating_sub(1);
         let max_lines = limit.unwrap_or(usize::MAX);
         let mut out = String::new();
         let mut hit_cap = false;
-        let mut yielded = 0usize;
         for (idx, line) in text.lines().enumerate().skip(start).take(max_lines) {
             let formatted = format!("{}: {line}\n", idx + 1);
             if out.len() + formatted.len() > opts.max_output_bytes {
@@ -432,19 +419,14 @@ pub(crate) fn read_file_sync(
                     let end = formatted.floor_char_boundary(opts.max_output_bytes);
                     out.push_str(&formatted[..end]);
                 }
-                if opts.always_numbered {
-                    out.push_str("...[truncated at 64 KiB]");
-                } else {
-                    out.push_str("\n...[truncated at 64 KiB]");
-                }
+                out.push_str("\n...[truncated at 64 KiB]");
                 hit_cap = true;
                 break;
             }
             out.push_str(&formatted);
-            yielded += 1;
         }
-        if !hit_cap && file_truncated && (!opts.always_numbered || start + yielded >= total_lines) {
-            out.push_str(opts.scan_limit_label);
+        if !hit_cap && file_truncated {
+            out.push_str("\n...[truncated at 2 MiB scan limit]");
         }
         out
     } else {
@@ -458,19 +440,15 @@ pub(crate) fn read_file_sync(
     Ok(ReadFileOutcome { content })
 }
 
-#[allow(clippy::too_many_arguments)]
+const MAX_LIST_ENTRIES: usize = 200;
+
 pub(crate) fn list_files_sync(
     workspace: &Path,
     access: Access,
     input: &Value,
-    default_depth: usize,
-    max_depth_cap: usize,
-    max_entries: usize,
-    mark_symlinks: bool,
-    sort_output: bool,
 ) -> Result<(Vec<String>, bool), String> {
     let path_str = optional_path(input)?;
-    let max_depth = positive_argument(input, "max_depth", max_depth_cap)?.unwrap_or(default_depth);
+    let max_depth = positive_argument(input, "max_depth", 10)?.unwrap_or(3);
     let root = resolve_tool_path(workspace, path_str, access, false)?;
     if !root.is_dir() {
         return Err(format!("Not a directory: {path_str}"));
@@ -489,13 +467,11 @@ pub(crate) fn list_files_sync(
         access: Access,
         max_depth: usize,
         depth: usize,
-        max_entries: usize,
-        mark_symlinks: bool,
         out: &mut Vec<String>,
         truncated: &mut bool,
     ) {
-        if depth >= max_depth || out.len() >= max_entries {
-            if out.len() >= max_entries {
+        if depth >= max_depth || out.len() >= MAX_LIST_ENTRIES {
+            if out.len() >= MAX_LIST_ENTRIES {
                 *truncated = true;
             }
             return;
@@ -506,7 +482,7 @@ pub(crate) fn list_files_sync(
         let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
         children.sort();
         for path in children {
-            if out.len() >= max_entries {
+            if out.len() >= MAX_LIST_ENTRIES {
                 *truncated = true;
                 return;
             }
@@ -528,11 +504,9 @@ pub(crate) fn list_files_sync(
                         continue;
                     }
                 }
-                if mark_symlinks {
-                    let rel = path.strip_prefix(base).unwrap_or(&path);
-                    out.push(format!("{}@", rel.to_string_lossy().replace('\\', "/")));
-                    continue;
-                }
+                let rel = path.strip_prefix(base).unwrap_or(&path);
+                out.push(format!("{}@", rel.to_string_lossy().replace('\\', "/")));
+                continue;
             }
             let rel = path.strip_prefix(base).unwrap_or(&path);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -545,8 +519,6 @@ pub(crate) fn list_files_sync(
                     access,
                     max_depth,
                     depth + 1,
-                    max_entries,
-                    mark_symlinks,
                     out,
                     truncated,
                 );
@@ -563,14 +535,10 @@ pub(crate) fn list_files_sync(
         access,
         max_depth,
         0,
-        max_entries,
-        mark_symlinks,
         &mut entries,
         &mut truncated,
     );
-    if sort_output {
-        entries.sort();
-    }
+    entries.sort();
     Ok((entries, truncated))
 }
 
@@ -580,16 +548,7 @@ pub(crate) struct GrepMatch {
     pub(crate) text: String,
 }
 
-pub(crate) struct GrepOpts {
-    pub(crate) default_max_matches: usize,
-    pub(crate) max_matches_cap: usize,
-    pub(crate) max_output_bytes: Option<usize>,
-    pub(crate) rel_to_workspace: bool,
-    pub(crate) clip_bytes: usize,
-    pub(crate) skip_node_modules_target: bool,
-    pub(crate) skip_all_symlinks: bool,
-    pub(crate) strict_utf8: bool,
-}
+const MAX_GREP_OUTPUT_BYTES: usize = 64 * 1024;
 
 struct GrepState {
     matches: Vec<GrepMatch>,
@@ -604,7 +563,6 @@ pub(crate) fn grep_search_sync(
     workspace: &Path,
     access: Access,
     input: &Value,
-    opts: GrepOpts,
 ) -> Result<(Vec<GrepMatch>, bool), String> {
     let pattern = input["pattern"]
         .as_str()
@@ -618,17 +576,8 @@ pub(crate) fn grep_search_sync(
     } else {
         false
     };
-    let max_matches = positive_argument(input, "max_matches", opts.max_matches_cap)?
-        .unwrap_or(opts.default_max_matches);
+    let max_matches = positive_argument(input, "max_matches", 100)?.unwrap_or(100);
     let target = resolve_tool_path(workspace, path_str, access, false)?;
-    let canon_ws = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_owned());
-    let base_for_rel = if opts.rel_to_workspace {
-        &canon_ws
-    } else {
-        &target
-    };
     let needle = if case_insensitive {
         pattern.to_lowercase()
     } else {
@@ -643,23 +592,17 @@ pub(crate) fn grep_search_sync(
         truncated: false,
     };
 
-    #[allow(clippy::too_many_arguments)]
     fn walk(
         base_for_rel: &Path,
-        canon_ws: &Path,
         path: &Path,
-        access: Access,
         needle: &str,
         case_insensitive: bool,
         max_matches: usize,
-        opts: &GrepOpts,
         depth: usize,
         state: &mut GrepState,
     ) {
         if state.matches.len() >= max_matches
-            || opts
-                .max_output_bytes
-                .is_some_and(|cap| state.output_bytes >= cap)
+            || state.output_bytes >= MAX_GREP_OUTPUT_BYTES
             || state.files_scanned >= MAX_GREP_FILES
             || state.bytes_scanned >= MAX_GREP_TOTAL_BYTES
             || Instant::now() >= state.deadline
@@ -670,24 +613,9 @@ pub(crate) fn grep_search_sync(
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
-        if meta.file_type().is_symlink() {
-            if opts.skip_all_symlinks {
-                return;
-            }
-            if access != Access::Full {
-                let Ok(real) = path.canonicalize() else {
-                    return;
-                };
-                if !real.starts_with(canon_ws) {
-                    return;
-                }
-            }
-        }
         if meta.is_dir() {
             if depth >= MAX_GREP_DEPTH {
-                if opts.skip_all_symlinks {
-                    state.truncated = true;
-                }
+                state.truncated = true;
                 return;
             }
             if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
@@ -700,21 +628,15 @@ pub(crate) fn grep_search_sync(
             children.sort();
             for child in children {
                 let name = child.file_name().and_then(|n| n.to_str());
-                if name == Some(".git")
-                    || (opts.skip_node_modules_target
-                        && matches!(name, Some("node_modules" | "target")))
-                {
+                if matches!(name, Some(".git" | "node_modules" | "target")) {
                     continue;
                 }
                 walk(
                     base_for_rel,
-                    canon_ws,
                     &child,
-                    access,
                     needle,
                     case_insensitive,
                     max_matches,
-                    opts,
                     depth + 1,
                     state,
                 );
@@ -732,18 +654,11 @@ pub(crate) fn grep_search_sync(
             return;
         };
         state.bytes_scanned = state.bytes_scanned.saturating_add(bytes.len() as u64);
-        if (opts.strict_utf8 && bytes.contains(&0))
-            || (!opts.strict_utf8 && bytes.iter().take(4096).any(|&b| b == 0))
-        {
+        if bytes.contains(&0) {
             return;
         }
-        let text_cow = if opts.strict_utf8 {
-            let Ok(s) = std::str::from_utf8(&bytes) else {
-                return;
-            };
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            String::from_utf8_lossy(&bytes)
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
         };
         let rel = path
             .strip_prefix(base_for_rel)
@@ -757,19 +672,17 @@ pub(crate) fn grep_search_sync(
         } else {
             rel
         };
-        for (idx, line) in text_cow.lines().enumerate() {
+        for (idx, line) in text.lines().enumerate() {
             let matched = if case_insensitive {
                 line.to_lowercase().contains(needle)
             } else {
                 line.contains(needle)
             };
             if matched {
-                let clipped = compact_tool_output(line, opts.clip_bytes);
+                let clipped = compact_tool_output(line, 500);
                 let approx_len = label.len() + clipped.len() + 12;
                 if state.matches.len() >= max_matches
-                    || opts
-                        .max_output_bytes
-                        .is_some_and(|cap| state.output_bytes + approx_len > cap)
+                    || state.output_bytes + approx_len > MAX_GREP_OUTPUT_BYTES
                 {
                     state.truncated = true;
                     return;
@@ -780,23 +693,16 @@ pub(crate) fn grep_search_sync(
                     line: idx + 1,
                     text: clipped,
                 });
-                if !opts.skip_all_symlinks && state.matches.len() >= max_matches {
-                    state.truncated = true;
-                    return;
-                }
             }
         }
     }
 
     walk(
-        base_for_rel,
-        &canon_ws,
         &target,
-        access,
+        &target,
         &needle,
         case_insensitive,
         max_matches,
-        &opts,
         0,
         &mut state,
     );
@@ -834,7 +740,6 @@ pub(crate) fn edit_file_sync(
     access: Access,
     input: &Value,
     files: &FileVersions,
-    allow_missing_leaf: bool,
 ) -> Result<(String, usize), String> {
     if access == Access::ReadOnly {
         return Err("edit_file is disabled in read_only mode".into());
@@ -850,7 +755,7 @@ pub(crate) fn edit_file_sync(
         .as_str()
         .ok_or("Missing required string parameter 'new_string'")?;
     let replace_all = input["replace_all"].as_bool().unwrap_or(false);
-    let path = resolve_tool_path(workspace, path_str, access, allow_missing_leaf)?;
+    let path = resolve_tool_path(workspace, path_str, access, true)?;
     let replacements = files.edit(
         &path,
         old_string,
@@ -886,7 +791,6 @@ pub(crate) async fn run_command_raw(
     offline_commands: bool,
     input: &Value,
     local: &WorkspaceTools,
-    allow_missing_cwd: bool,
 ) -> Result<CommandReply, String> {
     if access == Access::ReadOnly {
         return Err("run_command is disabled in read_only mode".into());
@@ -896,7 +800,7 @@ pub(crate) async fn run_command_raw(
     }
     local
         .command(input, workspace, |dir| {
-            resolve_tool_path(workspace, dir, access, allow_missing_cwd)
+            resolve_tool_path(workspace, dir, access, true)
         })
         .await
 }
@@ -993,15 +897,12 @@ mod tests {
             max_file_bytes: 1024,
             max_scan_bytes: 1024,
             max_output_bytes: 32,
-            always_numbered: true,
-            strict_plain_cap: false,
-            scan_limit_label: "\n...[truncated at scan limit]",
         };
         let files = FileVersions::default();
         let ascii_out = read_file_sync(
             dir.path(),
             Access::ReadOnly,
-            &json!({"path": "ascii.txt"}),
+            &json!({"path": "ascii.txt", "offset": 1}),
             &files,
             make_opts(),
         )
@@ -1010,14 +911,14 @@ mod tests {
         assert!(ascii_out.content.ends_with("...[truncated at 64 KiB]"));
         let prefix = ascii_out
             .content
-            .strip_suffix("...[truncated at 64 KiB]")
+            .strip_suffix("\n...[truncated at 64 KiB]")
             .unwrap();
         assert_eq!(prefix.len(), 32);
 
         let utf8_out = read_file_sync(
             dir.path(),
             Access::ReadOnly,
-            &json!({"path": "utf8.txt"}),
+            &json!({"path": "utf8.txt", "offset": 1}),
             &files,
             make_opts(),
         )
@@ -1026,7 +927,7 @@ mod tests {
         assert!(utf8_out.content.ends_with("...[truncated at 64 KiB]"));
         let utf8_prefix = utf8_out
             .content
-            .strip_suffix("...[truncated at 64 KiB]")
+            .strip_suffix("\n...[truncated at 64 KiB]")
             .unwrap();
         assert!(utf8_prefix.len() <= 32 && utf8_prefix.len() >= 29);
     }

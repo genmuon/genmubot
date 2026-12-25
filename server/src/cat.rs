@@ -238,7 +238,7 @@ fn supports_workspace_on(provider: &str, macos: bool) -> bool {
     }
 }
 
-fn choose_provider_for_os(
+fn choose_provider(
     preferred: Option<&str>,
     catalog: &Value,
     team: bool,
@@ -268,28 +268,8 @@ fn choose_provider_for_os(
     Some(chosen.to_owned())
 }
 
-#[cfg(test)]
-fn choose_provider(
-    preferred: Option<&str>,
-    catalog: &Value,
-    team: bool,
-    signed_in: impl Fn(&str) -> Option<bool>,
-) -> Option<String> {
-    choose_provider_for_os(
-        preferred,
-        catalog,
-        team,
-        cfg!(target_os = "macos"),
-        signed_in,
-    )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct VendorCandidate {
-    id: String,
-    engine: String,
-    model: Option<String>,
-}
+/// `providers::cat_vendor_candidates`: vendor, engine and model.
+type VendorCandidate = (String, String, Option<String>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CatTarget {
@@ -309,13 +289,6 @@ fn vendor_supports_workspace(id: &str, engine: &str, team: bool, opencode_instal
     }
 }
 
-fn vendor_candidates(a: &App, c: &Connection) -> Vec<VendorCandidate> {
-    providers::cat_vendor_candidates(a, c)
-        .into_iter()
-        .map(|(id, engine, model)| VendorCandidate { id, engine, model })
-        .collect()
-}
-
 fn pick_vendor_candidate<'a>(
     default_vendor: Option<&str>,
     vendors: &'a [VendorCandidate],
@@ -324,18 +297,18 @@ fn pick_vendor_candidate<'a>(
 ) -> Option<&'a VendorCandidate> {
     default_vendor
         .and_then(|dv| {
-            vendors.iter().find(|v| {
-                v.id == dv && vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
+            vendors.iter().find(|(id, engine, _)| {
+                id == dv && vendor_supports_workspace(id, engine, team, opencode_installed)
             })
         })
         .or_else(|| {
-            vendors
-                .iter()
-                .find(|v| vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed))
+            vendors.iter().find(|(id, engine, _)| {
+                vendor_supports_workspace(id, engine, team, opencode_installed)
+            })
         })
 }
 
-fn choose_target_for_os(
+fn choose_target(
     preferred: Option<&str>,
     default_vendor: Option<&str>,
     catalog: &Value,
@@ -347,59 +320,28 @@ fn choose_target_for_os(
     let installed: Vec<&str> = bot_config::installed_bot_engines(catalog, team)
         .filter(|id| supports_workspace_on(id, macos))
         .collect();
-    let opencode_installed = installed.contains(&"opencode");
-    if let Some(dv) = default_vendor {
-        if let Some(v) = vendors.iter().find(|v| {
-            v.id == dv && vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
-        }) {
-            return Some(CatTarget {
-                engine: v.engine.clone(),
-                vendor: Some(v.id.clone()),
-                model: v.model.clone(),
-            });
-        }
-    }
-    if !installed.is_empty() {
-        let engine = choose_provider_for_os(preferred, catalog, team, macos, signed_in)
-            .or_else(|| {
-                preferred
-                    .filter(|p| installed.contains(p))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| installed[0].to_owned());
-        return Some(CatTarget {
-            engine,
-            vendor: None,
-            model: None,
-        });
-    }
-    vendors
-        .iter()
-        .find(|v| vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed))
-        .map(|v| CatTarget {
-            engine: v.engine.clone(),
-            vendor: Some(v.id.clone()),
-            model: v.model.clone(),
-        })
-}
-
-fn choose_target(
-    preferred: Option<&str>,
-    default_vendor: Option<&str>,
-    catalog: &Value,
-    vendors: &[VendorCandidate],
-    team: bool,
-    signed_in: impl Fn(&str) -> Option<bool>,
-) -> Option<CatTarget> {
-    choose_target_for_os(
-        preferred,
+    let chosen = pick_vendor_candidate(
         default_vendor,
-        catalog,
         vendors,
         team,
-        cfg!(target_os = "macos"),
-        signed_in,
-    )
+        installed.contains(&"opencode"),
+    );
+    let default = chosen.is_some_and(|(id, ..)| Some(id.as_str()) == default_vendor);
+    if !installed.is_empty() && !default {
+        // None keeps the preferred engine, which is installed.
+        return choose_provider(preferred, catalog, team, macos, signed_in)
+            .or_else(|| preferred.map(str::to_owned))
+            .map(|engine| CatTarget {
+                engine,
+                vendor: None,
+                model: None,
+            });
+    }
+    chosen.map(|(id, engine, model)| CatTarget {
+        engine: engine.clone(),
+        vendor: Some(id.clone()),
+        model: model.clone(),
+    })
 }
 
 async fn adopt(a: &App, name: String) -> Result<String, ApiError> {
@@ -412,7 +354,7 @@ async fn adopt(a: &App, name: String) -> Result<String, ApiError> {
                 (
                     settings::default_provider(&c)?,
                     settings::default_vendor(&c)?,
-                    vendor_candidates(a, &c),
+                    providers::cat_vendor_candidates(a, &c),
                 )
             };
             let catalog = runner::catalog(a);
@@ -422,6 +364,7 @@ async fn adopt(a: &App, name: String) -> Result<String, ApiError> {
                 &catalog,
                 &vendors,
                 a.hooks.policy().in_team(a),
+                cfg!(target_os = "macos"),
                 |id| providers::signed_in_lately(&a.probes, id),
             ) {
                 Some(CatTarget {
@@ -542,12 +485,12 @@ pub fn refresh_vendor_fallback(a: &App, c: &Connection, bot: &str) -> Result<(),
     let opencode_installed =
         bot_config::installed_bot_engines(&catalog, a.hooks.policy().in_team(a))
             .any(|id| id == "opencode");
-    let vendors = vendor_candidates(a, c);
+    let vendors = providers::cat_vendor_candidates(a, c);
     if vendors.is_empty() {
         return Ok(());
     }
     let default_vendor = settings::default_vendor(c)?;
-    let Some(chosen) = pick_vendor_candidate(
+    let Some((vendor, engine, model)) = pick_vendor_candidate(
         default_vendor.as_deref(),
         &vendors,
         a.hooks.policy().in_team(a),
@@ -558,11 +501,11 @@ pub fn refresh_vendor_fallback(a: &App, c: &Connection, bot: &str) -> Result<(),
     let tx = c.unchecked_transaction()?;
     tx.execute(
         "UPDATE bots SET provider=?2 WHERE id=?1",
-        params![bot, chosen.engine],
+        params![bot, engine],
     )?;
     tx.execute(
         "UPDATE bot_metadata SET vendor=?2,model=?3,effort=NULL,speed=NULL WHERE bot_id=?1",
-        params![bot, chosen.id, chosen.model],
+        params![bot, vendor, model],
     )?;
     tx.execute(
         "INSERT INTO bot_execution_versions(bot_id,generation) VALUES(?1,1)

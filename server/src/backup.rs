@@ -50,8 +50,7 @@ const PARTIAL: &str = ".partial-";
 const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
-const MOVE_FILES: &[&str] = &[FILES[0], USAGE];
-const LIVE_FILES: &[&str] = &[FILES[0], USAGE];
+const LIVE_FILES: [&str; 2] = [FILES[0], USAGE];
 const SPACE: &str = "space";
 const MANUAL_LABEL: &str = "manual";
 const MANUAL_FULL_LABEL: &str = "manual-full";
@@ -501,7 +500,6 @@ fn copy_to_pinned(from: &Path, target: &Path, skip_unreadable: bool) -> std::io:
 
 /// What `restore` replaced, so `put_back` can undo it if the switch is refused.
 pub struct Kept {
-    files: &'static [&'static str],
     /// The copy made before replacing this computer's databases and workspaces, if any existed.
     pub copy: Option<PathBuf>,
     /// A newly installed vault has no archived payload for `put_back` to restore.
@@ -514,20 +512,6 @@ pub struct Kept {
     /// Whether `restore` replaced `space-keep`, and where this computer's own was set aside.
     space_keep_replaced: bool,
     aside_space_keep: Option<PathBuf>,
-}
-
-/// Puts the data in the copy at `from` in place of this computer's, which a copy labelled
-/// `before-move` under `backups` keeps first; what was replaced is returned for `put_back`. Bot
-/// folders under the old data folder are pointed at this one's. Sign-ins are left to the caller,
-/// which holds the credentials store (`credentials`).
-pub fn restore(
-    from: &Path,
-    data: &Path,
-    space: &Path,
-    workspaces: &Path,
-    backups: &Path,
-) -> Result<Kept, Box<dyn Error>> {
-    restore_into(from, data, space, workspaces, Some(backups))
 }
 
 /// Puts back what `restore` kept, or clears what it wrote when this computer had no local data.
@@ -555,7 +539,7 @@ pub fn put_back(
         // Put the space back before restoring workspaces, which may live under `space` (`Bot/`).
         Some(copy) => {
             restore_space()?;
-            restore_into_with_lock(copy, data, space, workspaces, None, kept.files)?;
+            restore(copy, data, space, workspaces, None)?;
             // It had none of its own: the incoming ones go.
             if !copy.join(WORK_ELSEWHERE).exists() {
                 remove_elsewhere(data)?;
@@ -563,7 +547,7 @@ pub fn put_back(
         }
         // Clear restored files before putting back any pre-existing `space` folder.
         None => {
-            remove_restored_files(data, workspaces, kept.files)?;
+            remove_restored_files(data, workspaces)?;
             restore_space()?;
         }
     }
@@ -595,12 +579,8 @@ fn remove_elsewhere(data: &Path) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn remove_restored_files(
-    data: &Path,
-    workspaces: &Path,
-    files: &[&str],
-) -> Result<(), Box<dyn Error>> {
-    for file in files {
+fn remove_restored_files(data: &Path, workspaces: &Path) -> Result<(), Box<dyn Error>> {
+    for file in LIVE_FILES {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
             match fs::remove_file(format!("{}{leftover}", target.display())) {
@@ -617,36 +597,16 @@ fn remove_restored_files(
     Ok(())
 }
 
-fn restore_into(
-    from: &Path,
-    data: &Path,
-    space: &Path,
-    workspaces: &Path,
-    backups: Option<&Path>,
-) -> Result<Kept, Box<dyn Error>> {
-    match backups {
-        Some(into) => {
-            let guard = lock_backup(into);
-            restore_into_with_lock(
-                from,
-                data,
-                space,
-                workspaces,
-                Some((&guard, into)),
-                MOVE_FILES,
-            )
-        }
-        None => restore_into_with_lock(from, data, space, workspaces, None, MOVE_FILES),
-    }
-}
-
-fn restore_into_with_lock(
+/// Puts the data in the copy at `from` in place of this computer's, which a copy labelled
+/// `before-move` under `backups` keeps first; what was replaced is returned for `put_back`. Bot
+/// folders under the old data folder are pointed at this one's. Sign-ins are left to the caller,
+/// which holds the credentials store (`archived_credentials`).
+fn restore(
     from: &Path,
     data: &Path,
     space: &Path,
     workspaces: &Path,
     backups: Option<(&BackupGuard, &Path)>,
-    files: &'static [&'static str],
 ) -> Result<Kept, Box<dyn Error>> {
     let vault = incoming_personal_vault(from)?;
     let has_local_vault = vault.is_some() && regular_vault_file(data, "bin")?.is_some();
@@ -684,7 +644,6 @@ fn restore_into_with_lock(
         None
     };
     let mut kept = Kept {
-        files,
         copy,
         new_vault_had_key,
         space_replaced: false,
@@ -728,7 +687,7 @@ fn install_backup_files(
     has_local_space: bool,
     kept: &mut Kept,
 ) -> Result<(), Box<dyn Error>> {
-    for file in kept.files {
+    for file in LIVE_FILES {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
             match fs::remove_file(format!("{}{leftover}", target.display())) {
@@ -822,13 +781,6 @@ fn install_backup_files(
 }
 
 /// The sign-ins in the copy at `from`, without this computer's own.
-pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
-    Ok(archived_credentials(from)?
-        .unwrap_or_default()
-        .into_iter()
-        .collect())
-}
-
 fn archived_credentials(
     from: &Path,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Box<dyn Error>> {
@@ -1820,10 +1772,6 @@ fn entry_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
     }
 }
 
-pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result<()> {
-    write_tar_gz(source_dir, writer, true)
-}
-
 /// Legacy snapshots may still contain market sign-ins. Redact only a private
 /// copy outside the archive so the source snapshot stays intact.
 fn portable_database(path: &Path) -> io::Result<fs::File> {
@@ -2222,10 +2170,6 @@ fn map_extract_io_err(err: io::Error) -> crate::ApiError {
     }
 }
 
-pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::ApiError> {
-    extract_limited(reader, dest, ARCHIVE_LIMIT as u64)
-}
-
 fn extract_limited(reader: impl io::Read, dest: &Path, limit: u64) -> Result<(), crate::ApiError> {
     let gz = flate2::read::GzDecoder::new(reader);
     let mut tar = StreamCapReader {
@@ -2609,13 +2553,12 @@ fn import_staged_into_live_app(
         a.read_db.rebind(db_guard);
     };
 
-    let kept = match restore_into_with_lock(
+    let kept = match restore(
         staged_root,
         &data,
         &space,
         &workspaces,
         Some((&backup_guard, into)),
-        LIVE_FILES,
     ) {
         Ok(kept) => kept,
         Err(err) => {

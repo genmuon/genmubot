@@ -14,6 +14,21 @@ fn shared_backup_never_copies_from_below_a_linked_ancestor() {
 
 use super::*;
 
+fn restore_into(
+    from: &Path,
+    data: &Path,
+    space: &Path,
+    workspaces: &Path,
+    backups: Option<&Path>,
+) -> Result<Kept, Box<dyn Error>> {
+    let guard = backups.map(lock_backup);
+    restore(from, data, space, workspaces, guard.as_ref().zip(backups))
+}
+
+fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::ApiError> {
+    extract_limited(reader, dest, ARCHIVE_LIMIT as u64)
+}
+
 fn data() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
     write_value(data.path().join("genmubot.sqlite3"), "chat");
@@ -166,7 +181,14 @@ fn a_personal_vault_survives_backup_handover_and_rollback() {
         Scope::Move(space.path()),
     )
     .unwrap();
-    let kept = restore(&handover, target, space.path(), &workspaces, backups.path()).unwrap();
+    let kept = restore_into(
+        &handover,
+        target,
+        space.path(),
+        &workspaces,
+        Some(backups.path()),
+    )
+    .unwrap();
     assert_eq!(vault_title(target), "Incoming");
     assert!(fs::read(&key).unwrap() == kept_key);
     put_back(&kept, target, space.path(), &workspaces).unwrap();
@@ -191,11 +213,11 @@ fn personal_vault_restore_validates_the_pair_and_undoes_a_first_install() {
     let key = fs::read(&source_key).unwrap();
     fs::remove_file(&source_key).unwrap();
     write_value(db.clone(), "Original");
-    assert!(restore(source, target, &space, &workspaces, backups.path()).is_err());
+    assert!(restore_into(source, target, &space, &workspaces, Some(backups.path())).is_err());
     assert_eq!(read_value(db), "Original");
     fs::write(source_key, key).unwrap();
 
-    let kept = restore(source, target, &space, &workspaces, backups.path()).unwrap();
+    let kept = restore_into(source, target, &space, &workspaces, Some(backups.path())).unwrap();
     assert_eq!(vault_title(target), "Incoming");
     put_back(&kept, target, &space, &workspaces).unwrap();
     for extension in ["key", "bin"] {
@@ -261,11 +283,8 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     .unwrap();
     assert!(copy.join("space/plan.md").exists());
     assert_eq!(
-        credentials(&copy).unwrap(),
-        vec![(
-            "github".to_owned(),
-            serde_json::json!({"fields":{"token":"moves"}})
-        )]
+        serde_json::Value::from(archived_credentials(&copy).unwrap().unwrap()),
+        serde_json::json!({"github":{"fields":{"token":"moves"}}})
     );
     // A daily copy leaves out the space and the usage records.
     let daily = take(
@@ -801,7 +820,7 @@ fn put_back_keeps_workspaces_nested_inside_space() {
         Scope::Move(&r_space),
     )
     .unwrap();
-    let kept = restore(&bundle, &data, &space, &workspaces, &backups).unwrap();
+    let kept = restore_into(&bundle, &data, &space, &workspaces, Some(&backups)).unwrap();
     assert_eq!(
         fs::read_to_string(space.join("mine.md")).unwrap(),
         "remote-mine"
@@ -1207,7 +1226,7 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
     }
 
     let mut archive = Vec::new();
-    write_tar_gz_dir(src.path(), &mut archive).unwrap();
+    write_tar_gz(src.path(), &mut archive, true).unwrap();
     assert!(!archive.is_empty());
 
     let dst = tempfile::tempdir().unwrap();
@@ -1612,7 +1631,7 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
     );
 
     let mut legacy = Vec::new();
-    write_tar_gz_dir(&app_dir(&a).join(&backup_id), &mut legacy).unwrap();
+    write_tar_gz(&app_dir(&a).join(&backup_id), &mut legacy, true).unwrap();
     let archive_bytes = export_archive(&a, &backup_id, true).await;
 
     // 4. Mutate live workbench state significantly (rename/delete Alpha, add Beta, alter files & creds).

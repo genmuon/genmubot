@@ -691,51 +691,11 @@ impl Item {
     }
 
     #[cfg(unix)]
-    fn access(&self, owner: &str) -> SshAccessByTarget {
-        self.ssh_access.clone().unwrap_or_else(|| {
-            self.deployments()
-                .iter()
-                .filter_map(|target| {
-                    let id = *self.ssh_grants.get(&target.name)?;
-                    let grant = SshGrant {
-                        id,
-                        access: SshAccess {
-                            read: true,
-                            upload: true,
-                            command: target.target.shell,
-                        },
-                    };
-                    Some((id, BTreeMap::from([(owner.to_owned(), grant)])))
-                })
-                .collect()
-        })
-    }
-
-    #[cfg(unix)]
-    fn target_grant(
-        &self,
-        owner: &str,
-        bot: &str,
-        id: Uuid,
-        target: &SshTarget,
-    ) -> Option<(Uuid, SshAccess)> {
-        let (grant, mut access) = if let Some(grants) = &self.ssh_access {
-            let grant = grants.get(&id)?.get(bot)?;
-            (grant.id, grant.access)
-        } else if owner == bot {
-            (
-                id,
-                SshAccess {
-                    read: true,
-                    upload: true,
-                    command: target.shell,
-                },
-            )
-        } else {
-            return None;
-        };
+    fn target_grant(&self, bot: &str, id: Uuid, target: &SshTarget) -> Option<(Uuid, SshAccess)> {
+        let grant = self.ssh_access.as_ref()?.get(&id)?.get(bot)?;
+        let mut access = grant.access;
         access.command &= target.shell;
-        access.any().then_some((grant, access))
+        access.any().then_some((grant.id, access))
     }
 
     #[cfg(unix)]
@@ -792,52 +752,6 @@ fn vault_lock(base: &FsPath) -> Option<fs::File> {
         .open(&lock_path)
         .ok()
         .and_then(|file| file.lock().ok().map(|()| file))
-}
-
-struct CardCandidate {
-    key: String,
-    bot: String,
-    project: String,
-    name: String,
-}
-
-fn query_card_candidates(
-    db: &rusqlite::Connection,
-    bots: &std::collections::BTreeSet<String>,
-    only_bot: Option<&str>,
-) -> Result<Vec<CardCandidate>, ApiError> {
-    if bots.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut query = db.prepare(
-        "SELECT action.id,action.bot_id,context.project,
-                json_extract(action.request,'$.body.questions[0].secret')
-         FROM connector_actions action JOIN task_context context ON context.task_id=action.task_id
-         WHERE action.connector=?1 AND action.status='answered'
-           AND json_type(action.request,'$.body.questions[0].secret')='text'
-           AND json_type(action.request,'$.body.questions[0].secret_fields') IS NULL
-           AND (?2 IS NULL OR action.bot_id=?2) ORDER BY action.rowid DESC",
-    )?;
-    let mut rows = query.query(rusqlite::params![crate::approvals::QUESTION, only_bot])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let Ok(key) = id(&row.get::<_, String>(0)?) else {
-            continue;
-        };
-        let bot: String = row.get(1)?;
-        let project: String = row.get(2)?;
-        let name: String = row.get(3)?;
-        if project.is_empty() || !bots.contains(&bot) || !valid_key_name(&name) {
-            continue;
-        }
-        out.push(CardCandidate {
-            key,
-            bot,
-            project,
-            name,
-        });
-    }
-    Ok(out)
 }
 
 /// Kept only across the approval commit, never serialized into the action.
@@ -968,13 +882,15 @@ impl Vault {
                 #[cfg(unix)]
                 if item.ssh.is_some() {
                     let mut summary = summary;
-                    let access = item.access(owner);
                     summary["ssh_authorizations"] = json!(item
                         .deployments()
                         .iter()
                         .filter_map(|deployment| {
                             let target = item.ssh_grants.get(&deployment.name)?;
-                            let bots = access.get(target);
+                            let bots = item
+                                .ssh_access
+                                .as_ref()
+                                .and_then(|access| access.get(target));
                             Some((
                                 &deployment.name,
                                 bots.into_iter()
@@ -1093,7 +1009,7 @@ impl Vault {
                         id,
                         deployment,
                         secret: item.deployment_secret()?,
-                        grant: item.target_grant(bot, bot, id, &deployment.target),
+                        grant: item.target_grant(bot, id, &deployment.target),
                     })
                 })
             })
@@ -1140,7 +1056,7 @@ impl Vault {
                     .find(|item| item.ssh_grants.values().any(|id| *id == target))
             })
             .ok_or_else(unavailable)?;
-        let mut grants = item.access(bot);
+        let mut grants = item.ssh_access.take().unwrap_or_default();
         let by_bot = grants.entry(target).or_default();
         if access.any() {
             by_bot.insert(
@@ -1171,7 +1087,9 @@ impl Vault {
         let mut item = item.checked(saved)?;
         #[cfg(unix)]
         if !item.deployments().is_empty() {
-            let mut access = saved.map_or_else(BTreeMap::new, |saved| saved.access(owner));
+            let mut access = saved
+                .and_then(|saved| saved.ssh_access.clone())
+                .unwrap_or_default();
             if let Some(saved) = saved {
                 for deployment in item.deployments() {
                     let binding = item.ssh_grants[&deployment.name];
@@ -1354,106 +1272,6 @@ impl Vault {
         Ok(())
     }
 
-    fn has_pending_card_candidates(&self, account: &str, candidates: &[CardCandidate]) -> bool {
-        candidates.iter().any(|candidate| {
-            let scope = bot_scope(account, &candidate.bot);
-            self.item(&scope, &candidate.key)
-                .or_else(|| self.item(account, &candidate.key))
-                .is_some_and(|item| {
-                    item.kind == Kind::Key && item.title == candidate.name && item.value.is_some()
-                })
-        })
-    }
-
-    /// Only a historical answered card can link an account item to a specific workspace copy.
-    fn consolidate_card_keys(
-        &mut self,
-        a: &App,
-        db: &rusqlite::Connection,
-        account: &str,
-        only_bot: Option<&str>,
-    ) -> Result<(), ApiError> {
-        let bots: std::collections::BTreeSet<_> = personal_bots(db, only_bot)?
-            .into_iter()
-            .map(|(bot, _)| bot)
-            .collect();
-        if !self.items.contains_key(account)
-            && !bots
-                .iter()
-                .any(|bot| self.items.contains_key(&bot_scope(account, bot)))
-        {
-            return Ok(());
-        }
-        let candidates = query_card_candidates(db, &bots, only_bot)?;
-        self.consolidate_card_candidates(a, account, &candidates)
-    }
-
-    fn consolidate_card_candidates(
-        &mut self,
-        a: &App,
-        account: &str,
-        candidates: &[CardCandidate],
-    ) -> Result<(), ApiError> {
-        let mut changed = false;
-        let mut copies = Vec::new();
-        for candidate in candidates {
-            let scope = bot_scope(account, &candidate.bot);
-            let already_bound = self.item(&scope, &candidate.key).is_some();
-            let Some(item) = self
-                .item(&scope, &candidate.key)
-                .or_else(|| self.item(account, &candidate.key))
-                .filter(|item| item.kind == Kind::Key && item.title == candidate.name)
-                .cloned()
-            else {
-                continue;
-            };
-            let Some(value) = item.value.as_deref() else {
-                continue;
-            };
-            if a.hooks.policy().in_team(a)
-                && FsPath::new(&candidate.project).try_exists().unwrap_or(true)
-                && a.hooks
-                    .execution()
-                    .bot_of(a, FsPath::new(&candidate.project))
-                    .ok()
-                    .as_ref()
-                    != Some(&candidate.bot)
-            {
-                return Err(bad("无法核对工作目录里的旧密钥"));
-            }
-            if !crate::upgrade::has_matching_value(&candidate.project, &candidate.name, value)
-                .map_err(|_| bad("无法核对工作目录里的旧密钥"))?
-            {
-                continue;
-            }
-            if !already_bound {
-                if self.check_key_name(&scope, &candidate.key, &item).is_err() {
-                    continue;
-                }
-                self.items.get_mut(account).unwrap().remove(&candidate.key);
-                self.items
-                    .entry(scope)
-                    .or_default()
-                    .insert(candidate.key.clone(), item.clone());
-                changed = true;
-            }
-            copies.push((
-                candidate.project.clone(),
-                candidate.name.clone(),
-                value.to_owned(),
-            ));
-        }
-        // If interrupted, the same card and its now-bound value still identify the copy.
-        if changed {
-            self.persist()?;
-        }
-        for (project, name, value) in copies {
-            crate::upgrade::remove_matching_value(a, &project, &name, &value)
-                .map_err(|_| bad("无法移除工作目录里的旧密钥"))?;
-        }
-        Ok(())
-    }
-
     pub fn remove(&mut self, owner: &str, id: &str) -> Result<(), ApiError> {
         if let Some(items) = self.items.get_mut(owner) {
             if items.remove(id).is_some() {
@@ -1506,10 +1324,6 @@ pub fn personal_owner(a: &App) -> Result<String, ApiError> {
     a.hooks.lifecycle().personal_vault_owner(a)
 }
 
-fn personal(a: &App) -> Result<String, ApiError> {
-    personal_owner(a)
-}
-
 fn owner(a: &App, headers: &HeaderMap) -> Result<String, ApiError> {
     if a.hooks.policy().workbench_guest(a, headers) == Some(true) {
         return Err(ApiError(
@@ -1517,7 +1331,7 @@ fn owner(a: &App, headers: &HeaderMap) -> Result<String, ApiError> {
             "不能打开其他账号的保险箱".into(),
         ));
     }
-    personal(a)
+    personal_owner(a)
 }
 
 fn store(a: &App) -> Result<Vault, ApiError> {
@@ -1533,17 +1347,15 @@ pub fn save_key_for_bot(
     raw_id: &str,
     item: Item,
 ) -> Result<Option<CardChange>, ApiError> {
-    if personal(a)? != owner || (!a.hooks.policy().in_team(a) && owner.starts_with("team:")) {
+    if personal_owner(a)? != owner || (!a.hooks.policy().in_team(a) && owner.starts_with("team:")) {
         return Err(ApiError(StatusCode::FORBIDDEN, "保险箱账号已切换".into()));
     }
     require_personal_bot(c, bot)?;
     let scope = bot_scope(owner, bot);
     let _guard = vault_lock(&personal_path(&a.data_dir()));
     let mut vault = store(a)?;
-    vault.consolidate_card_keys(a, c, owner, Some(bot))?;
     let inserted = vault.insert_card_key(&scope, raw_id, item, |_, _, _, _| Ok(()))?;
     drop(_guard);
-    a.warm_pool.evict_all();
     Ok(inserted)
 }
 
@@ -1572,29 +1384,16 @@ pub fn bot_keys(a: &App, bot: &str, task: &str) -> Result<BTreeMap<String, Strin
     if !a.hooks.policy().in_team(a) && owner.starts_with("team:") {
         return Ok(BTreeMap::new());
     }
-    let candidates = {
+    {
         let db = a.read_db();
-        if crate::task_bot(&db, task)?.as_deref() != Some(bot) {
+        if crate::task_bot(&db, task)?.as_deref() != Some(bot)
+            || personal_bots(&db, Some(bot))?.is_empty()
+            || (a.hooks.policy().in_team(a) && !personal_task_authorized(&db, task)?)
+        {
             return Ok(BTreeMap::new());
         }
-        let bots: std::collections::BTreeSet<String> = personal_bots(&db, Some(bot))?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        if bots.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        if a.hooks.policy().in_team(a) && !personal_task_authorized(&db, task)? {
-            return Ok(BTreeMap::new());
-        }
-        query_card_candidates(&db, &bots, Some(bot))?
-    };
-    let mut vault = store(a)?;
-    if !candidates.is_empty() && vault.has_pending_card_candidates(&owner, &candidates) {
-        let _guard = vault_lock(&vault.base);
-        vault = store(a)?;
-        vault.consolidate_card_candidates(a, &owner, &candidates)?;
     }
+    let vault = store(a)?;
     // Older scoped vaults allowed duplicate titles. Never choose between ambiguous filenames.
     let mut names = BTreeMap::new();
     for (name, value) in vault.run_keys(&bot_scope(&owner, bot)) {
@@ -1729,26 +1528,13 @@ fn bot_owner(
 pub async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     let owner = owner(&a, &headers)?;
     let need_bots = a.hooks.policy().in_team(&a) || !owner.starts_with("team:");
-    let (bots, candidates) = if need_bots {
-        let c = a.read_db();
-        let bots = personal_bots(&c, None)?;
-        let bot_set: std::collections::BTreeSet<String> =
-            bots.iter().map(|(id, _)| id.clone()).collect();
-        let candidates = query_card_candidates(&c, &bot_set, None)?;
-        (bots, candidates)
+    let bots = if need_bots {
+        personal_bots(&a.read_db(), None)?
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
     tokio::task::spawn_blocking(move || {
-        let mut vault = store(&a)?;
-        if need_bots
-            && !candidates.is_empty()
-            && vault.has_pending_card_candidates(&owner, &candidates)
-        {
-            let _guard = vault_lock(&vault.base);
-            vault = store(&a)?;
-            vault.consolidate_card_candidates(&a, &owner, &candidates)?;
-        }
+        let vault = store(&a)?;
         let bots: Vec<_> = bots
             .into_iter()
             .map(|(bot, name)| {
@@ -1761,39 +1547,10 @@ pub async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     .map_err(|_| unavailable())?
 }
 
-fn resolve_vault_target(
-    a: &App,
-    headers: &HeaderMap,
-    bot: Option<&str>,
-    load_candidates: bool,
-) -> Result<(String, String, Vec<CardCandidate>), ApiError> {
+fn vault_scope(a: &App, headers: &HeaderMap, bot: Option<&str>) -> Result<String, ApiError> {
     match bot {
-        Some(bot) => {
-            let c = a.read_db();
-            let scope = bot_owner(a, &c, headers, bot)?;
-            let account = personal(a)?;
-            let candidates = if load_candidates {
-                let bots = std::collections::BTreeSet::from([bot.to_owned()]);
-                query_card_candidates(&c, &bots, Some(bot))?
-            } else {
-                Vec::new()
-            };
-            Ok((scope, account, candidates))
-        }
-        None => {
-            let account = owner(a, headers)?;
-            let candidates = if load_candidates {
-                let c = a.read_db();
-                let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect();
-                query_card_candidates(&c, &bots, None)?
-            } else {
-                Vec::new()
-            };
-            Ok((account.clone(), account, candidates))
-        }
+        Some(bot) => bot_owner(a, &a.read_db(), headers, bot),
+        None => owner(a, headers),
     }
 }
 
@@ -1803,7 +1560,7 @@ async fn read_vault_detail(
     bot: Option<&str>,
     raw_id: &str,
 ) -> Result<Response, ApiError> {
-    let (scope, _, _) = resolve_vault_target(&a, &headers, bot, false)?;
+    let scope = vault_scope(&a, &headers, bot)?;
     let item_id = id(raw_id)?;
     tokio::task::spawn_blocking(move || store(&a)?.detail(&scope, &item_id))
         .await
@@ -1812,27 +1569,17 @@ async fn read_vault_detail(
 
 async fn mutate_vault(
     a: App,
-    target: (String, String, Vec<CardCandidate>),
+    scope: String,
     raw_id: &str,
-    evict_warm: bool,
     op: impl FnOnce(&mut Vault, &str, &str) -> Result<(), ApiError> + Send + 'static,
 ) -> ApiResult {
-    let (scope, account, candidates) = target;
     let item_id = id(raw_id)?;
-    let app = a.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _guard = vault_lock(&personal_path(&app.data_dir()));
-        let mut vault = store(&app)?;
-        if !candidates.is_empty() {
-            vault.consolidate_card_candidates(&app, &account, &candidates)?;
-        }
-        op(&mut vault, &scope, &item_id)
+    tokio::task::spawn_blocking(move || {
+        let _guard = vault_lock(&personal_path(&a.data_dir()));
+        op(&mut store(&a)?, &scope, &item_id)
     })
     .await
     .map_err(|_| unavailable())??;
-    if evict_warm {
-        a.warm_pool.evict_all();
-    }
     Ok(Json(json!({"ok":true})))
 }
 
@@ -1850,7 +1597,7 @@ async fn save_bot_item(
     Path((bot, raw_id)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult {
-    let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
+    let scope = vault_scope(&a, &headers, Some(&bot))?;
     let item = Item::parse_ordinary(&body)?;
     item.check_bot_template()?;
     if item
@@ -1861,7 +1608,7 @@ async fn save_bot_item(
             "密钥名须以字母或下划线开头，最多 64 个字母、数字、下划线、点或连字符",
         ));
     }
-    mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
+    mutate_vault(a, scope, &raw_id, move |vault, scope, id| {
         vault.check_key_name(scope, id, &item)?;
         vault.put(scope, id, item, |_, _| Ok(()))
     })
@@ -1873,8 +1620,8 @@ async fn remove_bot_item(
     headers: HeaderMap,
     Path((bot, raw_id)): Path<(String, String)>,
 ) -> ApiResult {
-    let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
-    mutate_vault(a, target, &raw_id, false, |vault, scope, id| {
+    let scope = vault_scope(&a, &headers, Some(&bot))?;
+    mutate_vault(a, scope, &raw_id, |vault, scope, id| {
         vault.remove(scope, id)
     })
     .await
@@ -1894,17 +1641,17 @@ async fn save(
     Path(raw_id): Path<String>,
     body: Bytes,
 ) -> ApiResult {
-    let target = resolve_vault_target(&a, &headers, None, true)?;
+    let scope = vault_scope(&a, &headers, None)?;
     let item = Item::parse_ordinary(&body)?;
-    mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
+    mutate_vault(a, scope, &raw_id, move |vault, scope, id| {
         vault.put(scope, id, item, |_, _| Ok(()))
     })
     .await
 }
 
 async fn remove(State(a): State<App>, headers: HeaderMap, Path(raw_id): Path<String>) -> ApiResult {
-    let target = resolve_vault_target(&a, &headers, None, true)?;
-    mutate_vault(a, target, &raw_id, false, |vault, scope, id| {
+    let scope = vault_scope(&a, &headers, None)?;
+    mutate_vault(a, scope, &raw_id, |vault, scope, id| {
         vault.remove(scope, id)
     })
     .await
@@ -2010,116 +1757,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn matching_old_card_copy_is_retracted_without_losing_other_values() {
-        let data = tempfile::tempdir().unwrap();
-        let a = bot_fixture(data.path());
-        login(&a, "gen11111111");
-        let account = personal(&a).unwrap();
-        let account = account.as_str();
-        let project = fs::canonicalize(data.path()).unwrap().join("workspace");
-        let private = project.join(".genmubot");
-        fs::create_dir_all(&private).unwrap();
-        fs::write(private.join(".gitignore"), "*\n").unwrap();
-        let legacy = "export API_KEY='synthetic-current'\nexport DESTINATION='synthetic-other'\n";
-        fs::write(private.join("secrets.env"), legacy).unwrap();
-        let id = {
-            let c = a.db();
-            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('task','alpha','','done','fixture')", []).unwrap();
-            c.execute(
-                "INSERT OR REPLACE INTO task_context VALUES('task','codex',?1,0)",
-                [project.to_str().unwrap()],
-            )
-            .unwrap();
-            let card = crate::approvals::ask(&a, &c, "alpha", "task",
-                json!([{"question":"A fixture key","options":[],"multiple":false,"secret":"API_KEY"}])).unwrap();
-            let id = card["id"].as_str().unwrap();
-            c.execute(
-                "UPDATE connector_actions SET status='answered' WHERE id=?1",
-                [id],
-            )
-            .unwrap();
-            let key = super::id(id).unwrap();
-            let mut vault = store(&a).unwrap();
-            vault
-                .put(
-                    account,
-                    &key,
-                    Item::secret("API_KEY", "synthetic-current"),
-                    |_, _| Ok(()),
-                )
-                .unwrap();
-            key
-        };
-        assert_eq!(
-            bot_keys(&a, "alpha", "task").unwrap()["API_KEY"],
-            "synthetic-current"
-        );
-        assert_eq!(
-            fs::read_to_string(private.join("secrets.env")).unwrap(),
-            "export DESTINATION='synthetic-other'\n"
-        );
-        assert!(store(&a).unwrap().item(account, &id).is_none());
-        assert_eq!(
-            store(&a)
-                .unwrap()
-                .item(&bot_scope(account, "alpha"), &id)
-                .unwrap()
-                .value
-                .as_deref(),
-            Some("synthetic-current")
-        );
-        assert!(bot_keys(&a, "beta", "task").unwrap().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn saving_vault_secrets_evicts_idle_warm_pool_processes() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = bot_fixture(dir.path());
-        login(&a, "gen11111111");
-
-        // 1. PUT /api/vault/{id} (`save`) evicts idle warm processes.
-        let _pid1 = a.warm_pool.seed_for_test(dir.path()).await;
-        assert_eq!(a.warm_pool.len(), 1);
-        let item = json!({"kind":"login","title":"Account secret","value":VALUE});
-        assert_eq!(
-            request(&a, Method::PUT, ROUTE_ID, item, None).await.0,
-            StatusCode::OK
-        );
-        assert_eq!(a.warm_pool.len(), 0);
-
-        // 2. PUT /api/vault/bots/{bot}/items/{id} (`save_bot_item`) evicts idle warm processes.
-        let _pid2 = a.warm_pool.seed_for_test(dir.path()).await;
-        assert_eq!(a.warm_pool.len(), 1);
-        let bot_path = format!("/api/vault/bots/alpha/items/{ID}");
-        let bot_item = json!({"kind":"key","title":"BOT_SECRET","value":VALUE});
-        assert_eq!(
-            request(&a, Method::PUT, &bot_path, bot_item, None).await.0,
-            StatusCode::OK
-        );
-        assert_eq!(a.warm_pool.len(), 0);
-
-        // 3. `save_key_for_bot` (approval card secret save) evicts idle warm processes.
-        let _pid3 = a.warm_pool.seed_for_test(dir.path()).await;
-        assert_eq!(a.warm_pool.len(), 1);
-        let card_id = "917d73d4c8364129b7e110394467b485";
-        let owner = personal(&a).unwrap();
-        {
-            let c = a.db();
-            save_key_for_bot(
-                &a,
-                &c,
-                &owner,
-                "alpha",
-                card_id,
-                Item::secret("CARD_KEY", VALUE),
-            )
-            .unwrap();
-        }
-        assert_eq!(a.warm_pool.len(), 0);
-    }
-
     #[tokio::test]
     async fn oss_personal_vault_works_without_genmu_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -2198,7 +1835,7 @@ mod tests {
         );
 
         let vault = store(&a).unwrap();
-        let scope = bot_scope(&personal(&a).unwrap(), "alpha");
+        let scope = bot_scope(&personal_owner(&a).unwrap(), "alpha");
         let stored = serde_json::to_value(vault.item(&scope, ID).unwrap()).unwrap();
         assert!(stored.get("fields").is_none() && stored.get("template").is_none());
         assert!(stored["value"].as_str().unwrap().contains("_genmubot"));

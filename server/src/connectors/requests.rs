@@ -2134,43 +2134,33 @@ pub(super) async fn read_stdio_response<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     expected_id: u64,
     name: &str,
-    timeout: Duration,
 ) -> Result<Value, String> {
-    tokio::time::timeout(timeout, async {
-        let mut remaining_bytes = STDIO_MAX_TOTAL_BYTES;
-        let mut lines_read = 0usize;
-        loop {
-            if lines_read >= STDIO_MAX_LINES {
-                return Err(format!(
-                    "{name}: stdio MCP output exceeded {STDIO_MAX_LINES} lines without answering"
-                ));
-            }
-            let Some(line) =
-                read_bounded_line(reader, STDIO_MAX_LINE_BYTES, &mut remaining_bytes).await?
-            else {
-                return Err(format!("{name}: stdio process exited before answering"));
-            };
-            lines_read += 1;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                // Skip non-JSON log lines that some stdio servers print to stdout.
-                continue;
-            };
-            if is_jsonrpc_response(&msg, expected_id) {
-                if trimmed.len() > MCP_LIMIT {
-                    return Err(format!(
-                        "{name}: stdio MCP response exceeds {MCP_LIMIT} byte limit"
-                    ));
-                }
-                return Ok(msg);
-            }
+    let mut remaining_bytes = STDIO_MAX_TOTAL_BYTES;
+    let mut lines_read = 0usize;
+    loop {
+        if lines_read >= STDIO_MAX_LINES {
+            return Err(format!(
+                "{name}: stdio MCP output exceeded {STDIO_MAX_LINES} lines without answering"
+            ));
         }
-    })
-    .await
-    .map_err(|_| format!("{name}: stdio MCP request timed out"))?
+        let Some(line) =
+            read_bounded_line(reader, STDIO_MAX_LINE_BYTES, &mut remaining_bytes).await?
+        else {
+            return Err(format!("{name}: stdio process exited before answering"));
+        };
+        lines_read += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            // Skip non-JSON log lines that some stdio servers print to stdout.
+            continue;
+        };
+        if is_jsonrpc_response(&msg, expected_id) {
+            return Ok(msg);
+        }
+    }
 }
 
 async fn write_stdio_line(
@@ -2293,8 +2283,7 @@ pub(super) async fn mcp_stdio_with_timeouts(
         }
     };
 
-    let total_timeout = init_timeout.saturating_add(call_timeout);
-    let outcome = tokio::time::timeout(total_timeout, async {
+    let outcome = async {
         let mut stdin = child
             .stdin
             .take()
@@ -2317,7 +2306,7 @@ pub(super) async fn mcp_stdio_with_timeouts(
         });
         let mut init_resp = tokio::time::timeout(init_timeout, async {
             write_stdio_line(&mut stdin, &init_req, name).await?;
-            read_stdio_response(&mut reader, 1, name, init_timeout).await
+            read_stdio_response(&mut reader, 1, name).await
         })
         .await
         .map_err(|_| format!("{name}: stdio MCP request timed out"))??;
@@ -2342,7 +2331,7 @@ pub(super) async fn mcp_stdio_with_timeouts(
         let mut reply = tokio::time::timeout(call_timeout, async {
             write_stdio_line(&mut stdin, &initialized, name).await?;
             write_stdio_line(&mut stdin, &call_req, name).await?;
-            read_stdio_response(&mut reader, 2, name, call_timeout).await
+            read_stdio_response(&mut reader, 2, name).await
         })
         .await
         .map_err(|_| format!("{name}: stdio MCP request timed out"))??;
@@ -2365,10 +2354,8 @@ pub(super) async fn mcp_stdio_with_timeouts(
             .get_mut("result")
             .map(Value::take)
             .ok_or_else(|| format!("{name} returned an unreadable answer"))
-    })
-    .await
-    .map_err(|_| format!("{name}: stdio MCP request timed out"))
-    .and_then(|res| res);
+    }
+    .await;
 
     // Terminate the entire process group / Job Object before waiting so grandchildren never leak.
     #[cfg(unix)]

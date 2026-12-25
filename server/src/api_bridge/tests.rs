@@ -410,22 +410,13 @@ async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
         resume: None,
         lease: None,
         sessions_dir: Some(sessions.path().to_owned()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     for prompt in ["start", "continue"] {
         let mut out = Vec::new();
-        execute_run(
-            &cfg,
-            dir.path(),
-            prompt,
-            "fixture",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap();
+        execute_run(&cfg, dir.path(), prompt, "fixture", None, &mut out)
+            .await
+            .unwrap();
         let result: Value =
             serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().last().unwrap())
                 .unwrap();
@@ -676,11 +667,9 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         resume: None,
         lease: Some(lease_file.clone()),
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -688,7 +677,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Create note and echo",
         api_key,
         None,
-        client,
         &mut out,
     )
     .await
@@ -748,7 +736,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Follow up",
         api_key,
         None,
-        client,
         &mut out2,
     )
     .await
@@ -788,7 +775,6 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         "Trigger 401",
         api_key,
         None,
-        client,
         &mut out3,
     )
     .await
@@ -902,11 +888,9 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -914,7 +898,6 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         "Read hello.txt",
         api_key,
         None,
-        client,
         &mut out,
     )
     .await
@@ -980,7 +963,6 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         "Trigger 401",
         api_key,
         None,
-        client,
         &mut out_err,
     )
     .await
@@ -1121,21 +1103,12 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
             resume: Some("prior".into()),
             lease: None,
             sessions_dir: Some(dir.path().to_owned()),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
-        let err = execute_run(
-            &config,
-            dir.path(),
-            "new",
-            "",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap_err();
+        let err = execute_run(&config, dir.path(), "new", "", None, &mut out)
+            .await
+            .unwrap_err();
         assert!(err.contains("session history"), "{state:?}: {err}");
         assert!(out.is_empty());
         assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), state);
@@ -1209,7 +1182,6 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             lease: None,
             // Simulate an unavailable checkpoint directory after successful inference.
             sessions_dir: Some(note),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -1219,7 +1191,6 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             "summarize",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -1524,21 +1495,12 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "hi ollama",
-        "",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "hi ollama", "", None, &mut out)
+        .await
+        .unwrap();
     server_handle.abort();
     assert_eq!(saw_auth.lock().unwrap().as_slice(), &[None]);
     let final_ev: Value = String::from_utf8(out)
@@ -1775,12 +1737,10 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), "Test", "k", None, client, &mut out)
+    execute_run(&config, ws.path(), "Test", "k", None, &mut out)
         .await
         .unwrap();
 
@@ -1960,21 +1920,12 @@ async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
-        execute_run(
-            &config,
-            dir.path(),
-            "go",
-            "fixture",
-            None,
-            crate::http_client::no_proxy_no_redirect(),
-            &mut out,
-        )
-        .await
-        .unwrap();
+        execute_run(&config, dir.path(), "go", "fixture", None, &mut out)
+            .await
+            .unwrap();
         server.abort();
         let calls = requests.lock().unwrap();
         assert_eq!(calls.len(), 2, "{protocol:?}");
@@ -2176,13 +2127,10 @@ proptest! {
                 resume: None,
                 lease: None,
                 sessions_dir: None,
-                key_file: None,
                 blocked_loopback_ports: Vec::new(),
             };
-            // A pooled connection must not outlive the runtime of its case.
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut out = Vec::new();
-            execute_run(&config, dir.path(), "go", "fixture", None, &client, &mut out)
+            execute_run(&config, dir.path(), "go", "fixture", None, &mut out)
                 .await
                 .unwrap();
             server.abort();
@@ -2248,7 +2196,6 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -2258,7 +2205,6 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             "write a long file",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -2320,7 +2266,6 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -2330,7 +2275,6 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
             "write a long answer",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await
@@ -2621,7 +2565,6 @@ async fn mixed_relay_negotiates_only_on_initial_http_not_found() {
             "read note",
             "fixture-key",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut Vec::new(),
         )
         .await;
@@ -2774,10 +2717,8 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
 
     for (case, expected_substr) in [
         (0, "insufficient_quota"),
@@ -2795,17 +2736,9 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         }
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();
-        let err = execute_run(
-            &config,
-            ws.path(),
-            "Hi",
-            "sk-test-fixture",
-            None,
-            client,
-            &mut out,
-        )
-        .await
-        .unwrap_err();
+        let err = execute_run(&config, ws.path(), "Hi", "sk-test-fixture", None, &mut out)
+            .await
+            .unwrap_err();
         assert!(
             err.contains(expected_substr),
             "case={case} err={err:?} expected={expected_substr:?}"
@@ -2892,10 +2825,8 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     let dir = ws.path().join(".genmubot/attachments");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2905,7 +2836,7 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
         crate::bridge_extras::ATTACHMENT_MARKER,
         json!([{"filename":"spec.pdf", "path":".genmubot/attachments/spec.pdf"}])
     );
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
     let requests = requests.lock().unwrap();
@@ -2975,21 +2906,12 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: vec![own_port],
     };
     let mut out = Vec::new();
-    let err = execute_run(
-        &remote_cfg,
-        ws.path(),
-        "hello",
-        "",
-        None,
-        crate::http_client::no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap_err();
+    let err = execute_run(&remote_cfg, ws.path(), "hello", "", None, &mut out)
+        .await
+        .unwrap_err();
     assert!(err.contains("Missing API key"), "{err}");
 }
 
@@ -3229,12 +3151,10 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -3351,12 +3271,10 @@ async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf(
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -3752,14 +3670,12 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         resume: None,
         lease: None,
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
 
     // Turn 1
     let mut out1 = Vec::new();
-    execute_run(&config, ws.path(), &prompt1, "k", None, client, &mut out1)
+    execute_run(&config, ws.path(), &prompt1, "k", None, &mut out1)
         .await
         .unwrap();
     let lines1: Vec<Value> = String::from_utf8(out1)
@@ -3778,17 +3694,9 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         ..config
     };
     let mut out2 = Vec::new();
-    execute_run(
-        &resume_cfg,
-        ws.path(),
-        &prompt2,
-        "k",
-        None,
-        client,
-        &mut out2,
-    )
-    .await
-    .unwrap();
+    execute_run(&resume_cfg, ws.path(), &prompt2, "k", None, &mut out2)
+        .await
+        .unwrap();
 
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 3);
@@ -3981,7 +3889,6 @@ proptest! {
                     resume: None,
                     lease: None,
                     sessions_dir: None,
-                    key_file: None,
                     blocked_loopback_ports: Vec::new(),
                 };
                 let mut out = Vec::new();
@@ -3991,7 +3898,6 @@ proptest! {
                     &prompt,
                     "fixture",
                     None,
-                    crate::http_client::no_proxy_no_redirect(),
                     &mut out,
                 )
                 .await
@@ -4156,12 +4062,10 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -4233,7 +4137,6 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
             resume: None,
             lease: None,
             sessions_dir: Some(sessions.path().to_owned()),
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let mut out = Vec::new();
@@ -4243,7 +4146,6 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
             "look around",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut out,
         )
         .await;
@@ -4333,7 +4235,6 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             resume: None,
             lease: None,
             sessions_dir: None,
-            key_file: None,
             blocked_loopback_ports: Vec::new(),
         };
         let result = execute_run(
@@ -4342,7 +4243,6 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             "read the note",
             "fixture",
             None,
-            crate::http_client::no_proxy_no_redirect(),
             &mut Vec::new(),
         )
         .await;
@@ -4514,12 +4414,10 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+    execute_run(&config, ws.path(), &prompt, "k", None, &mut out)
         .await
         .unwrap();
 
@@ -4954,10 +4852,8 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
     execute_run(
         &config,
@@ -4965,7 +4861,6 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         "Inspect alpha and beta in parallel",
         "sk-parent-secret",
         None,
-        client,
         &mut out,
     )
     .await
@@ -5466,22 +5361,12 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    let err = execute_run(
-        &config,
-        ws.path(),
-        "Test caps",
-        "sk-k",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap_err();
+    let err = execute_run(&config, ws.path(), "Test caps", "sk-k", None, &mut out)
+        .await
+        .unwrap_err();
     assert!(err.contains("429"));
     assert_eq!(*sub_calls.lock().unwrap(), 4);
     let last_req_str = last_parent_req.lock().unwrap().clone().unwrap().to_string();
@@ -5583,7 +5468,6 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out2 = Vec::new();
@@ -5593,7 +5477,6 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         "KEEP_ANTHROPIC_GOAL",
         "sk-k",
         None,
-        client,
         &mut out2,
     )
     .await
@@ -6096,21 +5979,12 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
     let mut out = Vec::new();
-    execute_run(
-        &cfg,
-        ws.path(),
-        "ping",
-        "",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg, ws.path(), "ping", "", None, &mut out)
+        .await
+        .unwrap();
     handle.abort();
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs.len(), 2);
@@ -6194,23 +6068,14 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         resume: None,
         lease: Some(lease_path),
         sessions_dir: Some(sessions.path().to_path_buf()),
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
     let turn1_prompt = "（用户看金额用USD）\n\n你好，请帮我看看 happy apply 怎么拼写";
     let mut out1 = Vec::new();
-    execute_run(
-        &cfg,
-        ws.path(),
-        turn1_prompt,
-        "sk-test",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out1,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg, ws.path(), turn1_prompt, "sk-test", None, &mut out1)
+        .await
+        .unwrap();
 
     let events1: Vec<Value> = String::from_utf8(out1)
         .unwrap()
@@ -6230,7 +6095,6 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         "打开浏览器检查登录页",
         "sk-test",
         None,
-        crate::http_client::no_proxy_no_redirect(),
         &mut out2,
     )
     .await
@@ -6427,22 +6291,12 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "list", "sk-test", None, &mut out)
+        .await
+        .unwrap();
     server_handle.abort();
 
     let emitted = String::from_utf8(out).unwrap();
@@ -6638,22 +6492,12 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out1 = Vec::new();
-    execute_run(
-        &cfg(base1),
-        ws.path(),
-        "Hi",
-        "sk-test",
-        None,
-        client,
-        &mut out1,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg(base1), ws.path(), "Hi", "sk-test", None, &mut out1)
+        .await
+        .unwrap();
     h1.abort();
     let lines1: Vec<Value> = String::from_utf8(out1)
         .unwrap()
@@ -6694,17 +6538,9 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
     }));
     let (base2, h2) = spawn_mock_server(app_empty_args).await;
     let mut out2 = Vec::new();
-    execute_run(
-        &cfg(base2),
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out2,
-    )
-    .await
-    .unwrap();
+    execute_run(&cfg(base2), ws.path(), "list", "sk-test", None, &mut out2)
+        .await
+        .unwrap();
     h2.abort();
     assert!(String::from_utf8(out2).unwrap().contains("listed ok"));
 
@@ -6730,17 +6566,9 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
     }));
     let (base3, h3) = spawn_mock_server(app_refusal).await;
     let mut out3 = Vec::new();
-    let err3 = execute_run(
-        &cfg(base3),
-        ws.path(),
-        "bad",
-        "sk-test",
-        None,
-        client,
-        &mut out3,
-    )
-    .await
-    .unwrap_err();
+    let err3 = execute_run(&cfg(base3), ws.path(), "bad", "sk-test", None, &mut out3)
+        .await
+        .unwrap_err();
     h3.abort();
     assert!(
         err3.contains("Cannot comply: policy violation"),
@@ -6785,22 +6613,12 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
-    let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(
-        &config,
-        ws.path(),
-        "list",
-        "sk-test",
-        None,
-        client,
-        &mut out,
-    )
-    .await
-    .unwrap();
+    execute_run(&config, ws.path(), "list", "sk-test", None, &mut out)
+        .await
+        .unwrap();
     h.abort();
 
     let reqs = seen.lock().unwrap();
@@ -6817,7 +6635,6 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
 
 #[tokio::test]
 async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_text() {
-    let client = crate::http_client::no_proxy_no_redirect();
     let ws = tempfile::tempdir().unwrap();
     let make_cfg = |base_url: String| Config {
         protocol: Protocol::OpenAi,
@@ -6832,7 +6649,6 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     };
 
@@ -6851,7 +6667,6 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         "hi",
         "sk-test",
         None,
-        client,
         &mut out1,
     )
     .await
@@ -6883,13 +6698,25 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         "hi",
         "sk-test",
         None,
-        client,
         &mut out2,
     )
     .await
     .unwrap_err();
     h2.abort();
     assert!(err2.contains("output limit reached"), "got: {err2}");
+}
+
+/// One turn as the `api-bridge` process runs it, with its output kept.
+async fn execute_run(
+    config: &Config,
+    workspace: &Path,
+    prompt: &str,
+    api_key: &str,
+    lease_config: Option<ProxyConfig>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let config = config.clone();
+    execute_bridge(config, workspace, prompt, api_key.into(), lease_config, out).await
 }
 
 fn fixture_config(protocol: Protocol, base_url: String) -> Config {
@@ -6906,23 +6733,13 @@ fn fixture_config(protocol: Protocol, base_url: String) -> Config {
         resume: None,
         lease: None,
         sessions_dir: None,
-        key_file: None,
         blocked_loopback_ports: Vec::new(),
     }
 }
 
 async fn fixture_run(config: &Config, workspace: &Path) -> (Result<(), String>, Vec<Value>) {
     let mut out = Vec::new();
-    let result = execute_run(
-        config,
-        workspace,
-        "go",
-        "fixture",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut out,
-    )
-    .await;
+    let result = execute_run(config, workspace, "go", "fixture", None, &mut out).await;
     let events = std::str::from_utf8(&out)
         .unwrap()
         .lines()

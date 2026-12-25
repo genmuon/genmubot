@@ -1494,18 +1494,6 @@ pub(super) async fn execute_action(
         tx.commit()?;
         (room, thread, told)
     };
-    if !resume_chat {
-        crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
-        if let Some(source) = action["source"]["bot_id"].as_str().filter(|s| *s != bot) {
-            a.sync.bump_chat(source);
-        }
-        if let Some(room) = room.as_deref() {
-            a.sync.bump_chat(room);
-        }
-        a.sync.bump_waiting();
-        a.sync.bump_bots();
-        return Ok(result);
-    }
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     if let Some(source) = action["source"]["bot_id"].as_str().filter(|s| *s != bot) {
         a.sync.bump_chat(source);
@@ -1515,6 +1503,9 @@ pub(super) async fn execute_action(
     }
     a.sync.bump_waiting();
     a.sync.bump_bots();
+    if !resume_chat {
+        return Ok(result);
+    }
     told?;
     bot_workbench::drain(&a, &bot);
     let c = a.db.lock().unwrap();

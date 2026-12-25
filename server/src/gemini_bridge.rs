@@ -82,7 +82,6 @@ pub(crate) struct CliArgs {
     pub(crate) resume: Option<String>,
     pub(crate) lease: Option<PathBuf>,
     pub(crate) sessions_dir: PathBuf,
-    pub(crate) key_file: Option<PathBuf>,
 }
 
 /// Strips any leading `google/`, `models/`, or `publishers/google/models/` prefix cleanly.
@@ -156,7 +155,6 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut resume = None;
     let mut lease = None;
     let mut sessions_dir = None;
-    let mut key_file = None;
 
     while let Some(flag) = it.next() {
         let mut next_val = || {
@@ -189,7 +187,6 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             }
             "--lease" => lease = Some(PathBuf::from(next_val()?)),
             "--sessions-dir" => sessions_dir = Some(PathBuf::from(next_val()?)),
-            "--key-file" => key_file = Some(PathBuf::from(next_val()?)),
             other => return Err(format!("Unexpected gemini-bridge flag: {other}")),
         }
     }
@@ -217,7 +214,6 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         resume,
         lease,
         sessions_dir,
-        key_file,
     })
 }
 
@@ -1661,8 +1657,8 @@ pub(crate) async fn call_gemini(
     Ok((outcome, content, secrets))
 }
 
-pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::BridgeConfig {
-    api_bridge::BridgeConfig {
+pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::Config {
+    api_bridge::Config {
         protocol: Protocol::Gemini,
         fallback_protocols: Vec::new(),
         gemini_vendor: Some(cli.vendor),
@@ -1684,8 +1680,6 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut launch = read_bridge_launch(
         LAUNCH_ENVELOPE_PREFIX,
         "Gemini",
-        cli.key_file.as_deref(),
-        "Cannot read Gemini credential key file",
         Some(CREDENTIAL_ENV),
         Some("Missing Gemini API credential"),
     )

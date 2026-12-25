@@ -466,20 +466,13 @@ struct ToggleBotSkill {
     enabled: bool,
 }
 
-fn check_central_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
-    if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
-    }
-    Ok(())
-}
-
 async fn set_bot_skill_enabled(
     State(a): State<App>,
     Path((bot, name)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<ToggleBotSkill>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     validate_skill_name(&name)?;
     let c = a.db.lock().unwrap();
     check_bot_visible(&c, &bot)?;
@@ -563,7 +556,7 @@ async fn share_bot_skill(
     Path((bot, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     validate_skill_name(&name)?;
     let skills_dir = {
         let c = a.read_db();
@@ -1026,7 +1019,7 @@ async fn from_github(
     headers: HeaderMap,
     Json(body): Json<FromGithub>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &body.bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &body.bot)?;
     let (raw, stem) = raw_url(&body.url)
         .ok_or_else(|| bad("请粘贴 GitHub 上的 .md 文件或含 SKILL.md 的文件夹链接"))?;
     let file = format!("{stem}.md");

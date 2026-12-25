@@ -845,36 +845,16 @@ fn batch_dest_folder_with_view(
     view: &SpaceDbView,
     folder: &str,
 ) -> Result<(PathBuf, String, bool), ApiError> {
-    let folder = parts(folder)?.join("/");
-    if is_files_path(&folder) {
-        return Err(read_only());
-    }
-    match place_with_view(a, view, &folder)? {
-        Place::Mine(dir, depth) => {
-            if depth == 0 {
-                make_dir(&dir)?;
-                if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                    return Err(bad("这不是文件夹"));
-                }
-            } else {
-                require_existing_dir(&dir)?;
-            }
-            Ok((dir, folder, false))
+    let (dir, folder, skills) = writable_folder_with_view(a, view, folder)?;
+    if folder == "mine" {
+        // The space itself may be a link.
+        if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(bad("这不是文件夹"));
         }
-        Place::Skills(dir) => {
-            if let Ok(m) = std::fs::symlink_metadata(&dir) {
-                if workspace_fs::is_link(&m) {
-                    return Err(not_found());
-                }
-                if !m.is_dir() {
-                    return Err(bad("这不是文件夹"));
-                }
-            }
-            Ok((dir, folder, true))
-        }
-        Place::Files(..) => Err(read_only()),
-        _ => Err(bad("这里不能放东西")),
+    } else if !skills || std::fs::symlink_metadata(&dir).is_ok() {
+        require_existing_dir(&dir)?;
     }
+    Ok((dir, folder, skills))
 }
 
 pub fn make_dir(dir: &FsPath) -> Result<(), ApiError> {
@@ -1988,7 +1968,7 @@ pub async fn find(State(a): State<App>, Query(find): Query<Find>) -> ApiResult {
 }
 
 pub async fn recent(State(a): State<App>) -> ApiResult {
-    let (bots, granted) = {
+    let bots = {
         let c = a.read_db();
         let mut bots = Vec::new();
         for (id, name) in self::bots(&c)? {
@@ -1996,12 +1976,7 @@ pub async fn recent(State(a): State<App>) -> ApiResult {
                 bots.push((id, name, outputs));
             }
         }
-        let granted = a
-            .hooks
-            .policy()
-            .member(&a)
-            .map(|_| a.hooks.policy().folders(&a));
-        (bots, granted)
+        bots
     };
     let hub = a.space.clone();
     let items = tokio::task::spawn_blocking(move || {
@@ -2012,38 +1987,16 @@ pub async fn recent(State(a): State<App>) -> ApiResult {
                     .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
             })
             .collect();
-        let company_roots: Vec<(String, PathBuf)> = hub
-            .files
-            .canonicalize()
-            .ok()
-            .and_then(|files| {
-                let pinned = workspace_fs::PinnedPath::directory(&files).ok()?;
-                let mut company: Vec<String> = std::fs::read_dir(pinned.as_path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name().into_string().ok()?;
-                        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-                        (segment(&name) && metadata.is_dir() && !workspace_fs::is_link(&metadata))
-                            .then_some(name)
-                    })
-                    .filter(|name| granted.as_ref().is_none_or(|g| g.contains(name)))
-                    .collect();
-                company.sort();
-                Some(
-                    company
-                        .into_iter()
-                        .filter_map(|name| {
-                            let dir = files.join(&name);
-                            std::fs::symlink_metadata(&dir)
-                                .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
-                                .then_some((name, dir))
-                        })
-                        .collect(),
-                )
+        let files = hub.files.canonicalize().unwrap_or_default();
+        let company_roots: Vec<(String, PathBuf)> = company_folders(&a)
+            .into_iter()
+            .filter_map(|name| {
+                let dir = files.join(&name);
+                std::fs::symlink_metadata(&dir)
+                    .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
+                    .then_some((name, dir))
             })
-            .unwrap_or_default();
+            .collect();
 
         let mut collector = recent::Collector::new();
         let mut remaining_sources =

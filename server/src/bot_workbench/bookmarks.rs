@@ -13,35 +13,7 @@ pub fn init(c: &Connection) -> rusqlite::Result<()> {
              preview TEXT NOT NULL DEFAULT '',
              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
              PRIMARY KEY(bot_id, user, entry_id)
-         );",
-    )?;
-    let has_user: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_bookmarks') WHERE name='user')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_user {
-        let tx = c.unchecked_transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE message_bookmarks_v2(
-                 bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-                 user TEXT NOT NULL DEFAULT '',
-                 entry_id INTEGER NOT NULL,
-                 thread_id TEXT NOT NULL DEFAULT '',
-                 sender TEXT NOT NULL DEFAULT 'bot',
-                 preview TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-                 PRIMARY KEY(bot_id, user, entry_id)
-             );
-             INSERT INTO message_bookmarks_v2(bot_id, user, entry_id, thread_id, sender, preview, created_at)
-             SELECT bot_id, '', entry_id, thread_id, sender, preview, created_at FROM message_bookmarks;
-             DROP TABLE message_bookmarks;
-             ALTER TABLE message_bookmarks_v2 RENAME TO message_bookmarks;",
-        )?;
-        tx.commit()?;
-    }
-    c.execute_batch(
-        "DROP INDEX IF EXISTS message_bookmarks_bot_created;
+         );
          CREATE INDEX IF NOT EXISTS message_bookmarks_bot_user_created
              ON message_bookmarks(bot_id, user, created_at DESC, entry_id DESC);",
     )

@@ -748,34 +748,16 @@ pub fn csv(rows: &[Vec<String>]) -> String {
 /// a line with nothing on it but spaces is skipped: `,` or `""` is a record of empty cells.
 pub fn read_csv(text: &str) -> Vec<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut quoted, mut said, mut chars) = (false, false, text.chars().peekable());
-    let end = |rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, cell: &mut String, said| {
-        if said || !row.is_empty() || !cell.trim().is_empty() {
-            row.push(std::mem::take(cell));
-            rows.push(std::mem::take(row));
+    let (mut rows, mut row) = (Vec::new(), Vec::new());
+    for field in crate::sheet::csv::fields(text, ',') {
+        let blank = row.is_empty() && field.last && field.raw.trim().is_empty();
+        if !blank {
+            row.push(field.value);
         }
-        cell.clear();
-    };
-    while let Some(c) = chars.next() {
-        match (quoted, c) {
-            (true, '"') if chars.peek() == Some(&'"') => {
-                chars.next();
-                cell.push('"');
-            }
-            (true, '"') => quoted = false,
-            (true, c) => cell.push(c),
-            (false, '"') if cell.is_empty() => (quoted, said) = (true, true),
-            (false, ',') => row.push(std::mem::take(&mut cell)),
-            (false, '\r') if chars.peek() == Some(&'\n') => {}
-            (false, '\n' | '\r') => {
-                end(&mut rows, &mut row, &mut cell, said);
-                said = false;
-            }
-            (false, c) => cell.push(c),
+        if field.last && !blank {
+            rows.push(std::mem::take(&mut row));
         }
     }
-    end(&mut rows, &mut row, &mut cell, said);
     rows
 }
 

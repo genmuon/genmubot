@@ -64,24 +64,12 @@ pub fn default_provider(c: &Connection) -> rusqlite::Result<Option<String>> {
         |r| r.get(0),
     )
 }
-/// The owner's default API vendor (explicit `default_vendor` or a vendor ID in `default_provider`),
-/// else the main Bot's configured API vendor when no explicit `default_provider` overrides it.
+/// The main Bot's API vendor, unless the owner chose a default provider.
 pub fn default_vendor(c: &Connection) -> rusqlite::Result<Option<String>> {
     c.query_row(
-        "SELECT COALESCE(
-            (SELECT value FROM app_settings WHERE key='default_vendor' AND value<>''),
-            CASE
-                WHEN EXISTS(SELECT 1 FROM app_settings WHERE key='default_provider' AND value<>'')
-                THEN (
-                    SELECT v.id FROM model_vendors v
-                    WHERE v.id=(SELECT value FROM app_settings WHERE key='default_provider')
-                )
-                ELSE (
-                    SELECT m.vendor FROM bot_metadata m
-                    WHERE m.is_main=1 AND m.deleted_at IS NULL AND m.vendor IS NOT NULL AND m.vendor<>''
-                )
-            END
-        )",
+        "SELECT (SELECT m.vendor FROM bot_metadata m
+            WHERE m.is_main=1 AND m.deleted_at IS NULL AND m.vendor<>''
+              AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='default_provider' AND value<>''))",
         [],
         |r| r.get(0),
     )
