@@ -1662,9 +1662,10 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             super::chat_side::open_turn_changes(s, &open_task, prefer_normal_files, tx);
         });
+    // Not the full width: what the reply remembered shares its line.
     let mut strip = row()
         .key(key.clone())
-        .w_full()
+        .max_w_full()
         .min_w(0.0)
         .gap(6.0)
         .center_y()

@@ -112,6 +112,20 @@ pub fn connect_service(s: &mut State) {
     ];
 }
 
+/// A question where several answers may be chosen.
+pub fn question_multiple(s: &mut State) {
+    chat(s);
+    s.messages.push(json!({"id":"q-many","role":"question","text":"","created_at":"2026-11-06T12:00:04Z",
+        "action":{"id":"q-many","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{
+            "question":loc(s, "想让我负责哪些事？", "Which of these should I look after?", "どれを任せますか？"),
+            "options":[
+                loc(s, "整理收件箱", "Sort the inbox", "受信トレイの整理"),
+                loc(s, "安排日程", "Plan the calendar", "予定の調整"),
+                loc(s, "起草回复", "Draft replies", "返信の下書き"),
+                loc(s, "每周小结", "Weekly summary", "週次のまとめ"),
+            ],"multiple":true}]}}}}));
+}
+
 pub fn terminal_handoff(s: &mut State) {
     chat(s);
     s.messages.push(json!({

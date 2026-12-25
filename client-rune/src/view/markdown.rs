@@ -2098,6 +2098,15 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, String)> {
     items
 }
 
+/// Whether this part is a table and not words with one inside, as a list or a quote may have.
+fn starts_with_table(source: &str) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    matches!(
+        Parser::new_ext(source, Options::ENABLE_TABLES).next(),
+        Some(Event::Start(Tag::Table(_)))
+    )
+}
+
 /// The width a table needs before it reads badly: every column keeps short cells up to four
 /// characters whole, while longer words and addresses wrap inside the bubble instead of forcing
 /// horizontal scroll on narrow screens.
@@ -2494,9 +2503,16 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         0.0
                     };
                     let wide = table_room > 0.0 && needs > table_room;
+                    // A table inside a list or a quote is pulled by itself, so that the words
+                    // around it still wrap in the bubble.
+                    let alone = wide && !quote && starts_with_table(source);
                     let mut style = style.clone();
-                    if wide {
+                    if wide && !alone {
                         style = style.text_width(needs);
+                    } else if alone {
+                        // Its frame stays put around the rows that move: see below.
+                        style =
+                            style.table_frame(crate::theme::inset_fill(k), Color::TRANSPARENT, 0.0);
                     } else if table_room > 0.0 {
                         style = style.table_min_column(TABLE_SIZE * 4.0);
                     }
@@ -2532,7 +2548,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             collect_tone_highlights(k, md_src)
                         })
                         // Code in a list or a quote keeps wrapping.
-                        .scroll_wide(wide)
+                        .scroll_wide(wide && !alone)
                         .wrap_code(in_bubble)
                         // An address longer than the bubble breaks inside itself.
                         .wrap_anywhere(!wide)
@@ -2556,6 +2572,45 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     if !typed && md_src.contains("[~]") {
                         patch_in_progress_task_marks(&mut built, k);
                     }
+                    // A table that needs more than the bubble has keeps the width it needs and
+                    // is pulled sideways: by the wheel, a finger, or the bar along its foot,
+                    // which is always there to say that more lies to the side.
+                    let built = if alone {
+                        use rune_kit::ScrollBar;
+                        let bar = rune_kit::ScrollBarStyle::table_overlay(
+                            crate::theme::control_line(k, k.c.text_muted.alpha(0.28)),
+                            crate::theme::accent_line(k, k.c.bg_accent),
+                        )
+                        .horizontal()
+                        .always_visible();
+                        col()
+                            .w_full()
+                            .radius(crate::theme::radius::SM)
+                            .clip_rounded(crate::theme::radius::SM)
+                            .border(0.5, crate::theme::separator(k))
+                            // The bar has a lane of its own under the last row.
+                            .fill(crate::theme::inset_fill(k))
+                            .child(
+                                col()
+                                    .key("wide-table")
+                                    .w_full()
+                                    .scroll_x()
+                                    .scroll_edge_fade(24.0)
+                                    .child(
+                                        // It has to be pulled anyway, so its cells are not
+                                        // squeezed to the least they need: it is as wide as
+                                        // its words ask, up to twice the bubble.
+                                        col()
+                                            .min_w(needs)
+                                            .max_w((table_room * 2.0).max(needs))
+                                            .pb(8.0)
+                                            .child(built),
+                                    )
+                                    .scroll_bar_styled(bar),
+                            )
+                    } else {
+                        built
+                    };
                     render_cache.with(|cache| {
                         cache
                             .borrow_mut()

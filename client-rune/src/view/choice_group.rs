@@ -148,9 +148,8 @@ impl ChoiceGroup {
                 .fill(crate::theme::well_fill(k))
                 .box_shadow(crate::theme::well_shade(k));
         }
-        // A Bot that numbered its answers itself is not numbered again; multi-select uses checkboxes.
-        let numbered = !self.multiple
-            && apart
+        // A Bot that numbered its answers itself is not numbered again.
+        let numbered = apart
             && self.choices.len() > 1
             && !self.choices.iter().enumerate().all(|(i, choice)| {
                 let rest = choice.label.strip_prefix(&(i + 1).to_string());
@@ -178,14 +177,16 @@ impl ChoiceGroup {
                 label_text.wrap_anywhere().shrink()
             };
             let label_text = if numbered {
+                // The number's key is the tick box of a multiple choice as well. Chosen, its face
+                // takes the theme's colour and the figure the ink that reads on it.
                 let number = text((index + 1).to_string())
                     .font(crate::theme::tnum(font(k, 12.0, 600.0)))
                     .color(if selected {
-                        k.c.text_accent
+                        k.c.submit_fg
                     } else {
                         k.c.text_base
                     });
-                let number = crate::theme::mark_tile(k, NUMBER_KEY, number);
+                let number = crate::theme::mark_tile_lit(k, NUMBER_KEY, number, selected);
                 row()
                     .gap(8.0)
                     .items_start()
@@ -228,8 +229,9 @@ impl ChoiceGroup {
                 .focus_halo(k, option_corner)
                 .child({
                     // An empty checkbox makes multiple selection discoverable before the first tap;
-                    // pin it to the first line so wrapped multi-line options stay aligned.
-                    let with_mark = self.multiple && !capsule;
+                    // pin it to the first line so wrapped multi-line options stay aligned. Numbered
+                    // answers are ticked on their numbers instead.
+                    let with_mark = self.multiple && !capsule && !numbered;
                     let line = row().gap(if with_mark { 8.0 } else { 6.0 });
                     let line = if with_mark {
                         line.items_start()
@@ -429,9 +431,10 @@ mod tests {
     }
 
     #[test]
-    fn apart_multiple_choices_omit_number_tiles_and_top_align_wrapped_lines() {
+    fn apart_multiple_choices_are_ticked_on_their_numbers() {
         const LONG: &str =
             "Automatische Synchronisierung fuer alle freigegebenen Teamkalender aktivieren";
+        let kit = crate::theme::kit(false);
         let mut rt = Runtime::new(
             State::default(),
             |_, _| {
@@ -448,27 +451,31 @@ mod tests {
         rt.frame(0.0);
         let elements = rt.elements();
         let texts: Vec<_> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
-        assert_eq!(texts, ["Kurz", LONG]);
+        assert_eq!(texts, ["1", "Kurz", "2", LONG]);
+        // No tick box beside the number: the number is it.
+        assert!(elements.iter().all(|e| e.key.as_deref() != Some("control")));
 
-        let top_offset = |opt: &str| {
+        let number = |opt: &str, figure: &str| {
             let opt_rect = rt.presented(opt).unwrap().0;
             let prefix = format!("/{opt}/");
-            let mark_rect = elements
+            let e = elements
                 .iter()
-                .find(|e| e.path.contains(&prefix) && e.key.as_deref() == Some("control"))
-                .expect("checkbox mark")
-                .rect;
-            (mark_rect[1] - opt_rect[1], opt_rect[3])
+                .find(|e| e.path.contains(&prefix) && e.text.as_deref() == Some(figure))
+                .expect("number");
+            (e.rect[1] - opt_rect[1], opt_rect[3], e.text_color)
         };
-        let (off_short, h_short) = top_offset("opt-1");
-        let (off_long, h_long) = top_offset("opt-2");
+        let (off_short, h_short, chosen) = number("opt-1", "1");
+        let (off_long, h_long, plain) = number("opt-2", "2");
+        // Chosen, the figure is in the ink that reads on the theme's colour.
+        assert_eq!(chosen, Some(kit.c.submit_fg));
+        assert_eq!(plain, Some(kit.c.text_base));
         assert!(
             h_long > h_short + 12.0,
             "second option should wrap: {h_short} vs {h_long}"
         );
         assert!(
             (off_short - off_long).abs() <= 1.0,
-            "checkbox must stay pinned to first line: {off_short} vs {off_long}"
+            "the number stays on the first line: {off_short} vs {off_long}"
         );
     }
 }

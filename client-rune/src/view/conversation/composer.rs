@@ -459,13 +459,17 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
     }
     let disabled = !s.ready || s.busy || s.chat_loading;
     let look = super::icon_key::Look::default().disabled(disabled);
-    let size = if narrow { 36.0 } else { 28.0 };
-    let row_height = if narrow { 40.0 } else { 32.0 };
+    // A finger needs the larger keys; a pointer the small ones of a reply's own row.
+    let size = if narrow { 36.0 } else { 24.0 };
+    let row_height = if narrow { 40.0 } else { 30.0 };
     let list_height = row_height * rows.min(3) as f32;
-    let queue_row = |task: &str, label: String| {
+    // A row says what it waits for where its keys begin, not on a line over the list.
+    let queue_row = |task: &str, state: &str, label: String| {
         row()
             .key(format!("queued-{task}"))
             .h(row_height)
+            // Its words start where the draft's do, under the rule's own start.
+            .pl(4.0)
             .transition(rune::Transition::asymmetric(
                 rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()),
                 rune::Transition::offset(8.0, 0.0),
@@ -483,6 +487,13 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     .max_lines(1)
                     .grow(1.0)
                     .min_w(0.0),
+            )
+            .child(
+                text(tr(state))
+                    .key(format!("queue-state-{task}"))
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .max_lines(1),
             )
             // The last rule separates the queue from the draft. Each rule moves with its row.
             .child(
@@ -504,57 +515,56 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             .unwrap_or_default();
         let label = queued_row_label(expected, attachments, message.has_attachments);
         let look = look.disabled(disabled || message.receiving);
-        let tag = if message.receiving {
-            Some("正在发送")
+        let state = if message.receiving {
+            "正在发送"
         } else if message.held {
-            Some("已暂停")
+            "已暂停"
         } else if s.follow_up == Some(true)
             && message.follow_up.is_some()
             && message.follow_up == s.supplement_task
         {
-            Some("待补充")
+            "待补充"
         } else {
-            None
-        };
-        let label = match tag {
-            Some(tag) => format!("{}\u{2003}{label}", tr(tag)),
-            None => label,
+            "已排队"
         };
         let promote = if message.held {
             let (task, expected) = (task.clone(), expected.clone());
-            Some(
-                link_capsule(
-                    k,
-                    &format!("queue-resume-{task}"),
-                    &tr("继续"),
-                    k.c.text_accent,
-                    None,
-                )
-                .disabled(disabled)
-                .on_press(move |s: &mut State| {
-                    if let Some(scope) = s.composition_scope() {
-                        s.dispatch(Action::EditQueued {
-                            scope,
-                            task: task.clone(),
-                            expected: expected.clone(),
-                            content: expected.clone(),
-                            resume: true,
-                        });
-                    }
-                }),
+            let resume = link_capsule(
+                k,
+                &format!("queue-resume-{task}"),
+                &tr("继续"),
+                k.c.text_accent,
+                None,
             )
+            .disabled(disabled)
+            .on_press(move |s: &mut State| {
+                if let Some(scope) = s.composition_scope() {
+                    s.dispatch(Action::EditQueued {
+                        scope,
+                        task: task.clone(),
+                        expected: expected.clone(),
+                        content: expected.clone(),
+                        resume: true,
+                    });
+                }
+            });
+            Some(super::icon_key::keeps_typing(
+                resume.h(size),
+                super::quota::PHONE,
+            ))
         } else {
+            // Up, as the send key: this one goes ahead of the turn that is running.
             can_promote_queued(s, message).then(|| {
                 let (task, expected) = (task.clone(), expected.clone());
-                link_capsule(
+                super::icon_key::icon_key(
+                    format!("queue-promote-{task}"),
+                    tr("打断并补充"),
+                    &icons::ARROW_UP,
+                    size,
                     k,
-                    &format!("queue-promote-{task}"),
-                    &tr(if narrow { "打断" } else { "打断并补充" }),
-                    k.c.text_accent,
-                    None,
+                    look,
+                    move |s| promote_queued_message(s, &task, &expected),
                 )
-                .label(tr("打断并补充"))
-                .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
             })
         };
         let (edit_task, edit_expected) = (task.clone(), expected.clone());
@@ -586,12 +596,14 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             },
         );
         list = list.child(
-            queue_row(task, label)
-                .children(promote.map(|button| {
-                    super::icon_key::keeps_typing(button.h(size), super::quota::PHONE)
-                }))
-                .child(edit)
-                .child(cancel),
+            queue_row(task, state, label).child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .children(promote)
+                    .child(edit)
+                    .child(cancel),
+            ),
         );
     }
     if let Some(pending) = pending {
@@ -605,14 +617,12 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             &pending.attachments,
             !pending.attachment_ids.is_empty(),
         );
-        list = list.child(
-            queue_row("pending-send", format!("{}\u{2003}{label}", tr("正在发送"))).on_mount(
-                |_: &mut State, tx| {
-                    tx.scroll_to_bottom_instant("composer-queue-scroll");
-                    tx.live_only();
-                },
-            ),
-        );
+        list = list.child(queue_row("pending-send", "正在发送", label).on_mount(
+            |_: &mut State, tx| {
+                tx.scroll_to_bottom_instant("composer-queue-scroll");
+                tx.live_only();
+            },
+        ));
     }
     // A message sent while the Bot waits on an approval card queues instead of cutting it short.
     let card_waiting = s
@@ -627,16 +637,13 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
         )
         .px(12.0)
-        .pt(10.0)
-        .gap(4.0)
-        .children((!messages.is_empty()).then(|| {
-            text(if card_waiting && messages.iter().any(|m| !m.held) {
-                tr("Bot 在等你批准，这些消息排在后面")
-            } else {
-                tr("已排队")
-            })
-            .font(font(k, 12.0, 500.0))
-            .color(k.c.text_muted)
+        .pt(6.0)
+        .gap(2.0)
+        .children((card_waiting && messages.iter().any(|m| !m.held)).then(|| {
+            text(tr("Bot 在等你批准，这些消息排在后面"))
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_muted)
+                .pt(4.0)
         }))
         .children((rows > 0).then(|| {
             col()
@@ -1750,7 +1757,7 @@ pub(super) fn composer(
                     .map(|reply| {
                         super::timeline::message_quote(s, reply, name, true, k)
                             .pl(16.0)
-                            .pr(8.0)
+                            .pr(if super::quota::PHONE { 8.0 } else { 12.0 })
                             .pt(8.0)
                     }),
             )

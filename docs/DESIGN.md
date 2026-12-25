@@ -181,7 +181,12 @@ every value in it is said, and its keys stand on the card without a grey strip. 
 same list (From, To, Cc, Subject, Message), and the tool names and kinds of content that are
 known are in the reader's language (`tool_name`, `part_kind`). A table keeps
 short cells on one line, wraps the long ones, and scrolls by itself only when a column has no
-room for four characters. A reply's Markdown table looks as a card's does, and a `diff` block as
+room for four characters. Such a table has a bar along its foot, always there, in a lane of its
+own under the last row; its frame stays where it is while the rows move, and since it has to
+be pulled anyway it is as wide as its words ask, up to twice the bubble. A message that waits
+in the queue is one line over the draft: its words, then what it waits for (Queued, Paused),
+then its keys, which are icons 24pt across (an arrow up sends it ahead of the running turn, a
+pencil, a cross) as the cross on the quoted reply under it is. A reply's Markdown table looks as a card's does, and a `diff` block as
 a card's `diff` part does (`diff::render_body`), unless it is longer than that part shows. A quote, an empty state and a source line stand
 on `theme::inset` too: no words lie bare on the bubble. A task list and a state on its own wear
 the marks of the progress list below, not checkboxes or dots. Rows of a list on a card are
@@ -197,6 +202,8 @@ date on the first turn of each day, the time alone after an hour's silence. The 
 carries `theme::accent_wash`, so what was asked is found again when reading back. While an answer
 arrives the view follows it until the turn's question reaches the top, then stops, so the start
 stays in view (`stick_bottom_stop_at`, once a turn); "Back to latest" follows again.
+What a reply left behind (memory updated, a skill learnt, files changed) is a row of small
+capsules on one line, which wraps only where it runs out of room.
 
 In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A
 short word on the way to it ("Let me look at that first"), and whatever a running turn said last,
@@ -249,4 +256,5 @@ columns.
 
 A row with a control of its own is a setting, not a line of a table. A chart carries its own name. A Bot's question gives each answer a
 numbered key of its own (`ChoiceGroup::apart`); options in a form share one
-track.
+track. A chosen answer's number turns over: its tile takes the theme's colour and the figure the
+ink that reads on it. Where several may be chosen that tile is the tick box, with no box beside it.
