@@ -464,7 +464,10 @@ fn u8_room_context_menu_reply_attributes_quote_to_speaking_member() {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(0.0);
-    tap(&mut rt, "message-tools-7");
+    let (mx, my) = rt.find("message-bubble").expect("message bubble");
+    rt.secondary_down(mx, my);
+    rt.secondary_up(mx, my);
+    rt.frame(0.0);
     tap(&mut rt, "message-reply");
 
     let reply = rt

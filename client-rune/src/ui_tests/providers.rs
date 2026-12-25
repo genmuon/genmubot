@@ -205,7 +205,7 @@ fn a_draft_key_cannot_sync_an_older_saved_value() {
     set_ed(&mut rt, "vendor-key-openai", "fixture-draft");
     assert!(!rt.shows("fixture-draft") && rt.no("vendor-sync-done"));
     rt.tap_key("provider-more-trigger");
-    assert_texts(&rt, &["同步到节点", "请先保存更改"]);
+    assert_texts(&rt, &["同步到其他电脑", "请先保存更改"]);
     rt.tap_key("vendor-sync-openai");
     assert!(rt.no("vendor-sync-dialog") && rt.state.actions.is_empty());
     set_ed(&mut rt, "vendor-key-openai", "");

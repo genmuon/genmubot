@@ -42,12 +42,10 @@ pub enum Target {
     Mail { island: String, id: String },
     /// A folder pinned among a mailbox's tabs.
     MailFolder { island: String, name: String },
-    /// An open card, or the update news: what was selected in it, and its page elsewhere
-    /// with the words that open it.
+    /// An open card: what was selected in it, and its page elsewhere with the words that open it.
     Card {
         selected: Option<String>,
         link: Option<(String, &'static str)>,
-        news: bool,
     },
 }
 
@@ -89,12 +87,11 @@ pub(super) fn on_card(sheet: rune::El, panel: &str) -> rune::El {
             }
             _ => None,
         };
-        let target = Target::Card {
-            selected: selection(tx),
-            link: url.zip(link),
-            news: false,
-        };
-        open(s, target, at)
+        let selected = selection(tx);
+        let link = url.zip(link);
+        if selected.is_some() || link.is_some() {
+            open(s, Target::Card { selected, link }, at);
+        }
     })
 }
 
@@ -166,7 +163,7 @@ fn popup_item_label(item: &PopupItem) -> String {
         "copy-image" => tr("复制图片"),
         "copy-image-address" => tr("复制图片链接"),
         "save-image-as" => tr("图片另存为"),
-        "learn-spelling" => tr("学习拼写"),
+        "learn-spelling" => tr("添加到词典"),
         "spellcheck" => tr("拼写检查"),
         _ => item.title().to_owned(),
     }
@@ -370,7 +367,7 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
             let can_copy = crate::desktop::downloads::can_copy_thumbnail(&bot, &id);
             vec![
                 (
-                    "打开预览",
+                    "打开",
                     true,
                     Box::new(move |s: &mut State, _: &mut Tx| {
                         super::content::open_file(s, b.clone(), i.clone(), n.clone())
@@ -442,20 +439,15 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
             true,
             Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(text.clone())),
         )],
-        Target::Card {
-            selected,
-            link,
-            news,
-        } => {
-            let mut list: Vec<(&'static str, bool, Pick)> = vec![(
-                "复制",
-                selected.is_some(),
-                Box::new(move |_: &mut State, tx: &mut Tx| {
-                    if let Some(text) = selected.clone() {
-                        tx.copy(text);
-                    }
-                }),
-            )];
+        Target::Card { selected, link } => {
+            let mut list: Vec<(&'static str, bool, Pick)> = Vec::new();
+            if let Some(text) = selected {
+                list.push((
+                    "复制",
+                    true,
+                    Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(text.clone())),
+                ));
+            }
             if let Some((url, label)) = link {
                 let copied = url.clone();
                 list.push((
@@ -471,19 +463,6 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
                     Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(copied.clone())),
                 ));
             }
-            list.push((
-                "关闭",
-                true,
-                Box::new(move |s: &mut State, _: &mut Tx| {
-                    if news {
-                        s.release_notes = None;
-                    } else if s.panel.as_deref() == Some("content") {
-                        super::content::close(s);
-                    } else {
-                        super::panels::close(s);
-                    }
-                }),
-            ));
             list
         }
     }

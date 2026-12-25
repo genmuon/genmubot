@@ -6,7 +6,7 @@ use crate::model::ThreadTools;
 pub(crate) mod mentions;
 
 pub(crate) const CLOSE_THREAD_PANEL: &str = "close-thread";
-pub(super) const CLOSE_THREAD_TITLE: &str = "关掉这个对话？";
+pub(super) const CLOSE_THREAD_TITLE: &str = "关闭对话？";
 const CLOSE_THREAD_DETAILS: &str = "这段对话会从聊天里消失，Bot 的记忆还在。";
 pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
@@ -699,14 +699,14 @@ pub(super) fn chat(
         let page = col().key("welcome").h_full().px(16.0).center();
         return page.child(
             welcome.child(
-                crate::theme::Button::new(tr("创建新 Bot"))
+                crate::theme::Button::new(tr("新建 Bot"))
                     .variant(rune_kit::ButtonVariant::Submit)
                     .label_with(|style, color| {
                         row()
                             .gap(6.0)
                             .center_y()
                             .child(rune::icon(&icons::PLUS, 16.0).color(color).a11y_hidden())
-                            .child(text(tr("创建新 Bot")).font(style).color(color))
+                            .child(text(tr("新建 Bot")).font(style).color(color))
                     })
                     .on_press(super::sidebar::open_new_bot)
                     .build(k)

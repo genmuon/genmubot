@@ -801,7 +801,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
             let output_key = format!("provider-output-{id}");
             list = list.item(
                 format!("provider-output-toggle-{id}"),
-                tr("查看输出"),
+                tr("查看日志"),
                 move |s: &mut State| {
                     close_more_menu(s);
                     if s.edits.remove(&output_key).is_none() {
@@ -870,7 +870,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
             list = list
                 .item(
                     format!("vendor-sync-{id}"),
-                    tr("同步到节点"),
+                    tr("同步到其他电脑"),
                     move |s: &mut State| {
                         close_more_menu(s);
                         vendor::open_sync(s, &vid);

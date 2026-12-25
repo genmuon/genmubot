@@ -559,7 +559,7 @@ impl AsyncJob {
                         match reply {
                             Ok(markdown) => {
                                 tx.copy(markdown);
-                                s.notice = Some(crate::theme::tr("已复制整段对话 (Markdown)"));
+                                s.notice = Some(crate::theme::tr("已复制整段对话"));
                             }
                             Err(error) => s.error = Some(error),
                         }
@@ -3958,7 +3958,7 @@ pub(crate) fn apply_thread_fork(
     scope: crate::composition::Scope,
     reply: Result<Value, String>,
 ) -> bool {
-    apply_thread_handoff_or_fork(state, scope, reply, "已从此处分叉出新对话")
+    apply_thread_handoff_or_fork(state, scope, reply, "已从这里新开对话")
 }
 
 fn apply_thread_handoff_or_fork(

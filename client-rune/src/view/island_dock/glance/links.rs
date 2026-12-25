@@ -396,7 +396,7 @@ fn link_state(s: &State, target: &Destination) -> (Option<String>, String) {
         .find(|l| l.target == *target)
         .map(|l| l.id.clone());
     let label = tr(if id.is_some() {
-        "移除书签"
+        "从边栏移除"
     } else {
         "添加书签"
     });

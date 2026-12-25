@@ -2452,7 +2452,7 @@ fn sheet_title(s: &State, panel: &str) -> String {
         } else if panel == "usage" {
             "用量"
         } else if panel == panels::routines::PAGE {
-            "自动化中心"
+            "定时任务"
         } else if panel == panels::screen::PAGE {
             "远程屏幕"
         } else if panel == conversation::READINESS_PANEL {

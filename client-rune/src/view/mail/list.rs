@@ -524,7 +524,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                 .child(tool_corner(
                     s,
                     "mail-select-to-chat",
-                    "引用摘要到聊天",
+                    "引用到对话",
                     &crate::view::icons::QUOTE_TEXT,
                     crate::theme::radius::XS,
                     none,
@@ -934,7 +934,7 @@ pub(in crate::view) fn menu_items(
     {
         let (island, id) = (island.to_owned(), id.to_owned());
         items.push((
-            "引用摘要到聊天",
+            "引用到对话",
             s.ready && (s.backend_session.is_some() || s.fixture),
             Box::new(move |s: &mut State, _: &mut rune::Tx| {
                 quote_mails_to_chat(s, &island, std::slice::from_ref(&id));

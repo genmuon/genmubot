@@ -781,7 +781,7 @@ fn tools_menu_toggles_message_bookmark_and_marks_bookmarked_messages() {
     assert!(rt.find("message-bookmarked-42").is_none());
     assert!(rt.find("message-bookmark").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(texts.iter().any(|t| t == &tr("收藏消息")));
+    assert!(texts.iter().any(|t| t == &tr("收藏")));
 
     let (bx, by) = rt.find("message-bookmark").unwrap();
     rt.pointer_down(bx, by);
@@ -921,7 +921,7 @@ fn message_context_menu_offers_fork_only_for_completed_bot_turns_with_task_id() 
 
     assert!(rt.find("message-fork").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(texts.iter().any(|t| t == &tr("从此处分叉")));
+    assert!(texts.iter().any(|t| t == &tr("从这里新开对话")));
 
     let (fx, fy) = rt.find("message-fork").unwrap();
     rt.pointer_down(fx, fy);
@@ -1072,8 +1072,18 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
         rt
     };
 
+    // Three-dot overflow menu omits actions already rendered inline beside it.
     let mut s = base_state();
     open_tools(&mut s, 3, None);
+    let rt = render_menu(s);
+    assert!(rt.find("message-reply").is_none());
+    assert!(rt.find("message-copy").is_none());
+    assert!(rt.find("message-edit").is_none());
+    assert!(rt.find("message-save").is_some());
+
+    let at = Some([8.0, 8.0]);
+    let mut s = base_state();
+    open_tools(&mut s, 3, at);
     let mut rt = render_menu(s);
     assert!(rt.find("message-edit").is_some());
     assert!(rt.find("message-regenerate").is_none());
@@ -1087,12 +1097,12 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
 
     let mut s = base_state();
     s.retry_sources.insert("t2".into(), with_file);
-    open_tools(&mut s, 3, None);
+    open_tools(&mut s, 3, at);
     let rt = render_menu(s);
     assert!(rt.find("message-edit").is_none());
 
     let mut s = base_state();
-    open_tools(&mut s, 4, None);
+    open_tools(&mut s, 4, at);
     let mut rt = render_menu(s);
     assert!(rt.find("message-regenerate").is_some());
     assert!(rt.find("message-edit").is_none());
@@ -1111,7 +1121,7 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
 
     for old_entry in [1, 2] {
         let mut s = base_state();
-        open_tools(&mut s, old_entry, None);
+        open_tools(&mut s, old_entry, at);
         let rt = render_menu(s);
         assert!(rt.find("message-edit").is_none());
         assert!(rt.find("message-regenerate").is_none());
@@ -1120,12 +1130,12 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
     // Running chat or room chat suppresses both actions.
     let mut s = base_state();
     s.running = true;
-    open_tools(&mut s, 4, None);
+    open_tools(&mut s, 4, at);
     assert!(render_menu(s).find("message-regenerate").is_none());
 
     let mut s = base_state();
     s.bots[0]["members"] = json!(["a", "b"]);
-    open_tools(&mut s, 4, None);
+    open_tools(&mut s, 4, at);
     assert!(render_menu(s).find("message-regenerate").is_none());
 
     for entry in [3, 4] {
@@ -1135,7 +1145,7 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
         let arch_scope = Scope::new(1, "main", Some("arch-1"));
         let arch_src = book.capture(arch_scope, "最新问题", &[]).unwrap();
         s.retry_sources.insert("t2".into(), arch_src);
-        open_tools(&mut s, entry, None);
+        open_tools(&mut s, entry, at);
         let rt = render_menu(s);
         assert!(rt.find("message-edit").is_none());
         assert!(rt.find("message-regenerate").is_none());
@@ -1144,7 +1154,7 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
     // Stale closure re-validation: if a run starts after the menu rendered, clicking
     // message-regenerate or message-edit must not dispatch Retry or enter edit mode.
     let mut s = base_state();
-    open_tools(&mut s, 4, None);
+    open_tools(&mut s, 4, at);
     let mut rt = render_menu(s);
     let (x, y) = rt.find("message-regenerate").unwrap();
     rt.state.running = true;
@@ -1155,7 +1165,7 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
     assert!(rt.state.panel.is_none());
 
     let mut s = base_state();
-    open_tools(&mut s, 3, None);
+    open_tools(&mut s, 3, at);
     let mut rt = render_menu(s);
     let (x, y) = rt.find("message-edit").unwrap();
     rt.state.chat_loading = true;
