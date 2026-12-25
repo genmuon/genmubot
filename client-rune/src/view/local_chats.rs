@@ -826,7 +826,7 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
         .center_y()
         .radius(crate::theme::radius::MD)
         .child(
-            rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 13.0).color(if copied {
+            rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 15.0).color(if copied {
                 k.c.success.fg
             } else {
                 k.c.icon_base
@@ -911,7 +911,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
         .gap(5.0)
         .center_y()
         .radius(crate::theme::radius::MD)
-        .child(rune::icon(&icons::UPLOAD, 13.0).color(k.c.icon_base))
+        .child(rune::icon(&icons::UPLOAD, 15.0).color(k.c.icon_base))
         .child(
             text(tr("选择导出文件"))
                 .font(crate::theme::font(k, 12.0, 500.0))
@@ -953,7 +953,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 .center_y()
                 .radius(crate::theme::radius::SM)
                 .fill(crate::theme::well_fill(k))
-                .child(rune::icon(&super::panels::icons::FILE_TEXT, 13.0).color(k.c.icon_base))
+                .child(rune::icon(&super::panels::icons::FILE_TEXT, 14.0).color(k.c.icon_base))
                 .child(
                     text(label)
                         .font(crate::theme::font(k, 12.0, 400.0))
@@ -1294,15 +1294,13 @@ pub(super) fn picker(s: &State, k: &Kit) -> El {
             }
         }
         if !preview.secrets.is_empty() {
-            body = body
-                .child(super::notice::caution(
-                    k,
-                    t(
-                        "找到 {0} 个密钥，默认都不带",
-                        &[&preview.secrets.len().to_string()],
-                    ),
-                ))
-                .child(detail(tr("勾选的 Bot 能读到，没勾的会抹掉"), k));
+            body = body.child(super::notice::caution(
+                k,
+                t(
+                    "找到 {0} 个密钥，默认都不带",
+                    &[&preview.secrets.len().to_string()],
+                ),
+            ));
         }
         for secret in &preview.secrets {
             let id = secret.id.clone();

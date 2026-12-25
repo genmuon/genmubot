@@ -65,11 +65,7 @@ fn setting_row(title: &str, trailing: El, k: &Kit) -> El {
         .child(trailing)
 }
 
-fn setting_row_hint(title: &str, hint: &str, trailing: El, k: &Kit) -> El {
-    setting_row(title, trailing, k).help(tr(hint))
-}
-
-pub(super) fn switch(
+fn switch_row(
     k: &Kit,
     key: &str,
     title: &str,
@@ -77,13 +73,19 @@ pub(super) fn switch(
     disabled: bool,
     change: impl Fn(&mut State) + 'static,
 ) -> El {
-    crate::theme::Toggle::new(checked)
-        .label(tr(title))
-        .hide_label()
-        .disabled(disabled)
-        .on_toggle(change)
-        .build(k)
-        .key(key)
+    crate::view::list_row::switch_row(k, key, tr(title), checked, disabled, change)
+}
+
+fn switch_row_hint(
+    k: &Kit,
+    key: &str,
+    title: &str,
+    hint: &str,
+    checked: bool,
+    disabled: bool,
+    change: impl Fn(&mut State) + 'static,
+) -> El {
+    switch_row(k, key, title, checked, disabled, change).help(tr(hint))
 }
 
 fn machine(s: &State) -> &Value {
@@ -227,29 +229,15 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             false,
             |s| s.send_key = "mod".into(),
         ));
-    let developer_row = setting_row_hint(
+    let developer_row = switch_row_hint(
+        k,
+        "general-developer",
         "开发者模式",
         "显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。",
-        switch(
-            k,
-            "general-developer",
-            "开发者模式",
-            s.developer,
-            false,
-            |s| {
-                s.developer = !s.developer;
-            },
-        ),
-        k,
-    );
-    let notifications = switch(
-        k,
-        "general-notifications",
-        "回复完成或需要你时通知",
-        s.notify,
+        s.developer,
         false,
         |s| {
-            s.notify = !s.notify;
+            s.developer = !s.developer;
         },
     );
     let basics = group(k)
@@ -261,113 +249,94 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
         .child(setting_row("发送消息", send_keys, k));
     let mut alerts = group(k)
         .key("general-notifications-group")
-        .child(setting_row("回复完成或需要你时通知", notifications, k));
-    if s.notify {
-        alerts = alerts.child(divider(k)).child(setting_row(
-            "通知中显示消息预览",
-            switch(
-                k,
-                "general-notification-preview",
-                "通知中显示消息预览",
-                s.notification_preview,
-                false,
-                |s| s.notification_preview = !s.notification_preview,
-            ),
+        .child(switch_row(
             k,
+            "general-notifications",
+            "回复完成或需要你时通知",
+            s.notify,
+            false,
+            |s| {
+                s.notify = !s.notify;
+            },
+        ));
+    if s.notify {
+        alerts = alerts.child(divider(k)).child(switch_row(
+            k,
+            "general-notification-preview",
+            "通知中显示消息预览",
+            s.notification_preview,
+            false,
+            |s| s.notification_preview = !s.notification_preview,
         ));
     }
     // This computer's own switches, where it keeps its data and how to remove it.
     let mut computer: Vec<El> = Vec::new();
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         let edge_active = s.usage_edge && !crate::view::island_dock::usage_present(s);
-        computer.push(setting_row_hint(
+        computer.push(switch_row_hint(
+            k,
+            "general-usage-edge",
             "侧边用量栏",
             "在屏幕边缘显示一条可随时查看额度的浮条",
-            switch(
-                k,
-                "general-usage-edge",
-                "侧边用量栏",
-                edge_active,
-                false,
-                move |s| crate::view::island_dock::set_usage_edge(s, !edge_active),
-            ),
-            k,
+            edge_active,
+            false,
+            move |s| crate::view::island_dock::set_usage_edge(s, !edge_active),
         ));
     }
     if s.autostart_available {
         let enabled = s.autostart;
-        computer.push(setting_row(
-            "开机启动",
-            switch(
-                k,
-                "general-autostart",
-                "开机启动",
-                enabled,
-                s.busy,
-                move |s| s.dispatch(Action::SetAutostart(!enabled)),
-            ),
+        computer.push(switch_row(
             k,
+            "general-autostart",
+            "开机启动",
+            enabled,
+            s.busy,
+            move |s| s.dispatch(Action::SetAutostart(!enabled)),
         ));
     }
     // Power/sleep policies belong with advanced controls so daily desktop settings stay focused.
     let mut advanced_rows = Vec::new();
     if let (Some("macos"), Some(stay)) = (machine["os"].as_str(), s.boot["stay_online"].as_bool()) {
-        advanced_rows.push(setting_row_hint(
+        advanced_rows.push(switch_row_hint(
+            k,
+            "general-stay-online",
             "保持这台电脑在线",
             "常驻阻止电脑休眠，让其他设备和外部消息通道随时可用",
-            switch(
-                k,
-                "general-stay-online",
-                "保持这台电脑在线",
-                stay,
-                !s.ready || s.busy,
-                move |s| s.dispatch(Action::SaveSettings(json!({"stay_online": !stay}))),
-            ),
-            k,
+            stay,
+            !s.ready || s.busy,
+            move |s| s.dispatch(Action::SaveSettings(json!({"stay_online": !stay}))),
         ));
     }
     if machine["os"].as_str() == Some("macos") {
         let keep_awake = current_keep_awake(s);
-        advanced_rows.push(setting_row_hint(
+        advanced_rows.push(switch_row_hint(
+            k,
+            "general-keep-awake",
             "运行时防止休眠",
             "仅在有 Bot 执行任务期间阻止电脑自动睡眠",
-            switch(
-                k,
-                "general-keep-awake",
-                "运行时防止休眠",
-                keep_awake,
-                !s.ready || s.busy,
-                move |s| s.dispatch(Action::SaveSettings(json!({"keep_awake": !keep_awake}))),
-            ),
-            k,
+            keep_awake,
+            !s.ready || s.busy,
+            move |s| s.dispatch(Action::SaveSettings(json!({"keep_awake": !keep_awake}))),
         ));
     }
     if s.crash_dir.is_some() {
-        advanced_rows.push(setting_row(
-            "发送错误报告",
-            switch(
-                k,
-                "general-crash-reports",
-                "发送错误报告",
-                s.crash_reports,
-                false,
-                crate::crashes::toggle,
-            ),
+        advanced_rows.push(switch_row(
             k,
+            "general-crash-reports",
+            "发送错误报告",
+            s.crash_reports,
+            false,
+            crate::crashes::toggle,
         ));
     }
     if s.usage_dir.is_some() {
-        advanced_rows.push(setting_row(
-            "发送使用统计",
-            switch(
-                k,
-                "general-usage-stats",
-                "发送使用统计",
-                s.usage_stats,
-                false,
-                crate::usage::toggle,
-            ),
+        advanced_rows.push(switch_row(
             k,
+            "general-usage-stats",
+            "发送使用统计",
+            s.usage_stats,
+            false,
+            crate::usage::toggle,
         ));
     }
     let has_advanced = !advanced_rows.is_empty();
@@ -501,30 +470,22 @@ pub(super) fn avatars(s: &State, k: &Kit) -> El {
         .key("appearance-avatars")
         .child(avatar_row)
         .child(divider(k))
-        .child(setting_row(
-            "对话里显示我的头像",
-            switch(
-                k,
-                "general-owner-avatars",
-                "对话里显示我的头像",
-                s.avatars_owner,
-                false,
-                |s| s.avatars_owner = !s.avatars_owner,
-            ),
+        .child(switch_row(
             k,
+            "general-owner-avatars",
+            "对话里显示我的头像",
+            s.avatars_owner,
+            false,
+            |s| s.avatars_owner = !s.avatars_owner,
         ))
         .child(divider(k))
-        .child(setting_row(
-            "对话里显示 Bot 头像",
-            switch(
-                k,
-                "general-bot-avatars",
-                "对话里显示 Bot 头像",
-                s.avatars_bot,
-                false,
-                |s| s.avatars_bot = !s.avatars_bot,
-            ),
+        .child(switch_row(
             k,
+            "general-bot-avatars",
+            "对话里显示 Bot 头像",
+            s.avatars_bot,
+            false,
+            |s| s.avatars_bot = !s.avatars_bot,
         ))
 }
 
@@ -641,17 +602,13 @@ pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
             .child(setting_row("问哪个 Bot", ask_select(s, k, None), k));
     }
     if cfg!(any(target_os = "macos", target_os = "windows")) {
-        card = card.child(divider(k)).child(setting_row(
-            "在其他应用里也显示",
-            switch(
-                k,
-                "general-selection-anywhere",
-                "在其他应用里也显示",
-                s.selection_anywhere,
-                false,
-                |s| s.selection_anywhere = !s.selection_anywhere,
-            ),
+        card = card.child(divider(k)).child(switch_row(
             k,
+            "general-selection-anywhere",
+            "在其他应用里也显示",
+            s.selection_anywhere,
+            false,
+            |s| s.selection_anywhere = !s.selection_anywhere,
         ));
         if s.selection_anywhere {
             card = other_apps(card, s, k);
@@ -661,26 +618,42 @@ pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
         } else {
             "Alt + Shift + Space"
         };
-        let quick_ask_row = setting_row_hint(
-            "全局快捷键随时问",
-            "随时呼出浮窗向 Bot 提问，再次按下关闭",
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    crate::view::badge::badge(shortcut, crate::view::badge::Tone::Plain, k)
-                        .key("quick-ask-hotkey-badge"),
-                )
-                .child(switch(
-                    k,
-                    "quick-ask-hotkey-toggle",
-                    "全局快捷键随时问",
-                    s.quick_ask_hotkey,
-                    false,
-                    |s| s.quick_ask_hotkey = !s.quick_ask_hotkey,
-                )),
-            k,
-        );
+        let quick_ask_line = row()
+            .key("quick-ask-hotkey-toggle")
+            .role("switch")
+            .label(tr("全局快捷键随时问"))
+            .checked(s.quick_ask_hotkey)
+            .focusable(true)
+            .w_full()
+            .min_h(36.0)
+            .px(10.0)
+            .py(3.0)
+            .gaps(4.0, 8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(crate::theme::radius::MD)
+            .help(tr("随时呼出浮窗向 Bot 提问，再次按下关闭"))
+            .child(
+                label("全局快捷键随时问", k)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(shortcut)
+                            .font(crate::theme::font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                            .label(shortcut)
+                            .key("quick-ask-hotkey-badge"),
+                    )
+                    .child(crate::theme::switch_track(s.quick_ask_hotkey, false, k)),
+            );
+        let quick_ask_row = crate::view::list_row::states(k, quick_ask_line, false)
+            .on_press(|s: &mut State| s.quick_ask_hotkey = !s.quick_ask_hotkey);
         card = card.child(divider(k)).child(quick_ask_row);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if s.selection_anywhere && !s.selection_trusted {
@@ -708,12 +681,15 @@ fn other_apps(mut card: El, s: &State, k: &Kit) -> El {
         "按住 Alt 选中才显示"
     };
     let rules = &s.selection_rules;
-    card = card.child(divider(k)).child(setting_row(
-        held,
-        switch(k, "general-selection-hold", held, rules.hold, false, |s| {
-            s.selection_rules.hold = !s.selection_rules.hold;
-        }),
+    card = card.child(divider(k)).child(switch_row(
         k,
+        "general-selection-hold",
+        held,
+        rules.hold,
+        false,
+        |s| {
+            s.selection_rules.hold = !s.selection_rules.hold;
+        },
     ));
     if rules.hold {
         return card;

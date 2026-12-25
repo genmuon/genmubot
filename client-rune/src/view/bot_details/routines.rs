@@ -224,7 +224,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             .to_owned();
         let jump_bot_id = bot_id.clone();
         let avatar_el = match bot_value {
-            Some(bot) => crate::art::avatar(s, bot, 16.0, k.dark),
+            Some(bot) => crate::art::avatar(s, bot, 20.0, k.dark),
             None => rune::icon(&super::super::panels::icons::BOT, 14.0)
                 .color(k.c.icon_base)
                 .a11y_hidden(),
@@ -344,11 +344,13 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let quiet_rid = rid.clone();
     let quiet_bot = bot_id.clone();
-    let quiet_toggle = crate::theme::Toggle::new(quiet)
-        .label(genmubot_client_core::i18n::t("{0} 有事才说", &[&name]))
-        .hide_label()
-        .disabled(disabled)
-        .on_toggle(move |s: &mut State| {
+    let quiet_row = crate::view::list_row::switch_row(
+        k,
+        format!("{prefix}-quiet-{rid}"),
+        tr("有事才说"),
+        quiet,
+        disabled,
+        move |s: &mut State| {
             dispatch_routine(
                 s,
                 mode,
@@ -358,9 +360,9 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     body: json!({ "quiet": !quiet }),
                 },
             );
-        })
-        .build(k)
-        .key(format!("{prefix}-quiet-{rid}"));
+        },
+    )
+    .min_h(32.0);
     if failures > 0 {
         let warning = if paused {
             tr("连续失败 3 次，已自动暂停")
@@ -431,10 +433,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         );
     }
 
-    card = card.child(crate::theme::hairline(k)).child(match mode {
-        CardMode::BotDetails => line("有事才说", k).child(quiet_toggle),
-        CardMode::Center => super::super::panels::settings_row("有事才说", quiet_toggle, k),
-    });
+    card = card.child(crate::theme::hairline(k)).child(quiet_row);
 
     let is_team_bot = s.is_team_bot(&bot_id);
     let expanded = s.routines.runs.contains(&rid);

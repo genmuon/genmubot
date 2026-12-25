@@ -1816,12 +1816,26 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     } else {
         ssh_missing.as_ref().map(|(_, key)| key.clone())
     };
-    let blocked = disabled
+    let save_disabled = disabled || (draft.legacy && !credential_editable);
+    let blocked = save_disabled
         || problem.is_some_and(|msg| !msg.is_empty())
         || duplicate
         || bad_name
-        || ssh_bad_port
-        || (draft.legacy && !credential_editable);
+        || ssh_bad_port;
+    let bad_port_row = ssh_bad_port
+        .then(|| {
+            ssh_rows
+                .iter()
+                .copied()
+                .find(|&row| ssh_has_bad_port(s, &[row]))
+        })
+        .flatten();
+    let problem_field = template.and_then(|t| {
+        problem
+            .is_some_and(|msg| !msg.is_empty())
+            .then(|| t.fields().first().map(|&(field, _)| input_key(field)))
+            .flatten()
+    });
     let target = scope.owned();
     let (path, reply) = draft.request(scope);
     let save_draft = draft.clone();
@@ -1840,7 +1854,23 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             })
     });
     let try_submit = move |s: &mut State| {
+        if save_disabled {
+            return;
+        }
+        if duplicate || bad_name {
+            super::field::ask_for(s, NAME, |s| s.edit_mut(NAME));
+            return;
+        }
+        if let Some(row) = bad_port_row {
+            set_text(s, SSH_ACTIVE, &row.to_string());
+            let port_key = ssh_field(row, "port");
+            super::field::ask_for(s, &port_key, |s| s.edit_mut(&port_key));
+            return;
+        }
         if blocked {
+            if let Some(key) = &problem_field {
+                super::field::ask_for(s, key, |s| s.edit_mut(key));
+            }
             return;
         }
         if let Some(key) = &missing_for_submit {
@@ -1889,7 +1919,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let delete_button = draft.existing.then(|| {
         let confirm = s.edits.contains_key(DELETE);
         let del_draft = draft.clone();
-        theme::Button::new(tr(if confirm { "确认删除" } else { "删除" }))
+        theme::Button::new(tr("删除"))
             .control_size(ControlSize::Small)
             .variant(if confirm {
                 ButtonVariant::Danger
@@ -2045,15 +2075,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                     "vault-copy-deployment-public-key",
                     "SSH 公钥",
                     &key.text,
-                ))
-                .child(
-                    text(tr(
-                        "将这把公钥添加到目标服务器的登录账号后，再保存 SSH 服务器。",
-                    ))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere(),
-                ),
+                )),
         );
     }
     if let Some(authorizations) = ssh_authorizations(s, k, scope, &draft) {
@@ -2069,16 +2091,9 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             (disabled, !blocked),
             try_submit.clone(),
         ));
-        if invalid_ssh && let Some((hint, is_error)) = ssh_validation_hint(s, &ssh_rows) {
-            body = body.child(if is_error {
-                crate::view::field::field_error(k, hint).key("vault-ssh-validation-hint")
-            } else {
-                text(hint)
-                    .key("vault-ssh-validation-hint")
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere()
-            });
+        if invalid_ssh && let Some(hint) = ssh_validation_hint(s, &ssh_rows) {
+            body = body
+                .child(crate::view::field::field_error(k, hint).key("vault-ssh-validation-hint"));
         }
     }
     let save_button = (!(details && visible)).then(|| {
@@ -2092,7 +2107,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             } else {
                 "保存"
             },
-            blocked,
+            save_disabled,
             try_submit,
         )
     });
@@ -2304,24 +2319,12 @@ fn ssh_connection(s: &State, row: usize) -> Option<Value> {
     Some(target)
 }
 
-fn ssh_validation_hint(s: &State, rows: &[usize]) -> Option<(String, bool)> {
+fn ssh_validation_hint(s: &State, rows: &[usize]) -> Option<String> {
     for &row in rows {
-        if value(s, &ssh_field(row, "name"), "").trim().is_empty() {
-            return Some((tr("请填写 SSH 连接名称"), false));
-        }
         let port = value(s, &ssh_field(row, "port"), "22");
         let port = port.trim();
         if !port.is_empty() && port.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
-            return Some((tr("端口须为 1–65535 的数字"), true));
-        }
-        for (property, _, initial) in SSH_FIELDS {
-            let entered = value(s, &ssh_field(row, property), initial);
-            if entered.trim().is_empty() {
-                return Some((
-                    tr("请完整填写服务器地址、端口、SSH 登录账号和主机公钥"),
-                    false,
-                ));
-            }
+            return Some(tr("端口须为 1–65535 的数字"));
         }
     }
     None
@@ -2402,20 +2405,18 @@ fn ssh_authorizations(s: &State, k: &Kit, scope: Scope<'_>, draft: &Draft) -> Op
     )
 }
 
-fn ssh_setting_row(k: &Kit, title: String, caption: String, control: El) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(12.0)
-        .child({
-            let words = text(caption.clone())
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere();
-            let title = text(title).font(font(k, 13.0, 500.0)).color(k.c.text_base);
-            crate::view::titled_with(k, title, &caption, words)
-        })
-        .child(control)
+fn ssh_setting_row(
+    k: &Kit,
+    key: &'static str,
+    title: String,
+    caption: String,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::view::list_row::switch_row(k, key, title, checked, disabled, on_toggle)
+        .px(0.0)
+        .help(caption)
 }
 
 fn ssh_settings(
@@ -2538,11 +2539,11 @@ fn ssh_settings(
         let item = draft.clone();
         let target_scope = scope.owned();
         if tested {
-            sub_actions = sub_actions.child(crate::view::badge::state(
-                tr("SSH 连接成功"),
-                crate::view::badge::Tone::Success,
-                k,
-            ));
+            sub_actions = sub_actions.child(
+                text(tr("SSH 连接成功"))
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted),
+            );
         }
         sub_actions = sub_actions.child(
             theme::Button::new(tr("测试连接"))
@@ -2598,43 +2599,37 @@ fn ssh_settings(
     let shell_on = value(s, &shell_field, "") == "true";
     let shell_row = ssh_setting_row(
         k,
+        "vault-ssh-shell",
         tr("允许 SSH 远程命令"),
         tr(if shell_on { "SSH + SFTP" } else { "仅 SFTP" }),
-        theme::Toggle::new(shell_on)
-            .label(tr("允许 SSH 远程命令"))
-            .hide_label()
-            .disabled(disabled)
-            .on_toggle(move |s| {
-                s.edits.remove(DELETE);
-                set_text(s, &shell_field, if shell_on { "false" } else { "true" });
-            })
-            .build(k)
-            .key("vault-ssh-shell"),
+        shell_on,
+        disabled,
+        move |s| {
+            s.edits.remove(DELETE);
+            set_text(s, &shell_field, if shell_on { "false" } else { "true" });
+        },
     );
     let production_field = ssh_field(active, "production");
     let production = value(s, &production_field, "") == "true";
     let production_row = ssh_setting_row(
         k,
+        "vault-ssh-production",
         tr("正式环境"),
         tr(if production {
             "需管理员批准"
         } else {
             "按 Bot 的批准方式"
         }),
-        theme::Toggle::new(production)
-            .label(tr("正式环境"))
-            .hide_label()
-            .disabled(disabled)
-            .on_toggle(move |s| {
-                s.edits.remove(DELETE);
-                set_text(
-                    s,
-                    &production_field,
-                    if production { "false" } else { "true" },
-                );
-            })
-            .build(k)
-            .key("vault-ssh-production"),
+        production,
+        disabled,
+        move |s| {
+            s.edits.remove(DELETE);
+            set_text(
+                s,
+                &production_field,
+                if production { "false" } else { "true" },
+            );
+        },
     );
     let connection_card = col()
         .w_full()
@@ -3271,12 +3266,13 @@ fn workspace(s: &State, k: &Kit, team_page: bool, answer: Option<&Value>) -> El 
             )
             .expanded(s.edits.contains_key(BOT_MENU))
         });
-    // Whose vault leads the list's toolbar; over a draft's form it keeps a row.
+    // Whose vault leads the list's toolbar; while editing a single item in a form, hide it so the card top never shifts vertically.
     let mut left: Vec<El> = bot_picker.into_iter().collect();
     let body = if let Some(answer) = answer {
         if let Some((scope, selected)) = workspace_scope(s, answer) {
             let items = items(selected);
             if let Some(draft) = Draft::read(s, scope) {
+                left.clear();
                 form(s, k, scope, &items, draft)
             } else {
                 list(s, k, scope, &items, std::mem::take(&mut left))

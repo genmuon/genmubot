@@ -466,7 +466,9 @@ pub(super) fn choices(
                         move |s: &State, i| {
                             let models = &shown[i * across..];
                             let line = if across == 1 {
-                                model_row(s, &kit, &record, vendor, &models[0])
+                                row()
+                                    .w_full()
+                                    .child(model_row(s, &kit, &record, vendor, &models[0]))
                             } else {
                                 // The second column keeps its place under an odd count's last.
                                 row().w_full().gap(16.0).children((0..across).map(|at| {
@@ -593,17 +595,17 @@ pub(super) fn choices(
         let pid = id.to_owned();
         // Not where the switch would do nothing (the server says where).
         if p["can_fast"] != false {
-            content.push(setting(
-                k,
-                "快速模式",
-                crate::theme::Toggle::new(p["fast"] == true)
-                    .label(tr("快速模式"))
-                    .hide_label()
-                    .disabled(locked(s))
-                    .on_toggle(move |s: &mut State| request(s, &pid, "choices", body.clone()))
-                    .build(k)
-                    .key(format!("vendor-fast-{id}")),
-            ));
+            content.push(
+                crate::view::list_row::switch_row(
+                    k,
+                    format!("vendor-fast-{id}"),
+                    tr("快速模式"),
+                    p["fast"] == true,
+                    locked(s),
+                    move |s: &mut State| request(s, &pid, "choices", body.clone()),
+                )
+                .px(16.0),
+            );
         }
     }
     content
@@ -614,16 +616,6 @@ const ALL_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 fn model_row(s: &State, k: &Kit, p: &Value, vendor: bool, model: &(String, String)) -> El {
     let (mid, name) = model;
     let id = p["id"].as_str().unwrap_or("");
-    let line = row()
-        .w_full()
-        .min_h(36.0)
-        .px(6.0)
-        .gap(8.0)
-        .center_y()
-        .radius(crate::theme::radius::MD)
-        .hover(crate::theme::hover_fill(k))
-        // A row is one line tall: a long name is cut, not run into the next.
-        .child(label(name, k).max_lines(1).grow(1.0).min_w(0.0));
     let mut hidden = list(p, "hidden");
     let on = !is_hidden(p, &hidden, mid);
     let mut body = payload(p, vendor);
@@ -634,15 +626,34 @@ fn model_row(s: &State, k: &Kit, p: &Value, vendor: bool, model: &(String, Strin
     }
     set_hidden(p, &mut body, hidden);
     let pid = id.to_owned();
-    line.child(
-        crate::theme::Toggle::new(on)
-            .label(name)
-            .hide_label()
-            .disabled(locked(s))
-            .on_toggle(move |s: &mut State| request(s, &pid, "choices", body.clone()))
-            .build(k)
-            .key(format!("provider-visible-{id}-{mid}")),
-    )
+    let disabled = locked(s);
+    let line = row()
+        .key(format!("provider-visible-{id}-{mid}"))
+        .role("switch")
+        .label(name.clone())
+        .checked(on)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .w_full()
+        .min_h(36.0)
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        // A row is one line tall: a long name is cut, not run into the next.
+        .child(
+            label(name, k)
+                .max_lines(1)
+                .grow(1.0)
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .child(crate::theme::switch_track(on, disabled, k));
+    if disabled {
+        return line.opacity(0.5);
+    }
+    crate::view::list_row::states(k, line, false)
+        .on_press(move |s: &mut State| request(s, &pid, "choices", body.clone()))
 }
 
 #[cfg(test)]

@@ -140,6 +140,7 @@ fn download(
         Look::secondary().disabled(disabled),
         press,
     )
+    .help(tr("下载"))
 }
 
 type Open = Option<Box<dyn Fn(&mut State)>>;

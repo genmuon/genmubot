@@ -294,9 +294,10 @@ fn tool(
     k: &Kit,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
+    let words = tr(label);
     super::icon_key::icon_key(
         key,
-        tr(label),
+        words.clone(),
         glyph,
         if view.docked {
             super::island_dock::key_size(view, view.mail.current.as_deref().unwrap_or_default())
@@ -307,6 +308,7 @@ fn tool(
         super::icon_key::Look::default().disabled(disabled),
         view.action(action),
     )
+    .help(words)
 }
 
 /// Button primary block: the screen's one main action, its glyph before the words.
@@ -358,11 +360,6 @@ fn text_link(
     }
 }
 
-/// The file type lettered on an attachment's icon: part of the drawing, not a line of text.
-const EXTENSION_MARK: f32 = 7.5;
-/// An attachment's page, drawn large enough to carry that lettering.
-const FILE_MARK: f32 = 30.0;
-
 /// Non-interactive list row layout (no misleading hover fill on static headers or status rows).
 fn list_line_static(min_h: f32, leading: Option<El>, title: El, subtitle: Option<El>) -> El {
     let words = match subtitle {
@@ -396,7 +393,7 @@ fn row_title(words: impl Into<String>, k: &Kit, strong: bool) -> El {
         .font(crate::theme::font(
             k,
             13.0,
-            if strong { 650.0 } else { 500.0 },
+            if strong { 600.0 } else { 500.0 },
         ))
         .color(k.c.text_base)
         .max_lines(1)
@@ -407,7 +404,7 @@ fn row_subtitle(words: impl Into<String>, k: &Kit, strong: bool) -> El {
         .font(crate::theme::font(
             k,
             12.0,
-            if strong { 650.0 } else { 400.0 },
+            if strong { 600.0 } else { 400.0 },
         ))
         .color(if strong {
             k.c.text_base
@@ -434,48 +431,9 @@ pub(super) fn display_name(raw: &str) -> String {
     }
 }
 
-/// The attachment's format at a glance, as Mail and Gmail show it: a page with its type on a
-/// coloured tag (PDF red, Word blue, sheets green…), a plain page when the type is unknown.
+/// The attachment's format at a glance, using Space's shared vector file-type marks.
 fn file_mark(name: &str, k: &Kit) -> El {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .filter(|extension| (1..=4).contains(&extension.len()))
-        .unwrap_or_default();
-    let hue = match extension.as_str() {
-        "pdf" => Some("#e5484d"),
-        "doc" | "docx" | "rtf" | "pages" => Some("#2f6feb"),
-        "xls" | "xlsx" | "csv" | "tsv" | "numbers" => Some("#1f9d55"),
-        "ppt" | "pptx" | "key" => Some("#e8730c"),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" => Some("#8e4ec6"),
-        "mp3" | "wav" | "m4a" | "ogg" | "flac" => Some("#d6409f"),
-        "mp4" | "webm" | "mov" => Some("#0e9aa7"),
-        "zip" | "rar" | "7z" | "gz" | "tar" => Some("#a16d2b"),
-        _ => None,
-    }
-    .and_then(crate::theme::parse);
-    let mark = el().size(26.0, 30.0).a11y_hidden().child(
-        rune::icon(&super::icons::FILE, FILE_MARK)
-            .color(hue.map_or(k.c.icon_base, |hue| hue.alpha(0.7)))
-            .pin(Some(-2.0), Some(0.0), None, None),
-    );
-    let Some(hue) = hue else {
-        return mark;
-    };
-    mark.child(
-        row()
-            .pin(Some(-1.0), None, None, Some(4.0))
-            .px(2.0)
-            .h(11.0)
-            .radius(crate::theme::radius::XS)
-            .center_y()
-            .fill(hue)
-            .child(
-                text(extension.to_ascii_uppercase())
-                    .font(crate::theme::font(k, EXTENSION_MARK, 700.0))
-                    .color(rune::Color::WHITE),
-            ),
-    )
+    super::space::marks::mark("", name).el(24.0, k)
 }
 
 fn size_label(bytes: u64) -> String {
@@ -682,7 +640,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
         body = body.child(super::notice::danger(k, error));
     }
     let Some(b) = s.mail.mailbox() else {
-        return body.child(note(tr("选择一个邮箱，或添加邮箱。"), k));
+        return body.child(super::empty_note(k, "还没有邮箱"));
     };
     let Some(status) = b.status.as_ref() else {
         if s.mail.error.is_some() {

@@ -512,7 +512,7 @@ fn a_persona_past_8_kb_warns_that_some_engines_read_only_the_start() {
         assert!(rt.find("memory-compact-banner").is_none(), "{case}");
         assert!(rt.find("memory-compact").is_none(), "{case}");
         let kb = format!("{:.1}", persona.len() as f64 / 1024.0);
-        assert!(shows(&t("{0} KB / 64 KB", &[&kb])), "{case}");
+        assert!(shows(&format!("{kb} KB\u{2003}64 KB")), "{case}");
     }
 }
 

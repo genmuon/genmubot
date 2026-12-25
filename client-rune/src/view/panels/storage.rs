@@ -256,11 +256,13 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
     let offline = h.is_main() && !s.ready;
     let include_space = s.backup_include_space;
     let include_disabled = offline || s.backup_busy;
+    let scope_hint = tr("每日自动备份包含对话、配置、保险箱与 Bot 工作区，不包含「我的资料」。");
     let mut include_toggle = crate::view::checkbox::Checkbox::new(include_space)
         .label(tr("同时备份「我的资料」"))
         .disabled(include_disabled)
         .build(k)
-        .key("backup-include-space");
+        .key("backup-include-space")
+        .help(scope_hint.clone());
     if !include_disabled {
         include_toggle = include_toggle.on_press(|h: &mut H| {
             h.on_main(|s| {
@@ -298,6 +300,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         .disabled(offline || s.backup_busy || s.busy)
         .build(k)
         .key("backup-create")
+        .help(scope_hint)
         .on_press(|h: &mut H| {
             h.on_main(|s| {
                 if !s.backup_busy && !s.busy && s.ready {
@@ -332,15 +335,6 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         .w_full()
         .gap(12.0)
         .padding(usage::BUBBLE)
-        .child(
-            text(tr(
-                "每日自动备份包含对话、配置、保险箱与 Bot 工作区，不包含「我的资料」。",
-            ))
-            .key("backup-scope")
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .wrap_anywhere(),
-        )
         .children(has_status.then_some(status_block))
         .child(controls);
 
@@ -938,7 +932,7 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("backup-scope").is_some());
+        assert!(rt.find("backup-scope").is_none());
         assert!(rt.find("backup-status").is_none());
         assert!(rt.find("backup-loading").is_some());
         assert!(rt.find("backup-empty").is_none());
@@ -960,12 +954,11 @@ mod tests {
             empty_count, 1,
             "empty-state message should appear once, not twice"
         );
+        let scope_hint =
+            tr("每日自动备份包含对话、配置、保险箱与 Bot 工作区，不包含「我的资料」。");
         assert!(rt.elements().iter().any(|e| {
-            e.text.as_deref()
-                == Some(
-                    tr("每日自动备份包含对话、配置、保险箱与 Bot 工作区，不包含「我的资料」。")
-                        .as_str(),
-                )
+            e.key.as_deref() == Some("backup-include-space")
+                && e.help.as_deref() == Some(scope_hint.as_str())
         }));
         tap(&mut rt, "backup-include-space");
         assert!(rt.state.backup_include_space);

@@ -2612,17 +2612,18 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     }
     if narrow {
         let strip = ends_preview(
-            flex_row("island-shelf", 4.0)
+            flex_row("island-shelf", 6.0)
                 .role("toolbar")
                 .label(tr("挂件"))
                 .h(height)
                 .child(
                     row()
+                        .key("island-shelf-scroll")
                         .min_w(0.0)
                         .grow(1.0)
+                        .clip_x()
                         .scroll_x()
                         .scroll_edge_fade(12.0)
-                        .scroll_margin(12.0)
                         .child(list)
                         .instant_entrances(),
                 )
@@ -3294,7 +3295,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     let entry = |key, mark: El, name: String, brief: &str, verb: &str, enabled| {
         let (label, small, ink) = (
             tr(verb),
-            font(k, 12.0, 550.0),
+            font(k, 12.0, 500.0),
             if enabled {
                 k.c.text_accent
             } else {
@@ -3391,18 +3392,13 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                     .w_full()
                     .label(format!("{name}, {note}"))
                     .child(mark.opacity(0.55))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(clipped(name, face, k.c.text_muted))
-                            .child(
-                                text(note)
-                                    .font(font(k, 12.0, 400.0))
-                                    .color(k.c.text_muted)
-                                    .wrap_anywhere(),
-                            ),
-                    ),
+                    .child(super::titled_or_under(
+                        clipped(name, face, k.c.text_muted),
+                        text(note)
+                            .font(font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                            .wrap_anywhere(),
+                    )),
             );
         } else {
             setup.push(
@@ -3483,7 +3479,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
         .child(
             row().center_y().gap(6.0).child(
                 text(tr("模板"))
-                    .font(font(k, 12.0, 550.0))
+                    .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted),
             ),
         )

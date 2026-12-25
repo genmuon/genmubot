@@ -101,38 +101,38 @@ pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
                     s.queue_send();
                 }
             })
-            .detail(tr("来不及补充时自动排队"))
+            .help(tr("来不及补充时自动排队"))
             .icon(&icons::ARROW_UP_SEND)
             .disabled(!send);
     }
-    menu.item("composer-queue", tr("排队发送"), |s| {
-        super::panels::close(s);
-        s.send_with(SendOrigin::QueuedComposer);
-    })
-    .detail(if cfg!(any(target_os = "ios", target_os = "android")) {
-        tr("当前任务完成后再发送")
-    } else {
-        format!("{}\u{2003}Alt+Enter", tr("当前任务完成后再发送"))
-    })
-    .icon(&super::panels::icons::FILE_TEXT)
-    .disabled(!send || s.queued_messages.is_none())
-    .sep()
-    .item("composer-supplement", tr("打断并补充"), |s| {
-        super::panels::close(s);
-        if let Some(task) = s.supplement_task.clone() {
-            s.send_with(SendOrigin::SupplementComposer(task));
-        }
-    })
-    .detail(tr("会停止正在执行的命令"))
-    .icon(&icons::ARROW_UP_SEND)
-    .disabled(!send || s.supplement_task.is_none())
-    .item("composer-stop", tr("停止当前任务"), |s| {
-        super::panels::close(s);
-        stop_reply(s);
-    })
-    .icon(&icons::SQUARE)
-    .danger()
-    .disabled(!s.ready || !s.running || !s.may_stop())
+    let mut menu = menu
+        .item("composer-queue", tr("排队发送"), |s| {
+            super::panels::close(s);
+            s.send_with(SendOrigin::QueuedComposer);
+        })
+        .help(tr("当前任务完成后再发送"))
+        .icon(&super::panels::icons::FILE_TEXT)
+        .disabled(!send || s.queued_messages.is_none());
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
+        menu = menu.detail("Alt+Enter");
+    }
+    menu.sep()
+        .item("composer-supplement", tr("打断并补充"), |s| {
+            super::panels::close(s);
+            if let Some(task) = s.supplement_task.clone() {
+                s.send_with(SendOrigin::SupplementComposer(task));
+            }
+        })
+        .help(tr("会停止正在执行的命令"))
+        .icon(&icons::ZAP)
+        .disabled(!send || s.supplement_task.is_none())
+        .item("composer-stop", tr("停止当前任务"), |s| {
+            super::panels::close(s);
+            stop_reply(s);
+        })
+        .icon(&icons::SQUARE)
+        .danger()
+        .disabled(!s.ready || !s.running || !s.may_stop())
 }
 
 pub(super) fn open_send_menu(s: &mut State, at: [f32; 2]) {

@@ -97,12 +97,11 @@ fn number(data: &Value, name: &str) -> u64 {
 pub(crate) fn scan_status(s: &State, k: &Kit, compact: bool) -> Option<El> {
     let report = &s.usage.report;
     (report["scanning"] == true && s.usage.error.is_none() && !s.usage.storage).then(|| {
-        let label = t(
-            "正在统计 {0} / {1}",
-            &[
-                &count(number(report, "done")),
-                &count(number(report, "total")),
-            ],
+        let label = format!(
+            "{}\u{2003}{}\u{2003}{}",
+            tr("正在统计"),
+            count(number(report, "done")),
+            count(number(report, "total")),
         );
         row()
             .key("usage-scanning")
@@ -111,7 +110,13 @@ pub(crate) fn scan_status(s: &State, k: &Kit, compact: bool) -> Option<El> {
             .center_y()
             .gap(6.0)
             .child(crate::view::parts::spinner(k, 14.0))
-            .children((!compact).then(|| note(&label, k).max_lines(1).truncate()))
+            .children((!compact).then(|| {
+                text(label.clone())
+                    .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+                    .truncate()
+            }))
             .help(label)
     })
 }
@@ -459,20 +464,15 @@ fn report<H: Host>(
         // so "none" above them would read as the whole team's.
         if departments.is_none() || report["scanning"] == true {
             body = body.child(
-                crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
-                    .key("usage-empty")
-                    .w_full()
-                    .radius(crate::theme::radius::MD)
-                    .py(28.0)
-                    .center()
-                    .child(note(
-                        if report["scanning"] == true {
-                            "正在读取本地记录"
-                        } else {
-                            "这段时间没有用量记录"
-                        },
-                        k,
-                    )),
+                crate::view::empty_note(
+                    k,
+                    if report["scanning"] == true {
+                        "正在读取本地记录"
+                    } else {
+                        "这段时间没有用量记录"
+                    },
+                )
+                .key("usage-empty"),
             );
         }
     } else {
@@ -532,13 +532,6 @@ pub(super) const BUBBLE: f32 = 16.0;
 /// largest; then the people in no department.
 fn departments(s: &State, k: &Kit) -> Option<El> {
     let (departments, rest, scanning) = s.hooks.decorators().department_usage(s)?;
-    let largest = departments
-        .iter()
-        .map(|(_, _, tokens)| *tokens)
-        .chain([rest])
-        .max()
-        .unwrap_or_default()
-        .max(1);
     let line = |key: String, depth: usize, name: String, tokens: u64| Line {
         key,
         // Each level sits in by a wide space, as on the chart.
@@ -546,7 +539,7 @@ fn departments(s: &State, k: &Kit) -> Option<El> {
             format!("{}{name}", "\u{3000}".repeat(depth)),
             compact(tokens as f64),
         ],
-        bar: Some((tokens as f32 / largest as f32, k.c.text_accent)),
+        bar: None,
     };
     let mut lines: Vec<Line> = departments
         .into_iter()
@@ -1017,7 +1010,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         };
         let label = tr(title);
         let figure = format!(
-            "{} / {}\u{2003}{}%",
+            "{}\u{2003}{}\u{2003}{}%",
             currency.amount(spent, 2),
             currency.amount(limit, 2),
             pct
@@ -1146,7 +1139,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
 }
 
 fn usage_face<H: Host>(s: &State, k: &Kit, id: &str, name: &str) -> El {
-    let size = 22.0;
+    let size = 24.0;
     let face = match s.bots.iter().find(|b| b["id"] == id) {
         Some(bot) => crate::art::avatar_in::<H>(s, bot, size, k.dark),
         None => row()
@@ -1187,9 +1180,6 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
         .try_fold(0_u64, |sum, bot| sum.checked_add(measured(bot)?))
         .filter(|_| rows.len() > 1);
     let open = total.is_none() || s.usage.today_open;
-    // Keep the summary and the first three faces in the same order. The
-    // remaining Bots share one segment, even on a very large account.
-    let tone = |i: usize| k.c.bg_accent.alpha([1.0, 0.72, 0.50, 0.30][i.min(3)]);
     let face = |bot: &Value| {
         let id = bot["id"].as_str()?;
         Some(
@@ -1261,8 +1251,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
     }
     let data = rows
         .iter()
-        .enumerate()
-        .filter_map(|(i, bot)| {
+        .filter_map(|bot| {
             let id = bot["id"].as_str()?;
             let doing = if number(bot, "waiting") > 0 {
                 tr("需要你")
@@ -1281,7 +1270,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
             } else if antigravity(bot) {
                 tokens
             } else if let Some(cap) = bot["cap"].as_u64().filter(|cap| *cap > 0) {
-                format!("{tokens} / {}", compact(cap as f64))
+                format!("{tokens}\u{2003}{}", compact(cap as f64))
             } else {
                 tokens
             };
@@ -1293,9 +1282,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
                     count(number(bot, "runs")),
                     tokens,
                 ],
-                bar: total
-                    .filter(|&sum| sum > 0)
-                    .map(|sum| (value as f32 / sum as f32, tone(i))),
+                bar: None,
             })
         })
         .collect();

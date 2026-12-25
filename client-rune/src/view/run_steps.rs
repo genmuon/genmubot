@@ -833,23 +833,14 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
             .any(|step| matches!(step["kind"].as_str(), Some("command" | "edit")))
     {
         shown = shown.child(
-            row()
-                .key(format!("run-steps-dev-nudge-{task}"))
-                .pt(2.0)
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(tr("想查看命令输出和退出码？"))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                )
-                .child(super::text_link(
-                    k,
-                    &format!("run-steps-enable-dev-{task}"),
-                    &tr("开启开发者模式"),
-                    |s: &mut State| s.developer = true,
-                )),
+            super::text_link(
+                k,
+                &format!("run-steps-enable-dev-{task}"),
+                &tr("开启开发者模式"),
+                |s: &mut State| s.developer = true,
+            )
+            .help(tr("想查看命令输出和退出码？"))
+            .self_start(),
         );
     }
     shown

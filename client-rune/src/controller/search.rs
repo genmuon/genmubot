@@ -886,12 +886,12 @@ mod tests {
                 assert_visible_hit(rt, &format!("message-{id}"));
                 assert!(rt.state.search.highlight.is_some_and(|(on, _)| on == id));
             };
-            stands(&rt, "3 / 3", 164);
+            stands(&rt, "3\u{2003}3", 164);
             for (key, mods, at, id) in [
-                (Key::Enter, plain, "2 / 3", 130),
-                (Key::Down, plain, "3 / 3", 164),
-                (Key::Enter, shift, "1 / 3", 110),
-                (Key::Up, plain, "3 / 3", 164),
+                (Key::Enter, plain, "2\u{2003}3", 130),
+                (Key::Down, plain, "3\u{2003}3", 164),
+                (Key::Enter, shift, "1\u{2003}3", 110),
+                (Key::Up, plain, "3\u{2003}3", 164),
             ] {
                 find_key(&mut rt, key, mods);
                 stands(&rt, at, id);
@@ -901,7 +901,7 @@ mod tests {
             rt.pointer_up(x, y);
             rt.settle_all();
             rt.frame(0.0);
-            stands(&rt, "2 / 3", 130);
+            stands(&rt, "2\u{2003}3", 130);
             assert!(rt.state.search.find.input.focused, "typing goes on");
 
             assert_eq!(rt.state.chat_view, view, "nothing is loaded again");
@@ -922,9 +922,9 @@ mod tests {
         open_find(&mut rt);
         let read = found_in(&mut rt, "天气", &[110, 130, 164]);
         find_key(&mut rt, Key::Enter, Mods::default());
-        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        assert_eq!(find_count(&rt).as_deref(), Some("2\u{2003}3"));
         assert!(!found(&mut rt.state, read, Ok(vec![]), &mut Tx::default()));
-        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        assert_eq!(find_count(&rt).as_deref(), Some("2\u{2003}3"));
     }
 
     #[test]
@@ -976,9 +976,9 @@ mod tests {
         let mut rt = find_chat(None, (1180.0, 800.0));
         open_find(&mut rt);
         found_in(&mut rt, "天气", &[4, 5, 130]);
-        assert_eq!(find_count(&rt).as_deref(), Some("3 / 3"));
+        assert_eq!(find_count(&rt).as_deref(), Some("3\u{2003}3"));
         find_key(&mut rt, Key::Up, Mods::default());
-        assert_eq!(find_count(&rt).as_deref(), Some("2 / 3"));
+        assert_eq!(find_count(&rt).as_deref(), Some("2\u{2003}3"));
         // Going on before the page is in asks for no second one.
         find_key(&mut rt, Key::Up, Mods::default());
         let reads = older_reads(&rt.state);
@@ -1006,7 +1006,7 @@ mod tests {
             }
         };
         page(&mut rt, reads[0].clone());
-        assert_eq!(find_count(&rt).as_deref(), Some("1 / 3"));
+        assert_eq!(find_count(&rt).as_deref(), Some("1\u{2003}3"));
         assert!(rt.state.search.highlight.is_some_and(|(id, _)| id == 4));
         assert_visible_hit(&rt, "message-4");
         assert_eq!(rt.state.composer.text, "unfinished");
@@ -1042,7 +1042,7 @@ mod tests {
         let mut rt = find_chat(None, (380.0, 700.0));
         open_find(&mut rt);
         found_in(&mut rt, "无", &[]);
-        assert_eq!(find_count(&rt).as_deref(), Some("0 / 0"));
+        assert_eq!(find_count(&rt).as_deref(), Some("0\u{2003}0"));
         let bar = element(&rt, "chat-find");
         assert!(bar.rect[0] >= 0.0 && bar.rect[0] + bar.rect[2] <= 380.0);
         for key in ["chat-find-input", "chat-find-count", "chat-find-close"] {

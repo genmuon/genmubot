@@ -559,11 +559,11 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 line = line.fill(crate::theme::hover_fill(k));
             }
             if is_bot {
-                line = line.child(crate::view::badge::badge(
-                    tr("Bot"),
-                    crate::view::badge::Tone::Plain,
-                    k,
-                ));
+                line = line.child(
+                    text(tr("Bot"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                );
             }
             list = list.child(line);
         }

@@ -4,7 +4,7 @@ use super::super::{beside_chat, tr};
 use super::{Ask, TOUCH, ask, can_input, failure, is_virtual, picture, typing};
 use crate::model::State;
 use crate::view::{icon_key, icons};
-use rune::{El, col, el, icon, row, text};
+use rune::{El, col, icon, row, text};
 use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
 
@@ -254,6 +254,9 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
                 ask(s, Ask::Control(true));
             },
         )
+        .help(tr(
+            "Bot 正在操作虚拟浏览器，点「接管操作」可手动登录或处理验证",
+        ))
     };
 
     let mut bar = row()
@@ -337,38 +340,6 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
     bar.child(close_session)
 }
 
-fn watch_hint(k: &Kit) -> El {
-    let dot_color = crate::theme::status(k.dark, crate::theme::Kind::Success).fill;
-    row()
-        .key("virtual-browser-watch-hint")
-        .role("status")
-        .w_full()
-        .min_h(28.0)
-        .px(10.0)
-        .py(4.0)
-        .gap(6.0)
-        .center_y()
-        .radius(crate::theme::radius::SM)
-        .fill(crate::theme::tint(k))
-        .border(1.0, crate::theme::separator(k))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(crate::theme::radius::PILL)
-                .fill(dot_color)
-                .a11y_hidden(),
-        )
-        .child(
-            text(tr(
-                "Bot 正在操作虚拟浏览器，点「接管操作」可手动登录或处理验证",
-            ))
-            .font(crate::theme::font(k, 12.0, 400.0))
-            .color(k.c.text_weak)
-            .min_w(0.0)
-            .grow(1.0)
-            .wrap(),
-        )
-}
-
 /// Renders the virtual browser chrome toolbar + live interactive canvas.
 pub(super) fn view(s: &State, k: &Kit, docked: bool) -> El {
     let mut body = col()
@@ -385,9 +356,6 @@ pub(super) fn view(s: &State, k: &Kit, docked: bool) -> El {
 
     if let Some(failed) = &s.screen.failed {
         body = body.child(failure(s, k, failed));
-    }
-    if !s.screen.browser.held && s.screen.failed.is_none() {
-        body = body.child(watch_hint(k));
     }
     let interactive = can_input(s);
     body = body.child(picture(s, k, interactive));

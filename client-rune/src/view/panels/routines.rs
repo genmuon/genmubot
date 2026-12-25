@@ -9,8 +9,8 @@ use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
 
 use crate::model::{Action, RoutineChange, State};
-use crate::theme::{FocusHalo as _, font, tr};
-use crate::view::{badge, bot_details::routines as shared, confirm_dialog, icons, tabs};
+use crate::theme::{font, tr};
+use crate::view::{bot_details::routines as shared, confirm_dialog, icons, tabs};
 
 pub(crate) const PAGE: &str = "routines";
 pub(crate) const PATH: &str = "/routines";
@@ -871,30 +871,13 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
             |s| s.routines.filter = Filter::Paused,
         ));
 
-    let mut summary_bar = row()
+    let summary_bar = row()
         .key("routines-summary-bar")
         .w_full()
         .gap(8.0)
         .center_y()
         .flex_wrap()
         .child(filters);
-    if failing_count > 0 && s.routines.filter != Filter::Failing {
-        summary_bar = summary_bar.child(
-            row()
-                .key("routines-failing-badge")
-                .role("button")
-                .label(t("{0} 个有报错", &[&failing_count.to_string()]))
-                .focusable(true)
-                .radius(crate::theme::radius::PILL)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .on_press(|s: &mut State| s.routines.filter = Filter::Failing)
-                .child(badge::badge(
-                    t("{0} 个有报错", &[&failing_count.to_string()]),
-                    badge::Tone::Danger,
-                    k,
-                )),
-        );
-    }
     body = body.child(summary_bar);
 
     let filtered: Vec<&Value> = routines
@@ -1234,25 +1217,20 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             .key("routines-form-prompt"),
     );
 
-    let quiet_row = row()
-        .w_full()
-        .min_h(32.0)
-        .gap(12.0)
-        .center_y()
-        .child(super::general::label("有事才说", k).grow(1.0))
-        .child(
-            crate::theme::Toggle::new(form.quiet)
-                .label(tr("有事才说"))
-                .hide_label()
-                .disabled(locked)
-                .on_toggle(|s: &mut State| {
-                    if let Some(form) = s.routines.form.as_mut() {
-                        form.quiet = !form.quiet;
-                    }
-                })
-                .build(k)
-                .key("routines-form-quiet"),
-        );
+    let quiet_row = crate::view::list_row::switch_row(
+        k,
+        "routines-form-quiet",
+        tr("有事才说"),
+        form.quiet,
+        locked,
+        |s: &mut State| {
+            if let Some(form) = s.routines.form.as_mut() {
+                form.quiet = !form.quiet;
+            }
+        },
+    )
+    .min_h(32.0)
+    .px(0.0);
 
     let validation_error = build_body_for(s, form).err();
     let missing = if form.name.text.trim().is_empty() {
@@ -1586,7 +1564,7 @@ mod tests {
         assert!(rt.find("routines-card-r-daily").is_some());
         assert!(rt.find("routines-card-r-fail").is_some());
         assert!(rt.find("routines-card-r-watch").is_some());
-        assert!(rt.find("routines-failing-badge").is_some());
+        assert!(rt.find("routines-failing-badge").is_none());
 
         tap(&mut rt, "routines-filter-enabled");
         assert!(rt.find("routines-card-r-daily").is_some());

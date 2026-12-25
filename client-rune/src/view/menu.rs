@@ -30,6 +30,7 @@ enum Entry<S> {
         key: String,
         label: String,
         detail: Option<String>,
+        help: Option<String>,
         icon: Option<&'static Icon>,
         lead: Option<Box<El>>,
         trailing: Option<&'static Icon>,
@@ -138,6 +139,7 @@ impl<S: 'static> Menu<S> {
             key: key.into(),
             label: label.into(),
             detail: None,
+            help: None,
             icon: None,
             lead: None,
             trailing: None,
@@ -171,6 +173,15 @@ impl<S: 'static> Menu<S> {
         self.last(|entry| {
             if let Entry::Item { detail, .. } = entry {
                 *detail = Some(text.into());
+            }
+        });
+        self
+    }
+
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.last(|entry| {
+            if let Entry::Item { help, .. } = entry {
+                *help = Some(text.into());
             }
         });
         self
@@ -330,6 +341,7 @@ impl<S: 'static> Menu<S> {
                     key,
                     label,
                     detail,
+                    help,
                     icon,
                     lead,
                     trailing,
@@ -375,6 +387,10 @@ impl<S: 'static> Menu<S> {
                         !disabled,
                     );
                     let line = line.min_h(height);
+                    let line = match help {
+                        Some(help) if !help.is_empty() => line.help(help),
+                        _ => line,
+                    };
                     if disabled {
                         disabled_line(line)
                     } else {
@@ -541,11 +557,7 @@ fn item_line(
 
 /// --gm-sunken-fill, a pressed row.
 pub fn sunken(k: &Kit) -> Color {
-    if k.dark {
-        Color::BLACK.alpha(0.3)
-    } else {
-        crate::theme::base_ink(false).alpha(0.07)
-    }
+    crate::theme::well_fill(k)
 }
 
 /// A context menu starts at the pointer, flipping above it when there is more room.

@@ -2401,7 +2401,10 @@ fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
         };
         let card = find(&|e| e.key.as_deref() == Some(card), card);
         for words in words {
-            let at = find(&|e| e.text.as_deref() == Some(*words), words);
+            let at = find(
+                &|e| e.text.as_deref() == Some(*words) && e.key.as_deref() != Some("market-crumb"),
+                words,
+            );
             assert!(
                 at[0] >= card[0]
                     && at[1] >= card[1]
@@ -2424,33 +2427,20 @@ fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
     fixtures::github_connector(&mut s);
     s.boot["connectors"] =
         json!([{"id":"github","name":"GitHub","status":"disconnected","auth":"github"}]);
-    inside(
-        s,
-        "connection-steps",
-        &["点连接", "在 GitHub 授权，选好仓库后保存"],
-    );
-    let mut s = state();
-    fixtures::github_connector(&mut s);
-    s.boot["connectors"] =
-        json!([{"id":"github","name":"GitHub","status":"configured_unverified","auth":"github"}]);
-    inside(s, "connection-steps", &["点重新连接"]);
-    // A vendor's own steps, the first of which opens its page, then the one that is ours.
+    assert!(runtime(s, (1280.0, 860.0)).no("connection-steps"));
+    // A keyed vendor exposes its token page directly on a link row without a step tutorial card.
     let slack = || {
         let mut s = state();
         fixtures::github_connector(&mut s);
         s.boot["connectors"] = json!([{"id":"slack","name":"Slack","status":"disconnected",
             "auth":"token","help":"https://api.slack.com/apps",
-            "steps":["打开 Slack API","点 Create New App 建一个应用"]}]);
+            "fields":[{"key":"token","label":"Token"}]}]);
         super::panels::connections::select(&mut s, Some("slack".into()));
         s
     };
-    let steps = ["点 Create New App 建一个应用", "粘到下面，点保存并验证"];
-    inside(slack(), "connection-steps", &steps);
-    let all = runtime(slack(), (1280.0, 860.0)).elements();
-    let opens = all
-        .iter()
-        .filter(|e| e.text.as_deref() == Some("打开 Slack API"));
-    assert_eq!(opens.count(), 1, "the step itself opens the page");
+    let rt = runtime(slack(), (1280.0, 860.0));
+    assert!(rt.no("connection-steps"));
+    let all = rt.elements();
     let step = all
         .iter()
         .find(|e| e.key.as_deref() == Some("connection-help"));

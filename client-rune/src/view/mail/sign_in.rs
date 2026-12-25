@@ -84,7 +84,6 @@ pub(super) fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El 
             .label(waiting)
             .child(crate::view::parts::spinner(k, 14.0)),
         )
-        .child(note(tr("请在浏览器完成授权，然后返回这里。"), k))
         .child(
             row()
                 .gap(6.0)

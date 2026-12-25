@@ -982,71 +982,7 @@ impl Toggle {
         self
     }
     pub fn build(self, k: &Kit) -> El {
-        let accent = k.c.bg_accent;
-        let track = if self.on {
-            let track = el().fill(accent).box_shadow(rune::Shadow {
-                y: 1.0,
-                blur: 2.0,
-                color: mix_oklab(accent, Color::BLACK, 0.4),
-                inset: true,
-                ..Default::default()
-            });
-            accent_edge(k, track)
-        } else {
-            let ink = cast(k);
-            let fill = if k.dark {
-                SUNKEN_DARK
-            } else {
-                base_ink(false).alpha(0.07)
-            };
-            el().fill(fill)
-                .box_shadow(rune::Shadow {
-                    y: 1.0,
-                    blur: 3.0,
-                    color: ink.alpha(if k.dark { 0.5 } else { 0.18 }),
-                    inset: true,
-                    ..Default::default()
-                })
-                .box_shadow(contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
-                    spread: 0.5,
-                    color: ink.alpha(0.06),
-                    inset: true,
-                    ..Default::default()
-                }))
-        };
-        let track = track.box_shadow(lower_lip(match (self.on, k.dark) {
-            (true, _) => 0.18,
-            (false, true) => 0.1,
-            (false, false) => 0.7,
-        }));
-        // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
-        // --ui-motion-fast.
-        // Liquid Glass UI: the knob settles white on either side.
-        let knob = knob(k, Color::WHITE)
-            .key("thumb")
-            .animated_changes()
-            .transition(rune::Transition::none())
-            .size(18.0, 18.0)
-            .absolute(2.0, 2.0)
-            .offset(if self.on { 14.0 } else { 0.0 }, 0.0)
-            .offset_motion(crate::view::motion::CONTROL_SPRING)
-            .radius(crate::theme::radius::PILL)
-            .motion(crate::view::parts::fast());
-        // A solid theme can use white for the active track. Keep the thumb
-        // white and outline it only when its edge would otherwise disappear.
-        let knob = if self.on && contrast(accent, Color::WHITE) < 3. {
-            knob.border(1., accent.mix(Color::BLACK, 0.8))
-        } else {
-            knob
-        };
-        let control = track
-            .key("control")
-            .size(36.0, 22.0)
-            .radius(crate::theme::radius::PILL)
-            .opacity(if self.disabled { 0.45 } else { 1.0 })
-            .motion(crate::view::parts::fast())
-            .child(knob)
-            .a11y_hidden();
+        let control = switch_track(self.on, self.disabled, k);
         let mut root = rune::row()
             .role("switch")
             .label(self.label.clone())
@@ -1080,6 +1016,74 @@ impl Toggle {
             _ => root,
         }
     }
+}
+
+pub(crate) fn switch_track(on: bool, disabled: bool, k: &Kit) -> El {
+    let accent = k.c.bg_accent;
+    let track = if on {
+        let track = el().fill(accent).box_shadow(rune::Shadow {
+            y: 1.0,
+            blur: 2.0,
+            color: mix_oklab(accent, Color::BLACK, 0.4),
+            inset: true,
+            ..Default::default()
+        });
+        accent_edge(k, track)
+    } else {
+        let ink = cast(k);
+        let fill = if k.dark {
+            SUNKEN_DARK
+        } else {
+            base_ink(false).alpha(0.07)
+        };
+        el().fill(fill)
+            .box_shadow(rune::Shadow {
+                y: 1.0,
+                blur: 3.0,
+                color: ink.alpha(if k.dark { 0.5 } else { 0.18 }),
+                inset: true,
+                ..Default::default()
+            })
+            .box_shadow(contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
+                spread: 0.5,
+                color: ink.alpha(0.06),
+                inset: true,
+                ..Default::default()
+            }))
+    };
+    let track = track.box_shadow(lower_lip(match (on, k.dark) {
+        (true, _) => 0.18,
+        (false, true) => 0.1,
+        (false, false) => 0.7,
+    }));
+    // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
+    // --ui-motion-fast.
+    // Liquid Glass UI: the knob settles white on either side.
+    let knob = knob(k, Color::WHITE)
+        .key("thumb")
+        .animated_changes()
+        .transition(rune::Transition::none())
+        .size(18.0, 18.0)
+        .absolute(2.0, 2.0)
+        .offset(if on { 14.0 } else { 0.0 }, 0.0)
+        .offset_motion(crate::view::motion::CONTROL_SPRING)
+        .radius(crate::theme::radius::PILL)
+        .motion(crate::view::parts::fast());
+    // A solid theme can use white for the active track. Keep the thumb
+    // white and outline it only when its edge would otherwise disappear.
+    let knob = if on && contrast(accent, Color::WHITE) < 3. {
+        knob.border(1., accent.mix(Color::BLACK, 0.8))
+    } else {
+        knob
+    };
+    track
+        .key("control")
+        .size(36.0, 22.0)
+        .radius(crate::theme::radius::PILL)
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .motion(crate::view::parts::fast())
+        .child(knob)
+        .a11y_hidden()
 }
 
 type Press = std::rc::Rc<dyn Fn(&mut crate::model::State, &mut rune::Tx)>;
@@ -1335,11 +1339,13 @@ pub(crate) fn flow_band(highlight: Color) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .clip_rounded(radius::PILL)
         .child(
-            rune::row()
-                .absolute(0.0, 0.0)
-                .h_full()
-                .children((0..4).map(tile))
-                .live_offset(&band()),
+            rune::el().w_full().h_full().clip_x().child(
+                rune::row()
+                    .absolute(0.0, 0.0)
+                    .h_full()
+                    .children((0..4).map(tile))
+                    .live_offset(&band()),
+            ),
         )
         .a11y_hidden()
 }

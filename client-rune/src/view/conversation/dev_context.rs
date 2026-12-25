@@ -202,8 +202,8 @@ impl DevContextMeter {
                 let used_s = format_context_tokens(self.used_tokens);
                 let max_s = format_context_tokens(max);
                 match self.pct {
-                    Some(pct) => format!("{used_s} / {max_s}\u{2003}{pct}%"),
-                    None => format!("{used_s} / {max_s}"),
+                    Some(pct) => format!("{used_s}\u{2003}{max_s}\u{2003}{pct}%"),
+                    None => format!("{used_s}\u{2003}{max_s}"),
                 }
             }
             None if self.used_tokens == 0 => {

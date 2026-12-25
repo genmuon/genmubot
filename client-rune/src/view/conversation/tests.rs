@@ -270,7 +270,7 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         "continuation": true
     }))
     .unwrap();
-    assert_eq!(normal.label(), "128k / 200k\u{2003}64%");
+    assert_eq!(normal.label(), "128k\u{2003}200k\u{2003}64%");
     assert_eq!(normal.tone(), ContextTone::Normal);
 
     let warn = DevContextMeter::parse(&json!({

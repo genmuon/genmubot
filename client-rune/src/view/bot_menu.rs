@@ -367,7 +367,7 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             .danger()
             .disabled(disabled || busy_delete);
         if busy_delete {
-            menu = menu.detail(tr("任务运行中，完成后可删除"));
+            menu = menu.help(tr("任务运行中，完成后可删除"));
         }
     }
     Some(menu)
@@ -518,7 +518,7 @@ pub fn submenu(s: &State, k: &Kit) -> Option<Menu> {
         let confirming_delete =
             s.bot_menu.confirm_delete_group.as_deref() == Some(group_id.as_str());
         let delete_control = if confirming_delete {
-            crate::theme::Button::new(tr("确认删除"))
+            crate::theme::Button::new(tr("删除"))
                 .variant(rune_kit::ButtonVariant::Danger)
                 .control_size(rune_kit::ControlSize::Small)
                 .disabled(disabled)
@@ -549,7 +549,7 @@ pub fn submenu(s: &State, k: &Kit) -> Option<Menu> {
             )
         };
         let extra_w = if confirming_delete {
-            let (cw, _) = rune::text::measure(&tr("确认删除"), &[], font(k, 12.0, 500.0), None);
+            let (cw, _) = rune::text::measure(&tr("删除"), &[], font(k, 12.0, 500.0), None);
             (cw + 28.0).ceil().max(76.0)
         } else {
             30.0

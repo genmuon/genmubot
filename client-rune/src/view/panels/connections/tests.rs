@@ -539,10 +539,7 @@ fn phones_paste_hidden_keys_and_desktops_choose_files() {
             .find("connection-field-private_key/#0/scroll/input")
             .is_none()
     );
-    assert_eq!(
-        step_list(item(&desktop.state).unwrap(), false)[2],
-        tr("填密钥 ID，选择下载的 .p8 文件")
-    );
+    assert!(desktop.find("connection-steps").is_none());
 
     let mut phone = Runtime::new(
         state("apple"),
@@ -557,10 +554,7 @@ fn phones_paste_hidden_keys_and_desktops_choose_files() {
             .find("connection-field-private_key/#0/scroll/input")
             .is_some()
     );
-    assert_eq!(
-        step_list(item(&phone.state).unwrap(), true)[2],
-        tr("填密钥 ID，粘贴 .p8 文件内容")
-    );
+    assert!(phone.find("connection-steps").is_none());
     fill(
         &mut phone,
         "connection-field-private_key/#0/scroll/input",
@@ -601,8 +595,9 @@ fn a_server_of_the_owners_own_is_added_by_name_and_https_address() {
             .iter()
             .any(|element| element.text.as_deref() == Some(words.as_str()))
     };
-    let crumb = format!("› {}", tr("添加 MCP"));
-    assert!(titled(&rt, "连接应用") && titled(&rt, &crumb));
+    assert!(
+        titled(&rt, "连接应用") && titled(&rt, "添加 MCP") && rt.find("market-crumb").is_some()
+    );
     fill(&mut rt, "connection-add-name", "My server");
     // Anything but https is turned away here, before a request leaves.
     fill(&mut rt, "connection-add-url", "http://mcp.example.test/mcp");
@@ -840,9 +835,6 @@ fn developer_oauth_setup_shows_each_providers_fields_and_trusted_login() {
         select(&mut s, Some(id.into()));
         let row = item(&s).unwrap();
         assert!(oauth_client(row));
-        let steps = step_list(row, false);
-        assert!(steps.contains(&tr(provider_step)));
-        assert!(!steps.iter().any(|step| step.contains("Gmail")));
         assert!(!editor(&mut s, "client_id").is_secure());
         assert!(editor(&mut s, "client_secret").is_secure());
         if id == "google_play" {

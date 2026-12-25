@@ -1899,9 +1899,9 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     if let (Some(_scope), Some(cap)) = (&mem_scope, mem_cap) {
         let kb = format!("{:.1}", cap.bytes as f64 / 1024.0);
         let meter = if cap.persona {
-            t("{0} KB / 64 KB", &[&kb])
+            format!("{kb} KB\u{2003}64 KB")
         } else {
-            t("{0} KB / 8 KB 新对话可见", &[&kb])
+            format!("{kb} KB\u{2003}8 KB")
         };
         let ratio = (cap.bytes as f32 / cap.display_limit.max(1) as f32).clamp(0.0, 1.0);
         let bar_fill = if cap.over_prompt_limit {
@@ -1932,23 +1932,29 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .radius(radius::PILL)
                     .fill(bar_fill),
             );
-        top = top.child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(bar)
-                .child(
-                    text(meter)
-                        .key("memory-capacity-meter")
-                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                        .color(ink)
-                        .min_w(0.0)
-                        .shrink()
-                        .max_lines(1),
-                ),
-        );
+        let mut meter_row = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(bar)
+            .child(
+                text(meter)
+                    .key("memory-capacity-meter")
+                    .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+                    .color(ink)
+                    .min_w(0.0)
+                    .shrink()
+                    .max_lines(1),
+            );
+        if !cap.persona {
+            meter_row = meter_row.help(tr(if cap.over_prompt_limit {
+                "记忆已超过 8 KB，新对话将只加载前 8 KB，建议让 AI 整理去重。"
+            } else {
+                "记忆接近 8 KB 新对话可见上限，建议让 AI 整理去重。"
+            }));
+        }
+        top = top.child(meter_row);
     } else {
         top = top.child(el().grow(1.0));
     }

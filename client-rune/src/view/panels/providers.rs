@@ -5,7 +5,7 @@ use crate::model::{
     waiting_for_cli_login, work_computer_online,
 };
 use rune::{El, TextEdit, col, el, row, text};
-use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::{Value, json};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -186,12 +186,11 @@ pub fn providers(s: &State, k: &Kit, mobile: bool) -> El {
         .gap(14.0)
         .children(tabs)
         .children(isolated.then(|| {
-            note(
-                "这台 Mac 同时是个人主服务器，团队 Bot 在这里用独立的 Codex API Key。",
+            crate::view::notice::caution(
                 k,
+                tr("这台 Mac 同时是个人主服务器，团队 Bot 在这里用独立的 Codex API Key。"),
             )
             .key("providers-isolated-primary")
-            .role("status")
         }))
         .children(needs_update.then(|| {
             note(crate::model::NODE_API_UPGRADE, k)
@@ -348,7 +347,7 @@ fn toolbar(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// A key on a list heading: the smallest one, so the heading keeps its height and stays quiet.
-const HEADING_KEY: f32 = 22.0;
+const HEADING_KEY: f32 = 24.0;
 
 /// Another desktop's CLI list is not polled; this key on the CLI heading re-reads it.
 fn refresh_key(s: &State, k: &Kit) -> Option<El> {
@@ -648,7 +647,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 &subtitle,
                 failed,
                 stale.then(|| {
-                    rune::icon(&crate::view::icons::CIRCLE_ALERT, 13.0)
+                    rune::icon(&crate::view::icons::CIRCLE_ALERT, 14.0)
                         .color(k.c.warning.fg)
                         .role("status")
                         .label(tr(vendor::STALE))
@@ -690,7 +689,7 @@ fn can_be_default(provider: &Value) -> bool {
 }
 
 fn default_badge(k: &Kit) -> El {
-    crate::view::badge::badge(tr("默认"), crate::view::badge::Tone::Iris, k)
+    note("默认", k)
 }
 
 pub(super) fn section_heading(k: &Kit, title: &str, action: Option<El>) -> El {
@@ -705,7 +704,7 @@ fn shared_vendor(s: &State, p: &Value) -> bool {
 
 fn team_badge(s: &State, k: &Kit, p: &Value) -> Option<El> {
     (shared_vendor(s, p) && s.providers_data()["default_model"]["vendor"] == p["id"])
-        .then(|| crate::view::badge::badge(tr("团队默认"), crate::view::badge::Tone::Iris, k))
+        .then(|| note("团队默认", k))
 }
 
 /// A CLI can offer models without having an account. Use one status on both surfaces.
@@ -1134,11 +1133,6 @@ fn head(
         }))
 }
 
-fn caption(line: &str, k: &Kit) -> El {
-    text(tr(line))
-        .font(crate::theme::font(k, 12.0, 400.0))
-        .color(k.c.text_muted)
-}
 fn label(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(line)
         .font(crate::theme::font(k, 13.0, 400.0))
@@ -1305,14 +1299,16 @@ pub(in crate::view) fn start_cli_upgrade(s: &mut State) {
 pub(in crate::view) fn cli_upgrade_button(s: &State, k: &Kit) -> Option<El> {
     let (title, ready) = cli_upgrade(s)?;
     Some(
-        IconButton::new(&crate::view::icons::DOWNLOAD)
-            .help(title)
-            .control_size(ControlSize::Large)
-            .variant(IconButtonVariant::GhostMuted)
-            .disabled(!ready)
-            .on_press(start_cli_upgrade)
-            .build(k)
-            .key("cli-upgrade"),
+        crate::view::icon_key::icon_key(
+            "cli-upgrade",
+            title.clone(),
+            &crate::view::icons::DOWNLOAD,
+            28.0,
+            k,
+            crate::view::icon_key::Look::default().disabled(!ready),
+            start_cli_upgrade,
+        )
+        .help(title),
     )
 }
 
@@ -1728,24 +1724,18 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             .build(k)
             .key("provider-edge-enable-global")
     });
-    let master_row = row()
-        .w_full()
-        .min_h(44.0)
-        .px(16.0)
-        .py(8.0)
-        .gap(12.0)
-        .center_y()
-        .child(label(tr("在侧边用量栏显示"), k).grow(1.0).min_w(0.0))
-        .child(super::general::switch(
-            k,
-            &format!("provider-edge-toggle-{id}"),
-            "在侧边用量栏显示",
-            shown,
-            false,
-            move |s: &mut State| {
-                s.set_edge_provider_visible(&pid, !shown);
-            },
-        ));
+    let master_row = crate::view::list_row::switch_row(
+        k,
+        format!("provider-edge-toggle-{id}"),
+        tr("在侧边用量栏显示"),
+        shown,
+        false,
+        move |s: &mut State| {
+            s.set_edge_provider_visible(&pid, !shown);
+        },
+    )
+    .min_h(44.0)
+    .px(16.0);
     let mut rows = vec![master_row];
     if shown {
         for (ring_key, display_label, left, color) in &rings {
@@ -1755,39 +1745,44 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             let all_keys = ring_keys.clone();
             let dot_color = crate::theme::parse(color).unwrap_or(k.c.bg_accent);
             let remaining = genmubot_client_core::i18n::t("剩 {0}%", &[&left.to_string()]);
-            rows.push(
-                row()
-                    .w_full()
-                    .min_h(36.0)
-                    .pl(28.0)
-                    .pr(16.0)
-                    .py(7.0)
-                    .gap(10.0)
-                    .center_y()
-                    .child(
-                        el().size(7.0, 7.0)
-                            .min_w(7.0)
-                            .radius(crate::theme::radius::PILL)
-                            .fill(dot_color)
-                            .a11y_hidden(),
-                    )
-                    .child(label(display_label.clone(), k).grow(1.0).min_w(0.0))
-                    .child(
-                        text(remaining)
-                            .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
-                            .color(k.c.text_muted),
-                    )
-                    .child(super::general::switch(
-                        k,
-                        &format!("provider-edge-ring-{ring_key}"),
-                        display_label,
-                        checked,
-                        false,
-                        move |s: &mut State| {
-                            s.set_edge_ring_visible(&pid, &rk, &all_keys, !checked);
-                        },
-                    )),
-            );
+            let ring_line = row()
+                .key(format!("provider-edge-ring-{ring_key}"))
+                .role("switch")
+                .label(display_label.clone())
+                .checked(checked)
+                .focusable(true)
+                .w_full()
+                .min_h(36.0)
+                .pl(28.0)
+                .pr(16.0)
+                .py(7.0)
+                .gap(10.0)
+                .center_y()
+                .radius(crate::theme::radius::MD)
+                .child(
+                    el().size(7.0, 7.0)
+                        .min_w(7.0)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(dot_color)
+                        .a11y_hidden(),
+                )
+                .child(
+                    label(display_label.clone(), k)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(remaining)
+                        .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
+                        .color(k.c.text_muted),
+                )
+                .child(crate::theme::switch_track(checked, false, k));
+            rows.push(crate::view::list_row::states(k, ring_line, false).on_press(
+                move |s: &mut State| {
+                    s.set_edge_ring_visible(&pid, &rk, &all_keys, !checked);
+                },
+            ));
         }
     }
     col()
@@ -1907,7 +1902,10 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
         let copy_job = job_id.clone();
         let provider = id.to_owned();
         let copy_key = format!("provider-login-code-{id}");
-        content = content.child(caption("在登录页输入这个码：", k)).child(
+        content = content.child(crate::view::field::field(
+            k,
+            tr("登录码"),
+            false,
             crate::view::copy_field::copy_field(s, k, &copy_key, "登录码", code).on_press(
                 move |s: &mut State, tx: &mut rune::Tx| {
                     if active_login(s, &provider, &copy_job).is_some_and(|job| job["code"] == copy)
@@ -1918,7 +1916,7 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
                     }
                 },
             ),
-        );
+        ));
     }
     if job["takes_code"] == true {
         let key = format!("provider-code-{id}");

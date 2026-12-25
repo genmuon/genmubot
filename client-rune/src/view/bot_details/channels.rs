@@ -848,7 +848,8 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
             || (channel == Channel::Slack
                 && ((!token_text.is_empty() && !token_text.starts_with("xoxb-"))
                     || (!app_token.is_empty() && !app_token.starts_with("xapp-")))));
-    if invalid_token && form.failure.is_none() {
+    let editing_token = form.token.focused || (has_app_token(channel) && form.app_token.focused);
+    if invalid_token && !editing_token && form.failure.is_none() {
         setup = setup.child(super::super::field::field_error(
             k,
             tr(channel.invalid_token_message()),
@@ -856,8 +857,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
     }
     let blocked = locked(s)
         || form.token.preedit().is_some()
-        || (has_app_token(channel) && form.app_token.preedit().is_some())
-        || invalid_token;
+        || (has_app_token(channel) && form.app_token.preedit().is_some());
     setup.child(crate::theme::hairline(k)).child(
         super::super::panels::small_primary(
             k,

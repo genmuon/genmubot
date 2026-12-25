@@ -1469,9 +1469,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
                 .center_y()
                 .child(mark(item, k))
                 .child(words)
-                .children((connected && !under_connected).then(|| {
-                    crate::view::badge::badge(tr("已连接"), crate::view::badge::Tone::Success, k)
-                }))
+                .children((connected && !under_connected).then(|| note("已连接", k)))
                 .children(policy(item, k)),
         );
     crate::theme::focus_ring(k, card, crate::theme::radius::MD).on_press(
@@ -1654,28 +1652,6 @@ pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
                     .child(grid(items.into_iter().take(shown), k, per, "connection-")),
             )
         }))
-        .children(
-            (!s.developer && (team_tab(s) || !s.boot["team"].is_object())).then(|| {
-                row()
-                    .key("connections-dev-nudge")
-                    .w_full()
-                    .pt(4.0)
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        text(tr("需要添加自定义 MCP？"))
-                            .font(crate::theme::font(k, 12.0, 400.0))
-                            .color(k.c.text_muted),
-                    )
-                    .child(crate::view::text_link(
-                        k,
-                        "connections-enable-developer",
-                        &tr("开启开发者模式"),
-                        |s: &mut State| s.developer = true,
-                    ))
-            }),
-        )
 }
 
 pub(crate) fn crumb(s: &State) -> Option<String> {
@@ -1769,71 +1745,6 @@ pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
                 )
             })),
     )
-}
-
-fn vendor_steps(item: &Value) -> impl Iterator<Item = &str> {
-    item.list("steps").iter().filter_map(Value::as_str)
-}
-
-fn step_list(item: &Value, phone: bool) -> Vec<String> {
-    // The card shows the translated name and the button its standing's label; the steps say both.
-    let name = &t_server(item["name"].as_str().unwrap_or_default());
-    let connect = tr(if item["status"] == "disconnected" {
-        "点连接"
-    } else {
-        "点重新连接"
-    });
-    if item["needs_setup"] == true {
-        if item["auth"] != "google" {
-            return vendor_steps(item)
-                .map(t_server)
-                .chain(std::iter::once(tr(
-                    "保存 OAuth 客户端 ID 后，点连接完成授权",
-                )))
-                .collect();
-        }
-        return [
-            "在 Google Cloud 新建「网页应用」OAuth 客户端",
-            match item["id"].as_str() {
-                Some("google_ads") => "启用 Google Ads API",
-                Some("google_play") => "启用 Android Publisher 接口",
-                _ => "启用 Gmail、Drive 和 Calendar 接口",
-            },
-            "把下面的重定向地址加进客户端",
-            "发布状态设为正式",
-            "把客户端 ID 和密钥填到下面，点保存",
-        ]
-        .into_iter()
-        .map(tr)
-        .collect();
-    }
-    match item["auth"].as_str() {
-        Some("apple") => vec![
-            tr("打开 App Store Connect，生成一个 API 密钥"),
-            tr("团队密钥填 Issuer ID，个人密钥留空"),
-            tr(if phone {
-                "填密钥 ID，粘贴 .p8 文件内容"
-            } else {
-                "填密钥 ID，选择下载的 .p8 文件"
-            }),
-        ],
-        Some("token") => {
-            // A vendor whose key takes more than one page sends its own way there.
-            let mut steps: Vec<_> = vendor_steps(item).map(t_server).collect();
-            if steps.is_empty() {
-                steps.push(t("打开 {0} 的令牌页，生成访问令牌", &[name]));
-            }
-            steps.push(tr("粘到下面，点保存并验证"));
-            steps
-        }
-        Some("1password") => vec![
-            tr("在 1Password 设置 → 开发者里打开「与 1Password CLI 集成」"),
-            connect,
-            tr("在这台 Mac 上批准"),
-        ],
-        Some("github") => vec![connect, tr("在 GitHub 授权，选好仓库后保存")],
-        _ => vec![connect, t("在 {0} 登录并允许", &[name])],
-    }
 }
 
 fn editor<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
@@ -2095,35 +2006,25 @@ fn bot_permission(s: &State, k: &Kit, connector: &Value) -> Option<El> {
         "允许 {0} 使用此应用",
         &[bot["name"].as_str().unwrap_or(&target)],
     );
-    Some(
-        settings_line()
-            .gap(8.0)
-            .child(copy(label.clone(), k).wrap_anywhere().grow(1.0).min_w(0.0))
-            .child(
-                crate::theme::Toggle::new(active)
-                    .hide_label()
-                    .label(label)
-                    .disabled(
-                        !available(s)
-                            || bot_details::operations_locked(s)
-                            || s.computer_move_pending(&target),
-                    )
-                    .on_toggle(move |s: &mut State| {
-                        if available(s)
-                            && source_bot(s).is_some_and(|bot| bot["id"] == target)
-                            && item(s).is_some_and(|app| {
-                                app["id"] == id
-                                    && app["status"] == "connected"
-                                    && app["policy"] != "closed"
-                            })
-                        {
-                            bot_details::change_connector(s, &target, team, &id, active);
-                        }
-                    })
-                    .build(k)
-                    .key("connection-bot-grant"),
-            ),
-    )
+    let disabled =
+        !available(s) || bot_details::operations_locked(s) || s.computer_move_pending(&target);
+    Some(crate::view::list_row::switch_row(
+        k,
+        "connection-bot-grant",
+        label,
+        active,
+        disabled,
+        move |s: &mut State| {
+            if available(s)
+                && source_bot(s).is_some_and(|bot| bot["id"] == target)
+                && item(s).is_some_and(|app| {
+                    app["id"] == id && app["status"] == "connected" && app["policy"] != "closed"
+                })
+            {
+                bot_details::change_connector(s, &target, team, &id, active);
+            }
+        },
+    ))
 }
 
 fn detail(s: &State, k: &Kit, item: &Value) -> El {
@@ -2175,9 +2076,9 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     let saved_below = operation == Kind::Save && form_shown;
     use crate::view::badge::{Tone, badge};
     let standing = match item["status"].as_str() {
-        Some("connected") => badge(tr("已连接"), Tone::Success, k),
+        Some("connected") => note("已连接", k),
         Some("configured_unverified") => badge(tr("已保存，未通过验证"), Tone::Warning, k),
-        _ => note(&tr("未连接"), k),
+        _ => note("未连接", k),
     };
     let account = item["account"]
         .as_str()
@@ -2349,7 +2250,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     {
         body = body.child(crate::view::notice::danger(k, error));
     }
-    let mut help = ((keyed && !connected) || editing_oauth)
+    let help = ((keyed && !connected) || editing_oauth)
         .then(|| item["help"].as_str().and_then(https))
         .flatten();
     if let Some(auth) = &state.authorization {
@@ -2363,7 +2264,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                     .flex_wrap()
                     .child(crate::view::parts::spinner(k, 14.0))
                     .child(
-                        note("请在浏览器完成授权，然后返回这里。", k)
+                        note("等待授权…", k)
                             .role("status")
                             .grow(1.0)
                             .flex_basis(180.0)
@@ -2396,53 +2297,8 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                     })),
             ),
         );
-    } else if !stdio && item["status"] != "connected" && (keyed || !PHONE) {
-        // A phone cannot start a sign-in and its button says so; steps to press it would not.
-        let ink = |line: String, color| {
-            text(line)
-                .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
-                .color(color)
-        };
-        let mut help = help.take();
-        let steps = step_list(item, PHONE)
-            .into_iter()
-            .enumerate()
-            .map(|(index, step)| {
-                let line = row()
-                    .w_full()
-                    .min_h(32.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .child(ink((index + 1).to_string(), k.c.text_muted).w(10.0))
-                    .child(
-                        ink(step.clone(), k.c.text_base)
-                            .wrap_anywhere()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    );
-                // The steps begin at the vendor's page, so the first one opens it.
-                let Some(url) = help.take() else { return line };
-                let line = line
-                    .key("connection-help")
-                    .role("link")
-                    .label(step)
-                    .focusable(true)
-                    .child(
-                        rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
-                            .color(k.c.icon_base)
-                            .a11y_hidden(),
-                    );
-                crate::view::list_row::states(k, line, false)
-                    .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.to_string())))
-            });
-        body = body.child(
-            list(k, steps.collect())
-                .key("connection-steps")
-                .role("list"),
-        );
     }
-    // No steps to carry it: the page the credentials come from is a row of its own.
+    // The page the credentials come from is a row of its own.
     if let Some(url) = help {
         let label = if google {
             "打开 Google Cloud 凭据页".to_owned()

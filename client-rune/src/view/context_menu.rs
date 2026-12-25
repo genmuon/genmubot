@@ -369,7 +369,7 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
             let can_copy = crate::desktop::downloads::can_copy_thumbnail(&bot, &id);
             vec![
                 (
-                    "查看",
+                    "打开预览",
                     true,
                     Box::new(move |s: &mut State, _: &mut Tx| {
                         super::content::open_file(s, b.clone(), i.clone(), n.clone())
