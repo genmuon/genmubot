@@ -2919,10 +2919,7 @@ async fn mail_that_went_out_is_unknown_when_its_result_cannot_be_saved() {
     let saved = get(&a, &c, &id).unwrap();
     assert_eq!(saved["status"], "unknown");
     let error = saved["result"]["error"].as_str().unwrap();
-    assert!(
-        error.contains("check the service before retrying"),
-        "{error}"
-    );
+    assert!(error.contains("请先到对应服务确认结果"), "{error}");
     let finished: String = c
         .query_row(
             "SELECT json_extract(data,'$.status') FROM events
@@ -2932,4 +2929,166 @@ async fn mail_that_went_out_is_unknown_when_its_result_cannot_be_saved() {
         )
         .unwrap();
     assert_eq!(finished, "unknown");
+}
+
+#[tokio::test]
+async fn permission_standing_grants_commit_atomically_before_waking_waiter() {
+    for (thread_only, tid, target_dir) in [
+        (false, "t-always", "/tmp/genmubot-perm-always"),
+        (true, "t-thread", "/tmp/genmubot-perm-thread"),
+    ] {
+        let a = fixture();
+        {
+            let c = a.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES(?1,'b','hi','running',?1)",
+                [tid],
+            )
+            .unwrap();
+            if thread_only {
+                c.execute(
+                    "INSERT INTO bot_threads(id,bot_id) VALUES('tab-perm','b')",
+                    [],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,'tab-perm')",
+                    [tid],
+                )
+                .unwrap();
+            }
+        }
+        let file_arg = format!("{target_dir}/notes.txt");
+        let waiter = tokio::spawn({
+            let a = a.clone();
+            let file_arg = file_arg.clone();
+            async move {
+                permission::ask(
+                    &a,
+                    "b",
+                    tid,
+                    runner::Access::Workspace,
+                    json!({"tool_name": "Write", "input": {"file_path": file_arg, "content": "1"}}),
+                    std::time::Duration::from_secs(10),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        let mut card = None;
+        for _ in 0..40 {
+            let pending = waiting_actions(&a, &a.db()).unwrap();
+            if let Some(found) = pending.into_iter().find(|v| v["task_id"] == tid) {
+                card = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let card = card.expect("expected pending permission card");
+        let started = std::time::Instant::now();
+        let _ = approve(
+            State(a.clone()),
+            Path(card["id"].as_str().unwrap().to_owned()),
+            Json(Decision {
+                payload_hash: card["payload_hash"].as_str().unwrap().into(),
+                always: !thread_only,
+                thread: thread_only,
+                allow_ssh_command: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let reply = tokio::time::timeout(std::time::Duration::from_millis(250), waiter)
+            .await
+            .expect("Notify wakeup should resolve immediately without 500ms polling")
+            .unwrap();
+        assert_eq!(reply["behavior"], "allow");
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+
+        // Immediately issue a second tool call in the same folder: the grant MUST already be
+        // committed in `connector_grants` so zero race creates a second permission card.
+        let next_file = format!("{target_dir}/second.txt");
+        let second = permission::ask(
+            &a,
+            "b",
+            tid,
+            runner::Access::Workspace,
+            json!({"tool_name": "Write", "input": {"file_path": next_file, "content": "2"}}),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["behavior"], "allow");
+        assert!(waiting_actions(&a, &a.db()).unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_hits_wall_canonicalizes_symlinked_project_and_tool_proxy_parses_json_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_base = dir.path().canonicalize().unwrap();
+    let data_dir = real_base.join("data");
+    let ws_root = real_base.join("workspaces");
+    let bot_ws = ws_root.join("bot-a");
+    let sibling_ws = ws_root.join("bot-b");
+    for p in [&data_dir, &bot_ws, &sibling_ws] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let alias_ws = real_base.join("ws-link");
+    std::os::unix::fs::symlink(&ws_root, &alias_ws).unwrap();
+    let uncanonical_project = alias_ws.join("bot-a");
+
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude',?1)",
+        [uncanonical_project.to_str().unwrap()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','running','t')",
+        [],
+    )
+    .unwrap();
+    set_mode(&c, "b", "never").unwrap();
+    let mut a = crate::app(c);
+    a.data = std::sync::Arc::new(data_dir.clone());
+    a.workspace_root = std::sync::Arc::new(ws_root);
+    std::sync::Arc::make_mut(&mut a.profile).home = real_base;
+
+    // Own workspace accessed through relative path or canonical path must NOT hit the wall.
+    let own_ok = permission::ask(
+        &a,
+        "b",
+        "t",
+        runner::Access::Workspace,
+        json!({"tool_name": "Read", "input": {"file_path": "README.md"}}),
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_ok["behavior"], "allow");
+
+    // Sibling workspace and server `data/` still hit the wall.
+    let sibling_denied = permission::ask(
+        &a,
+        "b",
+        "t",
+        runner::Access::Workspace,
+        json!({"tool_name": "Read", "input": {"file_path": sibling_ws.join("secret.txt")}}),
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sibling_denied["behavior"], "deny");
+
+    // Verify `ProxyConfig` parses JSON `{"error": ...}` from non-2xx responses (e.g. 403 denied).
+    let lease = crate::tool_proxy::fixture_lease(None).await;
+    let mut bad_cfg = lease.config().clone();
+    bad_cfg.token = "0".repeat(64);
+    let err = bad_cfg.call("echo", json!({})).await.unwrap_err();
+    assert_eq!(err, "Tool capability denied");
 }

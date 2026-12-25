@@ -12,6 +12,31 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Reads an async stream in bounded RAM while keeping BOTH the first `head_cap` bytes AND the
 /// rolling last `tail_cap` bytes, so long build/test logs never drop their final error summary.
 pub async fn read_stream_head_tail<R: AsyncRead + Unpin>(
@@ -413,7 +438,7 @@ pub async fn run_shell_command(
             .ok();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut out_task = tokio::spawn(async move {
+    let mut out_task = AbortOnDrop(tokio::spawn(async move {
         match stdout {
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
@@ -422,8 +447,8 @@ pub async fn run_shell_command(
             }
             None => (Vec::new(), true),
         }
-    });
-    let mut err_task = tokio::spawn(async move {
+    }));
+    let mut err_task = AbortOnDrop(tokio::spawn(async move {
         match stderr {
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
@@ -432,7 +457,7 @@ pub async fn run_shell_command(
             }
             None => (Vec::new(), true),
         }
-    });
+    }));
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {

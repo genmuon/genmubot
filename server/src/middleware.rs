@@ -302,7 +302,12 @@ fn conditional_etag_stamp(
 }
 
 pub(crate) async fn conditional_etag(State(a): State<App>, req: Request, next: Next) -> Response {
-    if !supports_conditional_etag(req.method(), req.uri().path()) {
+    if !supports_conditional_etag(req.method(), req.uri().path())
+        || req
+            .uri()
+            .query()
+            .is_some_and(|q| q.contains("delta_only=true"))
+    {
         return next.run(req).await;
     }
     let path = req.uri().path().to_owned();

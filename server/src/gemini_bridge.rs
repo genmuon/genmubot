@@ -15,7 +15,7 @@ use crate::bridge_extras::{
 pub(crate) use crate::bridge_shared::invalid_gemini_api_key as invalid_api_key;
 use crate::bridge_shared::{
     self, decode_pkcs8_pem_bytes, read_bridge_launch, scrub_single_line_error, BridgeToolset,
-    CallError, ContentBlock, EventSink, SecretString, SseLineBuffer, Step, StepOutcome,
+    CallError, ContentBlock, EventSink, SecretString, SseDecoder, Step, StepOutcome,
     StreamBlockEmitter, ToolResultBlock, Turn, UsageTotals,
 };
 use crate::runner::Access;
@@ -197,10 +197,12 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if !valid_model_id(&model) {
         return Err("Invalid Gemini model ID".into());
     }
-    let base_url = base_url
+    let raw_base_url = base_url
         .map(|u| u.trim().trim_end_matches('/').to_owned())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| vendor.default_base_url().to_owned());
+    let base_url = api_bridge::validate_base_url(&raw_base_url)?;
+    api_bridge::validate_loopback_target(&base_url, &[crate::port()])?;
     let sessions_dir =
         sessions_dir.unwrap_or_else(|| std::env::temp_dir().join(".genmubot-gemini-sessions"));
 
@@ -881,13 +883,15 @@ pub(crate) fn normalize_alternating_contents(contents: &[Value]) -> Vec<Value> {
 }
 
 /// Renders unified `Turn`/`Step` history into Gemini `contents`, preserving `thoughtSignature`
-/// verbatim on thinking, text, standalone signature, and `functionCall` parts.
+/// verbatim on thinking, text, standalone signature, and `functionCall` parts while omitting
+/// verbose `thought: true` reasoning text from finished prior turns.
 pub(crate) fn build_gemini_contents(
     turns: &[Turn],
     active_attachments: &[InlineAttachment],
 ) -> Vec<Value> {
     let mut contents = Vec::new();
-    for turn in turns {
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        let is_active = turn_idx + 1 == turns.len();
         let mut user_parts = Vec::new();
         if !turn.user.is_empty() {
             user_parts.push(json!({"text": turn.user}));
@@ -914,13 +918,13 @@ pub(crate) fn build_gemini_contents(
                         thinking,
                         signature,
                     } => {
-                        if !thinking.is_empty() {
+                        if is_active && !thinking.is_empty() {
                             let mut part = json!({"thought": true, "text": thinking});
-                            if let Some(sig) = signature {
+                            if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
                                 part["thoughtSignature"] = json!(sig);
                             }
                             model_parts.push(part);
-                        } else if let Some(sig) = signature {
+                        } else if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
                             model_parts.push(json!({"thoughtSignature": sig}));
                         }
                     }
@@ -1125,10 +1129,7 @@ pub(crate) fn legacy_contents_to_turns(contents: &[Value]) -> Result<Vec<Turn>, 
                         thought_signature: sig,
                     });
                 } else if let Some(sig) = sig {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: String::new(),
-                        signature: Some(sig),
-                    });
+                    attach_or_push_standalone_signature(&mut blocks, sig);
                 }
             }
             turn.steps.push(Step {
@@ -1138,6 +1139,27 @@ pub(crate) fn legacy_contents_to_turns(contents: &[Value]) -> Result<Vec<Turn>, 
         }
     }
     Ok(turns)
+}
+
+fn attach_or_push_standalone_signature(blocks: &mut Vec<ContentBlock>, sig: String) {
+    match blocks.last_mut() {
+        Some(ContentBlock::ToolUse {
+            thought_signature: slot @ None,
+            ..
+        })
+        | Some(ContentBlock::Text {
+            thought_signature: slot @ None,
+            ..
+        }) => {
+            *slot = Some(sig);
+        }
+        _ => {
+            blocks.push(ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: Some(sig),
+            });
+        }
+    }
 }
 
 pub(crate) fn build_request_body(
@@ -1263,7 +1285,7 @@ impl Default for GeminiCompat {
 
 #[derive(Default)]
 pub(crate) struct SseAssembler {
-    lines: SseLineBuffer,
+    decoder: SseDecoder,
     emitter: StreamBlockEmitter,
     pub(crate) thinking_text: String,
     pub(crate) answer_text: String,
@@ -1287,23 +1309,37 @@ impl SseAssembler {
         }
     }
 
+    pub(crate) fn shown_event_blocks(&self) -> Vec<Value> {
+        self.emitter.shown_event_blocks()
+    }
+
+    #[cfg(test)]
     pub(crate) fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
-        let mut lines = std::mem::take(&mut self.lines);
-        let res = lines.feed_bytes(chunk, "SSE event line exceeded 4 MiB limit", |line| {
-            self.process_line(line, out);
-            Ok(())
-        });
-        self.lines = lines;
-        res
+        let sse_events = self.decoder.push_chunk(chunk)?;
+        for ev in sse_events {
+            self.process_sse_data(&ev.data, out);
+            if self.done_marker || self.stream_error.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_buffered_events(&mut self, out: &mut Vec<Value>) {
+        if !self.done_marker {
+            if let Ok(sse_events) = self.decoder.finish() {
+                for ev in sse_events {
+                    self.process_sse_data(&ev.data, out);
+                    if self.done_marker || self.stream_error.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn finish_stream(&mut self, out: &mut Vec<Value>) {
-        let mut lines = std::mem::take(&mut self.lines);
-        let _ = lines.flush_remaining(|line| {
-            self.process_line(line, out);
-            Ok(())
-        });
-        self.lines = lines;
+        self.flush_buffered_events(out);
         self.emitter.push_finish(out);
     }
 
@@ -1311,13 +1347,11 @@ impl SseAssembler {
         self.emitter.push_delta(kind, text, true, out);
     }
 
-    fn process_line(&mut self, text: &str, out: &mut Vec<Value>) {
-        let Some(payload) = text.strip_prefix("data:") else {
-            return;
-        };
-        let payload = payload.trim();
+    fn process_sse_data(&mut self, data: &str, out: &mut Vec<Value>) {
+        let payload = data.trim();
         if payload == "[DONE]" {
             self.done_marker = true;
+            self.emitter.push_finish(out);
             return;
         }
         if payload.is_empty() {
@@ -1456,11 +1490,9 @@ impl SseAssembler {
                     });
                 }
             } else if let Some(sig) = sig {
-                // Standalone thoughtSignature part: preserve verbatim in model history.
-                self.blocks.push(ContentBlock::Thinking {
-                    thinking: String::new(),
-                    signature: Some(sig),
-                });
+                // Attach trailing standalone thoughtSignature to preceding ToolUse/Text when
+                // unsigned, or preserve as a signature-only block in model history.
+                attach_or_push_standalone_signature(&mut self.blocks, sig);
             }
         }
     }
@@ -1539,29 +1571,51 @@ pub(crate) async fn call_gemini(
     let mut interrupted = false;
     loop {
         events.clear();
-        let chunk_res = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk()).await;
-        let eof = match chunk_res {
-            Err(_) => {
-                return Err(CallError::Interrupted("API Error: stream timed out".into()));
-            }
-            Ok(Ok(Some(bytes))) => {
-                if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
-                    assembler.stream_error = Some((false, format!("API Error: 502 {error}")));
+        let eof = match assembler
+            .decoder
+            .read_batch(&mut response, STREAM_CHUNK_TIMEOUT)
+            .await
+        {
+            Ok((sse_events, done_stream)) => {
+                for ev in sse_events {
+                    assembler.process_sse_data(&ev.data, &mut events);
+                    if assembler.done_marker || assembler.stream_error.is_some() {
+                        break;
+                    }
                 }
-                false
+                if done_stream || assembler.done_marker {
+                    assembler.finish_stream(&mut events);
+                }
+                done_stream
             }
-            Ok(Ok(None)) => {
-                assembler.finish_stream(&mut events);
-                true
+            Err(CallError::Interrupted(err)) if err.contains("timed out") => {
+                return Err(CallError::Interrupted(err));
             }
-            Ok(Err(_)) => {
+            Err(CallError::Interrupted(_)) => {
+                assembler.flush_buffered_events(&mut events);
+                if assembler.finish_reason.is_some() || assembler.done_marker {
+                    // Proxy dropped TLS without close_notify after completion; keep the response.
+                    assembler.emitter.push_finish(&mut events);
+                    out.emit_batch(&events).await.map_err(CallError::Other)?;
+                    break;
+                }
+                if assembler.stream_error.is_some() {
+                    out.emit_batch(&events).await.map_err(CallError::Other)?;
+                    break;
+                }
                 interrupted = true;
                 break;
             }
+            Err(
+                CallError::Other(error)
+                | CallError::ContextLength(error)
+                | CallError::NotFound(error),
+            ) => {
+                assembler.stream_error = Some((false, format!("API Error: 502 {error}")));
+                false
+            }
         };
-        for event in &events {
-            out.emit(event).await.map_err(CallError::Other)?;
-        }
+        out.emit_batch(&events).await.map_err(CallError::Other)?;
         if eof || assembler.done_marker || assembler.stream_error.is_some() {
             break;
         }
@@ -1601,19 +1655,7 @@ pub(crate) async fn call_gemini(
         usage.add_metadata(meta);
     }
 
-    let mut content = Vec::new();
-    if !assembler.thinking_text.is_empty() {
-        content.push(json!({
-            "type": "thinking",
-            "thinking": assembler.thinking_text,
-        }));
-    }
-    if !assembler.answer_text.is_empty() {
-        content.push(json!({
-            "type": "text",
-            "text": assembler.answer_text,
-        }));
-    }
+    let mut content = assembler.shown_event_blocks();
     for block in &assembler.blocks {
         if let ContentBlock::ToolUse {
             id, name, input, ..
@@ -1660,7 +1702,7 @@ pub(crate) fn cli_args_to_run_config(cli: CliArgs) -> api_bridge::Config {
         resume: cli.resume,
         lease: cli.lease,
         sessions_dir: Some(cli.sessions_dir),
-        blocked_loopback_ports: Vec::new(),
+        blocked_loopback_ports: vec![crate::port()],
     }
 }
 

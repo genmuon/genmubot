@@ -303,7 +303,8 @@ pub fn protected_paths(
     // file, or the first vault item is saved, so their names are listed up front. The backups
     // beside the data (`backup::dir`) hold copies of the sign-ins and of every Bot's folder.
     // `outlive` writes the launch token beside a run that has already started.
-    let mut paths = vec![
+    let mut paths = vec![data.with_file_name("backups")];
+    paths.extend([
         data.join("credentials.json"),
         data.join("vault-items.bin"),
         data.join("vault-items.key"),
@@ -314,12 +315,22 @@ pub fn protected_paths(
         data.join("genmubot.sqlite3-wal"),
         data.join("genmubot.sqlite3-shm"),
         data.join("usage.sqlite3"),
+        data.join("usage.sqlite3-wal"),
+        data.join("usage.sqlite3-shm"),
+        data.join("usage.sqlite3-journal"),
         data.join("space-keep"),
         data.join(crate::outlive::NOTE),
         data.join(crate::outlive::NOTE).with_extension("new"),
-        data.with_file_name("backups"),
-    ];
-    paths.extend(entries(&data));
+    ]);
+    if !project.starts_with(&data) && !workspaces.starts_with(&data) {
+        paths.push(data.clone());
+    } else {
+        paths.extend(entries(&data).into_iter().filter(|p| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(".tmp") || name.starts_with("vault-view-"))
+        }));
+    }
     paths.extend(entries(&workspaces));
     paths.retain(|p| !project.starts_with(p));
     paths.retain(|p| *p != workspaces);
@@ -588,7 +599,7 @@ fn scoped_codex_rules(project: &Path, project_access: &str, extra_access: &str) 
     .collect()
 }
 
-fn codex_isolate_args(
+pub(super) fn codex_isolate_args(
     args: &mut Vec<String>,
     auth_store: Option<&str>,
     ephemeral: bool,

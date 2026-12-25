@@ -331,7 +331,7 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
             &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
         )
     };
-    let mut meta = load_worker_task_meta(&a, &next, "a");
+    let mut meta = load_worker_task_meta(&a, &next, "a").unwrap();
     let (_stop, rx) = watch::channel(false);
     let claimed = claim_and_plan_turn(&a, &next, "a", &mut meta, &rx).unwrap();
     assert!(claimed.plan.resume_id.is_none());
@@ -986,4 +986,73 @@ async fn legacy_room_keeps_history_until_owner_picks_a_commander() {
         "{prompt}"
     );
     assert!(!prompt.contains("old unsent prompt") && !prompt.contains("do not dispatch"));
+}
+
+#[tokio::test]
+async fn room_earlier_bounds_descending_scan_to_recent_backlog_and_merges_error_labels() {
+    let (a, _dir, room) = room_fixture().await;
+    let next_turn = {
+        let mut c = a.db();
+        // Seed more than BACKLOG (100) completed user messages so older entries must be skipped.
+        for idx in 0..108 {
+            let text = format!("msg-{idx:03}");
+            let req = format!("req-{idx:03}");
+            let msg_id =
+                bot_workbench::enqueue(&a, &mut c, &room, &req, &text, &text, "user").unwrap();
+            let tid = task_for(&c, &msg_id);
+            c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&tid])
+                .unwrap();
+        }
+        // Complete one room turn for `a` so `heard_until` marks the 108 messages as prior history.
+        let prior_done = queue_turn(&a, &c, &room, "a", "").unwrap();
+        brief(&a, &c, &prior_done).unwrap().unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&prior_done],
+        )
+        .unwrap();
+
+        // Add a Commander reply emitted twice: once plain and once marked as failed result.
+        let failed_turn = queue_turn(&a, &c, &room, "a", "").unwrap();
+        brief(&a, &c, &failed_turn).unwrap().unwrap();
+        event(
+            &c,
+            &failed_turn,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"stopped at cap"}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &failed_turn,
+            "output",
+            json!({"type":"result","is_error":true,"result":"stopped at cap"}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='failed' WHERE id=?1",
+            [&failed_turn],
+        )
+        .unwrap();
+
+        let next = queue_turn(&a, &c, &room, "a", "").unwrap();
+        brief(&a, &c, &next).unwrap().unwrap();
+        next
+    };
+
+    let fresh = bot_workbench::RunPlan::default();
+    let heard = earlier(&a, &a.db(), &next_turn, &fresh).unwrap();
+    // Bounded to BACKLOG (100 = 98 user messages 010..=107 + 1 failed output + 1 unconfirmed notice):
+    // earliest messages (000..=009) are omitted, newest are kept in chronological order.
+    assert!(!heard.contains("msg-000"), "{heard}");
+    assert!(!heard.contains("msg-009"), "{heard}");
+    assert!(heard.contains("msg-010"), "{heard}");
+    assert!(heard.contains("msg-107"), "{heard}");
+    assert!(
+        heard.find("msg-010").unwrap() < heard.find("msg-107").unwrap(),
+        "expected chronological order in earlier history"
+    );
+    // Duplicate plain + error output merged into a single failed-output line.
+    assert_eq!(heard.matches("stopped at cap").count(), 1, "{heard}");
+    assert!(heard.contains("a（出错）：stopped at cap"), "{heard}");
 }

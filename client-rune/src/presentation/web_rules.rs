@@ -671,6 +671,10 @@ pub(crate) const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达�
 const RATE_LIMIT: &str = "请求太频繁，请稍后重试";
 pub(crate) const CONTEXT_FULL: &str = "上下文已满";
 pub(crate) const OUTPUT_LIMIT: &str = "回答太长，超出了模型一次能写的长度，可以让 Bot 分几次写";
+pub(crate) const VENDOR_NOT_FOUND: &str = "找不到所选模型或接口地址，请检查模型名称和供应商地址";
+pub(crate) const CONTENT_FILTERED: &str = "回答被模型供应商的安全策略拦截，请调整提示词后重试";
+pub(crate) const NON_SSE_RESPONSE: &str =
+    "模型供应商返回的不是流式接口数据，请检查供应商接口地址是否正确";
 const VENDOR_AUTH_DENIED: &str =
     "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
 const CLI_AUTH_FAILED: &str =
@@ -699,11 +703,30 @@ const PRIORITY_CAUSES: &[(&[&str], &str)] = &[
             "max_output_tokens",
             "output token maximum",
             "finishreason: max_tokens",
+            "output limit reached",
         ],
         OUTPUT_LIMIT,
     ),
-    (&["billing_error", "credit balance"], SPEND_LIMIT),
+    (
+        &[
+            "billing_error",
+            "credit balance",
+            "insufficient balance",
+            "insufficient_balance",
+        ],
+        SPEND_LIMIT,
+    ),
 ];
+
+const SAFETY_NEEDLES: &[&str] = &[
+    "stopped by upstream",
+    "refused by upstream",
+    "blocked by gemini",
+    "content_filter",
+    "finishreason: safety",
+];
+
+const NON_SSE_NEEDLES: &[&str] = &["unexpected non-sse response", "empty or non-sse stream"];
 
 const AUTH_NEEDLES: &[&str] = &[
     "authentication_failed",
@@ -736,6 +759,7 @@ const SERVER_NEEDLES: &[&str] = &[
     "api error: 529",
     "incomplete model stream",
     "stream interrupted",
+    "stream timed out",
 ];
 
 const NETWORK_NEEDLES: &[&str] = &[
@@ -772,6 +796,17 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
             return t(cause, &[]);
         }
     }
+    if http_status == Some(402) {
+        return t(SPEND_LIMIT, &[]);
+    }
+    if http_status == Some(413) {
+        return t(CONTEXT_FULL, &[]);
+    }
+    if (http_status.is_none() || matches!(http_status, Some(400 | 422)))
+        && SAFETY_NEEDLES.iter().any(|words| said.contains(words))
+    {
+        return t(CONTENT_FILTERED, &[]);
+    }
     // Only exact bridge categories refine the status. Never echo an upstream body.
     if vendor {
         match (http_status, text.trim()) {
@@ -779,7 +814,10 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
                 Some(400 | 403),
                 "API Error: 400 invalid_api_key" | "API Error: 403 invalid_api_key",
             ) => return t(VENDOR_AUTH_DENIED, &[]),
-            (Some(400), _) => return t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]),
+            (Some(400 | 422), _) => {
+                return t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]);
+            }
+            (Some(404), _) => return t(VENDOR_NOT_FOUND, &[]),
             (Some(429), "API Error: 429 insufficient_quota") => return t(SPEND_LIMIT, &[]),
             (Some(429), "API Error: 429 rate_limit_exceeded") => return t(RATE_LIMIT, &[]),
             _ => {}
@@ -792,6 +830,9 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         (text, said.as_str())
     };
     let any = |values: &[&str]| values.iter().any(|value| lower.contains(value));
+    if any(NON_SSE_NEEDLES) {
+        return t(NON_SSE_RESPONSE, &[]);
+    }
     let rate_limit = lower.match_indices("rate").any(|(at, _)| {
         let tail = &lower[at + 4..];
         tail.starts_with("limit")
@@ -864,7 +905,7 @@ fn http_status_from_prefix(text: &str) -> Option<u16> {
 /// Pass a parsed HTTP status to `plain_cause` (which suppresses raw body text) for vendor runs or
 /// whenever the status code itself maps to a localized cause.
 fn status_for_plain_cause(vendor: bool, status: Option<u16>) -> Option<u16> {
-    status.filter(|&code| vendor || matches!(code, 401 | 403 | 429 | 500..=599))
+    status.filter(|&code| vendor || matches!(code, 401 | 402 | 403 | 413 | 429 | 500..=599))
 }
 
 fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (String, Option<u16>) {
@@ -1063,9 +1104,15 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     // The runner also emits its generic limit marker for failover, and Claude's full-context
     // notice reads to it like a spent plan. Prefer the API detail, the full context or the
     // output limit.
-    if [SPEND_LIMIT, RATE_LIMIT, CONTEXT_FULL, OUTPUT_LIMIT]
-        .iter()
-        .any(|cause| reasons.contains(&t(cause, &[])))
+    if [
+        SPEND_LIMIT,
+        RATE_LIMIT,
+        CONTEXT_FULL,
+        OUTPUT_LIMIT,
+        CONTENT_FILTERED,
+    ]
+    .iter()
+    .any(|cause| reasons.contains(&t(cause, &[])))
     {
         let generic = t(LIMIT_UNKNOWN, &[]);
         reasons.retain(|reason| reason != &generic);

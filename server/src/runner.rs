@@ -717,7 +717,7 @@ fn computer_cli(command: &mut Command, launch: &Launch<'_>) {
 fn allows_os_fallback(launch: &Launch<'_>) -> bool {
     launch.scoped_desktop_profile.is_none()
         && launch.run.is_none()
-        && !launch.review
+        && (!launch.review || launch.compact_mode)
         && !launch.team_desktop
         && !launch.app.hooks.policy().in_team(launch.app)
 }
@@ -980,6 +980,11 @@ fn os_sandbox_writes<'a>(
             readable_files.push(key.0.as_path());
         }
     }
+    let mut api_ports = loopback_ports(launch.origins);
+    let default_port = crate::port();
+    if !api_ports.contains(&default_port) {
+        api_ports.push(default_port);
+    }
     Some(local_vault::Writes {
         state_dirs,
         state_prefixes,
@@ -988,7 +993,7 @@ fn os_sandbox_writes<'a>(
         shared,
         hidden: &walls.paths,
         readable_files,
-        api_ports: loopback_ports(launch.origins),
+        api_ports,
     })
 }
 
@@ -1483,7 +1488,11 @@ fn cli_model_args(
 ) -> Result<Option<VendorKey>, String> {
     let provider = launch.provider;
     if launch.review {
-        claude_review_args(args)?;
+        match provider {
+            "claude" => claude_review_args(args)?,
+            "codex" => codex_isolate_args(args, None, true)?,
+            _ => {}
+        }
     }
     if team_opencode {
         team_opencode_args(launch.choice, args)?;
@@ -1496,9 +1505,16 @@ fn cli_model_args(
         }
         return Ok(None);
     };
-    let path = lease
-        .ok_or("A vendor needs the bot's lease")?
-        .with_extension("key");
+    let path = match lease {
+        Some(lease) => lease.with_extension("key"),
+        None => {
+            let leases_dir = launch.data.join("leases");
+            crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+                .create(&leases_dir)
+                .map_err(|_| "Cannot create vendor key directory")?;
+            leases_dir.join(format!("vendor-{}.key", uuid::Uuid::new_v4()))
+        }
+    };
     vendor_args(provider, vendor, &path, args);
     if cfg!(windows) || provider == "gemini" {
         Ok(None)
@@ -1580,8 +1596,8 @@ async fn run_warm_codex_unix(
     let asks = asks_permission_with_lease(
         launch.access,
         false,
-        true,
-        crate::approvals::permission::in_tools(warm.tools),
+        !launch.compact_mode,
+        !warm.tools.as_array().is_none_or(Vec::is_empty),
     );
     let mut walls = Walls {
         shared: shared_project(&launch),
@@ -1670,7 +1686,7 @@ async fn run_warm_codex_unix(
         workspace_digest: warm_pool::workspace_digest(&project),
     };
     if *stop.borrow() {
-        return Err("Stopped before launch".into());
+        return Err(STOPPED.into());
     }
     let mut codex = Some(match pool.checkout(&slot, &warm_key, launch.resume_id) {
         Some(existing) => existing,
@@ -1940,10 +1956,9 @@ async fn run_cold(
     // Less than its walls allow on a compaction they cannot hold.
     let cli_access = effective_access(launch.access, cli_read_only);
     let review_dir = if launch.review {
-        if provider != "claude"
-            || launch.access != Access::ReadOnly
+        if (!launch.compact_mode && provider != "claude")
+            || cli_access != Access::ReadOnly
             || launch.resume_id.is_some()
-            || launch.lease.is_none()
         {
             return Err("A PR review needs a fresh, read-only Claude Code run".into());
         }
@@ -2066,7 +2081,7 @@ async fn run_cold(
         launch.access,
         launch.review,
         launch.lease.is_some(),
-        launch.permission_prompt,
+        launch.permission_prompt || (provider == "codex" && !launch.compact_mode),
     );
     #[cfg(unix)]
     let cursor_executable = if provider == "cursor" {
@@ -2074,7 +2089,9 @@ async fn run_cold(
         Some(
             crate::readiness::executable_on_path(binary, path.as_deref())
                 .and_then(|path| std::path::absolute(path).ok())
-                .ok_or("Cannot find Grok Build CLI (agent) on the server PATH")?,
+                .ok_or_else(|| {
+                    launch_error(binary, &std::io::Error::from(std::io::ErrorKind::NotFound))
+                })?,
         )
     } else {
         None
@@ -2272,7 +2289,7 @@ async fn run_cold(
             bridge_stdin.clone()
         };
         if *stop.borrow() {
-            return Err("Stopped before launch".into());
+            return Err(STOPPED.into());
         }
         own_program(&launch)?
     } else {
@@ -2453,7 +2470,7 @@ async fn run_cold(
             args.insert(0, "run".into());
         }
         if *stop.borrow() {
-            return Err("Stopped before launch".into());
+            return Err(STOPPED.into());
         }
         // Native exec can skip personal configuration while using the existing Codex sign-in.
         // Other runs use the bridge to stream from the app server.
@@ -2748,8 +2765,12 @@ pub fn launch_error(binary: &str, error: &std::io::Error) -> String {
         || (cfg!(windows) && error.raw_os_error() == Some(206));
     if too_long {
         format!("这一轮的内容太长，超过了系统对 {binary} 命令行参数的长度上限，所以没有启动。请缩短消息或开一个新对话再试；Claude Code 和 Codex 能接收更长的内容。")
-    } else {
+    } else if error.kind() == std::io::ErrorKind::NotFound {
         format!("Cannot launch {binary}; install and authenticate the official CLI on this server")
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("没有权限启动 {binary}，请检查 CLI 文件的执行权限。")
+    } else {
+        format!("启动 {binary} 失败：{error}")
     }
 }
 
@@ -2813,10 +2834,18 @@ async fn watch_child(
     policy_changed: impl std::future::Future<Output = ()>,
     done: impl FnOnce(),
 ) -> Result<(), String> {
+    if *stop.borrow() {
+        drop(tx);
+        done();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(STOPPED.into());
+    }
     let stdout = child.stdout.take().ok_or("Runner stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Runner stderr unavailable")?;
     let ended = std::sync::Arc::new(tokio::sync::Notify::new());
-    let out = tokio::spawn(pump_noting(
+    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    let out = tokio::spawn(stream::pump_noting_with_activity(
         stdout,
         "output",
         tx.clone(),
@@ -2824,6 +2853,7 @@ async fn watch_child(
         redact.clone(),
         kept.map(|kept| kept.0),
         Some(ended.clone()),
+        Some(activity.clone()),
         claude,
     ));
     let err = tokio::spawn(pump(
@@ -2843,7 +2873,12 @@ async fn watch_child(
         },
         _ = async {
             ended.notified().await;
-            tokio::time::sleep(LINGER).await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(LINGER) => break,
+                    _ = activity.notified() => {}
+                }
+            }
         } => {
             lingered = true;
             Ok(())

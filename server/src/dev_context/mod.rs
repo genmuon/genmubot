@@ -410,6 +410,16 @@ const REPLY_TEXT_SQL: &str = "SELECT reply FROM (
                   AND json_extract(e.data, '$.item.type') = 'agent_message'
                   AND json_type(e.data, '$.item.text') = 'text'
                  THEN json_extract(e.data, '$.item.text') END
+        WHEN 'assistant' THEN
+            CASE json_type(e.data, '$.message.content')
+                WHEN 'text' THEN json_extract(e.data, '$.message.content')
+                WHEN 'array' THEN (
+                    SELECT group_concat(json_extract(block.value, '$.text'), char(10))
+                    FROM json_each(e.data, '$.message.content') AS block
+                    WHERE json_extract(block.value, '$.type') = 'text'
+                      AND json_type(block.value, '$.text') = 'text'
+                )
+            END
         END AS reply
     FROM events e INDEXED BY events_task_cursor
     WHERE e.task_id = t.id AND e.kind = 'output'

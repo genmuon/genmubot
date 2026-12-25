@@ -421,14 +421,7 @@ pub fn remark(
     )?;
     tx.execute("UPDATE tasks SET status='completed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[&task])?;
     receipts::delivered(a, &tx, &task)?;
-    let thread = if a.hooks.policy().shared(a) {
-        a.hooks
-            .policy()
-            .central_task_thread(&tx, &task)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let thread = crate::effective_task_thread(a, &tx, &task);
     tx.commit()?;
     crate::sync_hub::bump_chat_for_thread(a, bot, &thread);
     a.sync.bump_bots();
@@ -803,6 +796,19 @@ pub async fn send_route(
     )
     .await
 }
+fn validate_message_content(content: &str, has_files: bool) -> Result<(), ApiError> {
+    if content.contains('\0') {
+        return Err(bad("消息格式无效"));
+    }
+    if content.trim().is_empty() && !has_files {
+        return Err(bad("消息不能为空"));
+    }
+    if content.len() > 32000 {
+        return Err(bad("消息太长，请缩短，或把文字放进附件"));
+    }
+    Ok(())
+}
+
 async fn send_as(
     a: App,
     bot_id: String,
@@ -812,14 +818,10 @@ async fn send_as(
     personal_node_author: Option<&str>,
     workbench_guest: Option<bool>,
 ) -> ApiResult {
-    if (m.content.trim().is_empty() && m.attachment_ids.is_empty())
-        || m.content.len() > 32000
-        || m.content.contains('\0')
-        || m.request_id.is_empty()
-        || m.request_id.len() > 128
-    {
-        return Err(bad("需要内容（1–32000 字节）和 request_id（1–128 字节）"));
+    if m.request_id.is_empty() || m.request_id.len() > 128 || m.request_id.contains('\0') {
+        return Err(bad("无效的请求编号"));
     }
+    validate_message_content(&m.content, !m.attachment_ids.is_empty())?;
     if m.display_content.as_ref().is_some_and(|display| {
         display.trim().is_empty() || display.len() > 32000 || display.contains('\0')
     }) {
@@ -1529,13 +1531,10 @@ pub async fn edit_queued(
     let (status, continuation, mut payload) =
         queue_row(&a, &tx, &headers, &bot, &scope.thread, &task)?;
     require_waiting(&status, &continuation, &payload)?;
-    if edit.content.contains('\0')
-        || edit.content.len() > 32000
-        || (edit.content.trim().is_empty()
-            && payload["attachments"].as_array().is_none_or(Vec::is_empty))
-    {
-        return Err(bad("消息太长，请缩短，或把文字放进附件"));
-    }
+    let has_files = payload["attachments"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty());
+    validate_message_content(&edit.content, has_files)?;
     let current = payload["content"].as_str().unwrap_or_default();
     let mut woken = Vec::new();
     let mut stopped = Vec::new();

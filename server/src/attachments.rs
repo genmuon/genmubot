@@ -779,17 +779,72 @@ pub(super) async fn check_for_message(
     if ids.is_empty() {
         return Ok(());
     }
-    {
+    let (project, prepared) = {
         let c = a.read_db();
         let bot = bot_workbench::bot(a, &c, bot_id)?;
+        let project = bot["project"].as_str().unwrap_or_default().to_owned();
         bot_workbench::validate_thread(&c, bot_id, thread)?;
         if member {
             only_in(&c, ids, thread)?;
         }
-        prepare(&c, &bot, thread, ids)?;
-    }
-    for id in ids {
-        bytes(a, bot_id, id).await?;
+        let prepared = prepare(&c, &bot, thread, ids)?;
+        (project, prepared)
+    };
+    let mut workspace_root: Option<PathBuf> = None;
+    for item in &prepared {
+        let meta = &item.metadata;
+        let fast_draft = meta["status"] == "draft"
+            && meta["sha256"].as_str().is_some_and(|s| !s.is_empty())
+            && meta["stored_path"].as_str().is_some()
+            && meta["size_bytes"].as_u64().is_some();
+        if fast_draft {
+            let stored = meta["stored_path"].as_str().unwrap();
+            let expected_size = meta["size_bytes"].as_u64().unwrap();
+            if let Ok(relative) = stored_relative(a, thread, stored) {
+                let relative = relative.to_owned();
+                let root = if FsPath::new(stored).is_absolute() {
+                    attachment_home(a, thread)?.ok_or_else(missing)?
+                } else if let Some(cached) = &workspace_root {
+                    cached.clone()
+                } else {
+                    let a_io = a.clone();
+                    let project_io = project.clone();
+                    let resolved =
+                        tokio::task::spawn_blocking(move || inside(&a_io, &project_io, ""))
+                            .await
+                            .map_err(|_| missing())??;
+                    workspace_root = Some(resolved.clone());
+                    resolved
+                };
+                let verified = tokio::task::spawn_blocking(move || -> bool {
+                    let mut cur = root;
+                    let mut parts = relative.components().peekable();
+                    while let Some(part) = parts.next() {
+                        cur.push(part);
+                        let Ok(stat) = std::fs::symlink_metadata(&cur) else {
+                            return false;
+                        };
+                        if workspace_files::is_link(&stat) {
+                            return false;
+                        }
+                        if parts.peek().is_some() {
+                            if !stat.file_type().is_dir() {
+                                return false;
+                            }
+                        } else {
+                            return stat.file_type().is_file() && stat.len() == expected_size;
+                        }
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false);
+                if verified {
+                    continue;
+                }
+            }
+        }
+        bytes(a, bot_id, &item.id).await?;
     }
     Ok(())
 }

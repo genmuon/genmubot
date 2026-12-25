@@ -31,8 +31,9 @@ use std::collections::HashMap;
 #[cfg(test)]
 use web::{
     collect_web_search_secrets, decode_entities, decode_html_entity, extract_html_attr,
-    fetch_http_bytes_with_timeout, web_search_with_backend, SearchBackend, MAX_FETCH_BODY_BYTES,
-    MAX_REDIRECTS,
+    fetch_http_bytes_with_timeout, format_search_results, is_trusted_search_endpoint,
+    web_search_with_backend, SearchBackend, MAX_FETCH_BODY_BYTES, MAX_REDIRECTS,
+    MAX_SEARCH_OUTPUT_BYTES, MAX_SEARCH_SNIPPET_BYTES,
 };
 pub use web::{
     fetch_url_inner, html_to_text, parse_duckduckgo_html, tool_fetch_url, tool_web_search,
@@ -552,7 +553,7 @@ pub fn compact_tool_output(text: &str, max_bytes: usize) -> String {
 pub(crate) fn json_entries_bytes(contents: &[Value]) -> usize {
     contents
         .iter()
-        .map(|entry| entry.to_string().len())
+        .map(crate::bridge_shared::json_serialized_bytes)
         .fold(0usize, usize::saturating_add)
 }
 

@@ -407,9 +407,12 @@ impl ActiveTurn {
     }
 
     fn grants(&self, name: &str) -> bool {
-        self.tools
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+        (name == crate::approvals::permission::TOOL
+            && !self.tools.as_array().is_none_or(Vec::is_empty))
+            || self
+                .tools
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
     }
 
     async fn invoke(
@@ -775,6 +778,14 @@ fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     }
     Ok(())
 }
+fn parse_refused_error(status: StatusCode, bytes: &[u8]) -> String {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .filter(|msg| !msg.trim().is_empty())
+        .unwrap_or_else(|| format!("Tool request refused ({})", status.as_u16()))
+}
+
 impl ProxyConfig {
     pub fn from_lease(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|_| "Cannot read tool lease")?;
@@ -804,11 +815,10 @@ impl ProxyConfig {
             .send()
             .await
             .map_err(|_| "Tool capability unavailable")?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Tool request refused ({})",
-                response.status().as_u16()
-            ));
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response.bytes().await.unwrap_or_default();
+            return Err(parse_refused_error(status, &bytes));
         }
         response
             .json()
@@ -858,8 +868,10 @@ impl ProxyConfig {
                         .map_err(|_| "Invalid tool response".into())
                 }
                 // Refused while the service comes back: its lease is not up yet.
-                Some((status, _)) if status != StatusCode::FORBIDDEN || Instant::now() > until => {
-                    return Err(format!("Tool request refused ({})", status.as_u16()))
+                Some((status, bytes))
+                    if status != StatusCode::FORBIDDEN || Instant::now() > until =>
+                {
+                    return Err(parse_refused_error(status, &bytes))
                 }
                 None if Instant::now() > until => return Err("Tool capability unavailable".into()),
                 _ => tokio::time::sleep(Duration::from_secs(2)).await,

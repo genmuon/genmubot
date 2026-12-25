@@ -118,7 +118,11 @@ fn span(text: &str) -> Option<(usize, usize, &str)> {
     let start = text.find(OPEN)?;
     let rest = &text[start..];
     let mut end = start + rest.find(CLOSE)? + CLOSE.len();
-    end += usize::from(text[end..].starts_with('\n'));
+    if text[end..].starts_with("\r\n") {
+        end += 2;
+    } else if text[end..].starts_with('\n') {
+        end += 1;
+    }
     let id = rest[OPEN.len()..].split(" -->").next().unwrap_or_default();
     Some((start, end, id))
 }
@@ -216,8 +220,19 @@ pub async fn set(
             (path, language)
         };
         // Updating one block requires the complete existing persona, including user edits.
-        let existing = attachments::read_text_no_follow(&path, memory::BOT_LIMIT as u64)
-            .ok_or_else(|| bad("无法读取这个文件"))?;
+        let existing = match attachments::read_text_no_follow(&path, memory::BOT_LIMIT as u64) {
+            Some(existing) => existing,
+            None => {
+                let err = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() > memory::BOT_LIMIT as u64 => {
+                        bad("记忆最大 64 KB")
+                    }
+                    Ok(meta) if meta.is_file() => bad("文件内容不是有效 UTF-8"),
+                    _ => bad("缺少 AGENTS.md"),
+                };
+                return Err(err);
+            }
+        };
         let text = apply(&existing, id.as_deref(), language);
         if text.len() > memory::BOT_LIMIT {
             return Err(bad("记忆最大 64 KB"));
@@ -271,6 +286,11 @@ mod tests {
         assert_eq!(apply(persona, None, "zh"), persona);
         assert_eq!(current(persona), None);
         assert_eq!(current(&plain.replace(" plain ", " moody ")), None);
+
+        // Windows CRLF AGENTS.md consumes `\r\n` after END without leaving orphan blank lines.
+        let crlf_with_block = "# 人格\r\n\r\n<!-- genmubot:personality plain -->\r\n## 性格：通俗易懂\r\n- 规则\r\n<!-- /genmubot:personality -->\r\n- 尾部保留\r\n";
+        assert_eq!(current(crlf_with_block), Some("plain"));
+        assert_eq!(strip(crlf_with_block), "# 人格\r\n\r\n- 尾部保留\r\n");
     }
 
     #[test]
@@ -357,16 +377,21 @@ mod tests {
         assert_eq!(current(&persona), Some("plain"));
 
         let persona = d.path().join("b/AGENTS.md");
-        for original in [vec![b'a'; memory::BOT_LIMIT + 1], vec![0xff]] {
+        for (original, expected_msg) in [
+            (vec![b'a'; memory::BOT_LIMIT + 1], "记忆最大 64 KB"),
+            (vec![0xff], "文件内容不是有效 UTF-8"),
+        ] {
             std::fs::write(&persona, &original).unwrap();
-            let refused = set(
+            let err = set(
                 State(a.clone()),
                 Path("b".into()),
                 HeaderMap::new(),
                 pick("brief"),
             )
-            .await;
-            assert_eq!(refused.unwrap_err().0, StatusCode::BAD_REQUEST);
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1, expected_msg);
             assert_eq!(std::fs::read(&persona).unwrap(), original);
         }
         std::fs::remove_file(&persona).unwrap();
@@ -376,8 +401,10 @@ mod tests {
             HeaderMap::new(),
             pick("brief"),
         )
-        .await;
-        assert_eq!(missing.unwrap_err().0, StatusCode::BAD_REQUEST);
+        .await
+        .unwrap_err();
+        assert_eq!(missing.0, StatusCode::BAD_REQUEST);
+        assert_eq!(missing.1, "缺少 AGENTS.md");
         assert!(!persona.exists());
     }
 

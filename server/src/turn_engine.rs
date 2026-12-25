@@ -31,16 +31,52 @@ pub(crate) fn last_batch_saved(c: &Connection, id: &str) -> rusqlite::Result<Opt
         None => None,
     })
 }
+fn codex_session_poisoned(v: &Value) -> bool {
+    let mut parts = Vec::new();
+    if let Some(s) = v["error"]["message"].as_str() {
+        parts.push(s);
+    }
+    if let Some(s) = v["error"]["code"].as_str() {
+        parts.push(s);
+    }
+    if let Some(s) = v["error"].as_str() {
+        parts.push(s);
+    }
+    if let Some(s) = v["message"].as_str() {
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let lower = parts.join(" ").to_ascii_lowercase();
+    lower.contains("invalid_request")
+        || lower.contains("rollout")
+        || lower.contains("corrupt")
+        || lower.contains("previous_response_id")
+        || lower.contains("conversation_not_found")
+        || lower.contains("thread_not_found")
+        || lower.contains("session_not_found")
+        || ((lower.contains("thread") || lower.contains("session"))
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("missing")
+                || lower.contains("invalid")))
+}
+
 pub(crate) fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool)>> {
     let (provider, _, _) = task_context::get(c, id)?;
     // Each attempt owns its checkpoint. Stop at the takeover marker even if
     // the last attempt failed before producing its first event.
     let mut query = c.prepare_cached(
         "SELECT kind, data FROM events WHERE task_id=?1 AND (kind='fallback' OR
-          (kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result')))
+          (kind='output' AND json_extract(data,'$.type') IN (
+              'thread.started','turn.completed','turn.failed','error','system','result'
+          )))
          ORDER BY id DESC",
     )?;
     let mut api_session = false;
+    let mut saw_codex_turn_completed = false;
+    let mut saw_codex_poisoned_failure = false;
     let mut rows = query.query([id])?;
     while let Some(row) = rows.next()? {
         if row.get_ref(0)?.as_str()? == "fallback" {
@@ -49,6 +85,21 @@ pub(crate) fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Optio
         let data = row.get_ref(1)?.as_str()?;
         if let Ok(v) = serde_json::from_str::<Value>(data) {
             api_session |= v["usage"]["api_bridge"] == true || v["api_bridge"] == true;
+            if provider == "codex" {
+                match v["type"].as_str() {
+                    Some("turn.completed") => {
+                        saw_codex_turn_completed = true;
+                        continue;
+                    }
+                    Some("turn.failed" | "error") => {
+                        if codex_session_poisoned(&v) {
+                            saw_codex_poisoned_failure = true;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if v["type"] == "system" {
                 // Bridges announce an ID before the first request. Stopping there does
                 // not create a session. Native CLIs may already own a live session.
@@ -65,6 +116,9 @@ pub(crate) fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Optio
                 return Ok(None);
             }
             let candidate = if provider == "codex" && v["type"] == "thread.started" {
+                if saw_codex_poisoned_failure && !saw_codex_turn_completed {
+                    return Ok(None);
+                }
                 v.get("thread_id")
             } else if (v["type"] == "system" || v["type"] == "result")
                 // Claude reports a session it could not find under that same ID. Taking it would
@@ -93,6 +147,7 @@ pub fn launch(a: App, id: String) -> bool {
         // arriving between queue commit and worker registration must win.
         let c = a.db();
         if a.shutting_down.load(Ordering::SeqCst)
+            || !a.hooks.policy().ready(&a)
             || a.hooks.execution().export_only_reason(&a).is_some()
         {
             return false;
@@ -136,7 +191,69 @@ pub async fn turn_tools(
     mut computer_use: bool,
     on_server: bool,
 ) -> (Value, tool_proxy::Executor) {
-    if cat::is(&a.read_db(), bot).unwrap_or(false) {
+    let (
+        compact_mode,
+        is_cat,
+        coordinated,
+        plan_only,
+        widgets,
+        thread,
+        company_writable_turn,
+        effective_connectors,
+        has_mail_grant,
+    ) = {
+        let c = a.read_db();
+        let compact_mode = bot_workbench::turn_compact_mode(&c, id);
+        if compact_mode {
+            let execute: tool_proxy::Executor = Arc::new(|_, _| {
+                Box::pin(async { Err("Compaction turns do not expose tools".into()) })
+            });
+            return (json!([]), execute);
+        }
+        let is_cat = cat::is(&c, bot).unwrap_or(false);
+        let room = rooms::room_of(&c, id);
+        let coordinated = room.is_some() && rooms::is_coordinated_turn(&c, id).unwrap_or(true);
+        let plan_only = bot_workbench::turn_plan_mode(&c, id);
+        let widgets = bot_tools::widgets_for_task(&c, id);
+        let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
+        let company_writable_turn = !plan_only
+            && a.hooks.policy().shared(a)
+            && a.space_ext.writable_turn(&c, bot, id).unwrap_or(false);
+        let effective_connectors = bot_tools::connectors_for_task(a, &c, id, connectors.clone())
+            .ok()
+            .unwrap_or_else(|| connectors.clone());
+        let has_mail_grant = !is_cat
+            && c.prepare_cached("SELECT id FROM islands")
+                .and_then(|mut q| {
+                    let ids = q
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(ids.into_iter().any(|island| {
+                        crate::mail::mailbox_permitted(
+                            a,
+                            &c,
+                            &a.connectors.store,
+                            bot,
+                            &format!("/{island}/messages"),
+                        )
+                        .is_ok()
+                    }))
+                })
+                .unwrap_or(false);
+        (
+            compact_mode,
+            is_cat,
+            coordinated,
+            plan_only,
+            widgets,
+            thread,
+            company_writable_turn,
+            effective_connectors,
+            has_mail_grant,
+        )
+    };
+    let _ = compact_mode;
+    if is_cat {
         let mut tools = bot_tools::cat_definitions();
         if runner::asks_permission(access, false) {
             tools
@@ -155,11 +272,7 @@ pub async fn turn_tools(
         );
         return (tools, execute);
     }
-    let room = rooms::room_of(&a.read_db(), id);
-    let coordinated =
-        room.is_some() && rooms::is_coordinated_turn(&a.read_db(), id).unwrap_or(true);
-    let coordinated_plan = coordinated && bot_workbench::turn_plan_mode(&a.read_db(), id);
-    if coordinated_plan {
+    if plan_only {
         access = runner::Access::ReadOnly;
         computer_use = false;
     }
@@ -169,7 +282,7 @@ pub async fn turn_tools(
         computer_use,
         true,
         company_socket.is_some(),
-        bot_tools::widgets_for_task(&a.read_db(), id),
+        widgets,
     );
     if let Some(socket) = company_socket.as_deref() {
         if let Ok(me) = a.space_ext.ask_at(socket, "GET", "/company/me", None).await {
@@ -191,14 +304,12 @@ pub async fn turn_tools(
             )
         });
     }
+    let mut company_write = false;
     if a.hooks.policy().shared(a) {
         bot_tools::describe_team_bot_tools(&mut tools);
         if a.space_ext.available_for_private_turn(a, bot, id).await {
-            let write = !coordinated_plan
-                && a.space_ext
-                    .writable_turn(&a.read_db(), bot, id)
-                    .unwrap_or(false);
-            bot_tools::describe_company_space_tools(&mut tools, write);
+            company_write = company_writable_turn;
+            bot_tools::describe_company_space_tools(&mut tools, company_write);
         }
         let tools = tools.as_array_mut().unwrap();
         tools.extend(bot_tools::deployment::setup_definition(a));
@@ -207,7 +318,59 @@ pub async fn turn_tools(
             tools.extend(bot_tools::deployment::definition(a, bot));
         }
     }
-    if runner::asks_permission(access, false) {
+    if access != runner::Access::Full && !company_write {
+        tools.as_array_mut().unwrap().retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("space_write" | "table_edit" | "space_delete" | "space_move")
+            )
+        });
+    }
+    let has_connected_allowed_connector = match &effective_connectors {
+        Some(ids) => ids.iter().any(|cid| {
+            a.connectors.is_connected(a, cid)
+                && bot_tools::permitted(a, effective_connectors.as_deref(), cid).is_ok()
+        }),
+        None => a
+            .connectors
+            .catalog(a)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["id"].as_str())
+            .any(|cid| {
+                a.connectors.is_connected(a, cid) && bot_tools::permitted(a, None, cid).is_ok()
+            }),
+    };
+    let has_provider_connector = a.tool_provider.connector_id().is_some_and(|cid| {
+        company_socket.is_some()
+            && bot_tools::permitted(a, effective_connectors.as_deref(), cid).is_ok()
+    });
+    if !has_connected_allowed_connector && !has_mail_grant && !has_provider_connector {
+        tools.as_array_mut().unwrap().retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("connector_request" | "connector_tools" | "connector_call")
+            )
+        });
+    }
+    let github_allowed_and_connected = a.connectors.is_connected(a, "github")
+        && bot_tools::permitted(a, effective_connectors.as_deref(), "github").is_ok();
+    if access == runner::Access::ReadOnly || !github_allowed_and_connected {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .retain(|tool| !matches!(tool["name"].as_str(), Some("github_clone" | "github_push")));
+    }
+    if coordinated || thread.starts_with("bg:") {
+        tools.as_array_mut().unwrap().retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("background_start" | "background_add" | "background_stop")
+            )
+        });
+    }
+    if runner::asks_permission(access, plan_only) {
         tools
             .as_array_mut()
             .unwrap()
@@ -226,10 +389,11 @@ pub async fn turn_tools(
             .unwrap()
             .extend(virtual_browser::bridge::browser_tool_schemas());
     }
-    if coordinated_plan {
+    if plan_only {
         tools.as_array_mut().unwrap().retain(|tool| {
             tool["name"].as_str().is_some_and(|name| {
-                bot_tools::allowed_in_coordinated_plan(a.tool_provider.as_ref(), name)
+                (!coordinated && name == "ask_user")
+                    || bot_tools::allowed_in_coordinated_plan(a.tool_provider.as_ref(), name)
             })
         });
     }
@@ -494,6 +658,81 @@ fn is_coalescible_stream_delta((kind, data): &(String, Value)) -> bool {
     kind == "output" && data["type"] == "stream_event"
 }
 
+const MAX_COALESCED_DELTA_TEXT: usize = 24 * 1024;
+
+fn try_merge_stream_delta(prev: &mut Value, next: &Value) -> bool {
+    if prev["type"] != "stream_event"
+        || next["type"] != "stream_event"
+        || prev["event"]["type"] != "content_block_delta"
+        || next["event"]["type"] != "content_block_delta"
+        || prev["event"].get("index") != next["event"].get("index")
+    {
+        return false;
+    }
+    let delta_field = match (
+        prev["event"]["delta"]["type"].as_str(),
+        next["event"]["delta"]["type"].as_str(),
+    ) {
+        (Some("text_delta"), Some("text_delta")) => "text",
+        (Some("thinking_delta"), Some("thinking_delta")) => "thinking",
+        _ => return false,
+    };
+    let Some(rhs) = next["event"]["delta"][delta_field].as_str() else {
+        return false;
+    };
+    let Some(Value::String(lhs)) = prev
+        .get_mut("event")
+        .and_then(|ev| ev.get_mut("delta"))
+        .and_then(|d| d.get_mut(delta_field))
+    else {
+        return false;
+    };
+    if lhs.len().saturating_add(rhs.len()) > MAX_COALESCED_DELTA_TEXT {
+        return false;
+    }
+    lhs.push_str(rhs);
+    true
+}
+
+pub(crate) fn coalesce_stream_batch(batch: &mut Vec<(String, Value)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut out: Vec<(String, Value)> = Vec::with_capacity(batch.len());
+    for (kind, mut data) in batch.drain(..) {
+        if (kind == runner::LINES || kind == runner::REMOTE_BATCH) && data["events"].is_array() {
+            if let Some(events) = data.get_mut("events").and_then(Value::as_array_mut) {
+                let mut merged: Vec<Value> = Vec::with_capacity(events.len());
+                for item in events.drain(..) {
+                    let can_merge = merged.last_mut().is_some_and(|prev| {
+                        prev.as_array()
+                            .is_some_and(|a| a.len() == 2 && a[0] == "output")
+                            && item
+                                .as_array()
+                                .is_some_and(|b| b.len() == 2 && b[0] == "output")
+                            && try_merge_stream_delta(&mut prev[1], &item[1])
+                    });
+                    if !can_merge {
+                        merged.push(item);
+                    }
+                }
+                *events = merged;
+            }
+            out.push((kind, data));
+            continue;
+        }
+        if kind == "output" {
+            if let Some((last_kind, last_data)) = out.last_mut() {
+                if last_kind == "output" && try_merge_stream_delta(last_data, &data) {
+                    continue;
+                }
+            }
+        }
+        out.push((kind, data));
+    }
+    *batch = out;
+}
+
 pub async fn persist_output(
     a: &App,
     id: &str,
@@ -538,6 +777,7 @@ pub async fn persist_output(
             }
         }
         let batch_was_stream = batch.iter().any(is_coalescible_stream_delta);
+        coalesce_stream_batch(&mut batch);
         let (bot, room, thread, remote, preview_changed, preview_non_delta) = {
             let c = a.db();
             let tx = c.unchecked_transaction()?;
@@ -623,14 +863,7 @@ pub async fn persist_output(
                 a.live_previews.publish(id, event, preview.line());
             }
             let (bot, room, thread) = task_targets.get_or_insert_with(|| {
-                let thread = if a.hooks.policy().shared(a) {
-                    a.hooks
-                        .policy()
-                        .central_task_thread(&c, id)
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let thread = crate::effective_task_thread(a, &c, id);
                 (
                     c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [id], |r| r.get(0))
                         .ok(),
@@ -756,6 +989,7 @@ fn compact_fallback_allowed_for_error(error: &str) -> bool {
         "工作目录",
         "工具连接",
         "输出未能完整保存",
+        "输出保存超时",
         "Persisted output drain",
         "Stopped before launch",
         "Offline",
@@ -844,14 +1078,7 @@ pub(crate) fn finish_task_with_fallback(
     };
     let bot = task_bot(&tx, id)?;
     let room = rooms::room_of(&tx, id);
-    let thread = if a.hooks.policy().shared(a) {
-        a.hooks
-            .policy()
-            .central_task_thread(&tx, id)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let thread = crate::effective_task_thread(a, &tx, id);
     tx.commit()?;
     if let Some(bot) = bot {
         sync_hub::bump_chat_for_thread(a, &bot, &thread);
@@ -1677,7 +1904,11 @@ pub(crate) enum ProjectLockGuard {
     Write(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
-pub(crate) fn load_worker_task_meta(a: &App, id: &str, bot: &str) -> WorkerTaskMeta {
+pub(crate) fn load_worker_task_meta(
+    a: &App,
+    id: &str,
+    bot: &str,
+) -> rusqlite::Result<WorkerTaskMeta> {
     let c = a.read_db();
     let parallel_chat = a.hooks.policy().shared(a)
         && parallel_team_chat(&c, id).is_ok_and(|thread| thread.is_some());
@@ -1701,7 +1932,6 @@ pub(crate) fn load_worker_task_meta(a: &App, id: &str, bot: &str) -> WorkerTaskM
             })
         },
     )
-    .unwrap()
 }
 
 pub(crate) async fn acquire_project_lock(
@@ -2097,14 +2327,7 @@ pub(crate) fn claim_and_plan_turn(
             return None;
         }
     };
-    let thread = if a.hooks.policy().shared(a) {
-        a.hooks
-            .policy()
-            .central_task_thread(&c, id)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let thread = crate::effective_task_thread(a, &c, id);
     sync_hub::bump_chat_for_thread(a, bot, &thread);
     if let Some(room_id) = rooms::room_of(&c, id) {
         a.sync.bump_chat(&room_id);
@@ -2222,7 +2445,8 @@ pub(crate) async fn prepare_turn_launch(
     let bot_io = bot.to_owned();
     let disk = tokio::task::spawn_blocking(move || {
         if is_cat {
-            let _ = cat::keep(&app_io.db(), &bot_io);
+            let c = app_io.db();
+            let _ = cat::keep(&c, &bot_io);
         }
         Ok::<_, String>(
             disk_paths
@@ -2914,8 +3138,13 @@ async fn execute_prepared_turn(
             Err("排队期间成员的文件权限已变化，请重新发送消息。".to_owned())
         }
         #[cfg(unix)]
-        (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone()).await,
-        _ => tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a))).await,
+        (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone())
+            .await
+            .map(Some),
+        (_, true) if prepared.compact_mode => Ok(None),
+        _ => tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
+            .await
+            .map(Some),
     };
     let lease = match lease {
         Ok(lease) => lease,
@@ -2932,7 +3161,9 @@ async fn execute_prepared_turn(
             );
         }
     };
-    lease.revoke_on_stop(stop_rx.clone());
+    if let Some(lease) = &lease {
+        lease.revoke_on_stop(stop_rx.clone());
+    }
     let vault_keys = if prepared.in_room || prepared.compact_mode {
         Default::default()
     } else {
@@ -2979,12 +3210,12 @@ async fn execute_prepared_turn(
         },
         choice: &prepared.choice,
         vendor: vendor.as_ref(),
-        lease: lease.file(),
-        permission_prompt: lease.has_permission_prompt(),
+        lease: lease.as_ref().and_then(|l| l.file()),
+        permission_prompt: lease.as_ref().is_some_and(|l| l.has_permission_prompt()),
         redact: kept
             .into_iter()
             .chain(a.hooks.execution().vault_tokens(&vault_keys))
-            .chain([lease.config().token.clone()])
+            .chain(lease.as_ref().map(|l| l.config().token.clone()))
             .collect(),
         vault_keys,
         managed_project: prepared.managed.as_deref(),
@@ -3022,7 +3253,14 @@ async fn execute_prepared_turn(
         sandbox,
     )
     .await;
-    let _ = memory::capture_turn_baseline_async(a, bot, id).await;
+    if !prepared.compact_mode {
+        if let Some(d) = disk.as_ref() {
+            let c = a.db();
+            let _ = memory::store_turn_baseline_for_turn(a, &c, bot, id, d);
+        } else {
+            let _ = memory::capture_turn_baseline_async(a, bot, id).await;
+        }
+    }
     let outcome = run_turn_engine_loop(
         id,
         bot,
@@ -3074,7 +3312,13 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
         () = a.hooks.execution().wait_for_move(a, bot) => {},
         _ = stop_rx.changed() => return,
     }
-    let mut meta = load_worker_task_meta(a, id, bot);
+    let mut meta = match load_worker_task_meta(a, id, bot) {
+        Ok(meta) => meta,
+        Err(error) => {
+            refuse_turn(a, a.db(), id, UNREADABLE_TURN, &error);
+            return;
+        }
+    };
     let Some(project_guard) = acquire_project_lock(a, &meta, &mut stop_rx).await else {
         return;
     };
@@ -3141,18 +3385,26 @@ pub async fn settle_turn(
         _ => {
             writer.abort();
             a.warm_pool.evict_bot(bot);
-            result = Err("Persisted output drain did not finish; inspect task events".into());
+            result = Err("任务输出保存超时，请重试。".into());
             allow_compact_fallback = false;
         }
     }
     let thread = bot_workbench::thread_of(&a.read_db(), id).unwrap_or_default();
     let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
     let mut c = a.db();
-    let _ = memory::settle(&c, bot, &thread);
     let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
         Ok(Some((_, recipient))) => recipient,
-        // Only the call that completed the task can advance the room's queue.
-        Ok(None) => return,
+        // Only the call that completed the task can advance the room's queue, but still
+        // synthesize/prune any drained streaming deltas (e.g. after a live user Stop).
+        Ok(None) => {
+            let trimmed = bot_workbench::drop_deltas(&c, Some(id)).unwrap_or(0);
+            let notify_thread = crate::effective_task_thread(a, &c, id);
+            drop(c);
+            if trimmed > 0 {
+                sync_hub::bump_chat_for_thread(a, bot, &notify_thread);
+            }
+            return;
+        }
         Err(error) => {
             drop(c);
             pause_for_storage_failure(a, &error);
@@ -3284,6 +3536,7 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
     let mut has_card = false;
     let mut api_bridge = vendor.as_deref().is_some_and(|v| !v.is_empty());
     let mut failure_text = String::new();
+    let mut seen_tool_ids = std::collections::HashSet::new();
 
     if let Ok(mut stmt) = c.prepare(
         "SELECT kind, data, COALESCE(julianday(created_at) * 86400000.0, 0.0)
@@ -3317,15 +3570,42 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
                 {
                     first_output_ms = Some(at_ms);
                 }
-                if v["type"] == "tool_use"
-                    || v["type"] == "item.started" && v["item"]["type"] == "command_execution"
+                if v["type"] == "tool_use" {
+                    match v["id"].as_str().filter(|s| !s.is_empty()) {
+                        Some(tid) => {
+                            if seen_tool_ids.insert(tid.to_owned()) {
+                                tool_calls += 1;
+                            }
+                        }
+                        None => tool_calls += 1,
+                    }
+                } else if matches!(v["type"].as_str(), Some("item.started" | "item.completed"))
+                    && matches!(
+                        v["item"]["type"].as_str(),
+                        Some("command_execution" | "mcp_tool_call" | "file_change" | "web_search")
+                    )
                 {
-                    tool_calls += 1;
+                    match v["item"]["id"].as_str().filter(|s| !s.is_empty()) {
+                        Some(iid) => {
+                            if seen_tool_ids.insert(iid.to_owned()) {
+                                tool_calls += 1;
+                            }
+                        }
+                        None if v["type"] == "item.started" => tool_calls += 1,
+                        None => {}
+                    }
                 }
                 if let Some(content) = v["message"]["content"].as_array() {
                     for block in content {
                         if block["type"] == "tool_use" {
-                            tool_calls += 1;
+                            match block["id"].as_str().filter(|s| !s.is_empty()) {
+                                Some(bid) => {
+                                    if seen_tool_ids.insert(bid.to_owned()) {
+                                        tool_calls += 1;
+                                    }
+                                }
+                                None => tool_calls += 1,
+                            }
                             if let Some(name) = block["name"].as_str() {
                                 if name.contains("reply_card")
                                     || name.contains("island")
@@ -3352,6 +3632,7 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
                         .as_i64()
                         .or_else(|| usage["prompt_tokens"].as_i64())
                         .unwrap_or(0)
+                        + usage["cached_input_tokens"].as_i64().unwrap_or(0)
                         + usage["cache_read_input_tokens"].as_i64().unwrap_or(0)
                         + usage["cache_creation_input_tokens"].as_i64().unwrap_or(0);
                     let out = usage["output_tokens"]
@@ -3390,10 +3671,13 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
     };
     let completed_turns: i64 = if status_label == "ok" {
         c.query_row(
-            "SELECT COUNT(*) FROM tasks t
-             LEFT JOIN bot_messages m ON m.task_id = t.id
-             WHERE t.status = 'completed'
-               AND COALESCE(m.origin, '') IN ('', 'user', 'room')",
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM tasks t
+                 LEFT JOIN bot_messages m ON m.task_id = t.id
+                 WHERE t.status = 'completed'
+                   AND COALESCE(m.origin, '') IN ('', 'user', 'room')
+                 LIMIT 2
+             )",
             [],
             |r| r.get(0),
         )
@@ -3540,19 +3824,19 @@ mod tests {
     }
 
     #[test]
-    fn connector_directory_deduplicates_for_api_and_gemini_sessions_and_repeats_for_black_box_clis()
+    fn connector_directory_deduplicates_on_tracked_sessions_and_rides_every_turn_on_untracked_clis()
     {
         let (a, _dir) = fixture_bot_with_notes();
-        for (engine, api_session, expects_dedup) in [
-            ("claude", false, true),
-            ("codex", false, true),
-            ("claude", true, true),
-            ("codex", true, true),
-            ("opencode", true, true),
-            ("gemini", false, true),
-            ("cursor", false, false),
-            ("antigravity", false, false),
-            ("opencode", false, false),
+        for (engine, api_session, untracked_cli) in [
+            ("claude", false, false),
+            ("codex", false, false),
+            ("claude", true, false),
+            ("codex", true, false),
+            ("opencode", true, false),
+            ("gemini", false, false),
+            ("cursor", false, true),
+            ("antigravity", false, true),
+            ("opencode", false, true),
         ] {
             let thread = format!("tab-{engine}-{api_session}");
             let c = a.db();
@@ -3591,10 +3875,10 @@ mod tests {
                 run_turn(1, false, "connectors: [github]"),
                 "{engine} {api_session}"
             );
-            // Resumed turn with identical connectors deduplicates when supported.
+            // Tracked engines deduplicate unchanged connectors; untracked CLIs receive them each turn.
             assert_eq!(
                 run_turn(2, true, "connectors: [github]"),
-                !expects_dedup,
+                untracked_cli,
                 "{engine} {api_session}"
             );
             // Changing connectors always re-injects immediately.
@@ -3604,7 +3888,7 @@ mod tests {
             );
             assert_eq!(
                 run_turn(4, true, "connectors: [github, gmail]"),
-                !expects_dedup,
+                untracked_cli,
                 "{engine} {api_session}"
             );
         }
@@ -4227,6 +4511,9 @@ mod tests {
                 .unwrap()
                 .load();
             let mut input = TurnInput::capture(&a, &c, "b", &id, Some(disk), resumed);
+            if resumed {
+                input.refresh_notes_if_untracked_cli(&a, &c, "b", &id, engine, false);
+            }
             input.tell_runtime(&a, &c, "b", &id, engine, false, in_room);
             event(&c, &id, "running", json!({})).unwrap();
             if let Some(output) = output {
@@ -4252,9 +4539,16 @@ mod tests {
         } else {
             "（运行环境说明已清空"
         }));
-        for _ in 0..2 {
-            assert!(told("antigravity", true, false, None).contains("直接写相对路径"));
+        // Untracked CLIs receive the short `<runtime_env>` hint every turn while refreshing full
+        // `<genmubot_guide>` / `<persona>` / `<memory>` notes every 25 resumed turns.
+        for _ in 0..24 {
+            let prompt = told("antigravity", true, false, None);
+            assert!(prompt.contains("直接写相对路径"));
+            assert!(!prompt.contains("<genmubot_guide>"));
         }
+        let refreshed = told("antigravity", true, false, None);
+        assert!(refreshed.contains("直接写相对路径"));
+        assert!(refreshed.contains("<genmubot_guide>"));
 
         let quoted = "why does my log say\n<runtime_env>\nmy own text\n</runtime_env>\n\nplease";
         for mut history in [

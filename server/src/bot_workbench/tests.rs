@@ -2415,7 +2415,7 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
         .unwrap()
     };
     assert_eq!((events("done"), entries("done")), (1, 1));
-    assert_eq!((events("cut"), entries("cut")), (2, 2));
+    assert_eq!((events("cut"), entries("cut")), (1, 1));
     // A run trimmed as it ends touches only itself; the sweep at start reaches back a week.
     for task in ["now", "other", "old"] {
         c.execute(
@@ -10124,4 +10124,438 @@ async fn an_answer_set_aside_keeps_its_question_but_no_approval_card() {
     show_answer(&a, &second, &first).await.unwrap();
     assert!(a.sync.snapshot(Some("b")).waiting > waiting);
     assert_eq!(undecided(&a), (vec![], vec![json!(question)]));
+}
+
+#[tokio::test]
+async fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_boundaries() {
+    let (a, _dir) = fixture();
+    let task_id = "t-coalesce";
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES(?1,'b','stream test','running',?1)",
+            [task_id],
+        )
+        .unwrap();
+    }
+    let mut batch = vec![(
+        "output".to_owned(),
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1"}}}),
+    )];
+    for idx in 0..20 {
+        batch.push((
+            "output".to_owned(),
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": format!("th{idx} ")}
+                }
+            }),
+        ));
+    }
+    for idx in 0..25 {
+        batch.push((
+            "output".to_owned(),
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "text_delta", "text": format!("w{idx} ")}
+                }
+            }),
+        ));
+    }
+    batch.push((
+        crate::runner::LINES.to_owned(),
+        json!({
+            "stream": "output",
+            "n": 1,
+            "events": [
+                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hel"}}}],
+                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"lo"}}}]
+            ]
+        }),
+    ));
+    crate::turn_engine::coalesce_stream_batch(&mut batch);
+    // 1 message_start + 1 coalesced thinking_delta (index 0) + 1 coalesced text_delta (index 1) + 1 LINES item (coalesced to 1 inner event).
+    assert_eq!(batch.len(), 4);
+    assert!(batch[1].1["event"]["delta"]["thinking"]
+        .as_str()
+        .unwrap()
+        .starts_with("th0 th1 "));
+    assert!(batch[2].1["event"]["delta"]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with("w23 w24 "));
+    assert_eq!(
+        batch[3].1["events"][0][1]["event"]["delta"]["text"],
+        json!("hello")
+    );
+    assert_eq!(batch[3].1["events"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn drop_deltas_synthesizes_partial_assistant_reply_across_stopped_failed_and_interrupted_tasks() {
+    let (a, _dir) = fixture();
+    let c = a.db();
+    for (tid, status) in [
+        ("t-stop-partial", "stopped"),
+        ("t-fail-partial", "failed"),
+        ("t-int-partial", "interrupted"),
+    ] {
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','hi',?2,?1)",
+            params![tid, status],
+        )
+        .unwrap();
+        event(
+            &c,
+            tid,
+            "output",
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":format!("msg-{tid}")}}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            tid,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan A"}}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            tid,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello "}}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            tid,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"world"}}}),
+        )
+        .unwrap();
+
+        let removed = drop_deltas(&c, Some(tid)).unwrap();
+        assert_eq!(removed, 3, "{tid}");
+        // Repeated trim is a no-op and does not synthesize duplicate assistant messages.
+        assert_eq!(drop_deltas(&c, Some(tid)).unwrap(), 0, "{tid}");
+
+        let assistant_rows: Vec<Value> = c
+            .prepare(
+                "SELECT e.data FROM bot_chat_entries ce JOIN events e ON e.id = ce.event_id
+                 WHERE ce.task_id = ?1 AND json_extract(e.data, '$.type') = 'assistant'",
+            )
+            .unwrap()
+            .query_map([tid], |r| {
+                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap())
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(assistant_rows.len(), 1, "{tid}");
+        assert_eq!(assistant_rows[0]["message"]["id"], format!("msg-{tid}"));
+        assert_eq!(
+            assistant_rows[0]["message"]["content"],
+            json!([
+                {"type": "thinking", "thinking": "plan A"},
+                {"type": "text", "text": "Hello world"}
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn turn_tools_filters_capabilities_and_preserves_first_turn_connect_flow() {
+    let (mut a, dir) = fixture();
+    a.workspace_root = Arc::new(dir.path().join("bot-workspaces"));
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b-claude','Claude Bot','claude','.')",
+            [],
+        )
+        .unwrap();
+        // Normal user turn, plan turn, compact turn, and background turn.
+        for (tid, bot, payload, thread) in [
+            ("t-new-bot", "b", "{}", ""),
+            ("t-plan", "b", r#"{"mode":"plan"}"#, ""),
+            ("t-compact", "b", r#"{"compact":true}"#, ""),
+            ("t-bg", "b", "{}", "bg:job-1"),
+            ("t-claude", "b-claude", "{}", ""),
+        ] {
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,'hi','running',?1)",
+                params![tid, bot],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+                 VALUES(?1,?2,?1,?1,?3,'queued','','user')",
+                params![tid, bot, payload],
+            )
+            .unwrap();
+            if !thread.is_empty() {
+                c.execute(
+                    "INSERT INTO bot_threads(id,bot_id) VALUES(?1,?2)",
+                    params![thread, bot],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                    params![tid, thread],
+                )
+                .unwrap();
+            }
+        }
+        c.execute(
+            "UPDATE bot_messages SET origin='compact' WHERE task_id='t-compact'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let names = |tools: &Value| -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    // 1. Compaction turn passes zero tools.
+    let (compact_tools, _) = crate::turn_tools(
+        &a,
+        "b",
+        "t-compact",
+        crate::runner::Access::Workspace,
+        None,
+        true,
+        true,
+    )
+    .await;
+    assert!(names(&compact_tools).is_empty());
+
+    // 2. New Bot with `services == "[]"` (`Some(vec![])`) in Workspace mode:
+    //    - keeps `connector_list` and `ask_user` (PR #271 first-turn connect card!)
+    //    - omits `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`
+    //    - omits `space_write`, `table_edit`, `space_delete`, `space_move` (below Full)
+    //    - omits `permission_prompt` on Codex while keeping it callable on `ToolLease`!
+    let (codex_tools, codex_exec) = crate::turn_tools(
+        &a,
+        "b",
+        "t-new-bot",
+        crate::runner::Access::Workspace,
+        Some(Vec::new()),
+        false,
+        true,
+    )
+    .await;
+    let codex_names = names(&codex_tools);
+    assert!(codex_names.contains(&"connector_list".to_owned()));
+    assert!(codex_names.contains(&"ask_user".to_owned()));
+    assert!(codex_names.contains(&crate::approvals::permission::TOOL.to_owned()));
+    for omitted in [
+        "connector_request",
+        "connector_tools",
+        "connector_call",
+        "github_clone",
+        "github_push",
+        "space_write",
+        "table_edit",
+        "space_delete",
+        "space_move",
+    ] {
+        assert!(
+            !codex_names.contains(&omitted.to_owned()),
+            "unexpected tool on new codex workspace bot: {omitted}"
+        );
+    }
+    // Verify internal `ActiveTurn` still allows `permission_prompt` for `codex_bridge`.
+    let lease = crate::tool_proxy::ToolLease::start(codex_tools, codex_exec, None)
+        .await
+        .unwrap();
+    let protected_target = a.data_dir().join("credentials.json");
+    let perm_reply = lease
+        .config()
+        .call(
+            crate::approvals::permission::TOOL,
+            json!({"tool_name": "Read", "input": {"file_path": protected_target}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(perm_reply["behavior"], "deny");
+
+    // 3. Claude Workspace turn DOES include `permission_prompt`.
+    let (claude_tools, _) = crate::turn_tools(
+        &a,
+        "b-claude",
+        "t-claude",
+        crate::runner::Access::Workspace,
+        Some(Vec::new()),
+        false,
+        true,
+    )
+    .await;
+    assert!(names(&claude_tools).contains(&crate::approvals::permission::TOOL.to_owned()));
+
+    // 4. 1:1 `plan_mode` filters mutating tools while keeping `ask_user`.
+    let (plan_tools, _) = crate::turn_tools(
+        &a,
+        "b",
+        "t-plan",
+        crate::runner::Access::Full,
+        None,
+        true,
+        true,
+    )
+    .await;
+    let plan_names = names(&plan_tools);
+    assert!(plan_names.contains(&"ask_user".to_owned()));
+    for mutating in [
+        "space_write",
+        "routine_create",
+        "background_start",
+        "island_create",
+        "send_file",
+    ] {
+        assert!(!plan_names.contains(&mutating.to_owned()), "{mutating}");
+    }
+
+    // 5. `bg:*` background threads omit background tools.
+    let (bg_tools, _) = crate::turn_tools(
+        &a,
+        "b",
+        "t-bg",
+        crate::runner::Access::Full,
+        Some(Vec::new()),
+        false,
+        true,
+    )
+    .await;
+    let bg_names = names(&bg_tools);
+    for bg_tool in ["background_start", "background_add", "background_stop"] {
+        assert!(!bg_names.contains(&bg_tool.to_owned()), "{bg_tool}");
+    }
+}
+
+#[test]
+fn codex_poisoned_native_session_recovers_via_handoff_and_missing_task_meta_does_not_panic() {
+    let (a, _dir) = fixture();
+    // Missing `task_context` returns Err cleanly instead of panicking.
+    assert!(crate::turn_engine::load_worker_task_meta(&a, "nonexistent-task", "b").is_err());
+    let c = a.db();
+
+    for (tid, terminal_event, expected) in [
+        (
+            "t-codex-ok",
+            json!({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+            Some(("thr-healthy".to_owned(), false)),
+        ),
+        (
+            "t-codex-poison",
+            json!({"type": "turn.failed", "error": {"code": "invalid_request_error", "message": "No rollout found for thread thr-poison"}}),
+            None,
+        ),
+        (
+            "t-codex-missing-thread",
+            json!({"type": "error", "message": "Thread thr-missing not found"}),
+            None,
+        ),
+    ] {
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','hi','failed',?1)",
+            [tid],
+        )
+        .unwrap();
+        let thread_id = if tid == "t-codex-ok" {
+            "thr-healthy"
+        } else {
+            "thr-poison"
+        };
+        event(
+            &c,
+            tid,
+            "output",
+            json!({"type": "thread.started", "thread_id": thread_id}),
+        )
+        .unwrap();
+        event(&c, tid, "output", terminal_event).unwrap();
+        assert_eq!(crate::native_session(&c, tid).unwrap(), expected, "{tid}");
+    }
+}
+
+#[tokio::test]
+async fn plain_message_validation_and_bounded_etag_lru_eviction() {
+    let (a, _dir) = fixture();
+    // Empty message returns plain Chinese without leaking `request_id` jargon.
+    let mut empty_req = request("r-empty");
+    empty_req.content = "   ".into();
+    let err = send(State(a.clone()), Path("b".into()), Json(empty_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.1, "消息不能为空");
+    assert!(!err.1.contains("request_id"));
+
+    // Oversized message returns length guidance.
+    let mut long_req = request("r-long");
+    long_req.content = "a".repeat(32_001);
+    let err = send(State(a.clone()), Path("b".into()), Json(long_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.1, "消息太长，请缩短，或把文字放进附件");
+
+    // Empty request_id returns localized request ID message.
+    let mut bad_req = request("hello");
+    bad_req.request_id.clear();
+    let err = send(State(a.clone()), Path("b".into()), Json(bad_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.1, "无效的请求编号");
+
+    // SyncHub ETag cache evicts only the oldest LRU entry past capacity (256) instead of wiping all.
+    let hub = crate::sync_hub::SyncHub::new();
+    let stamp = crate::sync_hub::EtagStamp {
+        db_gen: 1,
+        db_changes: 0,
+        rev_a: 1,
+        rev_b: 1,
+        rev_c: 1,
+        rev_d: 1,
+        rev_e: 1,
+    };
+    let make_key = |i: usize| crate::sync_hub::EtagRouteKey {
+        path: format!("/api/bots/b/route-{i}"),
+        query: String::new(),
+        scope_hash: 0,
+    };
+    for i in 0..crate::sync_hub::MAX_ETAG_CACHE_ENTRIES {
+        hub.store_etag(make_key(i), stamp, format!("\"etag-{i}\""));
+    }
+    // Touch entry 0 so entry 1 becomes the oldest LRU entry.
+    assert_eq!(
+        hub.lookup_etag(&make_key(0), &stamp, None).as_deref(),
+        Some("\"etag-0\"")
+    );
+    // Insert entry 256 -> only entry 1 is evicted; entry 0 and entries 2..=256 remain cached!
+    hub.store_etag(make_key(256), stamp, "\"etag-256\"".into());
+    assert_eq!(
+        hub.lookup_etag(&make_key(0), &stamp, None).as_deref(),
+        Some("\"etag-0\"")
+    );
+    assert!(hub.lookup_etag(&make_key(1), &stamp, None).is_none());
+    assert_eq!(
+        hub.lookup_etag(&make_key(255), &stamp, None).as_deref(),
+        Some("\"etag-255\"")
+    );
+    assert_eq!(
+        hub.lookup_etag(&make_key(256), &stamp, None).as_deref(),
+        Some("\"etag-256\"")
+    );
 }

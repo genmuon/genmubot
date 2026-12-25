@@ -714,7 +714,7 @@ CREATE TABLE IF NOT EXISTS bot_approval_modes(bot_id TEXT PRIMARY KEY REFERENCES
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, task) in pending {
-        tx.execute("UPDATE connector_actions SET status='unknown',result=?2 WHERE id=?1", params![id,json!({"error":"Server restarted during execution; check the service before retrying"}).to_string()])?;
+        tx.execute("UPDATE connector_actions SET status='unknown',result=?2 WHERE id=?1", params![id,json!({"error":"执行期间服务重启，结果未能确认。请先到对应服务查看是否已生效，再决定是否重试。"}).to_string()])?;
         action_event(
             &tx,
             &task,
@@ -1678,6 +1678,7 @@ pub(super) fn cancel_action_settling(
             "connector_action_finished",
             json!({"action_id":id,"status":"cancelled"}),
         )?;
+        permission::wake(id);
         return rooms::coordination::settle_rejection(c, task);
     }
     Ok(None)
@@ -1963,7 +1964,9 @@ fn close_question(c: &Connection, id: &str, task: &str, status: &str) -> rusqlit
         task,
         "connector_action_finished",
         json!({"action_id":id,"status":status}),
-    )
+    )?;
+    permission::wake(id);
+    Ok(())
 }
 /// Expires cards nobody answered in time, and returns them.
 pub fn sweep(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {

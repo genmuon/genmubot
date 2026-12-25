@@ -4,7 +4,8 @@
 use super::*;
 use crate::attachments::workspace_files;
 use rusqlite::OptionalExtension;
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 
 /// A skill's text is a page of instructions; no bigger than the space opens and saves for it.
@@ -281,8 +282,7 @@ fn format_shared_prompt(
     out
 }
 
-pub(crate) fn scan_local_skills_index(root: &std::path::Path) -> String {
-    let scanned = read_workspace_skills(root, MAX_SHARED_SKILLS, MAX_BYTES as u64);
+fn format_local_skills_index(scanned: &[ScannedSkill]) -> String {
     if scanned.is_empty() {
         return String::new();
     }
@@ -303,6 +303,42 @@ pub(crate) fn scan_local_skills_index(root: &std::path::Path) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+
+fn collect_skill_hashes(scanned: &[ScannedSkill]) -> BTreeMap<String, String> {
+    let mut hashes = BTreeMap::new();
+    for skill in scanned {
+        if crate::bot_package::allowed(&format!("skills/{}", skill.file)) {
+            hashes.insert(skill.stem.clone(), skill.sha256.clone());
+        }
+    }
+    hashes
+}
+
+#[cfg(test)]
+pub(crate) fn scan_local_skills_index(root: &std::path::Path) -> String {
+    let scanned = read_workspace_skills(root, MAX_SHARED_SKILLS, MAX_BYTES as u64);
+    format_local_skills_index(&scanned)
+}
+
+pub(crate) fn scan_local_skills_and_hashes(
+    root: &std::path::Path,
+    strict: bool,
+) -> Option<(String, BTreeMap<String, String>)> {
+    let resolved = resolve_workspace_root(root, strict).ok()?;
+    let scanned = read_workspace_skills_resolved(&resolved, MAX_SHARED_SKILLS, MAX_BYTES as u64);
+    let index = format_local_skills_index(&scanned);
+    let hashes = collect_skill_hashes(&scanned);
+    Some((index, hashes))
+}
+
+pub(crate) fn scan_workspace_skill_hashes(
+    root: &std::path::Path,
+    strict: bool,
+) -> BTreeMap<String, String> {
+    scan_local_skills_and_hashes(root, strict)
+        .map(|(_, hashes)| hashes)
+        .unwrap_or_default()
 }
 
 pub(crate) fn filter_local_skills_index(raw_index: &str, excluded: &HashSet<String>) -> String {
@@ -756,7 +792,7 @@ fn summary(text: &str, stem: &str) -> (String, String) {
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SkillMetadata {
     pub fm_name: Option<String>,
     pub fm_title: Option<String>,
@@ -765,11 +801,13 @@ pub struct SkillMetadata {
     pub first_prose: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct ScannedSkill {
     pub stem: String,
     pub file: String,
     pub meta: SkillMetadata,
     pub estimated_tokens: u64,
+    pub sha256: String,
 }
 
 fn skill_meta_display(
@@ -854,6 +892,53 @@ pub(crate) fn bot_skills_list(
     items
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SkillFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone)]
+struct CachedWorkspaceSkill {
+    stamp: SkillFileStamp,
+    meta: SkillMetadata,
+    estimated_tokens: u64,
+    sha256: String,
+}
+
+const SKILL_CACHE_CAP: usize = 2048;
+
+fn workspace_skill_cache(
+) -> &'static std::sync::Mutex<HashMap<std::path::PathBuf, CachedWorkspaceSkill>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<std::path::PathBuf, CachedWorkspaceSkill>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn is_settled_mtime(modified: Option<std::time::SystemTime>) -> bool {
+    modified
+        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age >= std::time::Duration::from_millis(50))
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> SkillFileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    SkillFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    }
+}
+
 /// Lists markdown skills under `<root>/skills/*.md` without following symlinks.
 pub fn read_workspace_skills(
     root: &std::path::Path,
@@ -863,7 +948,15 @@ pub fn read_workspace_skills(
     let Ok(resolved_root) = resolve_workspace_root(root, false) else {
         return Vec::new();
     };
-    let Ok(root_fd) = workspace_files::open_workspace_root(&resolved_root) else {
+    read_workspace_skills_resolved(&resolved_root, max_count, max_bytes)
+}
+
+fn read_workspace_skills_resolved(
+    resolved_root: &std::path::Path,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<ScannedSkill> {
+    let Ok(root_fd) = workspace_files::open_workspace_root(resolved_root) else {
         return Vec::new();
     };
     let Ok(skills_dir) =
@@ -876,6 +969,7 @@ pub fn read_workspace_skills(
     };
     names.sort();
 
+    let skills_path = resolved_root.join("skills");
     let mut out = Vec::new();
     for os_name in names {
         let Some(filename) = os_name.to_str() else {
@@ -895,6 +989,32 @@ pub fn read_workspace_skills(
         let Ok(file) = workspace_files::open_workspace_child(&skills_dir, &os_name, false) else {
             continue;
         };
+        let stamp = file
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= max_bytes)
+            .map(|m| file_stamp(&m));
+        let cache_key = skills_path.join(filename);
+        if let Some(ref s) = stamp {
+            if is_settled_mtime(s.modified) {
+                if let Some(hit) = workspace_skill_cache()
+                    .lock()
+                    .unwrap()
+                    .get(&cache_key)
+                    .filter(|entry| &entry.stamp == s)
+                    .cloned()
+                {
+                    out.push(ScannedSkill {
+                        stem: stem.to_owned(),
+                        file: filename.to_owned(),
+                        estimated_tokens: hit.estimated_tokens,
+                        meta: hit.meta,
+                        sha256: hit.sha256,
+                    });
+                    continue;
+                }
+            }
+        }
         let Ok(bytes) = workspace_files::bounded_bytes(file, max_bytes, "skill file too large")
         else {
             continue;
@@ -902,11 +1022,30 @@ pub fn read_workspace_skills(
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
+        let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let estimated_tokens = crate::dev_context::estimate_text_tokens(&text);
+        let meta = parse_markdown_metadata(&text);
+        if let Some(s) = stamp.filter(|s| is_settled_mtime(s.modified)) {
+            let mut cache = workspace_skill_cache().lock().unwrap();
+            if cache.len() >= SKILL_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedWorkspaceSkill {
+                    stamp: s,
+                    meta: meta.clone(),
+                    estimated_tokens,
+                    sha256: sha256.clone(),
+                },
+            );
+        }
         out.push(ScannedSkill {
             stem: stem.to_owned(),
             file: filename.to_owned(),
-            estimated_tokens: crate::dev_context::estimate_text_tokens(&text),
-            meta: parse_markdown_metadata(&text),
+            estimated_tokens,
+            meta,
+            sha256,
         });
     }
     out.sort_by_key(|a| a.stem.to_lowercase());
@@ -2028,6 +2167,40 @@ mod tests {
             filtered.contains("- **deploy-app** (`skills/deploy-app.md`): Build release binary")
         );
         assert!(!filtered.contains("obsolete"));
+    }
+
+    #[test]
+    fn scan_local_skills_and_hashes_unifies_index_and_detects_same_length_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills");
+        std::fs::create_dir(&skills_dir).unwrap();
+        let path = skills_dir.join("weekly.md");
+        std::fs::write(&path, "# Weekly\nCollect v1 team highlights.").unwrap();
+
+        let (idx_v1, hashes_v1) = scan_local_skills_and_hashes(dir.path(), false).unwrap();
+        assert!(
+            idx_v1.contains("- **weekly** (`skills/weekly.md`): Collect v1 team highlights."),
+            "{idx_v1}"
+        );
+        let expected_v1 = format!(
+            "{:x}",
+            Sha256::digest(b"# Weekly\nCollect v1 team highlights.")
+        );
+        assert_eq!(hashes_v1.get("weekly"), Some(&expected_v1));
+
+        // Same byte length in-place overwrite must produce the updated SHA-256 and summary.
+        std::fs::write(&path, "# Weekly\nCollect v2 team highlights.").unwrap();
+        let (idx_v2, hashes_v2) = scan_local_skills_and_hashes(dir.path(), false).unwrap();
+        assert!(
+            idx_v2.contains("- **weekly** (`skills/weekly.md`): Collect v2 team highlights."),
+            "{idx_v2}"
+        );
+        let expected_v2 = format!(
+            "{:x}",
+            Sha256::digest(b"# Weekly\nCollect v2 team highlights.")
+        );
+        assert_eq!(hashes_v2.get("weekly"), Some(&expected_v2));
+        assert_ne!(hashes_v1, hashes_v2);
     }
 
     mod skill_name_properties {
