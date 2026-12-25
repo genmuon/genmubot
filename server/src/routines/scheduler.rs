@@ -2,6 +2,15 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// What follows a failure's sentence. How a CLI's process ended is no reason to show; the routine
+/// still keeps it in `last_error`.
+fn because(error: &str) -> String {
+    if error.starts_with("CLI exited unsuccessfully") || error.starts_with("CLI did not emit") {
+        return String::new();
+    }
+    format!("原因：{error}")
+}
+
 /// Called in the same transaction as a task's terminal state and event.
 pub fn finish(c: &Connection, task: &str, status: &str, data: &mut Value) -> rusqlite::Result<()> {
     if !matches!(status, "completed" | "failed") {
@@ -29,10 +38,11 @@ pub fn finish(c: &Connection, task: &str, status: &str, data: &mut Value) -> rus
     )?;
     data["routine_alert"] = json!(count == 1 || count == 3);
     if count == 1 {
-        data["message"] = json!(format!("定时任务「{name}」执行失败。原因：{error}"));
+        data["message"] = json!(format!("定时任务「{name}」执行失败。{}", because(&error)));
     } else if count == 3 {
         data["message"] = json!(format!(
-            "定时任务「{name}」已连续失败 3 次，已自动暂停。请在 Bot 设置的定时任务中手动恢复。原因：{error}"
+            "定时任务「{name}」已连续失败 3 次，已自动暂停。请在 Bot 设置的定时任务中手动恢复。{}",
+            because(&error)
         ));
     }
     Ok(())
@@ -412,4 +422,24 @@ pub fn spawn_scheduler(a: App) {
             approvals::resume_connected(&a);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::because;
+
+    #[test]
+    fn a_failed_routine_gives_a_reason_only_when_there_is_one_to_read() {
+        for internal in [
+            "CLI exited unsuccessfully (exit status: 1); inspect persisted events",
+            "CLI did not emit a successful terminal result; inspect persisted events",
+        ] {
+            assert_eq!(because(internal), "");
+        }
+        // The chat and the assistant find a spent plan inside the wrapped line.
+        assert_eq!(
+            because(crate::runner::LIMITED),
+            format!("原因：{}", crate::runner::LIMITED)
+        );
+    }
 }

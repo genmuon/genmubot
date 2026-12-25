@@ -1,5 +1,5 @@
 //! One server-owned background per Bot. Reads are scoped to the current selected workspace.
-use super::{BotAction, El, Kit, State, Tx, copy, el, locked, queue, row, tr};
+use super::{BotAction, El, Kit, State, Tx, el, locked, queue, row, tr};
 use crate::bot_operations::{BACKGROUND_LIMIT, background_format};
 use genmubot_client_core::Api;
 use rune::{Pixels, SurfaceFit};
@@ -213,7 +213,7 @@ fn with_notes(
         if pad { note.px(10.0).pb(6.0) } else { note }
     });
     let error_note = shown.and_then(|res| res.as_ref().err()).map(|error| {
-        let err = copy(error, k);
+        let err = super::super::field::field_error(k, error);
         if pad { err.px(10.0) } else { err }
     });
     if hidden_note.is_some() || error_note.is_some() {

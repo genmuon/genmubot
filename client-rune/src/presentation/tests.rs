@@ -1248,7 +1248,7 @@ fn foreign_failure_text_moves_to_detail_and_server_lines_stay_reasons() {
     }
     // The server's own lines stay the reason, which is what their recovery buttons read.
     for said in [
-        "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+        "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
         "执行节点不在线。",
         "上游服务暂时不可用，请稍后重试。",
         "公司权限已更新或过期，请重新运行",
@@ -2651,10 +2651,7 @@ fn the_queue_place_is_the_newest_queued_event_until_the_run_starts() {
 
 #[test]
 fn cli_authentication_errors_point_to_the_device_without_printing_the_response() {
-    let expired = t(
-        "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-        &[],
-    );
+    let expired = t("这个模型还没有登录，或登录已经失效", &[]);
     for reason in [
         // Codex's last word after its reconnects, as the owner saw it.
         json!({"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses"}),
@@ -2714,7 +2711,9 @@ fn cli_access_denial_takes_precedence_over_a_generic_authentication_error() {
                 ),
             ];
             let records = entries.iter().collect::<Vec<_>>();
-            let reasons = web_rules::ending(&records).unwrap().reasons;
+            let web_rules::Ending {
+                reasons, detail, ..
+            } = web_rules::ending(&records).unwrap();
             assert!(
                 reasons.contains(&t(
                     "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型",
@@ -2722,11 +2721,9 @@ fn cli_access_denial_takes_precedence_over_a_generic_authentication_error() {
                 )),
                 "{reasons:?}"
             );
-            assert!(reasons.contains(&"HTTP 403".to_owned()), "{reasons:?}");
-            assert!(!reasons.contains(&t(
-                "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-                &[]
-            )));
+            assert!(!reasons.contains(&"HTTP 403".to_owned()), "{reasons:?}");
+            assert!(detail.contains(&"HTTP 403".to_owned()), "{detail:?}");
+            assert!(!reasons.contains(&t("这个模型还没有登录，或登录已经失效", &[])));
             assert!(!reasons.join(" ").contains("fixture-private-body"));
         }
     }
@@ -2760,18 +2757,17 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
         ),
     ];
     let records = records.iter().collect::<Vec<_>>();
-    let reasons = web_rules::ending(&records).unwrap().reasons;
+    let web_rules::Ending {
+        reasons, detail, ..
+    } = web_rules::ending(&records).unwrap();
     let said = reasons.join("\n");
     assert!(
-        !said.contains(&t(
-            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-            &[]
-        )),
+        !said.contains(&t("这个模型还没有登录，或登录已经失效", &[])),
         "{reasons:?}"
     );
     assert!(
         said.contains(&t(
-            "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+            "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
             &[]
         )),
         "{reasons:?}"
@@ -2780,11 +2776,18 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
         !said.contains("fixture private provider note"),
         "{reasons:?}"
     );
-    assert!(said.contains("HTTP 401"), "{reasons:?}");
-    // The server ends such a run on the same line (`runner::KEY_REFUSED`): said once, and said
-    // too when the CLI's own wording is not one this side knows.
-    let line = "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
-    for refusal in [refusal, "the relay turned this key away"] {
+    assert!(!said.contains("HTTP 401"), "{reasons:?}");
+    assert_eq!(detail, ["HTTP 401"]);
+    // The server ends such a run on the same line (`runner::KEY_REFUSED`), and older ones on
+    // the line it had before: said once, and said too when the CLI's own wording is not one
+    // this side knows.
+    let line = "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型";
+    let before = "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
+    for (refusal, ended) in [
+        (refusal, line),
+        (refusal, before),
+        ("the relay turned this key away", line),
+    ] {
         let records = [
             event(
                 1,
@@ -2797,7 +2800,7 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
                 "t",
                 json!({"type":"result","is_error":true,"result":refusal}),
             ),
-            event(3, "t", "failed", json!({"message":line})),
+            event(3, "t", "failed", json!({"message":ended})),
         ];
         let records = records.iter().collect::<Vec<_>>();
         let reasons = web_rules::ending(&records).unwrap().reasons;
@@ -2827,16 +2830,13 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
     let records = records.iter().collect::<Vec<_>>();
     let reasons = web_rules::ending(&records).unwrap().reasons;
     assert!(
-        reasons.contains(&t(
-            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-            &[]
-        )),
+        reasons.contains(&t("这个模型还没有登录，或登录已经失效", &[])),
         "{reasons:?}"
     );
 }
 
 #[test]
-fn vendor_http_status_is_visible_without_the_raw_response() {
+fn vendor_http_status_is_a_detail_without_the_raw_response() {
     for status in [403, 404, 405, 429, 502] {
         let rows = dialogue(&[
             event(
@@ -2852,10 +2852,10 @@ fn vendor_http_status_is_visible_without_the_raw_response() {
             ),
             event(3, "t", "failed", json!({})),
         ]);
-        let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
-            .as_str()
-            .unwrap();
-        assert!(note.contains(&format!("HTTP {status}")), "{note}");
+        let row = rows.iter().find(|row| row["failed"] == true).unwrap();
+        let note = row["text"].as_str().unwrap();
+        assert!(!note.contains("HTTP"), "{note}");
+        assert_eq!(row["detail"], format!("HTTP {status}"));
         assert!(!note.contains("fixture private body"), "{note}");
         assert!(!note.contains("example.invalid"), "{note}");
         if status != 403 {
@@ -2876,10 +2876,10 @@ fn vendor_http_status_is_visible_without_the_raw_response() {
         ),
         event(3, "t", "failed", json!({})),
     ];
-    let reasons = web_rules::ending(&records.iter().collect::<Vec<_>>())
+    let detail = web_rules::ending(&records.iter().collect::<Vec<_>>())
         .unwrap()
-        .reasons;
-    assert!(!reasons.iter().any(|text| text.contains("HTTP 401")));
+        .detail;
+    assert!(!detail.iter().any(|text| text.contains("HTTP 401")));
 
     let stderr = event(
         3,
@@ -2887,11 +2887,9 @@ fn vendor_http_status_is_visible_without_the_raw_response() {
         "stderr",
         json!({"text":"API Error: 401 fixture private provider body"}),
     );
-    let reasons = web_rules::ending(&[&records[0], &records[1], &stderr, &records[2]])
-        .unwrap()
-        .reasons
-        .join("\n");
-    assert!(reasons.contains("HTTP 401"), "{reasons}");
+    let ending = web_rules::ending(&[&records[0], &records[1], &stderr, &records[2]]).unwrap();
+    assert_eq!(ending.detail, ["HTTP 401"]);
+    let reasons = ending.reasons.join("\n");
     assert!(
         !reasons.contains("fixture private provider body"),
         "{reasons}"
@@ -2901,7 +2899,7 @@ fn vendor_http_status_is_visible_without_the_raw_response() {
 #[test]
 fn upstream_server_errors_and_5xx_explain_service_outage_without_raw_codes() {
     // Vendor 502 after Claude api_retry("server_error"): deduplicated into one clear Chinese
-    // explanation plus HTTP 502, without raw `server_error`.
+    // explanation, without raw `server_error`; HTTP 502 is the turn's detail.
     let rows = dialogue(&[
         event(
             1,
@@ -2926,14 +2924,13 @@ fn upstream_server_errors_and_5xx_explain_service_outage_without_raw_codes() {
             json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"}),
         ),
     ]);
-    let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
-        .as_str()
-        .unwrap();
+    let row = rows.iter().find(|row| row["failed"] == true).unwrap();
+    let note = row["text"].as_str().unwrap();
     assert!(
         note.contains(&t("模型供应商服务暂时异常，请稍后重试或切换其他模型", &[])),
         "{note}"
     );
-    assert!(note.contains("HTTP 502"), "{note}");
+    assert_eq!(row["detail"], "HTTP 502");
     assert!(!note.contains("server_error"), "{note}");
 
     // Direct CLI login (non-vendor) 529 overloaded / server_error explains upstream outage.
@@ -3201,11 +3198,10 @@ fn every_failure_needle_maps_to_a_localized_cause() {
                         if yields.is_none() {
                             assert!(!reasons.contains(&limit), "{case}: {reasons:?}");
                         }
-                        let http = status.map(|code| format!("HTTP {code}"));
                         assert!(
-                            reasons.iter().all(|reason| reason.is_empty()
-                                || known.contains(&reason)
-                                || http.as_ref() == Some(reason)),
+                            reasons
+                                .iter()
+                                .all(|reason| reason.is_empty() || known.contains(&reason)),
                             "{case}: {reasons:?}"
                         );
                         checked += 1;
@@ -3654,7 +3650,7 @@ mod http_error_properties {
             (
                 Some("google"),
                 "API Error: 400 invalid_api_key",
-                "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+                "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
             ),
             (
                 Some("google"),
@@ -3708,10 +3704,7 @@ mod http_error_properties {
     fn non_vendor_unclassified_4xx_preserves_localized_text_while_505_and_401_suppress_secrets() {
         let rate_limit_msg = t("模型的额度用完了或请求太频繁，过一会儿再试", &[]);
         let outage_msg = t("模型服务暂时异常，请稍后重试", &[]);
-        let login_msg = t(
-            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-            &[],
-        );
+        let login_msg = t("这个模型还没有登录，或登录已经失效", &[]);
 
         for via_stderr in [false, true] {
             let run_non_vendor = |raw: &str| {
@@ -3754,16 +3747,16 @@ mod http_error_properties {
                 );
             }
 
-            // HTTP 402 maps to SPEND_LIMIT and HTTP 413 maps to CONTEXT_FULL while suppressing raw bodies.
+            // HTTP 402 maps to SPEND_LIMIT and HTTP 413 to REQUEST_TOO_LARGE, without raw bodies.
             let spend_msg = t("当前 API 项目的额度或消费已达上限，请检查用量和账单", &[]);
-            let full_msg = t(CONTEXT_FULL, &[]);
+            let large_msg = t(REQUEST_TOO_LARGE, &[]);
             let note_402 =
                 run_non_vendor("HTTP 402: usage limit privbody_402 https://secret.example/402");
             assert!(note_402.contains(&spend_msg), "{note_402}");
             assert!(!note_402.contains("privbody_402"), "{note_402}");
             let note_413 =
                 run_non_vendor("HTTP 413: server_error privbody_413 https://secret.example/413");
-            assert!(note_413.contains(&full_msg), "{note_413}");
+            assert!(note_413.contains(&large_msg), "{note_413}");
             assert!(!note_413.contains("privbody_413"), "{note_413}");
 
             // Classified statuses (505, 401) still suppress raw provider bodies and trap phrases.
@@ -3869,10 +3862,8 @@ mod http_error_properties {
                     note.contains(&expected_cause),
                     "missing vendor outage explanation for HTTP {status}: {note}"
                 );
-                prop_assert!(
-                    note.contains(&format!("HTTP {status}")),
-                    "missing HTTP {status} for vendor run: {note}"
-                );
+                let http = format!("HTTP {status}");
+                prop_assert_eq!(detail, Some(http.as_str()));
             } else {
                 let expected_cause = t("模型服务暂时异常，请稍后重试", &[]);
                 prop_assert!(
@@ -3919,27 +3910,23 @@ mod http_error_properties {
 
             prop_assert!(!note.contains(&private_body), "leaked body: {note}");
             prop_assert!(!note.contains("secret.example"), "leaked url: {note}");
-            prop_assert!(detail.is_none(), "a classified status keeps no detail: {detail:?}");
-            if vendor {
-                prop_assert!(
-                    note.contains(&format!("HTTP {status}")),
-                    "missing HTTP {status} for vendor run: {note}"
-                );
-            }
+            // Only the status, and only where `failure_reason` keeps one.
+            let kept = (vendor || status != 429).then(|| format!("HTTP {status}"));
+            prop_assert_eq!(detail, kept.as_deref());
             match status {
                 401 | 403 => {
                     if vendor {
                         prop_assert!(
-                            note.contains(&t("模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型", &[])),
+                            note.contains(&t("模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型", &[])),
                             "expected vendor rejection for HTTP {status}: {note}"
                         );
                         prop_assert!(
-                            !note.contains(&t("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态", &[])),
+                            !note.contains(&t("这个模型还没有登录，或登录已经失效", &[])),
                             "vendor 401/403 must not say CLI login expired: {note}"
                         );
                     } else {
                         prop_assert!(
-                            note.contains(&t("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态", &[])) == (status == 401),
+                            note.contains(&t("这个模型还没有登录，或登录已经失效", &[])) == (status == 401),
                             "only CLI 401 should suggest checking the sign-in: {note}"
                         );
                         prop_assert!(
@@ -3947,7 +3934,7 @@ mod http_error_properties {
                             "CLI 403 must distinguish denied access: {note}"
                         );
                         prop_assert!(
-                            !note.contains(&t("模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型", &[])),
+                            !note.contains(&t("模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型", &[])),
                             "CLI 401/403 must not blame vendor: {note}"
                         );
                     }
@@ -4202,7 +4189,7 @@ fn replies_under_one_prompt_keep_the_order_they_began_in() {
 #[test]
 fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream_timeout() {
     let spend = t(web_rules::SPEND_LIMIT, &[]);
-    let full = t(web_rules::CONTEXT_FULL, &[]);
+    let large = t(web_rules::REQUEST_TOO_LARGE, &[]);
     let output_limit = t(web_rules::OUTPUT_LIMIT, &[]);
     let not_found = t(web_rules::VENDOR_NOT_FOUND, &[]);
     let bad_params = t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]);
@@ -4231,7 +4218,9 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
             event(3, "t", "failed", json!({})),
         ];
         let refs: Vec<&Value> = records.iter().collect();
-        web_rules::ending(&refs).expect("ending").reasons
+        let ending = web_rules::ending(&refs).expect("ending");
+        assert!(!ending.reasons.iter().any(|reason| reason.contains("HTTP")));
+        ending.reasons
     };
 
     for vendor in [false, true] {
@@ -4248,7 +4237,7 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
         }
 
         let r413 = run_case(vendor, "API Error: 413 Request Entity Too Large");
-        assert!(r413.contains(&full), "vendor={vendor} 413 -> {r413:?}");
+        assert!(r413.contains(&large), "vendor={vendor} 413 -> {r413:?}");
 
         let rout = run_case(
             vendor,
@@ -4288,6 +4277,20 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
             "vendor={vendor} {html_raw} -> {reasons:?}"
         );
 
+        for (raw, cause) in [
+            (
+                "API Error: upstream returned an empty response",
+                "模型没有返回内容，请重试",
+            ),
+            (
+                "Could not create the bot's tool connection: Cannot launch claude; install it",
+                "这个模型的程序还没装好",
+            ),
+        ] {
+            let reasons = run_case(vendor, raw);
+            assert!(reasons.contains(&t(cause, &[])), "{raw} -> {reasons:?}");
+        }
+
         // A hiccup at the vendor is neither the owner's prompt nor a wrong address.
         for hiccup in [
             "API Error: upstream returned an empty or non-SSE stream",
@@ -4306,7 +4309,6 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
 
     let r404 = run_case(true, "API Error: 404 model_not_found priv_secret");
     assert!(r404.contains(&not_found), "{r404:?}");
-    assert!(r404.contains(&"HTTP 404".to_owned()), "{r404:?}");
     assert!(
         !r404
             .iter()
@@ -4315,6 +4317,5 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
 
     let r422 = run_case(true, "API Error: 422 unprocessable entity priv_secret");
     assert!(r422.contains(&bad_params), "{r422:?}");
-    assert!(r422.contains(&"HTTP 422".to_owned()), "{r422:?}");
     assert!(!r422.iter().any(|s| s.contains("priv_secret")));
 }

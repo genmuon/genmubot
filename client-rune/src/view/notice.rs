@@ -41,6 +41,8 @@ fn mentions(message: &str, causes: &[&str]) -> bool {
 
 /// Claude Code refused a step by its own rules: nothing on the Bot's access page can change that.
 const CLAUDE_DENIED: &str = "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。";
+/// The step's card was not answered with a yes: no setting changes that either.
+const NOT_ALLOWED: &str = "这一步没有获准，所以没有做。";
 const TEAM_GITHUB: &[&str] = &[
     "请重新连接团队 GitHub，单独授权团队仓库",
     "GitHub 安装已不可用，请重新连接团队 GitHub。",
@@ -63,10 +65,11 @@ pub(super) fn connector_auth_error(message: &str) -> bool {
 const MODEL_ACCESS_DENIED: &str = "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型";
 
 fn provider_action(message: &str) -> Option<String> {
-    if message.starts_with("Cannot launch ")
+    if message.contains("Cannot launch ")
         || mentions(
             message,
             &[
+                "这个模型的程序还没装好",
                 "这个模型的程序还没装好，到设置的模型页安装",
                 "这个 CLI 还没有安装",
                 "请先安装这个 CLI",
@@ -77,6 +80,7 @@ fn provider_action(message: &str) -> Option<String> {
     } else if mentions(
         message,
         &[
+            "这个模型还没有登录，或登录已经失效",
             "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
             "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
             "无法确认这台 Mac 的 Codex 订阅登录。",
@@ -86,6 +90,7 @@ fn provider_action(message: &str) -> Option<String> {
     } else if mentions(
         message,
         &[
+            "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
             "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
             "该节点尚未配置这个供应商的 API Key",
             "还没给 {0} 填 API Key，到设置的模型供应商页填上再发消息",
@@ -199,11 +204,12 @@ pub(super) fn recovery_button(
     let setup = provider_action(message);
     let permission = (turn.is_some_and(|m| m["execution_permission"] == true)
         && setup.is_none()
-        && !mentions(message, &[CLAUDE_DENIED]))
+        && !mentions(message, &[CLAUDE_DENIED, NOT_ALLOWED]))
         || mentions(
             message,
             &[
                 "文件权限超出当前团队 Bot 的可用范围，请查看权限上限",
+                "Grok Build 只能用「完全」文件权限运行，所以这次没有启动。",
                 "主人没让这个 Bot 用这个邮箱。要用的话，请主人到这个 Bot 的设置、权限和连接里打开",
                 "这个 bot 是只读权限，只能看应用窗口，不能操作。告诉用户需要做什么，由用户调高权限。",
                 "这个 bot 是只读权限，不能往工作目录存文件。",
@@ -273,8 +279,13 @@ pub(super) fn recovery_button(
     // Compacting in place lets Retry start a fresh session. It runs the model again, so only
     // the latest failed turn offers it, and only until a compaction after it has finished: the
     // server then has nothing left to compact.
-    if mentions(message, &[crate::presentation::CONTEXT_FULL])
-        && s.selected.as_deref() == Some(id)
+    if mentions(
+        message,
+        &[
+            crate::presentation::CONTEXT_FULL,
+            crate::presentation::REQUEST_TOO_LARGE,
+        ],
+    ) && s.selected.as_deref() == Some(id)
         && turn.is_some_and(|m| m["retryable"] == true)
         && s.can_compact_thread(id)
         && !s
@@ -573,8 +584,10 @@ mod tests {
     #[test]
     fn failed_turns_offer_compact_model_usage_and_access_actions() {
         use crate::presentation::{
-            CONTEXT_FULL as FULL, LIMIT_UNKNOWN as LIMIT, SPEND_LIMIT as SPEND,
+            CONTEXT_FULL as FULL, LIMIT_UNKNOWN as LIMIT, REQUEST_TOO_LARGE as LARGE,
+            SPEND_LIMIT as SPEND,
         };
+        const GROK: &str = "Grok Build 只能用「完全」文件权限运行，所以这次没有启动。";
         const CAP: &str = "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限";
         const TEAM_CAP: &str =
             "今天的用量到上限了，明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限";
@@ -607,6 +620,7 @@ mod tests {
         };
         for (bot, cause, shown) in [
             (&personal, FULL, &[compact][..]),
+            (&personal, LARGE, &[compact]),
             (&team, FULL, &[compact]),
             (&cat, FULL, &[]),
             (&room, FULL, &[]),
@@ -614,6 +628,7 @@ mod tests {
             (&personal, SPEND, &[model, usage]),
             (&team, LIMIT, &[usage]),
             (&personal, CAP, &[access]),
+            (&personal, GROK, &[access]),
             (&team, TEAM_CAP, &[]),
         ] {
             let rt = render(bot, cause);
@@ -875,7 +890,12 @@ mod tests {
     #[test]
     fn a_long_refusal_wraps_inside_its_card_and_claudes_own_rules_offer_no_access_page() {
         const TIER: &str = "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。";
-        for (message, access) in [(TIER, true), (super::CLAUDE_DENIED, false)] {
+        for (message, access) in [
+            (TIER, true),
+            ("当前文件权限不允许这一步，所以没有做。", true),
+            (super::CLAUDE_DENIED, false),
+            (super::NOT_ALLOWED, false),
+        ] {
             for width in [320.0, 640.0, 1000.0] {
                 let state = State {
                     ready: true,
@@ -912,6 +932,12 @@ mod tests {
     fn recovery_keeps_transient_errors_and_member_permissions_separate_from_setup() {
         for (cause, label) in [
             ("Cannot launch codex; install the official CLI", "安装 CLI"),
+            ("这个模型的程序还没装好", "安装 CLI"),
+            (
+                "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
+                "检查 API Key",
+            ),
+            ("这个模型还没有登录，或登录已经失效", "检查 CLI 登录"),
             (
                 "还没给 DeepSeek 填 API Key，到设置的模型供应商页填上再发消息",
                 "检查 API Key",

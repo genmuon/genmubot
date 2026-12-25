@@ -152,19 +152,27 @@ impl Api {
         self.native_csrf = token;
     }
 
-    fn disconnected() -> String {
-        t("连不上 Genmubot，请检查网络。", &[])
+    /// Only a phone crosses a network to reach its backend; a desktop's runs beside it.
+    fn disconnected(&self) -> String {
+        if self.server.transport().is_some() {
+            t("连不上 Genmubot，请检查网络。", &[])
+        } else {
+            t("Genmubot 后台没有回应。", &[])
+        }
     }
 
-    fn interrupted(mutation: bool) -> String {
-        if mutation {
-            t(
-                "请求超时，操作结果尚不确定。请先检查最新状态；如需重试，请保持原内容后手动重试。",
-                &[],
-            )
-        } else {
-            Self::disconnected()
-        }
+    /// A mutation whose answer never came or cannot be read: it may have gone through.
+    fn unconfirmed() -> String {
+        t(
+            "没收到结果，可能已经生效。先看看有没有变化，再决定要不要重试。",
+            &[],
+        )
+    }
+
+    /// A failure without words of the server's own. Its status means nothing to most people.
+    fn unexplained(status: u16) -> String {
+        eprintln!("Genmubot API: no readable answer, HTTP {status}");
+        t("没有成功，请稍后再试。", &[])
     }
 
     /// One request through this session's transport: the owned loopback server, or a phone's
@@ -239,7 +247,7 @@ impl Api {
     /// The server's refusal comes back as its reason.
     pub fn stream(&self, path: &str, body: Value) -> Result<StreamResponse, String> {
         if !self.is_current() || self.csrf.is_empty() {
-            return Err(Self::disconnected());
+            return Err(self.disconnected());
         }
         if let Some(transport) = self.server.transport() {
             let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -253,7 +261,7 @@ impl Api {
                     ("application/json", bytes),
                     Duration::from_secs(30),
                 )
-                .map_err(|_| Self::disconnected())?;
+                .map_err(|_| self.disconnected())?;
             return match reply {
                 RawStream::Stream { reader, transport } => Ok(StreamResponse { reader, transport }),
                 RawStream::Error { status, body } => {
@@ -264,11 +272,11 @@ impl Api {
                     Err(said["error"]
                         .as_str()
                         .map(i18n::t_server)
-                        .unwrap_or_else(Self::disconnected))
+                        .unwrap_or_else(|| self.disconnected()))
                 }
             };
         }
-        let http = self.http.as_ref().ok_or_else(Self::disconnected)?;
+        let http = self.http.as_ref().ok_or_else(|| self.disconnected())?;
         let response = http
             .post(self.url(path))
             .header("X-Genmubot-Launch", &self.server.launch)
@@ -279,13 +287,13 @@ impl Api {
             // Watched for as long as the page is open; the page asks again after a day.
             .timeout(Duration::from_secs(24 * 3600))
             .send()
-            .map_err(|_| Self::disconnected())?;
+            .map_err(|_| self.disconnected())?;
         if !response.status().is_success() {
             let said: Value = response.json().unwrap_or(Value::Null);
             return Err(said["error"]
                 .as_str()
                 .map(i18n::t_server)
-                .unwrap_or_else(Self::disconnected));
+                .unwrap_or_else(|| self.disconnected()));
         }
         let transport = response
             .headers()
@@ -305,22 +313,20 @@ impl Api {
         let response = self
             .exchange("GET", path, &[("X-CSRF-Token", &self.csrf)], None, 60, None)
             .map_err(|e| match e {
-                Failure::Timeout => t("读取超时，将自动重新连接。", &[]),
-                _ => Self::disconnected(),
+                Failure::Timeout => t("读取超时。", &[]),
+                _ => self.disconnected(),
             })?;
         if !self.is_current() {
-            return Err(Self::disconnected());
+            return Err(self.disconnected());
         }
         if !(200..300).contains(&response.status) {
             let said = serde_json::from_slice::<Value>(&response.body)
                 .ok()
-                .and_then(|body| body["error"].as_str().map(str::to_owned))
+                .and_then(|body| body["error"].as_str().map(i18n::t_server))
                 .filter(|text| !text.trim().is_empty());
-            return Err(
-                said.unwrap_or_else(|| t("请求失败 ({0})", &[&response.status.to_string()]))
-            );
+            return Err(said.unwrap_or_else(|| Self::unexplained(response.status)));
         }
-        let invalid = || t("服务未返回有效数据 ({0})", &[&response.status.to_string()]);
+        let invalid = || Self::unexplained(response.status);
         let kind = response.header("content-type").ok_or_else(invalid)?;
         let policy = response
             .header("content-security-policy")
@@ -375,7 +381,7 @@ impl Api {
             &self.csrf
         };
         if !self.is_current() || (mutation && csrf.is_empty()) {
-            return Err(Self::disconnected().into());
+            return Err(self.disconnected().into());
         }
         let mut headers = Vec::with_capacity(3 + extra_headers.len());
         headers.push(("Accept", "application/json"));
@@ -390,15 +396,20 @@ impl Api {
                 .as_ref()
                 .is_ok_and(|reply| (200..300).contains(&reply.status));
         if !self.is_current() && !signed_out {
-            return Err(Self::interrupted(mutation).into());
+            return Err(if mutation {
+                Self::unconfirmed()
+            } else {
+                self.disconnected()
+            }
+            .into());
         }
         let response = response.map_err(|e| {
             if mutation && !matches!(e, Failure::Connect) {
-                Self::interrupted(true)
+                Self::unconfirmed()
             } else if matches!(e, Failure::Timeout) {
-                t("读取超时，将自动重新连接。", &[])
+                t("读取超时。", &[])
             } else {
-                Self::disconnected()
+                self.disconnected()
             }
         })?;
         if response.status == 426 {
@@ -409,32 +420,28 @@ impl Api {
 
     fn decode_json_response(response: Raw, mutation: bool) -> Coded {
         let status = response.status;
-        let status_text = status.to_string();
         let success = (200..300).contains(&status);
         let refusal = |said| Refusal {
             said,
             code: None,
             status,
         };
-        let text = String::from_utf8(response.body).map_err(|_| {
-            refusal(if success {
-                Self::interrupted(mutation)
+        let unreadable = || {
+            refusal(if success && mutation {
+                Self::unconfirmed()
             } else {
-                t("请求失败 ({0})", &[&status_text])
+                Self::unexplained(status)
             })
-        })?;
+        };
+        let text = String::from_utf8(response.body).map_err(|_| unreadable())?;
         let mut body: Value = match serde_json::from_str(&text) {
             Ok(body) => body,
             Err(_) if status == 413 => {
-                return Err(refusal(t("文件太大，单个不能超过 25 MB。", &[])));
-            }
-            Err(_) if !success && !text.trim().starts_with('<') && !text.trim().is_empty() => {
-                return Err(refusal(text.trim().chars().take(200).collect()));
+                return Err(refusal(t("内容太大，减少一些再试。", &[])));
             }
             Err(_) if success && text.trim().is_empty() => Value::Null,
-            Err(_) => {
-                return Err(refusal(t("服务未返回有效数据 ({0})", &[&status_text])));
-            }
+            // The server's own refusals are JSON: other text comes from the framework or a relay.
+            Err(_) => return Err(unreadable()),
         };
         translate(&mut body);
         if !success {
@@ -448,7 +455,7 @@ impl Api {
                 })
                 .map(str::to_string);
             return Err(Refusal {
-                said: said.unwrap_or_else(|| t("请求失败 ({0})", &[&status_text])),
+                said: said.unwrap_or_else(|| Self::unexplained(status)),
                 code: body["code"].as_str().map(str::to_owned),
                 status,
             });
@@ -615,18 +622,19 @@ impl Api {
             maximum,
         );
         if !self.is_current() {
-            return Err(Self::disconnected());
+            return Err(self.disconnected());
         }
-        let response = response.map_err(|_| Self::disconnected())?;
+        let response = response.map_err(|e| match e {
+            Failure::Timeout => t("读取超时，请重试。", &[]),
+            _ => self.disconnected(),
+        })?;
         if !(200..300).contains(&response.status) {
             // The server's own reason, as every JSON call shows it.
             let said = serde_json::from_slice::<Value>(&response.body)
                 .ok()
-                .and_then(|body| body["error"].as_str().map(str::to_owned))
+                .and_then(|body| body["error"].as_str().map(i18n::t_server))
                 .filter(|text| !text.trim().is_empty());
-            return Err(
-                said.unwrap_or_else(|| t("请求失败 ({0})", &[&response.status.to_string()]))
-            );
+            return Err(said.unwrap_or_else(|| Self::unexplained(response.status)));
         }
         if let Some(maximum) = maximum {
             if response.body.len() > maximum {
@@ -652,7 +660,7 @@ impl Api {
         self.csrf = boot["csrf_token"]
             .as_str()
             .filter(|token| !token.is_empty())
-            .ok_or_else(Self::disconnected)?
+            .ok_or_else(|| self.disconnected())?
             .into();
         Ok(boot)
     }
@@ -662,7 +670,7 @@ impl Api {
         let session = self
             .server
             .advance_session_from(self.session)
-            .ok_or_else(Self::disconnected)?;
+            .ok_or_else(|| self.disconnected())?;
         let mut api = Self::new(self.port, self.server.clone(), Some(session));
         api.csrf = self.csrf.clone();
         api.native_csrf = self.native_csrf.clone();
@@ -734,6 +742,25 @@ mod tests {
             let error = Api::decode_json_response(response, false).unwrap_err();
             assert_eq!(error.status, status);
         }
+    }
+
+    #[test]
+    fn a_reply_without_the_server_s_own_words_gets_a_plain_sentence() {
+        let said = |status, body: &str, mutation| {
+            let response = Raw {
+                status,
+                headers: Vec::new(),
+                body: body.into(),
+            };
+            Api::decode_json_response(response, mutation)
+                .unwrap_err()
+                .said
+        };
+        let refused = said(422, "Failed to deserialize the JSON body", true);
+        assert!(!refused.contains("deserialize") && !refused.contains("422"));
+        assert_ne!(said(413, "length limit exceeded", true), refused);
+        // A save whose answer cannot be read may have landed: it is not called a failure.
+        assert_ne!(said(200, "<html>", true), said(200, "<html>", false));
     }
 
     #[test]

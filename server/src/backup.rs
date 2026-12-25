@@ -1875,13 +1875,13 @@ pub async fn create_route(
     .map_err(|e| match e {
         ManualBackupError::Busy => crate::ApiError(
             axum::http::StatusCode::CONFLICT,
-            "请求过于频繁，请稍后重试。".into(),
+            "另一项备份操作还没结束，稍后再试".into(),
         ),
         ManualBackupError::NoSpace(msg) => {
             eprintln!("manual backup skipped: {msg}");
             crate::ApiError(
                 axum::http::StatusCode::INSUFFICIENT_STORAGE,
-                "创建备份失败".into(),
+                "磁盘空间不够，腾出空间后再备份".into(),
             )
         }
         ManualBackupError::Failed(msg) => {

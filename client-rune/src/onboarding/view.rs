@@ -2329,12 +2329,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     == genmubot_client_core::i18n::t_server("主服务器离线"))
         })
     {
-        notes.push(
-            text(genmubot_client_core::i18n::t_server(error))
-                .font(crate::theme::font(k, 13.0, 400.0))
-                .color(crate::theme::danger(k))
-                .wrap_anywhere(),
-        );
+        notes.push(crate::view::field::field_error(k, error));
     }
     let card = if language {
         base().child(language_card(s, k, &mut select_layer))

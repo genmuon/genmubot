@@ -113,7 +113,7 @@ impl ExternalChannel for Api {
             let me = self
                 .call("getMe", &json!({}))
                 .await
-                .map_err(|_| refused())?;
+                .map_err(|error| token_error("Telegram", error))?;
             let username = me["username"].as_str().ok_or_else(refused)?;
             Ok(Me {
                 account: username.to_owned(),

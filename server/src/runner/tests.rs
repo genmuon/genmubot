@@ -2188,7 +2188,10 @@ async fn cli_login_tracks_only_the_executing_profile_and_final_outcome() {
         let auth = || TurnAuth::cli(&app, id);
         assert!(finish(auth(), id, event.clone(), true).await.is_err());
         assert!(!app.probes.login_unconfirmed(id));
-        assert!(finish(auth(), id, event.clone(), false).await.is_err());
+        assert_eq!(
+            finish(auth(), id, event.clone(), false).await.unwrap_err(),
+            NOT_SIGNED_IN
+        );
         assert!(app.probes.login_unconfirmed(id));
         assert!(!other.probes.login_unconfirmed(id));
         assert!(!app.probes.login_unconfirmed("cursor"));
@@ -2206,10 +2209,11 @@ async fn cli_login_tracks_only_the_executing_profile_and_final_outcome() {
         "connection timed out",
     ] {
         let event = json!({"type":"result","is_error":true,"result":reason});
-        assert!(
+        assert_ne!(
             finish(TurnAuth::cli(&app, "claude"), "claude", event, false)
                 .await
-                .is_err()
+                .unwrap_err(),
+            NOT_SIGNED_IN
         );
         assert!(!app.probes.login_unconfirmed("claude"));
     }

@@ -842,7 +842,11 @@ async fn notion_tool(
         .connectors
         .notion_page_tool(a, tool, body, grant_id)
         .await
-        .map_err(connector_error)
+        .map_err(if end == "fetch" {
+            connector_error
+        } else {
+            change_error
+        })
         .inspect_err(failed("notion", tool))?;
     if data["isError"] == true {
         let said = data["content"][0]["text"].as_str().unwrap_or("").trim();
@@ -966,8 +970,8 @@ pub async fn notion_delete(State(a): State<App>, Json(at): Json<PageAt>) -> ApiR
     Ok(Json(json!({"id": id})))
 }
 
-const READ_FAILED: &str = "读取失败，请检查这个应用的连接。";
-const WRITE_FAILED: &str = "操作失败，请检查这个应用的连接。";
+const READ_FAILED: &str = "没能读取内容。";
+const WRITE_FAILED: &str = "没能完成这次操作。";
 
 fn status_error(status: u64, write: bool) -> ApiError {
     match status {
@@ -979,6 +983,7 @@ fn status_error(status: u64, write: bool) -> ApiError {
             StatusCode::FORBIDDEN,
             "应用权限不足，请重新连接并授予所需权限。".into(),
         ),
+        404 | 410 => bad("这项内容已经不在了，刷新后再看。"),
         429 => ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "请求过于频繁，请稍后重试。".into(),
@@ -991,6 +996,21 @@ fn status_error(status: u64, write: bool) -> ApiError {
     }
 }
 
+/// Google also answers 403 when it is asked too often and for a calendar the owner can only
+/// read. Signing in again changes neither.
+fn refused_reply(status: u64, data: &Value, write: bool) -> ApiError {
+    let reason = data["error"]["errors"][0]["reason"].as_str();
+    match reason.filter(|_| status == 403) {
+        Some("rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded") => {
+            status_error(429, write)
+        }
+        Some(reason) if write && reason != "insufficientPermissions" => {
+            ApiError(StatusCode::FORBIDDEN, "你没有修改这项内容的权限。".into())
+        }
+        _ => status_error(status, write),
+    }
+}
+
 fn answered_http_status(lower: &str) -> Option<u64> {
     lower
         .rsplit_once(" answered http ")
@@ -999,7 +1019,7 @@ fn answered_http_status(lower: &str) -> Option<u64> {
         .and_then(|digits| digits.parse::<u64>().ok())
 }
 
-fn connector_error(error: String) -> ApiError {
+pub(crate) fn connector_error(error: String) -> ApiError {
     let lower = error.to_ascii_lowercase();
     if let Some(code) = answered_http_status(&lower) {
         if matches!(code, 401 | 403 | 429 | 500..=599) {
@@ -1015,7 +1035,28 @@ fn connector_error(error: String) -> ApiError {
     if lower.contains("too many requests") {
         return status_error(429, false);
     }
+    if connectors::unreachable(&error) {
+        return ApiError(
+            StatusCode::BAD_GATEWAY,
+            "连不上这个应用，检查网络后再试。".into(),
+        );
+    }
+    if error.ends_with(" is not connected") {
+        return bad("这个应用还没有连接。");
+    }
     bad(error)
+}
+
+/// [`connector_error`] of a change. It may have been made when only its answer was lost, so the
+/// owner is not told to try again.
+pub(crate) fn change_error(error: String) -> ApiError {
+    if connectors::unreachable(&error) && !error.starts_with("Could not reach ") {
+        return ApiError(
+            StatusCode::BAD_GATEWAY,
+            "没收到结果，可能已经生效。先看看有没有变化，再决定要不要重试。".into(),
+        );
+    }
+    connector_error(error)
 }
 
 /// Notes a failed call in the server's log: which app, what was asked and the status the widget
@@ -1054,18 +1095,19 @@ async fn whole(
         query,
         body,
     };
+    let write = !matches!(method, "GET" | "HEAD" | "TOOL");
     let reply = a
         .connectors
         .request_whole(a, &request)
         .await
-        .map_err(connector_error)?;
-    let write = !matches!(method, "GET" | "HEAD" | "TOOL");
+        .map_err(if write { change_error } else { connector_error })?;
     let status = reply["status"].as_u64().unwrap_or(0);
     if !(200..300).contains(&status) {
-        return Err(status_error(status, write));
+        return Err(refused_reply(status, &reply["data"], write));
     }
-    if reply["truncated"] == true {
-        return Err(bad(if write { WRITE_FAILED } else { READ_FAILED }));
+    // A change was made even when its answer came back cut: an error would have it made twice.
+    if reply["truncated"] == true && !write {
+        return Err(bad(READ_FAILED));
     }
     Ok(reply["data"].clone())
 }
@@ -1218,9 +1260,10 @@ mod tests {
         assert_eq!(status_error(429, false).0, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(status_error(500, false).0, StatusCode::BAD_GATEWAY);
         assert_eq!(status_error(503, false).0, StatusCode::BAD_GATEWAY);
-        let read_err = status_error(404, false);
+        let read_err = status_error(400, false);
         assert_eq!(read_err.0, StatusCode::BAD_REQUEST);
         assert_eq!(read_err.1, READ_FAILED);
+        assert_ne!(status_error(404, false).1, READ_FAILED);
         let write_err = status_error(400, true);
         assert_eq!(write_err.0, StatusCode::BAD_REQUEST);
         assert_eq!(write_err.1, WRITE_FAILED);
@@ -1252,6 +1295,23 @@ mod tests {
             connector_error("Notion answered HTTP 502".into()).0,
             StatusCode::BAD_GATEWAY
         );
+        for offline in [
+            "Connector request failed (network, TLS or timeout)",
+            "Could not reach the token endpoint",
+            "Notion did not answer",
+        ] {
+            assert_eq!(connector_error(offline.into()).0, StatusCode::BAD_GATEWAY);
+        }
+        // A change whose answer was lost may have been made; one never sent was not.
+        assert!(change_error("Notion did not answer".into())
+            .1
+            .contains("可能已经生效"));
+        assert!(change_error("Could not reach the token endpoint".into())
+            .1
+            .contains("连不上"));
+        // Sentences this server wrote go on as they are: the client offers to reconnect by them.
+        let reconnect = "请重新连接个人 GitHub，单独授权个人仓库";
+        assert_eq!(connector_error(reconnect.into()).1, reconnect);
         // MCP tool-level messages mentioning "expired", "forbidden", or "unauthorized" stay 400.
         for tool_msg in [
             "Notion: Share link has expired",
@@ -1263,6 +1323,22 @@ mod tests {
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "{tool_msg}");
             assert_eq!(err.1, tool_msg);
         }
+    }
+
+    #[test]
+    fn a_google_403_asks_to_reconnect_only_when_the_sign_in_lacks_a_permission() {
+        let told = |reason: &str, write| {
+            let data = json!({"error": {"errors": [{"reason": reason}]}});
+            refused_reply(403, &data, write)
+        };
+        let reconnect = status_error(403, true).1;
+        assert_eq!(told("insufficientPermissions", true).1, reconnect);
+        assert_eq!(refused_reply(403, &Value::Null, true).1, reconnect);
+        let limited = told("rateLimitExceeded", true);
+        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+        let read_only = told("forbiddenForNonOrganizer", true);
+        assert_eq!(read_only.0, StatusCode::FORBIDDEN);
+        assert_ne!(read_only.1, reconnect);
     }
 
     #[test]

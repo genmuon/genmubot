@@ -210,15 +210,21 @@ pub fn follow(a: &App, c: &Connection, from: &str, to: &str) -> rusqlite::Result
 
 fn validate_name(name: &str) -> Result<&str, ApiError> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || name.len() > 100 {
-        return Err(bad("定时任务名称不能为空，且不能超过 100 字节"));
+    if trimmed.is_empty() {
+        return Err(bad("请输入任务名称"));
+    }
+    if name.len() > 100 {
+        return Err(bad("名称太长，缩短后再试"));
     }
     Ok(trimmed)
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), ApiError> {
-    if prompt.trim().is_empty() || prompt.len() > 8000 {
-        return Err(bad("定时任务指令不能为空，且不能超过 8000 字节"));
+    if prompt.trim().is_empty() {
+        return Err(bad("请输入任务内容"));
+    }
+    if prompt.len() > 8000 {
+        return Err(bad("任务内容太长，缩短后再试"));
     }
     Ok(())
 }

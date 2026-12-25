@@ -2398,16 +2398,15 @@ pub(crate) fn saved_vendor(
             (Some(key), _) => key,
             // Key-optional local presets (Ollama / LM Studio) run keyless by default.
             (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
-            // A preset is its key and nothing else, so without one there is nothing to send. A
-            // custom address may be a server on this machine that asks for none.
-            (None, Some(preset)) => {
+            // A custom address may be a server on this machine that asks for none.
+            (None, None) if key_optional(id, &base_url) => String::new(),
+            // Anything else without its key has nothing to send.
+            (None, preset) => {
                 return Err(format!(
                     "还没给 {} 填 API Key，到设置的模型供应商页填上再发消息",
-                    preset.name
+                    preset.map_or(name.as_str(), |preset| preset.name)
                 ))
             }
-            (None, None) if key_optional(id, &base_url) => String::new(),
-            (None, None) => return Err("API Key 无效".into()),
         }
     };
     Ok(runner::Vendor {

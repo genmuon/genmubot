@@ -873,8 +873,8 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
         reading || !s.ready,
         move |s| request_development_readiness(s, &request_path),
     ))];
-    if let Some(error) = error(s, &path, k) {
-        items.push(error);
+    if let Some(error) = s.bot_details.errors.get(&path) {
+        items.push(super::super::field::field_error(k, error).px(10.0).py(6.0));
     }
     if let Some(report) = report {
         let node = &report["node"];
@@ -1600,11 +1600,14 @@ fn computer_grants<'a>(
     grants: impl Iterator<Item = &'a Value>,
     disabled: bool,
 ) -> El {
-    let err = error(s, &Resource::ComputerGrants(id.into()).path(), k);
+    let err = s
+        .bot_details
+        .errors
+        .get(&Resource::ComputerGrants(id.into()).path());
     let mut list = col().w_full();
     let mut has_prev = false;
     if let Some(err) = err {
-        list = list.child(err.px(10.0).py(6.0));
+        list = list.child(super::super::field::field_error(k, err).px(10.0).py(6.0));
         has_prev = true;
     }
     let mut grants = grants.peekable();
@@ -2333,9 +2336,14 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
     }
     let names = match crate::view::connector_widget::bot_repositories(s, team) {
         None => return [rows, vec![line("", k).child(muted(tr("正在读取…"), k))]].concat(),
-        Some(Err(error)) => return [rows, vec![line("", k).child(muted(error, k))]].concat(),
+        Some(Err(error)) => {
+            let said = super::super::field::field_error(k, error);
+            rows.push(line("", k).child(said.grow(1.0).min_w(0.0)));
+            return rows;
+        }
         Some(Ok(names)) if names.is_empty() => {
-            rows.push(line("", k).child(muted(tr("GitHub 连接里还没有仓库"), k)));
+            let none = muted(tr("GitHub 连接里还没有仓库"), k);
+            rows.push(line("", k).child(none.grow(1.0).min_w(0.0)));
             return rows;
         }
         Some(Ok(names)) => names,

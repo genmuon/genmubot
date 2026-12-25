@@ -140,7 +140,7 @@ async fn a_token_of_the_wrong_shape_never_reaches_the_address() {
     let wrong = api("1:t/../x").me().await.err().map(|error| error.1);
     assert_eq!(wrong.as_deref(), Some("这不是 Telegram 令牌"));
     let shaped = api("1:t").me().await.err().map(|error| error.1);
-    assert_eq!(shaped.as_deref(), Some("Telegram 没有接受这个令牌"));
+    assert_eq!(shaped.as_deref(), Some("连不上 Telegram，检查网络后再试。"));
 }
 #[tokio::test]
 async fn a_conflicting_telegram_link_does_not_clear_the_webhook() {
@@ -368,7 +368,7 @@ fn routine_failure_alerts_send_the_first_and_pause_but_not_the_second() {
             &c,
             &task,
             "failed",
-            json!({"message":format!("failure {n}"),"routine_alert":n!=2}),
+            json!({"message":format!("第 {n} 次失败"),"routine_alert":n!=2}),
         )
         .unwrap();
     }
@@ -380,7 +380,7 @@ fn routine_failure_alerts_send_the_first_and_pause_but_not_the_second() {
             _ => panic!("Expected an alert"),
         })
         .collect();
-    assert_eq!(sent, ["⚠️ failure 1", "⚠️ failure 3"]);
+    assert_eq!(sent, ["⚠️ 第 1 次失败", "⚠️ 第 3 次失败"]);
 }
 #[test]
 fn a_question_lists_its_options_and_an_approval_points_to_the_app() {

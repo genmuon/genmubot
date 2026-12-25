@@ -1883,7 +1883,6 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
         )
         .child(
             pane_txt(k, 12.0, 400.0, ink, error.to_owned())
-                .max_lines(2)
                 .grow(1.0)
                 .min_w(120.0),
         )

@@ -121,7 +121,7 @@ pub fn claim(profile: &Path, wake: impl Fn() + Send + 'static) -> Result<Claim, 
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            Err("此资料目录已有客户端运行，但未能安全唤醒窗口。请检查原客户端。".into())
+            Err("Genmubot 已经打开，但没有回应。请先退出它，再重新打开。".into())
         }
         Err(TryLockError::Error(error)) => Err(error.to_string()),
     }
@@ -586,7 +586,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a held profile must not create a second UI"),
         };
-        assert!(error.contains("未能安全唤醒"));
+        assert!(error.contains("没有回应"));
         assert!(matches!(
             open_lock(&path).unwrap().try_lock(),
             Err(TryLockError::WouldBlock)

@@ -6,7 +6,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-const VAULT_PROFILE_UNVERIFIED: &str = "Codex 没有启用本机保险箱所需的权限配置，已停止启动。";
+const VAULT_PROFILE_UNVERIFIED: &str = "没能确认 Codex 的安全设置，所以没有启动。";
 /// Matches `COMMAND_WAIT (615) + 30` in `runner/command.rs` so approval-gated MCP calls do not time out at 120s.
 const MANAGED_MCP_TOOL_TIMEOUT_SEC: u64 = 645;
 
@@ -1086,8 +1086,9 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut stdin = windows::await_launch().await?;
         ask.prompt.clear();
         stdin.read_to_string(&mut ask.prompt).await?;
-        crate::readiness::windows_codex()
-            .ok_or("Cannot find the standalone Codex CLI or a native codex.exe on PATH")?
+        crate::readiness::windows_codex().ok_or_else(|| {
+            crate::runner::launch_error("codex", &std::io::ErrorKind::NotFound.into())
+        })?
     };
     #[cfg(not(windows))]
     let executable = "codex";
@@ -1103,7 +1104,7 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut child = command
         .spawn()
-        .map_err(|_| "Cannot launch codex; install and authenticate the official CLI")?;
+        .map_err(|error| crate::runner::launch_error("codex", &error))?;
     #[cfg(unix)]
     let _process_group =
         crate::runner::ProcessTreeGuard(crate::runner::ProcessGroupGuard(child.id()));

@@ -241,13 +241,16 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
     let mut menu = Menu::new(200.0);
     if let Some(error) = &s.bot_menu.error {
         let error = genmubot_client_core::i18n::t_server(error);
-        let (w, h) = rune::text::measure(&error, &[], font(k, 13.0, 400.0), Some(184.0));
+        // As `copy` draws it: the menu's 200pt less its 4pt padding and the row's 8pt.
+        let face = font(k, 13.0, 400.0).lh(crate::theme::line(k, 20.0));
+        let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+        let (w, h) = rune::text::measure_with(&error, &[], face, Some(176.0), wrap);
         menu = menu.raw(
             copy(error, k)
                 .color(crate::theme::danger(k))
                 .px(8.0)
                 .py(4.0),
-            w.min(184.0) + 16.0,
+            w.min(176.0) + 16.0,
             h + 8.0,
         );
     }

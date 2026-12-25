@@ -84,7 +84,7 @@ pub use replies::{ReplyModels, entry_ids, has_entry, message_key, reply_bubbles}
 pub use web_rules::dialogue as entry_words;
 pub use web_rules::{BUILT_IN, Step, queue_ahead, running_step};
 /// Failure causes a note offers a fix for.
-pub(crate) use web_rules::{CONTEXT_FULL, LIMIT_UNKNOWN, SPEND_LIMIT};
+pub(crate) use web_rules::{CONTEXT_FULL, LIMIT_UNKNOWN, REQUEST_TOO_LARGE, SPEND_LIMIT};
 
 const SILENT: &str = "[[nothing-to-report]]";
 

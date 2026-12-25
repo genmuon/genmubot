@@ -380,7 +380,17 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         // One sentence: how it stands, then what it last failed with.
         let words = match last_error.as_str() {
             "" => warning,
-            error => format!("{warning}\u{2003}{error}"),
+            // The runner's own line says nothing to a reader; the repair key still sends it.
+            error
+                if error.contains("CLI exited unsuccessfully")
+                    || error.contains("CLI did not emit") =>
+            {
+                warning
+            }
+            error => format!(
+                "{warning}\u{2003}{}",
+                genmubot_client_core::i18n::t_server(error)
+            ),
         };
         card = card.child(
             row()

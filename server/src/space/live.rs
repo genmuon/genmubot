@@ -860,14 +860,16 @@ impl Session {
             return Err("这份文件刚被删了".into());
         }
         let mut state = self.state.lock().unwrap();
+        let after = collab::text(&state.doc, self.kind);
         if state.failed.is_some() {
             drop(state);
-            return Err(format!(
-                "没能保存，最大 {} KB",
-                self.store.lock().unwrap().limit() / 1024
-            ));
+            let limit = self.store.lock().unwrap().limit();
+            return Err(if after.len() > limit {
+                format!("太长了，最多 {} KB", limit / 1024)
+            } else {
+                "没能保存".into()
+            });
         }
-        let after = collab::text(&state.doc, self.kind);
         self.keep_version(&mut state, &after, true);
         Ok(())
     }

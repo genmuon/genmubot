@@ -1060,7 +1060,9 @@ pub fn t_server(text: &str) -> String {
 }
 
 /// Translates `server_words` string fields inside a JSON value in place, holding no global lock
-/// on the hot path and skipping traversal completely when no dictionary is active.
+/// on the hot path and skipping traversal completely when no dictionary is active. A chat
+/// event keeps its `message` as written: the projection tells the server's own lines from an
+/// engine's by their Chinese, and translates them itself.
 pub(crate) fn translate_server_value(value: &mut Value, server_words: &[&str]) {
     with_words(|words| {
         let Some(words) = words else {
@@ -1069,27 +1071,31 @@ pub(crate) fn translate_server_value(value: &mut Value, server_words: &[&str]) {
         if words.is_empty() {
             return;
         }
-        translate_value_with(value, words, server_words);
+        translate_value_with(value, words, server_words, false);
     });
 }
 
-fn translate_value_with(value: &mut Value, words: &Words, server_words: &[&str]) {
+fn translate_value_with(value: &mut Value, words: &Words, server_words: &[&str], event: bool) {
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
                 match item {
-                    Value::String(s) if server_words.contains(&key.as_str()) => {
+                    Value::String(s)
+                        if server_words.contains(&key.as_str()) && !(event && key == "message") =>
+                    {
                         if let Some(translated) = server_text_changed(words, s) {
                             *s = translated;
                         }
                     }
-                    other => translate_value_with(other, words, server_words),
+                    other => {
+                        translate_value_with(other, words, server_words, event || key == "event")
+                    }
                 }
             }
         }
         Value::Array(items) => {
             for item in items.iter_mut() {
-                translate_value_with(item, words, server_words);
+                translate_value_with(item, words, server_words, event);
             }
         }
         _ => {}

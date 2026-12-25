@@ -1,6 +1,6 @@
 //! Explicit Save As, separate from the chat worker and the restricted HTML surface.
 use crate::model::State;
-use genmubot_client_core::{Api, i18n::t};
+use genmubot_client_core::{Api, backup::not_saved, i18n::t};
 use rune::Tx;
 use std::{
     cell::RefCell,
@@ -584,7 +584,7 @@ fn save_scoped(
     current: impl Fn() -> bool,
 ) -> Result<PathBuf, String> {
     write_scoped(path, overwrite, cancelled, current, |file| {
-        file.write_all(bytes).map_err(|error| error.to_string())
+        file.write_all(bytes).map_err(not_saved)
     })
 }
 
@@ -602,13 +602,9 @@ fn write_scoped(
         .parent()
         .filter(|p| p.is_dir())
         .ok_or("保存目录不可用。")?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(not_saved)?;
     write(temporary.as_file_mut())?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
+    temporary.as_file().sync_all().map_err(not_saved)?;
     let mut candidate = path.to_owned();
     let mut number = 1;
     loop {
@@ -630,7 +626,7 @@ fn write_scoped(
                 number += 1;
                 candidate = numbered_name(path, number);
             }
-            Err(error) => return Err(error.error.to_string()),
+            Err(error) => return Err(not_saved(error.error)),
         }
     }
 }
@@ -884,7 +880,7 @@ pub fn save_bytes(
         cancelled,
         tx,
         || true,
-        move |file| file.write_all(&bytes).map_err(|e| e.to_string()),
+        move |file| file.write_all(&bytes).map_err(not_saved),
     )
 }
 
@@ -900,7 +896,7 @@ fn request_file(
     fetch: impl FnOnce(&Api) -> Result<Vec<u8>, String> + Send + 'static,
 ) {
     request_stream(state, name, open, phone, tx, move |api, file, _| {
-        file.write_all(&fetch(api)?).map_err(|e| e.to_string())
+        file.write_all(&fetch(api)?).map_err(not_saved)
     });
 }
 

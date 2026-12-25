@@ -171,7 +171,34 @@ async fn glance(
 }
 /// Rewrites only get the supplied text, with the same isolated Claude runner used for reviews.
 pub async fn rewrite(a: &App, bot: &str, prompt: &str) -> Result<String, String> {
-    quick(a, bot, prompt, Quick::Rewrite).await
+    quick(a, bot, prompt, Quick::Rewrite)
+        .await
+        .map_err(|error| plain_failure(&error, "Bot 没有改出来，再试一次"))
+}
+
+/// What a page says when a quick run it asked for failed: a known cause, the server's own
+/// Chinese line, or `fallback`.
+pub(crate) fn plain_failure(error: &str, fallback: &str) -> String {
+    let trimmed = error.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("took too long") || lower.contains("timed out") {
+        return "等太久了".into();
+    }
+    if trimmed == runner::LIMITED {
+        return "模型的额度用完了或请求太频繁，过一会儿再试".into();
+    }
+    if trimmed.starts_with("Cannot launch ") {
+        return "这个模型的程序还没装好，请到设置的「模型供应商」安装".into();
+    }
+    let has_han = trimmed.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF));
+    if has_han && !trimmed.contains('\n') && trimmed.len() <= 200 {
+        return trimmed.into();
+    }
+    eprintln!(
+        "quick run failed: {}",
+        trimmed.chars().take(200).collect::<String>()
+    );
+    fallback.into()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -223,7 +250,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         // permission to read-only.
         let access = if compact && cfg!(windows) {
             if !walled_on_windows(&provider) {
-                return Err(runner::UNAVAILABLE.into());
+                return Err("Windows 上只有用 Codex 的 Bot 能整理记忆。".into());
             }
             bot_config::run_settings(&c, bot).map_err(fail)?.0
         } else {
@@ -419,6 +446,27 @@ mod tests {
             assert!(!walled_on_windows(provider), "{provider}");
         }
         assert!(walled_on_windows("codex"));
+    }
+
+    #[test]
+    fn a_failed_quick_run_names_a_known_cause_and_hides_the_rest() {
+        let missing = runner::launch_error("claude", &std::io::ErrorKind::NotFound.into());
+        for (error, shown) in [
+            ("took too long", "等太久了"),
+            (
+                runner::LIMITED,
+                "模型的额度用完了或请求太频繁，过一会儿再试",
+            ),
+            (
+                missing.as_str(),
+                "这个模型的程序还没装好，请到设置的「模型供应商」安装",
+            ),
+            (runner::NOT_SIGNED_IN, runner::NOT_SIGNED_IN),
+            ("当前套餐暂不支持此功能", "当前套餐暂不支持此功能"),
+            ("Error: spawn claude ENOENT\nstack trace", "fallback"),
+        ] {
+            assert_eq!(plain_failure(error, "fallback"), shown, "{error}");
+        }
     }
 
     #[test]

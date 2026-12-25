@@ -202,7 +202,7 @@ fn pin_bytes(pin: &Value) -> usize {
 
 // Resolve the original Bot again at click time, including for a detached pane over another chat.
 fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), String> {
-    let closed = || tr("暂时打不开，请检查数据来源和访问权限。");
+    let closed = || tr("这一项现在打不开。");
     let denied = || tr("这个 Bot 还没有获得访问权限。");
     let bot = s
         .bots
@@ -473,7 +473,7 @@ pub(super) fn button(
                             .as_str()
                             .filter(|t| linked(s, t, &owner))
                             .map(|t| island_dock::show_related(s, t, tx))
-                            .ok_or_else(|| tr("暂时打不开，请检查数据来源和访问权限。"))
+                            .ok_or_else(|| tr("这一项现在打不开。"))
                     } else {
                         open_object(s, &owner, &props, &body)
                     };

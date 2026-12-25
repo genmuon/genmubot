@@ -403,12 +403,7 @@ pub(super) async fn check(
         Ok(true) => {}
         Ok(false) => return Err(UNREACHABLE.into()),
         Err(e) if e.to_string().contains("authentication") || e.is_permanent() => {
-            // Microsoft says which switch is off (sending over SMTP often is), so its words go on.
-            return Err(if acct.microsoft {
-                format!("Outlook 的发信服务器拒绝了这次登录：{e}")
-            } else {
-                OUTGOING.into()
-            });
+            return Err(outgoing_refused(&acct, &e));
         }
         Err(_) => return Err(UNREACHABLE.into()),
     }

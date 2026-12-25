@@ -142,11 +142,11 @@ fn a_refused_file_read_says_the_server_s_reason() {
     let listener = listener();
     let port = listener.local_addr().unwrap().port();
     let owner = Owner::new(port);
-    let body = r#"{"error":"文件太大，打不开"}"#;
+    let body = r#"{"error":"没有译文的一句原因"}"#;
     let _request = serve_once(listener, response("400 Bad Request", "", body));
     assert_eq!(
         owner.api(port).bytes("/space/file").unwrap_err(),
-        "文件太大，打不开"
+        "没有译文的一句原因"
     );
 }
 
@@ -184,7 +184,7 @@ fn http_errors_skip_blank_fields_and_keep_a_status_when_both_are_blank() {
             assert_eq!(error, expected);
         } else {
             assert!(!error.trim().is_empty());
-            assert!(error.ends_with("(400)"), "status is missing: {error}");
+            assert!(!error.contains("400"), "a bare status is shown: {error}");
         }
         assert!(captured
             .recv_timeout(Duration::from_secs(3))

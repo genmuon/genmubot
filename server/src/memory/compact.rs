@@ -175,25 +175,6 @@ fn result_text(reply: &str) -> Result<String, ApiError> {
     Ok(memory)
 }
 
-fn map_compact_error(err: String) -> ApiError {
-    let trimmed = err.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("took too long") || lower.contains("timed out") {
-        return bad("等太久了");
-    }
-    if trimmed == crate::runner::LIMITED {
-        return bad("模型的额度用完了或请求太频繁，过一会儿再试");
-    }
-    if trimmed.starts_with("Cannot launch ") {
-        return bad("这个模型的程序还没装好，到设置的模型页安装");
-    }
-    let has_han = trimmed.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF));
-    if has_han && !trimmed.contains('\n') && trimmed.len() <= 200 {
-        return bad(trimmed);
-    }
-    bad(INVALID)
-}
-
 pub async fn compact(
     State(a): State<App>,
     Path(bot): Path<String>,
@@ -223,7 +204,7 @@ pub async fn compact(
     );
     let reply = crate::reactions::quick(&a, &bot, &prompt, crate::reactions::Quick::Memory)
         .await
-        .map_err(map_compact_error)?;
+        .map_err(|error| bad(crate::reactions::plain_failure(&error, INVALID)))?;
     let text = result_text(&reply)?;
     tokio::task::spawn_blocking(move || body.save(&a, &bot, &base, &text))
         .await
@@ -258,18 +239,6 @@ mod tests {
             result_text("Here is the consolidated result:\n{\"memory\": \"## Wrapped\"}\nDone.")
                 .unwrap(),
             "## Wrapped"
-        );
-        assert_eq!(
-            map_compact_error("Quick provider took too long".into()).1,
-            "等太久了"
-        );
-        assert_eq!(
-            map_compact_error("Error: spawn claude ENOENT\nstack trace".into()).1,
-            INVALID
-        );
-        assert_eq!(
-            map_compact_error("当前套餐暂不支持此功能".into()).1,
-            "当前套餐暂不支持此功能"
         );
         for bad in [
             "",

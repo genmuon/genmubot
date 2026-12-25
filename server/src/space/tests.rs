@@ -870,7 +870,8 @@ async fn rewrite_runs_only_for_an_isolated_claude_bot() {
     }
     for (id, expected) in [
         ("other", "请使用自己的 Claude Code Bot 改写"),
-        ("own", "Engines never start in unit tests"),
+        // Engines never start in unit tests, and why stays in the log.
+        ("own", "Bot 没有改出来，再试一次"),
     ] {
         let (status, reply) = call(
             &a,

@@ -1576,7 +1576,7 @@ impl Hub {
         let Some(found) = found else {
             let grant = self.github_grant(token).ok_or("授权会话已经改变。")?;
             self.lost(c, &unauthorized(c), Some(&grant.fields));
-            return Err("GitHub installation list is unavailable".into());
+            return Err(unauthorized(c));
         };
         let token = token.as_str();
         let (installs, mut incomplete) = github_page_items(&found, "installations")

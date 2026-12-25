@@ -888,6 +888,39 @@ fn background_poll_failure_keeps_cached_data_and_shows_stale_banner() {
     assert!(rt.find("connector-synced-calendar").is_none());
 }
 
+#[test]
+fn a_stale_banner_keeps_room_for_its_words_beside_two_keys() {
+    let mut s = State {
+        ready: true,
+        ..State::default()
+    };
+    for reply in [
+        Ok(json!({"events": []})),
+        Err("连接授权已过期，请重新连接这个应用。".into()),
+    ] {
+        s.connector_widgets.reading.insert(CALENDAR.into());
+        answer(&mut s, CALENDAR.into(), reply);
+    }
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            body(s, &k, "cal-1", "calendar", [240.0, 280.0])
+        },
+        (240.0, 280.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("connector-reconnect-calendar").is_some());
+    let words = tr("更新失败，显示缓存数据");
+    let elements = rt.elements();
+    let said = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some(words.as_str()))
+        .unwrap();
+    assert!(said.rect[2] >= 139.5, "{:?}", said.rect);
+}
+
 fn shared_calendars() -> State {
     let mut s = State {
         ready: true,

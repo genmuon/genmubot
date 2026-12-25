@@ -17,17 +17,23 @@ pub(super) struct StreamSummary {
     pub(super) refused: bool,
     pub(super) login_issue: bool,
     pub(super) forbidden: bool,
+    /// The run's last word was a missing sign-in, not a retry it got over.
+    pub(super) signed_out: bool,
     /// A transient upstream/network/overload failure eligible for auto-failover.
     pub(super) upstream_error: bool,
     pub(super) restriction: Option<&'static str>,
-    /// Claude Code's first line says it skips its own permission checks, as it does at Full.
-    pub(super) unprompted: bool,
+    /// What a refused step is told, by the permission mode Claude Code's first line names.
+    pub(super) denied: Option<&'static str>,
 }
 const SANDBOX_UNAVAILABLE: &str = "执行节点无法启动沙盒，请检查沙盒依赖和系统配置。";
+/// macOS runs no sandbox inside another, so below Full neither a command nor the engine running it
+/// can open one of its own.
+const NESTED_SANDBOX: &str = "这条命令没能启动沙盒，所以没有运行。";
 const FILE_READ_ONLY: &str = "命令尝试写入只读位置，写入已被拒绝。";
 const NETWORK_DENIED: &str = "执行节点的网络规则拒绝了此连接。";
 const CLAUDE_CLI_OUTDATED: &str = "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。";
-const TOOL_DENIED: &str = "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。";
+const READ_ONLY_DENIED: &str = "当前文件权限不允许这一步，所以没有做。";
+const STEP_DENIED: &str = "这一步没有获准，所以没有做。";
 /// Claude Code was told to skip its permission checks and still refused: its own rules did it.
 const CLAUDE_DENIED: &str = "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。";
 
@@ -55,6 +61,15 @@ pub fn rejection(text: &str) -> Option<&'static str> {
     RESTRICTION_MARKERS
         .iter()
         .find_map(|&(phrase, message)| text.contains(phrase).then_some(message))
+}
+
+/// [`rejection`] of what a command printed. There this marker comes from a sandbox opened inside
+/// the run's, which works.
+fn output_rejection(text: &str) -> Option<&'static str> {
+    if text.contains("sandbox-exec: sandbox_apply:") {
+        return Some(NESTED_SANDBOX);
+    }
+    rejection(text)
 }
 
 fn denied_tool(name: &Value) -> Option<&'static str> {
@@ -102,7 +117,7 @@ fn tool_rejections(
         {
             value["item"]["aggregated_output"]
                 .as_str()
-                .and_then(rejection)
+                .and_then(output_rejection)
                 .map(|message| (Some("command"), message))
                 .into_iter()
                 .collect()
@@ -113,7 +128,7 @@ fn tool_rejections(
             .flatten()
             .filter(|block| block["type"] == "tool_result" && block["is_error"] == true)
             .filter_map(|block| {
-                rejection(&block["content"].to_string()).map(|message| (None, message))
+                output_rejection(&block["content"].to_string()).map(|message| (None, message))
             })
             .collect(),
         _ => Vec::new(),
@@ -244,44 +259,38 @@ fn failure_detail(v: &Value) -> String {
 }
 
 impl StreamSummary {
-    fn observe_failure(&mut self, detail: &str) {
+    /// Whether this failure is about signing in.
+    fn observe_failure(&mut self, detail: &str) -> bool {
         self.limited |= limit_hit(detail);
-        self.refused |= key_refused(detail);
+        let refused = key_refused(detail);
         let lower = detail.to_ascii_lowercase();
         self.forbidden |= crate::has_http_status_indicator(&lower, "403");
-        self.login_issue |= lower.contains("not logged in")
+        let login_issue = lower.contains("not logged in")
             || lower.contains("authentication failed or timed out")
             || crate::has_http_status_indicator(&lower, "401");
+        self.refused |= refused;
+        self.login_issue |= login_issue;
         self.upstream_error |= upstream_error_hit(detail);
         self.restriction = self.restriction.or_else(|| rejection(detail));
-    }
-
-    /// Why a step this run's engine refused was refused.
-    fn denied(&self) -> &'static str {
-        if self.unprompted {
-            CLAUDE_DENIED
-        } else {
-            TOOL_DENIED
-        }
+        refused || login_issue
     }
 
     pub(super) fn observe(&mut self, provider: &str, v: &Value) {
         if v["type"] == "system" && v["subtype"] == "init" {
-            self.unprompted = v["permissionMode"] == "bypassPermissions";
+            self.denied = Some(match v["permissionMode"].as_str() {
+                Some("bypassPermissions") => CLAUDE_DENIED,
+                Some("dontAsk") => READ_ONLY_DENIED,
+                _ => STEP_DENIED,
+            });
         }
         let failure = v["is_error"] == true
             || !v["error"].is_null()
             || ["error", "turn.failed"].contains(&v["type"].as_str().unwrap_or(""))
             || (v["type"] == "result" && v["subtype"] != "success");
         if failure {
-            let detail = failure_detail(v);
-            self.observe_failure(&detail);
-            if v["permission_denials"]
-                .as_array()
-                .is_some_and(|denials| !denials.is_empty())
-            {
-                let denied = self.denied();
-                self.restriction.get_or_insert(denied);
+            let signed_out = self.observe_failure(&failure_detail(v));
+            if ["result", "error", "turn.failed"].contains(&v["type"].as_str().unwrap_or("")) {
+                self.signed_out = signed_out;
             }
         }
         match provider {
@@ -1481,7 +1490,7 @@ impl Sink {
             .flatten();
         let notices: Vec<(Option<&'static str>, &'static str)> = value
             .as_ref()
-            .map(|value| tool_rejections(value, self.summary.denied()))
+            .map(|value| tool_rejections(value, self.summary.denied.unwrap_or(STEP_DENIED)))
             .unwrap_or_default();
         if let Some(usage) = usage {
             self.send(("output".into(), usage)).await;
@@ -1956,8 +1965,8 @@ async fn claude_reports_distinct_denied_tools_without_their_inputs() {
         assert!(!journal.contains("private"));
         let replay: Value = serde_json::from_str(&journal).unwrap();
         assert_eq!(
-            tool_rejections(&result, TOOL_DENIED),
-            tool_rejections(&replay, TOOL_DENIED)
+            tool_rejections(&result, STEP_DENIED),
+            tool_rejections(&replay, STEP_DENIED)
         );
     }
     let (send, mut events) = mpsc::channel(16);
@@ -1985,16 +1994,18 @@ async fn claude_reports_distinct_denied_tools_without_their_inputs() {
     assert!(notices[2]["tool"].is_null());
     assert!(notices
         .iter()
-        .all(|notice| notice["message"] == TOOL_DENIED));
+        .all(|notice| notice["message"] == STEP_DENIED));
     assert!(!json!(notices).to_string().contains("private"));
 }
 
 #[cfg(test)]
 #[tokio::test]
-async fn a_refusal_at_full_access_names_claude_code_and_not_the_bots_files() {
+async fn a_refused_step_is_explained_by_the_permission_mode_it_ran_in() {
     for (mode, message) in [
         ("bypassPermissions", CLAUDE_DENIED),
-        ("acceptEdits", TOOL_DENIED),
+        ("dontAsk", READ_ONLY_DENIED),
+        ("acceptEdits", STEP_DENIED),
+        ("plan", STEP_DENIED),
     ] {
         let init = json!({"type":"system","subtype":"init","permissionMode":mode});
         let result = json!({"type":"result","subtype":"success",
@@ -2054,6 +2065,16 @@ async fn a_native_command_denial_explains_the_reason_even_if_the_turn_finishes()
     assert_eq!(
         rejection("bwrap: Creating new namespace failed: Operation not permitted"),
         Some(SANDBOX_UNAVAILABLE)
+    );
+    // The same words fail a launch for want of a sandbox, and a command for opening its own.
+    let nested = "sandbox-exec: sandbox_apply: Operation not permitted";
+    assert_eq!(rejection(nested), Some(SANDBOX_UNAVAILABLE));
+    let printed = json!({"type":"item.completed","item":{
+        "type":"command_execution","exit_code":71,"aggregated_output":nested
+    }});
+    assert_eq!(
+        tool_rejections(&printed, STEP_DENIED),
+        [(Some("command"), NESTED_SANDBOX)]
     );
     assert_eq!(rejection("HTTP 403 from the model provider"), None);
 }
@@ -2487,7 +2508,7 @@ mod rejection_properties {
         assert!(summary.upstream_error);
         assert_eq!(summary.restriction, None);
 
-        // Non-empty permission_denials still records TOOL_DENIED.
+        // A step refused earlier has its own notice and is not why the run ended.
         let mut denied = StreamSummary::default();
         denied.observe(
             "claude",
@@ -2500,7 +2521,7 @@ mod rejection_properties {
             }),
         );
         assert!(denied.upstream_error);
-        assert_eq!(denied.restriction, Some(TOOL_DENIED));
+        assert_eq!(denied.restriction, None);
     }
 
     #[tokio::test]

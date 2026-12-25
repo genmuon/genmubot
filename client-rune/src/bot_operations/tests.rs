@@ -859,7 +859,7 @@ mod transport {
         .err()
         .unwrap();
         assert!(error.mutation_attempted);
-        assert!(error.message.contains("尚不确定") || error.message.contains("unknown"));
+        assert!(error.message.contains("可能已经生效") || error.message.contains("unknown"));
         assert_eq!(fixture.finish(), 1);
     }
 

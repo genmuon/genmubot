@@ -77,7 +77,7 @@ pub struct DetailsState {
     pub reading: HashSet<String>,
     pub errors: HashMap<String, String>,
     pub next_poll: Option<Instant>,
-    pub(super) repos_open: bool,
+    pub(crate) repos_open: bool,
     grants_collapsed: bool,
     connectors_expanded: bool,
     open_tool_grant: Option<(String, String)>,
@@ -594,11 +594,12 @@ fn button(
         .build(k)
         .key(key)
 }
+/// A failed read as a notice of its own; inside a card use `field::field_error`.
 fn error(s: &State, path: &str, k: &Kit) -> Option<El> {
     s.bot_details
         .errors
         .get(path)
-        .map(|error| super::field::field_error(k, error))
+        .map(|error| super::notice::danger(k, error))
 }
 
 /// The categories shown in the Bot settings navigator.

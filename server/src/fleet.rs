@@ -160,40 +160,17 @@ pub fn cap(c: &Connection, bot: &str) -> Option<i64> {
         .flatten()
 }
 
-fn format_token_cap(cap: i64) -> String {
-    if cap <= 0 {
-        return "0".into();
-    }
-    if cap < 10_000 {
-        return cap.to_string();
-    }
-    let hundredths = (cap + 50) / 100;
-    let whole = hundredths / 100;
-    let frac = hundredths % 100;
-    if frac == 0 {
-        format!("{whole} 万")
-    } else if frac % 10 == 0 {
-        format!("{whole}.{} 万", frac / 10)
-    } else {
-        format!("{whole}.{frac:02} 万")
-    }
-}
-
 /// Said in place of running, once the bot has spent today's allowance. In the team Bots'
 /// workbench (`team`) an admin raises the cap in Company -> Usage, not in the Bot's settings.
 pub fn over_cap(c: &Connection, bot: &str, team: bool) -> Option<String> {
     let cap = cap(c, bot)?;
     (tokens_today(c, bot) >= cap).then(|| {
-        let shown = format_token_cap(cap);
-        if team {
-            format!(
-                "今天的用量到上限了（{shown} Token）。明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限。"
-            )
+        let line = if team {
+            "今天的用量到上限了，明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限"
         } else {
-            format!(
-                "今天的用量到上限了（{shown} Token）。明天自动恢复，也可以在 Bot 设置里调高上限。"
-            )
-        }
+            "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限"
+        };
+        line.to_owned()
     })
 }
 

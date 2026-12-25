@@ -18,7 +18,7 @@ use catalog::{builtin, register, steps, Auth, Connector, ADDED, CONNECTORS};
 #[cfg(any(unix, test))]
 pub use oauth::TEAM_BOTS_STATE;
 pub(crate) use oauth::{api_oauth_redirect, DesktopScope, TimedStateMap, OAUTH_FLOW_TTL};
-use oauth::{github_scope_error, Flow, GITHUB_TEAM_APP_FIELD};
+use oauth::{github_scope_error, Flow, EXPIRED, GITHUB_TEAM_APP_FIELD};
 pub use oauth::{s256, MCP_CALLBACK};
 use requests::preview;
 pub(crate) use requests::GitHubDirectory;
@@ -141,7 +141,7 @@ fn extract_bearer_from_headers(entry: &Map<String, Value>) -> Option<String> {
 fn parse_mcp_json_entry(name: &str, value: &Value) -> Result<ImportedMcpSpec, String> {
     let obj = value
         .as_object()
-        .ok_or_else(|| "Server entry must be a JSON object".to_owned())?;
+        .ok_or_else(|| "这段配置的写法不对".to_owned())?;
     let trimmed_name = name.trim();
     let url = obj
         .get("url")
@@ -171,26 +171,24 @@ fn parse_mcp_json_entry(name: &str, value: &Value) -> Result<ImportedMcpSpec, St
                 for item in items {
                     let s = item
                         .as_str()
-                        .ok_or_else(|| "args entries must be strings".to_owned())?;
+                        .ok_or_else(|| "这段配置的写法不对".to_owned())?;
                     out.push(s.to_owned());
                 }
                 out
             }
-            Some(_) => return Err("args must be an array of strings".into()),
+            Some(_) => return Err("这段配置的写法不对".into()),
         };
         let env = match obj.get("env") {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(Value::Object(map)) => {
                 let mut out = BTreeMap::new();
                 for (k, v) in map {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| format!("env.{k} must be a string"))?;
+                    let s = v.as_str().ok_or_else(|| "这段配置的写法不对".to_owned())?;
                     out.insert(k.clone(), s.to_owned());
                 }
                 out
             }
-            Some(_) => return Err("env must be an object of string values".into()),
+            Some(_) => return Err("这段配置的写法不对".into()),
         };
         let (clean_name, clean_cmd) = validate_stdio(trimmed_name, command, &args, &env)?;
         return Ok(ImportedMcpSpec {
@@ -204,7 +202,7 @@ fn parse_mcp_json_entry(name: &str, value: &Value) -> Result<ImportedMcpSpec, St
     }
 
     if url.is_empty() {
-        return Err("Server entry must specify either command or https:// url".into());
+        return Err("要填命令或 https:// 开头的地址".into());
     }
     named(trimmed_name, url)?;
     let api_key = obj
@@ -236,7 +234,7 @@ struct ParsedMcpImport {
 
 fn parse_mcp_json_config_with_skips(raw: &str) -> Result<ParsedMcpImport, String> {
     if raw.len() > MCP_IMPORT_MAX_RAW_BYTES {
-        return Err("Config JSON exceeds 256 KiB limit".into());
+        return Err("配置太长，最多 256 KB".into());
     }
     let root: Value =
         serde_json::from_str(raw.trim()).map_err(|_| "Invalid MCP JSON config".to_owned())?;
@@ -246,17 +244,15 @@ fn parse_mcp_json_config_with_skips(raw: &str) -> Result<ParsedMcpImport, String
     let servers = if let Some(wrapped) = root_obj.get("mcpServers") {
         wrapped
             .as_object()
-            .ok_or_else(|| "mcpServers must be a JSON object".to_owned())?
+            .ok_or_else(|| "这段配置的写法不对".to_owned())?
     } else {
         root_obj
     };
     if servers.is_empty() {
-        return Err("No MCP servers found in config".into());
+        return Err("配置里没有 MCP".into());
     }
     if servers.len() > MCP_IMPORT_MAX_ENTRIES {
-        return Err(format!(
-            "At most {MCP_IMPORT_MAX_ENTRIES} MCP servers can be imported at once"
-        ));
+        return Err(format!("一次最多导入 {MCP_IMPORT_MAX_ENTRIES} 个 MCP"));
     }
     let mut specs = Vec::new();
     let mut skipped = Vec::new();
@@ -369,12 +365,71 @@ fn connector_scope_error(
         })
 }
 
-// Only an explicit 401 from an anonymous probe indicates a sign-in is needed.
-// Compare the suffix because the connector name is chosen by its owner.
-fn needs_sign_in(entry: &Value) -> bool {
-    entry["error"]
-        .as_str()
-        .is_some_and(|message| message.ends_with(" answered HTTP 401"))
+/// Whether the request failed on the way: no answer, or one that broke off.
+pub(crate) fn unreachable(error: &str) -> bool {
+    error.starts_with("Connector request failed (")
+        || error.starts_with("Could not reach ")
+        || error == "Connector response could not be read"
+        || error.ends_with(" did not answer")
+        || error.ends_with(" did not finish its answer")
+}
+
+/// What a failure says on the app page. The saved text keeps its technical words, because
+/// `needs_sign_in` and the callers of a refused refresh match on them. `keyed`: it runs on a
+/// pasted key.
+fn plain_error(c: &Connector, keyed: bool, error: &str) -> String {
+    let name = c.name;
+    // The name is the owner's own for an added server, so only what follows it is read.
+    let said = error.strip_prefix(name).unwrap_or(error);
+    let key_refused = || format!("{name} 没有接受这个密钥，检查密钥和它的权限后重新填写。");
+    let expired = || "连接授权已过期，请重新连接这个应用。".to_owned();
+    if error == EXPIRED {
+        return "这次登录已过期，请再试一次。".into();
+    }
+    if unreachable(error) {
+        return format!("连不上 {name}，检查网络后再试。");
+    }
+    if said == " did not publish where to sign in" {
+        return format!("没能打开 {name} 的登录页，检查网络和地址后再试。");
+    }
+    if error.starts_with("the token endpoint refused the request") {
+        return expired();
+    }
+    let refused = said.starts_with(" refused the request (");
+    if refused && keyed {
+        return key_refused();
+    }
+    if refused
+        || said.starts_with(" did not publish ")
+        || said == " did not register this app"
+        || error.starts_with("The GitHub relay ")
+        || error == "Token response has no access token"
+        || error == "The connection could not be verified; try again"
+    {
+        return format!("{name} 没有完成这次登录，请再试一次。");
+    }
+    let status = said
+        .strip_prefix(" answered HTTP ")
+        .or_else(|| error.strip_prefix("the token endpoint answered HTTP "))
+        .and_then(|code| code.parse::<u16>().ok());
+    match status {
+        None => error.to_owned(),
+        Some(401 | 403) if keyed => key_refused(),
+        Some(401) => expired(),
+        // The owner's own Google Cloud client: signing in again does not turn an API on.
+        Some(403) if c.auth == Auth::Google => {
+            "Google 拒绝了访问，检查 Google Cloud 里是否启用了这个应用的接口。".into()
+        }
+        Some(403) if c.id.starts_with(ADDED) => {
+            format!("{name} 拒绝了访问，检查地址和你的权限。")
+        }
+        Some(400 | 404 | 405) if c.id.starts_with(ADDED) => {
+            format!("没能打开 {name}，检查地址后再试。")
+        }
+        Some(403) if c.auth == Auth::Mcp => "应用权限不足，请重新连接并授予所需权限。".into(),
+        Some(429 | 500..=599) => "上游服务暂时不可用，请稍后重试。".into(),
+        Some(_) => format!("{name} 暂时用不了，稍后再试。"),
+    }
 }
 
 fn needs_oauth_setup(c: &Connector, saved: &crate::credentials::Entry) -> bool {
@@ -778,9 +833,30 @@ impl Hub {
     pub fn status(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         Ok(self.entry(a, self.connector(id)?))
     }
+    /// Why a sign-in could not start or finish, for its page. The reason stays in the log.
+    pub(crate) fn sign_in_error(&self, id: &str, error: String) -> String {
+        let Ok(c) = self.connector(id) else {
+            return error;
+        };
+        let told = plain_error(c, false, &error);
+        if told != error {
+            let error: String = error.chars().take(200).collect();
+            eprintln!("connector {}: sign-in failed: {error:?}", c.id);
+        }
+        told
+    }
+    // Only an explicit 401 from an anonymous probe indicates a sign-in is needed.
+    // Compare the suffix because the connector name is chosen by its owner.
+    fn needs_sign_in(&self, id: &str) -> bool {
+        self.store.with_entry(id, |e| {
+            e.and_then(|e| e.error.as_deref())
+                .is_some_and(|message| message.ends_with(" answered HTTP 401"))
+        })
+    }
     fn entry(&self, a: &crate::App, c: &Connector) -> Value {
         let saved = self.store.get(c.vault).unwrap_or_default();
         let filled = |key: &str| saved.fields.get(key).is_some_and(|v| !v.is_empty());
+        let keyed = matches!(c.auth, Auth::Apple | Auth::Token) || filled("api_token");
         let mut status = self.store.get(c.id).unwrap_or_default();
         let linked = linked(c, &saved);
         let scope_error = connector_scope_error(a.hooks.policy().shared(a), c, &saved);
@@ -813,7 +889,7 @@ impl Hub {
             },
             "account": status.account,
             "verified_at": status.verified_at,
-            "error": status.error,
+            "error": status.error.as_deref().map(|error| plain_error(c, keyed, error)),
             // 1Password runs through its CLI; without one the page offers to install it.
             "cli_missing": c.auth == Auth::OnePassword && crate::credentials::op_missing(a),
             // Only the host for HTTPS servers; for stdio servers, expose transport, command, args,
@@ -1115,7 +1191,7 @@ impl Hub {
         );
         let c = self.keep(&id, name, url, key, false)?;
         let tried = self.verify(a, &id).await?;
-        if key.is_empty() && needs_sign_in(&tried) {
+        if key.is_empty() && self.needs_sign_in(&id) {
             self.clear_anonymous(c)?;
             return Ok(self.entry(a, c));
         }
@@ -1146,7 +1222,7 @@ impl Hub {
     }
     fn mark_import_timeout(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
-        let message = format!("{}: verification timed out", c.name);
+        let message = format!("{} 没有回应，稍后再试。", c.name);
         self.store.update_existing(c.id, |e| {
             e.account = None;
             e.verified_at = None;
@@ -1211,7 +1287,7 @@ impl Hub {
             if existing_names.contains(&norm) {
                 skipped.push(json!({
                     "name": spec.name,
-                    "reason": "Duplicate connector name",
+                    "reason": "已有同名的 MCP",
                 }));
                 continue;
             }
@@ -1260,7 +1336,7 @@ impl Hub {
                 }
                 let row = match tokio::time::timeout(budget, self.verify(a, &id)).await {
                     Ok(Ok(entry)) => {
-                        if is_http_open && needs_sign_in(&entry) {
+                        if is_http_open && self.needs_sign_in(&id) {
                             if let Ok(c) = self.connector(&id) {
                                 let _ = self.clear_anonymous(c);
                                 return (index, name, Ok(self.entry(a, c)));
@@ -1562,19 +1638,19 @@ impl Hub {
                 },
             )
             .await?;
-        if !result["status"]
-            .as_u64()
-            .is_some_and(|s| (200..300).contains(&s))
-        {
-            return Err(format!(
-                "HTTP {}：{}",
-                result["status"],
-                preview(&result["data"])
-            ));
-        }
+        let status = &result["status"];
+        let answered = status.as_u64().is_some_and(|s| (200..300).contains(&s));
         // Slack answers every call with HTTP 200 and says no in the body.
-        if result["data"]["ok"] == false {
-            return Err(preview(&result["data"]));
+        let refused = answered && result["data"]["ok"] == false;
+        if !answered || refused {
+            eprintln!("connector {}: check answered HTTP {status}", c.id);
+        }
+        if !answered {
+            return Err(format!("{} answered HTTP {status}", c.name));
+        }
+        if refused {
+            let why = preview(&result["data"]["error"]);
+            return Err(format!("{} refused the request ({why})", c.name));
         }
         if c.id == "google_ads"
             && !result["data"]["resourceNames"]

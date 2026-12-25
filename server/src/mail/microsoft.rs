@@ -583,10 +583,10 @@ mod tests {
         let a = crate::solo_app();
         let f = fixture(&a).await;
         for (code, why) in [
-            (Some("denied"), "Microsoft 没有完成这次登录：the token endpoint refused the request (invalid_grant)"),
+            (Some("denied"), "Microsoft 没有完成这次登录，重新试一次"),
             (Some("short"), "Microsoft 没有给出长期登录"),
             (Some("refused"), MICROSOFT_REFUSED),
-            (Some("no-smtp"), "SmtpClientAuthentication is disabled"),
+            (Some("no-smtp"), "没有开放 SMTP 发信"),
             (None, "Microsoft 那边没有同意这次登录"),
         ] {
             let (_, state) = f.begin();

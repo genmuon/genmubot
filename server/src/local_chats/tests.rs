@@ -241,13 +241,16 @@ fn injected_blocks_do_not_hide_what_the_person_said() {
 #[test]
 fn ids_and_stored_paths_cannot_leave_the_stores() {
     let d = tempfile::tempdir().unwrap();
-    codex_fixture(d.path());
+    let rollout = codex_fixture(d.path());
     claude_fixture(d.path());
     let r = roots(d.path());
     assert!(transcript(&r, "codex", "exec-1", MESSAGE_LIMIT).is_err());
     assert!(transcript(&r, "claude", "../../etc/passwd", MESSAGE_LIMIT).is_err());
     assert!(transcript(&r, "claude", "missing", MESSAGE_LIMIT).is_err());
     assert!(transcript(&r, "other", "x", MESSAGE_LIMIT).is_err());
+    fs::remove_file(rollout).unwrap();
+    let gone = transcript(&r, "codex", "real-1", MESSAGE_LIMIT).unwrap_err();
+    assert!(gone.contains("排查日志"), "{gone}");
 }
 #[test]
 fn long_transcripts_keep_the_newest_messages() {

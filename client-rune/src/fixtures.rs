@@ -3786,9 +3786,9 @@ pub fn tool_permission_notice(s: &mut State) {
                 "reason":"execution_permission","tool":"Bash",
                 "message":loc(
                     s,
-                    "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。",
-                    "The engine blocked this step. A read-only Bot needs a higher Files permission in Bot Settings to edit files or run commands; server data, secrets, and other users' files always stay protected; any step not approved on its card is also blocked.",
-                    "エンジンがこの手順を拒否しました。読み取り専用の Bot がファイル編集やコマンド実行を行うには、Bot 設定で「ファイル」権限を上げる必要があります。サーバーデータ・シークレット・他人のファイルは常に保護され、カードで許可されていない操作も同様に拒否されます。",
+                    "当前文件权限不允许这一步，所以没有做。",
+                    "The current file access doesn't allow this step, so it wasn't done.",
+                    "現在のファイルの権限ではこの操作ができないため、実行しませんでした。",
                 )
             }),
         ),

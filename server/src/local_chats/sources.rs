@@ -2,6 +2,8 @@
 use super::*;
 
 pub(super) const NO_CODEX: &str = "No Codex history on this computer";
+const UNREAD: &str = "没能读取这些对话";
+const GONE: &str = "选中的对话里有一段已经不在了，取消勾选后再试";
 pub(super) fn open_codex(root: &FsPath) -> Result<Connection, String> {
     let version = |p: &PathBuf| -> Option<u32> {
         p.file_name()?
@@ -22,11 +24,11 @@ pub(super) fn open_codex(root: &FsPath) -> Result<Connection, String> {
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|_| "Cannot open Codex history")?;
+    .map_err(|_| UNREAD)?;
     c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(|_| "Cannot secure Codex reader")?;
+        .map_err(|_| UNREAD)?;
     c.busy_timeout(std::time::Duration::from_secs(2))
-        .map_err(|_| "Cannot configure Codex reader")?;
+        .map_err(|_| UNREAD)?;
     Ok(c)
 }
 /// `name` is what Codex itself shows; `title` can be the injected block rather than the request.
@@ -41,7 +43,7 @@ pub(super) fn list_codex(root: &FsPath, own: &FsPath) -> Result<Vec<Chat>, Strin
     let c = open_codex(root)?;
     let mut q = c
         .prepare("SELECT id,COALESCE(name,''),COALESCE(title,''),COALESCE(first_user_message,''),cwd,updated_at,COALESCE(source,''),COALESCE(thread_source,''),archived,COALESCE(originator,'') FROM threads ORDER BY updated_at DESC LIMIT 3000")
-        .map_err(|_| "Unknown Codex history format")?;
+        .map_err(|_| UNREAD)?;
     let rows = q
         .query_map([], |r| {
             let source: String = r.get(6)?;
@@ -65,7 +67,7 @@ pub(super) fn list_codex(root: &FsPath, own: &FsPath) -> Result<Vec<Chat>, Strin
                 cwd,
             })
         })
-        .map_err(|_| "Unknown Codex history format")?;
+        .map_err(|_| UNREAD)?;
     Ok(rows.flatten().collect())
 }
 /// The database names the transcript file; it still has to sit inside the Codex folder.
@@ -81,18 +83,21 @@ pub(super) fn codex_transcript(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
-        .map_err(|_| "Unknown Codex history format")?
-        .ok_or("Unknown conversation")?;
-    let path = FsPath::new(&path)
-        .canonicalize()
-        .map_err(|_| "This conversation's transcript is no longer on disk")?;
-    let root = root
-        .canonicalize()
-        .map_err(|_| "Cannot resolve Codex folder")?;
+        .map_err(|_| UNREAD)?
+        .ok_or(GONE)?;
+    let title = codex_title(&name, &title, &first);
+    let path = FsPath::new(&path).canonicalize().map_err(|_| {
+        if title.is_empty() {
+            GONE.to_owned()
+        } else {
+            format!("「{title}」的文件已经不在了，取消勾选后再试")
+        }
+    })?;
+    let root = root.canonicalize().map_err(|_| UNREAD)?;
     if !path.starts_with(root) || path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-        return Err("Transcript path is outside the Codex folder".into());
+        return Err(UNREAD.into());
     }
-    Ok((path, codex_title(&name, &title, &first), cwd))
+    Ok((path, title, cwd))
 }
 fn claude_files(root: &FsPath) -> Vec<PathBuf> {
     // `projects` itself may be a link, to another disk say; nothing inside may lead out of it.
@@ -324,7 +329,7 @@ pub(super) fn read_codex(path: &FsPath, limit: usize) -> Result<Transcript, Stri
             transcript.push(role, text, when(&v));
         }
     })
-    .map_err(|_| "Cannot read the transcript")?;
+    .map_err(|_| UNREAD)?;
     Ok(transcript)
 }
 pub(super) fn read_claude(path: &FsPath, limit: usize) -> Result<Transcript, String> {
@@ -346,7 +351,7 @@ pub(super) fn read_claude(path: &FsPath, limit: usize) -> Result<Transcript, Str
             }
         }
     })
-    .map_err(|_| "Cannot read the transcript")?;
+    .map_err(|_| UNREAD)?;
     Ok(transcript)
 }
 pub(super) fn claude_file(root: &FsPath, id: &str) -> Result<PathBuf, String> {
@@ -354,7 +359,7 @@ pub(super) fn claude_file(root: &FsPath, id: &str) -> Result<PathBuf, String> {
     claude_files(root)
         .into_iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
-        .ok_or_else(|| "Unknown conversation".to_string())
+        .ok_or_else(|| GONE.to_string())
 }
 
 #[cfg(test)]

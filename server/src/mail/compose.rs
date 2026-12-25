@@ -50,6 +50,54 @@ pub(super) fn smtp(a: &Account) -> Result<AsyncSmtpTransport<Tokio1Executor>, St
         .timeout(Some(WAIT))
         .build())
 }
+/// Why the outgoing server turned the sign-in away.
+pub(super) fn outgoing_refused(a: &Account, e: &lettre::transport::smtp::Error) -> String {
+    note("the outgoing server refused the sign-in", e);
+    if a.google {
+        return GOOGLE_REFUSED.into();
+    }
+    if !a.microsoft {
+        return OUTGOING.into();
+    }
+    let said = e.to_string();
+    // Microsoft says when sending over SMTP is switched off, which signing in again cannot fix.
+    if said.contains("SmtpClientAuthentication is disabled") || said.contains("5.7.139") {
+        "这个 Outlook 邮箱没有开放 SMTP 发信。公司或学校的邮箱请找管理员打开。".into()
+    } else {
+        "Outlook 的发信服务器没有接受这次登录，重新登录后再试".into()
+    }
+}
+const LETTER_REFUSED: &str = "发信服务器没有接受这封信";
+/// Why a letter did not go out. The server's words can quote it, so only their code is logged.
+pub(super) fn unsent(a: &Account, e: &lettre::transport::smtp::Error) -> String {
+    let Some(code) = e.status().map(u16::from) else {
+        note("sending failed", e);
+        // Known limit: the library tells a connection never made only in its words.
+        return if e.is_tls() || e.to_string().starts_with("Connection error") {
+            UNREACHABLE
+        } else if e.is_client() {
+            LETTER_REFUSED
+        } else {
+            "没收到发信服务器的回应，这封信可能已经发出去了。"
+        }
+        .into();
+    };
+    if matches!(code, 530 | 534 | 535) {
+        return outgoing_refused(a, e);
+    }
+    note("the outgoing server refused a letter", code);
+    // 552 also means a blocked attachment or a full mailbox.
+    let said = e.to_string().to_ascii_lowercase();
+    let too_large = ["5.3.4", "5.2.3", "size", "too large"]
+        .iter()
+        .any(|words| said.contains(words));
+    match code {
+        552 if too_large => "附件太大，发信服务器没有接受",
+        500.. => LETTER_REFUSED,
+        _ => "发送失败，请稍后再试",
+    }
+    .into()
+}
 #[derive(Clone, Copy)]
 pub(super) enum Caller<'a> {
     Owner(&'a App),
@@ -388,7 +436,7 @@ pub(super) async fn send(
     smtp(a)?
         .send(message.clone())
         .await
-        .map_err(|e| format!("发送失败：{e}"))?;
+        .map_err(|e| unsent(a, &e))?;
     // Gmail and Microsoft file what they relay by themselves; the rest only keep what a client
     // puts in Sent.
     let filed = a.pop

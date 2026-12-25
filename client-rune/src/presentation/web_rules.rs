@@ -670,15 +670,18 @@ pub(crate) const LIMIT_UNKNOWN: &str = "模型的额度用完了或请求太频�
 pub(crate) const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达上限，请检查用量和账单";
 const RATE_LIMIT: &str = "请求太频繁，请稍后重试";
 pub(crate) const CONTEXT_FULL: &str = "上下文已满";
+/// A bare 413: one large picture and a long history both cause it.
+pub(crate) const REQUEST_TOO_LARGE: &str = "这次发送的内容太大";
 pub(crate) const OUTPUT_LIMIT: &str = "回答太长，超出了模型一次能写的长度，可以让 Bot 分几次写";
 pub(crate) const VENDOR_NOT_FOUND: &str = "找不到所选模型或接口地址，请检查模型名称和供应商地址";
 pub(crate) const CONTENT_FILTERED: &str = "回答被模型供应商的安全策略拦截，请调整提示词后重试";
 pub(crate) const NON_SSE_RESPONSE: &str =
     "模型供应商返回的不是流式接口数据，请检查供应商接口地址是否正确";
-const VENDOR_AUTH_DENIED: &str =
+const VENDOR_AUTH_DENIED: &str = "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型";
+/// How the server ended such a run before, in turns already saved.
+const VENDOR_AUTH_DENIED_BEFORE: &str =
     "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
-const CLI_AUTH_FAILED: &str =
-    "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态";
+const CLI_AUTH_FAILED: &str = "这个模型还没有登录，或登录已经失效";
 
 // Priority causes outrank any HTTP status code (e.g. Anthropic reports credit balance as 400).
 const PRIORITY_CAUSES: &[(&[&str], &str)] = &[
@@ -793,6 +796,9 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     {
         return t(crate::composition::models::GEMINI_SOURCE_REQUIRED, &[]);
     }
+    if text == VENDOR_AUTH_DENIED_BEFORE {
+        return t(VENDOR_AUTH_DENIED, &[]);
+    }
     // Compacting fixes a full context whatever status came with it: the server's
     // `is_context_length_error` words, plus Claude Code's and Codex's own notices.
     // Known limit: the stderr fallback in `ending` reads its lines through here too, so on a run
@@ -810,7 +816,7 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         return t(SPEND_LIMIT, &[]);
     }
     if http_status == Some(413) {
-        return t(CONTEXT_FULL, &[]);
+        return t(REQUEST_TOO_LARGE, &[]);
     }
     if (http_status.is_none() || matches!(http_status, Some(400 | 422)))
         && SAFETY_NEEDLES.iter().any(|words| said.contains(words))
@@ -866,8 +872,12 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         } else {
             CLI_AUTH_FAILED
         }
-    } else if text.starts_with("Cannot launch ") {
-        "这个模型的程序还没装好，到设置的模型页安装"
+    } else if text
+        // A routine's own line says more around it: which one, and that it is paused.
+        .split_once("Cannot launch ")
+        .is_some_and(|(before, _)| before.is_ascii())
+    {
+        "这个模型的程序还没装好"
     } else if http_status == Some(429)
         || rate_limit
         || standalone_429
@@ -882,6 +892,8 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         }
     } else if any(NETWORK_NEEDLES) {
         "连不上模型服务，检查网络后重试"
+    } else if text.contains("upstream returned an empty response") {
+        "模型没有返回内容，请重试"
     } else if text.starts_with("今天的用量到上限了") && text.contains("公司 → 用量")
     {
         "今天的用量到上限了，明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限"
@@ -1026,7 +1038,8 @@ pub struct Ending {
     /// Details of the last automatic fallback during this turn, if any.
     pub fallback: Option<FallbackNotice>,
     pub reasons: Vec<String>,
-    /// Failure lines an engine or CLI wrote in its own words, kept out of `reasons`.
+    /// Failure lines an engine or CLI wrote in its own words and the HTTP status, kept out of
+    /// `reasons`.
     pub detail: Vec<String>,
     /// Genmubot stopped or restarted under the run (the server's `interrupted` event).
     pub interrupted: bool,
@@ -1118,6 +1131,7 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         SPEND_LIMIT,
         RATE_LIMIT,
         CONTEXT_FULL,
+        REQUEST_TOO_LARGE,
         OUTPUT_LIMIT,
         CONTENT_FILTERED,
     ]
@@ -1147,7 +1161,7 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         reasons = vec![cause];
     }
     if let Some(status) = http_status {
-        reasons.push(format!("HTTP {status}"));
+        detail.push(format!("HTTP {status}"));
     }
     (!reasons.is_empty() || fallback.is_some() || interrupted || stopped || cut).then_some(Ending {
         fallback,

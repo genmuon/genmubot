@@ -121,10 +121,10 @@ impl ExternalChannel for Slack {
             let me = self
                 .call(&self.bot, "auth.test", &[])
                 .await
-                .map_err(|_| refused())?;
+                .map_err(|error| token_error("Slack", error))?;
             self.call(&self.app, "apps.connections.open", &[])
                 .await
-                .map_err(|_| refused())?;
+                .map_err(|error| token_error("Slack", error))?;
             let (Some(team), Some(user)) = (me["team_id"].as_str(), me["user_id"].as_str()) else {
                 return Err(refused());
             };

@@ -73,7 +73,7 @@ impl ExternalChannel for Discord {
             let refused = || bad("Discord 没有接受这个令牌");
             let me = Self::call(self.request(Method::GET, "/users/@me"))
                 .await
-                .map_err(|_| refused())?;
+                .map_err(|error| token_error("Discord", error))?;
             let user = me["id"].as_str().ok_or_else(refused)?;
             let app = Self::call(self.request(Method::GET, "/oauth2/applications/@me"))
                 .await

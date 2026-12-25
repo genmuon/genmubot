@@ -265,8 +265,7 @@ fn fallback_stops_for_unconfirmed_or_missing_results() {
 #[test]
 fn fallback_refuses_replay_when_operation_history_does_not_fit() {
     let seen: Vec<_> = (0..20).map(|id| json!({"type":"item.completed","item":{"id":format!("tool-{id}"),"type":"mcp_tool_call","tool":"send_mail","status":"completed","result":{"message_id":format!("mail-{id}"),"details":"x".repeat(600)}}})).collect();
-    let error = done_so_far(&seen).unwrap_err();
-    assert!(error.contains("已停止自动切换") && error.contains("不要直接重试原请求"));
+    assert_eq!(done_so_far(&seen).unwrap_err(), UNSAFE_FALLBACK);
     // Even one result must never be cut to fit: its return ID may be at the end.
     assert!(done_so_far(&[json!({"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0,"aggregated_output":"x".repeat(8000)}})]).is_err());
 }

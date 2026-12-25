@@ -292,7 +292,7 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             let authorized = || {
                 let status = account(t, &scope)?;
                 if card.as_ref().is_some_and(|c| !status.allows_bot(&c.owner)) {
-                    return Err("暂时打不开，请检查数据来源和访问权限。".to_owned());
+                    return Err("这个 Bot 还没有获得访问权限。".to_owned());
                 }
                 Ok(status)
             };
@@ -304,7 +304,7 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             let letter: Letter = parsed(t.get(&path)?)?;
             authorized()?;
             if card.is_some() && letter.id != id {
-                return Err("暂时打不开，请检查数据来源和访问权限。".to_owned());
+                return Err("这一项现在打不开。".to_owned());
             }
             Outcome::Read(letter, card)
         }

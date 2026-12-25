@@ -517,19 +517,23 @@ fn feedback(s: &State, k: &Kit, widget: Option<&str>) -> El {
         None => s.content_status.as_deref(),
     };
     if let Some(status) = status {
-        body = body.child(
+        // Every other status is a failure.
+        let reading =
+            matches!(status, "正在读取内容…" | "正在打开文件…") || status == tr("正在读取…");
+        let line = if reading {
             text(genmubot_client_core::i18n::t_server(status))
-                .key("content-status")
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere()
-                .px(if widget.is_some() {
-                    12.0
-                } else {
-                    super::reader::SIDE
-                })
-                .pb(10.0),
-        );
+        } else {
+            super::field::field_error(k, status)
+        };
+        let side = if widget.is_some() {
+            12.0
+        } else {
+            super::reader::SIDE
+        };
+        body = body.child(line.key("content-status").px(side).pb(10.0));
     }
     body
 }
@@ -693,7 +697,28 @@ pub(super) fn mail(s: &State, k: &Kit, id: &str) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, mail};
+    use super::{State, feedback, mail, tr};
+
+    #[test]
+    fn a_failed_open_reads_as_an_error_and_progress_does_not() {
+        for (status, failed) in [
+            (tr("正在读取…"), false),
+            ("正在打开文件…".into(), false),
+            ("后台尚未连接，暂时无法打开内容。".into(), true),
+        ] {
+            let mut rt = rune::Runtime::new(
+                State {
+                    content_status: Some(status),
+                    ..State::default()
+                },
+                |s, _| feedback(s, &crate::theme::kit(false), None),
+                (400.0, 200.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert_eq!(rt.elements().iter().any(|e| e.role == "alert"), failed);
+        }
+    }
 
     #[test]
     fn a_widget_pane_s_header_keys_grow_for_a_finger_on_a_phone() {

@@ -1625,6 +1625,7 @@ fn a_failed_turn_is_named_by_its_real_cause() {
             "network_or_proxy",
         ),
         (crate::runner::KEY_REFUSED, "认证失效", "cli_auth_expired"),
+        (crate::runner::NOT_SIGNED_IN, "认证失效", "cli_auth_expired"),
         ("API Error: 401", "认证失效", "cli_auth_expired"),
         // Digits inside another number are no status.
         ("line 14013 column 4290", "其他错误", "network_or_proxy"),

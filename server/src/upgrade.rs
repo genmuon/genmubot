@@ -278,7 +278,7 @@ fn gather_migration(roots: Option<&Roots>, input: &MigrationInput) -> Result<Gat
                         }
                     }
                 });
-                read.map_err(|_| "Cannot read the transcript")?;
+                read.map_err(|_| "没能读取这些对话")?;
             }
             let title = chat["title"].as_str().unwrap_or("").to_owned();
             scan(&title, &mut all.secrets);
@@ -791,8 +791,14 @@ pub async fn upgrade(State(a): State<App>, Json(u): Json<Upgrade>) -> ApiResult 
             avatar_material: String::new(),
         },
         |project| {
-            batches = export(&a, project, &all, &known, &u.secrets)
-                .map_err(|e| bad(format!("没能准备 Bot 的导入：{e}")))?;
+            batches = export(&a, project, &all, &known, &u.secrets).map_err(|e| {
+                eprintln!("bot import was not written: {e}");
+                bad(if e.kind() == std::io::ErrorKind::StorageFull {
+                    "磁盘空间不够，腾出空间后再试"
+                } else {
+                    "没能准备 Bot 的导入，请重试"
+                })
+            })?;
             Ok(())
         },
     )

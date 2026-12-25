@@ -485,14 +485,14 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
             waiting,
             move |s| read_one(s, &bot, channel),
         );
-        let detail = error(s, &path, k).map(|notice| {
+        let detail = s.bot_details.errors.get(&path).map(|error| {
             col()
                 .w_full()
                 .min_w(0.0)
                 .px(10.0)
                 .pt(2.0)
                 .pb(10.0)
-                .child(notice)
+                .child(super::super::field::field_error(k, error))
         });
         (status, retry, detail)
     } else if unlinked_active {

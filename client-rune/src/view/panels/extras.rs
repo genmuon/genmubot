@@ -1163,6 +1163,22 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         }
         menu = menu.raw(controls.child(retry), wide - 8.0, 44.0);
         fixed += 48.0;
+        // A finger cannot hover for the tooltip.
+        if let Some(CatalogueRead::Failed(error)) = read
+            && (crate::view::quota::PHONE || crate::view::island_dock::narrow(s))
+        {
+            let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
+            let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+            let (_, words) =
+                rune::text::measure_with(&tr(error), &[], style, Some(wide - 24.0), wrap);
+            let height = words + 8.0;
+            menu = menu.raw(
+                note(error, k).key("model-node-read-reason").px(8.0).pb(8.0),
+                wide - 8.0,
+                height,
+            );
+            fixed += height + 4.0;
+        }
     }
     let target = ModelTarget {
         bot: id.to_owned(),
@@ -1440,5 +1456,25 @@ mod history_tests {
 
         let main_rt = render(base_state(None));
         assert!(main_rt.find("model-scope").is_none());
+    }
+
+    #[test]
+    fn a_narrow_window_reads_why_the_model_list_failed_without_a_tooltip() {
+        use super::*;
+        use rune::{Env, Runtime};
+
+        for (width, shown) in [(390.0, true), (1180.0, false)] {
+            let mut s = State::default();
+            crate::fixtures::model_picker(&mut s);
+            let path = s.providers_path(s.model_menu.target.as_deref());
+            s.chat_model_reads
+                .insert(path, CatalogueRead::Failed("offline".into()));
+            let mut rt = Runtime::new(s, crate::view::view, (width, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.find("model-node-read-error").is_some(), "{width}");
+            assert_eq!(rt.find("model-node-read-reason").is_some(), shown);
+        }
     }
 }

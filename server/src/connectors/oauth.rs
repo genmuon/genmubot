@@ -134,6 +134,7 @@ const MICROSOFT_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oaut
 const MICROSOFT_APP: &str = "e5a082e4-dfba-48e3-9eaf-4d5036f9dc3b";
 /// A mailbox over IMAP and SMTP, and a refresh token so the owner signs in once.
 const MICROSOFT_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access";
+const MICROSOFT_UNFINISHED: &str = "Microsoft 没有完成这次登录，重新试一次";
 const MICROSOFT_AGAIN: &str = "Microsoft 登录没能续上，稍后再试；一直不行就重新登录这个邮箱";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,10 +318,14 @@ impl Hub {
         let granted = self
             .post_token(&self.token_url(MICROSOFT_TOKEN_URL), &form)
             .await
-            // Microsoft's own word (`invalid_client`, `invalid_grant`…) goes on to the owner: it
-            // tells a registration that is off from a page left open too long.
-            .map_err(|error| format!("Microsoft 没有完成这次登录：{error}"))?;
-        let fields = microsoft_fields(&granted).ok_or("Microsoft 没有完成这次登录，重新试一次")?;
+            .map_err(|error| {
+                // Microsoft's own word (`invalid_client`, `invalid_grant`…) tells a registration
+                // that is off from a page left open too long.
+                let error: String = error.chars().take(200).collect();
+                eprintln!("mail: Microsoft sign-in failed: {error:?}");
+                MICROSOFT_UNFINISHED
+            })?;
+        let fields = microsoft_fields(&granted).ok_or(MICROSOFT_UNFINISHED)?;
         // Without one the mailbox would stop working within the hour.
         if !fields.contains_key("refresh_token") {
             return Err("Microsoft 没有给出长期登录，重新试一次".into());
@@ -730,7 +735,7 @@ impl Hub {
                     .fields
                     .get("client_id")
                     .cloned()
-                    .ok_or("Save the Google OAuth client first")?;
+                    .ok_or("请先填写并保存此连接器的设置。")?;
                 let secret = saved.fields.get("client_secret").cloned();
                 let mut scopes: Vec<_> = CONNECTORS
                     .iter()
