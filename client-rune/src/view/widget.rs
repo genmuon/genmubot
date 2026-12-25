@@ -419,7 +419,7 @@ impl Live {
             manifest: item["manifest"].clone(),
             bot_id: item["bot_id"].as_str().map(str::to_owned),
             data_version: item["data_version"].as_str().unwrap_or_default().to_owned(),
-            width: 270.0,
+            width: UNMEASURED,
             ..Self::default()
         }
     }
@@ -707,6 +707,9 @@ impl Job {
     }
 }
 
+/// A pane's width until it is measured, the strip its scroll bar takes included.
+const UNMEASURED: f32 = 278.0;
+
 fn initial_width(s: &State, id: &str) -> f32 {
     if let Some(&w) = s.widgets.pane_widths.get(id)
         && w >= 40.0
@@ -721,7 +724,7 @@ fn initial_width(s: &State, id: &str) -> f32 {
     if (64.0..=520.0).contains(&pane) {
         (pane - 24.0).max(40.0)
     } else {
-        270.0
+        UNMEASURED
     }
 }
 
@@ -1365,6 +1368,14 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
         tx.wake_after(w.max(Duration::from_millis(16)));
     }
     changed
+}
+
+/// A scene is drawn once, before its pane is measured: this is what a docked one measures.
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn fixture_docked(s: &mut State) {
+    for live in s.widgets.live.values_mut() {
+        live.width = 252.0;
+    }
 }
 
 /// Headless scenes load a widget's code and sources without a server.

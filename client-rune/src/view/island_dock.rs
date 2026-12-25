@@ -6691,14 +6691,15 @@ mod tests {
             // The top card, in window points like the pointer.
             let (rect, _) = rt.presented("widget-card-r.0").expect("a card was drawn");
             // The card's own title, a PR row in it (which opens on a click and is quoted on its
-            // own), and a pressable stat.
+            // own), and the source that stands over a card without a title.
             let face = (rect[0] + 20.0, rect[1] + 12.0);
             let row = rt.find("widget-row-r.0.0.0").unwrap();
-            let stat = rt.find("widget-stat-r.1.0.0").unwrap();
+            let (rect, _) = rt.presented("widget-card-r.1").expect("a second card");
+            let source = (rect[0] + 40.0, rect[1] + 20.0);
             for (part, from, card) in [
                 ("face", face, "GitHub"),
                 ("row", row, "修登录过期"),
-                ("stat", stat, "今日"),
+                ("source", source, "今日"),
             ] {
                 rt.state.composition = Default::default();
                 assert!(
@@ -6733,6 +6734,39 @@ mod tests {
                 "zoom {zoom}: a click on the row still opens it"
             );
             rt.state.actions.clear();
+            // A figure that can be pressed carries its card too.
+            rt.update(|s, _| {
+                crate::view::widget::fixture_load(
+                    s,
+                    "fixture-widget",
+                    r#"widget({ view: () => card({ source: "步数" },
+                      stat({ label: "今天", value: "8,204", press: () => {} })) })"#,
+                    json!({}),
+                );
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let stat = rt.elements();
+            let stat = stat
+                .iter()
+                .find(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("widget-stat-"))
+                })
+                .expect("a stat was drawn")
+                .rect;
+            rt.state.composition = Default::default();
+            assert!(drag_to_chat(
+                &mut rt,
+                (stat[0] + stat[2] / 2.0, stat[1] + stat[3] / 2.0)
+            ));
+            let reply = rt.state.selected_references().reply;
+            assert!(
+                reply.as_ref().is_some_and(|r| r.text.contains("步数")),
+                "zoom {zoom}: {reply:?}"
+            );
         }
     }
 

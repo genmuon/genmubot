@@ -519,14 +519,14 @@ fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),
         r#"widget({ view: () => card({ title: "格" },
-  grid({ min: 100 }, ...[1, 2, 3].map((n) => stat({ label: `第${n}`, value: n }))),
+  grid({ min: 100 }, ...[1, 2, 3].map((n) => stack(text(`第${n}`)))),
   columns(draw({ width: 100, height: 100, shapes: [] }), pairs([["餐饮", "$32,100.00", "accent"]]))) })"#,
     );
     let all = rt.elements();
     let (first, second, third) = (
-        el_key_rect(&all, "widget-stat-r.0.0"),
-        el_key_rect(&all, "widget-stat-r.0.1"),
-        el_key_rect(&all, "widget-stat-r.0.2"),
+        el_key_rect(&all, "widget-stack-r.0.0"),
+        el_key_rect(&all, "widget-stack-r.0.1"),
+        el_key_rect(&all, "widget-stack-r.0.2"),
     );
     // Two to a row here: the third sits alone under the first, no wider than it.
     assert_eq!((first[1], third[0]), (second[1], first[0]));
@@ -543,17 +543,202 @@ fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
 }
 
 #[test]
+fn a_widget_card_is_named_on_top_and_its_figures_and_rows_line_up() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ source: "未来五天" },
+  grid({ min: 56 }, ...["19°", "21°", "16°", "15°", "18°"].map((t, n) => stat({ label: `第${n}`, value: t }))),
+  grid({ min: 56 }, stat({ label: "收入", value: "$132,1" }), stat({ label: "支出", value: "$84,21" }), stat({ label: "结余", value: "$47,89" }), stat({ label: "预算", value: "$120,0" })),
+  rows(row({ title: "英伟达", meta: "NVDA", value: "142.62" }, text("+2.31%")),
+    row({ title: "丰田", meta: "7203", value: "2,714.00" }, text("+1.1%"))),
+  slider({ value: 40, change: () => {} })) })"#,
+    );
+    let all = rt.elements();
+    let card = el_key_rect(&all, "widget-card-r");
+    let right = card[0] + card[2] - 12.0;
+    let day = |n: usize| el_key_rect(&all, &format!("widget-stat-r.0.{n}"));
+    // What the card is about stands over it, not at its foot.
+    assert!(el_text_rect(&all, "未来五天")[1] < day(0)[1]);
+    // Five short figures are one even line, each in one piece.
+    for n in 1..5 {
+        assert_eq!((day(n)[1], day(n)[3]), (day(0)[1], day(0)[3]));
+    }
+    // Four longer ones are two lines of two: no line of three with one left over.
+    let sum = |n: usize| el_key_rect(&all, &format!("widget-stat-r.1.{n}"));
+    assert_eq!((sum(1)[1], sum(2)[0]), (sum(0)[1], sum(0)[0]));
+    assert_eq!((sum(3)[1], sum(3)[0]), (sum(2)[1], sum(1)[0]));
+    assert!(sum(2)[1] > sum(0)[1]);
+    // One column for the codes and one for the prices, whatever each row holds.
+    let end = |words: &str| {
+        let at = el_text_rect(&all, words);
+        at[0] + at[2]
+    };
+    for (a, b) in [
+        ("NVDA", "7203"),
+        ("142.62", "2,714.00"),
+        ("+2.31%", "+1.1%"),
+    ] {
+        assert!(
+            (end(a) - end(b)).abs() < 1.0,
+            "{a} {} {b} {}",
+            end(a),
+            end(b)
+        );
+    }
+    // Nothing runs over the card's side.
+    let track = el_key_rect(&all, "widget-slider-r.3");
+    assert!(track[0] + track[2] <= right + 0.5, "{track:?} {card:?}");
+}
+
+#[test]
+fn a_widget_keeps_its_columns_edges_and_control_heights() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => [card({ title: "日程" },
+  rows(row({ title: "周会", value: "10:00" }), row({ title: "对账", value: "13:30" }, badge("下一个", "iris")))),
+  card({ title: "待办" }, check({ label: "续费域名", value: false, change: () => {} }),
+    columns(input({ value: "", placeholder: "加一件事", change: () => {} }), button("添加", () => {}))),
+  card({ title: "占比" }, columns(spacer(), draw({ width: 100, height: 100, shapes: [{ label: [50, 50, "60%"], size: 16 }] }), spacer())),
+  card({ title: "明天" }, empty("没有安排"))] })"#,
+    );
+    let all = rt.elements();
+    let end = |words: &str| {
+        let at = el_text_rect(&all, words);
+        at[0] + at[2]
+    };
+    // One row with a badge does not push its time out of the column.
+    assert!((end("10:00") - end("13:30")).abs() < 1.0);
+    // It does where that would cut another row's title.
+    let long = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ title: "日程" }, rows(
+  row({ title: "和发行方一起核对上个季度的账", value: "10:00" }), row({ title: "对账", value: "13:30" }, badge("下一个", "iris")))) })"#,
+    );
+    let full = el_text_rect(&long.elements(), "10:00");
+    assert!(full[0] > el_text_rect(&long.elements(), "13:30")[0] + 20.0);
+    // Nor does it squeeze a title between its place and what is said about it, and whatever a
+    // list holds starts where the card's name does.
+    let said = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => [card({ title: "账" }, rows(
+  row({ title: "核对上季度的渠道账单", meta: "2h", value: "3" }), row({ title: "对账", value: "4" }, badge("新")))),
+  card({ title: "空" }, rows(empty("没有任务"))),
+  card({ title: "混" }, rows(row({ title: "甲" }), text("乙")))] })"#,
+    );
+    let said = said.elements();
+    let title = "核对上季度的渠道账单";
+    let whole = rune::text::measure(
+        title,
+        &[],
+        crate::theme::font(&crate::theme::kit(false), 13.0, 500.0),
+        None,
+    )
+    .0;
+    assert!(el_text_rect(&said, title)[2] + 0.5 >= whole);
+    let left = |words: &str| el_text_rect(&said, words)[0];
+    assert_eq!(left("没有任务"), left("空"));
+    assert_eq!((left("甲"), left("乙")), (left("混"), left("混")));
+    // A field and the button beside it are one height.
+    let height = |key: &str| el_key_rect(&all, key)[3];
+    assert_eq!(height("widget-input-r.1.1.0"), 32.0);
+    // An empty part starts where the words above it do.
+    assert_eq!(
+        el_text_rect(&all, "没有安排")[0],
+        el_text_rect(&all, "明天")[0]
+    );
+    // A drawing's words sit where its shapes do.
+    let (chart, label) = (
+        el_key_rect(&all, "widget-draw-r.2.0.1"),
+        el_text_rect(&all, "60%"),
+    );
+    let middle = |at: [f32; 4]| at[0] + at[2] * 0.5;
+    assert!(
+        (middle(chart) - middle(label)).abs() < 2.0,
+        "{chart:?} {label:?}"
+    );
+}
+
+#[test]
+fn awkward_words_in_a_widget_stay_inside_their_card_and_off_their_neighbours() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ source: "账" },
+  rows(row({ title: "Review contract", value: "Waiting for legal" }), row({ title: "Pay the invoice", value: "Today" }),
+    text("Updated every morning from the bank")),
+  columns(ring({ value: 1, max: 2 }), pairs([["クレジットカード", "¥32,100", "accent"]])),
+  columns(stat({ label: "余额", value: "$4,820.50", press: () => {} }), text("旁边")),
+  grid({ min: 40 }, ...Array.from({ length: 13 }, (_, n) => stat({ label: `h${n}`, value: "9°" }))),
+  grid({ min: 40 }, stat({ label: "本月", value: "$120,00", press: () => {} }), stat({ label: "范围", value: "Day", press: () => {} }), stat({ label: "全部", value: "All", press: () => {} }))) })"#,
+    );
+    let all = rt.elements();
+    let card = el_key_rect(&all, "widget-card-r");
+    let right = card[0] + card[2] - 12.0;
+    // One long value, or a line of words in the list, takes nothing from another row's title.
+    let (name, value) = (
+        el_text_rect(&all, "Pay the invoice"),
+        el_text_rect(&all, "Today"),
+    );
+    assert!(name[3] < 24.0 && name[2] > 80.0, "{name:?}");
+    assert!(value[0] >= name[0] + name[2] && value[0] + value[2] <= right + 1.0);
+    // A long name in a narrow column folds inside it.
+    let legend = el_text_rect(&all, "クレジットカード");
+    assert!(legend[0] + legend[2] <= right + 1.0, "{legend:?} {card:?}");
+    // A figure stays inside the key it is on.
+    let (key, figure) = (
+        el_key_rect(&all, "widget-stat-r.2.0"),
+        el_text_rect(&all, "$4,820.50"),
+    );
+    assert!(
+        figure[0] + figure[2] <= key[0] + key[2],
+        "{key:?} {figure:?}"
+    );
+    // Thirteen short figures take the few lines they fit on.
+    let hour = |n: usize| el_key_rect(&all, &format!("widget-stat-r.3.{n}"));
+    let mut lines: Vec<i32> = (0..13).map(|n| hour(n)[1] as i32).collect();
+    lines.dedup();
+    assert!(lines.len() <= 3, "{lines:?}");
+    // The last of three keys fills its line instead of leaving a place open.
+    let tile = |n: usize| el_key_rect(&all, &format!("widget-stat-r.4.{n}"));
+    assert_eq!(tile(0)[1], tile(1)[1]);
+    assert!(tile(2)[1] > tile(0)[1] && (tile(2)[0] + tile(2)[2] - right).abs() < 1.0);
+}
+
+#[test]
+fn a_figure_keeps_the_focus_when_fewer_fit_on_a_line() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"let long = false;
+widget({ view: () => card({ title: long ? "长" : "短" },
+  grid({ min: 40 }, stat({ label: "本月", value: long ? "$128,400.00" : "$128", press: () => {} }),
+    stat({ label: "范围", value: "Day", press: () => { long = !long; } }))) })"#,
+    );
+    rt.update(|_, tx| tx.focus("widget-stat-r.0.1", true));
+    rt.frame(0.0);
+    let at = |rt: &rune::Runtime<State>, n: usize| {
+        el_key_rect(&rt.elements(), &format!("widget-stat-r.0.{n}"))[1]
+    };
+    assert_eq!(at(&rt, 0), at(&rt, 1));
+    key_press(&mut rt, Key::Text(" ".into()));
+    settle_rt(&mut rt);
+    assert!(rt.shows("长") && at(&rt, 1) > at(&rt, 0));
+    // The same figure is pressed again, not its neighbour.
+    key_press(&mut rt, Key::Text(" ".into()));
+    settle_rt(&mut rt);
+    assert!(rt.shows("短"));
+}
+
+#[test]
 fn a_grid_beside_another_part_counts_its_own_half_of_the_pane() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),
         r#"widget({ view: () => card({ title: "格" },
-  columns(grid({ min: 100 }, stat({ label: "甲", value: 1 }), stat({ label: "乙", value: 2 })),
+  columns(grid({ min: 100 }, stack(text("甲")), stack(text("乙"))),
     text("旁边"))) })"#,
     );
     let all = rt.elements();
     let (first, second) = (
-        el_key_rect(&all, "widget-stat-r.0.0.0"),
-        el_key_rect(&all, "widget-stat-r.0.0.1"),
+        el_key_rect(&all, "widget-stack-r.0.0.0"),
+        el_key_rect(&all, "widget-stack-r.0.0.1"),
     );
     // Half a pane holds one 100pt cell, not the two the whole pane would: the second goes
     // under the first instead of both being squeezed.
