@@ -372,7 +372,7 @@ fn security_selects(
                     }
                     let access = TIERS[index];
                     if access == Access::Full {
-                        s.bot_details.confirm = Some(Confirmation::FullAccess);
+                        start_confirm(s, Confirmation::FullAccess);
                     } else {
                         queue(
                             s,
@@ -828,11 +828,10 @@ fn node_row(s: &State, k: &Kit, bot: &Value, width: f32, layer: Option<&mut Vec<
         locked(s) || bot["folder_move"]["status"] == "copying",
         move |s, index| {
             if index != chosen && !locked(s) {
-                s.bot_details.confirm = Some(Confirmation::MoveComputer(
-                    ids[index].clone(),
-                    shown[index].clone(),
-                    true,
-                ));
+                start_confirm(
+                    s,
+                    Confirmation::MoveComputer(ids[index].clone(), shown[index].clone(), true),
+                );
             }
         },
         layer,
@@ -929,7 +928,7 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
                 } else {
                     "未安装"
                 };
-                Some(line(name, k).child(muted(tr(status), k)))
+                Some(line_raw(name, k).child(muted(tr(status), k)))
             }));
         } else {
             let message = match report["status"].as_str() {
@@ -1043,7 +1042,9 @@ fn ssh_grant_chip(
         }
         chip.on_press(move |s: &mut State| press(s))
             .on_key(move |s: &mut State, event, tx| {
-                if event.key != rune::Key::Enter || event.mods != rune::Mods::default() {
+                let activate = matches!(&event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(t) if t == " ");
+                if !activate || event.mods != rune::Mods::default() {
                     return false;
                 }
                 if !tx.key_repeat() {
@@ -1240,15 +1241,16 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
             .collect::<Vec<_>>();
         let empty = entries.is_empty();
         if !empty {
-            section =
-                section
-                    .child(heading("SSH 服务器", k))
-                    .children((answer["ssh_enabled"] == false).then(|| {
-                        muted(tr("SSH / SFTP 已关闭，以下授权暂不生效。"), k).wrap_anywhere()
-                    }))
-                    .child(rows(k, entries).key("bot-ssh-deployment"));
+            section = section
+                .child(heading("SSH 服务器", k))
+                .children((answer["ssh_enabled"] == false).then(|| {
+                    card(k).child(
+                        muted(tr("SSH / SFTP 已关闭，以下授权暂不生效。"), k).wrap_anywhere(),
+                    )
+                }))
+                .child(rows(k, entries).key("bot-ssh-deployment"));
         } else {
-            section = section.child(muted(tr("未配置"), k));
+            section = section.child(card(k).child(muted(tr("未配置"), k)));
         }
         if can_manage
             && let Some(id) = bot["id"].as_str()
@@ -1270,8 +1272,10 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                 .self_start(),
             );
         } else if empty {
-            section = section
-                .child(muted(tr("请管理员在团队保险箱配置 SSH / SFTP 连接。"), k).wrap_anywhere());
+            section =
+                section.child(card(k).child(
+                    muted(tr("请管理员在团队保险箱配置 SSH / SFTP 连接。"), k).wrap_anywhere(),
+                ));
         }
     } else if let Some(err) = error(s, &path, k) {
         section = section.child(err).child(
@@ -1306,11 +1310,15 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
         return None;
     }
     let collapsed = s.bot_details.grants_collapsed;
+    let grants_count_label = total_grants.to_string();
     let header_controls = row()
         .gap(6.0)
         .center_y()
         .child(
-            crate::view::badge::badge(total_grants.to_string(), crate::view::badge::Tone::Plain, k)
+            text(grants_count_label.clone())
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_muted)
+                .label(grants_count_label)
                 .key("bot-grants-count"),
         )
         .child(
@@ -1629,12 +1637,16 @@ fn computer_grants<'a>(
         let computer = grant["computer"].as_str().unwrap_or("").to_owned();
         let app = grant["app"].as_str().unwrap_or("").to_owned();
         let shell = tr("运行命令和读写文件");
-        let name = if app == "shell" || app.starts_with("shell:") {
-            shell.as_str()
+        let name = if app == "shell" {
+            shell
+        } else if let Some(member) = app.strip_prefix("shell:").filter(|m| !m.is_empty()) {
+            format!("{shell}\u{2003}{member}")
+        } else if app.starts_with("shell:") {
+            shell
         } else {
-            grant["name"].as_str().unwrap_or(&app)
+            grant["name"].as_str().unwrap_or(&app).to_owned()
         };
-        let revoke = genmubot_client_core::i18n::t("撤销 {0}", &[name]);
+        let revoke = genmubot_client_core::i18n::t("撤销 {0}", &[&name]);
         let computer_name = if computer == "mac" {
             tr("这台 Mac")
         } else {
@@ -1827,10 +1839,12 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
             .py(6.0)
             .gap(8.0)
             .center_y()
+            .flex_wrap()
             .child(
                 col()
                     .min_w(0.0)
                     .grow(1.0)
+                    .flex_basis(160.0)
                     .child(copy(
                         if id == "mac" {
                             crate::view::primary_computer(s, "/computers")
@@ -2041,20 +2055,16 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     let mut header_end = row().gap(8.0).center_y().min_w(0.0).flex_wrap();
     let show_count = total_count > 0 && !loading && !failed;
     if show_count {
+        let count_label = genmubot_client_core::i18n::t(
+            "{0}/{1} 已启用",
+            &[&enabled_count.to_string(), &total_count.to_string()],
+        );
         header_end = header_end.child(
-            crate::view::badge::badge(
-                genmubot_client_core::i18n::t(
-                    "{0}/{1} 已启用",
-                    &[&enabled_count.to_string(), &total_count.to_string()],
-                ),
-                if enabled_count > 0 {
-                    crate::view::badge::Tone::Success
-                } else {
-                    crate::view::badge::Tone::Plain
-                },
-                k,
-            )
-            .key("bot-connectors-count"),
+            text(count_label.clone())
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_muted)
+                .label(count_label)
+                .key("bot-connectors-count"),
         );
     }
     let can_connect = panels::connections::can_reconnect(s, team);
@@ -2095,11 +2105,10 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             ));
     if bot["project_tools_unavailable"] == true {
         section = section.child(
-            muted(
+            card(k).key("bot-project-tools-unavailable").child(muted(
                 tr("这个 Bot 使用你已有的文件夹，当前引擎无法弹出密钥的安全输入框。请勿把密钥发到聊天里。要填写第三方 API 密钥，请新建一个 Bot，让 Genmubot 为它创建工作目录。"),
                 k,
-            )
-            .key("bot-project-tools-unavailable"),
+            )),
         );
     }
     if let Some(error) = error(s, &mailbox_path, k) {
@@ -2243,7 +2252,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         let island = mailbox["island"].as_str().unwrap_or("").to_owned();
         let target = id.clone();
         let on = mailbox["on"] == true;
-        let mut mailbox_row = line(mailbox["address"].as_str().unwrap_or(""), k);
+        let mut mailbox_row = line_raw(mailbox["address"].as_str().unwrap_or(""), k);
         if mail_blocked {
             mailbox_row = mailbox_row.child(muted(tr("公司未开放邮箱"), k));
         }
@@ -2297,15 +2306,17 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
         None => tr("全部仓库"),
         Some(repos) => genmubot_client_core::i18n::t("{0} 个仓库", &[&repos.len().to_string()]),
     };
-    let mut rows =
-        vec![
-            line("仓库", k).child(button(k, "bot-github-repos", summary, false, move |s| {
+    let mut rows = vec![
+        line("仓库", k).child(
+            button(k, "bot-github-repos", summary, false, move |s| {
                 s.bot_details.repos_open = !s.bot_details.repos_open;
                 if s.bot_details.repos_open {
                     crate::view::connector_widget::read_bot_repositories(s, team);
                 }
-            })),
-        ];
+            })
+            .expanded(s.bot_details.repos_open),
+        ),
+    ];
     if !s.bot_details.repos_open {
         return rows;
     }
@@ -2442,6 +2453,7 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
     if err.is_none() && items.is_none_or(Vec::is_empty) {
         return None;
     }
+    let has_err = err.is_some();
     let section = col().w_full().gap(10.0).children(err);
     if items.is_none_or(Vec::is_empty) {
         return Some(section);
@@ -2485,6 +2497,9 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
                     },
                 )),
         );
+    }
+    if entries.is_empty() {
+        return has_err.then_some(section);
     }
     Some(section.child(rows(k, entries)))
 }
@@ -2569,5 +2584,48 @@ mod tests {
         assert_eq!(format_daily_cap(Some(3_000_000)), "3M");
         assert_eq!(format_daily_cap(Some(250_000)), "250K");
         assert_eq!(format_daily_cap(Some(1_500_000)), "1.5M");
+    }
+
+    #[test]
+    fn ssh_grant_chip_toggles_on_space_and_enter() {
+        let state = State::default();
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                let on = s.edits.contains_key("ssh-toggled");
+                ssh_grant_chip(
+                    &k,
+                    "ssh-chip".into(),
+                    "Server, Read".into(),
+                    "Read".into(),
+                    on,
+                    false,
+                    |s| {
+                        s.toggle_edit_flag("ssh-toggled");
+                    },
+                )
+            },
+            (200.0, 60.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.edits.contains_key("ssh-toggled"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.edits.contains_key("ssh-toggled"));
     }
 }

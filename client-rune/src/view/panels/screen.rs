@@ -380,7 +380,9 @@ pub(crate) struct Screen {
 
 impl Screen {
     pub(crate) fn has_active_preedit(&self) -> bool {
-        self.keyboard.preedit().is_some() || self.term.keyboard.preedit().is_some()
+        self.keyboard.preedit().is_some()
+            || self.term.keyboard.preedit().is_some()
+            || self.browser.url_draft.preedit().is_some()
     }
 }
 
@@ -1464,6 +1466,11 @@ pub(super) fn select_display(s: &mut State, display: String) {
     }
     release_active_drag(s);
     s.screen.selected_display = Some(display);
+    s.screen.zoom = 1.0;
+    s.screen.pan = [0.0, 0.0];
+    s.screen.pan_mode = false;
+    s.screen.frame = None;
+    s.screen.frame_width = 0;
     s.screen.hurry.store(true, Ordering::Release);
     reconnect_video(s);
 }
@@ -1514,6 +1521,9 @@ pub(super) fn send_shortcut_key(s: &mut State, key_name: &str) {
 }
 
 pub(super) fn send_clipboard_write(s: &mut State, text: String) {
+    if s.screen.clipboard_in_flight || !can_input(s) {
+        return;
+    }
     let hash = clipboard_hash(&text);
     if ask(s, Ask::ClipboardWrite(text)) {
         s.screen.clipboard_in_flight = true;
@@ -1523,6 +1533,9 @@ pub(super) fn send_clipboard_write(s: &mut State, text: String) {
 }
 
 pub(super) fn request_clipboard_read(s: &mut State, silent: bool) {
+    if s.screen.clipboard_in_flight {
+        return;
+    }
     if ask(s, Ask::ClipboardRead { silent }) {
         s.screen.clipboard_in_flight = true;
     }
@@ -2369,8 +2382,18 @@ pub(crate) fn apply(s: &mut State, request: Request, reply: Result<Answer, Strin
     true
 }
 
+fn close_screen_menus(s: &mut State) {
+    if s.edits
+        .get(crate::view::SELECT_OPEN)
+        .is_some_and(|edit| edit.text.starts_with("screen-"))
+    {
+        s.edits.remove(crate::view::SELECT_OPEN);
+    }
+}
+
 pub(crate) fn reset(s: &mut State) {
     s.screen.cancelled.store(true, Ordering::Release);
+    close_screen_menus(s);
     clear_input(s);
     let mut virtual_dock = s.screen.virtual_dock.take();
     if let Some(dock) = virtual_dock.as_mut() {
@@ -2397,6 +2420,7 @@ pub(crate) fn reset(s: &mut State) {
 /// Wipes all account-scoped remote screen and virtual browser state on sign-out or account switch.
 pub(crate) fn clear(s: &mut State) {
     s.screen.cancelled.store(true, Ordering::Release);
+    close_screen_menus(s);
     clear_input(s);
     s.screen = Screen {
         visit: s.screen.visit + 1,
@@ -2897,11 +2921,13 @@ fn typing(s: &State, k: &Kit) -> El {
     let edit = s.edits.get(TEXT).cloned().unwrap_or_default();
     // Return in the field sends what is in it; with nothing in it, the computer gets Return.
     let submit = |s: &mut State| {
-        let typed = s
-            .edits
-            .remove(TEXT)
-            .map(|edit| edit.text.clone())
-            .unwrap_or_default();
+        let typed = if let Some(edit) = s.edits.get_mut(TEXT) {
+            let typed = edit.text.clone();
+            edit.clear();
+            typed
+        } else {
+            String::new()
+        };
         send(
             s,
             if typed.is_empty() {
@@ -2938,14 +2964,14 @@ fn typing(s: &State, k: &Kit) -> El {
         .child(key(k, "escape", "Esc"))
 }
 
-/// Whether a computer can be used from here, as the word or two its badge shows.
+/// Whether a computer can be used from here, as the word or two its status shows.
 fn standing(computer: &Value) -> (&'static str, Tone) {
     if computer["os"] == "virtual" || computer["id"].as_str().is_some_and(is_virtual) {
-        return ("虚拟浏览器", Tone::Success);
+        return ("虚拟浏览器", Tone::Plain);
     }
     if terminal::is_terminal(computer) {
         return match computer["online"] == true {
-            true => ("终端", Tone::Success),
+            true => ("终端", Tone::Plain),
             false => ("不在线", Tone::Plain),
         };
     }
@@ -2954,8 +2980,7 @@ fn standing(computer: &Value) -> (&'static str, Tone) {
     }
     let ready = crate::view::bot_details::computer_ready(computer);
     let tone = match ready {
-        "可以使用" => Tone::Success,
-        "不在线" | "助手没有响应" => Tone::Plain,
+        "可以使用" | "不在线" | "助手没有响应" => Tone::Plain,
         _ => Tone::Warning,
     };
     (ready, tone)
@@ -2975,11 +3000,22 @@ fn devices(s: &State, k: &Kit) -> Option<El> {
     };
     let badges = |c: &Value| {
         let (words, tone) = standing(c);
-        let mut tags = row().gap(4.0).center_y();
+        let mut tags = row().gap(6.0).center_y();
         if here(s, c) {
-            tags = tags.child(crate::view::badge::badge(tr("本设备"), Tone::Iris, k));
+            tags = tags.child(
+                text(tr("本设备"))
+                    .font(crate::theme::font(k, 12.0, 500.0))
+                    .color(k.c.text_muted),
+            );
         }
-        tags.child(crate::view::badge::badge(tr(words), tone, k))
+        let status = if matches!(tone, Tone::Plain) {
+            text(tr(words))
+                .font(crate::theme::font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+        } else {
+            crate::view::badge::badge(tr(words), tone, k)
+        };
+        tags.child(status)
     };
     let listed = || {
         found.iter().filter(|c| {
@@ -3081,10 +3117,10 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         return page
             .children(devices(s, k))
             .children(here_lacks(s, k))
-            .child(note(
+            .child(crate::theme::card(k).px(10.0).py(8.0).child(note(
                 "在其他电脑上登录同一个 GenmuID，就能在这里远程操控它",
                 k,
-            ));
+            )));
     };
     if terminal::is_terminal(computer) {
         return page
@@ -3148,16 +3184,13 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         page = page.child(failure(s, k, failed));
     }
     page = page.child(picture(s, k, can_input(s)));
-    if !can_input(s) {
-        return page;
-    }
-    if mobile {
+    if can_input(s) && mobile {
         page = page.child(controls::mobile_shortcut_bar(s, k));
         if s.screen.mobile_keyboard_open {
             page = page.child(typing(s, k));
         }
     }
-    page
+    super::asking(page, controls::lock_question(s, k))
 }
 
 #[cfg(test)]

@@ -1104,19 +1104,25 @@ pub async fn forget(
     Query(forget): Query<Forget>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    changeable(&a, &c, &headers, &bot, &task)?;
-    let thread = threads::thread_of(&c, &task)?;
-    let tx = c.unchecked_transaction()?;
-    delete_turn(&tx, &bot, &task)?;
-    if forget.all {
-        answers::delete(&tx, &task)?;
-    } else {
-        answers::gone(&tx, &bot, &thread, &task)?;
-    }
-    tx.commit()?;
-    a.sync.bump_chat(&bot);
+    let (thread, cancelled) = {
+        let c = a.db.lock().unwrap();
+        changeable(&a, &c, &headers, &bot, &task)?;
+        let thread = threads::thread_of(&c, &task)?;
+        let tx = c.unchecked_transaction()?;
+        let cancelled = delete_turn(&tx, &bot, &task)?;
+        if forget.all {
+            answers::delete(&tx, &task)?;
+        } else {
+            answers::gone(&tx, &bot, &thread, &task)?;
+        }
+        tx.commit()?;
+        (thread, cancelled)
+    };
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     a.sync.bump_bots();
+    if cancelled {
+        a.sync.bump_waiting();
+    }
     Ok(Json(json!({ "task_id": task })))
 }
 #[derive(Default, Deserialize)]
@@ -1126,10 +1132,13 @@ pub struct Forget {
     #[serde(default)]
     all: bool,
 }
-fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
-    unretry(c, &execution::retry_sources(c, task)?)?;
+fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<bool> {
+    let sources = execution::retry_sources(c, task)?;
+    let mut cancelled = crate::approvals::cancel_leaving(c, &[task.to_owned()], true)?;
+    cancelled |= unretry(c, &sources)?;
     leave_chat(c, bot, task)?;
-    crate::memory::unshare(c, task)
+    crate::memory::unshare(c, task)?;
+    Ok(cancelled)
 }
 /// Whether this person may take `task` out of the chat now: it is shown, theirs to change and over.
 fn changeable(
@@ -1147,22 +1156,28 @@ fn changeable(
     if !shown {
         return Err(unknown("找不到这条消息"));
     }
-    if a.hooks.policy().shared(a) {
-        let user = a.hooks.policy().author(a, headers).map(|(user, _)| user);
-        let thread = a.hooks.policy().central_task_thread(c, task)?;
-        a.hooks.policy().central_watch_only(
-            a,
-            (user.as_deref(), a.hooks.policy().admin(headers)),
-            bot,
-            &thread,
-        )?;
+    let policy = a.hooks.policy();
+    if policy.shared(a) {
+        policy.central_same_bot(c, headers, task)?;
+        let thread = policy.central_task_thread(c, task)?;
+        if !policy.central_can_see_thread(a, headers, &thread) {
+            return Err(unknown("找不到这条消息"));
+        }
+        let main = bookmarks::effective_main(a, bot, headers)?;
+        if policy.central_archived_main(&thread, &main) {
+            return Err(conflict("这段主对话已经归档"));
+        }
+        let user = policy.author(a, headers).map(|(user, _)| user);
+        policy.central_watch_only(a, (user.as_deref(), policy.admin(headers)), bot, &thread)?;
     }
     let busy: bool = c.query_row(
-        "SELECT status IN ('queued','running') FROM tasks WHERE id=?1",
+        "SELECT t.status IN ('queued','running')
+             OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status='approved')
+         FROM tasks t WHERE t.id=?1",
         [task],
         |r| r.get(0),
     )?;
-    if busy {
+    if busy || fleet::active_descendants(c, task)? > 0 {
         return Err(conflict("请等这条回复结束后再删除"));
     }
     Ok(())
@@ -1171,8 +1186,9 @@ fn changeable(
 /// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
 /// `forgotten_turns` stays where readers have it (`forgotten`); `$.forgotten_at` dates the
 /// deletion now, with the deletion that comes with it, for the summaries made from them before
-/// (`execution::derived_gone`).
-fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
+/// (`execution::derived_gone`). What still waits on them goes too: returns whether anything did.
+fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<bool> {
+    let cancelled = crate::approvals::cancel_leaving(c, tasks, true)?;
     c.execute(
         "UPDATE bot_messages SET payload=json_set(json_remove(payload,'$.retried'),'$.forgotten_at',
              (SELECT COALESCE(MAX(rowid),0)+1 FROM forgotten_turns))
@@ -1180,7 +1196,7 @@ fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
            AND json_extract(payload,'$.retried') IS NOT NULL",
         [json!(tasks).to_string()],
     )?;
-    Ok(())
+    Ok(cancelled)
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
@@ -1767,3 +1783,6 @@ mod attach_queue_tests {
         assert!(check());
     }
 }
+
+#[cfg(test)]
+mod chat_bug_tests;

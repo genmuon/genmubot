@@ -68,6 +68,7 @@ pub struct DetailsState {
     narrow_open: bool,
     pub name: TextEdit,
     pub renaming: bool,
+    rename_pending: Option<(String, String)>,
     pub avatar: TextEdit,
     pub avatar_editing: bool,
     pub(super) avatar_look: super::bot_avatar::Look,
@@ -92,6 +93,7 @@ impl Default for DetailsState {
             narrow_open: false,
             name: TextEdit::new(""),
             renaming: false,
+            rename_pending: None,
             avatar: TextEdit::new(""),
             avatar_editing: false,
             avatar_look: Default::default(),
@@ -249,8 +251,13 @@ pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn step_back_panel(s: &mut State) -> bool {
     if s.bot_details.avatar_editing {
+        if s.bot_details.avatar_look.asking() {
+            s.bot_details.avatar_look.dismiss_asking();
+            return true;
+        }
         if !locked(s) {
             s.bot_details.avatar_editing = false;
+            super::bot_avatar::clear_custom_flags(s);
         }
         return true;
     }
@@ -265,6 +272,7 @@ pub(super) fn step_back_panel(s: &mut State) -> bool {
     }
     if s.bot_details.renaming {
         s.bot_details.renaming = false;
+        s.bot_details.rename_pending = None;
         return true;
     }
     let mobile = is_mobile(s, 0.0);
@@ -284,7 +292,9 @@ pub(super) fn step_back_panel(s: &mut State) -> bool {
 
 pub(super) fn close_panel(s: &mut State) {
     s.bot_details.renaming = false;
+    s.bot_details.rename_pending = None;
     s.bot_details.avatar_editing = false;
+    super::bot_avatar::clear_custom_flags(s);
     back(s);
 }
 
@@ -296,7 +306,9 @@ pub(super) fn back(s: &mut State) {
 fn reset_page(s: &mut State) {
     back(s);
     s.bot_details.renaming = false;
+    s.bot_details.rename_pending = None;
     s.bot_details.avatar_editing = false;
+    super::bot_avatar::clear_custom_flags(s);
     s.bot_details.next_poll = None;
     s.bot_details.library = Default::default();
 }
@@ -314,7 +326,9 @@ pub(super) fn leave_overview(s: &mut State) {
         && s.bot_details.bot == s.selected
     {
         s.bot_details.avatar_editing = false;
+        super::bot_avatar::clear_custom_flags(s);
         s.bot_details.renaming = false;
+        s.bot_details.rename_pending = None;
         leave(s);
     }
 }
@@ -347,11 +361,33 @@ fn locked(s: &State) -> bool {
             .as_deref()
             .is_some_and(|bot| s.computer_move_pending(bot))
 }
-fn start_delete(s: &mut State) {
-    if let Some(bot) = &s.bot_details.bot {
-        s.bot_details.errors.remove(&format!("/bots/{bot}"));
+fn confirm_error_path(bot: &str, confirmation: &Confirmation) -> Option<String> {
+    match confirmation {
+        Confirmation::DeleteBot { .. }
+        | Confirmation::FullAccess
+        | Confirmation::MoveComputer(..) => Some(Resource::Bot(bot.to_owned()).path()),
+        Confirmation::DisconnectChannel(channel) => Some(
+            Resource::Channel {
+                bot: bot.to_owned(),
+                channel: *channel,
+            }
+            .path(),
+        ),
+        Confirmation::DeleteRoutine(_) => None,
     }
-    s.bot_details.confirm = Some(Confirmation::DeleteBot { files: false });
+}
+
+pub(super) fn start_confirm(s: &mut State, confirmation: Confirmation) {
+    if let Some(bot) = s.bot_details.bot.as_deref()
+        && let Some(path) = confirm_error_path(bot, &confirmation)
+    {
+        s.bot_details.errors.remove(&path);
+    }
+    s.bot_details.confirm = Some(confirmation);
+}
+
+fn start_delete(s: &mut State) {
+    start_confirm(s, Confirmation::DeleteBot { files: false });
 }
 
 fn queue(s: &mut State, action: BotAction) {
@@ -394,11 +430,24 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
         channels::reset(s);
     }
     s.bot_details.tab = Some(tab);
+    s.bot_details.avatar_editing = false;
+    super::bot_avatar::clear_custom_flags(s);
+    s.bot_details.renaming = false;
+    s.bot_details.rename_pending = None;
+    preview::close(s);
     s.bot_details.confirm = None;
     s.bot_details.next_poll = None;
     s.bot_details.repos_open = false;
     reset_access_view(s);
     s.bot_details.open_tool_grant = None;
+    if tab == Tab::Memory {
+        s.edits.remove(super::market::sheet::BOT_SKILL_SEARCH);
+    }
+    read_tab(s, tab);
+}
+
+/// Reads what a page shows and leaves what is being typed on it, as when the connection returns.
+pub(crate) fn read_tab(s: &mut State, tab: Tab) {
     let Some(bot) = s.bot_details.bot.clone() else {
         return;
     };
@@ -450,7 +499,6 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
         Tab::Memory => {
             let path = super::market::sheet::bot_skills_path(&bot);
             s.bot_details.errors.remove(&path);
-            s.edits.remove(super::market::sheet::BOT_SKILL_SEARCH);
             s.dispatch(Action::ReadPanel(path));
         }
         Tab::Profile => {}
@@ -483,9 +531,9 @@ fn muted(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
 fn card(k: &Kit) -> El {
     crate::theme::card(k).min_w(0.0).gap(8.0).padding(10.0)
 }
-/// A `.settings-row` in a divided card: 32pt, its title on the left.
+/// A `.settings-row` in a divided card: 32pt, its raw (already-formatted) title on the left.
 /// An empty title leaves the row to the caller's own title.
-fn line(title: &str, k: &Kit) -> El {
+fn line_raw(title: &str, k: &Kit) -> El {
     let line = row()
         .w_full()
         .min_h(32.0)
@@ -496,12 +544,11 @@ fn line(title: &str, k: &Kit) -> El {
     if title.is_empty() {
         return line;
     }
-    let words = tr(title);
     let face = font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2));
     // Without room for the name and the field, the field goes under the name.
-    let least = rune::text::measure(&words, &[], face, None).0.ceil() + 1.0;
+    let least = rune::text::measure(title, &[], face, None).0.ceil() + 1.0;
     line.justify_end().flex_wrap().child(
-        text(words)
+        text(title.to_owned())
             .font(face)
             .color(k.c.text_base)
             .wrap_anywhere()
@@ -509,6 +556,14 @@ fn line(title: &str, k: &Kit) -> El {
             .grow(1.0)
             .flex_basis(least.min(super::field::label_width(k))),
     )
+}
+/// A `.settings-row` in a divided card: 32pt, its translated title on the left.
+/// An empty title leaves the row to the caller's own title.
+fn line(title: &str, k: &Kit) -> El {
+    if title.is_empty() {
+        return line_raw("", k);
+    }
+    line_raw(&tr(title), k)
 }
 /// A card of rows with hairlines between them.
 fn rows(k: &Kit, items: Vec<El>) -> El {
@@ -609,7 +664,7 @@ fn body(s: &State, k: &Kit, bot: &Value, tab: Tab) -> El {
         .gap(16.0);
     // Beside the chat, the bar above its box says so already.
     if !s.ready && s.panel.is_some() {
-        content = content.child(muted(tr("后台尚未连接。"), k));
+        content = content.child(card(k).child(muted(tr("后台尚未连接。"), k)));
     }
     if let Some(error) = page_error(s) {
         content = content.child(super::notice::danger(k, error).key("bot-details-error"));
@@ -624,7 +679,7 @@ fn body(s: &State, k: &Kit, bot: &Value, tab: Tab) -> El {
             if channels::supported(bot) {
                 channels::section(s, k, bot)
             } else {
-                muted(tr("不开放"), k)
+                card(k).child(muted(tr("不开放"), k))
             }
         }
         Tab::Memory => notes::view(s, k, bot),
@@ -993,11 +1048,13 @@ fn restore_hidden_row(k: &Kit, id: &str, disabled: bool) -> El {
 
 fn submit_rename(s: &mut State, bot: &str) {
     if !locked(s) && bot_name_error(&s.bot_details.name.text).is_none() {
+        let name: String = s.bot_details.name.text.trim().into();
+        s.bot_details.rename_pending = Some((bot.to_owned(), name.clone()));
         queue(
             s,
             BotAction::Rename {
                 bot: bot.to_owned(),
-                name: s.bot_details.name.text.trim().into(),
+                name,
             },
         );
     }
@@ -1023,6 +1080,7 @@ fn rename_controls(
             .on_key(move |s: &mut State, event, _| match event.key {
                 rune::Key::Escape => {
                     s.bot_details.renaming = false;
+                    s.bot_details.rename_pending = None;
                     true
                 }
                 rune::Key::Enter if enter_saves => {
@@ -1045,7 +1103,8 @@ fn rename_controls(
     )
     .default_button();
     let cancel = super::panels::quiet_action(k, "bot-name-cancel", "取消", disabled, |s| {
-        s.bot_details.renaming = false
+        s.bot_details.renaming = false;
+        s.bot_details.rename_pending = None;
     });
     (input, save, cancel, err)
 }
@@ -1086,11 +1145,16 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         name_validation_error = err;
         name = name.child(input.grow(2.0)).child(save).child(cancel);
     } else {
-        name = name
-            .child(muted(bot["name"].as_str().unwrap_or("Bot"), k))
-            .child(button(k, "bot-name-edit", tr("重命名"), disabled, |s| {
-                s.bot_details.renaming = true
-            }));
+        let current_name = bot["name"].as_str().unwrap_or("Bot").to_owned();
+        name = name.child(muted(current_name.clone(), k)).child(button(
+            k,
+            "bot-name-edit",
+            tr("重命名"),
+            disabled,
+            move |s| {
+                start_rename(s, &current_name);
+            },
+        ));
     }
     if let Some(err) = name_validation_error {
         items.push(
@@ -1117,7 +1181,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
                 .self_start(),
         );
         if bot["can_change_provider"] == false {
-            section = section.child(muted(tr("Bot 正在工作，请停止后再删除。"), k));
+            section = section.child(card(k).child(muted(tr("Bot 正在工作，请停止后再删除。"), k)));
         }
     }
     section
@@ -1125,6 +1189,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
 
 /// The avatar dialog opened, or closed again.
 pub(crate) fn edit_avatar(s: &mut State, bot: &Value) {
+    super::bot_avatar::clear_custom_flags(s);
     s.bot_details.avatar_editing = !s.bot_details.avatar_editing;
     if s.bot_details.avatar_editing {
         s.error = None;
@@ -1328,8 +1393,13 @@ pub(super) fn side_dialog(s: &State) -> Option<(&'static str, [f32; 2])> {
 }
 
 pub(super) fn dismiss_dialog(s: &mut State) {
+    if s.bot_details.avatar_editing && s.bot_details.avatar_look.asking() {
+        s.bot_details.avatar_look.dismiss_asking();
+        return;
+    }
     if !locked(s) && s.bot_details.confirm.take().is_none() {
         s.bot_details.avatar_editing = false;
+        super::bot_avatar::clear_custom_flags(s);
     }
 }
 
@@ -1391,7 +1461,10 @@ fn avatar_dialog<'a>(s: &'a State, k: &Kit) -> Option<super::bot_avatar::Dialog<
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
     let emoji = s.bot_details.avatar.text.trim();
-    let close: fn(&mut State) = |s| s.bot_details.avatar_editing = false;
+    let close: fn(&mut State) = |s| {
+        super::bot_avatar::clear_custom_flags(s);
+        s.bot_details.avatar_editing = false;
+    };
     let save = super::panels::primary(
         k,
         "bot-avatar-save",
@@ -1403,8 +1476,10 @@ fn avatar_dialog<'a>(s: &'a State, k: &Kit) -> Option<super::bot_avatar::Dialog<
             }
             let body = Value::Object(avatar_changes(s));
             if body.as_object().is_some_and(|changes| changes.is_empty()) {
+                super::bot_avatar::clear_custom_flags(s);
                 s.bot_details.avatar_editing = false;
             } else {
+                super::bot_avatar::clear_custom_flags(s);
                 s.dispatch(Action::SaveBot {
                     id: id.clone(),
                     body,
@@ -1502,9 +1577,8 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             "当前模型不可用时，可能恢复此 Bot 在目标设备上用过的模型，包括付费 API。",
         ));
     }
-    let error = matches!(confirmation, Confirmation::DeleteBot { .. })
-        .then(|| s.bot_details.errors.get(&format!("/bots/{id}")))
-        .flatten()
+    let error = confirm_error_path(&id, &confirmation)
+        .and_then(|path| s.bot_details.errors.get(&path))
         .map(|error| genmubot_client_core::i18n::t_server(error));
     let busy = locked(s);
     let accept = move |s: &mut State| {
@@ -1677,9 +1751,16 @@ pub fn apply_result(s: &mut State, result: &BotResult) {
                 super::panels::chat_model_node_changed(s, id);
             }
         }
-        if s.bot_details.bot.as_deref() == Some(id)
-            && s.bot_details.name.text.trim() == result.value["name"].as_str().unwrap_or("")
+        if matches!(result.effect, Effect::Updated)
+            && s.bot_details.bot.as_deref() == Some(id)
+            && s.bot_details
+                .rename_pending
+                .as_ref()
+                .is_some_and(|(bot, submitted)| {
+                    bot == id && submitted == result.value["name"].as_str().unwrap_or("")
+                })
         {
+            s.bot_details.rename_pending = None;
             s.bot_details.renaming = false;
         }
     }
@@ -1711,6 +1792,9 @@ pub fn apply_result(s: &mut State, result: &BotResult) {
     super::bot_menu::apply_result(s, result);
 }
 pub fn apply_error(s: &mut State, action: &BotAction, error: &BotError) {
+    if matches!(action, BotAction::Rename { .. }) {
+        s.bot_details.rename_pending = None;
+    }
     if let Some(resource) = resource_for(action) {
         let path = resource.path();
         s.bot_details.reading.remove(&path);
@@ -1802,6 +1886,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
 /// Keep unsaved words, release local pending flags when the backend generation ends.
 pub fn session_reset(s: &mut State) {
     s.bot_details.avatar_editing = false;
+    super::bot_avatar::clear_custom_flags(s);
+    s.bot_details.rename_pending = None;
     s.bot_details.repos_open = false;
     s.bot_details.reading.clear();
     s.bot_details.backgrounds.reset();

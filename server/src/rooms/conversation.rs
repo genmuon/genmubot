@@ -365,7 +365,10 @@ pub async fn retry(State(a): State<App>, Path((room, task)): Path<(String, Strin
             )
             .optional()?;
         let member = failed.ok_or_else(|| unknown("找不到这条没说完的回复"))?;
-        if mode(&c, &room)? != MODE_COMMANDER || coordination::lead(&c, &room)? != member {
+        if mode(&c, &room)? != MODE_COMMANDER
+            || coordination::lead(&c, &room)? != member
+            || coordination::is_report(&c, &room, &task)?
+        {
             return Err(conflict("请在协作看板重试"));
         }
         let spoke_since: bool = c.query_row(
