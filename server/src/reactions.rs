@@ -245,7 +245,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         rewrite || (compact && !cfg!(windows) && !(provider == "antigravity" && sandbox.is_some()));
     // Skip per-call ToolLease startup when no team container needs a sandbox socket; isolated
     // runs also disable built-in CLI tools and run inside an empty temporary folder.
-    let lease = match &sandbox {
+    let lease: Option<crate::tool_proxy::ToolLease> = match &sandbox {
         #[cfg(unix)]
         Some(run) => {
             let none: crate::tool_proxy::Executor =
