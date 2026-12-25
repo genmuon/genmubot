@@ -1014,6 +1014,35 @@ fn multi_secret_question_card_masks_all_inputs_preserves_across_refresh_and_subm
 }
 
 #[test]
+fn a_connection_card_opens_the_service_it_names_or_is_skipped() {
+    let mut s = state();
+    s.boot["connectors"] =
+        json!([{"id":"notion","name":"Notion","status":"disconnected","auth":"mcp"}]);
+    let raw = json!({"id":"q-connect","bot_id":"alpha","payload_hash":"h","status":"pending",
+        "connector":"question","request":{"body":{"questions":[
+            {"question":"Notes live in Notion","options":[],"connector":"notion"}]}}});
+    let action = crate::presentation::waiting_questions(&json!([raw])).remove(0);
+    assert_eq!(
+        crate::view::sidebar::tray_action_summary(&s, &action),
+        genmubot_client_core::i18n::t("连接 {0}", &["Notion"])
+    );
+    s.messages
+        .push(json!({"id":"entry","role":"question","text":"","action":action}));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("connect-skip-q-connect");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Answer { id, payload_hash, secret: None, skip: false, .. })
+            if id == "q-connect" && payload_hash == "h"
+    ));
+    rt.state.busy = false;
+    rt.frame(0.0);
+    rt.tap_key("connect-open-q-connect");
+    rt.frame(0.0);
+    assert!(rt.has("connection-card") || rt.has("connection-primary"));
+}
+
+#[test]
 fn terminal_handoff_card_copies_opens_terminal_attaches_output_and_skips() {
     let cmd = "sudo brew install ripgrep";
     let cwd = "/Users/demo/project";

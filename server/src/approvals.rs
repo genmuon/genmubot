@@ -1807,10 +1807,41 @@ fn replace(
     }
     create(a, c, bot, task, request)
 }
+/// Goes on with every question whose service is connected by now (`Question::connector`).
+pub fn resume_connected(a: &App) {
+    let waiting = || -> rusqlite::Result<Vec<(String, String, String)>> {
+        a.read_db()
+            .prepare(&format!(
+                "SELECT id,payload_hash,json_extract(request,'$.body.questions[0].connector') AS service
+                 FROM connector_actions
+                 WHERE connector=?1 AND status='pending' AND expires_at>?2
+                   AND service IS NOT NULL AND NOT {}",
+                left_with_turn("connector_actions")
+            ))?
+            .query_map(params![QUESTION, crate::time_util::now()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect()
+    };
+    let waiting = waiting().unwrap_or_else(|e| {
+        eprintln!("could not read the questions that wait for a connection: {e}");
+        Vec::new()
+    });
+    for (id, hash, service) in waiting {
+        if !a.connectors.is_connected(a, &service) {
+            continue;
+        }
+        let name = a.connectors.display_name(&service).unwrap_or(&service);
+        match decisions::answer_connected(a, &id, &hash, name) {
+            Ok(Json(reply)) => bump_action_sync(a, &reply),
+            Err(error) => eprintln!("could not go on after connecting {service}: {}", error.1),
+        }
+    }
+}
 pub enum ChatQuestion {
     None,
     Answered(String),
-    /// Several questions are open, or the pending question needs its secure input.
+    /// Several questions are open, or the pending question needs its secure input or a connection.
     Ambiguous,
 }
 
@@ -1825,16 +1856,17 @@ pub fn answer_in_chat(
     match open.as_slice() {
         [] => Ok(ChatQuestion::None),
         [(id, task)] => {
-            let secret: bool = c.query_row(
+            let own_control: bool = c.query_row(
                 "SELECT EXISTS(
                      SELECT 1 FROM json_each(request,'$.body.questions')
                      WHERE json_type(value,'$.secret') IS 'text'
+                        OR json_type(value,'$.connector') IS 'text'
                  ) FROM connector_actions WHERE id=?1",
                 [id],
                 |row| row.get(0),
             )?;
-            if secret {
-                // Sending other chat must leave the secure card pending.
+            if own_control {
+                // Sending other chat must leave the secure or connection card pending.
                 return Ok(ChatQuestion::Ambiguous);
             }
             close_question(c, id, task, "answered")?;
@@ -1846,7 +1878,8 @@ pub fn answer_in_chat(
 
 /// Whether words typed away from the chat can answer question `id`: it is the only one open in
 /// the tab, and it asks one thing in plain words. Choices are how a Bot confirms what has no
-/// approval card, and a key or a command needs its own control, so those wait for the chat.
+/// approval card, and a key, a command or a connection needs its own control, so those wait for
+/// the chat.
 pub fn words_answer(
     c: &Connection,
     bot: &str,
@@ -1863,7 +1896,7 @@ pub fn words_answer(
              AND COALESCE(json_array_length(request,'$.body.questions[0].options'),0)=0
              AND json_type(request,'$.body.questions[0].question')='text'
              AND NOT EXISTS(SELECT 1 FROM json_each(request,'$.body.questions[0]')
-                 WHERE key IN ('secret','secret_fields','command') AND type<>'null'),0)
+                 WHERE key IN ('secret','secret_fields','command','connector') AND type<>'null'),0)
          FROM connector_actions WHERE id=?1",
         [id],
         |row| row.get(0),

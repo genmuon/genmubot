@@ -489,6 +489,9 @@ struct Question {
     /// The variable a key or password the owner types is kept under, out of the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret: Option<String>,
+    /// A service to connect, by ID once checked. The card opens it, and the Bot goes on by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connector: Option<String>,
     /// Ordered names only. The user supplies values directly to the vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret_fields: Option<Vec<String>>,
@@ -1391,6 +1394,19 @@ impl Scope {
                 }) {
                     return Err("Use secret_fields with secret, 1–16 distinct field names and empty options.".into());
                 }
+                let asks_to_connect = questions.iter().any(|q| q.connector.is_some());
+                if asks_to_connect
+                    && (questions.len() > 1
+                        || questions[0].secret.is_some()
+                        || questions[0].command.is_some()
+                        || questions[0].multiple
+                        || !questions[0].options.is_empty())
+                {
+                    return Err(
+                        "Ask for one connection on its own: only question and connector, with empty options"
+                            .into(),
+                    );
+                }
                 let asks_for_command = questions.iter().any(|q| q.command.is_some());
                 if questions
                     .iter()
@@ -1398,7 +1414,7 @@ impl Scope {
                 {
                     return Err("cwd can only be used with command".into());
                 }
-                if asks_for_key || asks_for_command {
+                if asks_for_key || asks_for_command || asks_to_connect {
                     let is_special = {
                         let c = self.app.db.lock().unwrap();
                         special::is(&c, &self.bot).map_err(|_| "Could not read bot")?
@@ -1406,6 +1422,8 @@ impl Scope {
                     if is_special {
                         return Err(if asks_for_key {
                             "小猫没有自己的密钥保险箱，不能弹出密钥输入框；请引导用户到「设置 → 模型供应商」填写模型密钥，或切换到需要该密钥的目标 Bot 对话中配置。"
+                        } else if asks_to_connect {
+                            "小猫不用连接器；请引导用户打开连接器页面，或切换到需要该服务的目标 Bot 对话。"
                         } else {
                             "小猫不能发起终端命令执行卡片；请用文字说明操作步骤，或引导用户切换到目标 Bot 处理。"
                         }
@@ -1424,6 +1442,9 @@ impl Scope {
                     );
                 }
                 for q in &mut questions {
+                    if let Some(service) = q.connector.as_deref() {
+                        q.connector = Some(self.unconnected(service)?.0.into());
+                    }
                     if let Some(cmd) = q.command.as_deref() {
                         q.command = Some(valid_terminal_command(cmd)?);
                     }
@@ -2137,6 +2158,36 @@ impl Scope {
         }))
     }
 
+    /// The service a Bot asks to have connected, as (ID, name), when signing in is all it lacks.
+    /// Otherwise what to do instead.
+    fn unconnected(&self, service: &str) -> Result<(&'static str, &'static str), String> {
+        let a = &self.app;
+        let (id, name) = a.connectors.find(service).map_err(|near| {
+            let near = near.join("、");
+            if near.is_empty() {
+                format!("Genmubot 没有「{service}」的连接器。改用 ask_user 的 secret 请用户填写密钥。")
+            } else {
+                format!("没有叫「{service}」的连接器，相近的有：{near}。是其中之一就用它的 ID 再试；都不是就改用 ask_user 的 secret 请用户填写密钥。")
+            }
+        })?;
+        let directory = connector_directory(a, &self.bot, &self.task, self.connectors.clone())?;
+        if directory.iter().any(|entry| entry["id"] == id) {
+            return Err(format!("{name} 已经连接，可以直接用。"));
+        }
+        // Who may read a mailbox is the owner's choice for each Bot, so signing in is not enough.
+        if id == crate::mail::CONNECTOR {
+            return Err("请用文字告诉用户：先在「邮箱」登录（已登录就跳过），再到这个 Bot 的设置、权限和连接里打开要用的邮箱。".into());
+        }
+        if a.hooks.policy().shared(a) && a.hooks.policy().connector_allowed(a, id) {
+            return Err(format!("团队 Bot 的连接由管理员管理。请用文字告诉用户：让管理员在团队连接器里连接 {name}，再到这个 Bot 的设置、权限和连接里打开它。"));
+        }
+        permitted(a, self.allowed_connectors()?.as_deref(), id)?;
+        if a.connectors.is_connected(a, id) {
+            return Err(format!("{name} 已经连接，但这轮任务不能用它。"));
+        }
+        Ok((id, name))
+    }
+
     async fn connector_list(&self, arguments: &Value) -> Result<Value, String> {
         let directory =
             || connector_directory(&self.app, &self.bot, &self.task, self.connectors.clone());
@@ -2146,10 +2197,12 @@ impl Scope {
             return Ok(result);
         };
         let id = connector.as_str().ok_or("Give the connector id")?;
-        let entry = entries
-            .iter()
-            .find(|entry| entry["id"] == id)
-            .ok_or("The connector is not currently available to this Bot")?;
+        let Some(entry) = entries.iter().find(|entry| entry["id"] == id) else {
+            let (id, name) = self.unconnected(id)?;
+            return Err(format!(
+                "{name} 还没有连接。需要它就用 ask_user 的 connector（填 {id}）请用户去连接。"
+            ));
+        };
         if id != "github" {
             result["connectors"] = json!([entry]);
             return Ok(result);

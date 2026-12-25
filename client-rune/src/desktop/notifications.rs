@@ -123,7 +123,7 @@ pub fn offer_answer(
         return;
     };
     if !question["options"].as_array().is_none_or(Vec::is_empty)
-        || ["secret", "secret_fields", "command"]
+        || ["secret", "secret_fields", "command", "connector"]
             .iter()
             .any(|key| !question[*key].is_null())
     {
@@ -1002,6 +1002,7 @@ mod tests {
             ("a key", with("secret", json!("API_KEY")), 1, false),
             ("key fields", with("secret_fields", json!(["id"])), 1, false),
             ("a command", with("command", json!("ls")), 1, false),
+            ("a connection", with("connector", json!("notion")), 1, false),
             (
                 "too long to read here",
                 with("question", json!("长".repeat(41))),

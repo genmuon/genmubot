@@ -658,6 +658,34 @@ impl Hub {
     pub fn exists(&self, id: &str) -> bool {
         id == crate::mail::CONNECTOR || self.connector(id).is_ok()
     }
+    /// The service a Bot means by an ID or a name, as (ID, name); or those with a similar name,
+    /// for it to choose from, since a guess would ask the owner to sign in to the wrong one.
+    pub fn find(&self, said: &str) -> Result<(&'static str, &'static str), Vec<String>> {
+        let plain = |words: &str| -> String {
+            let letters = words.chars().filter(|c| c.is_alphanumeric());
+            letters.flat_map(char::to_lowercase).collect()
+        };
+        let said = plain(said);
+        let mut near = Vec::new();
+        let mail = (crate::mail::CONNECTOR, "邮箱");
+        for (id, name) in self.all().into_iter().map(|c| (c.id, c.name)).chain([mail]) {
+            let known = [plain(id), plain(name)];
+            if known.contains(&said) {
+                return Ok((id, name));
+            }
+            let close = |a: &str, b: &str| a.len() >= 4 && b.contains(a);
+            if known.iter().any(|k| close(k, &said) || close(&said, k)) {
+                near.push(format!("{id}（{name}）"));
+            }
+        }
+        near.truncate(8);
+        Err(near)
+    }
+    /// Whether it is signed in and last proved to work.
+    pub fn is_connected(&self, a: &crate::App, id: &str) -> bool {
+        self.connector(id)
+            .is_ok_and(|c| connected(&self.store, c, a.hooks.policy().shared(a)))
+    }
     pub fn display_name(&self, id: &str) -> Option<&'static str> {
         self.connector(id).ok().map(|connector| connector.name)
     }

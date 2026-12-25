@@ -812,6 +812,116 @@ async fn ask_user_preserves_only_ordered_credential_field_names_in_one_card() {
     assert_eq!(cards[0]["request"]["body"]["questions"], json!([question]));
 }
 
+/// A Bot names a service in its own words. Only one that merely needs signing in gets a card; any
+/// other answer says what to do instead, and never guesses at a similar name.
+#[tokio::test]
+async fn ask_user_offers_a_connection_only_where_signing_in_is_all_that_is_missing() {
+    let (a, tools) = fixture(Access::Full, None);
+    let ask = |service: &str| {
+        tools(
+            "ask_user".into(),
+            json!({"questions":[{"question":"连上才能查","options":[],"connector":service}]}),
+        )
+    };
+    for (said, id) in [("Notion", "notion"), ("google 日历", "calendar")] {
+        let asked = ask(said).await.unwrap();
+        let card = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+        let card = card.iter().find(|c| c["id"] == asked["action_id"]).unwrap();
+        assert_eq!(card["request"]["body"]["questions"][0]["connector"], id);
+    }
+    for (said, instead) in [
+        ("Adjust", "secret"),
+        ("Google Calendar", "calendar（Google 日历）"),
+        ("mail", "权限和连接"),
+    ] {
+        let error = ask(said).await.unwrap_err();
+        assert!(error.contains(instead), "{said}: {error}");
+    }
+    for (field, value) in [
+        ("secret", json!("KEY")),
+        ("command", json!("pwd")),
+        ("options", json!(["好"])),
+        ("multiple", json!(true)),
+    ] {
+        let mut mixed = json!({"question":"连上才能查","options":[],"connector":"notion"});
+        mixed[field] = value;
+        assert!(tools("ask_user".into(), json!({"questions":[mixed]}))
+            .await
+            .is_err());
+    }
+    let missing = tools("connector_list".into(), json!({"connector":"notion"}))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("还没有连接"), "{missing}");
+
+    connect_notion(&a);
+    let error = ask("notion").await.unwrap_err();
+    assert!(error.contains("已经连接"), "{error}");
+    // The owner picked this Bot's connectors, and signing in would not add one.
+    let (_a, tools) = fixture(Access::Full, Some(vec!["github".into()]));
+    let picked = json!({"questions":[{"question":"连上才能查","connector":"notion"}]});
+    assert_eq!(
+        tools("ask_user".into(), picked).await.unwrap_err(),
+        "This bot has not been given that connector"
+    );
+}
+
+fn connect_notion(a: &App) {
+    let store = &a.connectors.store;
+    store
+        .update("notion", |entry| {
+            entry.fields.insert("access_token".into(), "fixture".into());
+            entry.verified_at = Some("2026-12-25T00:00:00Z".into());
+        })
+        .unwrap();
+}
+
+/// Connecting is the answer: the Bot goes on once, as the turn that asked, and nothing the owner
+/// types in the meantime closes the card.
+#[tokio::test]
+async fn a_bot_goes_on_by_itself_once_its_service_is_connected() {
+    let (a, tools) = fixture(Access::Full, None);
+    let asked = tools(
+        "ask_user".into(),
+        json!({"questions":[{"question":"连上才能查","connector":"notion"}]}),
+    )
+    .await
+    .unwrap();
+    a.shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let status = || {
+        let c = a.db.lock().unwrap();
+        let cards = approvals::in_thread(&a, &c, "b", "").unwrap();
+        let card = cards
+            .iter()
+            .find(|c| c["id"] == asked["action_id"])
+            .unwrap();
+        card["status"].as_str().unwrap().to_owned()
+    };
+    let told = || -> Vec<(String, bool)> {
+        let c = a.db.lock().unwrap();
+        let mut rows = c
+            .prepare("SELECT t.prompt,json_extract(m.payload,'$.hidden') IS 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id")
+            .unwrap();
+        let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(matches!(
+        approvals::answer_in_chat(&a.db.lock().unwrap(), "b", "", None).unwrap(),
+        approvals::ChatQuestion::Ambiguous
+    ));
+    crate::connection_changed(&a);
+    assert_eq!((status().as_str(), told().len()), ("pending", 0));
+
+    connect_notion(&a);
+    crate::connection_changed(&a);
+    approvals::resume_connected(&a);
+    assert_eq!(status(), "answered");
+    let told = told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].0.contains("已连接 Notion") && told[0].1, "{told:?}");
+}
+
 #[tokio::test]
 async fn ask_user_terminal_command_validates_and_normalizes() {
     let (a, tools) = fixture(Access::Full, None);
@@ -1035,7 +1145,7 @@ fn tool_texts_never_confirm_twice_or_invite_frequent_checks() {
                 Some("string")
             );
         } else {
-            for omitted in ["secret", "secret_fields", "command", "cwd"] {
+            for omitted in ["secret", "secret_fields", "command", "cwd", "connector"] {
                 let ptr = format!("/inputSchema/properties/questions/items/properties/{omitted}");
                 assert!(
                     tools

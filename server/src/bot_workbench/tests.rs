@@ -6417,6 +6417,11 @@ async fn words_for_one_question_never_answer_another_or_approve() {
             json!([{"question":"Run it","options":[],"command":"ls"}]),
             false,
         ),
+        (
+            "a connection",
+            json!([{"question":"Connect it","options":[],"connector":"notion"}]),
+            false,
+        ),
         ("replaced", plain.clone(), false),
         ("answered", plain, false),
     ] {

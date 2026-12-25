@@ -102,7 +102,7 @@ In the proprietary Team Edition, administrators manage shared company MCP server
 
 | Tool | Purpose |
 |---|---|
-| `connector_list` | Services this bot may use, and how to call each |
+| `connector_list` | Services this bot may use, and how to call each. Asked for one it lacks, it says what is missing: not connected, not given to this Bot, or no such connector |
 | `connector_request` | Call a REST API: method, path, query, body. The server fills in host and token. `files` (`{"/content": "assets/logo.png"}`) puts files from the run's folder, its tab's attachments or a team task's work folder into the body as base64 at those JSON Pointers (25 MiB in all, no links out), so a picture never passes through the model; the approval card shows the file's name, size and SHA-256 while keeping full text fields visible. On a read, `save_to` (`downloads/report.pdf`) writes the reply's raw bytes to that path in the run's writable folder (the task's `work` folder for non-admin/external team turns, or the Bot's folder/task `work` folder otherwise — never `tab_home` or `.genmubot`, folders made on the way, a file already there replaced, never through a link or out of the folder, 25 MiB at most) and returns `{status, saved, bytes, content_type}`; read-only Bots, writes and the mailbox refuse it. Without it, a reply that is a file (binary content type or not UTF-8) comes back as a short note with its type and size, not garbled text |
 | `connector_tools` | List a hosted MCP server's tools |
 | `connector_call` | Call one of those tools |

@@ -718,19 +718,20 @@ fn reading_prompt(chats: usize, memory_files: usize, batch: usize, batches: usiz
 fn first_prompt(chats: usize, memory_files: usize, purpose: &str) -> String {
     let origin = source_summary(chats, memory_files);
     let purpose: String = purpose.trim().chars().take(4000).collect();
-    let purpose_step = if purpose.is_empty() {
-        String::new()
+    let (purpose_step, connect) = if purpose.is_empty() {
+        (String::new(), "")
     } else {
-        format!(
+        let step = format!(
             "\n4. 主人建你时写了要你帮忙做的事：\n\n{purpose}\n\n把这些职责用一两句写在 `AGENTS.md` 开头（别的 Bot 靠这几句知道什么事该找你）。"
-        )
+        );
+        (step, bot_config::CONNECT_FIRST)
     };
     format!(
         "{origin}，这次把它们整理成你的记忆。\n\n\
          1. 打开 `.genmubot/imported/INDEX.md`，按顺序读完还没打勾的文件。{READING}\n\
          2. 清单全部打勾后，把 `NOTES.md` 按主题整理进 `MEMORY.md`：不要写流水账；同一件事前后说法不同，以日期新的为准；做完或取消的事不算待办；拿不准现在还成不成立的，标上「待确认」和日期；文件里已有的「来源」节原样保留，有「密钥」节也一样。\n\
          3. 反复用到的做法写成 `skills/<名字>.md`。{purpose_step}\n\n\
-         完成后用两三句话告诉用户你记住了什么。"
+         完成后用两三句话告诉用户你记住了什么。{connect}"
     )
 }
 #[derive(Deserialize)]

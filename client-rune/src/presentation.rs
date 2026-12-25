@@ -808,7 +808,14 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
             .map(|question| {
                 let mut q = copy_fields(
                     question,
-                    &["question", "options", "multiple", "command", "cwd"],
+                    &[
+                        "question",
+                        "options",
+                        "multiple",
+                        "command",
+                        "cwd",
+                        "connector",
+                    ],
                     secrets,
                 );
                 let secret = question.str_nonempty("secret").is_some();

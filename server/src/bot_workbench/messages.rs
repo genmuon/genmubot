@@ -489,8 +489,17 @@ pub fn enqueue_greeting(
     bot: &str,
     prompt: &str,
     author: Option<&(String, String)>,
+    guest: Option<bool>,
     thread: &str,
 ) -> Result<String, ApiError> {
+    let mut payload = json!({});
+    if author.is_some() {
+        payload["team_admin"] = true.into();
+    }
+    // Whose request made the Bot, so its first turn may ask the owner of the workbench for a key.
+    if let Some(guest) = guest {
+        payload["workbench_guest"] = guest.into();
+    }
     let tx = c.transaction()?;
     if let Some(id) = find_message_id(&tx, bot, "greet")? {
         return Ok(id);
@@ -504,11 +513,7 @@ pub fn enqueue_greeting(
             request_id: "greet",
             content: prompt,
             prompt: Some(prompt),
-            payload: if author.is_some() {
-                r#"{"team_admin":true}"#
-            } else {
-                "{}"
-            },
+            payload: &payload.to_string(),
             origin: "quiet",
             attached: &[],
             room: None,

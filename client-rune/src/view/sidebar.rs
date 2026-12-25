@@ -1263,6 +1263,12 @@ pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
         if first["secret"] == true {
             return tr("安全输入");
         }
+        if let Some(service) = first["connector"].as_str() {
+            let name = genmubot_client_core::i18n::t_server(super::timeline::approvals::connector(
+                s, service,
+            ));
+            return genmubot_client_core::i18n::t("连接 {0}", &[&name]);
+        }
         return first["question"]
             .as_str()
             .filter(|q| !q.trim().is_empty())

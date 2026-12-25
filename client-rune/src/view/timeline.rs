@@ -2947,7 +2947,15 @@ fn said_question(s: &State, action: &Value, k: &Kit) -> El {
             .color(k.c.text_muted)
             .max_lines(1)
     };
-    let ended = (action["status"] != "answered").then(|| quiet(tr(question_ended(action))));
+    let ended = if action["status"] != "answered" {
+        Some(quiet(tr(question_ended(action))))
+    } else {
+        // Connecting is an answer without words of the owner's.
+        questions[0]["connector"]
+            .as_str()
+            .filter(|id| approvals::is_connected(s, id))
+            .map(|_| quiet(tr("已连接")))
+    };
     let line_of = || row().min_w(0.0).gap(8.0);
     if count == 1 && is_short_narration(words(0)) {
         return line_of()
@@ -3131,6 +3139,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             }
         } else if secret && pending {
             secret_card(s, k, action, &mut body, &mut footer);
+        } else if let Some(service) = asked["connector"].as_str().filter(|_| pending) {
+            connect_card(s, k, action, service, &mut body, &mut footer);
         } else if pending {
             let questions = questions.cloned().unwrap_or_default();
             let instant = questions.len() == 1 && questions[0]["multiple"] != true;
@@ -3766,6 +3776,80 @@ fn terminal_card(
             })
             .build_wrapped(k)
             .key(format!("terminal-done-{id}")),
+    );
+}
+
+/// A service the Bot needs signed in: its mark and why, and the key that opens it. The server
+/// goes on by itself once it is connected, so nothing here has to be pressed afterwards.
+fn connect_card(
+    s: &State,
+    k: &Kit,
+    action: &Value,
+    service: &str,
+    body: &mut Vec<El>,
+    footer: &mut Vec<El>,
+) {
+    use super::panels::connections;
+    let id = action["id"].as_str().unwrap_or_default().to_owned();
+    let hash = action["payload_hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let words = action["request"]["body"]["questions"][0]["question"]
+        .as_str()
+        .unwrap_or_default();
+    body.push(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(super::action_card::app_mark(
+                connections::brand_mark(service, k),
+                k,
+            ))
+            .child(
+                super::rich_links::prompt(
+                    s,
+                    k,
+                    format!("connect-prompt-{id}"),
+                    &format!("connect-{id}"),
+                    words,
+                    font(k, 14.0, 400.0),
+                )
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+            ),
+    );
+    let off = !s.ready || s.busy;
+    let skip = id.clone();
+    footer.push(ghost_off(
+        format!("connect-skip-{id}"),
+        tr("跳过"),
+        k,
+        off,
+        move |s| {
+            s.dispatch(Action::Answer {
+                id: skip.clone(),
+                payload_hash: hash.clone(),
+                answer: tr("跳过"),
+                secret: None,
+                secrets: None,
+                skip: false,
+                bot: None,
+            });
+        },
+    ));
+    let name = genmubot_client_core::i18n::t_server(approvals::connector(s, service));
+    let service = service.to_owned();
+    footer.push(
+        crate::theme::Button::new(genmubot_client_core::i18n::t("连接 {0}", &[&name]))
+            .variant(rune_kit::ButtonVariant::Submit)
+            .disabled(off || !connections::can_reconnect(s, false))
+            .on_press(move |s: &mut State| connections::reconnect(s, false, Some(&service)))
+            .build_wrapped(k)
+            .key(format!("connect-open-{id}")),
     );
 }
 
