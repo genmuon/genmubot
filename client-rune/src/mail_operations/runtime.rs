@@ -805,6 +805,7 @@ fn complete(state: &mut MailState, reply: Reply) {
                     // Known limit: one failed question ends the wait, though the browser may still
                     // finish; ask a few more times if flaky links to the server show up.
                     state.microsoft = None;
+                    state.login.failed = true;
                 }
             };
             if let Some(scope) = reply
@@ -812,7 +813,12 @@ fn complete(state: &mut MailState, reply: Reply) {
                 .as_ref()
                 .filter(|s| state.current.as_deref() != Some(s.island.as_str()))
             {
-                state.with_active(Some(scope.island.clone()), apply_error);
+                state.with_active(Some(scope.island.clone()), |state| {
+                    apply_error(state);
+                    if state.login.failed {
+                        state.login.clear_secret();
+                    }
+                });
             } else {
                 apply_error(state);
             }

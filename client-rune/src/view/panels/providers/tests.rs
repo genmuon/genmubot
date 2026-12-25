@@ -1045,6 +1045,10 @@ fn clear_node_edits_clears_drilled_detail_and_custom_vendor_names_skip_tr() {
         .insert("providers-open".into(), TextEdit::new("custom-1"));
     assert_eq!(header_title(&s).as_deref(), Some("设置"));
 
+    // Reconnecting to the same computer leaves the open page alone.
+    clear_session_edits(&mut s);
+    assert_eq!(header_title(&s).as_deref(), Some("设置"));
+
     clear_node_edits(&mut s);
     assert!(!s.edits.contains_key("providers-open"));
 

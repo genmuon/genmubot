@@ -926,3 +926,31 @@ fn an_approval_read_that_first_learns_the_account_is_still_the_cards() {
     assert_eq!(state.error.as_deref(), Some("没发出去"));
     assert!(state.boxes["mail-1"].status.is_some());
 }
+
+#[test]
+fn a_password_kept_after_a_failed_sign_in_goes_when_its_mailbox_is_left() {
+    let password = |state: &MailState| state.ui_for("mail-1").unwrap().login.password.text.clone();
+    let typed = |state: &mut MailState| {
+        state.login.password = rune::TextEdit::new("synthetic-login-only").secure();
+    };
+    let mut state = mailbox();
+    typed(&mut state);
+    let failed = reply(&state, Kind::Login, Err("synthetic failure".into()));
+    complete(&mut state, failed);
+    // It stays for another try, also when the same mailbox opens again.
+    state.activate(Some("mail-1".into()));
+    assert_eq!(password(&state), "synthetic-login-only");
+    state.error = None;
+    state.activate(Some("mail-2".into()));
+    assert!(password(&state).is_empty());
+
+    // The mailbox was left before its sign-in failed.
+    let mut state = mailbox();
+    typed(&mut state);
+    let failed = reply(&state, Kind::Login, Err("synthetic failure".into()));
+    state.activate(Some("mail-2".into()));
+    assert_eq!(password(&state), "synthetic-login-only");
+    complete(&mut state, failed);
+    assert!(password(&state).is_empty());
+    assert_eq!(state.current.as_deref(), Some("mail-2"));
+}

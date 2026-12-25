@@ -10,6 +10,8 @@ pub struct LoginForm {
     pub incoming: TextEdit,
     pub outgoing: TextEdit,
     pub gmail_password: bool,
+    /// The last sign-in failed. Its password stays for another try until the mailbox is left.
+    pub failed: bool,
 }
 impl Default for LoginForm {
     fn default() -> Self {
@@ -21,6 +23,7 @@ impl Default for LoginForm {
             incoming: TextEdit::new(""),
             outgoing: TextEdit::new(""),
             gmail_password: false,
+            failed: false,
         }
     }
 }
@@ -45,6 +48,7 @@ impl LoginAttempt {
 impl LoginForm {
     pub fn clear_secret(&mut self) {
         self.password = TextEdit::new("").secure();
+        self.failed = false;
     }
     pub fn build_attempt(&self) -> Result<LoginAttempt, String> {
         let provider = provider(&self.provider).ok_or("请选择邮箱服务。")?;

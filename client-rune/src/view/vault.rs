@@ -1389,7 +1389,7 @@ fn extra_changes(s: &State, t: Template) -> Result<BTreeMap<&str, &str>, &'stati
         };
         let value = read(i, "value").unwrap_or_default();
         // Existing custom field values start blank; an empty edit preserves the saved secret.
-        let value = if value.is_empty()
+        let value = if value.trim().is_empty()
             && let Some(saved_value) = read(i, "saved-value").filter(|v| !v.is_empty())
         {
             saved_value
@@ -1483,6 +1483,8 @@ fn extra_fields(
                 s.edits.remove(DELETE);
                 s.edits.remove(&extra_key(i, "name"));
                 s.edits.remove(&extra_key(i, "value"));
+                // The next field added takes this row. Only the saved name stays, to delete it.
+                s.edits.remove(&extra_key(i, "saved-value"));
             },
         );
         // Wrap the pair as a unit in a narrow panel, keeping the remove key beside its value.
@@ -3392,6 +3394,61 @@ mod oss_tests {
         s
     }
 
+    struct TeamAdmin;
+    impl crate::hooks::SessionHooks for TeamAdmin {
+        fn is_team_admin(&self, _: &State) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ClientHooks for TeamAdmin {
+        fn session(&self) -> &dyn crate::hooks::SessionHooks {
+            self
+        }
+        fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+            &crate::hooks::NoopClientHooks
+        }
+        fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+            &crate::hooks::NoopClientHooks
+        }
+        fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+            &crate::hooks::NoopClientHooks
+        }
+        fn policy(&self) -> &'static crate::hooks::EditionPolicy {
+            &crate::hooks::EditionPolicy {
+                team_vault_available: true,
+                ..crate::hooks::EditionPolicy::OSS
+            }
+        }
+    }
+
+    fn team_editor() -> State {
+        let mut s = State {
+            ready: true,
+            boot: json!({"team": {"admin": true}}),
+            hooks: std::sync::Arc::new(TeamAdmin),
+            ..State::default()
+        };
+        stage::open(&mut s, stage::COMPANY);
+        s.stage.page = PAGE;
+        s
+    }
+
+    /// Opens a saved custom item and answers its read.
+    fn open_custom(s: &mut State, scope: Scope<'_>, fields: Value) {
+        let item = json!({"kind":"key","template":"custom","id":"sdk","title":"Sample",
+            "fields":fields});
+        open_item(s, scope, Item::read(&item).unwrap());
+        let Some(Action::ReadVaultItem { path, ticket }) = s.actions.pop() else {
+            panic!("expected a vault item read")
+        };
+        assert!(detail_answered(
+            s,
+            &path,
+            &ticket,
+            Ok(json!({"item": item}))
+        ));
+    }
+
     fn saved_body(s: &mut State) -> Value {
         let draft = Draft::read(s, Scope::Personal).unwrap();
         save(s, Scope::Personal, &draft);
@@ -3597,6 +3654,78 @@ mod oss_tests {
                 .keys()
                 .any(|key| key.starts_with(PRIVATE_FIELD) || key.starts_with(VIEW_FIELD))
         );
+    }
+
+    #[test]
+    fn a_removed_fields_secret_never_moves_to_a_new_field() {
+        use crate::view::market::tests::tap;
+        use rune::{Env, Runtime};
+
+        for (mut s, scope) in [
+            (team_editor(), Scope::Shared),
+            (personal_editor(), Scope::Personal),
+        ] {
+            s.fixture = true;
+            // The page reads the scope back from the list it shows.
+            s.panel_cache
+                .insert(SHARED_PATH.into(), json!({"items":[]}));
+            open_custom(
+                &mut s,
+                scope,
+                json!({"a_token":"fixture-a","b_token":"fixture-b"}),
+            );
+            let mut rt = Runtime::new(
+                s,
+                |s, _| {
+                    let scope = Scope::current(s).unwrap();
+                    form(
+                        s,
+                        &crate::theme::kit(false),
+                        scope,
+                        &[],
+                        Draft::read(s, scope).unwrap(),
+                    )
+                },
+                (700.0, 900.0),
+                Env::new(false, 1.0),
+            );
+            if scope == Scope::Shared {
+                tap(&mut rt, "vault-edit-shared");
+            }
+            assert_eq!(rt.state.edits[&extra_key(0, "saved-name")].text, "a_token");
+            tap(&mut rt, "vault-extra-remove-0");
+            tap(&mut rt, "vault-add-field");
+            // The new field takes the removed one's row.
+            rt.update(|s, _| s.edit_mut(&extra_key(0, "name")).text = "region".into());
+            rt.frame(0.0);
+            tap(&mut rt, "company-vault-save");
+            assert!(rt.state.actions.is_empty(), "Save asks for the value");
+            rt.update(|s, _| s.edit_mut(&extra_key(0, "value")).text = "eu".into());
+            rt.frame(0.0);
+            tap(&mut rt, "company-vault-save");
+            let Some(Action::Team {
+                change: TeamChange::Put(body),
+                ..
+            }) = rt.state.actions.pop()
+            else {
+                panic!("expected a vault item write")
+            };
+            assert_eq!(body["fields"], json!({"a_token":"", "region":"eu"}));
+        }
+    }
+
+    #[test]
+    fn spaces_typed_over_a_saved_field_keep_its_value() {
+        let mut s = personal_editor();
+        open_custom(
+            &mut s,
+            Scope::Personal,
+            json!({"a_token":"fixture-a","b_token":"fixture-b"}),
+        );
+        s.edit_mut(&extra_key(0, "value")).text = " ".into();
+        s.edit_mut(&extra_key(1, "value")).text = "new".into();
+        assert!(extra_blank(&s).is_none());
+        assert_eq!(saved_body(&mut s)["fields"], json!({"b_token":"new"}));
     }
 
     #[test]
@@ -3828,40 +3957,7 @@ mod oss_tests {
 
     #[test]
     fn ssh_test_result_ignores_removed_row_and_delete_waits_for_server_ok() {
-        struct TeamAdmin;
-        impl crate::hooks::SessionHooks for TeamAdmin {
-            fn is_team_admin(&self, _: &State) -> bool {
-                true
-            }
-        }
-        impl crate::hooks::ClientHooks for TeamAdmin {
-            fn session(&self) -> &dyn crate::hooks::SessionHooks {
-                self
-            }
-            fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
-                &crate::hooks::NoopClientHooks
-            }
-            fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
-                &crate::hooks::NoopClientHooks
-            }
-            fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
-                &crate::hooks::NoopClientHooks
-            }
-            fn policy(&self) -> &'static crate::hooks::EditionPolicy {
-                &crate::hooks::EditionPolicy {
-                    team_vault_available: true,
-                    ..crate::hooks::EditionPolicy::OSS
-                }
-            }
-        }
-        let mut s = State {
-            ready: true,
-            boot: json!({"team": {"admin": true}}),
-            hooks: std::sync::Arc::new(TeamAdmin),
-            ..State::default()
-        };
-        stage::open(&mut s, stage::COMPANY);
-        s.stage.page = PAGE;
+        let mut s = team_editor();
         set_text(&mut s, SCOPE, "bots");
         // Simulate an in-flight SSH test whose row 0 was removed before the reply arrives.
         set_text(
