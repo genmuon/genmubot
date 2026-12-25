@@ -65,8 +65,11 @@ type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
 /// while theirs was still on its way are built again.
 static FORMULAS_SET: AtomicU64 = AtomicU64::new(0);
 static FORMULAS: LazyLock<rune_kit::math::Client> = LazyLock::new(Default::default);
-static FAILED_FORMULAS: LazyLock<std::sync::Mutex<std::collections::HashSet<(u64, usize)>>> =
-    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+type FormulaIds = LazyLock<std::sync::Mutex<std::collections::HashSet<(u64, usize)>>>;
+static FAILED_FORMULAS: FormulaIds = LazyLock::new(Default::default);
+/// Formulas that have been drawn once. One of these without a picture is on its way again, in
+/// another ink or size or after [`release_formulas`]; it has not failed.
+static DRAWN_FORMULAS: FormulaIds = LazyLock::new(Default::default);
 
 pub(crate) fn wake_for_formulas(wake: rune::Waker) {
     FORMULAS.set_waker(wake);
@@ -82,6 +85,9 @@ pub(crate) fn poll_formulas() -> bool {
 
 /// Lets go of every picture and of the typesetter; the next formula starts it again.
 pub(crate) fn release_formulas() {
+    if let Ok(mut failed) = FAILED_FORMULAS.lock() {
+        failed.clear();
+    }
     FORMULAS.rest();
     FORMULAS.hold();
 }
@@ -501,27 +507,44 @@ fn is_cjk_inline_formula(tex: &str) -> bool {
 }
 
 fn humanize_cjk_tex(tex: &str) -> String {
-    let mut out = tex.to_owned();
-    for (needle, sym) in [
-        ("\\times", "×"),
-        ("\\div", "÷"),
-        ("\\pm", "±"),
-        ("\\cdot", "·"),
-        ("\\leq", "≤"),
-        ("\\geq", "≥"),
-        ("\\neq", "≠"),
-        ("\\approx", "≈"),
-        ("\\rightarrow", "→"),
-        ("\\leftarrow", "←"),
-        ("\\infty", "∞"),
-        ("\\le", "≤"),
-        ("\\ge", "≥"),
-        ("\\ne", "≠"),
-        ("\\to", "→"),
-        ("\\%", "%"),
-    ] {
-        out = out.replace(needle, sym);
+    let mut out = String::with_capacity(tex.len());
+    let mut rest = tex;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let end = tail
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(tail.len());
+        let name = &tail[..end];
+        rest = &tail[end..];
+        let word = match name {
+            "times" => "×",
+            "div" => "÷",
+            "pm" => "±",
+            "cdot" => "·",
+            "leq" | "le" => "≤",
+            "geq" | "ge" => "≥",
+            "neq" | "ne" => "≠",
+            "approx" => "≈",
+            "rightarrow" | "to" => "→",
+            "leftarrow" => "←",
+            "infty" => "∞",
+            "left" | "right" => "",
+            "" if rest.starts_with('%') => "",
+            "text" | "mathrm" if rest.starts_with('{') && rest.contains('}') => {
+                let close = rest.find('}').unwrap_or(rest.len() - 1);
+                let words = &rest[1..close];
+                rest = &rest[close + 1..];
+                words
+            }
+            _ => {
+                out.push('\\');
+                name
+            }
+        };
+        out.push_str(word);
     }
+    out.push_str(rest);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -2246,9 +2269,9 @@ fn render_block_formula<F: Fn(El) -> El>(
         formula_style
     };
     let probe_key = format!("math-block:{:016x}:{}", id.0, id.1);
-    let ver_before = rune_kit::math::version(&probe_key);
     let fell_through = std::rc::Rc::new(std::cell::Cell::new(false));
     let fell_flag = std::rc::Rc::clone(&fell_through);
+    let ver_before = rune_kit::math::version(&probe_key);
     let set = rune_kit::math::collect(&probe_key, || {
         // Attach a no-op `on_link` so `Markdown::render` evaluates synchronously inside `collect`
         // instead of deferring `poll_or_enqueue` behind `rune::memo::cached`.
@@ -2263,15 +2286,20 @@ fn render_block_formula<F: Fn(El) -> El>(
             .render(&formula_style)
     });
     if !fell_through.get() {
+        if let Ok(mut drawn) = DRAWN_FORMULAS.lock() {
+            drawn.insert(id);
+        }
         return whole_width(crate::theme::inset(k).px(12.0).py(4.0).child(set));
     }
-    let ver_after = rune_kit::math::version(&probe_key);
-    if ver_before > 0 || ver_after > 0 {
-        if let Ok(mut set_failed) = FAILED_FORMULAS.lock() {
-            if set_failed.len() >= 256 {
-                set_failed.clear();
+    let done = ver_before > 0 || rune_kit::math::version(&probe_key) > 0;
+    // ponytail: the first drawing of a formula, restyled before it is done, still counts as failed
+    // until `release_formulas`; the library would have to say pending or failed to tell them apart.
+    if done && !DRAWN_FORMULAS.lock().is_ok_and(|drawn| drawn.contains(&id)) {
+        if let Ok(mut failed) = FAILED_FORMULAS.lock() {
+            if failed.len() >= 256 {
+                failed.clear();
             }
-            set_failed.insert(id);
+            failed.insert(id);
         }
         return code.markdown(s, k, message_key, streaming, room);
     }
@@ -3444,6 +3472,11 @@ mod tests {
             with_plain_dollars("所以 $总成本 = 单价 \\times 数量$.".into()),
             "所以 总成本 = 单价 × 数量."
         );
+        // A command is its whole name: `\left` holds no `\le`.
+        assert_eq!(
+            humanize_cjk_tex(r"\text{面积} = \left(长 + 宽\right) \times 50\% \neg x"),
+            r"面积 = (长 + 宽) × 50% \neg x"
+        );
         let math = "check $2x + 1$, $1/2$, $dx/dt$, $sin(x)$ and $max(a, b)$";
         assert_eq!(with_plain_dollars(math.into()), math);
         for prices in [
@@ -3594,6 +3627,57 @@ mod tests {
                 }
             }
             assert!(found_b0, "{lang}: expected b0 paragraph with inline code");
+        }
+    }
+
+    /// A formula is set again for every ink, size and scale it is drawn in, and after its picture
+    /// is let go. Being on its way a second time is not a failure.
+    #[test]
+    fn a_formula_set_once_stays_a_formula_in_the_other_theme() {
+        use rune::{Env, Runtime};
+        let mut s = State::default();
+        s.widgets.reply_room.set(320.0);
+        s.composer.text = "```latex\ne^{i\\pi} + 1 = 0 + 0\n```".into();
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(s.dark);
+                col().w(320.0).child(reply(
+                    s,
+                    &s.composer.text,
+                    false,
+                    &k,
+                    None,
+                    false,
+                    Some("m1"),
+                ))
+            },
+            (375.0, 600.0),
+            Env::new(false, 1.0),
+        );
+        for dark in [false, true, false] {
+            rt.update(|s, _| s.dark = dark);
+            let mut drawn = false;
+            for _ in 0..400 {
+                rt.update(|_, _| {});
+                rt.frame(0.0);
+                let els = rt.elements();
+                assert!(
+                    !els.iter().any(|e| e
+                        .key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("code-copy-"))),
+                    "dark {dark}: a formula on its way was taken for a failed one"
+                );
+                drawn = els
+                    .iter()
+                    .any(|e| e.label.as_deref().is_some_and(|l| l.contains("pi")));
+                if drawn {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            assert!(drawn, "dark {dark}: the formula never came");
         }
     }
 
