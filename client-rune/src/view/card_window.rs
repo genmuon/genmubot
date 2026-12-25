@@ -33,6 +33,8 @@ pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
         (mail::CARD, [720.0, 760.0])
     } else if panel == pull::CARD {
         (pull::CARD, [720.0, 760.0])
+    } else if panel == super::bot_exchange::CARD {
+        (super::bot_exchange::CARD, [720.0, 760.0])
     } else if panel == notion::CARD {
         (notion::CARD, [720.0, 760.0])
     } else if panel == super::connector_widget::calendar::CARD {
@@ -251,6 +253,8 @@ fn grips(s: &State, k: &Kit, panel: &str, rect: [f32; 4], window: [f32; 2], zoom
         "附件预览"
     } else if panel == pull::CARD {
         "PR"
+    } else if panel == super::bot_exchange::CARD {
+        "对话"
     } else if panel == notion::CARD {
         "Notion"
     } else if panel == super::connector_widget::calendar::CARD {

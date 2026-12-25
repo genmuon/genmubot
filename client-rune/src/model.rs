@@ -1319,6 +1319,7 @@ pub struct State {
     #[cfg(windows)]
     pub(crate) caption_window: Option<rune::WindowHandle>,
     pub onboarding: crate::onboarding::Onboarding,
+    pub(crate) exchange: crate::view::bot_exchange::Open,
     pub motion: crate::view::MotionState,
     /// The system's Increase contrast and Reduce transparency (`theme::observe`).
     pub(crate) increased_contrast: Cell<bool>,
@@ -1708,6 +1709,7 @@ impl Default for State {
             #[cfg(windows)]
             caption_window: None,
             onboarding: crate::onboarding::Onboarding::default(),
+            exchange: Default::default(),
             motion: Default::default(),
             increased_contrast: Default::default(),
             reduced_transparency: Default::default(),
@@ -4505,7 +4507,7 @@ pub(crate) fn is_dev_context_read(path: &str) -> bool {
     )
 }
 
-/// Read-only developer workbench endpoints fetched asynchronously via `Action::ReadPanel`.
+/// Read-only developer workbench endpoints, and what two Bots said to each other, fetched asynchronously via `Action::ReadPanel`.
 pub(crate) fn dev_workbench_read(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/bots/") else {
         return false;
@@ -4520,6 +4522,9 @@ pub(crate) fn dev_workbench_read(path: &str) -> bool {
         parts.next(),
     ) {
         (Some(bot), Some("dev-context" | "skills"), None, None, None) => !bot.is_empty(),
+        (Some(bot), Some("exchanges"), Some(peer), None, None) => {
+            !bot.is_empty() && !peer.is_empty()
+        }
         (Some(bot), Some("turns"), Some(task), Some("steps"), None) => {
             !bot.is_empty() && !task.is_empty()
         }

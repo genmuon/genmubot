@@ -5047,6 +5047,14 @@ mod localization_tests {
             ("questions", Box::new(questions)),
             ("terminal-handoff", Box::new(terminal_handoff)),
             ("connect-service", Box::new(connect_service)),
+            (
+                "bot-exchange-chat",
+                Box::new(view::bot_exchange::fixture::chat),
+            ),
+            (
+                "bot-exchange",
+                Box::new(view::bot_exchange::fixture::window),
+            ),
             ("bot-intro", Box::new(bot_intro)),
             ("models", Box::new(models)),
             (

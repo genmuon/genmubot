@@ -107,7 +107,7 @@ pub(super) fn root(c: &Connection, task: &str) -> rusqlite::Result<String> {
 
 /// Whether anything in the job of the finished turn `task` is still to come: another turn, an
 /// approval, or a job handed out whose own report is held.
-fn busy(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+pub(super) fn busy(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
         &format!(
             "{JOB} SELECT EXISTS(SELECT 1 FROM job JOIN tasks t ON t.id=job.id WHERE t.id<>?1

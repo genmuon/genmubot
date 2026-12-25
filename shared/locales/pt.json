@@ -1338,6 +1338,8 @@
     "已发出，但原来的草稿没能删掉": "Enviado, mas não foi possível excluir o rascunho antigo",
     "已发出，但没能存进「已发送」": "A mensagem foi enviada, mas não foi possível salvar uma cópia em “Enviados”",
     "已发出，但没能存进「已发送」，原来的草稿也没能删掉": "A mensagem foi enviada, mas não foi possível salvar uma cópia em “Enviados” nem excluir o rascunho original",
+    "已发消息给 {0}": "Mensagem enviada a {0}",
+    "已发消息给 {0} 个 Bot": "Mensagem enviada a {0} Bots",
     "已发送": "Enviado",
     "已发送 {0}": "{0} enviado",
     "已发送 {0} 个文件": "{0} arquivos enviados",
