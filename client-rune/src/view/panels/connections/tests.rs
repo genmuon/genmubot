@@ -928,8 +928,9 @@ fn saving_with_a_box_left_empty_stops_at_that_box() {
     assert!(rt.state.connections.pending.is_none(), "nothing is sent");
     assert!(!editor(&mut rt.state, "issuer_id").focused);
     assert!(editor(&mut rt.state, "key_id").focused);
-    let marked = |edit: &TextEdit| edit.text.trim() == "connection-key_id";
-    assert!(rt.state.edits.values().any(marked), "the box is marked");
+    let edit = &rt.state.connections.edits["key_id"];
+    let field = crate::view::field::state(&rt.state, "connection-key_id", edit);
+    assert!(field.invalid, "the box is marked");
 }
 
 #[test]

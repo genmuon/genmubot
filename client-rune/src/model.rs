@@ -1576,6 +1576,8 @@ pub struct State {
     pub routines: crate::view::panels::routines::RoutinesState,
     pub providers_computer: Option<String>,
     pub(crate) providers_computers_checked: Option<Instant>,
+    /// `/settings` is asked for and not answered yet.
+    pub(crate) settings_pending: bool,
     pub edits: HashMap<String, TextEdit>,
     pub stage: crate::view::stage::Stage,
     pub dark: bool,
@@ -1897,6 +1899,7 @@ impl Default for State {
             panel_cache: PanelCache::new(),
             providers_computer: None,
             providers_computers_checked: None,
+            settings_pending: false,
             edits: HashMap::new(),
             stage: Default::default(),
             dark: false,
@@ -2277,6 +2280,9 @@ impl State {
             },
             action => action,
         };
+        if matches!(&action, Action::ReadPanel(path) if path == "/settings") {
+            self.settings_pending = true;
+        }
         if !self.fixture {
             if let Some(session) = self.backend_session {
                 self.actions.push(Action::Scoped {
