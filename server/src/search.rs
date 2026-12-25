@@ -800,12 +800,8 @@ fn scan_with_sync(
     };
     if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
         search(Some(expr), &mut hits)?;
-        // Indexed ASCII terms are prefixes. In global search, fill remaining slots with infix
-        // matches; in single-chat search, avoid a full LIKE scan once FTS5 already matched.
-        if hits.len() >= window.hits
-            || (scope.shown.is_some() && !hits.is_empty())
-            || !q.chars().any(|ch| ch.is_ascii_alphanumeric())
-        {
+        // Indexed ASCII terms are prefixes. Only fill remaining slots with infix matches.
+        if hits.len() >= window.hits || !q.chars().any(|ch| ch.is_ascii_alphanumeric()) {
             return Ok(hits);
         }
     }
@@ -2622,7 +2618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_dedup_across_fts_and_like_passes_and_in_chat_skips_like_when_fts_matches() {
+    async fn replies_dedup_across_fts_and_like_passes_and_in_chat_finds_infixes_beside_prefixes() {
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
         c.execute(
@@ -2653,8 +2649,8 @@ mod tests {
         assert_eq!(hits.len(), 1, "expected 1 deduped hit, got {hits:?}");
         assert_eq!(hits[0]["text"], "foobar infix");
 
-        // 2. In-chat search skips Pass 2 full-table LIKE scan once FTS5 already matched,
-        // while still falling back to LIKE for ASCII infixes (0 FTS hits) and punctuation.
+        // 2. In-chat search lists every match: an indexed prefix does not hide the ASCII infixes
+        // only the LIKE pass finds.
         c.execute_batch(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
                ('t-idx','b','Quartz indexed 100%_ 石英','completed','ki'),
@@ -2664,7 +2660,7 @@ mod tests {
         .unwrap();
         bot_workbench::record(&c, "t-idx", 3).unwrap();
         bot_workbench::record(&c, "t-unidx", 4).unwrap();
-        // Remove `t-unidx` from FTS while keeping `chat_search_state` caught up to prove Pass 2 LIKE is skipped.
+        // Out of FTS while `chat_search_state` is caught up, so only the LIKE pass can find it.
         delete_task(&c, "t-unidx").unwrap();
 
         let app = crate::app(c);
@@ -2679,15 +2675,17 @@ mod tests {
                 }),
             )
         };
-        // Normal ASCII prefix query matches via FTS and skips Pass 2 LIKE.
-        let Json(prefix) = run_in_chat("quartz").await.unwrap();
-        let prefix_tasks: Vec<&str> = prefix["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|h| h["task_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(prefix_tasks, ["t-idx"]);
+        // "indexed" is a word of one message and the end of a word in the other.
+        for q in ["quartz", "indexed"] {
+            let Json(found) = run_in_chat(q).await.unwrap();
+            let tasks: Vec<&str> = found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["task_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(tasks, ["t-idx", "t-unidx"], "{q}");
+        }
 
         // ASCII infix query gets 0 FTS hits, so Pass 2 LIKE runs and finds both.
         let Json(infix) = run_in_chat("uartz").await.unwrap();

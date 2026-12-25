@@ -65,9 +65,55 @@ fn target_abs(raw: &str) -> Option<String> {
     Some(clean.display().to_string())
 }
 
+const SEARCH_PATHS: &[&str] = &[
+    "path",
+    "Path",
+    "directory",
+    "DirectoryPath",
+    "SearchPath",
+    "file_path",
+    "filePath",
+    "filepath",
+    "target_file",
+    "TargetFile",
+    "AbsolutePath",
+];
+
 fn first_path<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| input[*key].as_str().filter(|s| !s.is_empty()))
+}
+
+/// Whether a Glob pattern can name files outside the folder it starts from.
+fn leaves_folder(pattern: &str) -> bool {
+    pattern
+        .split(['/', '\\', '{', '}', ','])
+        .any(|part| part == "..")
+        || pattern.starts_with('~')
+        || Path::new(pattern).has_root()
+        || pattern.contains("{/")
+        || pattern.contains(",/")
+}
+
+/// The folder a Glob searches: its `path` and the pattern up to the first wildcard. The root when
+/// the rest can still leave that folder.
+fn glob_base(input: &Value) -> Option<String> {
+    let pattern = input["pattern"].as_str().filter(|s| !s.is_empty())?;
+    let (fixed, rest) =
+        pattern.split_at(pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len()));
+    if !rest.is_empty() && leaves_folder(rest) {
+        return Some("/".into());
+    }
+    let folder = match fixed.rfind(['/', '\\']) {
+        _ if rest.is_empty() => fixed,
+        Some(at) => &fixed[..=at],
+        None => "",
+    };
+    if folder.starts_with('~') {
+        return Some(folder.into());
+    }
+    let path = first_path(input, SEARCH_PATHS).unwrap_or(".");
+    Some(Path::new(path).join(folder).display().to_string())
 }
 
 fn has_at_windows_abs(cmd: &str) -> bool {
@@ -126,22 +172,10 @@ pub fn rule(tool: &str, input: &Value) -> Option<String> {
             Some(format!("{tool}({})", parent_of_abs(path)?))
         }
         "Grep" | "Glob" | "LS" => {
-            let path = first_path(
-                input,
-                &[
-                    "path",
-                    "Path",
-                    "directory",
-                    "DirectoryPath",
-                    "SearchPath",
-                    "file_path",
-                    "filePath",
-                    "filepath",
-                    "target_file",
-                    "TargetFile",
-                    "AbsolutePath",
-                ],
-            )?;
+            if tool == "Glob" && input["pattern"].as_str().is_some_and(leaves_folder) {
+                return None;
+            }
+            let path = first_path(input, SEARCH_PATHS)?;
             Some(format!("{tool}({})", target_abs(path)?))
         }
         // Codex's file change: every folder it writes in.
@@ -220,29 +254,25 @@ fn resolve_candidate(raw: &str, project: &Path, home: &Path) -> Option<PathBuf> 
     Some(resolved)
 }
 
-fn collect_input_paths<'a>(input: &'a Value, out: &mut Vec<&'a str>) {
-    for key in [
-        "file_path",
-        "filePath",
-        "filepath",
-        "notebook_path",
-        "target_file",
-        "TargetFile",
-        "AbsolutePath",
-        "path",
-        "Path",
-        "directory",
-        "DirectoryPath",
-        "SearchPath",
-        "grant_root",
-        "cwd",
-    ] {
-        if let Some(p) = input[key].as_str().filter(|s| !s.is_empty()) {
+fn collect_input_paths<'a>(tool: &str, input: &'a Value, out: &mut Vec<&'a str>) {
+    // A connected service's own tool may name a place in that service (`"path": "/"`).
+    let local = !tool.starts_with("mcp__");
+    let searched = SEARCH_PATHS.iter().filter(|_| local);
+    for key in ["file_path", "notebook_path", "grant_root", "cwd"]
+        .iter()
+        .chain(searched)
+    {
+        if let Some(p) = input[*key].as_str().filter(|s| !s.is_empty()) {
             out.push(p);
         }
     }
-    for key in ["files", "paths", "directories"] {
-        if let Some(items) = input[key].as_array() {
+    let lists: &[&str] = if local {
+        &["files", "paths", "directories"]
+    } else {
+        &["files"]
+    };
+    for key in lists {
+        if let Some(items) = input[*key].as_array() {
             for item in items {
                 if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
                     out.push(p);
@@ -270,7 +300,9 @@ fn hits_wall(a: &App, c: &Connection, bot: &str, tool: &str, input: &Value) -> b
         return true;
     }
     let mut candidates = Vec::new();
-    collect_input_paths(input, &mut candidates);
+    collect_input_paths(tool, input, &mut candidates);
+    let searched = (tool == "Glob").then(|| glob_base(input)).flatten();
+    candidates.extend(searched.as_deref());
     if candidates.is_empty() {
         return false;
     }
@@ -790,6 +822,27 @@ mod tests {
             );
             assert!(rule(tool, &json!({"path": "/"})).is_none(), "{tool}");
         }
+        // The card names one folder, so a pattern that leaves it is allowed once only.
+        for pattern in [
+            "/etc/*",
+            "~/*",
+            "../*",
+            "a/../../*",
+            "{/etc,b}/*",
+            "{a,/etc}/*",
+            "{..,b}/*",
+        ] {
+            let input = json!({"path": "/home/a", "pattern": pattern});
+            assert!(rule("Glob", &input).is_none(), "{pattern}");
+        }
+        for pattern in ["*.rs", "src/**/*.rs", "{a,b}/*", "a..b/*"] {
+            let input = json!({"path": "/home/a", "pattern": pattern});
+            assert_eq!(
+                rule("Glob", &input).as_deref(),
+                Some("Glob(/home/a)"),
+                "{pattern}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -836,6 +889,23 @@ mod tests {
                 "Glob",
                 json!({"path": data_dir.to_str().unwrap(), "pattern": "*"}),
             ),
+            // The pattern names the folder, whatever `path` says.
+            (
+                "Glob",
+                json!({"path": safe_a.to_str().unwrap(), "pattern": format!("{}/**", data_dir.display())}),
+            ),
+            (
+                "Glob",
+                json!({"path": safe_a.to_str().unwrap(), "pattern": "../data/*"}),
+            ),
+            (
+                "Glob",
+                json!({"path": safe_a.to_str().unwrap(), "pattern": "{b,../data}/*"}),
+            ),
+            (
+                "Glob",
+                json!({"pattern": format!("{}/**", data_dir.display())}),
+            ),
             ("LS", json!({"directory": other_ws.to_str().unwrap()})),
             ("LS", json!({"DirectoryPath": data_dir.to_str().unwrap()})),
             (
@@ -861,6 +931,39 @@ mod tests {
             assert_eq!(reply["behavior"], "deny", "{tool} {input}");
         }
         assert!(waiting_actions(&a, &a.db()).unwrap().is_empty());
+
+        // A place in a connected service is not a folder here; a file's path still is.
+        let other_file = other_ws.join("notes.md");
+        for (tool, input, behavior) in [
+            (
+                "mcp__github__get_file_contents",
+                json!({"path": "/"}),
+                "allow",
+            ),
+            (
+                "mcp__box__list",
+                json!({"directory": "/", "paths": ["/"]}),
+                "allow",
+            ),
+            ("mcp__local__read", json!({"file_path": other_file}), "deny"),
+            (
+                "Glob",
+                json!({"path": safe_a, "pattern": "**/*.rs"}),
+                "allow",
+            ),
+        ] {
+            let reply = ask(
+                &a,
+                "b",
+                "t",
+                Access::Workspace,
+                json!({"tool_name": tool, "input": input}),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["behavior"], behavior, "{tool} {input}");
+        }
 
         // 2. Standing grants for Read/Grep/Glob are scoped to one folder and never cover another.
         set_mode(&a.db(), "b", "ask").unwrap();

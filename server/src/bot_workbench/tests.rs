@@ -9957,3 +9957,115 @@ async fn answers_are_not_switched_past_a_later_turn_or_while_one_runs() {
         Err(StatusCode::CONFLICT)
     );
 }
+
+fn gmail_send() -> crate::connectors::Request {
+    crate::connectors::Request {
+        connector: "gmail".into(),
+        method: "POST".into(),
+        path: "/send".into(),
+        query: Default::default(),
+        body: Some(json!({"to": "a@example.com"})),
+    }
+}
+/// An approval card and an open question of `task`, by ID.
+fn waiting_on(a: &App, task: &str) -> (String, String) {
+    let c = a.db();
+    let card = crate::approvals::create(a, &c, "b", task, &gmail_send()).unwrap();
+    let asked = json!([{"question": "Which branch?"}]);
+    let question = crate::approvals::ask(a, &c, "b", task, asked).unwrap();
+    let id = |card: Value| card["id"].as_str().unwrap().to_owned();
+    (id(card), id(question))
+}
+/// The approvals and the questions the owner can still decide.
+fn undecided(a: &App) -> (Vec<Value>, Vec<Value>) {
+    let c = a.db();
+    let ids = |cards: Vec<Value>| cards.into_iter().map(|card| card["id"].clone()).collect();
+    (
+        ids(crate::approvals::waiting_actions(a, &c).unwrap()),
+        ids(crate::approvals::waiting_questions(a, &c).unwrap()),
+    )
+}
+fn card_status(a: &App, id: &str) -> String {
+    a.db()
+        .query_row(
+            "SELECT status FROM connector_actions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+/// The turn sent again is told to use the failed one's card, so that card must stay in reach
+/// until the turn sent in its place goes too.
+#[tokio::test]
+async fn a_retried_turn_leaves_its_approval_card_for_the_turn_in_its_place() {
+    for withdrawn in [false, true] {
+        let (a, _dir) = fixture();
+        let failed = said(&a, "send mail", Some("s1"));
+        a.db()
+            .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+            .unwrap();
+        let (card, question) = waiting_on(&a, &failed);
+        let _busy = busy_elsewhere(&a);
+        let mut m = request("retry");
+        m.retry_of = Some(failed);
+        let sent = send(State(a.clone()), Path("b".into()), Json(m))
+            .await
+            .unwrap();
+        a.stops.lock().unwrap().clear();
+        let again = sent["task"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(undecided(&a), (vec![json!(card)], vec![]));
+        {
+            let c = a.db();
+            let shown = crate::approvals::in_thread(&a, &c, "b", "").unwrap();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0]["id"], card);
+            assert_eq!(crate::approvals::pending_count(&c, "b").unwrap(), 1);
+        }
+        if withdrawn {
+            let c = a.db();
+            delete_turn(&c, "b", &again).unwrap();
+        } else {
+            a.db()
+                .execute("UPDATE tasks SET status='running' WHERE id=?1", [&again])
+                .unwrap();
+            let reply =
+                crate::approvals::submit_prepared(&a, "b", &again, &gmail_send(), || Ok(()))
+                    .unwrap();
+            assert_eq!(reply["action_id"], card);
+            assert_eq!(undecided(&a).0, [json!(card)]);
+            a.db()
+                .execute("UPDATE tasks SET status='completed' WHERE id=?1", [&again])
+                .unwrap();
+            // Regenerating the answer deletes the failed turn for good.
+            regenerate(&a, &again, "another").await;
+        }
+        assert_eq!(undecided(&a), (vec![], vec![]));
+        assert_eq!(card_status(&a, &card), "cancelled");
+        assert_eq!(card_status(&a, &question), "cancelled");
+    }
+}
+/// The new answer asks on a card of its own, so the old one's must not wait unseen. Its question
+/// comes back with it.
+#[tokio::test]
+async fn an_answer_set_aside_keeps_its_question_but_no_approval_card() {
+    let (a, _dir) = fixture();
+    let first = said(&a, "first", Some("s1"));
+    let (card, question) = waiting_on(&a, &first);
+    let waiting = a.sync.snapshot(Some("b")).waiting;
+    let second = regenerate(&a, &first, "second").await;
+    assert!(a.sync.snapshot(Some("b")).waiting > waiting);
+    assert_eq!(card_status(&a, &card), "cancelled");
+    assert_eq!(undecided(&a), (vec![], vec![]));
+    a.db()
+        .execute("UPDATE tasks SET status='running' WHERE id=?1", [&second])
+        .unwrap();
+    let reply =
+        crate::approvals::submit_prepared(&a, "b", &second, &gmail_send(), || Ok(())).unwrap();
+    assert_ne!(reply["action_id"], card);
+    assert_eq!(undecided(&a), (vec![reply["action_id"].clone()], vec![]));
+    run_turn(&a, &second, None, "reply second");
+    let waiting = a.sync.snapshot(Some("b")).waiting;
+    show_answer(&a, &second, &first).await.unwrap();
+    assert!(a.sync.snapshot(Some("b")).waiting > waiting);
+    assert_eq!(undecided(&a), (vec![], vec![json!(question)]));
+}

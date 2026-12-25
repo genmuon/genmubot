@@ -1134,19 +1134,8 @@ pub struct Forget {
 }
 fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<bool> {
     let sources = execution::retry_sources(c, task)?;
-    let mut cancelled = false;
-    for id in std::iter::once(task).chain(sources.iter().map(String::as_str)) {
-        let has_pending: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status='pending')",
-            [id],
-            |r| r.get(0),
-        )?;
-        if has_pending {
-            crate::approvals::cancel_task(c, id)?;
-            cancelled = true;
-        }
-    }
-    unretry(c, &sources)?;
+    let mut cancelled = crate::approvals::cancel_leaving(c, &[task.to_owned()], true)?;
+    cancelled |= unretry(c, &sources)?;
     leave_chat(c, bot, task)?;
     crate::memory::unshare(c, task)?;
     Ok(cancelled)
@@ -1197,8 +1186,9 @@ fn changeable(
 /// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
 /// `forgotten_turns` stays where readers have it (`forgotten`); `$.forgotten_at` dates the
 /// deletion now, with the deletion that comes with it, for the summaries made from them before
-/// (`execution::derived_gone`).
-fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
+/// (`execution::derived_gone`). What still waits on them goes too: returns whether anything did.
+fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<bool> {
+    let cancelled = crate::approvals::cancel_leaving(c, tasks, true)?;
     c.execute(
         "UPDATE bot_messages SET payload=json_set(json_remove(payload,'$.retried'),'$.forgotten_at',
              (SELECT COALESCE(MAX(rowid),0)+1 FROM forgotten_turns))
@@ -1206,7 +1196,7 @@ fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
            AND json_extract(payload,'$.retried') IS NOT NULL",
         [json!(tasks).to_string()],
     )?;
-    Ok(())
+    Ok(cancelled)
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
