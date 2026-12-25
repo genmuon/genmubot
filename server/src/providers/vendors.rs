@@ -1603,7 +1603,11 @@ pub(super) async fn find_region(
             let messages = crate::api_bridge::anthropic_messages_url(base);
             let request = vendor_client().post(&messages).json(&json!({}));
             if let Err(error) = with_key(request, key, Some(&messages)).await {
-                refused = Err(error.into());
+                let error = String::from(error);
+                // An address that could not be asked may be the one that takes this key.
+                if error != KEY_REJECTED {
+                    refused = Err(error);
+                }
                 continue;
             }
         }

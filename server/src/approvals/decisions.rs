@@ -182,7 +182,6 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             let owner = a.hooks.policy().author_of(&tx, task)?;
             let thread = bot_workbench::thread_of(&tx, task)?;
             bot_workbench::steer_as(
-                &a,
                 &tx,
                 &bot,
                 &thread,
@@ -1266,6 +1265,56 @@ pub(super) async fn execute_from_channel(a: App, id: String, action: Value, chan
     execute_background(a, id, action, false, Some(channel_kind)).await;
 }
 
+/// What a reply says became of the write. Slack and GitHub's GraphQL refuse inside an HTTP 200.
+/// Only a refusal that proves nothing took effect is `failed`: that one may be sent again.
+pub(super) fn settled(request: &ConnectorRequest, reply: &Value) -> &'static str {
+    if !reply["status"]
+        .as_u64()
+        .is_some_and(|s| (200..300).contains(&s))
+    {
+        return "failed";
+    }
+    let body = &reply["data"];
+    match request.connector.as_str() {
+        "slack" if body["ok"] == false => match body["error"].as_str() {
+            // Slack: "some aspect of the operation" may have succeeded.
+            Some("fatal_error" | "internal_error") | None => "unknown",
+            Some(_) => "failed",
+        },
+        "github" if request.path == "/graphql" => {
+            let errors = body["errors"].as_array().map_or(&[][..], Vec::as_slice);
+            let fields = body["data"].as_object();
+            if errors.is_empty() || fields.is_some_and(|f| f.values().any(|v| !v.is_null())) {
+                return "executed";
+            }
+            let refused = match fields {
+                // Every mutation was itself turned down. A deeper path failed after its write.
+                Some(fields) => {
+                    fields
+                        .keys()
+                        .all(|name| errors.iter().any(|e| e["path"] == json!([name])))
+                        && errors
+                            .iter()
+                            .all(|e| e["path"].as_array().is_some_and(|p| p.len() == 1))
+                }
+                // No `data` at all: refused before it ran. GitHub's own timeouts name neither.
+                None => {
+                    body.get("data").is_none()
+                        && errors
+                            .iter()
+                            .all(|e| e["locations"].is_array() || e["type"].is_string())
+                }
+            };
+            if refused {
+                "failed"
+            } else {
+                "unknown"
+            }
+        }
+        _ => "executed",
+    }
+}
+
 pub(super) async fn execute_action(
     a: App,
     id: String,
@@ -1344,16 +1393,13 @@ pub(super) async fn execute_action(
         }
         Ok(()) => a.connectors.request(&a, &request).await,
     };
-    let succeeded = outcome.as_ref().is_ok_and(|v| {
-        v["status"]
-            .as_u64()
-            .is_some_and(|s| (200..300).contains(&s))
-    });
+    let status = outcome
+        .as_ref()
+        .map_or("failed", |reply| settled(&request, reply));
     let result = match outcome {
         Ok(value) => value,
         Err(message) => json!({"error":message}),
     };
-    let status = if succeeded { "executed" } else { "failed" };
     let mut finished = json!({"action_id":id,"status":status});
     if action["automatic"] == true {
         finished["automatic"] = json!(true);

@@ -393,6 +393,8 @@ fn at_or_under(path: &str, key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Moves the history at `from` with its payload. The caller found nothing at `to`, so a history
+/// there outlived a file deleted outside the app and goes once the payload is in its place.
 /// Detaches the old shelves before the payload moves. At their destination, the old path in
 /// shelf.json keeps them private until the payload commits. The second result is registration
 /// of the history after that commit; its failure must never undo permissions on a live item.
@@ -402,17 +404,19 @@ pub fn with_moved_history<T>(
     to: &str,
     move_payload: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(T, io::Result<()>)> {
-    let shelves = shelves(keep, |path| {
+    let (orphans, shelves): (Vec<_>, Vec<_>) = shelves(keep, |path| {
         at_or_under(path, from) || at_or_under(path, to)
-    })?;
-    if shelves
-        .iter()
-        .any(|(_, shelf)| at_or_under(&shelf.path, to))
-    {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
+    })?
+    .into_iter()
+    .partition(|(_, shelf)| at_or_under(&shelf.path, to));
+    let mut aside = Vec::new();
     let mut pending = Vec::new();
     let result = (|| {
+        for (dir, _) in orphans {
+            let waiting = dir.with_extension(Uuid::new_v4().simple().to_string());
+            std::fs::rename(&dir, &waiting)?;
+            aside.push((waiting, dir));
+        }
         for (dir, shelf) in shelves {
             let path = format!("{to}{}", &shelf.path[from.len()..]);
             let target = shelf_dir(keep, &path);
@@ -434,9 +438,15 @@ pub fn with_moved_history<T>(
                     );
                 }
             }
+            for (waiting, dir) in aside {
+                let _ = std::fs::rename(waiting, dir);
+            }
             return Err(error);
         }
     };
+    for (waiting, _) in aside {
+        let _ = std::fs::remove_dir_all(waiting);
+    }
     let mut registered = Ok(());
     for (_, target, mut shelf, path) in pending {
         shelf.path = path;
@@ -566,7 +576,7 @@ pub fn settle(
     write_json(&file, &all).map_err(|_| "没能存下评论")
 }
 
-fn forget(keep: &FsPath, key: &str) {
+pub fn forget(keep: &FsPath, key: &str) {
     if let Ok(shelves) = shelves(keep, |path| at_or_under(path, key)) {
         for (dir, _) in shelves {
             let _ = std::fs::remove_dir_all(dir);

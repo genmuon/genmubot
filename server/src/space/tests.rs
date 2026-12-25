@@ -476,6 +476,10 @@ async fn bots_write_pages_and_tables_by_name() {
     assert_eq!(table["rows"][0]["cells"]["负责人"], json!(["小林"]));
     assert_eq!(table["rows"][0]["cells"]["订单"], json!(["r1"]));
     assert_eq!(table["fields"][6]["options"], json!(["订单.table"]));
+    // A refused change leaves no blank table behind.
+    let wrong = json!({"path": "新表.table", "add": [{"没有": "x"}]});
+    assert!(tools::table_edit(&a, wrong, "Bot").is_err());
+    assert!(!dir.path().join("Genmubot/新表.table").exists());
     assert!(tools::write(&a, "../外面.md", "x", None, "Bot").is_err());
     assert!(tools::write(&a, "清单.table", "x", None, "Bot").is_err());
 }
@@ -1324,6 +1328,38 @@ fn a_failed_payload_move_reattaches_the_original_history() {
     assert!(keep::versions(keep, "other/page.md").is_empty());
 }
 
+#[test]
+fn the_history_of_a_file_deleted_elsewhere_does_not_hold_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path();
+    let record = |key: &str| keep::record(keep, key, None, key, &Default::default(), true);
+    let saved = |key: &str| {
+        let versions = keep::versions(keep, key);
+        versions
+            .iter()
+            .filter_map(|v| keep::version(keep, key, v["id"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    for key in ["a.md", "b.md", "b.md/under", "c.md"] {
+        record(key).unwrap();
+    }
+    let refused = keep::with_moved_history(keep, "a.md", "b.md", || {
+        Err::<(), _>(std::io::ErrorKind::PermissionDenied.into())
+    });
+    assert!(refused.is_err());
+    assert_eq!(
+        (saved("a.md"), saved("b.md")),
+        (vec!["a.md".into()], vec!["b.md".into()])
+    );
+
+    let (_, registered) = keep::with_moved_history(keep, "a.md", "b.md", || Ok(())).unwrap();
+    registered.unwrap();
+    assert_eq!(saved("b.md"), ["a.md"]);
+    assert!(saved("a.md").is_empty() && saved("b.md/under").is_empty());
+    assert_eq!(saved("c.md"), ["c.md"]);
+    assert_eq!(std::fs::read_dir(keep.join("history")).unwrap().count(), 2);
+}
+
 #[tokio::test]
 async fn a_settings_file_is_typed_into_and_other_files_are_not() {
     let (a, dir) = fixture();
@@ -1424,6 +1460,20 @@ async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
         std::fs::read_to_string(&file).unwrap(),
         "名称,数量\r\n苹果,3\r\n"
     );
+
+    // Putting a version back first keeps what a Bot or another app wrote since.
+    let shown = ["名称,数量\r\n苹果,9\r\n", "名称,数量\r\n苹果,3\r\n"];
+    std::fs::write(&file, shown[0]).unwrap();
+    let back = json_body(json!({"path": "mine/报价.csv", "id": first, "name": "电脑"}));
+    let (status, _) = call(&a, "POST", "/api/space/history/restore", back).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, history) = call(&a, "GET", "/api/space/history?path=mine/报价.csv", None).await;
+    let keep = dir.path().join("keep");
+    let kept = |at: usize| {
+        let id = history["versions"][at]["id"].as_str().unwrap();
+        String::from_utf8(keep::version_bytes(&keep, "mine/报价.csv", id).unwrap()).unwrap()
+    };
+    assert_eq!([kept(1), kept(0)], shown);
 
     // A row taken out is put back whole, unless the file changed since.
     let row = json!([{"do": "remove", "sheet": "", "rows": true, "at": 1, "count": 1}]);

@@ -497,9 +497,6 @@ async fn add_connector(
     result
 }
 fn extract_import_config_raw(body: &str) -> Result<String, String> {
-    if body.len() > 256 * 1024 + 1024 {
-        return Err("Config JSON exceeds 256 KiB limit".into());
-    }
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body.trim()) {
         if map.len() == 1 {
             for key in ["raw", "json", "config", "content"] {
@@ -980,7 +977,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route(
             "/api/connector-widgets/notion/page",
-            get(connector_widgets::notion_page).post(connector_widgets::notion_save),
+            get(connector_widgets::notion_page)
+                .post(connector_widgets::notion_save)
+                // A whole page as it was read (`MCP_LIMIT`), with room for the JSON around it.
+                .layer(DefaultBodyLimit::max(2 << 20)),
         )
         .route(
             "/api/connector-widgets/notion/page/delete",
@@ -1045,7 +1045,11 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             })
             .post(add_connector),
         )
-        .route("/api/connectors/import", post(import_connectors))
+        .route(
+            "/api/connectors/import",
+            // The importer takes 256 KiB; the client sends it as a JSON string.
+            post(import_connectors).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/api/connectors/{id}/verify", post(verify_connector))
         .route("/api/connectors/{id}/install", post(install_connector_cli))
         .route("/api/connectors/{id}/connect", post(connect_connector))

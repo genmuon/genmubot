@@ -1021,6 +1021,15 @@ fn build_anthropic_messages_with_boundary(
                     }
                 }
             }
+            // The API refuses an assistant message that ends in thinking, as a silent ending does.
+            while content.last().is_some_and(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            }) {
+                content.pop();
+            }
             if !content.is_empty() {
                 push_anthropic_assistant(&mut messages, content);
             }
@@ -2565,12 +2574,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
             .turns
             .last()
             .is_some_and(|turn| turn.steps.iter().any(|s| !s.tool_results.is_empty()));
-        if step.history_step.is_empty() {
-            Err((
-                "API Error: upstream returned an empty response".into(),
-                true,
-            ))
-        } else if step.step_text.trim().is_empty()
+        if step.step_text.trim().is_empty()
             && (step.truncated || (final_text.trim().is_empty() && !tool_ran))
         {
             let msg = if step.truncated {

@@ -876,13 +876,14 @@ fn fail_all_pending(pending: &PendingMap) {
 }
 
 /// Session-scoped CDP handle bound to a single bot's isolated `BrowserContext` and target page.
-#[derive(Clone)]
 pub struct CdpSession {
     client: Arc<CdpClient>,
     browser_context_id: String,
     target_id: String,
     session_id: String,
     viewport: Viewport,
+    /// The button the owner holds down, which every move until its release must name.
+    held: Mutex<Option<SurfaceButton>>,
 }
 
 impl CdpSession {
@@ -899,7 +900,12 @@ impl CdpSession {
             target_id,
             session_id,
             viewport,
+            held: Mutex::default(),
         }
+    }
+
+    fn hold(&self, button: Option<SurfaceButton>) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = button;
     }
 
     #[cfg(test)]
@@ -1220,12 +1226,16 @@ impl CdpSession {
             }
             SurfaceInput::Move { x, y, .. } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
+                let held = *self.held.lock().unwrap_or_else(|e| e.into_inner());
+                let (btn_name, buttons) = held.map_or(("none", 0), cdp_mouse_button);
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseMoved",
                         "x": px,
                         "y": py,
+                        "button": btn_name,
+                        "buttons": buttons,
                     }),
                 )
                 .await?;
@@ -1241,6 +1251,7 @@ impl CdpSession {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, buttons) = cdp_mouse_button(*button);
                 let mods = modifier_mask(modifiers);
+                self.hold(Some(*button));
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -1275,6 +1286,7 @@ impl CdpSession {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, _) = cdp_mouse_button(*button);
                 let mods = modifier_mask(modifiers);
+                self.hold(None);
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -1390,8 +1402,9 @@ impl CdpSession {
     }
 
     async fn dispatch_key_down(&self, spec: &KeySpec) -> Result<(), CdpError> {
+        // Only "keyDown" goes on to the key press that types the text or submits the form.
         let mut down = json!({
-            "type": "rawKeyDown",
+            "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
             "key": spec.key,
             "code": spec.code,
             "modifiers": spec.modifiers,
@@ -1597,7 +1610,7 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
             code: "Enter".into(),
             vk_code: 13,
             modifiers,
-            text: Some("\r".into()),
+            text: text_allowed.then(|| "\r".into()),
         },
         "tab" => KeySpec {
             key: "Tab".into(),
@@ -1632,7 +1645,7 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
             code: "Space".into(),
             vk_code: 32,
             modifiers,
-            text: Some(" ".into()),
+            text: text_allowed.then(|| " ".into()),
         },
         "arrowup" | "up" => KeySpec {
             key: "ArrowUp".into(),
@@ -1728,9 +1741,14 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
                 } else {
                     main.to_owned()
                 };
-                let text = text_allowed.then(|| main.to_owned());
+                let key = if modifiers == 8 {
+                    main.to_ascii_uppercase()
+                } else {
+                    main.to_owned()
+                };
+                let text = text_allowed.then(|| key.clone());
                 KeySpec {
-                    key: main.to_owned(),
+                    key,
                     code,
                     vk_code: vk,
                     modifiers,
@@ -2059,7 +2077,13 @@ mod tests {
             assert_eq!(shifted_spec.text.as_deref(), Some(shifted), "shift+{name}");
         }
 
+        assert_eq!(parse_key_spec("shift+a").text.as_deref(), Some("A"));
+        assert_eq!(parse_key_spec("return").text.as_deref(), Some("\r"));
+
         // Modifiers with chords suppress text insertion.
+        for raw in ["cmd+a", "ctrl+enter", "alt+space"] {
+            assert_eq!(parse_key_spec(raw).text, None, "{raw}");
+        }
         let chord = parse_key_spec("cmd+shift+leftbracket");
         assert_eq!(chord.code, "BracketLeft");
         assert_eq!(chord.vk_code, 219);

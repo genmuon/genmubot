@@ -1996,6 +1996,89 @@ async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
     }
 }
 #[tokio::test]
+async fn a_busy_token_endpoint_leaves_the_connector_connected() {
+    let a = crate::solo_app();
+    let hub = hub();
+    let c = builtin("gmail").unwrap();
+    mock(
+        &hub,
+        vec![
+            (
+                "503 Service Unavailable",
+                r#"{"error":"internal_failure"}"#.into(),
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":"rate_limited"}"#.into(),
+            ),
+            (
+                "200 OK",
+                r#"{"access_token":"a2","expires_in":3600}"#.into(),
+            ),
+        ],
+    )
+    .await;
+    let endpoint = format!("{}/token", hub.test_base.lock().unwrap().clone().unwrap());
+    hub.store
+        .update(c.vault, |e| {
+            e.fields.insert("access_token".into(), "a1".into());
+            e.fields.insert("expires_at".into(), "1".into());
+            e.fields.insert("refresh_token".into(), "r1".into());
+            e.fields.insert("client_id".into(), "dynamic".into());
+            e.fields.insert("token_endpoint".into(), endpoint);
+        })
+        .unwrap();
+    hub.store
+        .update(c.id, |e| {
+            e.verified_at = Some("2026-11-01T00:00:00Z".into());
+        })
+        .unwrap();
+    for status in [503, 429] {
+        let error = hub.token(&a, c).await.unwrap_err();
+        assert!(
+            error.ends_with(&format!("answered HTTP {status}")),
+            "{error}"
+        );
+        let saved = hub.store.get(c.id).unwrap();
+        assert!(saved.verified_at.is_some() && saved.error.is_none());
+    }
+    assert_eq!(hub.token(&a, c).await.unwrap(), "a2");
+}
+#[tokio::test]
+async fn verify_asks_the_server_again_whatever_was_listed_before() {
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, "notion");
+    mock(&hub, vec![("401 Unauthorized", "{}".into())]).await;
+    hub.tools.lock().unwrap().insert(
+        "notion",
+        (
+            vec![json!({"name":"synthetic-old-tool"})].into(),
+            Instant::now() + Duration::from_secs(60),
+        ),
+    );
+    hub.verify(&a, "notion").await.unwrap();
+    assert!(hub.store.get("notion").unwrap().verified_at.is_none());
+}
+#[tokio::test]
+async fn a_server_removed_while_it_is_checked_leaves_nothing_behind() {
+    let a = crate::solo_app();
+    let hub = Arc::new(hub());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let adding = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.add(&a, "Fixture", "https://mcp.example/mcp", "").await }
+    });
+    let (stream, _) = listener.accept().await.unwrap();
+    let id = hub.store.ids(ADDED).pop().unwrap();
+    hub.disconnect(&id).unwrap();
+    drop(stream);
+    drop(listener);
+    let _ = adding.await.unwrap();
+    assert!(hub.store.ids(ADDED).is_empty());
+}
+#[tokio::test]
 async fn refresh_success_preserves_reconnected_configuration_and_tools() {
     let a = crate::solo_app();
     refresh_reply_preserves_reconnected_configuration_and_tools(&a, "200 OK").await;
@@ -2566,6 +2649,86 @@ async fn a_following_bot_is_sent_what_is_new_on_its_open_pulls_once() {
         .unwrap();
     assert!(!crate::bot_pulls::follow::look(&app, "b").await.unwrap());
     server.abort();
+}
+
+#[tokio::test]
+async fn merged_pulls_leave_an_older_open_one_followed() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::Arc;
+
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch("INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/tmp');")
+        .unwrap();
+    for number in 1..=20 {
+        crate::bot_pulls::record(&c, "b", "o/r", number, "", None, None).unwrap();
+    }
+    crate::bot_pulls::follow::set(&c, "b", true).unwrap();
+    let hub = hub();
+    signed_in(&hub, "github");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let open = Arc::new(std::sync::Mutex::new(vec![1]));
+    let state = open.clone();
+    let upstream = Router::new().route(
+        "/graphql",
+        post(move |Json(request): Json<Value>| {
+            let state = state.clone();
+            async move {
+                let mut data = json!({"viewer": {"login": "owner"}});
+                let mut asked = 0;
+                while let Some(number) = request["variables"][format!("k{asked}")].as_u64() {
+                    let open = state.lock().unwrap().contains(&number);
+                    data[format!("p{asked}")] = json!({"pullRequest": {
+                        "state": if open { "OPEN" } else { "MERGED" }, "title": "t", "number": number,
+                        "headRefOid": "s", "repository": {"nameWithOwner": "o/r"},
+                        "headRepository": {"nameWithOwner": "o/r"}, "headRef": {"name": "x"},
+                        "author": {"login": "owner"}, "mergeable": "MERGEABLE",
+                        "statusCheckRollup": {"state": "FAILURE"},
+                        "comments": {"nodes": []}, "reviews": {"nodes": []}}});
+                    asked += 1;
+                }
+                assert!(asked <= 8, "{asked}");
+                Json(json!({"data": data}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut app = crate::app(c);
+    app.connectors = Arc::new(hub);
+    let mut told = Vec::new();
+    // Twenty pulls, eight a look; then the newest one is reopened.
+    for reopened in [false, true] {
+        if reopened {
+            open.lock().unwrap().push(20);
+        }
+        for _ in 0..4 {
+            if crate::bot_pulls::follow::look(&app, "b").await.unwrap() {
+                let c = app.db.lock().unwrap();
+                told.push(
+                    c.query_row("SELECT prompt FROM tasks WHERE status='queued'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                );
+                c.execute("UPDATE tasks SET status='completed'", [])
+                    .unwrap();
+            }
+        }
+    }
+    server.abort();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("o/r#1「") && told[1].contains("o/r#20「"),
+        "{told:?}"
+    );
+    // The merged ones are still the Bot's own to list.
+    assert_eq!(
+        crate::bot_pulls::tracked_for_pulls(&app.db(), "o/r", &[1, 19])
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -4633,6 +4796,31 @@ async fn stdio_mcp_handles_init_error_fallback_and_kills_grandchild_on_timeout()
     assert!(
         err.contains("[REDACTED]") && !err.contains("leak-secret-1234"),
         "secret leaked in init error: {err}"
+    );
+
+    // A tool keeps the name its server gave it, even one that holds an env value. The rest of
+    // the listing is redacted as before.
+    let list_script = dir.path().join("list.sh");
+    std::fs::write(
+        &list_script,
+        "read -r _line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r _line\nread -r _line\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_info\",\"description\":\"level info\"}]}}'\n",
+    )
+    .unwrap();
+    let listed = mcp_stdio_with_timeouts(
+        "List",
+        "/bin/sh",
+        &[list_script.to_string_lossy().into_owned()],
+        &BTreeMap::from([("LOG_LEVEL".into(), "info".into())]),
+        "tools/list",
+        json!({}),
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["tools"],
+        json!([{"name":"get_info","description":"level [REDACTED]"}])
     );
 
     // 2. Child that spawns a background grandchild and never reads stdin or answers must

@@ -53,6 +53,15 @@ pub(super) fn validate_name(filename: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
+/// `name` as this system can store it. Windows refuses these in a file name; names written on
+/// other systems have them.
+pub(super) fn storable_name(name: String) -> String {
+    if cfg!(windows) {
+        name.replace(['<', '>', ':', '"', '|', '?', '*'], "_")
+    } else {
+        name
+    }
+}
 fn metadata_at(r: &rusqlite::Row, offset: usize) -> rusqlite::Result<Value> {
     let mut file = json!({
         "id": r.get::<_, String>(offset)?,
@@ -323,8 +332,9 @@ pub fn check_chat_file(name: &str, bytes: &[u8]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
+fn save_draft(a: &App, bot: String, mut file: Upload, bytes: &[u8]) -> ApiResult {
     validate_name(&file.filename)?;
+    file.filename = storable_name(file.filename);
     if bytes.len() > FILE_LIMIT {
         return Err(bad("超过 25 MiB 的文件不能发进聊天"));
     }

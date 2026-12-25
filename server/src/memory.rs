@@ -91,6 +91,16 @@ pub fn snapshot_if_changed(
     Ok(())
 }
 
+/// What is kept by a Bot's ID outside its folder goes with its files.
+pub fn forget_bot(c: &Connection, bot: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM memory_snapshots WHERE substr(scope,1,length(?1))=?1",
+        [format!("bot:{bot}:")],
+    )?;
+    c.execute("DELETE FROM bot_disabled_skills WHERE bot_id=?1", [bot])?;
+    Ok(())
+}
+
 /// Marks a bot memory/persona file as owner-edited (for both `note()` and monotonic race checks).
 pub fn record_owner_edit(c: &Connection, bot: &str, name: &str) -> rusqlite::Result<()> {
     settings::set(c, &format!("memory_edited:{bot}:{name}"), "1")?;

@@ -90,7 +90,7 @@ fn copies_both_databases_and_keeps_seven_of_each_kind() {
     for other in others {
         fs::create_dir(into.path().join(other)).unwrap();
     }
-    prune(into.path()).unwrap();
+    prune(into.path());
     let left = backups(into.path(), false);
     assert_eq!(left.len(), KEEP_DAILY);
     assert_eq!(left.last(), Some(&daily));
@@ -1055,7 +1055,7 @@ fn prune_caps_manual_backups_and_free_space_guard_rejects_low_disk() {
             now - Duration::from_secs(((MAX_MANUAL_BACKUPS + 5 - n) * 60) as u64),
         );
     }
-    prune(into.path()).unwrap();
+    prune(into.path());
     let left = manual_backups(into.path());
     assert_eq!(left.len(), MAX_MANUAL_BACKUPS);
     assert!(!into.path().join("20261201-000000-manual").exists());
@@ -1193,6 +1193,10 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = src.path().join("tool.sh");
+        fs::write(&tool, "#!/bin/sh").unwrap();
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join("secret.txt"), "do-not-pack").unwrap();
         std::os::unix::fs::symlink(
@@ -1227,6 +1231,13 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
         fs::read_to_string(dst.path().join(relative)).unwrap(),
         "pax-extended-content"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = |name| fs::metadata(dst.path().join(name)).unwrap().mode() & 0o777;
+        assert_eq!(mode("tool.sh"), 0o700);
+        assert_eq!(mode("genmubot.sqlite3"), 0o600);
+    }
     assert!(!dst.path().join("dangling-or-outside-link").exists());
 }
 
@@ -2269,4 +2280,46 @@ fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
         )
         .unwrap();
     assert_eq!(owner, "local");
+}
+
+/// Bots leave sockets and files nobody else may read in their own folders.
+#[cfg(unix)]
+#[test]
+fn odd_files_in_a_bots_folder_do_not_stop_the_daily_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = data();
+    let workspaces = data.path().join("bot-workspaces");
+    let bot = workspaces.join("b");
+    fs::create_dir_all(&bot).unwrap();
+    fs::write(bot.join("notes.md"), "notes").unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(bot.join("s")).unwrap();
+    let into = tempfile::tempdir().unwrap();
+    let copy = |scope, label| take(data.path(), &workspaces, into.path(), label, scope);
+    let before = copy(Scope::BeforeMove, "before-move").unwrap();
+    assert_eq!(names(&before.join("bot-workspaces/b")), ["notes.md"]);
+
+    let secret = bot.join("secret");
+    fs::write(&secret, "secret").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&secret).is_ok() {
+        return; // Root reads everything.
+    }
+    let daily = copy(Scope::Daily, "").unwrap();
+    assert_eq!(names(&daily.join("bot-workspaces/b")), ["notes.md"]);
+    // One that is about to replace the data must hold all of it.
+    assert!(copy(Scope::BeforeMove, "before-move").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_with_read_only_folders_can_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let into = tempfile::tempdir().unwrap();
+    let id = "20261201-000000-manual";
+    let module = into.path().join(id).join("bot-workspaces/b/module");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("go.mod"), "module").unwrap();
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o500)).unwrap();
+    delete_backup_in(into.path(), id).unwrap();
+    assert!(names(into.path()).is_empty());
 }

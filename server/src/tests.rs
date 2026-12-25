@@ -823,6 +823,36 @@ async fn rejects_missing_csrf() {
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 }
 #[tokio::test]
+async fn long_notion_pages_and_connector_configs_reach_their_handlers() {
+    let a = test_app();
+    let long = "字".repeat(60_000);
+    let mut replies = Vec::new();
+    for (uri, body) in [
+        (
+            "/api/connector-widgets/notion/page",
+            json!({"grant_id":Uuid::new_v4(),"title":"t","content":long}),
+        ),
+        ("/api/connectors/import", json!({"raw":long})),
+    ] {
+        let r = router(a.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("host", "localhost:4317")
+                    .header("content-type", "application/json")
+                    .header("x-csrf-token", a.csrf.as_str())
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        replies.push(r.status());
+    }
+    // The handlers' own refusals: no Notion here, and no configuration in the text.
+    assert_eq!(replies, [StatusCode::BAD_REQUEST; 2]);
+}
+#[tokio::test]
 async fn only_the_app_that_started_the_backend_gets_the_session() {
     let mut a = test_app();
     a.launch = Some("launch".into());
@@ -3894,6 +3924,35 @@ async fn gzip_response_compresses_large_json_and_preserves_304() {
         .unwrap();
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     assert!(not_mod.headers().get(header::CONTENT_ENCODING).is_none());
+}
+
+#[tokio::test]
+async fn a_backup_engine_counts_both_streams_from_the_start() {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','/tmp/b');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','running','t');
+         INSERT INTO runs(task_id,run,node,kept_out,kept_err) VALUES('t','r','server',40,7);",
+    )
+    .unwrap();
+    let a = app(c);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.try_send((runner::LINES_RESET.into(), Value::Null))
+        .unwrap();
+    tx.try_send((
+        runner::LINES.into(),
+        json!({"stream":"output","n":2,"events":[]}),
+    ))
+    .unwrap();
+    drop(tx);
+    persist_output(&a, "t", rx).await.unwrap();
+    let kept = a
+        .db()
+        .query_row("SELECT kept_out,kept_err FROM runs", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        });
+    assert_eq!(kept.unwrap(), (2, 0));
 }
 
 #[tokio::test]

@@ -2691,7 +2691,8 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
         Router::new().fallback(move |body: Bytes| {
             let mut rows = log.lock().unwrap();
             rows.push(String::from_utf8_lossy(&body).into_owned());
-            let status = if rows.len() == 3 {
+            // The file is refused as often as one look tries it.
+            let status = if (3..=7).contains(&rows.len()) {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::OK
@@ -2743,22 +2744,22 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
         }
         assert!(speak_once(&a, "b", "l", &client, &mut None).await);
     }
-    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(calls.lock().unwrap().len(), 7);
     for _ in 0..2 {
         assert!(speak_once(&a, "b", "l", &client, &mut None).await);
     }
     assert_eq!(messages(&a), requests);
     let rows = calls.lock().unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 9);
     for i in 0..2 {
         assert_eq!(
             serde_json::from_str::<Value>(&rows[i]).unwrap()["content"],
             requests[i]
         );
-        assert!(rows[i + 2].contains("checked body"));
     }
-    assert!(!rows[4].contains("checked body"));
-    assert!(serde_json::from_str::<Value>(&rows[4]).unwrap()["content"]
+    assert!(rows[2..8].iter().all(|row| row.contains("checked body")));
+    assert!(!rows[8].contains("checked body"));
+    assert!(serde_json::from_str::<Value>(&rows[8]).unwrap()["content"]
         .as_str()
         .is_some());
 }
@@ -3306,5 +3307,82 @@ fn looking_for_something_to_send_reads_only_the_events_since_the_last_look() {
     assert_eq!(
         first,
         "SEARCH e USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"
+    );
+}
+
+#[tokio::test]
+async fn a_part_refused_while_the_chat_is_down_goes_again_alone() {
+    use std::sync::atomic::AtomicUsize;
+    let calls = Calls::default();
+    let log = calls.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let base = serve(|_| {
+        Router::new().fallback(move |body: Bytes| {
+            log.lock().unwrap().push(body.len().to_string());
+            let status = match asked.fetch_add(1, Ordering::SeqCst) {
+                1 => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::OK,
+            };
+            async move { (status, Json(json!({}))) }
+        })
+    })
+    .await;
+    let discord = Discord {
+        base,
+        token: "t".into(),
+    };
+    assert_eq!(
+        discord.text("D1", &format!("{}b", "a".repeat(2000))).await,
+        Ok(())
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1], calls[2]);
+    assert_ne!(calls[0], calls[1]);
+}
+
+#[tokio::test]
+async fn a_file_the_chat_refuses_is_reported_there() {
+    use sha2::{Digest, Sha256};
+    let calls = Calls::default();
+    let log = calls.clone();
+    let base = serve(|_| {
+        Router::new().fallback(move |body: Bytes| {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let status = if body.contains("too large") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::OK
+            };
+            log.lock().unwrap().push(body);
+            async move { (status, Json(json!({}))) }
+        })
+    })
+    .await;
+    let client: Client = Arc::new(Discord {
+        base,
+        token: "t".into(),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "discord", Some("D1"), None);
+    let bytes = b"too large";
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('f','b','file.txt',?1,?2,?3,'sent')",
+            params![bytes.as_slice(), bytes.len() as i64, format!("{:x}", Sha256::digest(bytes))],
+        )
+        .unwrap();
+    let file = Out::File {
+        bot: "b".into(),
+        id: "f".into(),
+        name: "file.txt".into(),
+    };
+    assert_eq!(deliver(&a, &client, "D1", file).await, Delivery::Done);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[1]).unwrap()["content"],
+        channel_text("zh", ChannelPhrase::FileUnavailable)
     );
 }

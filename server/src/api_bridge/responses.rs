@@ -190,9 +190,6 @@ impl OpenAiStream {
                 }
                 self.extract_response_output(out, response, replay, true)
                     .await?;
-                if self.text.is_empty() && self.calls.is_empty() && self.refusal.is_empty() {
-                    return Err(CallError::Other("API Error: empty response output".into()));
-                }
                 return Ok(true);
             }
             _ => {}

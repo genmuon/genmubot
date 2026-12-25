@@ -365,6 +365,9 @@ fn mirror(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
     let mut names = std::collections::HashSet::new();
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        if crate::attachments::workspace_files::is_special(entry.file_type()?) {
+            continue;
+        }
         names.insert(entry.file_name());
         mirror(&entry.path(), &to.join(entry.file_name()))?;
     }
@@ -390,6 +393,10 @@ fn same(from: &FsPath, to: &FsPath) -> Result<(), String> {
             let meta = std::fs::symlink_metadata(entry.path())?;
             #[cfg(not(unix))]
             if meta.file_type().is_symlink() {
+                continue;
+            }
+            // Neither `mirror` nor `copy_tree` brings one.
+            if crate::attachments::workspace_files::is_special(meta.file_type()) {
                 continue;
             }
             let relative = entry
@@ -830,6 +837,8 @@ mod tests {
         std::fs::create_dir_all(to.join("Bot")).unwrap();
         std::fs::write(to.join("notes.md"), "hel").unwrap();
         std::fs::write(to.join("gone.md"), "old").unwrap();
+        #[cfg(unix)]
+        let _socket = std::os::unix::net::UnixListener::bind(from.join("s")).unwrap();
         mirror(&from, &to).unwrap();
         same(&from, &to).unwrap();
         assert_eq!(

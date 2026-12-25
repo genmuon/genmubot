@@ -567,6 +567,10 @@ pub async fn windows_device_shell() -> Result<(), Box<dyn std::error::Error>> {
     if line.trim().is_empty() || line.len() > COMMAND_LIMIT {
         return Err("Give the command, at most 64 KB".into());
     }
+    // Into a pipe, Windows PowerShell writes the console's code page (936, 932…), not UTF-8.
+    let line = format!(
+        "try {{ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false }} catch {{}}; {line}"
+    );
     let status = tokio::process::Command::new("powershell.exe")
         .args([
             "-NoLogo",

@@ -444,10 +444,17 @@ fn read_transcript(
                     .read_until(b'\n', &mut line)
                     .map_err(|error| error.to_string())?;
                 if read as u64 > limit {
-                    return Err(format!(
-                        "Usage transcript line is too large in {}",
-                        path.display()
-                    ));
+                    // Too long to be parsed. What follows it in the file still counts.
+                    offset += read as i64;
+                    if line.last() != Some(&b'\n') {
+                        offset += reader
+                            .by_ref()
+                            .take(remaining - read as u64)
+                            .skip_until(b'\n')
+                            .map_err(|error| error.to_string())?
+                            as i64;
+                    }
+                    continue;
                 }
                 read
             } else {
@@ -544,7 +551,7 @@ pub(super) fn read_opencode(c: &mut Connection, path: &FsPath) -> Result<(), Str
         )
         .map_err(failed)?;
     let rows = statement.query_map([since], opencode_row).map_err(failed)?;
-    store_opencode(c, path, since, rows.map(|row| row.map_err(failed)))
+    store_opencode(c, path, since, "", rows.map(|row| row.map_err(failed)))
 }
 
 #[cfg(target_os = "linux")]
@@ -581,7 +588,7 @@ pub(super) fn read_worker_opencode(
     store_worker_opencode(c, &path, since, &output.stdout)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn store_worker_opencode(
     c: &mut Connection,
     path: &FsPath,
@@ -592,7 +599,8 @@ fn store_worker_opencode(
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice::<OpenCodeRow>(line).map_err(|error| error.to_string()));
-    store_opencode(c, path, since, rows)
+    // A team's OpenCode runs only on the company's Console key (`providers::validate_for`).
+    store_opencode(c, path, since, providers::OPENCODE_CONSOLE, rows)
 }
 
 #[cfg(target_os = "linux")]
@@ -625,10 +633,12 @@ fn write_worker_opencode(
     Ok(())
 }
 
+/// `vendor` is whose key paid for every reply: empty on the CLI's own account.
 fn store_opencode(
     c: &mut Connection,
     path: &FsPath,
     since: i64,
+    vendor: &str,
     rows: impl IntoIterator<Item = Result<OpenCodeRow, String>>,
 ) -> Result<(), String> {
     let failed = |e: rusqlite::Error| format!("{} ({e})", path.display());
@@ -637,7 +647,9 @@ fn store_opencode(
     let mut newest = since;
     {
         let mut insert = tx
-            .prepare_cached("INSERT OR REPLACE INTO calls VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,'')")
+            .prepare_cached(
+                "INSERT OR REPLACE INTO calls VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            )
             .map_err(failed)?;
         for row in rows {
             let (id, updated, data) = row?;
@@ -653,7 +665,9 @@ fn store_opencode(
                         call.input,
                         call.cached,
                         call.write,
-                        call.output
+                        call.output,
+                        !vendor.is_empty(),
+                        vendor
                     ])
                     .map_err(failed)?;
             }

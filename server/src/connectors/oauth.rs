@@ -526,6 +526,10 @@ impl Hub {
             .await
             .map_err(|_| format!("Could not reach {from}"))?;
         let status = response.status();
+        // Busy or down is no refusal: the same request may work later.
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(format!("{from} answered HTTP {}", status.as_u16()));
+        }
         let body: Value = response
             .json()
             .await
