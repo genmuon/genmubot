@@ -529,10 +529,13 @@ fn nested_fields_read_as_facts_and_every_value_is_said() {
     let shown: Vec<_> = shown
         .iter()
         .map(|fact| {
-            let said = fact
-                .said
-                .iter()
-                .map(|one| format!("{}|{}", one.words, one.more));
+            let said = fact.said.iter().map(|one| {
+                let more = one
+                    .more
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value}"));
+                format!("{}|{}", one.words, more.collect::<Vec<_>>().join(", "))
+            });
             (fact.name.as_str(), said.collect::<Vec<_>>())
         })
         .collect();
@@ -553,6 +556,200 @@ fn nested_fields_read_as_facts_and_every_value_is_said() {
     assert_eq!(shown[3], ("开始时间", one("19:00")));
     assert_eq!(shown[4], ("开始时间时区", one("Asia/Tokyo")));
     assert_eq!(shown[5], ("archived", one("否")));
+}
+
+fn asks(connector: &str, path: &str, body: Value) -> Vec<String> {
+    let rt = runtime(
+        json!({"id":"a","connector":connector,"status":"pending","payload_hash":"h",
+        "request":{"method":"POST","path":path,"body":body}}),
+    );
+    words(&rt, "action-a")
+}
+
+#[test]
+fn an_item_of_a_list_says_what_is_done_with_its_words() {
+    let said = |body: Value| asks("notion", "/v1/x", body);
+    let shown = said(json!({"operations":[{"insert":{"text":"甲"}},{"delete":{"text":"乙"}}]}));
+    for (name, value) in [("insert", "甲"), ("delete", "乙")] {
+        let at = shown.iter().position(|one| one == name);
+        let at = at.unwrap_or_else(|| panic!("{name}: {shown:?}"));
+        assert_eq!(shown[at + 1], value, "{shown:?}");
+    }
+    let shown = said(json!({"moves":[{"from":{"name":"甲"},"to":{"name":"乙"}}]}));
+    for (name, value) in [("from 名称", "甲"), ("to 名称", "乙")] {
+        let at = shown.iter().position(|one| one == name);
+        let at = at.unwrap_or_else(|| panic!("{name}: {shown:?}"));
+        assert_eq!(shown[at + 1], value, "{shown:?}");
+    }
+    // One field may lead without its name, a second one may not.
+    let one = item(&json!({"title":"甲","content":"乙"}));
+    assert_eq!(one.words, "甲");
+    assert_eq!(one.more, [("内容".to_owned(), "乙".to_owned())]);
+    // A value stays in a piece of its own, whatever it is made to look like.
+    let fake = "y\u{2003}notify\u{2002}no";
+    let shown = said(json!({"updates":[{"old":"x","new":fake}]}));
+    assert!(shown.iter().any(|one| one == fake), "{shown:?}");
+    // What holds nothing else is still something that is sent.
+    for body in [
+        json!({"part":{"object":"block"}}),
+        json!([{"object":"block"}]),
+    ] {
+        assert!(said(body).iter().any(|one| one == "block"));
+    }
+    let shown = said(json!({"unpublish":{"publish":true}}));
+    assert!(
+        shown.iter().any(|one| one == "unpublish publish"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn only_a_letter_that_is_shown_goes_without_its_path() {
+    let shown = asks("custom", "/users/me/messages/send", json!({"x":"1"}));
+    assert!(
+        shown
+            .iter()
+            .any(|one| one == "users › me › messages › send"),
+        "{shown:?}"
+    );
+}
+
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Names that only hold a value, which the card may leave out.
+    const HOLDS: [&str; 6] = [
+        "content",
+        "text",
+        "rich_text",
+        "properties",
+        "dateTime",
+        "date_time",
+    ];
+    const LEADS: [&str; 3] = ["title", "name", "email"];
+
+    fn request() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(json!("")),
+            any::<bool>().prop_map(Value::Bool),
+            Just(json!(0)),
+        ];
+        // `own` becomes a name found nowhere else, so its absence shows.
+        let key = prop::sample::select(
+            [
+                &HOLDS[..],
+                &LEADS,
+                &[
+                    "own", "own a", "own b", "to", "from", "status", "type", "object", "", "_",
+                ],
+            ]
+            .concat(),
+        );
+        leaf.prop_recursive(5, 40, 4, move |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::vec((key.clone(), inner), 0..4)
+                    .prop_map(|all| all.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+            ]
+        })
+        .prop_map(|value| json!({"items":[value.clone()],"rest":value}))
+    }
+
+    /// What the card must say: a value, and the names it must stand under.
+    type Must = Vec<(Vec<String>, String)>;
+
+    /// Gives every value and every `own` name words of its own, and lists what the card must say.
+    fn expect(value: Value, way: &[String], item: bool, n: &mut usize, must: &mut Must) -> Value {
+        let next = |n: &mut usize, what: &str| {
+            *n += 1;
+            format!("{what}{n}z")
+        };
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                let mut fields: Vec<_> = fields
+                    .into_iter()
+                    .map(|(key, value)| match key.starts_with("own") {
+                        true => (next(n, "own"), value),
+                        false => (key, value),
+                    })
+                    .collect();
+                // A kind names the field beside it, or is one the card has words for.
+                let beside = fields.iter().map(|(key, _)| key).find(|key| *key != "type");
+                let kind = beside.cloned().unwrap_or_else(|| "paragraph".into());
+                let mut kinds = false;
+                for (key, value) in &mut fields {
+                    if key == "type" {
+                        *value = json!(kind);
+                        kinds = true;
+                    }
+                }
+                if kinds && field_name(&kind) == kind.replace('_', " ") {
+                    must.push((way.to_vec(), kind.clone()));
+                }
+                let walk = |(key, value): (String, Value)| {
+                    if key == "type" {
+                        return (key, value);
+                    }
+                    let holds = HOLDS.contains(&key.as_str())
+                        || kinds && key == kind
+                        || item && LEADS.contains(&key.as_str()) && value.is_string();
+                    let mut way = way.to_vec();
+                    way.extend((!holds).then(|| field_name(&key)));
+                    let value = expect(value, &way, false, n, must);
+                    (key, value)
+                };
+                Value::Object(fields.into_iter().map(walk).collect())
+            }
+            Value::Array(items) if !items.is_empty() => items
+                .into_iter()
+                .map(|value| expect(value, way, true, n, must))
+                .collect(),
+            value => {
+                *n += 1;
+                let value = match value {
+                    Value::String(_) => json!(format!("said{n}z")),
+                    Value::Number(_) => json!(7_000_000 + *n),
+                    other => other,
+                };
+                must.push((way.to_vec(), plain(&value)));
+                value
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn every_value_stands_under_every_name_that_changes_it(body in request()) {
+            let mut must = Vec::new();
+            let body = expect(body, &[], false, &mut 0, &mut must);
+            let mut facts = Vec::new();
+            read("", &body, &mut facts);
+            // Each piece of the card under all the names it is drawn beside.
+            let mut shown = Vec::new();
+            for Fact { name, said } in facts {
+                for Said { words, more } in said {
+                    shown.extend(more.into_iter().map(|(own, value)| (format!("{name} {own}"), value)));
+                    shown.push((name.clone(), words));
+                }
+            }
+            for (way, value) in must {
+                // In a list, a page's part is said in words.
+                let part = part_kind("type", &json!(value)).unwrap_or_default();
+                let part = if part.is_empty() { &value } else { &part };
+                let said = shown.iter().any(|(name, said)| {
+                    said.lines().any(|line| line == value || line == part) && way.iter().all(|key| name.contains(key))
+                });
+                prop_assert!(said, "{way:?} {value}: {body} {shown:?}");
+            }
+        }
+    }
 }
 
 #[test]

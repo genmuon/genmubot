@@ -366,6 +366,72 @@ fn before_open_formula(source: &str) -> &str {
     }
 }
 
+/// Whether what stands between two `$` can be a formula and not words between two prices or two
+/// column names: `$x$`, `$f(x)$`, `$E = mc^2$`, but not `($) and Revenue ($)` or `$5 or 10$`.
+fn may_be_formula(tex: &str) -> bool {
+    let marks = tex.contains(['=', '^', '_', '\\']);
+    let letters: Vec<bool> = tex.chars().map(char::is_alphabetic).collect();
+    let symbols = letters.contains(&true) && !letters.windows(2).any(|two| two == [true, true]);
+    !tex.starts_with([')', '）'])
+        && !tex.ends_with(['(', '（'])
+        && !tex.contains('\n')
+        && tex.trim() == tex
+        && (marks || symbols && !tex.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `source` with every single `$` that opens no formula escaped: Rune takes any two on a line for
+/// one. `$$` is left alone, and so is a `$` on a line of its own, which opens a block.
+fn with_plain_dollars(mut source: String) -> String {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+    if !source.contains('$') {
+        return source;
+    }
+    let (mut dollars, mut code) = (Vec::new(), false);
+    for (event, range) in Parser::new_ext(&source, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::CodeBlock(_)
+                | Tag::Link {
+                    link_type: LinkType::Autolink,
+                    ..
+                },
+            ) => code = true,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link) => code = false,
+            Event::Text(_) if !code => {
+                let found = source[range.clone()].match_indices('$');
+                dollars.extend(found.map(|(at, _)| range.start + at));
+            }
+            _ => {}
+        }
+    }
+    dollars.retain(|&at| {
+        let (before, after) = (&source[..at], &source[at + 1..]);
+        let slashes = before.len() - before.trim_end_matches('\\').len();
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        let own_line = line.trim().is_empty() && after.lines().next().is_none_or(str::is_empty);
+        slashes % 2 == 0 && !before.ends_with('$') && !after.starts_with('$') && !own_line
+    });
+    let (mut escaped, mut next) = (Vec::new(), 0);
+    while let Some(&at) = dollars.get(next) {
+        let formula = |&end: &usize| {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            !source[..at].ends_with(word)
+                && !source[end + 1..].starts_with(word)
+                && may_be_formula(&source[at + 1..end])
+        };
+        if dollars.get(next + 1).is_some_and(formula) {
+            next += 2;
+        } else {
+            escaped.push(at);
+            next += 1;
+        }
+    }
+    for at in escaped.into_iter().rev() {
+        source.insert(at, '\\');
+    }
+    source
+}
+
 /// Every cell starts at the left, whatever side the source asks for: a table reads the same way
 /// in words as it does on a card.
 fn from_the_left(table: &str) -> String {
@@ -484,6 +550,7 @@ fn may_quote(prose: &str) -> bool {
 /// starts a table's cells at the left, and inserts zero-width breaks around inline code spans.
 fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+    let prose = with_plain_dollars(prose);
     let has_pipe = prose.contains('|');
     let has_tick = prose.contains('`');
     if !has_pipe && !has_tick && !may_quote(&prose) {
@@ -603,7 +670,7 @@ fn push_prose(out: &mut Vec<Segment>, prose: String) {
     if prose.trim().is_empty() {
         return;
     }
-    if !prose.contains(['|', '`']) && !may_quote(&prose) {
+    if !prose.contains(['$', '|', '`']) && !may_quote(&prose) {
         let text: Arc<str> = Arc::from(prose);
         let hash = hash_str(&text);
         out.push(Segment::Markdown {
@@ -1341,10 +1408,11 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     .or_default()
                     .push((offset, target.clone()));
                 if open {
+                    let title = title.replace(r"\$", "$");
                     outline = outline.child(
                         super::list_row::pressable(k, false)
                             .key(format!("jump-{target}"))
-                            .label(title)
+                            .label(title.as_str())
                             .min_h(28.0)
                             .child(
                                 text(title)
@@ -2171,6 +2239,44 @@ mod tests {
             assert!(drawn(arriving, true), "{arriving}");
         }
         assert!(!drawn("not a diagram", false) && !drawn("not a diagram", true));
+    }
+
+    #[test]
+    fn two_dollars_on_a_line_are_a_formula_only_when_they_look_like_one() {
+        for (source, shown) in [
+            (
+                "Spend ($) and Revenue ($) by month",
+                r"Spend (\$) and Revenue (\$) by month",
+            ),
+            ("Net ($) = gross ($)", r"Net (\$) = gross (\$)"),
+            ("消费（$）和收入（$）", r"消费（\$）和收入（\$）"),
+            (
+                "**Spend ($)** or **Revenue ($)**",
+                r"**Spend (\$)** or **Revenue (\$)**",
+            ),
+            ("It is $500 or 500$.", r"It is \$500 or 500\$."),
+            ("US$a/$x$", r"US\$a/$x$"),
+            ("| Cost ($) |\n|---|\n| 5 |", "| Cost (\\$) |\n|---|\n| 5 |"),
+            // A formula after a price is still one.
+            ("$5 for $x^2$", r"\$5 for $x^2$"),
+        ] {
+            assert_eq!(with_plain_dollars(source.into()), shown);
+            let parts = segments(source);
+            assert!(
+                matches!(&parts[..], [Segment::Markdown { text, .. }] if **text == *shown),
+                "{parts:?}"
+            );
+        }
+        for kept in [
+            "so $E = mc^2$, $x$, $a+b$, $f(x)$ and $\\frac{a}{b}$",
+            "in $$\\text{ab}$$ words",
+            "$\nx = 1\n$",
+            "`echo $A or $B` and [a](https://a.example/$b$c)",
+            r"\$5 and \$6",
+            "    $A or $B",
+        ] {
+            assert_eq!(with_plain_dollars(kept.into()), kept);
+        }
     }
 
     #[test]

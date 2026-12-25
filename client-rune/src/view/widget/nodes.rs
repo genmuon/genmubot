@@ -1569,7 +1569,10 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                 }
             };
             let mut run = vec![child];
-            while let Some((_, next)) = parts.next_if(|(_, n)| same(n)) {
+            // Columns with other names are another table.
+            let names = given_names(child);
+            let named = |n: &Value| given_names(n).is_none_or(|own| Some(own) == names);
+            while let Some((_, next)) = parts.next_if(|(_, n)| same(n) && named(n)) {
                 run.push(next);
             }
             let table = if list {
@@ -5302,6 +5305,19 @@ mod tests {
         assert!(at(&all, "Task")[1] < at(&all, "Quote")[1]);
         assert_eq!(at(&all, "Due")[0], at(&all, "today, before 18:00")[0]);
         assert_eq!(all.iter().filter(|e| e.0 == "Task").count(), 1);
+
+        // Lists whose columns have other names stay two tables.
+        let list = |names: [&str; 2], title: &str| {
+            json!({"t":"rows","p":{"heads":{"title":names[0],"meta":names[1]}},"c":[
+            {"t":"row","p":{"title":title,"meta":"x"}}, {"t":"row","p":{"title":"other","meta":"y"}}]})
+        };
+        let two = json!([
+            list(["Task", "Due"], "Quote"),
+            list(["Person", "Role"], "Ann")
+        ]);
+        let all = shown(two, 560.);
+        let order = ["Task", "Quote", "Person", "Ann"].map(|w| at(&all, w)[1]);
+        assert!(order.is_sorted_by(|a, b| a < b), "{all:?}");
 
         // Things with a state are a progress report: each state once, its things under it, and
         // no names of columns. The figure says what it is by itself.

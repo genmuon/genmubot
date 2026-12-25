@@ -113,11 +113,12 @@ struct Fact {
     said: Vec<Said>,
 }
 
-/// What one item says, and in the column beside it what else it carries (a paragraph's kind).
+/// What one item says, and in the column beside it what else it carries, each value under its
+/// name (a paragraph's kind needs none).
 #[derive(Debug, Default, PartialEq)]
 struct Said {
     words: String,
-    more: String,
+    more: Vec<(String, String)>,
 }
 
 impl Fact {
@@ -126,7 +127,7 @@ impl Fact {
             name: name.into(),
             said: vec![Said {
                 words: words.into(),
-                more: String::new(),
+                more: Vec::new(),
             }],
         }
     }
@@ -157,6 +158,8 @@ fn field_name(key: &str) -> String {
         "branch" => "分支",
         "notes" => "备注",
         "type" => "类型",
+        // A name that cannot be seen is quoted.
+        _ if key.replace('_', " ").trim().is_empty() => return format!("{key:?}"),
         _ => return key.replace('_', " "),
     })
 }
@@ -173,11 +176,16 @@ fn name_in(name: &str, key: &str) -> String {
         return field_name(key);
     }
     let inner = field_name(key);
-    if is_plain_name(key) || name.ends_with(&inner) {
-        return name.to_owned();
-    }
     // Chinese and Japanese words need no space between them.
     let wide = |c: Option<char>| c.is_some_and(|c| ('\u{3040}'..='\u{9fff}').contains(&c));
+    // Its last word already, and not only the end of one (`unpublish`, `publish`).
+    let said = name.strip_suffix(&inner).is_some_and(|rest| {
+        let last = rest.chars().last();
+        wide(last) || !last.is_some_and(char::is_alphanumeric)
+    });
+    if is_plain_name(key) || said {
+        return name.to_owned();
+    }
     let gap = if wide(name.chars().last()) && wide(inner.chars().next()) {
         ""
     } else {
@@ -187,9 +195,9 @@ fn name_in(name: &str, key: &str) -> String {
 }
 
 /// `{"type": "text", "text": …}`: a kind that only repeats the name of the field beside it.
-/// `{"object": "block"}` is what a page's service calls each of its parts.
+/// `{"object": "block"}` is what a page's service calls each of its parts; alone it is all there is.
 fn repeats(fields: &serde_json::Map<String, Value>, key: &str, value: &Value) -> bool {
-    if key == "object" && value == "block" {
+    if key == "object" && value == "block" && fields.len() > 1 {
         return true;
     }
     key == "type"
@@ -203,7 +211,9 @@ fn part_kind(key: &str, value: &Value) -> Option<String> {
     let kind = value.as_str().filter(|_| key == "type")?;
     Some(tr(match kind {
         "paragraph" => "段落",
-        "heading_1" | "heading_2" | "heading_3" => "标题",
+        "heading_1" | "heading_2" | "heading_3" => {
+            return Some(format!("{} {}", tr("标题"), &kind[8..]));
+        }
         "bulleted_list_item" | "numbered_list_item" => "列表",
         "to_do" => "待办",
         "quote" => "引用",
@@ -247,15 +257,20 @@ fn read(name: &str, value: &Value, out: &mut Vec<Fact>) {
     }
 }
 
+/// Whether a field only holds what its item says, so its name may go unsaid. Any other name can
+/// change what the value means (`insert` or `delete`, `from` or `to`).
+fn only_holds(fields: &serde_json::Map<String, Value>, key: &str) -> bool {
+    matches!(key, "content" | "text" | "rich_text")
+        // `{"type": "paragraph", "paragraph": …}`: the kind is said instead.
+        || fields
+            .get("type")
+            .is_some_and(|kind| kind == key && !repeats(fields, "type", kind))
+}
+
 /// One item of a list: its text first, the rest as names and values.
 fn item(value: &Value) -> Said {
-    fn walk(
-        name: &str,
-        says: bool,
-        value: &Value,
-        words: &mut Vec<String>,
-        more: &mut Vec<String>,
-    ) {
+    /// `name` is what has to be said of the way to `value`, `at` the way itself.
+    fn walk(name: &str, at: &str, value: &Value, lead: &mut Option<String>, said: &mut Said) {
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, item) in ordered(fields) {
@@ -263,34 +278,47 @@ fn item(value: &Value) -> Said {
                         continue;
                     }
                     if let Some(kind) = part_kind(key, item) {
-                        more.push(kind);
+                        said.more.push((name.to_owned(), kind));
                         continue;
                     }
-                    let says =
-                        is_plain_name(key) || matches!(key.as_str(), "title" | "name" | "email");
-                    let key = field_name(key);
-                    let name = format!("{name} {key}");
-                    walk(name.trim(), says, item, words, more);
+                    // What an item is called needs no name either, unless something leads already.
+                    let unsaid = only_holds(fields, key)
+                        || at.is_empty()
+                            && lead.is_none()
+                            && item.is_string()
+                            && matches!(key.as_str(), "title" | "name" | "email");
+                    let inner = if unsaid {
+                        name.to_owned()
+                    } else {
+                        format!("{name} {}", field_name(key)).trim().to_owned()
+                    };
+                    walk(&inner, &format!("{at}/{key}"), item, lead, said);
                 }
             }
             Value::Array(items) if !items.is_empty() => {
                 for item in items {
-                    walk(name, says, item, words, more);
+                    walk(name, at, item, lead, said);
                 }
             }
-            value if name.is_empty() || says && value.is_string() => words.push(plain(value)),
-            value => more.push(format!("{name}\u{2002}{}", plain(value))),
+            // Only one field goes without its name, or two would read as one text.
+            value if name.is_empty() && lead.as_deref().is_none_or(|lead| lead == at) => {
+                if lead.replace(at.to_owned()).is_some() {
+                    said.words.push('\n');
+                }
+                said.words.push_str(&plain(value));
+            }
+            value => {
+                let name = match at.rsplit_once('/') {
+                    Some((_, own)) if name.is_empty() => field_name(own),
+                    _ => name.to_owned(),
+                };
+                said.more.push((name, plain(value)));
+            }
         }
     }
-    let (mut words, mut more) = (Vec::new(), Vec::new());
-    walk("", false, value, &mut words, &mut more);
-    if words.is_empty() {
-        std::mem::swap(&mut words, &mut more);
-    }
-    Said {
-        words: words.join("\n"),
-        more: more.join("\u{2003}"),
-    }
+    let mut said = Said::default();
+    walk("", "", value, &mut None, &mut said);
+    said
 }
 
 /// The names' column, as wide as the longest of them asks, within reason.
@@ -356,21 +384,50 @@ fn fact(k: &Kit, width: f32, fact: Fact) -> El {
             }))
     } else {
         // What else an item carries has a column of its own; a phone has no room for one.
-        let more = fact.said.iter().map(|one| {
-            let (wide, _) = rune::text::measure(&one.more, &[], face, None);
-            wide.ceil()
-        });
-        let more = more.fold(0., f32::max).min(240.);
+        let wide = |words: &str| rune::text::measure(words, &[], face, None).0.ceil();
+        let more = fact.said.iter().filter(|one| !one.words.is_empty());
+        let more = more
+            .flat_map(|one| &one.more)
+            .map(|(name, value)| wide(name) + 8. + wide(value))
+            .fold(0., f32::max)
+            .min(240.);
         col().gap(6.).children(fact.said.into_iter().map(|one| {
+            // A name and its value are pieces of their own: no value can look like another field.
             let side = (!one.more.is_empty()).then(|| {
-                let side = words(one.more).color(k.c.text_muted);
-                if PHONE { side } else { side.w(more) }
+                col()
+                    .min_w(0.)
+                    .gap(2.)
+                    .children(one.more.into_iter().map(|(name, value)| {
+                        let kind = name.is_empty();
+                        let value = words(value).shrink().min_w(0.);
+                        let value = if kind {
+                            value.color(k.c.text_muted)
+                        } else {
+                            value
+                        };
+                        let name = words(name).color(k.c.text_muted).max_w_frac(0.5);
+                        row()
+                            .w_full()
+                            .min_w(0.)
+                            .gap(8.)
+                            .items_start()
+                            .children((!kind).then_some(name))
+                            .child(value)
+                    }))
+            });
+            let said = !one.words.is_empty();
+            let side = side.map(|side| {
+                if PHONE || !said {
+                    side.w_full()
+                } else {
+                    side.w(more)
+                }
             });
             let line = if PHONE { col() } else { row().gap(16.) };
             line.w_full()
                 .min_w(0.)
                 .items_start()
-                .child(words(one.words).grow(1.).shrink().min_w(0.))
+                .children(said.then(|| words(one.words).grow(1.).shrink().min_w(0.)))
                 .children(side)
         }))
     };
@@ -550,11 +607,12 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
     let mut shown = Vec::new();
     if whole {
         shown.extend(place(request));
-        // A tool's own name is in the verb, and "send mail" already says the owner's own outbox.
+        // A tool's own name is in the verb. A letter read out of its source (`raw`) is called one
+        // above, which says the owner's own outbox.
         let path = value(request, "path").trim_matches('/');
         if value(request, "method") != "TOOL"
             && !path.is_empty()
-            && path != "users/me/messages/send"
+            && !(omit.contains(&"raw") && path == "users/me/messages/send")
         {
             let place = match path {
                 "files" => tr("文件"),
@@ -1824,9 +1882,12 @@ fn report(body: &Value, k: &Kit) -> El {
             .into_iter()
             .flat_map(|Fact { name, said }| {
                 said.into_iter().map(move |one| {
-                    [name.as_str(), &one.words, &one.more]
+                    let more = one.more.iter().flat_map(|(name, value)| [name, value]);
+                    [&name, &one.words]
                         .into_iter()
+                        .chain(more)
                         .filter(|part| !part.is_empty())
+                        .map(String::as_str)
                         .collect::<Vec<_>>()
                         .join(" ")
                 })
@@ -2024,13 +2085,13 @@ impl MailChange {
             .into_iter()
             .map(|(words, from)| Said {
                 words,
-                more: from.unwrap_or_default(),
+                more: from.map(|from| (String::new(), from)).into_iter().collect(),
             })
             .collect();
         if letters.is_empty() {
             letters.push(Said {
                 words: t("{0} 封邮件", &[&self.count.to_string()]),
-                more: String::new(),
+                more: Vec::new(),
             });
         }
         let mail = Fact {

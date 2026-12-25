@@ -1093,7 +1093,7 @@ fn zooming_a_long_chat_keeps_the_reading_row_and_draft() {
 fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
     let mut s = state();
     let body = format!(
-        "# First\n\n{}\n\n```txt\n# Literal\n```\n\n## Second\n\n{}",
+        "# First ($)\n\n{}\n\n```txt\n# Literal\n```\n\n## Second\n\n{}",
         "Example text. ".repeat(250),
         "More text. ".repeat(250)
     );
@@ -1112,6 +1112,9 @@ fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
     let (x, y) = rt.find("jump-section-message-101-1").unwrap();
     assert!((page[1]..page[1] + page[3]).contains(&y));
     assert!(rt.no("jump-section-message-101-2"));
+    // Once in the contents and once over its section.
+    let first = |e: &rune::ElementInfo| e.text.as_deref() == Some("First ($)");
+    assert_eq!(rt.elements().iter().filter(|e| first(e)).count(), 2);
     tap(&mut rt, x, y);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
