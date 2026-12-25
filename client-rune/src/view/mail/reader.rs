@@ -424,10 +424,8 @@ pub(super) fn letter_text(
         }
         letter = letter.child(
             crate::view::quiet_disclosure(k, "mail-toggle-quote", tr("引用的原文"), expanded)
-                .px(4.0)
-                .mx(-4.0)
+                .px(0.0)
                 .radius(crate::theme::radius::XS)
-                .focus_halo(k, crate::theme::radius::XS)
                 .on_press(toggle),
         );
         if let Some(quoted) = &parsed.quoted {

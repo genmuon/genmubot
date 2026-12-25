@@ -764,9 +764,7 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
             (width * zoom, h * zoom)
         });
     let size = (w.min(xmax), h.min(ymax));
-    let mut options = frameless()
-        .macos(|m| m.corner_radius(crate::theme::corner(s, 5) * zoom))
-        .min_size(((mw * zoom).min(size.0), (mh * zoom).min(size.1)));
+    let mut options = frameless().min_size(((mw * zoom).min(size.0), (mh * zoom).min(size.1)));
     if let Some(owner) = owner {
         options = options.transient_for(owner.clone());
     }

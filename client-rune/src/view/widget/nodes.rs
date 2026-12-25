@@ -868,9 +868,7 @@ fn ruled(k: &Kit, line: El, cells: impl IntoIterator<Item = El>, reach: [f32; 2]
 }
 
 fn frame(cx: &Cx, head: Option<El>, lines: Vec<El>) -> El {
-    intersperse(cx.block().clip_rounded(R::MD).children(head), lines, || {
-        T::hairline(cx.k)
-    })
+    intersperse(cx.block().children(head), lines, || T::hairline(cx.k))
 }
 
 /// The tinted top of a table: what it is about, then the names of its columns.

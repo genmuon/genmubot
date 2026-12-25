@@ -579,7 +579,7 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32, max_lane_h: f32) -> El {
                 .px(8.0)
                 .pb(8.0)
                 .children(waiting.iter().enumerate().map(|(i, (index, what))| {
-                    theme::card(k).clip_rounded(crate::theme::radius::MD).child(
+                    theme::card(k).child(
                         chat_side::ask(s, k, i, *index, what.clone())
                             .radius(crate::theme::radius::MD),
                     )

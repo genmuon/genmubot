@@ -409,7 +409,6 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                     crate::view::quiet_disclosure(k, "page-notes-resolved", title, notes.resolved)
                         .self_start()
                         .radius(crate::theme::radius::XS)
-                        .focus_halo(k, crate::theme::radius::XS)
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.pages.get_mut(&at) {
                                 ed.notes.resolved = !ed.notes.resolved;

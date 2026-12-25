@@ -84,7 +84,7 @@ such as a line number, says `unselectable()` so it stays out of what is copied.
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
 Every surface follows the scale: the composer and onboarding card are 16, the clay surface 16
-and glass panels 12 (`theme::glass_radius`), the action card and stat slab 8 like every card.
+and glass panels 12 (`theme::glass_radius`), the action card and stat slab 8 like every card (a slab inside a card 4).
 A test fails on a view that sets a corner with a bare number.
 
 Only Flow renders glass, including the native material on supported desktop windows.

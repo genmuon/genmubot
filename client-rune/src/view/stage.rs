@@ -128,15 +128,18 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             .w_full()
             .h_full()
             .min_h(0.0)
-            .clip_rounded(corner)
-            .child(if market {
-                super::market::sheet::page(s, k, narrow)
-            } else {
-                s.hooks
-                    .navigation()
-                    .company_stage()
-                    .map_or_else(rune::el, |c| c.page(s, k, narrow))
-            }),
+            // A clip on the card itself would cut its shadow too.
+            .child(super::clip_inside(
+                if market {
+                    super::market::sheet::page(s, k, narrow)
+                } else {
+                    s.hooks
+                        .navigation()
+                        .company_stage()
+                        .map_or_else(rune::el, |c| c.page(s, k, narrow))
+                },
+                [corner; 4],
+            )),
     );
     Some(crate::theme::surface(
         content, s, k,

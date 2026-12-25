@@ -423,7 +423,6 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         crate::view::disclosure_head(k, "mail-grants", tr("允许哪些 Bot 使用这个邮箱"), open)
             .px(0.0)
             .radius(crate::theme::radius::XS)
-            .focus_halo(k, crate::theme::radius::XS)
             .on_press(s.action(|s: &mut State| {
                 s.mail.grants_open = !s.mail.grants_open;
             })),

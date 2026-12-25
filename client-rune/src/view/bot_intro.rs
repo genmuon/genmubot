@@ -351,6 +351,10 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
+            // Room for the cards' shadows inside the scroll's clip.
+            .px(3.)
+            .pt(1.)
+            .pb(4.)
             .gap(8.)
             .child(
                 crate::theme::card(k)
