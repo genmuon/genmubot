@@ -2,6 +2,7 @@
 use super::*;
 use crate::bot_config::valid_emoji as is_emoji;
 use crate::runner::Access;
+use crate::tool_proxy::ToolLease;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -188,7 +189,7 @@ fn walled_on_windows(provider: &str) -> bool {
 
 /// One small question outside the conversation, with no session, connectors or vault keys.
 pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Result<String, String> {
-    let rewrite = kind == Quick::Rewrite;
+    let isolated = kind == Quick::Rewrite;
     let compact = kind == Quick::Memory;
     if crate::chat_secrets::contains(prompt.as_bytes()) {
         return Err(crate::chat_secrets::REJECTED.into());
@@ -215,7 +216,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         } else {
             (provider, bot_config::model_choice(&c, bot))
         };
-        if rewrite && provider != "claude" {
+        if isolated && provider != "claude" {
             return Err("请使用自己的 Claude Code Bot 改写".into());
         }
         // Windows checks the Bot's actual grant before compact_mode reduces the effective
@@ -239,20 +240,15 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         Some(id) => Some(providers::launch_model_vendor(a, id, choice.model.as_deref()).await?),
         None => None,
     };
+    // An empty Genmubot tool list; the isolated runner also disables the CLI's own tools.
+    let none: crate::tool_proxy::Executor =
+        Arc::new(|_, _| Box::pin(async { Err("This quick response has no tools".into()) }));
     let sandbox =
         (a.hooks.policy().in_team(a) && cfg!(unix)).then(|| uuid::Uuid::new_v4().to_string());
-    let isolated =
-        rewrite || (compact && !cfg!(windows) && !(provider == "antigravity" && sandbox.is_some()));
-    // Skip per-call ToolLease startup when no team container needs a sandbox socket; isolated
-    // runs also disable built-in CLI tools and run inside an empty temporary folder.
-    let lease: Option<crate::tool_proxy::ToolLease> = match &sandbox {
+    let lease = match &sandbox {
         #[cfg(unix)]
-        Some(run) => {
-            let none: crate::tool_proxy::Executor =
-                Arc::new(|_, _| Box::pin(async { Err("This quick response has no tools".into()) }));
-            Some(sandbox_lease(a, None, run, None, json!([]), none).await?)
-        }
-        _ => None,
+        Some(run) => sandbox_lease(a, None, run, None, json!([]), none).await?,
+        _ => ToolLease::start(json!([]), none, Some(lease_file(a))).await?,
     };
     providers::check_company_launch(a, &provider, &choice)?;
     let origins = a.origins();
@@ -271,12 +267,9 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
             access,
             choice: &choice,
             vendor: vendor.as_ref(),
-            lease: lease.as_ref().and_then(|l| l.file()),
-            permission_prompt: lease.as_ref().is_some_and(|l| l.has_permission_prompt()),
-            redact: lease
-                .as_ref()
-                .map(|l| vec![l.config().token.clone()])
-                .unwrap_or_default(),
+            lease: lease.file(),
+            permission_prompt: lease.has_permission_prompt(),
+            redact: vec![lease.config().token.clone()],
             vault_keys: Default::default(),
             managed_project: None,
             review: isolated,

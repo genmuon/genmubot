@@ -472,8 +472,9 @@ async fn widget_tools_follow_the_current_bot_permission() {
             [],
         )
         .unwrap();
+    // Reply cards need no widget permission, and this is where their format is written down.
+    assert!(run("island_guide".into(), json!({})).await.is_ok());
     for name in [
-        "island_guide",
         "island_list",
         "island_read",
         "island_save",

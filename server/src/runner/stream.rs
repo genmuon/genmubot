@@ -1104,8 +1104,6 @@ pub(super) struct ClaudeInput {
     /// A forked run takes messages sent during it only once the model [`answered`], so a fork
     /// refused before then never takes one.
     wait_for_answer: bool,
-    /// Number of in-flight Claude turns whose `result` has not yet completed (starts at 1).
-    unsettled_turns: usize,
 }
 impl ClaudeInput {
     pub(super) fn new(
@@ -1125,7 +1123,6 @@ impl ClaudeInput {
             updates: crate::tool_proxy::TurnInput::new(Some(proxy)),
             ready: false,
             wait_for_answer,
-            unsettled_turns: 1,
         }
     }
     fn format_message(id: &str, text: String) -> Vec<u8> {
@@ -1301,11 +1298,6 @@ impl Sink {
                         .is_some_and(|id| value["uuid"] == id)
                     {
                         accepted_deferred = self.deferred_result.take();
-                        if accepted_deferred.is_none() {
-                            // Early `isReplay` before the current turn's `result`: an additional
-                            // turn is now queued inside Claude.
-                            claude.unsettled_turns += 1;
-                        }
                         claude.updates.finish(true).await;
                     }
                 }
@@ -1336,19 +1328,8 @@ impl Sink {
                 }
                 claude.ready |= answered(value);
                 if value["type"] == "result" {
-                    // An early `isReplay` before Turn 1's `result` means Claude already queued the
-                    // next turn internally (`unsettled_turns > 1`): keep stdin open, save this
-                    // turn's usage, and do not start `watch_child`'s `LINGER` kill countdown.
-                    if claude.unsettled_turns > 1 {
-                        claude.unsettled_turns -= 1;
-                        if let Some(activity) = &self.activity {
-                            activity.notify_one();
-                        }
-                        if let Some(usage) = terminal_usage(value) {
-                            self.send(("output".into(), usage)).await;
-                        }
-                        return;
-                    }
+                    // A message replayed before this was answered along with the original one:
+                    // Claude sends one result for both.
                     // Claude can finish the original answer just as input arrives.
                     // EOF drains accepted input. Do not end before its reply. An error is held
                     // too: Claude still runs input it has already read after a failed request.
@@ -1361,7 +1342,6 @@ impl Sink {
                         });
                         return;
                     }
-                    claude.unsettled_turns = 0;
                 }
             }
             if thinking_counter(value) || unseen_delta(value) {

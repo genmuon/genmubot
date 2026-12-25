@@ -1197,8 +1197,11 @@ pub(crate) fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
 
 pub(crate) const COLD_RESUME_COMPACT_AGE: Duration = Duration::from_secs(300);
 
+/// The vendor's cache has gone cold, so old tool output can shrink at no extra cost. The newest
+/// turn stays whole: a follow-up is most often about what it just fetched.
 pub(crate) fn compact_cold_resumed_turns(turns: &mut [Turn]) {
-    for turn in turns {
+    let older = turns.len().saturating_sub(1);
+    for turn in &mut turns[..older] {
         compact_step_slice(
             &mut turn.steps,
             super::COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
@@ -1206,11 +1209,7 @@ pub(crate) fn compact_cold_resumed_turns(turns: &mut [Turn]) {
             true,
         );
         for step in &mut turn.steps {
-            for block in &mut step.assistant {
-                if let ContentBlock::Thinking { thinking, .. } = block {
-                    thinking.clear();
-                }
-            }
+            drop_thinking_beside_content(step);
         }
     }
 }
@@ -1299,31 +1298,13 @@ fn fold_saved_turns(turns: &mut Vec<Turn>, keep: usize) {
     }
 }
 
-/// Drops unsigned thinking and redacted thinking beside other content, while clearing thinking
-/// text on signed thinking blocks so standalone Gemini 3 thought signatures survive compaction.
+/// Drops a step's thinking unless it holds nothing else. Returns whether anything was dropped.
 fn drop_thinking_beside_content(step: &mut Step) -> bool {
-    if !step.assistant.iter().any(|b| !b.is_thinking()) {
-        return false;
+    let before = step.assistant.len();
+    if step.assistant.iter().any(|b| !b.is_thinking()) {
+        step.assistant.retain(|b| !b.is_thinking());
     }
-    let mut changed = false;
-    step.assistant.retain_mut(|block| match block {
-        ContentBlock::Thinking {
-            thinking,
-            signature: Some(sig),
-        } if !sig.is_empty() => {
-            if !thinking.is_empty() {
-                thinking.clear();
-                changed = true;
-            }
-            true
-        }
-        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-            changed = true;
-            false
-        }
-        ContentBlock::Text { .. } | ContentBlock::ToolUse { .. } => true,
-    });
-    changed
+    step.assistant.len() < before
 }
 
 /// Test-only compatibility shim for callers that exercise `fold_saved_turns` on raw Gemini JSON.

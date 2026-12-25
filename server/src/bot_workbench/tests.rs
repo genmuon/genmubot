@@ -2415,7 +2415,7 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
         .unwrap()
     };
     assert_eq!((events("done"), entries("done")), (1, 1));
-    assert_eq!((events("cut"), entries("cut")), (1, 1));
+    assert_eq!((events("cut"), entries("cut")), (2, 2));
     // A run trimmed as it ends touches only itself; the sweep at start reaches back a week.
     for task in ["now", "other", "old"] {
         c.execute(
@@ -10199,75 +10199,40 @@ async fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_bounda
 }
 
 #[test]
-fn drop_deltas_synthesizes_partial_assistant_reply_across_stopped_failed_and_interrupted_tasks() {
+fn a_failed_run_keeps_the_words_it_showed_before_the_error() {
     let (a, _dir) = fixture();
     let c = a.db();
-    for (tid, status) in [
-        ("t-stop-partial", "stopped"),
-        ("t-fail-partial", "failed"),
-        ("t-int-partial", "interrupted"),
+    for (task, status) in [
+        ("t-fail", "failed"),
+        ("t-stop", "stopped"),
+        ("t-int", "interrupted"),
     ] {
         c.execute(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','hi',?2,?1)",
-            params![tid, status],
+            params![task, status],
         )
         .unwrap();
-        event(
-            &c,
-            tid,
-            "output",
-            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":format!("msg-{tid}")}}}),
-        )
-        .unwrap();
-        event(
-            &c,
-            tid,
-            "output",
-            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan A"}}}),
-        )
-        .unwrap();
-        event(
-            &c,
-            tid,
-            "output",
-            json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello "}}}),
-        )
-        .unwrap();
-        event(
-            &c,
-            tid,
-            "output",
-            json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"world"}}}),
-        )
-        .unwrap();
-
-        let removed = drop_deltas(&c, Some(tid)).unwrap();
-        assert_eq!(removed, 3, "{tid}");
-        // Repeated trim is a no-op and does not synthesize duplicate assistant messages.
-        assert_eq!(drop_deltas(&c, Some(tid)).unwrap(), 0, "{tid}");
-
-        let assistant_rows: Vec<Value> = c
-            .prepare(
-                "SELECT e.data FROM bot_chat_entries ce JOIN events e ON e.id = ce.event_id
-                 WHERE ce.task_id = ?1 AND json_extract(e.data, '$.type') = 'assistant'",
-            )
-            .unwrap()
-            .query_map([tid], |r| {
-                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap())
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(assistant_rows.len(), 1, "{tid}");
-        assert_eq!(assistant_rows[0]["message"]["id"], format!("msg-{tid}"));
-        assert_eq!(
-            assistant_rows[0]["message"]["content"],
-            json!([
-                {"type": "thinking", "thinking": "plan A"},
-                {"type": "text", "text": "Hello world"}
-            ])
-        );
+        for e in [
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":task}}}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an answer"}}}),
+            json!({"type":"result","is_error":true,"result":"API Error: 503"}),
+        ] {
+            event(&c, task, "output", e).unwrap();
+        }
     }
+    let rows = || -> (i64, i64) {
+        c.query_row(
+            "SELECT count(*), max(id) FROM bot_chat_entries WHERE task_id LIKE 't-%'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = rows();
+    assert_eq!(drop_deltas(&c, Some("t-fail")).unwrap(), 0);
+    assert_eq!(drop_deltas(&c, None).unwrap(), 0);
+    // Nothing is added at the end either: an old run must not become the newest message.
+    assert_eq!(rows(), before);
 }
 
 #[tokio::test]
@@ -10329,8 +10294,8 @@ async fn turn_tools_filters_capabilities_and_preserves_first_turn_connect_flow()
             .collect()
     };
 
-    // 1. Compaction turn passes zero tools.
-    let (compact_tools, _) = crate::turn_tools(
+    // 1. A compaction turn lists its tools, so the vendor's cache still matches, and runs none.
+    let (compact_tools, compact_exec) = crate::turn_tools(
         &a,
         "b",
         "t-compact",
@@ -10340,13 +10305,16 @@ async fn turn_tools_filters_capabilities_and_preserves_first_turn_connect_flow()
         true,
     )
     .await;
-    assert!(names(&compact_tools).is_empty());
+    assert!(names(&compact_tools).contains(&"ask_user".to_owned()));
+    assert!(compact_exec("routine_list".into(), json!({}))
+        .await
+        .is_err());
 
     // 2. New Bot with `services == "[]"` (`Some(vec![])`) in Workspace mode:
-    //    - keeps `connector_list` and `ask_user` (PR #271 first-turn connect card!)
+    //    - keeps `connector_list` and `ask_user`, which the first-turn connect card needs
     //    - omits `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`
     //    - omits `space_write`, `table_edit`, `space_delete`, `space_move` (below Full)
-    //    - omits `permission_prompt` on Codex while keeping it callable on `ToolLease`!
+    //    - keeps `permission_prompt`, which `codex_bridge` calls
     let (codex_tools, codex_exec) = crate::turn_tools(
         &a,
         "b",
@@ -10417,7 +10385,9 @@ async fn turn_tools_filters_capabilities_and_preserves_first_turn_connect_flow()
     )
     .await;
     let plan_names = names(&plan_tools);
-    assert!(plan_names.contains(&"ask_user".to_owned()));
+    for kept in ["ask_user", "task_plan", "island_guide", "bot_list"] {
+        assert!(plan_names.contains(&kept.to_owned()), "{kept}");
+    }
     for mutating in [
         "space_write",
         "routine_create",

@@ -599,7 +599,7 @@ fn scoped_codex_rules(project: &Path, project_access: &str, extra_access: &str) 
     .collect()
 }
 
-pub(super) fn codex_isolate_args(
+fn codex_isolate_args(
     args: &mut Vec<String>,
     auth_store: Option<&str>,
     ephemeral: bool,

@@ -5081,7 +5081,7 @@ async fn multi_token_secret_redaction_holds_back_split_prefixes_and_protects_pro
 }
 
 #[tokio::test]
-async fn claude_early_is_replay_before_turn1_result_does_not_trigger_premature_ended() {
+async fn claude_answers_a_follow_up_replayed_before_the_result_with_that_one_result() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let (calls_tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
@@ -5163,7 +5163,7 @@ async fn claude_early_is_replay_before_turn1_result_does_not_trigger_premature_e
     child_stdout.read_line(&mut line).await.unwrap();
     assert_eq!(line.trim(), "followup_read");
 
-    // Emit `isReplay` BEFORE Turn 1's `result`!
+    // Claude takes the follow-up in while a tool runs, so the replay comes before the result.
     let receipt = "674f1c80-e5d2-4331-88f9-bfc23a1d6cf8";
     let replay = json!({"type":"user","isReplay":true,"uuid":receipt});
     out_writer
@@ -5172,71 +5172,41 @@ async fn claude_early_is_replay_before_turn1_result_does_not_trigger_premature_e
         .unwrap();
     assert_eq!(calls.recv().await.unwrap(), json!({"received": receipt}));
 
-    // Arm `ended.notified()` before Turn 1's result arrives.
     let ended_fut = ended.notified();
     tokio::pin!(ended_fut);
     ended_fut.as_mut().enable();
-
-    // Now emit Turn 1's `result`: `ended` MUST NOT fire because Turn 2 (`accepted_follow_ups == 1`) is still running!
-    let result1 = json!({
+    let result = json!({
         "type": "result",
         "subtype": "success",
         "is_error": false,
-        "result": "turn 1 answer",
+        "result": "both answered",
         "session_id": "s-live",
         "usage": {"input_tokens": 20, "output_tokens": 10}
     });
     out_writer
-        .write_all(format!("{result1}\n").as_bytes())
+        .write_all(format!("{result}\n").as_bytes())
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), &mut ended_fut)
-            .await
-            .is_err(),
-        "`ended` must not fire on Turn 1 result when a live follow-up was already replayed"
-    );
-
-    // Emit Turn 2 activity and Turn 2 final `result`: now `ended` MUST fire!
-    let act_fut = activity.notified();
-    tokio::pin!(act_fut);
-    act_fut.as_mut().enable();
-    let delta2 = json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"turn 2 answer"}}});
-    out_writer
-        .write_all(format!("{delta2}\n").as_bytes())
+    // No second result comes: waiting for one would leave the turn running until Stop.
+    tokio::time::timeout(Duration::from_secs(5), &mut ended_fut)
         .await
+        .expect("the only result ends the turn");
+    // Its stdin is closed too, so the child leaves by itself.
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("stdin is closed")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), &mut act_fut)
-        .await
-        .expect("activity must fire on Turn 2 stream delta");
-
-    let result2 = json!({
-        "type": "result",
-        "subtype": "success",
-        "is_error": false,
-        "result": "turn 2 answer",
-        "session_id": "s-live",
-        "usage": {"input_tokens": 35, "output_tokens": 15}
-    });
-    out_writer
-        .write_all(format!("{result2}\n").as_bytes())
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), &mut ended_fut)
-        .await
-        .expect("`ended` must fire once Turn 2 result arrives");
     drop(out_writer);
 
     let summary = pump_task.await.unwrap().unwrap();
     assert!(summary.terminal_success);
-    let mut full_results = Vec::new();
+    let mut results = Vec::new();
     while let Some((_, ev)) = events.recv().await {
         if ev["type"] == "result" && ev.get("result").is_some() {
-            full_results.push(ev["result"].clone());
+            results.push(ev["result"].clone());
         }
     }
-    assert_eq!(full_results, vec![json!("turn 2 answer")]);
-    let _ = child.wait().await;
+    assert_eq!(results, vec![json!("both answered")]);
 }
 
 #[test]

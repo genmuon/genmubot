@@ -1261,17 +1261,8 @@ fn saved_turn(user: String, thinking: bool) -> Turn {
 fn without_thinking(turns: &[Turn]) -> Vec<Turn> {
     let mut turns = turns.to_vec();
     for step in turns.iter_mut().flat_map(|turn| &mut turn.steps) {
-        step.assistant.retain_mut(|block| match block {
-            ContentBlock::Thinking {
-                thinking,
-                signature: Some(sig),
-            } if !sig.is_empty() => {
-                thinking.clear();
-                true
-            }
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => false,
-            _ => true,
-        });
+        step.assistant
+            .retain(|block| !matches!(block, ContentBlock::Thinking { .. }));
     }
     turns
 }
@@ -5180,15 +5171,9 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     }];
     assert!(compact_turns_for_budget(&mut p1_turns, 100, &[], 2_000));
     assert_eq!(p1_turns.len(), 1);
-    // Step 0: Thinking text cleared while signature survives, ToolUse.input compacted (retaining path), tool_result compacted.
-    assert_eq!(
-        p1_turns[0].steps[0].assistant[0],
-        ContentBlock::Thinking {
-            thinking: String::new(),
-            signature: Some("sig_0".into()),
-        }
-    );
-    match &p1_turns[0].steps[0].assistant[1] {
+    // Step 0: Thinking dropped whole, ToolUse.input compacted (retaining path), tool_result compacted.
+    assert_eq!(p1_turns[0].steps[0].assistant.len(), 1);
+    match &p1_turns[0].steps[0].assistant[0] {
         ContentBlock::ToolUse { id, input, .. } => {
             assert_eq!(id, "tu_0");
             assert_eq!(input["_compacted"], true);
@@ -6590,22 +6575,44 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
     assert!(compact_turns_for_budget(&mut compact_turns, 0, &[], 1500));
     assert_eq!(
         compact_turns[0].steps[0].assistant,
-        vec![
-            ContentBlock::Thinking {
-                thinking: String::new(),
-                signature: Some("sig".into()),
-            },
-            ContentBlock::Text {
-                text: "ok".into(),
-                thought_signature: None
-            }
-        ]
+        vec![ContentBlock::Text {
+            text: "ok".into(),
+            thought_signature: None
+        }]
     );
-    // Cleared signature-only thinking blocks are never sent as invalid empty thinking to Anthropic.
-    let (anth_after_compact, _) = build_anthropic_messages(&compact_turns, &[], false);
+}
+
+#[test]
+fn anthropic_thinking_without_words_goes_back_with_its_signature() {
+    // Models that leave out the summary still sign their thinking, and a tool loop needs it back.
+    let turns = vec![Turn {
+        user: "go".into(),
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant: vec![
+                ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: Some("sig".into()),
+                },
+                ContentBlock::ToolUse {
+                    id: "tu".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.txt"}),
+                    thought_signature: None,
+                },
+            ],
+            tool_results: vec![ToolResultBlock {
+                tool_use_id: "tu".into(),
+                content: "a".into(),
+                is_error: false,
+            }],
+        }],
+        has_inline_attachments: false,
+    }];
+    let (messages, _) = build_anthropic_messages(&turns, &[], false);
     assert_eq!(
-        anth_after_compact[1]["content"],
-        json!([{"type": "text", "text": "ok"}])
+        messages[1]["content"][0],
+        json!({"type": "thinking", "thinking": "", "signature": "sig"})
     );
 }
 
@@ -7660,7 +7667,7 @@ fn pass1_compaction_keeps_turn0_notes_in_place_and_pass2_lifts_only_unsuperseded
 async fn cold_resume_compacts_stale_sessions_and_usage_scrubbing_and_cache_keys_are_isolated() {
     // 1. Warm (<5 min) vs cold (>5 min) session resume compaction.
     let sessions = tempfile::tempdir().unwrap();
-    let original = vec![Turn {
+    let mut original = vec![Turn {
         user: "Investigate".into(),
         attachments: Vec::new(),
         steps: vec![Step {
@@ -7684,6 +7691,11 @@ async fn cold_resume_compacts_stale_sessions_and_usage_scrubbing_and_cache_keys_
         }],
         has_inline_attachments: false,
     }];
+    // The newest turn is as heavy, and stays whole: a follow-up is about what it just fetched.
+    original.push(Turn {
+        user: "And this one".into(),
+        ..original[0].clone()
+    });
     save_session(Some(sessions.path()), "sess-cache-ttl", &original).unwrap();
 
     // Warm resume (< 5 min): untouched so live KV cache hits stay 100% intact.
@@ -7698,14 +7710,9 @@ async fn cold_resume_compacts_stale_sessions_and_usage_scrubbing_and_cache_keys_
         .set_modified(stale_time)
         .unwrap();
     let cold = load_session(Some(sessions.path()), "sess-cache-ttl").unwrap();
-    assert_eq!(
-        cold[0].steps[0].assistant[0],
-        ContentBlock::Thinking {
-            thinking: String::new(),
-            signature: Some("keep-sig".into()),
-        }
-    );
-    match &cold[0].steps[0].assistant[1] {
+    assert_eq!(cold[1], original[1]);
+    assert_eq!(cold[0].steps[0].assistant.len(), 1);
+    match &cold[0].steps[0].assistant[0] {
         ContentBlock::ToolUse { input, .. } => assert_eq!(input["_compacted"], true),
         other => panic!("expected compacted ToolUse, got {other:?}"),
     }

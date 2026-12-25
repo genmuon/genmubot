@@ -104,18 +104,18 @@ pub fn allowed_in_coordinated_plan(provider: &dyn ToolProvider, name: &str) -> b
             | "space_search"
             | "space_read"
             | "routine_list"
+            | "island_guide"
             | "island_list"
             | "island_read"
     ) || (provider.handles_tool(name) && provider.allows_read_only(name))
 }
 /// Read-only context lookup and planning tools available in 1:1 `plan_mode` turns.
-fn allowed_in_direct_plan(provider: &dyn ToolProvider, name: &str) -> bool {
+pub(crate) fn allowed_in_direct_plan(provider: &dyn ToolProvider, name: &str) -> bool {
     allowed_in_coordinated_plan(provider, name)
         || matches!(
             name,
             "ask_user"
                 | "task_plan"
-                | "island_guide"
                 | "bot_list"
                 | cat::MANUAL_TOOL
                 | approvals::permission::TOOL
@@ -475,8 +475,10 @@ pub fn describe_team_bot_tools(tools: &mut Value) {
     }
 }
 
+/// Tools that need the Bot's widget permission. The guide also explains reply cards, which every
+/// Bot may write.
 fn widget_tool(name: &str) -> bool {
-    name.starts_with("island_")
+    name.starts_with("island_") && name != "island_guide"
 }
 
 pub fn widgets_for_task(c: &Connection, task: &str) -> bool {
@@ -2223,7 +2225,7 @@ impl Scope {
         })?;
         let directory = connector_directory(a, &self.bot, &self.task, self.connectors.clone())?;
         if directory.iter().any(|entry| entry["id"] == id) {
-            return Err(format!("{name}（{id}）已经连接，可以直接用。"));
+            return Err(format!("{name}（{id}）已经连接。工具里没有 connector_request 时，它是这一轮中途才连上的：告诉用户已连好，请用户再发一条消息，下一轮就能用。"));
         }
         // Who may read a mailbox is the owner's choice for each Bot, so signing in is not enough.
         if id == crate::mail::CONNECTOR {

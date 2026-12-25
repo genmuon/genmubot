@@ -181,6 +181,12 @@ fn map_compact_error(err: String) -> ApiError {
     if lower.contains("took too long") || lower.contains("timed out") {
         return bad("等太久了");
     }
+    if trimmed == crate::runner::LIMITED {
+        return bad("模型的额度用完了或请求太频繁，过一会儿再试");
+    }
+    if trimmed.starts_with("Cannot launch ") {
+        return bad("这个模型的程序还没装好，到设置的模型页安装");
+    }
     let has_han = trimmed.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF));
     if has_han && !trimmed.contains('\n') && trimmed.len() <= 200 {
         return bad(trimmed);

@@ -63,16 +63,13 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     titles::init(c)?;
     Ok(())
 }
-const TERMINAL_DELTA_STATUSES: &str = "('completed','failed','stopped','interrupted')";
-const NON_COMPLETED_TERMINAL_STATUSES: &str = "('failed','stopped','interrupted')";
-
-fn deltas_for_statuses(one: bool, statuses: &str) -> String {
+/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
+/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
+fn deltas(one: bool) -> String {
     let runs = if one {
-        format!("SELECT id FROM tasks WHERE id=?1 AND status IN {statuses}")
+        "SELECT id FROM tasks WHERE id=?1 AND status='completed'"
     } else {
-        format!(
-            "SELECT id FROM tasks WHERE status IN {statuses} AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
-        )
+        "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
     };
     format!(
         "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
@@ -84,167 +81,24 @@ fn deltas_for_statuses(one: bool, statuses: &str) -> String {
          AND json_extract(e.data,'$.event.type') IS NOT 'message_start'"
     )
 }
-
-/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
-/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
-fn deltas(one: bool) -> String {
-    deltas_for_statuses(one, TERMINAL_DELTA_STATUSES)
-}
-
-/// Before pruning raw `stream_event` rows on a `stopped` / `failed` / `interrupted` task, preserve
-/// any un-persisted partial streamed reply (text and/or thinking deltas without a final `assistant`
-/// message yet) into a single synthetic `assistant` `output` event + `bot_chat_entries` row.
-fn synthesize_partial_terminal_replies(
-    tx: &Connection,
-    task: Option<&str>,
-) -> rusqlite::Result<()> {
-    let candidate_deltas = deltas_for_statuses(task.is_some(), NON_COMPLETED_TERMINAL_STATUSES);
-    let candidate_sql =
-        format!("SELECT DISTINCT e.task_id FROM events e WHERE e.id IN ({candidate_deltas})");
-    let task_ids: Vec<String> = tx
-        .prepare_cached(&candidate_sql)?
-        .query_map(rusqlite::params_from_iter(task), |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if task_ids.is_empty() {
-        return Ok(());
-    }
-    let mut scan = tx.prepare_cached(
-        "SELECT kind, data FROM events INDEXED BY events_task_cursor
-         WHERE task_id=?1 AND kind IN ('fallback','output') ORDER BY id ASC",
-    )?;
-    for tid in task_ids {
-        let mut msg_id: Option<String> = None;
-        let mut thinking = String::new();
-        let mut text = String::new();
-        let mut finalized = false;
-        let mut rows = scan.query([&tid])?;
-        while let Some(row) = rows.next()? {
-            if row.get_ref(0)?.as_str()? == "fallback" {
-                msg_id = None;
-                thinking.clear();
-                text.clear();
-                finalized = false;
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?) else {
-                continue;
-            };
-            match v["type"].as_str() {
-                Some("assistant") => {
-                    thinking.clear();
-                    text.clear();
-                    finalized = true;
-                }
-                Some("result") if v["result"].as_str().is_some_and(|s| !s.trim().is_empty()) => {
-                    thinking.clear();
-                    text.clear();
-                    finalized = true;
-                }
-                Some("item.completed")
-                    if v["item"]["type"].as_str() == Some("agent_message")
-                        && v["item"]["text"]
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty()) =>
-                {
-                    thinking.clear();
-                    text.clear();
-                    finalized = true;
-                }
-                Some("stream_event") => {
-                    let ev = &v["event"];
-                    match ev["type"].as_str() {
-                        Some("message_start") => {
-                            thinking.clear();
-                            text.clear();
-                            finalized = false;
-                            msg_id = ev["message"]["id"]
-                                .as_str()
-                                .filter(|id| !id.is_empty())
-                                .map(str::to_owned);
-                        }
-                        Some("content_block_start") => {
-                            finalized = false;
-                            let cb = &ev["content_block"];
-                            match cb["type"].as_str() {
-                                Some("text") => {
-                                    if let Some(s) = cb["text"].as_str() {
-                                        text.push_str(s);
-                                    }
-                                }
-                                Some("thinking") => {
-                                    if let Some(s) = cb["thinking"].as_str() {
-                                        thinking.push_str(s);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some("content_block_delta") => {
-                            finalized = false;
-                            let delta = &ev["delta"];
-                            match delta["type"].as_str() {
-                                Some("text_delta") => {
-                                    if let Some(s) = delta["text"].as_str() {
-                                        text.push_str(s);
-                                    }
-                                }
-                                Some("thinking_delta") => {
-                                    if let Some(s) = delta["thinking"].as_str() {
-                                        thinking.push_str(s);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        drop(rows);
-        if !finalized && (!thinking.is_empty() || !text.is_empty()) {
-            let mut content = Vec::new();
-            if !thinking.is_empty() {
-                content.push(json!({"type": "thinking", "thinking": thinking}));
-            }
-            if !text.is_empty() {
-                content.push(json!({"type": "text", "text": text}));
-            }
-            let mut message = json!({
-                "role": "assistant",
-                "content": content,
-            });
-            if let Some(id) = msg_id {
-                message["id"] = Value::String(id);
-            }
-            crate::event(
-                tx,
-                &tid,
-                "output",
-                json!({"type": "assistant", "partial": true, "message": message}),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// A terminal run's reply is in its final messages (or synthesized above into a single partial
-/// `assistant` message on stop/failure/interruption), so the deltas that streamed it are pruned.
-/// Attempts before a `fallback` keep their frames, and each message keeps its `message_start` frame
-/// so marks and bookmarks still point at the original entry.
+/// A completed run's reply is in its final messages, so the deltas that streamed it are only
+/// weight: thousands of rows per run for every later page load. A stopped run and the
+/// attempts before a fallback keep them, because they may contain the only copy of that
+/// model's last words. Each message keeps its first frame: clients show the reply under that
+/// entry, so marks and bookmarks point at it. `task` is the run just finished, found by
+/// its own events; without one, the last week's runs, for a trim that failed or never came
+/// (the server stopped right after a run) — never all of history again at every start.
 pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
     let deltas = deltas(task.is_some());
-    let params = || rusqlite::params_from_iter(task);
+    let task = || rusqlite::params_from_iter(task);
     let tx = c.unchecked_transaction()?;
-    synthesize_partial_terminal_replies(&tx, task)?;
     tx.prepare_cached(&format!(
         "DELETE FROM bot_chat_entries WHERE event_id IN ({deltas})"
     ))?
-    .execute(params())?;
+    .execute(task())?;
     let removed = tx
         .prepare_cached(&format!("DELETE FROM events WHERE id IN ({deltas})"))?
-        .execute(params())?;
+        .execute(task())?;
     tx.commit()?;
     Ok(removed)
 }

@@ -204,12 +204,6 @@ pub async fn turn_tools(
     ) = {
         let c = a.read_db();
         let compact_mode = bot_workbench::turn_compact_mode(&c, id);
-        if compact_mode {
-            let execute: tool_proxy::Executor = Arc::new(|_, _| {
-                Box::pin(async { Err("Compaction turns do not expose tools".into()) })
-            });
-            return (json!([]), execute);
-        }
         let is_cat = cat::is(&c, bot).unwrap_or(false);
         let room = rooms::room_of(&c, id);
         let coordinated = room.is_some() && rooms::is_coordinated_turn(&c, id).unwrap_or(true);
@@ -252,7 +246,6 @@ pub async fn turn_tools(
             has_mail_grant,
         )
     };
-    let _ = compact_mode;
     if is_cat {
         let mut tools = bot_tools::cat_definitions();
         if runner::asks_permission(access, false) {
@@ -392,10 +385,20 @@ pub async fn turn_tools(
     if plan_only {
         tools.as_array_mut().unwrap().retain(|tool| {
             tool["name"].as_str().is_some_and(|name| {
-                (!coordinated && name == "ask_user")
-                    || bot_tools::allowed_in_coordinated_plan(a.tool_provider.as_ref(), name)
+                if coordinated {
+                    bot_tools::allowed_in_coordinated_plan(a.tool_provider.as_ref(), name)
+                } else {
+                    bot_tools::allowed_in_direct_plan(a.tool_provider.as_ref(), name)
+                }
             })
         });
+    }
+    if compact_mode {
+        // The list stays: vendors cache a conversation with its tools in front, so leaving them
+        // out would bill the whole history again. Nothing may be called while summarizing.
+        let refuse: tool_proxy::Executor =
+            Arc::new(|_, _| Box::pin(async { Err("Compaction turns do not use tools".into()) }));
+        return (tools, refuse);
     }
     let execute = bot_tools::executor(
         a.clone(),
@@ -3141,7 +3144,6 @@ async fn execute_prepared_turn(
         (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone())
             .await
             .map(Some),
-        (_, true) if prepared.compact_mode => Ok(None),
         _ => tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
             .await
             .map(Some),
@@ -3394,17 +3396,8 @@ pub async fn settle_turn(
     let mut c = a.db();
     let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
         Ok(Some((_, recipient))) => recipient,
-        // Only the call that completed the task can advance the room's queue, but still
-        // synthesize/prune any drained streaming deltas (e.g. after a live user Stop).
-        Ok(None) => {
-            let trimmed = bot_workbench::drop_deltas(&c, Some(id)).unwrap_or(0);
-            let notify_thread = crate::effective_task_thread(a, &c, id);
-            drop(c);
-            if trimmed > 0 {
-                sync_hub::bump_chat_for_thread(a, bot, &notify_thread);
-            }
-            return;
-        }
+        // Only the call that completed the task can advance the room's queue.
+        Ok(None) => return,
         Err(error) => {
             drop(c);
             pause_for_storage_failure(a, &error);

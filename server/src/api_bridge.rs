@@ -967,7 +967,7 @@ fn build_anthropic_messages_with_boundary(
                     ContentBlock::Thinking {
                         thinking,
                         signature: Some(sig),
-                    } if !thinking.is_empty() && !sig.is_empty() => {
+                    } if !sig.is_empty() => {
                         content.push(json!({
                             "type": "thinking",
                             "thinking": thinking,

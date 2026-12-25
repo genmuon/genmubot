@@ -731,9 +731,20 @@ pub struct NoteDiskData {
     pub company_files_line: Option<String>,
     pub local_skills_index: Option<String>,
     pub skill_hashes: BTreeMap<String, String>,
+    pub gens: EditGens,
+}
+
+/// Edit counters as they stood before the files were read, so an edit made while a turn waits to
+/// start is not taken for that turn's own.
+#[derive(Clone, Copy, Default)]
+pub struct EditGens {
+    memory_owner: i64,
+    agents_owner: i64,
+    bot: i64,
 }
 
 pub struct NoteDiskPaths {
+    pub gens: EditGens,
     pub memory_path: Option<PathBuf>,
     pub agents_path: Option<PathBuf>,
     pub skills_workspace: Option<PathBuf>,
@@ -756,6 +767,11 @@ impl NoteDiskPaths {
         let strict_skills_workspace = a.hooks.policy().member(a).is_some();
         let read_company_files = !is_special && !strict_skills_workspace;
         Ok(Self {
+            gens: EditGens {
+                memory_owner: owner_edit_gen(c, bot, "MEMORY.md")?,
+                agents_owner: owner_edit_gen(c, bot, "AGENTS.md")?,
+                bot: bot_edit_gen(c, bot)?,
+            },
             memory_path,
             agents_path,
             skills_workspace,
@@ -787,6 +803,7 @@ impl NoteDiskPaths {
                 .then(|| files_line(std::path::Path::new(crate::hooks::TEAM_FILES))),
             local_skills_index,
             skill_hashes,
+            gens: self.gens,
         }
     }
 }
@@ -794,7 +811,7 @@ impl NoteDiskPaths {
 /// Rides on the turn because a resumed session does not reread shared memory.
 /// Sent once per session and again when it changes, so a long chat doesn't pay for it every turn.
 /// `thread` is the chat tab: each tab is its own session, told on its own.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn note(
     a: &crate::App,
     c: &Connection,
@@ -1394,9 +1411,6 @@ pub fn store_turn_baseline_from_disk(
     if special::is(c, bot)? {
         return Ok(());
     }
-    let owner_gen = owner_edit_gen(c, bot, "MEMORY.md")?;
-    let agents_owner_gen = owner_edit_gen(c, bot, "AGENTS.md")?;
-    let bot_gen = bot_edit_gen(c, bot)?;
     let memory_text = disk.memory_text.as_deref().unwrap_or_default();
     let memory_hash = disk
         .memory_hash
@@ -1414,9 +1428,9 @@ pub fn store_turn_baseline_from_disk(
         memory_text,
         &agents_hash,
         &disk.skill_hashes,
-        owner_gen,
-        agents_owner_gen,
-        bot_gen,
+        disk.gens.memory_owner,
+        disk.gens.agents_owner,
+        disk.gens.bot,
     )
 }
 

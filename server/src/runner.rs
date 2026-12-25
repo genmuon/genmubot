@@ -717,7 +717,7 @@ fn computer_cli(command: &mut Command, launch: &Launch<'_>) {
 fn allows_os_fallback(launch: &Launch<'_>) -> bool {
     launch.scoped_desktop_profile.is_none()
         && launch.run.is_none()
-        && (!launch.review || launch.compact_mode)
+        && !launch.review
         && !launch.team_desktop
         && !launch.app.hooks.policy().in_team(launch.app)
 }
@@ -1488,11 +1488,7 @@ fn cli_model_args(
 ) -> Result<Option<VendorKey>, String> {
     let provider = launch.provider;
     if launch.review {
-        match provider {
-            "claude" => claude_review_args(args)?,
-            "codex" => codex_isolate_args(args, None, true)?,
-            _ => {}
-        }
+        claude_review_args(args)?;
     }
     if team_opencode {
         team_opencode_args(launch.choice, args)?;
@@ -1505,16 +1501,9 @@ fn cli_model_args(
         }
         return Ok(None);
     };
-    let path = match lease {
-        Some(lease) => lease.with_extension("key"),
-        None => {
-            let leases_dir = launch.data.join("leases");
-            crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-                .create(&leases_dir)
-                .map_err(|_| "Cannot create vendor key directory")?;
-            leases_dir.join(format!("vendor-{}.key", uuid::Uuid::new_v4()))
-        }
-    };
+    let path = lease
+        .ok_or("A vendor needs the bot's lease")?
+        .with_extension("key");
     vendor_args(provider, vendor, &path, args);
     if cfg!(windows) || provider == "gemini" {
         Ok(None)
@@ -1596,8 +1585,8 @@ async fn run_warm_codex_unix(
     let asks = asks_permission_with_lease(
         launch.access,
         false,
-        !launch.compact_mode,
-        !warm.tools.as_array().is_none_or(Vec::is_empty),
+        true,
+        crate::approvals::permission::in_tools(warm.tools),
     );
     let mut walls = Walls {
         shared: shared_project(&launch),
@@ -1956,9 +1945,10 @@ async fn run_cold(
     // Less than its walls allow on a compaction they cannot hold.
     let cli_access = effective_access(launch.access, cli_read_only);
     let review_dir = if launch.review {
-        if (!launch.compact_mode && provider != "claude")
-            || cli_access != Access::ReadOnly
+        if provider != "claude"
+            || launch.access != Access::ReadOnly
             || launch.resume_id.is_some()
+            || launch.lease.is_none()
         {
             return Err("A PR review needs a fresh, read-only Claude Code run".into());
         }
@@ -2081,7 +2071,7 @@ async fn run_cold(
         launch.access,
         launch.review,
         launch.lease.is_some(),
-        launch.permission_prompt || (provider == "codex" && !launch.compact_mode),
+        launch.permission_prompt,
     );
     #[cfg(unix)]
     let cursor_executable = if provider == "cursor" {

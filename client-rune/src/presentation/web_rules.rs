@@ -718,15 +718,23 @@ const PRIORITY_CAUSES: &[(&[&str], &str)] = &[
     ),
 ];
 
+// "stopped by upstream" alone also covers a malformed tool call or an overloaded vendor, so only
+// the reasons vendors give for their content rules count.
 const SAFETY_NEEDLES: &[&str] = &[
-    "stopped by upstream",
     "refused by upstream",
     "blocked by gemini",
     "content_filter",
+    "stopped by upstream (refusal",
+    "stopped by upstream (safety",
+    "stopped by upstream (blocked",
     "finishreason: safety",
+    "finishreason: recitation",
+    "finishreason: blocklist",
+    "finishreason: prohibited_content",
+    "finishreason: spii",
 ];
 
-const NON_SSE_NEEDLES: &[&str] = &["unexpected non-sse response", "empty or non-sse stream"];
+const NON_SSE_NEEDLES: &[&str] = &["unexpected non-sse response"];
 
 const AUTH_NEEDLES: &[&str] = &[
     "authentication_failed",
@@ -760,6 +768,8 @@ const SERVER_NEEDLES: &[&str] = &[
     "incomplete model stream",
     "stream interrupted",
     "stream timed out",
+    "empty or non-sse stream",
+    "stopped by upstream",
 ];
 
 const NETWORK_NEEDLES: &[&str] = &[

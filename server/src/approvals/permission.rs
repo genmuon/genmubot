@@ -11,6 +11,8 @@ pub const TOOL: &str = "permission_prompt";
 /// away for hours, and half the run's 12 hours (`runner::RUN_LIMIT`), so a card asked midway still
 /// expires before the run is ended. Claude waits as long for the tool (`runner::command::mcp_args`).
 pub const WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// How long past [`WAIT`] a card already answered may take to be carried out.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn definition() -> Value {
     crate::bot_tools::tool(
@@ -578,11 +580,15 @@ pub async fn ask(
             .map_err(storage)?;
         let now_ts = now();
         let now_inst = tokio::time::Instant::now();
-        if matches!(status.as_str(), "pending" | "approved")
-            && now_ts < until
-            && now_inst < deadline
-        {
-            let sleep_dur = (deadline - now_inst).min(std::time::Duration::from_secs(5));
+        // An answer given just before the card closed is still being carried out.
+        let answered = status == "approved";
+        let closes = if answered {
+            deadline + SETTLE
+        } else {
+            deadline
+        };
+        if (answered || (status == "pending" && now_ts < until)) && now_inst < closes {
+            let sleep_dur = (closes - now_inst).min(std::time::Duration::from_secs(5));
             tokio::select! {
                 _ = &mut notified => continue,
                 _ = tokio::time::sleep(sleep_dur) => continue,
@@ -623,6 +629,9 @@ pub async fn ask(
                         };
                         guard.active = false;
                         return Ok(res);
+                    }
+                    if cur == "approved" && status == "pending" {
+                        continue;
                     }
                     if matches!(cur.as_str(), "pending" | "approved") {
                         close_question(&c, &id, task, "expired").map_err(storage)?;

@@ -4280,14 +4280,26 @@ fn bridge_error_rules_map_402_404_413_422_safety_non_sse_output_limit_and_stream
             );
         }
 
-        for html_raw in [
-            "API Error: unexpected non-SSE response: <!DOCTYPE html><html>Sign in</html>",
+        let html_raw =
+            "API Error: unexpected non-SSE response: <!DOCTYPE html><html>Sign in</html>";
+        let reasons = run_case(vendor, html_raw);
+        assert!(
+            reasons.contains(&non_sse),
+            "vendor={vendor} {html_raw} -> {reasons:?}"
+        );
+
+        // A hiccup at the vendor is neither the owner's prompt nor a wrong address.
+        for hiccup in [
             "API Error: upstream returned an empty or non-SSE stream",
+            "Gemini response stopped by upstream (finishReason: MALFORMED_FUNCTION_CALL)",
+            "API Error: response stopped by upstream (insufficient_system_resource)",
         ] {
-            let reasons = run_case(vendor, html_raw);
+            let reasons = run_case(vendor, hiccup);
             assert!(
-                reasons.contains(&non_sse),
-                "vendor={vendor} {html_raw} -> {reasons:?}"
+                reasons.contains(expected_glitch)
+                    && !reasons.contains(&filtered)
+                    && !reasons.contains(&non_sse),
+                "vendor={vendor} {hiccup} -> {reasons:?}"
             );
         }
     }

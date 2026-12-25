@@ -3397,8 +3397,7 @@ async fn gemini_sse_multiline_done_flush_interleaved_shown_blocks_and_trailing_e
 }
 
 #[test]
-fn gemini3_trailing_thought_signature_attaches_and_survives_compaction_while_prior_thoughts_omit_text(
-) {
+fn gemini3_trailing_thought_signature_attaches_and_a_calls_own_survives_compaction() {
     // 1. Standalone trailing `thoughtSignature` attaches to preceding unsigned ToolUse or Text.
     let mut assembler = SseAssembler::new("gemini-3".into());
     let mut events = Vec::new();
@@ -3455,8 +3454,8 @@ fn gemini3_trailing_thought_signature_attaches_and_survives_compaction_while_pri
         }
     );
 
-    // 2. Signature-only / signed Thinking blocks survive Pass 1 compaction (with thinking text cleared),
-    // and build_gemini_contents omits `thought: true` text from finished prior turns while preserving signatures.
+    // 2. Pass 1 compaction drops thinking whole and keeps the signature on a call, and
+    // build_gemini_contents omits `thought: true` text from finished prior turns while preserving signatures.
     let mut turns = vec![
         Turn {
             user: "Prior turn".into(),
@@ -3490,7 +3489,7 @@ fn gemini3_trailing_thought_signature_attaches_and_survives_compaction_while_pri
                             id: format!("c_{i}"),
                             name: "read_file".into(),
                             input: json!({"path": format!("f_{i}.txt")}),
-                            thought_signature: None,
+                            thought_signature: Some(format!("sig-call-{i}")),
                         },
                     ],
                     tool_results: vec![ToolResultBlock {
@@ -3518,8 +3517,8 @@ fn gemini3_trailing_thought_signature_attaches_and_survives_compaction_while_pri
     let wire_after = build_gemini_contents(&turns, &[]);
     let dumped_after = serde_json::to_string(&wire_after).unwrap();
     assert!(
-        dumped_after.contains("sig-active-0"),
-        "compacted active-turn step 0 must preserve standalone Gemini 3 thoughtSignature: {dumped_after}"
+        dumped_after.contains("sig-call-0"),
+        "compacted active-turn step 0 must keep its call's thoughtSignature: {dumped_after}"
     );
     assert!(
         !dumped_after.contains("ACTIVE_THOUGHT_0_"),
