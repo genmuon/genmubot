@@ -24,6 +24,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
         &tr("添加邮箱"),
         &crate::view::icons::PLUS,
         |s| {
+            close_settings_account(s);
             s.mail.enqueue(MailAction::CreateMailbox { settings: true });
         },
     );
@@ -36,7 +37,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 k,
                 "账号",
                 Some(if blocked {
-                    add.disabled(true).opacity(0.45)
+                    add.disabled(true).focusable(false).opacity(0.45)
                 } else {
                     add
                 }),
@@ -93,6 +94,9 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 close_settings_account(s);
                 if opening {
                     s.mail.activate(Some(id.clone()));
+                    if let Some(b) = s.mail.mailbox_mut() {
+                        b.relogin = false;
+                    }
                     s.mail.settings_page = true;
                     s.mail.open(id.clone());
                 }
@@ -136,14 +140,17 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                         ))
                         .child(sign_in(s, k));
                     if b.relogin && s.mail.microsoft.is_none() {
-                        account = account.child(row().w_full().justify_end().child(btn(
-                            s,
-                            "mail-relogin-cancel",
-                            "取消",
-                            blocked,
-                            k,
-                            cancel_relogin,
-                        )));
+                        account = account.child(
+                            row().w_full().justify_end().child(
+                                crate::theme::Button::new(tr("取消"))
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .disabled(blocked)
+                                    .on_press(s.action(cancel_relogin))
+                                    .build_beside_chat(s, k)
+                                    .key("mail-relogin-cancel"),
+                            ),
+                        );
                     }
                     account
                 } else {
@@ -204,7 +211,7 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
                 .on_edit(s.edit(move |s: &mut State| {
                     &mut s.mail.boxes.entry(name_id.clone()).or_default().name
                 }))
-                .on_submit(s.tx(|s: &mut State, _| save_mail_settings(s)))
+                .on_submit(s.tx(|s: &mut State, _| save_mail_profile_or_settings(s)))
                 .plain()
                 .build(k),
             b.name.focused,
@@ -231,14 +238,18 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
             .key("mail-signature"),
     ));
     // Under the two fields it saves: the folder boxes and the switch below save themselves.
-    let dirty = !mail_settings_changes(b).is_empty();
+    let dirty = if s.mail.settings_page {
+        !mail_profile_changes(b).is_empty()
+    } else {
+        !mail_settings_changes(b).is_empty()
+    };
     rows.push(row().w_full().justify_end().child(btn(
         s,
         "mail-save-settings",
         "保存",
         blocked || !dirty,
         k,
-        save_mail_settings,
+        save_mail_profile_or_settings,
     )));
     if !b.pop() {
         let mut roles = row().gap(5.0).flex_wrap().justify_end();
@@ -253,7 +264,7 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
                     .label(label)
                     .disabled(blocked)
                     .on_toggle(s.action(move |s: &mut State| {
-                        if let Some(b) = s.mail.mailbox_mut() {
+                        let next = if let Some(b) = s.mail.mailbox_mut() {
                             if b.setting_roles.contains(&role) {
                                 b.setting_roles.retain(|r| r != &role);
                             } else {
@@ -265,9 +276,14 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
                                         .unwrap_or(ROLES.len())
                                 });
                             }
-                        }
-                        if s.mail.settings_page {
-                            save_mail_settings(s);
+                            Some(b.setting_roles.clone())
+                        } else {
+                            None
+                        };
+                        if s.mail.settings_page
+                            && let Some(roles) = next
+                        {
+                            patch_mail_setting(s, "folders", json!(roles));
                         }
                     }))
                     .build(k)
@@ -289,11 +305,14 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
                 .label(tr("只显示未读"))
                 .disabled(blocked)
                 .on_toggle(s.action(|s: &mut State| {
-                    if let Some(b) = s.mail.mailbox_mut() {
+                    let next = s.mail.mailbox_mut().map(|b| {
                         b.unread_only = !b.unread_only;
-                    }
-                    if s.mail.settings_page {
-                        save_mail_settings(s);
+                        b.unread_only
+                    });
+                    if s.mail.settings_page
+                        && let Some(unread_only) = next
+                    {
+                        patch_mail_setting(s, "unread_only", json!(unread_only));
                     }
                 }))
                 .build(k)
@@ -315,26 +334,43 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
                 k,
                 begin_relogin,
             ))
-            .child(btn(s, "mail-logout", "退出登录", blocked, k, |s| {
-                if let Some(scope) = s.mail.scope() {
-                    s.mail.confirmation = Some(Confirmation::Logout(scope));
-                }
-            })),
+            .child(
+                crate::theme::Button::new(tr("退出登录"))
+                    .control_size(ControlSize::Small)
+                    .danger_ghost()
+                    .disabled(blocked)
+                    .on_press(s.action(|s| {
+                        if let Some(scope) = s.mail.scope() {
+                            s.mail.confirmation = Some(Confirmation::Logout(scope));
+                        }
+                    }))
+                    .build_beside_chat(s, k)
+                    .key("mail-logout"),
+            ),
     );
     crate::view::divided(k, rows).gap(3.5)
 }
 
-pub(super) fn mail_settings_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {
+fn mail_profile_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {
     let mut settings = serde_json::Map::new();
     let Some(previous) = b.status.as_ref() else {
         return settings;
     };
-    if b.name.text.trim() != previous.name.as_str() {
-        settings.insert("name".into(), json!(b.name.text));
+    let trimmed = b.name.text.trim();
+    if trimmed != previous.name.as_str() {
+        settings.insert("name".into(), json!(trimmed));
     }
     if b.signature.text != previous.signature {
         settings.insert("signature".into(), json!(b.signature.text));
     }
+    settings
+}
+
+pub(super) fn mail_settings_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {
+    let mut settings = mail_profile_changes(b);
+    let Some(previous) = b.status.as_ref() else {
+        return settings;
+    };
     if !b.pop() {
         let changed = previous.folders.as_ref().map_or_else(
             || {
@@ -355,12 +391,28 @@ pub(super) fn mail_settings_changes(b: &Mailbox) -> serde_json::Map<String, serd
     settings
 }
 
-pub(super) fn save_mail_settings(s: &mut State) {
+fn patch_mail_setting(s: &mut State, key: &str, value: serde_json::Value) {
+    if s.mail.owner_busy() || !s.ready || s.mail.session.is_none() {
+        return;
+    }
+    let mut settings = serde_json::Map::new();
+    settings.insert(key.into(), value);
+    invoke(s, |scope| MailAction::Settings {
+        scope,
+        settings: serde_json::Value::Object(settings),
+    });
+}
+
+fn save_mail_profile_or_settings(s: &mut State) {
     if s.mail.owner_busy() || !s.ready || s.mail.session.is_none() {
         return;
     }
     let Some(b) = s.mail.mailbox() else { return };
-    let settings = mail_settings_changes(b);
+    let settings = if s.mail.settings_page {
+        mail_profile_changes(b)
+    } else {
+        mail_settings_changes(b)
+    };
     if !settings.is_empty() {
         invoke(s, |scope| MailAction::Settings {
             scope,
@@ -387,7 +439,7 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         .mailbox()
         .and_then(|b| b.status.as_ref())
         .and_then(|status| status.bots.as_ref());
-    let rows = s
+    let rows: Vec<El> = s
         .work_bots()
         .filter(|bot| bot["provider"] != "room")
         .filter_map(|bot| {
@@ -417,11 +469,12 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
             )
         })
         .collect();
+    let has_rows = !rows.is_empty();
     table
         .children(allowed.is_none().then(|| {
             el().py(8.0)
                 .child(note(tr("请更新主服务器后查看和修改邮箱的 Bot 授权。"), k))
         }))
-        .child(crate::theme::hairline(k))
-        .child(crate::view::divided(k, rows).pl(10.0))
+        .children(has_rows.then(|| crate::theme::hairline(k)))
+        .children(has_rows.then(|| crate::view::divided(k, rows).pl(10.0)))
 }

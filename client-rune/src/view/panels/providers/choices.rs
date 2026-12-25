@@ -268,21 +268,22 @@ fn setting(k: &Kit, name: &str, control: El) -> El {
         .min_h(44.0)
         .px(16.0)
         .py(6.0)
-        .gap(12.0)
+        .gaps(6.0, 12.0)
         .center_y()
+        .flex_wrap()
         .child(named(k, name).grow(1.0))
         .child(control)
 }
 
-/// A row's name, kept on one line however narrow the card gets: its control gives way first.
+/// A row's name, shrinking and wrapping cleanly on verbose locales or narrow cards.
 fn named(k: &Kit, name: &str) -> El {
     let name = tr(name);
     let style = crate::theme::font(k, 13.0, 500.0);
-    let width = rune::text::measure(&name, &[], style, None).0;
     text(name)
         .font(style)
         .color(k.c.text_base)
-        .min_w(width.ceil())
+        .min_w(0.0)
+        .wrap_anywhere()
 }
 
 /// The rows of a provider's model card, for `group`: Preferred models, the list, and on custom
@@ -315,7 +316,16 @@ pub(super) fn choices(
         };
         let control = preferred(s, k, p, vendor, None);
         content.push(if paired {
-            setting(k, title, control.w(240.0))
+            setting(
+                k,
+                title,
+                control
+                    .w_full()
+                    .max_w(240.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .flex_basis(180.0),
+            )
         } else {
             col()
                 .w_full()
