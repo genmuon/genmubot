@@ -1889,6 +1889,29 @@ fn moved_aside(c: &Connection, id: &str) -> rusqlite::Result<Aside> {
         .unwrap_or_default())
 }
 
+/// The folders of a deletion that was cut off moved with their root (`backup::rewrite`).
+pub fn move_aside_records(
+    c: &Connection,
+    moved: impl Fn(&str) -> Option<String>,
+) -> rusqlite::Result<()> {
+    if !crate::schema::table_exists(c, "app_settings")? {
+        return Ok(());
+    }
+    let ids = c
+        .prepare("SELECT substr(key,17) FROM app_settings WHERE key GLOB 'bot_files_aside:*'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let follow = |path: PathBuf| moved(&path.to_string_lossy()).map_or(path, PathBuf::from);
+    for id in ids {
+        let aside: Aside = moved_aside(c, &id)?
+            .into_iter()
+            .map(|(path, beside)| (follow(path), follow(beside)))
+            .collect();
+        settings::set(c, &aside_key(&id), &json!(aside).to_string())?;
+    }
+    Ok(())
+}
+
 fn rename_bot_directory(from: &FsPath, to: &FsPath) -> Result<(), ApiError> {
     let pinned = bot_owned_directory(from)?;
     let beside = pinned
@@ -1918,6 +1941,18 @@ fn forget_aside(c: &Connection, id: &str) -> rusqlite::Result<usize> {
     c.execute("DELETE FROM app_settings WHERE key=?1", [aside_key(id)])
 }
 
+/// What is left of a deletion once it is committed: the versions of the Bot's files, then the
+/// folders moved aside.
+fn finish_purge(a: &App, id: &str, aside: &Aside) -> rusqlite::Result<()> {
+    if let Some(keep) = &a.space.live.keep {
+        crate::space::keep::forget(keep, &format!("bots/{id}"));
+    }
+    if settle_aside(aside, true) {
+        forget_aside(&a.db.lock().unwrap(), id)?;
+    }
+    Ok(())
+}
+
 /// Finishes the deletions a crash or a failed erase left half done. Runs before any Bot does.
 pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
     let c = a.db.lock().unwrap();
@@ -1938,9 +1973,7 @@ pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
         }
         let a = a.clone();
         std::thread::spawn(move || {
-            if settle_aside(&aside, true) {
-                let _ = forget_aside(&a.db.lock().unwrap(), &id);
-            }
+            let _ = finish_purge(&a, &id, &aside);
         });
     }
     Ok(())
@@ -2191,12 +2224,7 @@ async fn purge_files(a: App, id: String) -> ApiResult {
             }
         };
         drop(c);
-        if let Some(keep) = &a.space.live.keep {
-            crate::space::keep::forget(keep, &format!("bots/{id}"));
-        }
-        if settle_aside(&aside, true) {
-            forget_aside(&a.db.lock().unwrap(), &id)?;
-        }
+        finish_purge(&a, &id, &aside)?;
         a.warm_pool.evict_bot(&id);
         a.sync.remove_chat(&id);
         for room in rooms {

@@ -1755,6 +1755,18 @@ fn redact_bearer_and_oauth_tokens_handles_utf8_and_edge_cases() {
         "`Bearer [REDACTED]`"
     );
 
+    // Tokens of other shapes go whole, not only as far as their first `|` or `:`.
+    for token in [
+        "12|AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+        "org-42:s3cr3tValue99887766554433",
+        "1234567890:AAEhBOweik6ad9r_QXMENQjcrGbqCr4K-bc",
+    ] {
+        assert_eq!(
+            redact_bearer_and_oauth_tokens(&format!("Authorization: Bearer {token}, next")),
+            "Authorization: Bearer [REDACTED], next"
+        );
+    }
+
     // Empty token edge cases must terminate without looping or corrupting surrounding text.
     assert_eq!(redact_bearer_and_oauth_tokens("Bearer "), "Bearer ");
     assert_eq!(redact_bearer_and_oauth_tokens("Bearer   ok"), "Bearer   ok");

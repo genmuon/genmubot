@@ -739,6 +739,54 @@ async fn a_deletion_cut_off_while_erasing_is_finished_at_the_next_start() {
     assert!(project.join("new.txt").is_file());
 }
 
+/// The space may move at the very start that finishes a deletion.
+#[tokio::test]
+async fn a_deletion_cut_off_is_settled_where_the_folders_moved_to() {
+    for deleted in [true, false] {
+        let (mut a, temp) = fixture();
+        let keep = temp.path().join("keep");
+        a.space = Arc::new(crate::space::Hub::kept(
+            temp.path().join("space"),
+            "team".into(),
+            keep.clone(),
+        ));
+        let version = |key: &str| {
+            crate::space::keep::record_bytes(&keep, key, None, b"old", &Default::default(), true)
+        };
+        version("bots/erase/notes.txt").unwrap();
+        version("bots/other/notes.txt").unwrap();
+        let project = record_delete_workspace(&a, "erase", true);
+        let root = project.parent().unwrap().to_owned();
+        let aside = project.with_file_name(".deleted-cut-off");
+        std::fs::rename(&project, &aside).unwrap();
+        let saved = serde_json::to_string(&vec![(&project, &aside)]).unwrap();
+        settings::set(&a.db(), &aside_key("erase"), &saved).unwrap();
+        if deleted {
+            settings::set(&a.db(), "bot_files_deleted:erase", "1").unwrap();
+        }
+        let to = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &to).unwrap();
+        let moved = |path: &str| {
+            let rest = FsPath::new(path).strip_prefix(&root).ok()?;
+            Some(to.join(rest).to_string_lossy().into_owned())
+        };
+        crate::backup::rewrite(&a.db(), moved, false).unwrap();
+        resume_purges(&a).unwrap();
+        for _ in 0..200 {
+            if moved_aside(&a.db(), "erase").unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(moved_aside(&a.db(), "erase").unwrap().is_empty());
+        assert!(moved_aside_in(&to).is_empty(), "deleted: {deleted}");
+        assert_eq!(to.join("erase/notes.txt").is_file(), !deleted);
+        // The versions of its files go with it, however the deletion ended.
+        let shelves = std::fs::read_dir(keep.join("history")).unwrap().count();
+        assert_eq!(shelves, if deleted { 1 } else { 2 });
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_or_cut_off_deletion_leaves_the_bot_and_its_files() {

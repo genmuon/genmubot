@@ -2475,6 +2475,52 @@ fn copies_without_the_bots_folders_never_push_out_the_ones_with_them() {
     assert!(!into.path().join("20000101-000000").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn copies_that_left_out_a_bots_folder_never_push_out_the_ones_with_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = data();
+    let workspaces = data.path().join("bot-workspaces");
+    for bot in ["ann", "bob", "never"] {
+        fs::create_dir_all(workspaces.join(bot)).unwrap();
+        fs::write(workspaces.join(bot).join("notes.md"), bot).unwrap();
+    }
+    let mode = |bot: &str, mode| {
+        fs::set_permissions(workspaces.join(bot), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let into = tempfile::tempdir().unwrap();
+    let mut day = 0;
+    let mut daily = |times: usize| {
+        for _ in 0..times {
+            let made = take(data.path(), &workspaces, into.path(), "", Scope::Daily).unwrap();
+            day += 1;
+            let old = into.path().join(format!("200001{day:02}-000000"));
+            fs::rename(made, &old).unwrap();
+            dated(&old, SystemTime::now() - DAY * (60 - day));
+        }
+        let all = backups(into.path(), false);
+        let with = |bot: &str| {
+            let notes = format!("bot-workspaces/{bot}/notes.md");
+            all.iter().filter(|copy| copy.join(&notes).exists()).count()
+        };
+        (with("ann"), with("bob"))
+    };
+    mode("never", 0o000);
+    if fs::read_dir(workspaces.join("never")).is_ok() {
+        return; // Root reads everything.
+    }
+    daily(KEEP_DAILY);
+    mode("bob", 0o000);
+    let kept = daily(2 * KEEP_DAILY);
+    mode("bob", 0o700);
+    // One no copy ever held changes nothing.
+    assert_eq!(kept, (2 * KEEP_DAILY, KEEP_DAILY));
+    // Readable again: the new copies take the place of the old ones.
+    daily(2 * KEEP_DAILY);
+    assert!(!into.path().join("20000101-000000").exists());
+    mode("never", 0o700);
+}
+
 /// Every file under `root`, but for the databases' own and what an import works in.
 fn files_under(root: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();

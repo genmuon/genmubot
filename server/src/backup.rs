@@ -64,6 +64,8 @@ const MANUAL_FULL_LABEL: &str = "manual-full";
 const SPACE_KEEP: &str = "space-keep";
 /// Where the copied Bot folders were, so a restore can point their Bots at the new place.
 const WORKSPACES_AT: &str = "workspaces-at";
+/// The names of the Bots' folders a daily copy could not read, for `prune`.
+const LEFT_OUT: &str = "left-out";
 /// Sign-ins that belong to this computer, not to the data: the GenmuID session, this
 /// computer's host and device keys, its primary role and its team entry. They stay put.
 pub const MACHINE: [&str; 12] = [
@@ -260,6 +262,12 @@ fn take_locked(
             &partial.join(WORKSPACES),
             matches!(scope, Scope::Daily),
         )?;
+        let left_out: Vec<_> = folder_names(workspaces)
+            .filter(|name| !present(&partial.join(WORKSPACES).join(name)))
+            .collect();
+        if !left_out.is_empty() {
+            fs::write(partial.join(LEFT_OUT), serde_json::to_vec(&left_out)?)?;
+        }
         if (matches!(scope, Scope::Daily) || is_manual_label(label)) && !workspaces.try_exists()? {
             fs::create_dir(partial.join(WORKSPACES))?;
         }
@@ -1108,6 +1116,7 @@ pub fn rewrite(
             }
         }
     }
+    crate::bot_config::move_aside_records(&tx, &moved)?;
     if crate::schema::table_exists(&tx, "events")? {
         let roots = tx
             .prepare(
@@ -1343,10 +1352,23 @@ fn prune(into: &Path) {
         invalidate_size_cache(old);
     };
     // Daily copies made while the disk with the Bots' folders is away hold none of them. They
-    // are counted apart, so they never push out the ones that do.
-    let (full, bare): (Vec<_>, Vec<_>) = backups(into, false)
-        .into_iter()
-        .partition(|copy| holds_folders(copy));
+    // are counted apart, so they never push out the ones that do. So are those that left out a
+    // Bot's folder another one holds.
+    let daily = backups(into, false);
+    let lacks = |copy: &Path| {
+        let left_out: Vec<String> = fs::read(copy.join(LEFT_OUT))
+            .ok()
+            .and_then(|names| serde_json::from_slice(&names).ok())
+            .unwrap_or_default();
+        left_out.iter().any(|name| {
+            let held = |other: &PathBuf| present(&other.join(WORKSPACES).join(name));
+            daily.iter().any(held)
+        })
+    };
+    let (full, bare): (Vec<_>, Vec<_>) = daily
+        .iter()
+        .cloned()
+        .partition(|copy| holds_folders(copy) && !lacks(copy));
     for (found, keep) in [
         (full, KEEP_DAILY),
         (bare, KEEP_DAILY),
@@ -1362,6 +1384,13 @@ fn prune(into: &Path) {
 
 fn holds_folders(copy: &Path) -> bool {
     fs::read_dir(copy.join(WORKSPACES)).is_ok_and(|mut folders| folders.next().is_some())
+}
+
+fn folder_names(workspaces: &Path) -> impl Iterator<Item = String> {
+    let entries = fs::read_dir(workspaces).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| is_real_dir(&entry.path()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
 }
 
 /// How long ago it was made; none for a time ahead of the clock, so a clock set back

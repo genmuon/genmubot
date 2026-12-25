@@ -188,7 +188,7 @@ pub fn redact_bearer_and_oauth_tokens(input: &str) -> String {
         let after = &rest[after_start..];
         let token_len = after
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b))
+            .take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/=|:".contains(b))
             .count();
         let has_digit = after[..token_len].bytes().any(|b| b.is_ascii_digit());
         if token_len >= 20 || (token_len >= 8 && has_digit) {
