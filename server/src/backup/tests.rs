@@ -426,7 +426,8 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
         "local"
     );
     assert!(!here.join("space-keep/history/v").exists());
-    assert_eq!(names(kept.path()).len(), 1);
+    // With all of it back, the copy of it is not needed.
+    assert!(names(kept.path()).is_empty());
     assert_eq!(
         fs::read_to_string(own.join("Own.gz")).unwrap(),
         "mine there"
@@ -1059,6 +1060,51 @@ fn manual_backups_avoid_overwrite_and_try_lock_reports_busy() {
     let _held = lock_backup(into.path());
     let busy = try_create_manual_backup(data.path(), &workspaces, space.path(), into.path(), false);
     assert!(matches!(busy, Err(ManualBackupError::Busy)));
+}
+
+#[test]
+fn only_the_newest_copies_of_replaced_data_stay_and_a_failed_import_costs_none() {
+    let (local, into) = (data(), tempfile::tempdir().unwrap());
+    let old: Vec<_> = (1..=7)
+        .map(|n| {
+            // Two within one second.
+            let name = [
+                "20261201-000000-before-move",
+                "20261201-000000-2-before-move",
+            ]
+            .get(n - 1)
+            .map_or_else(|| format!("20261201-00000{n}-before-move"), |s| (*s).into());
+            let dir = into.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dated(&dir, SystemTime::now() - DAY * (10 - n as u32));
+            dir
+        })
+        .collect();
+    let not_ours = into.path().join("20261201-000000-x-before-move");
+    fs::create_dir(&not_ours).unwrap();
+    let import = |from: &Path| {
+        restore_into(
+            from,
+            local.path(),
+            &local.path().join(SPACE),
+            &local.path().join(WORKSPACES),
+            Some(into.path()),
+        )
+    };
+
+    // Undone, it leaves no copy of its own and takes none of the earlier ones.
+    let from = data();
+    let kept = import(from.path()).unwrap();
+    assert_eq!(copies(into.path(), is_replaced_suffix).len(), 8);
+    put_back(kept, local.path()).unwrap();
+    assert_eq!(copies(into.path(), is_replaced_suffix), old);
+
+    import(from.path()).unwrap();
+    prune(into.path());
+    let left = copies(into.path(), is_replaced_suffix);
+    assert_eq!(left.len(), KEEP_REPLACED);
+    assert_eq!(left[..KEEP_REPLACED - 1], old[3..]);
+    assert!(not_ours.exists());
 }
 
 #[test]

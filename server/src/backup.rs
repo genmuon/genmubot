@@ -21,6 +21,8 @@ pub const KEEP: usize = 7;
 const KEEP_DAILY: usize = if cfg!(target_os = "macos") { KEEP } else { 3 };
 /// Keep manual backups bounded so repeated manual snapshots cannot exhaust disk space.
 pub const MAX_MANUAL_BACKUPS: usize = 20;
+/// Copies of the data that imports replaced. Nothing lists them, so nobody would delete them.
+const KEEP_REPLACED: usize = 5;
 const MIN_FREE_HEADROOM: u64 = 16 * 1024 * 1024;
 const MAX_DIR_DEPTH: usize = 64;
 const DIR_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -326,7 +328,10 @@ fn take_locked(
     let target = into.join(&name);
     fs::rename(&partial, &target)?;
     invalidate_size_cache(&target);
-    prune(into);
+    // An import prunes once it worked: one that fails must not push out an older copy.
+    if !matches!(scope, Scope::BeforeMove) {
+        prune(into);
+    }
     Ok(target)
 }
 
@@ -739,6 +744,8 @@ pub(crate) fn sweep_imports(data: PathBuf, into: PathBuf) -> std::thread::JoinHa
 struct Kept {
     /// Whether `restore` made the vault's key here.
     new_vault_key: bool,
+    /// The copy of what was replaced, of no use once that is back.
+    copy: Option<PathBuf>,
     import: Import,
 }
 
@@ -753,7 +760,11 @@ fn put_back(kept: Kept, data: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     kept.import.settle(data)?;
-    Ok(kept.import.clean(data)?)
+    kept.import.clean(data)?;
+    if let Some(Err(e)) = kept.copy.map(|copy| remove_tree(&copy)) {
+        eprintln!("backup: a copy of what is back in place was left: {e}");
+    }
+    Ok(())
 }
 
 /// Puts the data in the copy at `from` in place of this computer's, which a copy labelled
@@ -780,20 +791,22 @@ fn restore(
     if !import.swaps.is_empty() {
         return Err("an earlier import is not undone yet".into());
     }
+    let mut copy = None;
     if let Some((lock, backups)) = backups {
         if has_local_vault || data.join(FILES[0]).try_exists()? || data.join(USAGE).try_exists()? {
-            take_locked(
+            copy = Some(take_locked(
                 lock,
                 data,
                 workspaces,
                 backups,
                 "before-move",
                 Scope::BeforeMove,
-            )?;
+            )?);
         }
     }
     let mut kept = Kept {
         new_vault_key,
+        copy,
         import,
     };
     let installed = stage(
@@ -1183,6 +1196,25 @@ fn is_real_dir(path: &Path) -> bool {
 /// Only names `take` makes count, so other folders someone put here are left alone. Copies
 /// dated ahead of the clock were made under a wrong clock, so they count as the oldest.
 fn backups(into: &Path, upgrades: bool) -> Vec<PathBuf> {
+    copies(into, |suffix| {
+        if upgrades {
+            is_upgrade_suffix(suffix)
+        } else {
+            suffix.is_empty()
+        }
+    })
+}
+
+/// Whether an import kept this copy, named `-before-move`, or `-2-before-move` within a second.
+fn is_replaced_suffix(suffix: &str) -> bool {
+    suffix.strip_suffix("-before-move").is_some_and(|n| {
+        n.is_empty()
+            || n.strip_prefix('-')
+                .is_some_and(|n| n.parse::<u32>().is_ok_and(|seq| n == seq.to_string()))
+    })
+}
+
+fn copies(into: &Path, of_kind: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(into)
         .into_iter()
         .flatten()
@@ -1190,13 +1222,7 @@ fn backups(into: &Path, upgrades: bool) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
-            is_real_dir(p)
-                && stamped(&name)
-                && if upgrades {
-                    is_upgrade_suffix(&name[15..])
-                } else {
-                    name.len() == 15
-                }
+            is_real_dir(p) && stamped(&name) && of_kind(&name[15..])
         })
         .collect();
     found.sort_by_key(|p| std::cmp::Reverse(age(p).unwrap_or(Duration::MAX)));
@@ -1292,6 +1318,7 @@ fn prune(into: &Path) {
         (bare, KEEP_DAILY),
         (backups(into, true), KEEP),
         (manual_backups(into), MAX_MANUAL_BACKUPS),
+        (copies(into, is_replaced_suffix), KEEP_REPLACED),
     ] {
         for old in &found[..found.len().saturating_sub(keep)] {
             remove(old);
@@ -2881,6 +2908,7 @@ fn import_staged_into_live_app(
     if let Err(e) = kept.import.clean(&data) {
         eprintln!("backup import: could not clean up: {e}");
     }
+    prune(into);
 
     Ok(())
 }
