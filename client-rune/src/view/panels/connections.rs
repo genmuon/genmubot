@@ -2454,13 +2454,13 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             vec![browser_link(k, "connection-help", &label, url)],
         ));
     }
-    let redirects = if s.connections.team {
-        s.panel_cache
-            .get(TEAM)
-            .and_then(|value| value["redirect_uris"].as_array())
-    } else {
-        s.boot["redirect_uris"].as_array()
-    };
+    // A sign-in for the team comes back to this computer too, unless the team's answer says where.
+    let redirects = s
+        .panel_cache
+        .get(TEAM)
+        .filter(|_| s.connections.team)
+        .and_then(|value| value["redirect_uris"].as_array())
+        .or_else(|| s.boot["redirect_uris"].as_array());
     if (item["needs_setup"] == true || editing_oauth)
         && let Some(redirects) = redirects
     {

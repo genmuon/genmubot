@@ -1780,6 +1780,17 @@ fn team_redirect_uris_and_https_stdio_validation_match_server_limits() {
         .collect();
     assert!(texts.contains(&"https://team.example/callback"));
     assert!(!texts.contains(&"https://personal.example/callback"));
+    // A team's answer without one leaves this computer's own address on show.
+    rt.update(|s, _| {
+        s.panel_cache.get_mut(TEAM).unwrap()["redirect_uris"] = Value::Null;
+    });
+    rt.frame(0.0);
+    let personal = Some("https://personal.example/callback");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == personal)
+    );
 
     // Validation limits: fragment, >2000B URL, >40-char HTTPS name, >128B env key, unclosed quotes.
     assert!(https("https://mcp.example.com/sse#frag").is_none());
