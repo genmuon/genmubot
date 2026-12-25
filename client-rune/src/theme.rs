@@ -1120,6 +1120,7 @@ pub struct Button {
     disabled: bool,
     loading: bool,
     danger_ink: bool,
+    compact: bool,
     look: Option<Box<dyn FnOnce(TextStyle, Color) -> El>>,
     press: Option<Press>,
 }
@@ -1133,6 +1134,7 @@ impl Button {
             disabled: false,
             loading: false,
             danger_ink: false,
+            compact: false,
             look: None,
             press: None,
         }
@@ -1152,6 +1154,12 @@ impl Button {
     }
     pub fn variant(mut self, v: rune_kit::ButtonVariant) -> Self {
         self.variant = v;
+        self
+    }
+    /// The second size: 24 high, 12/500, for a key that shares a line with words or capsules
+    /// inside a bubble, a banner or a toast. It is never the solid primary.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
     pub fn control_size(mut self, size: rune_kit::ControlSize) -> Self {
@@ -1180,6 +1188,7 @@ impl Button {
     /// wrap inside the key only after the row has moved it onto a line of its own.
     pub fn build_wrapped(self, k: &Kit) -> El {
         let label = self.label.clone();
+        let py = if self.compact { 2.0 } else { 4.0 };
         self.label_with(move |style, color| {
             rune::text(label)
                 .font(style)
@@ -1190,7 +1199,7 @@ impl Button {
         })
         .build(k)
         .shrink()
-        .py(4.0)
+        .py(py)
     }
 
     pub fn build(self, k: &Kit) -> El {
@@ -1244,13 +1253,15 @@ impl Button {
             ),
         };
         let (h, px, size) = match self.size {
+            // A capsule's height, so the key and the capsules beside it read as one line.
+            _ if self.compact => (24.0, 10.0, 12.0),
             // Liquid Glass UI's rows: 32 compact, 40 standard; nothing in between.
             Z::Mini | Z::Small => (32.0, 12.0, 12.0),
             Z::Regular => (32.0, 12.0, 13.0),
             Z::Large | Z::ExtraLarge => (40.0, 14.0, 13.0),
             _ => (32.0, 12.0, 13.0),
         };
-        let style = font(k, size, 600.0);
+        let style = font(k, size, if self.compact { 500.0 } else { 600.0 });
         let highlight = match self.variant {
             V::Submit | V::Contrast => Some(action_highlight(k)),
             V::Danger | V::Warning => Some(Color::WHITE.alpha(0.1)),
@@ -1270,7 +1281,7 @@ impl Button {
             .disabled(self.disabled || self.loading)
             .min_h(h)
             .px(px)
-            .gap(6.0)
+            .gap(if self.compact { 4.0 } else { 6.0 })
             .center()
             .fill(fill)
             .focus_halo(k, corner);
@@ -1937,6 +1948,12 @@ pub(crate) const ISLAND: f32 = 44.0;
 /// Keeps the system's Increase contrast and Reduce transparency for the window being drawn.
 /// Every root calls it before it builds a kit: a widget can be open without the main window.
 pub(crate) fn observe<S>(s: &crate::model::State, cx: &rune::Cx<S>) {
+    // macOS puts a material behind one element; Windows 11 puts one behind the whole window,
+    // and only where it is running does the page have something to open onto.
+    s.desktop_glass.set(
+        SEE_THROUGH.load(std::sync::atomic::Ordering::Relaxed)
+            && (cfg!(target_os = "macos") || cx.window_backdrop().is_active()),
+    );
     s.increased_contrast.set(cx.system_increased_contrast());
     // Android reports whether it can blur windows, which many phones cannot and battery saver
     // turns off. Nobody asked for opaque surfaces there, so the chosen look stays.
@@ -1971,6 +1988,69 @@ pub(crate) fn page_probe(s: &crate::model::State) -> El {
     } else {
         el().absolute(0.0, 0.0).a11y_hidden()
     }
+}
+
+/// Whether the main window was opened transparent (`app::run`).
+static SEE_THROUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where the main window can be opened transparent with the system's material behind it.
+pub(crate) fn see_through_supported() -> bool {
+    // Known limit: Windows is opt-in. A transparent main window changes how every frame is
+    // presented there, and it has not been seen on Windows 11 hardware with this app's frame.
+    cfg!(target_os = "macos")
+        || (cfg!(windows) && std::env::var_os("GENMUBOT_DESKTOP_GLASS").is_some())
+}
+
+pub(crate) fn set_see_through(on: bool) {
+    SEE_THROUGH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Surface `id` is glass onto the desktop behind the window, not onto the page: the Bot list,
+/// the owner bar (beside the list, 199, and on its own, 2) and the composer. Words that scroll
+/// under the composer stop at its edge.
+pub(crate) fn desktop_glass(s: &crate::model::State, id: u32) -> bool {
+    matches!(id, 1 | 2 | 4 | 199) && uses_glass(s) && s.desktop_glass.get()
+}
+
+/// The first child of a desktop-glass surface: it cuts the page out from under the surface, as
+/// the system's material lies behind everything the window draws, then lays the sheet's veil
+/// and edge back over the opening.
+/// `round` is the surface's corner where it is not `corner(s, id)`.
+pub(crate) fn desktop_face(
+    s: &crate::model::State,
+    k: &Kit,
+    id: u32,
+    round: Option<f32>,
+) -> Option<El> {
+    if !desktop_glass(s, id) {
+        return None;
+    }
+    let round = round.unwrap_or_else(|| corner(s, id));
+    let cover = || {
+        rune::el()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(round)
+    };
+    let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
+    let mut veil = cover().fill(sheet(s, k).alpha(crate::liquid::milk(tint, false)));
+    for shadow in sheet_shadows(s, k)
+        .into_iter()
+        .filter(|shadow| shadow.inset)
+    {
+        veil = veil.box_shadow(shadow);
+    }
+    Some(
+        cover()
+            .a11y_hidden()
+            .child(
+                cover()
+                    .fill(Color::BLACK)
+                    .blend_mode(rune::BlendMode::DstOut),
+            )
+            .child(veil),
+    )
 }
 
 /// Only macOS can sample other windows behind a detached surface.
@@ -2228,6 +2308,21 @@ fn glass_face(
     weight: crate::liquid::Weight,
     bezel: f32,
 ) -> El {
+    if desktop_glass(s, id) {
+        // `desktop_face` draws the veil and the edge over the opening; the cast shadows stay here.
+        let mut glass = if cfg!(target_os = "macos") {
+            e.system_material(rune::SystemMaterial::Popover)
+        } else {
+            e
+        };
+        for shadow in sheet_shadows(s, k)
+            .into_iter()
+            .filter(|shadow| !shadow.inset)
+        {
+            glass = glass.box_shadow(shadow);
+        }
+        return glass;
+    }
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
     let mut glass = crate::liquid::slot(e, id, weight, tint).effect_data([-1.0, bezel, 0.0, tint]);
     // The rail's rim and shadow follow the joined outline in the lens itself.
@@ -2270,6 +2365,14 @@ fn glass_face(
         }
         return glass;
     }
+    for shadow in sheet_shadows(s, k) {
+        glass = glass.box_shadow(shadow);
+    }
+    glass
+}
+
+/// A glass sheet's shadows, back to front: its glow, the two it casts, its depth and its edge.
+fn sheet_shadows(s: &crate::model::State, k: &Kit) -> [rune::Shadow; 6] {
     let [falls, leaves] = glass_edge(s, k);
     // Glass.css lists shadows topmost first. Rune paints them back to front.
     let depth = if k.dark {
@@ -2277,7 +2380,7 @@ fn glass_face(
     } else {
         cast(k).alpha(0.16)
     };
-    for (x, y, blur, spread, color, inset) in [
+    [
         (
             0.0,
             0.0,
@@ -2293,17 +2396,15 @@ fn glass_face(
         // where it leaves.
         (-0.75, -0.75, 0.75, 0.0, leaves, true),
         (0.75, 0.75, 0.75, 0.0, falls, true),
-    ] {
-        glass = glass.box_shadow(rune::Shadow {
-            x,
-            y,
-            blur,
-            spread,
-            color,
-            inset,
-        });
-    }
-    glass
+    ]
+    .map(|(x, y, blur, spread, color, inset)| rune::Shadow {
+        x,
+        y,
+        blur,
+        spread,
+        color,
+        inset,
+    })
 }
 
 /// The colours of the page's corner light.
@@ -2426,6 +2527,36 @@ mod tests {
                     })
                 })
             })
+    }
+
+    /// The page is cut out only where a material lies behind it: under the list, the owner bar
+    /// and the composer, in a window opened see-through, while the look is glass. A picture or a test has no desktop.
+    #[test]
+    fn the_list_the_owner_bar_and_the_composer_open_onto_the_desktop() {
+        let k = with_system(&State::default(), false);
+        let mut s = Box::<State>::default();
+        assert!(!desktop_glass(&s, 1) && desktop_face(&s, &k, 1, None).is_none());
+        s.desktop_glass.set(true);
+        for id in [1, 2, 4, 199] {
+            assert!(
+                desktop_glass(&s, id) && desktop_face(&s, &k, id, None).is_some(),
+                "surface {id}"
+            );
+        }
+        // A menu, a hover card and the panel beside the chat keep the page behind them.
+        for id in [9, 10, 18] {
+            assert!(!desktop_glass(&s, id), "surface {id}");
+        }
+        s.reduced_transparency.set(true);
+        assert!(
+            !desktop_glass(&s, 1),
+            "the system asked for opaque surfaces"
+        );
+        s.reduced_transparency.set(false);
+        for texture in ["solid", "clay"] {
+            s.glass_mode = texture.into();
+            assert!(!desktop_glass(&s, 1), "{texture}");
+        }
     }
 
     /// A menu's rows, 4 in, have the menu's corner less 4 in every look, clay

@@ -2355,6 +2355,7 @@ fn about_lists_every_version_and_nothing_offers_an_update_check() {
     let mut rt = open_rt((1120.0, 780.0), |s| s.panel = Some("about".into()));
     rt.hidden(&["about-update", "about-history"]);
     assert!(rt.has("about-history-list"));
+    assert!(!rt.shows("SIL OFL 1.1") && !rt.shows("Solar Icons, CC BY 4.0"));
     rt.update(|s, _| s.panel = None);
     rt.tap_key("settings-entry");
     assert!(rt.no("owner-menu-update"));

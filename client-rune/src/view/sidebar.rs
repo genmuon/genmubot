@@ -995,7 +995,16 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         None,
         "sidebar-minimize",
     );
-    let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
+    let mut bot_panel = col()
+        .key("bot-panel")
+        .grow(1.0)
+        .min_h(0.0)
+        .children(
+            (!narrow)
+                .then(|| crate::theme::desktop_face(s, k, 1, None))
+                .flatten(),
+        )
+        .child(head);
     if narrow
         && s.selected.is_none()
         && let Some(error) = &s.error
@@ -2846,6 +2855,7 @@ pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
         .py(6.0)
         .gap(2.0)
         .center_y()
+        .children(crate::theme::desktop_face(s, k, 2, None))
         .children(owner_keys(s, k));
     crate::theme::surface(owner, s, k, 2)
 }

@@ -145,8 +145,23 @@ the sheet is all that shows. Changing the milk alone only made the glass lighter
 dimming behind a dialog is fixed, and the appearance page does not blur what is behind it, so a
 change there is seen on the window itself.
 
+On macOS the Bot list, the owner bar and the composer are glass onto the desktop behind the
+window, not onto the page (`theme::desktop_glass`): the main window opens transparent, each of
+them cuts the page out from under itself and the system's material shows there, under the
+sheet's veil and edge. The system sets how much that material blurs, so the opacity setting
+moves only the veil here. Words that scroll under the composer stop at its edge. Everything
+else stays glass onto the page, and the reading area stays solid. Windows 11 has the same path
+through a whole-window backdrop, opt-in with `GENMUBOT_DESKTOP_GLASS=1` until it has been seen
+on hardware. Pictures and tests have no desktop and draw these surfaces as before.
+
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
+
+The one key component has two sizes. The standard key (32, or 40) stands in panels, forms and
+dialogs. The compact key (`Button::compact`, `view::compact_off`: 24 high, 10 of padding,
+12/500, a 13 icon) shares a line with words or capsules: the keys inside a reply bubble
+(Continue, Retry, Ask the cat, the run's steps) and the recovery key of a banner or a toast. It
+is as tall as a reply's capsules, and it is never the solid primary.
 
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so
@@ -215,7 +230,10 @@ carries `theme::accent_wash`, so what was asked is found again when reading back
 arrives the view follows it until the turn's question reaches the top, then stops, so the start
 stays in view (`stick_bottom_stop_at`, once a turn); "Back to latest" follows again.
 What a reply left behind (memory updated, a skill learnt, files changed) is a row of small
-capsules on one line, which wraps only where it runs out of room.
+capsules on one line, which wraps only where it runs out of room. A reply someone stopped ends
+on that line too: the word "Stopped", Continue beside it as a compact key, then what the reply
+changed. A stopped reply with nothing written is that one line, no taller than the
+question above it.
 
 In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A
 short word on the way to it ("Let me look at that first"), and whatever a running turn said last,

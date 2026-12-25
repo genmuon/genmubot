@@ -1375,6 +1375,30 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 reply,
             ]
         }
+        // A reply someone stopped: with nothing written, after changing a file, and mid-answer.
+        Some("13") => {
+            let word = crate::theme::tr("已停止");
+            let ask = |e: i64, task: &str, m: u32| {
+                let mut ask = said(e, "user", dinner_ask, 19, m);
+                ask["task_id"] = json!(task);
+                ask
+            };
+            let ended = |e: i64, task: &str, words: &str, m: u32| {
+                json!({"id":e.to_string(),"entry":e,"role":"assistant",
+                "task_id":task,"text":words,"end_note":word,"stopped":true,"retryable":true,"created_at":at(19, m)})
+            };
+            vec![
+                ask(1, "s1", 0),
+                json!({"id":"ending:s1","task_id":"s1","role":"assistant","text":word,"notice":true,
+                    "retryable":true,"stopped":true,"created_at":at(19, 1)}),
+                ask(2, "s2", 2),
+                ended(3, "s2", "", 3),
+                json!({"id":"c2","role":"changes","task_id":"s2","files":[
+                    {"path":"notes/friday-dinner.md","added":1,"removed":0,"diff":"@@ -1 +1,2 @@\n old\n+new\n"}]}),
+                ask(4, "s3", 4),
+                ended(5, "s3", dinner_spots, 5),
+            ]
+        }
         Some("9" | "10" | "11") => {
             const PULL: &str = "https://github.com/org/project/pull/10";
             const LINK: &str =
@@ -5205,7 +5229,7 @@ mod localization_tests {
             ("setup-servers-offline", Box::new(setup_servers_offline)),
         ];
         for page in [
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
         ] {
             scenes.push((
                 Box::leak(format!("chat-gallery-{page}").into_boxed_str()),
