@@ -10,7 +10,11 @@ use std::{
     time::Duration,
 };
 
-type PendingSave = (Option<String>, mpsc::Receiver<Result<bool, String>>);
+struct PendingSave {
+    notice: Option<String>,
+    backup: bool,
+    receive: mpsc::Receiver<Result<bool, String>>,
+}
 
 #[derive(Default)]
 struct Downloads {
@@ -707,17 +711,19 @@ pub fn request_backup_archive(
         state.backup_error = Some(crate::theme::tr("无效的备份名称"));
         return;
     }
+    state.backup_error = None;
     let route = format!(
         "{}/{}/archive",
         crate::view::panels::storage::BACKUPS,
         crate::composition::encode(id),
     );
     let name = format!("genmubot-backup-{id}.tar.gz.age");
-    request_stream(
+    request_stream_kind(
         state,
         &name,
         false,
         "save",
+        true,
         tx,
         move |api, file, cancelled| {
             api.download_backup(&route, passphrase, include_secrets, file, || {
@@ -781,6 +787,7 @@ fn spawn_save_job(
     open: bool,
     phone: &'static str,
     notice: Option<String>,
+    backup: bool,
     cancelled: Arc<Mutex<bool>>,
     tx: &mut Tx,
     current: impl Fn() -> bool + Send + 'static,
@@ -834,7 +841,13 @@ fn spawn_save_job(
             let _ = send.send(result);
         }) {
         Ok(_) => {
-            DOWNLOADS.with(|slot| slot.borrow_mut().pending = Some((notice, receive)));
+            DOWNLOADS.with(|slot| {
+                slot.borrow_mut().pending = Some(PendingSave {
+                    notice,
+                    backup,
+                    receive,
+                })
+            });
             tx.wake_after(Duration::from_millis(50));
             true
         }
@@ -867,6 +880,7 @@ pub fn save_bytes(
         false,
         "save",
         Some(notice),
+        false,
         cancelled,
         tx,
         || true,
@@ -898,8 +912,28 @@ fn request_stream(
     tx: &mut Tx,
     fetch: impl FnOnce(&Api, &mut std::fs::File, &Mutex<bool>) -> Result<(), String> + Send + 'static,
 ) {
+    request_stream_kind(state, name, open, phone, false, tx, fetch);
+}
+
+fn route_save_error(state: &mut State, backup: bool, error: String) {
+    if backup {
+        state.backup_error = Some(error);
+    } else {
+        state.error = Some(error);
+    }
+}
+
+fn request_stream_kind(
+    state: &mut State,
+    name: &str,
+    open: bool,
+    phone: &'static str,
+    backup: bool,
+    tx: &mut Tx,
+    fetch: impl FnOnce(&Api, &mut std::fs::File, &Mutex<bool>) -> Result<(), String> + Send + 'static,
+) {
     if state.fixture {
-        state.error = Some("合成场景不会保存文件。".into());
+        route_save_error(state, backup, "合成场景不会保存文件。".into());
         return;
     }
     let prepared = DOWNLOADS.with(|slot| {
@@ -917,25 +951,30 @@ fn request_stream(
     let (api, cancelled) = match prepared {
         Ok(value) => value,
         Err(error) => {
-            state.error = Some(error);
+            route_save_error(state, backup, error);
             return;
         }
     };
     let check_api = api.clone();
     let stop = cancelled.clone();
-    if !spawn_save_job(
+    if spawn_save_job(
         state,
         name,
         "rune-download",
         open,
         phone,
         None,
+        backup,
         cancelled,
         tx,
         move || check_api.is_current(),
         move |file| fetch(&api, file, &stop),
     ) {
-        state.error = Some("无法打开保存对话框，请重试。".into());
+        if backup {
+            state.backup_busy = true;
+        }
+    } else {
+        route_save_error(state, backup, "无法打开保存对话框，请重试。".into());
     }
 }
 
@@ -982,10 +1021,16 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 }
             }
         }
-        if let Some((_, receive)) = &slot.pending {
-            match receive.try_recv() {
+        if let Some(pending) = &slot.pending {
+            match pending.receive.try_recv() {
                 Ok(result) => {
-                    let notice = slot.pending.take().and_then(|(notice, _)| notice);
+                    let finished = slot.pending.take();
+                    let (notice, backup) = finished
+                        .map(|item| (item.notice, item.backup))
+                        .unwrap_or((None, false));
+                    if backup {
+                        state.backup_busy = false;
+                    }
                     match result {
                         Ok(true) => {
                             if let Some(notice) = notice {
@@ -995,7 +1040,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                             }
                         }
                         Ok(false) => {}
-                        Err(error) => state.error = Some(error),
+                        Err(error) => route_save_error(state, backup, error),
                     }
                     changed = true;
                 }
@@ -1003,8 +1048,11 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                     waiting = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    slot.pending = None;
-                    state.error = Some("保存文件没有完成，请重试。".into());
+                    let backup = slot.pending.take().is_some_and(|item| item.backup);
+                    if backup {
+                        state.backup_busy = false;
+                    }
+                    route_save_error(state, backup, "保存文件没有完成，请重试。".into());
                     changed = true;
                 }
             }
@@ -1136,7 +1184,11 @@ mod tests {
         let target = directory.path().join("file.txt");
         let (send, receive) = mpsc::sync_channel(1);
         let mut downloads = Downloads {
-            pending: Some((None, receive)),
+            pending: Some(PendingSave {
+                notice: None,
+                backup: false,
+                receive,
+            }),
             ..Downloads::default()
         };
         let old = downloads.cancelled.clone();
@@ -1348,7 +1400,11 @@ mod tests {
         connected(api);
         let (send, receive) = mpsc::sync_channel(1);
         DOWNLOADS.with(|slot| {
-            slot.borrow_mut().pending = Some((Some("saving".into()), receive));
+            slot.borrow_mut().pending = Some(PendingSave {
+                notice: Some("saving".into()),
+                backup: false,
+                receive,
+            });
         });
         seed_picture("bot/thumb-1");
         THUMBS.with(|t| {
@@ -1381,6 +1437,36 @@ mod tests {
         });
         assert!(send.send(Ok(true)).is_ok());
         // Clean up thread-local test state.
+        invalidate();
+    }
+
+    #[test]
+    fn backup_export_completion_clears_backup_busy_and_routes_errors_to_backup_error() {
+        let state = State {
+            backup_busy: true,
+            ..State::default()
+        };
+        let (send, receive) = mpsc::sync_channel(1);
+        DOWNLOADS.with(|slot| {
+            slot.borrow_mut().pending = Some(PendingSave {
+                notice: None,
+                backup: true,
+                receive,
+            });
+        });
+        send.send(Err("export failed".into())).unwrap();
+        let mut rt = rune::Runtime::new(
+            state,
+            |_, _| rune::el(),
+            (100.0, 100.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.update(|s, tx| {
+            assert!(poll(s, tx));
+        });
+        assert!(!rt.state.backup_busy);
+        assert_eq!(rt.state.backup_error.as_deref(), Some("export failed"));
+        assert!(rt.state.error.is_none());
         invalidate();
     }
 }

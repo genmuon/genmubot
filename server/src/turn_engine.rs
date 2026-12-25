@@ -91,7 +91,7 @@ pub fn launch(a: App, id: String) -> bool {
     let bot = {
         // Register cancellation under the same lock used by stop: a stop
         // arriving between queue commit and worker registration must win.
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         if a.shutting_down.load(Ordering::SeqCst)
             || a.hooks.execution().export_only_reason(&a).is_some()
         {
@@ -249,7 +249,7 @@ pub async fn turn_tools(
 #[cfg(unix)]
 pub fn resume_runs(a: &App) {
     let rows: Vec<(String, String, i64, i64, Option<String>)> = {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         let rows = c
             .prepare(
                 "SELECT r.task_id,r.run,r.kept_out,r.kept_err,r.caps FROM runs r
@@ -266,7 +266,7 @@ pub fn resume_runs(a: &App) {
     for (id, run, out, err, caps) in rows {
         let (stop_tx, stop_rx) = watch::channel(false);
         let bot: String = {
-            let c = a.db.lock().unwrap();
+            let c = a.db();
             let Ok(bot) = c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [&id], |r| r.get(0))
             else {
                 continue;
@@ -312,7 +312,7 @@ async fn resume_run(
     stop_rx: watch::Receiver<bool>,
 ) {
     let context = {
-        let c = a.db.lock().unwrap();
+        let c = a.db();
         (|| -> rusqlite::Result<_> {
             let (provider, project, _) = task_context::get(&c, id)?;
             let (access, connectors, computer_use) = c.query_row(
@@ -427,8 +427,7 @@ pub(crate) async fn sandbox_lease(
         .create(dir.join(hooks::TEAM_RUN_IN))
         .map_err(|_| "Cannot make the run's folder")?;
     if let Some(id) = record {
-        a.db.lock()
-            .unwrap()
+        a.db()
             .execute(
                 "INSERT INTO runs(task_id,run,node,caps) VALUES(?1,?2,?3,?4)",
                 params![id, run, node::SERVER, a.hooks.policy().started_policy(a)],
@@ -453,10 +452,7 @@ pub(crate) async fn end_sandbox(a: &App, id: Option<&str>, run: &str) {
         }
     }
     if let Some(id) = id {
-        let _ =
-            a.db.lock()
-                .unwrap()
-                .execute("DELETE FROM runs WHERE task_id=?1", [id]);
+        let _ = a.db().execute("DELETE FROM runs WHERE task_id=?1", [id]);
     }
 }
 /// Where a turn's output goes to be saved.
@@ -543,7 +539,7 @@ pub async fn persist_output(
         }
         let batch_was_stream = batch.iter().any(is_coalescible_stream_delta);
         let (bot, room, thread, remote, preview_changed, preview_non_delta) = {
-            let c = a.db.lock().unwrap();
+            let c = a.db();
             let tx = c.unchecked_transaction()?;
             let mut preview_event = None;
             let mut preview_non_delta = false;
@@ -551,12 +547,10 @@ pub async fn persist_output(
             let mut last_batch_entry: Option<i64> = None;
             let mut lines = None;
             let mut remote: Option<(String, i64)> = None;
-            let mut reset = false;
             for (kind, data) in batch.drain(..) {
                 // A backup engine takes over in the same sandbox: its lines count from the start.
                 if kind == runner::LINES_RESET {
-                    lines = None;
-                    reset = true;
+                    lines = Some((Some(0), Some(0)));
                     continue;
                 }
                 if kind == runner::REMOTE_BATCH {
@@ -614,9 +608,6 @@ pub async fn persist_output(
             if let (Some(first), Some(last)) = (first_skipped_entry, last_batch_entry) {
                 search::advance_entry_watermark(&tx, first, last)?;
             }
-            if lines.is_none() && reset {
-                lines = Some((Some(0), Some(0)));
-            }
             if let Some((_, n)) = &remote {
                 tx.execute("UPDATE runs SET batch=?2 WHERE task_id=?1", params![id, n])?;
             }
@@ -662,10 +653,10 @@ pub async fn persist_output(
             None
         };
         if let Some(bot_id) = &bot {
-            sync_hub::bump_chat_for_thread(a, bot_id, &thread);
+            sync_hub::bump_thread(a, bot_id, &thread, true);
         }
         if let Some(room_id) = &room {
-            a.sync.bump_chat(room_id);
+            a.sync.bump_shared(room_id, true);
         }
         if preview_changed {
             let now = std::time::Instant::now();
@@ -689,7 +680,7 @@ pub async fn persist_output(
             if let Some(bot) = &bot {
                 if let Err(e) = attachments::share(a, bot, id, &path).await {
                     {
-                        let c = a.db.lock().unwrap();
+                        let c = a.db();
                         event(&c, id, "warning", json!({ "text": e }))?;
                     }
                     sync_hub::bump_chat_for_thread(a, bot, &thread);
@@ -836,6 +827,11 @@ pub(crate) fn finish_task_with_fallback(
     routines::finish(&tx, id, status, &mut data)?;
     let deliver = matches!(status, "completed" | "failed") && data["routine_alert"] != false;
     event(&tx, id, status, data)?;
+    if status == "completed" {
+        if let Ok((provider, _, _)) = task_context::get(&tx, id) {
+            routines::settle(&tx, id, &provider)?;
+        }
+    }
     if deliver {
         bot_workbench::receipts::delivered(a, &tx, id)?;
     }
@@ -1268,50 +1264,17 @@ pub fn failover_reason(err: &str) -> Option<&'static str> {
     if err == runner::STOPPED || err == runner::KEY_REFUSED {
         return None;
     }
-    let lower = err.to_ascii_lowercase();
-    const PERMANENT_MARKERS: &[&str] = &[
-        "invalid_api_key",
-        "authentication",
-        "unauthorized",
-        "permission",
-        "context_length",
-        "maximum context",
-        "content_filter",
-        "response refused",
-        "safety",
-    ];
-    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
-        || runner::stream::key_refused(err)
-        || runner::stream::rejection(err).is_some()
-        || ["400", "401", "403", "404"]
-            .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
-    {
+    if runner::stream::permanent_failure(err) {
         return None;
     }
+    let lower = err.to_ascii_lowercase();
     if lower.contains("rate_limit_error")
         || lower.contains("too many requests")
         || has_http_status_indicator(&lower, "429")
     {
         return Some("limited");
     }
-    const UPSTREAM_MARKERS: &[&str] = &[
-        "server_error",
-        "overloaded_error",
-        "bad gateway",
-        "service unavailable",
-        "gateway timeout",
-        "stream timed out",
-        "api error: network ",
-    ];
-    if UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
-        || ["500", "502", "503", "504", "529"]
-            .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
-    {
-        return Some("upstream_error");
-    }
-    None
+    runner::stream::upstream_error_hit(err).then_some("upstream_error")
 }
 
 /// Whether `err` represents a transient upstream/rate-limit failure eligible for auto-failover.
@@ -1824,6 +1787,28 @@ pub(crate) struct ClaimedTurn {
     pub(crate) language: &'static str,
 }
 
+const UNREADABLE_TURN: &str = "数据库操作失败";
+
+/// Fails a turn that could not be prepared: one unreadable row must not stop every Bot, again at
+/// each start. Work pauses only when the failure itself cannot be saved.
+fn refuse_turn(
+    a: &App,
+    c: std::sync::MutexGuard<'_, Connection>,
+    id: &str,
+    why: &str,
+    error: &rusqlite::Error,
+) {
+    eprintln!("Could not start turn {id}: {error}");
+    let saved = finish_task_with_fallback(a, &c, id, Err(why.into()), false);
+    drop(c);
+    match saved {
+        // The Bot that handed out this work gets the failure as its report.
+        Ok(Some((_, Some(bot)))) => bot_workbench::drain(a, &bot),
+        Ok(_) => {}
+        Err(error) => pause_for_storage_failure(a, &error),
+    }
+}
+
 pub(crate) fn claim_and_plan_turn(
     a: &App,
     id: &str,
@@ -1850,20 +1835,16 @@ pub(crate) fn claim_and_plan_turn(
     } else {
         None
     };
-    let c = a.db.lock().unwrap();
+    let c = a.db();
     if a.shutting_down.load(Ordering::SeqCst) || *stop_rx.borrow() || !a.hooks.policy().ready(a) {
         return None;
     }
     // A removed room member can be stopped by brief while its turn is still queued.
     let room = match rooms::brief(a, &c, id) {
         Ok(room) => room,
-        Err(_) => {
+        Err(error) => {
             // Never run the generic prompt if its room context is unavailable.
-            let saved = finish_task(a, &c, id, Err("Could not prepare room context".into()));
-            drop(c);
-            if let Err(error) = saved {
-                pause_for_storage_failure(a, &error);
-            }
+            refuse_turn(a, c, id, "Could not prepare room context", &error);
             return None;
         }
     };
@@ -1882,8 +1863,7 @@ pub(crate) fn claim_and_plan_turn(
     ) {
         Ok(scope) => scope,
         Err(error) => {
-            drop(c);
-            pause_for_storage_failure(a, &error);
+            refuse_turn(a, c, id, UNREADABLE_TURN, &error);
             return None;
         }
     };
@@ -1936,8 +1916,7 @@ pub(crate) fn claim_and_plan_turn(
     let generation = task_context::generation(&c, bot)
         .and_then(|generation| task_context::select_queued_generation(&c, id, generation));
     if let Err(error) = generation {
-        drop(c);
-        pause_for_storage_failure(a, &error);
+        refuse_turn(a, c, id, UNREADABLE_TURN, &error);
         return None;
     }
     let execution = shared.then(|| {
@@ -1981,8 +1960,7 @@ pub(crate) fn claim_and_plan_turn(
                 choice.model = None;
             }
             Err(error) => {
-                drop(c);
-                pause_for_storage_failure(a, &error);
+                refuse_turn(a, c, id, UNREADABLE_TURN, &error);
                 return None;
             }
         }
@@ -2115,8 +2093,7 @@ pub(crate) fn claim_and_plan_turn(
     let (plan, mut prompt) = match saved {
         Ok(started) => started,
         Err(error) => {
-            drop(c);
-            pause_for_storage_failure(a, &error);
+            refuse_turn(a, c, id, UNREADABLE_TURN, &error);
             return None;
         }
     };
@@ -2272,6 +2249,12 @@ struct TurnCheckpoints {
     private_before: Option<checkpoints::Snapshot>,
 }
 
+/// Whether the engine may change files this turn. `compact_writes`: `runner::compact_can_write`.
+fn may_change_files(access: runner::Access, turn: &ClaimedTurn, compact_writes: bool) -> bool {
+    runner::effective_access(access, turn.plan_mode) != runner::Access::ReadOnly
+        && (!turn.compact_mode || compact_writes)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(unix), allow(unused_variables))]
 async fn start_turn_checkpoints(
@@ -2282,12 +2265,11 @@ async fn start_turn_checkpoints(
     meta: &WorkerTaskMeta,
     prepared: &ClaimedTurn,
     launch_access: runner::Access,
+    compact_writes: bool,
     team_workspace: bool,
     sandbox: Option<&str>,
 ) -> TurnCheckpoints {
-    if runner::effective_access(launch_access, prepared.plan_mode) == runner::Access::ReadOnly
-        || prepared.compact_mode
-    {
+    if !may_change_files(launch_access, prepared, compact_writes) {
         return TurnCheckpoints::default();
     }
     // A team member's editable files belong to this private conversation,
@@ -2295,7 +2277,7 @@ async fn start_turn_checkpoints(
     #[cfg(unix)]
     let private_work = (team_workspace
         && sandbox.is_some()
-        && prepared.access != runner::Access::ReadOnly
+        && (prepared.access != runner::Access::ReadOnly || compact_writes)
         && !meta.background)
         .then(|| {
             let db = a.read_db();
@@ -2939,6 +2921,10 @@ async fn execute_prepared_turn(
         Ok(lease) => lease,
         Err(e) => {
             drop(tx);
+            #[cfg(unix)]
+            if let Some(run) = sandbox {
+                end_sandbox(a, Some(id), run).await;
+            }
             return (
                 Err(format!("Could not create the bot's tool connection: {e}")),
                 slot,
@@ -2962,6 +2948,11 @@ async fn execute_prepared_turn(
             Ok(Ok(keys)) => keys,
             Ok(Err(error)) | Err(error) => {
                 drop(tx);
+                drop(lease);
+                #[cfg(unix)]
+                if let Some(run) = sandbox {
+                    end_sandbox(a, Some(id), run).await;
+                }
                 return (Err(error.1), slot, false);
             }
         }
@@ -3026,6 +3017,7 @@ async fn execute_prepared_turn(
         meta,
         &prepared,
         launch.access,
+        runner::compact_can_write(&launch, &prepared.backup),
         team_workspace,
         sandbox,
     )
@@ -3093,7 +3085,7 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     if meta.provider == "gemini" {
         tokio::select! {
             result = providers::prepare_gemini(a, bot, id) => if let Err(error) = result {
-                pause_for_storage_failure(a, &error);
+                refuse_turn(a, a.db(), id, UNREADABLE_TURN, &error);
                 return;
             },
             _ = stop_rx.changed() => return,
@@ -3155,7 +3147,7 @@ pub async fn settle_turn(
     }
     let thread = bot_workbench::thread_of(&a.read_db(), id).unwrap_or_default();
     let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
-    let mut c = a.db.lock().unwrap();
+    let mut c = a.db();
     let _ = memory::settle(&c, bot, &thread);
     let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
         Ok(Some((_, recipient))) => recipient,
@@ -3170,7 +3162,6 @@ pub async fn settle_turn(
     if a.hooks.telemetry().enabled(a) {
         record_turn_telemetry(a, &c, id, provider);
     }
-    routines::settle(&c, id, provider);
     if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
         eprintln!("could not trim the finished run: {e}");
     }
@@ -3189,11 +3180,28 @@ pub async fn settle_turn(
     ));
 }
 
-fn classify_blocked_error(message: &str) -> &'static str {
+/// `failover_reason` of a saved error, which may carry a routine's name in front.
+pub(crate) fn failure_reason(message: &str) -> Option<&'static str> {
+    if message.contains(runner::LIMITED) {
+        Some("limited")
+    } else if message.contains(runner::UPSTREAM_ERROR) {
+        Some("upstream_error")
+    } else {
+        failover_reason(message)
+    }
+}
+
+pub(crate) fn classify_blocked_error(message: &str) -> &'static str {
+    match failure_reason(message) {
+        Some("limited") => return "api_quota_or_rate",
+        Some(_) => return "network_or_proxy",
+        None => {}
+    }
     let lower = message.to_ascii_lowercase();
-    if lower.contains("authentication")
+    if message.contains(runner::KEY_REFUSED)
+        || lower.contains("authentication")
         || lower.contains("unauthorized")
-        || lower.contains("401")
+        || has_http_status_indicator(&lower, "401")
         || lower.contains("login")
         || message.contains("未登录")
         || message.contains("重新登录")
@@ -3204,7 +3212,7 @@ fn classify_blocked_error(message: &str) -> &'static str {
         || lower.contains("rate limit")
         || lower.contains("quota")
         || lower.contains("billing")
-        || lower.contains("429")
+        || has_http_status_indicator(&lower, "429")
         || lower.contains("insufficient")
         || message.contains("额度")
         || message.contains("余额")
@@ -3505,6 +3513,11 @@ mod tests {
             (runner::Access::Full, false, true),
         ] {
             let claimed = make_claimed(launch_access, plan_mode, compact_mode);
+            // Only a compaction its CLI cannot keep to reading is scanned like a turn that writes.
+            assert_eq!(
+                may_change_files(launch_access, &claimed, true),
+                compact_mode
+            );
             let cp = start_turn_checkpoints(
                 &a,
                 "t-skip",
@@ -3513,6 +3526,7 @@ mod tests {
                 &meta,
                 &claimed,
                 launch_access,
+                false,
                 false,
                 None,
             )
@@ -4015,18 +4029,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn execute_prepared_turn_returns_stopped_immediately_when_stop_is_set() {
-        let (a, dir) = fixture_bot_with_notes();
-        let mut meta = WorkerTaskMeta {
+    fn fixture_prepared(dir: &std::path::Path) -> (WorkerTaskMeta, PreparedTurn) {
+        let meta = WorkerTaskMeta {
             provider: "claude".into(),
-            project: dir.path().to_str().unwrap().into(),
+            project: dir.to_str().unwrap().into(),
             parallel_chat: false,
             personal_parallel: false,
             background: false,
             backup_order: Vec::new(),
         };
-        let prepared = Ok(PreparedTurn {
+        let prepared = PreparedTurn {
             claimed: ClaimedTurn {
                 plan: bot_workbench::RunPlan::default(),
                 asked: "hi".into(),
@@ -4035,7 +4047,7 @@ mod tests {
                 bot_access: runner::Access::Full,
                 connectors: None,
                 computer_use: false,
-                managed: Some(dir.path().to_path_buf()),
+                managed: Some(dir.to_path_buf()),
                 choice: bot_config::ModelChoice::default(),
                 blocked: None,
                 company: false,
@@ -4051,15 +4063,94 @@ mod tests {
             },
             disk: None,
             vendor: None,
-        });
+        };
+        (meta, prepared)
+    }
+
+    #[tokio::test]
+    async fn execute_prepared_turn_returns_stopped_immediately_when_stop_is_set() {
+        let (a, dir) = fixture_bot_with_notes();
+        let (mut meta, prepared) = fixture_prepared(dir.path());
         let (_stop_tx, stop_rx) = watch::channel(true);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let (result, slot, allow_compact_fallback) =
-            execute_prepared_turn(&a, "t-stop", "b", &mut meta, prepared, &stop_rx, tx).await;
+            execute_prepared_turn(&a, "t-stop", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
         assert_eq!(result.unwrap_err(), runner::STOPPED);
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_team_turn_without_tools_leaves_no_run_behind() {
+        struct Sandboxes(std::path::PathBuf);
+        impl hooks::LifecycleHooks for Sandboxes {}
+        impl hooks::EnrichmentHooks for Sandboxes {}
+        impl hooks::PolicyHooks for Sandboxes {
+            fn in_team(&self, _a: &App) -> bool {
+                true
+            }
+        }
+        impl hooks::ExecutionHooks for Sandboxes {
+            fn run_dir(&self, _a: &App, _run: &str) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+            fn end_run<'a>(&'a self, _a: &'a App, _run: &'a str) -> hooks::BoxFuture<'a, ()> {
+                Box::pin(async { std::fs::remove_dir_all(&self.0).unwrap() })
+            }
+        }
+        impl hooks::VaultHooks for Sandboxes {}
+        impl hooks::TelemetryHooks for Sandboxes {}
+        impl hooks::ServerHooks for Sandboxes {
+            fn lifecycle(&self) -> &dyn hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn hooks::VaultHooks {
+                self
+            }
+            fn telemetry(&self) -> &dyn hooks::TelemetryHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn hooks::ServerHooks> {
+                Arc::new(Self(self.0.clone()))
+            }
+        }
+
+        let (mut a, dir) = fixture_bot_with_notes();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        // A file where the run's calls are kept: its tools cannot start.
+        std::fs::write(run.join("calls"), "").unwrap();
+        a.hooks = Arc::new(Sandboxes(run.clone()));
+        a.db()
+            .execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('t-team','b','hi','running','t-team')",
+                [],
+            )
+            .unwrap();
+        let (mut meta, prepared) = fixture_prepared(dir.path());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (result, ..) =
+            execute_prepared_turn(&a, "t-team", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
+        let error = result.unwrap_err();
+        assert!(error.ends_with("Cannot keep tool calls"), "{error}");
+        assert!(!run.exists());
+        let left = a
+            .db()
+            .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0));
+        assert_eq!(left.unwrap(), 0);
     }
 
     #[test]

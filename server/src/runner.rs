@@ -436,14 +436,96 @@ fn allowed_project(project: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 0 and 1 would signal the server's own group and every process of this user.
 #[cfg(unix)]
-fn kill_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // Each runner is spawned as its own process group. Never signal the server's group.
-        // SAFETY: kill takes no pointers; `pid` is a runner we spawned as its own group leader.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+fn may_signal(group: i32) -> bool {
+    // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
+    group > 1 && group != unsafe { libc::getpgrp() }
+}
+#[cfg(unix)]
+fn signal_group(group: i32, signal: i32) {
+    if may_signal(group) {
+        // SAFETY: kill takes no pointers, and the group was checked above.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+/// Every process this user may look at, as pid -> (parent, group).
+#[cfg(target_os = "macos")]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    // SAFETY: a null buffer of size 0 only asks for the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+    let mut pids = vec![0i32; count + 64];
+    let size = std::mem::size_of_val(pids.as_slice()) as i32;
+    // SAFETY: the pointer and size describe `pids`, which outlives the call.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) }.max(0) as usize;
+    pids.truncate(count);
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: proc_bsdinfo is a plain C struct for which all-zero bytes are valid.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info) as i32;
+            // SAFETY: the pointer and size describe `info`, the struct PROC_PIDTBSDINFO fills.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size,
+                )
+            };
+            (got == size).then_some((pid, (info.pbi_ppid as i32, info.pbi_pgid as i32)))
+        })
+        .collect()
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    let Ok(proc) = std::fs::read_dir("/proc") else {
+        return Default::default();
+    };
+    proc.flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            // The name in brackets may hold brackets and spaces; state, parent and group follow.
+            let mut after = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+            Some((
+                pid,
+                (after.next()?.parse().ok()?, after.next()?.parse().ok()?),
+            ))
+        })
+        .collect()
+}
+/// Kills the group and every group its descendants moved to: the built-in runners and some CLIs
+/// give each command a group of its own. If the leader is gone, what is left of its group still
+/// leads to theirs.
+// Known limit: a process whose parent already exited belongs to nobody here and lives on, as does
+// everything outside the group when a sandbox hides the process list.
+#[cfg(unix)]
+fn kill_tree(leader: i32) {
+    if !may_signal(leader) {
+        return;
+    }
+    let mut groups = vec![leader];
+    let mut stopped = 0;
+    // Stopped first, they cannot start another command between the look and the kill.
+    while stopped < groups.len() {
+        for group in &groups[stopped..] {
+            signal_group(*group, libc::SIGSTOP);
         }
+        stopped = groups.len();
+        let table = process_table();
+        while let Some((_, group)) = table.values().find(|(parent, group)| {
+            !groups.contains(group)
+                && may_signal(*group)
+                && table.get(parent).is_some_and(|(_, of)| groups.contains(of))
+        }) {
+            groups.push(*group);
+        }
+    }
+    for group in groups {
+        signal_group(group, libc::SIGKILL);
     }
 }
 // If the worker unwinds or its future is cancelled, do not leave ordinary
@@ -452,8 +534,18 @@ fn kill_group(pid: Option<u32>) {
 pub struct ProcessGroupGuard(pub Option<u32>);
 #[cfg(unix)]
 impl ProcessGroupGuard {
+    fn leader(&mut self) -> i32 {
+        self.0
+            .take()
+            .and_then(|pid| pid.try_into().ok())
+            .unwrap_or(0)
+    }
     pub fn terminate(&mut self) {
-        kill_group(self.0.take());
+        signal_group(self.leader(), libc::SIGKILL);
+    }
+    /// Also what its descendants run in groups of their own.
+    pub(crate) fn terminate_tree(&mut self) {
+        kill_tree(self.leader());
     }
     pub fn disarm(&mut self) {
         self.0 = None;
@@ -463,6 +555,15 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+/// Takes the whole tree down however its owner ends.
+#[cfg(unix)]
+pub(crate) struct ProcessTreeGuard(pub ProcessGroupGuard);
+#[cfg(unix)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.0.terminate_tree();
     }
 }
 
@@ -636,37 +737,23 @@ fn claude_local_vendor_dir(vendor: &Vendor, vendor_key: &VendorKey) -> PathBuf {
 }
 
 fn bot_session_scope(bot_id: Option<&str>, project: &Path) -> String {
-    match bot_id {
-        Some(id) if valid_session_id(id) => id.to_owned(),
-        Some(id) => {
-            use sha2::{Digest, Sha256};
-            use std::fmt::Write;
-            let digest = Sha256::digest(id.as_bytes());
-            let mut hex = String::with_capacity(32);
-            for b in &digest[..16] {
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            format!("bot-{hex}")
-        }
-        None => {
-            use sha2::{Digest, Sha256};
-            use std::fmt::Write;
-            let digest = Sha256::digest(project.to_string_lossy().as_bytes());
-            let mut hex = String::with_capacity(32);
-            for b in &digest[..16] {
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            format!("proj-{hex}")
-        }
-    }
+    use sha2::{Digest, Sha256};
+    let folder = project.to_string_lossy();
+    let (kind, name) = match bot_id {
+        Some(id) if valid_session_id(id) => return id.to_owned(),
+        Some(id) => ("bot", id),
+        None => ("proj", &*folder),
+    };
+    let digest = Sha256::digest(name.as_bytes());
+    format!("{kind}-{}", crate::checkpoints::hex(&digest[..16]))
 }
 
-fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+pub(crate) fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
     data.join("gemini-sessions")
         .join(bot_session_scope(bot_id, project))
 }
 
-fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+pub(crate) fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
     data.join("api-sessions")
         .join(bot_session_scope(bot_id, project))
 }
@@ -703,6 +790,7 @@ fn prepare_local_bridge_sessions(
 
 fn prepare_bridge_launch(
     launch: &Launch<'_>,
+    model: &str,
     prompt: &str,
     credential: Option<String>,
     prefix: &str,
@@ -732,6 +820,13 @@ fn prepare_bridge_launch(
         credential,
         lease_endpoint,
         lease_token,
+        // The owner's own server often runs a listed model with a smaller window.
+        context_window: (!launch.vendor.is_some_and(|v| {
+            crate::providers::is_local_vendor(&v.id)
+                || crate::api_bridge::is_loopback_base_url(&v.base_url)
+        }))
+        .then(|| launch.app.usage.context_window_for(model))
+        .flatten(),
     };
     envelope.encode(prefix, runtime).map_err(|e| {
         scrub_err(
@@ -1756,6 +1851,48 @@ async fn cut_args(
     Ok(true)
 }
 
+/// Whether an in-place compaction turn should keep the Bot's own capped access tier
+/// instead of downgrading to `Access::ReadOnly`, because this provider/environment
+/// has no wall for read-only mode (while explicit `plan_mode` still fails closed). The CLI is
+/// still told to only read (`cli_read_only`).
+fn compact_keeps_bot_access(launch: &Launch<'_>) -> bool {
+    if !launch.compact_mode || launch.plan_mode {
+        return false;
+    }
+    if cfg!(windows) {
+        return launch.provider != "codex";
+    }
+    match launch.provider {
+        "antigravity" => launch.run.is_some() || !cfg!(target_os = "macos"),
+        "cursor" => launch.run.is_none(),
+        _ => false,
+    }
+}
+
+fn launch_read_only_mode(launch: &Launch<'_>) -> bool {
+    launch.plan_mode || (launch.compact_mode && !compact_keeps_bot_access(launch))
+}
+
+/// Whether the CLI's own flags keep the turn to reading, wall or not. Antigravity has none.
+fn cli_read_only(launch: &Launch<'_>) -> bool {
+    launch_read_only_mode(launch) || (launch.compact_mode && launch.provider != "antigravity")
+}
+
+/// Whether a compaction could still write, on the Bot's engine or a backup it may go to: such a
+/// turn gets a checkpoint, like any other that can.
+pub(crate) fn compact_can_write(launch: &Launch<'_>, backup: &[String]) -> bool {
+    launch.compact_mode
+        && launch.access != Access::ReadOnly
+        && std::iter::once(launch.provider)
+            .chain(backup.iter().map(String::as_str))
+            .any(|provider| {
+                !cli_read_only(&Launch {
+                    provider,
+                    ..launch.clone()
+                })
+            })
+}
+
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
@@ -1767,7 +1904,8 @@ async fn run_cold(
     let auth = TurnAuth::for_launch(&launch);
     let team_opencode = launch.team_opencode();
     let plan_mode = launch.plan_mode;
-    let read_only_mode = launch.plan_mode || launch.compact_mode;
+    let read_only_mode = launch_read_only_mode(&launch);
+    let cli_read_only = cli_read_only(&launch);
     let scoped_desktop = launch.scoped_desktop_profile;
     let machine_profile = match scoped_desktop {
         Some(ScopedDesktopProfile::Machine { profile, .. }) => Some(profile),
@@ -1799,6 +1937,8 @@ async fn run_cold(
     {
         return Err("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free".into());
     }
+    // Less than its walls allow on a compaction they cannot hold.
+    let cli_access = effective_access(launch.access, cli_read_only);
     let review_dir = if launch.review {
         if provider != "claude"
             || launch.access != Access::ReadOnly
@@ -1877,7 +2017,7 @@ async fn run_cold(
             Vec::new(),
         )
     } else {
-        adapter_with_plan(provider, &prompt, resume, capped_access, read_only_mode)?
+        adapter_with_plan(provider, &prompt, resume, capped_access, cli_read_only)?
     };
     // Here Seatbelt makes the folder read-only (`local_vault`). A team sandbox keeps the folder
     // writable, and a project's MCP plugins start commands even in agy's plan mode.
@@ -2023,6 +2163,9 @@ async fn run_cold(
         walls.paths.extend(owner_homes(&project, &launch));
         walls.offline = true;
     }
+    let open_network = vault_boundary.is_some_and(local_vault::Boundary::is_bubblewrap);
+    // The built-in runners have no network rule for their commands.
+    walls.offline |= open_network && (use_api_bridge || provider == "gemini");
     let mut settings = None;
     let mut bridge_stdin: Option<String> = None;
     #[cfg(unix)]
@@ -2064,6 +2207,7 @@ async fn run_cold(
         let credential = (!vendor.key.is_empty()).then(|| vendor.key.clone());
         bridge_stdin = Some(prepare_bridge_launch(
             &launch,
+            model,
             &prompt,
             credential,
             crate::api_bridge::LAUNCH_ENVELOPE_PREFIX,
@@ -2084,7 +2228,7 @@ async fn run_cold(
             "--model".to_owned(),
             model.to_owned(),
             "--access".to_owned(),
-            launch.access.as_str().to_owned(),
+            cli_access.as_str().to_owned(),
         ];
         for fallback in vendor.protocols.iter().skip(1) {
             args.extend([
@@ -2157,7 +2301,7 @@ async fn run_cold(
                 codex_machine_args(launch.access, &project, &mut args, store, &walls)?
             }
             Some(ScopedDesktopProfile::Machine { .. }) | None => {
-                wall_args_for_mode(launch.app, provider, capped_access, read_only_mode, &walls)
+                wall_args_for_mode(launch.app, provider, capped_access, cli_read_only, &walls)
             }
         };
         args.splice(0..0, sandbox);
@@ -2245,6 +2389,7 @@ async fn run_cold(
                 .ok_or(crate::providers::GEMINI_SOURCE_REQUIRED)?;
             bridge_stdin = Some(prepare_bridge_launch(
                 &launch,
+                launch.choice.model.as_deref().unwrap_or_default(),
                 &prompt,
                 Some(vendor.key.clone()),
                 crate::gemini_bridge::LAUNCH_ENVELOPE_PREFIX,
@@ -2293,7 +2438,8 @@ async fn run_cold(
             } else {
                 opencode_config_for_mode(
                     capped_access,
-                    read_only_mode,
+                    cli_read_only,
+                    open_network,
                     mcp,
                     launch
                         .vendor
@@ -2403,6 +2549,7 @@ async fn run_cold(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_environment(&mut command, scoped_desktop)?;
+    skip_opencode_project_config(&mut command, provider, open_network);
     if team_opencode {
         let input = launch
             .lease
@@ -2489,9 +2636,9 @@ async fn run_cold(
         .ok_or(crate::hooks::TEAM_POLICY_CHANGED)?
         .map_err(|error| launch_error(binary, &error))?;
     #[cfg(unix)]
-    let mut process_group = ProcessGroupGuard(child.id());
+    let process_tree = ProcessTreeGuard(ProcessGroupGuard(child.id()));
     #[cfg(windows)]
-    let process_job = if live_claude.is_some() {
+    let process_tree = if live_claude.is_some() {
         let (job, stdin) = windows::start_setup(&mut child)
             .await
             .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?;
@@ -2526,14 +2673,14 @@ async fn run_cold(
             EXECUTION.into(),
             json!({
                 "node": {"kind": kind},
-                "access": launch.access.as_str(),
+                "access": cli_access.as_str(),
                 "workspace_read_only": workspace_read_only,
                 "network": if team_opencode {
                     "blocked"
                 } else if use_api_bridge {
-                    command_network("gemini", launch.access, walls.offline)
+                    command_network("gemini", cli_access, walls.offline)
                 } else {
-                    command_network(provider, launch.access, walls.offline)
+                    command_network(provider, cli_access, walls.offline)
                 },
                 "sudo": !team_opencode && sudo && launch.access == Access::Full,
             }),
@@ -2568,13 +2715,8 @@ async fn run_cold(
             .hooks
             .policy()
             .policy_changed(launch.app, team_policy),
-        move || {
-            // Kill any descendants retaining pipes even if the direct CLI has already exited.
-            #[cfg(unix)]
-            process_group.terminate();
-            #[cfg(windows)]
-            drop(process_job);
-        },
+        // Kill any descendants retaining pipes even if the direct CLI has already exited.
+        move || drop(process_tree),
     )
     .await;
     #[cfg(unix)]
@@ -2601,7 +2743,10 @@ fn feed_prompt(child: &mut tokio::process::Child, prompt: Option<String>) {
 /// Why the CLI did not start. A prompt the system will not take as an argument (Linux: 128 KiB
 /// each; macOS: about 1 MiB with the environment) is not a CLI that is missing.
 pub fn launch_error(binary: &str, error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::ArgumentListTooLong {
+    // Windows calls a command line over its 32,767 characters a file name that is too long.
+    let too_long = error.kind() == std::io::ErrorKind::ArgumentListTooLong
+        || (cfg!(windows) && error.raw_os_error() == Some(206));
+    if too_long {
         format!("这一轮的内容太长，超过了系统对 {binary} 命令行参数的长度上限，所以没有启动。请缩短消息或开一个新对话再试；Claude Code 和 Codex 能接收更长的内容。")
     } else {
         format!("Cannot launch {binary}; install and authenticate the official CLI on this server")
@@ -2828,6 +2973,132 @@ mod plan_tests {
                 "antigravity plan_mode must fail closed without macOS Seatbelt: {agy:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_keeps_bot_access_only_where_read_only_is_unsupported() {
+        let a = crate::solo_app();
+        let choice = ModelChoice::default();
+        let origins = Vec::new();
+        let base = Launch {
+            app: &a,
+            bot_id: None,
+            provider: "antigravity",
+            project: "/tmp",
+            prompt: "compact",
+            connector_directory: None,
+            resume_id: None,
+            access: Access::Workspace,
+            choice: &choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: None,
+            review: false,
+            keep_awake: false,
+            workspaces: Path::new("/tmp"),
+            data: Path::new("/tmp"),
+            origins: &origins,
+            profile: &a.profile,
+            run: Some("team-run-1"),
+            scoped_desktop_profile: None,
+            team_desktop: false,
+            plan_mode: false,
+            compact_mode: true,
+        };
+
+        // Team server Antigravity compaction keeps the Bot's Workspace/Full access tier
+        // instead of downgrading to ReadOnly (which team Antigravity rejects).
+        assert!(!launch_read_only_mode(&base));
+        let mut team_ws = base.clone();
+        let ro = launch_read_only_mode(&team_ws);
+        if enabled("antigravity") && !cfg!(windows) {
+            let capped = cap_access(&mut team_ws, false, ro).unwrap();
+            assert_eq!(capped, Access::Workspace);
+            assert_eq!(team_ws.access, Access::Workspace);
+        }
+
+        // A ReadOnly Bot never escalates even during compaction.
+        let mut team_ro = Launch {
+            access: Access::ReadOnly,
+            ..base.clone()
+        };
+        if enabled("antigravity") && !cfg!(windows) {
+            let ro = launch_read_only_mode(&team_ro);
+            let _ = cap_access(&mut team_ro, false, ro).unwrap();
+            assert_eq!(team_ro.access, Access::ReadOnly);
+        }
+
+        // Explicit plan_mode still enforces read_only_mode on team Antigravity.
+        let team_plan = Launch {
+            plan_mode: true,
+            compact_mode: false,
+            ..base.clone()
+        };
+        assert!(launch_read_only_mode(&team_plan));
+
+        // Local Antigravity on macOS still enforces read_only_mode via Seatbelt,
+        // while non-macOS local Antigravity and local Cursor keep Bot access for compaction.
+        let local_agy = Launch {
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert_eq!(launch_read_only_mode(&local_agy), cfg!(target_os = "macos"));
+
+        let local_cursor = Launch {
+            provider: "cursor",
+            run: None,
+            access: Access::Full,
+            ..base.clone()
+        };
+        assert!(!launch_read_only_mode(&local_cursor));
+
+        // Without the wall the CLI's own flags still keep the turn to reading.
+        for provider in ["cursor", "claude", "opencode", "gemini", "codex"] {
+            let full = Launch {
+                provider,
+                run: None,
+                access: Access::Full,
+                ..base.clone()
+            };
+            assert!(cli_read_only(&full), "{provider}");
+            assert!(!compact_can_write(&full, &[]), "{provider}");
+        }
+        let (_, args) = adapter_with_plan(
+            "cursor",
+            "compact",
+            None,
+            Access::Full,
+            cli_read_only(&local_cursor),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|w| w == ["--mode", "ask"]));
+        assert!(!args.contains(&"--force".to_owned()));
+
+        // Antigravity has no such flags, so what it writes must be undoable.
+        assert!(compact_can_write(&base, &[]));
+        assert_eq!(
+            compact_can_write(&local_agy, &[]),
+            !cfg!(target_os = "macos")
+        );
+        assert!(!compact_can_write(&team_ro, &[]));
+        assert!(!compact_can_write(&team_plan, &[]));
+        let team_codex = Launch {
+            provider: "codex",
+            ..base.clone()
+        };
+        assert!(!compact_can_write(&team_codex, &["claude".into()]));
+        assert!(compact_can_write(&team_codex, &["antigravity".into()]));
+
+        // Team Claude/Codex compaction still uses read_only_mode on Unix.
+        let team_claude = Launch {
+            provider: "claude",
+            ..base
+        };
+        assert_eq!(launch_read_only_mode(&team_claude), !cfg!(windows));
     }
 
     #[test]

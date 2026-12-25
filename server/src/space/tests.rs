@@ -476,6 +476,10 @@ async fn bots_write_pages_and_tables_by_name() {
     assert_eq!(table["rows"][0]["cells"]["负责人"], json!(["小林"]));
     assert_eq!(table["rows"][0]["cells"]["订单"], json!(["r1"]));
     assert_eq!(table["fields"][6]["options"], json!(["订单.table"]));
+    // A refused change leaves no blank table behind.
+    let wrong = json!({"path": "新表.table", "add": [{"没有": "x"}]});
+    assert!(tools::table_edit(&a, wrong, "Bot").is_err());
+    assert!(!dir.path().join("Genmubot/新表.table").exists());
     assert!(tools::write(&a, "../外面.md", "x", None, "Bot").is_err());
     assert!(tools::write(&a, "清单.table", "x", None, "Bot").is_err());
 }
@@ -645,6 +649,15 @@ async fn deleted_things_wait_in_the_trash_and_come_back() {
 
     // Restored into a folder deleted since: refused, so the folder comes back whole.
     tools::write(&a, "草稿/一.md", "一\n", None, "Bot").unwrap();
+    // A folder in it that may not be written to goes for good too, below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("Genmubot/草稿/锁着");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("二.md"), "二").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
     for path in ["mine/草稿/一.md", "mine/草稿"] {
         call(
             &a,
@@ -668,26 +681,38 @@ async fn deleted_things_wait_in_the_trash_and_come_back() {
     assert!(!dir.path().join("Genmubot/草稿").exists());
     for item in trash["items"].as_array().unwrap() {
         let purged = json_body(json!({"id": item["id"]}));
-        call(&a, "POST", "/api/space/trash/purge", purged).await;
+        let (status, said) = call(&a, "POST", "/api/space/trash/purge", purged).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
     }
+    let kept = dir.path().join("keep/trash");
+    assert!(std::fs::read_dir(&kept).unwrap().next().is_none());
 
     let gone = json_body(json!({"path": back["path"]}));
     call(&a, "POST", "/api/space/delete", gone).await;
     let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
     let id = trash["items"][0]["id"].as_str().unwrap().to_owned();
-    call(
-        &a,
-        "POST",
-        "/api/space/trash/purge",
-        json_body(json!({"id": id})),
-    )
-    .await;
+    let purge = || json_body(json!({"id": id}));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = kept.join(&id);
+        let mode =
+            |mode| std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        // Permissions do not stop a privileged process.
+        if std::fs::create_dir(entry.join("probe")).is_err() {
+            let (status, said) = call(&a, "POST", "/api/space/trash/purge", purge()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+            assert!(entry.join("meta.json").exists());
+        }
+        mode(0o755);
+        std::fs::create_dir_all(entry.join("item").join(back["name"].as_str().unwrap())).unwrap();
+    }
+    let (status, said) = call(&a, "POST", "/api/space/trash/purge", purge()).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
     let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
     assert_eq!(trash["items"], json!([]));
-    assert!(std::fs::read_dir(dir.path().join("keep/trash"))
-        .unwrap()
-        .next()
-        .is_none());
+    assert!(std::fs::read_dir(&kept).unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -1324,6 +1349,38 @@ fn a_failed_payload_move_reattaches_the_original_history() {
     assert!(keep::versions(keep, "other/page.md").is_empty());
 }
 
+#[test]
+fn the_history_of_a_file_deleted_elsewhere_does_not_hold_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path();
+    let record = |key: &str| keep::record(keep, key, None, key, &Default::default(), true);
+    let saved = |key: &str| {
+        let versions = keep::versions(keep, key);
+        versions
+            .iter()
+            .filter_map(|v| keep::version(keep, key, v["id"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    for key in ["a.md", "b.md", "b.md/under", "c.md"] {
+        record(key).unwrap();
+    }
+    let refused = keep::with_moved_history(keep, "a.md", "b.md", || {
+        Err::<(), _>(std::io::ErrorKind::PermissionDenied.into())
+    });
+    assert!(refused.is_err());
+    assert_eq!(
+        (saved("a.md"), saved("b.md")),
+        (vec!["a.md".into()], vec!["b.md".into()])
+    );
+
+    let (_, registered) = keep::with_moved_history(keep, "a.md", "b.md", || Ok(())).unwrap();
+    registered.unwrap();
+    assert_eq!(saved("b.md"), ["a.md"]);
+    assert!(saved("a.md").is_empty() && saved("b.md/under").is_empty());
+    assert_eq!(saved("c.md"), ["c.md"]);
+    assert_eq!(std::fs::read_dir(keep.join("history")).unwrap().count(), 2);
+}
+
 #[tokio::test]
 async fn a_settings_file_is_typed_into_and_other_files_are_not() {
     let (a, dir) = fixture();
@@ -1424,6 +1481,20 @@ async fn a_csv_is_edited_in_place_and_its_earlier_version_comes_back() {
         std::fs::read_to_string(&file).unwrap(),
         "名称,数量\r\n苹果,3\r\n"
     );
+
+    // Putting a version back first keeps what a Bot or another app wrote since.
+    let shown = ["名称,数量\r\n苹果,9\r\n", "名称,数量\r\n苹果,3\r\n"];
+    std::fs::write(&file, shown[0]).unwrap();
+    let back = json_body(json!({"path": "mine/报价.csv", "id": first, "name": "电脑"}));
+    let (status, _) = call(&a, "POST", "/api/space/history/restore", back).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, history) = call(&a, "GET", "/api/space/history?path=mine/报价.csv", None).await;
+    let keep = dir.path().join("keep");
+    let kept = |at: usize| {
+        let id = history["versions"][at]["id"].as_str().unwrap();
+        String::from_utf8(keep::version_bytes(&keep, "mine/报价.csv", id).unwrap()).unwrap()
+    };
+    assert_eq!([kept(1), kept(0)], shown);
 
     // A row taken out is put back whole, unless the file changed since.
     let row = json!([{"do": "remove", "sheet": "", "rows": true, "at": 1, "count": 1}]);
@@ -2311,4 +2382,133 @@ async fn batch_move_requires_existing_directory_destination() {
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["succeeded"], json!(["mine/sub/a.md"]));
     assert!(mine_root.join("a.md").exists());
+}
+
+#[tokio::test]
+async fn a_watch_follows_a_move_and_hears_of_what_is_put_back() {
+    let (a, dir) = fixture();
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+        )
+        .unwrap();
+    let watch = |path: &str| {
+        let made =
+            crate::routines::create_watch(&a, &a.db(), "b", "watch", path, "look", true).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let post = |uri: &'static str, body: Value| {
+        let a = a.clone();
+        async move {
+            let (status, said) = call(&a, "POST", uri, json_body(body)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {said}");
+            said
+        }
+    };
+    let at = crate::time_util::now();
+    // The path watched, and the files its Bot has yet to be told of.
+    let state = |id: &str| -> (String, Vec<String>) {
+        crate::routines::tick(&a, at).unwrap();
+        a.db()
+            .query_row(
+                "SELECT path,pending FROM routine_watch WHERE routine_id=?1",
+                [id],
+                |r| {
+                    let pending: Option<String> = r.get(1)?;
+                    let pending: live::Changes = pending
+                        .map(|text| serde_json::from_str(&text).unwrap())
+                        .unwrap_or_default();
+                    Ok((r.get(0)?, pending.into_keys().collect()))
+                },
+            )
+            .unwrap()
+    };
+    let told = |id: &str| {
+        a.db()
+            .execute(
+                "UPDATE routine_watch SET pending=NULL WHERE routine_id=?1",
+                [id],
+            )
+            .unwrap();
+    };
+
+    let mine = dir.path().join("Genmubot");
+    for folder in ["in_100%", "in_100%2", "other"] {
+        std::fs::create_dir(mine.join(folder)).unwrap();
+    }
+    tools::write(&a, "in_100%/a.md", "one", None, "Sam").unwrap();
+    tools::write(&a, "in_100%2/a.md", "one", None, "Sam").unwrap();
+    crate::routines::tick(&a, at).unwrap();
+    let file = watch("mine/in_100%/a.md");
+    let neighbour = watch("mine/in_100%2/a.md");
+
+    // One change already collected and one not yet: both go along with a rename.
+    tools::write(&a, "in_100%/a.md", "two", None, "Sam").unwrap();
+    assert_eq!(state(&file).1, ["mine/in_100%/a.md"]);
+    let named = json!({"path": "mine/in_100%/a.md", "name": "b.md"});
+    post("/api/space/rename", named).await;
+    assert_eq!(
+        state(&file),
+        ("mine/in_100%/b.md".into(), vec!["mine/in_100%/b.md".into()])
+    );
+    told(&file);
+    tools::write(&a, "in_100%/b.md", "three", None, "Sam").unwrap();
+    tools::moved(&a, "in_100%/b.md", None, Some("c.md")).unwrap();
+    assert_eq!(
+        state(&file),
+        ("mine/in_100%/c.md".into(), vec!["mine/in_100%/c.md".into()])
+    );
+    told(&file);
+
+    // So does a move of the folder it is in, each way there is to move one.
+    let into = json!({"path": "mine/in_100%", "to": "mine/other"});
+    post("/api/space/move", into).await;
+    assert_eq!(state(&file).0, "mine/other/in_100%/c.md");
+    let back = json!({"action": "move", "paths": ["mine/other/in_100%"], "to": "mine"});
+    post("/api/space/batch", back).await;
+    assert_eq!(state(&file).0, "mine/in_100%/c.md");
+    tools::moved(&a, "in_100%/c.md", Some("other"), Some("d.md")).unwrap();
+    assert_eq!(state(&file).0, "mine/other/d.md");
+    told(&file);
+    tools::write(&a, "other/d.md", "four", None, "Sam").unwrap();
+    assert_eq!(state(&file).1, ["mine/other/d.md"]);
+    assert_eq!(
+        state(&neighbour),
+        ("mine/in_100%2/a.md".into(), Vec::new()),
+        "a name that only starts the same"
+    );
+
+    // The Bot that moves what its own routine watches does not wake itself; another Bot does.
+    told(&file);
+    let by = |id: &str| live::ChangeAuthor::Bot {
+        id: id.into(),
+        name: "bot".into(),
+    };
+    tools::moved_by(&a, "other/d.md", Some("in_100%"), None, by("b")).unwrap();
+    assert_eq!(state(&file), ("mine/in_100%/d.md".into(), Vec::new()));
+    tools::moved_by(&a, "in_100%/d.md", Some("other"), None, by("c")).unwrap();
+    assert_eq!(state(&file).1, ["mine/other/d.md"]);
+
+    // A file out of the trash and an earlier version of a spreadsheet are changes too.
+    let folder = watch("mine/other");
+    std::fs::write(mine.join("other/list.csv"), "a,b\n").unwrap();
+    let edits = json!([{"sheet": "", "row": 0, "col": 0, "value": "x"}]);
+    let edit = json!({"path": "mine/other/list.csv", "edits": edits});
+    post("/api/space/sheet", edit).await;
+    state(&folder);
+    told(&folder);
+    let uri = format!("/api/space/history?path={}", enc("mine/other/list.csv"));
+    let (_, versions) = call(&a, "GET", &uri, None).await;
+    let first = versions["versions"].as_array().unwrap().last().unwrap()["id"].clone();
+    let earlier = json!({"path": "mine/other/list.csv", "id": first});
+    post("/api/space/history/restore", earlier).await;
+    assert_eq!(state(&folder).1, ["mine/other/list.csv"]);
+    told(&folder);
+    post("/api/space/delete", json!({"path": "mine/other/list.csv"})).await;
+    assert!(state(&folder).1.is_empty());
+    let (_, trash) = call(&a, "GET", "/api/space/trash", None).await;
+    let kept = json!({"id": trash["items"][0]["id"]});
+    post("/api/space/trash/restore", kept).await;
+    assert_eq!(state(&folder).1, ["mine/other/list.csv"]);
 }

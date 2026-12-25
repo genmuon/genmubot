@@ -11,6 +11,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("backup.rs", "static BACKUP_LOCK", "Personal desktop backup lock; backup routes reject team mode at the top of every handler."),
     ("backup.rs", "static DIR_SIZE_CACHE", "Personal desktop backup directory-size cache keyed by path and mtime; backup routes reject team mode."),
     ("backup.rs", "static LIST_IN_FLIGHT", "Personal desktop backup listing coalescer; backup routes reject team mode."),
+    ("backup.rs", "static RENAMES_LEFT", "Tests only."),
+    ("backup.rs", "thread_local!", "Tests only."),
     ("bot_config.rs", "static ALLOWED", "A fixed list built once from the code."),
     ("bot_config.rs", "static CACHE", "Keyed by absolute path and file stamp (bypassed under shared_fs); caches only static personality label."),
     ("bot_config.rs", "static SOUL_CACHE_REV", "Monotonic invalidation counter bumped on soul cache writes; holds no user data."),
@@ -29,7 +31,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("computer/direct.rs", "static OFFERS", "Computer use is one per desktop and off in team mode."),
     ("computer/direct.rs", "static SESSION", "Computer use is one per desktop and off in team mode."),
     ("computer/files.rs", "static UPLOADS", "Computer use is one per desktop and off in team mode."),
-    ("computer/files.rs", "var_os(\"HOME\")", "Personal desktop file-drop destination; computer use is off in team mode."),
     ("computer/routes.rs", "static PAUSE_CONTROL", "Tests only: task-local pause hook for control-request interleaving tests."),
     ("computer/terminal.rs", "static NEXT", "This computer's shells: never offered in team mode (`offered`); phase 3 keeps that gate."),
     ("computer/terminal.rs", "static SAID", "This computer's shells: never offered in team mode (`offered`); phase 3 keeps that gate."),
@@ -52,7 +53,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("lib.rs", "static ACTIVE_BUNDLE", "Edition extension bundle registered once at process startup; contains no per-user state."),
     ("lib.rs", "static OSS", "Pure OSS fallback extension bundle; stateless default hooks."),
     ("local_chats/sources.rs", "static HEADS", "Keyed by absolute path and the file's size and time; each person's folders are their own paths."),
-    ("mail/mailbox.rs", "home_dir(", "The personal desktop's Downloads; in a team the download goes under the member's own svc directory."),
     ("mail/mailbox.rs", "static READ", "Keyed like IDLE, with the secret's hash (`read_key`)."),
     ("mail/routes.rs", "static CHANGES", "Keyed by mailbox island UUID, read for islands in the asker's own database."),
     ("mail/transport.rs", "static IDLE", "Keyed by server, user and a hash of the secret: only whoever holds the same secret gets the session."),
@@ -78,7 +78,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("usage.rs", "static THEIRS", "Keyed by computer UUID: each desktop's last report."),
     ("usage/scan.rs", "service::home()", "Runs inside the person's own sandbox, whose HOME is theirs."),
     ("virtual_browser/mod.rs", "static AVAILABLE", "Host browser executable discovery, shared across the machine."),
-    ("virtual_browser/mod.rs", "var(\"HOME\")", "Host browser executable discovery under ~/Applications on macOS."),
 ];
 
 /// Reads of where a person's things are. `Profile::from_env` is the one place they belong.

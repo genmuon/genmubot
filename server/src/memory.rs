@@ -91,6 +91,16 @@ pub fn snapshot_if_changed(
     Ok(())
 }
 
+/// What is kept by a Bot's ID outside its folder goes with its files.
+pub fn forget_bot(c: &Connection, bot: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM memory_snapshots WHERE substr(scope,1,length(?1))=?1",
+        [format!("bot:{bot}:")],
+    )?;
+    c.execute("DELETE FROM bot_disabled_skills WHERE bot_id=?1", [bot])?;
+    Ok(())
+}
+
 /// Marks a bot memory/persona file as owner-edited (for both `note()` and monotonic race checks).
 pub fn record_owner_edit(c: &Connection, bot: &str, name: &str) -> rusqlite::Result<()> {
     settings::set(c, &format!("memory_edited:{bot}:{name}"), "1")?;
@@ -1393,25 +1403,6 @@ pub async fn capture_turn_baseline_async(
     store_turn_baseline(&c, task_id, memory_text, skills, owner_gen)
 }
 
-/// Synchronous helper for tests: captures pre-turn `MEMORY.md` and `skills/*.md` hashes.
-#[cfg(test)]
-pub fn capture_turn_baseline(c: &Connection, bot: &str, task_id: &str) -> rusqlite::Result<()> {
-    if special::is(c, bot)? {
-        return Ok(());
-    }
-    let memory_text = file(c, bot, "MEMORY.md")
-        .ok()
-        .map(|p| read(&p))
-        .unwrap_or_default();
-    let skills = file(c, bot, "skills")
-        .ok()
-        .and_then(|p| p.parent().map(FsPath::to_path_buf))
-        .map(|root| scan_skill_hashes_at(&root, false))
-        .unwrap_or_default();
-    let owner_gen = owner_edit_gen(c, bot, "MEMORY.md")?;
-    store_turn_baseline(c, task_id, memory_text, skills, owner_gen)
-}
-
 fn persist_turn_receipt(
     c: &Connection,
     bot: &str,
@@ -1508,33 +1499,6 @@ pub async fn record_turn_receipt_async(
 
     let c = a.db.lock().unwrap();
     persist_turn_receipt(&c, bot, task_id, baseline, now_memory_hash, after_skills)
-}
-
-/// Synchronous helper for tests: compares post-turn state against the captured baseline.
-#[cfg(test)]
-pub fn record_turn_receipt(
-    c: &Connection,
-    bot: &str,
-    _thread: &str,
-    task_id: &str,
-) -> rusqlite::Result<()> {
-    if special::is(c, bot)? {
-        return Ok(());
-    }
-    let baseline = take_turn_baseline(c, task_id)?;
-    let now_memory_hash = baseline
-        .as_ref()
-        .and_then(|_| file(c, bot, "MEMORY.md").ok())
-        .map(|p| hash_text(&read(&p)));
-    let after_skills = if baseline.is_some() {
-        file(c, bot, "skills")
-            .ok()
-            .and_then(|p| p.parent().map(FsPath::to_path_buf))
-            .map(|root| scan_skill_hashes_at(&root, false))
-    } else {
-        None
-    };
-    persist_turn_receipt(c, bot, task_id, baseline, now_memory_hash, after_skills)
 }
 
 /// Batch-loads turn memory receipts for the requested task IDs in a single query.
@@ -2441,11 +2405,10 @@ mod tests {
         assert_eq!(shared_text(&a.db.lock().unwrap()).unwrap(), "- first");
     }
 
-    #[test]
-    fn turn_memory_receipts_detect_memory_shared_and_skills_changes() {
+    #[tokio::test]
+    async fn turn_memory_receipts_detect_memory_shared_and_skills_changes() {
         let d = tempfile::tempdir().unwrap();
         let a = fixture(d.path().to_str().unwrap());
-        let c = a.db.lock().unwrap();
         std::fs::write(d.path().join("MEMORY.md"), "before").unwrap();
         let skills_dir = d.path().join("skills");
         std::fs::create_dir(&skills_dir).unwrap();
@@ -2453,19 +2416,27 @@ mod tests {
         std::fs::write(skills_dir.join("weekly.md"), "# Old").unwrap();
 
         // Turn 1: no changes -> no receipt row
-        capture_turn_baseline(&c, "b", "t-noop").unwrap();
-        record_turn_receipt(&c, "b", "", "t-noop").unwrap();
-        assert!(turn_receipts(&c, &["t-noop"]).unwrap().is_empty());
+        capture_turn_baseline_async(&a, "b", "t-noop")
+            .await
+            .unwrap();
+        record_turn_receipt_async(&a, "b", "", "t-noop")
+            .await
+            .unwrap();
+        assert!(turn_receipts(&a.db(), &["t-noop"]).unwrap().is_empty());
 
         // Turn 2: modifies MEMORY.md, writes shared memory, updates weekly.md & adds deploy.md
-        capture_turn_baseline(&c, "b", "t-change").unwrap();
+        capture_turn_baseline_async(&a, "b", "t-change")
+            .await
+            .unwrap();
         std::fs::write(d.path().join("MEMORY.md"), "after").unwrap();
-        share(&c, "b", "t-change", "团队使用 UTC").unwrap();
+        share(&a.db(), "b", "t-change", "团队使用 UTC").unwrap();
         std::fs::write(skills_dir.join("weekly.md"), "# Updated").unwrap();
         std::fs::write(skills_dir.join("deploy.md"), "# Deploy").unwrap();
-        record_turn_receipt(&c, "b", "", "t-change").unwrap();
+        record_turn_receipt_async(&a, "b", "", "t-change")
+            .await
+            .unwrap();
 
-        let receipts = turn_receipts(&c, &["t-noop", "t-change"]).unwrap();
+        let receipts = turn_receipts(&a.db(), &["t-noop", "t-change"]).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(
             receipts["t-change"],
@@ -2476,7 +2447,8 @@ mod tests {
             })
         );
         // Bot edit also produced a "bot" snapshot of the previous MEMORY.md text
-        let snap: (String, String) = c
+        let snap: (String, String) = a
+            .db()
             .query_row(
                 "SELECT source, text FROM memory_snapshots WHERE scope='bot:b:MEMORY.md' ORDER BY id DESC LIMIT 1",
                 [],
@@ -2615,12 +2587,18 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM memory_snapshots", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(count, 0);
+        }
 
-            // Empty MEMORY.md -> bot writes first content: receipt recorded, no duplicate snapshot
-            capture_turn_baseline(&c, "b", "t-first").unwrap();
-            std::fs::write(d.path().join("MEMORY.md"), "first memory").unwrap();
-            record_turn_receipt(&c, "b", "", "t-first").unwrap();
-
+        // Empty MEMORY.md -> bot writes first content: receipt recorded, no duplicate snapshot
+        capture_turn_baseline_async(&a, "b", "t-first")
+            .await
+            .unwrap();
+        std::fs::write(d.path().join("MEMORY.md"), "first memory").unwrap();
+        record_turn_receipt_async(&a, "b", "", "t-first")
+            .await
+            .unwrap();
+        {
+            let c = a.db.lock().unwrap();
             let receipts = turn_receipts(&c, &["t-first"]).unwrap();
             assert_eq!(receipts["t-first"]["memory_updated"], true);
             let snap_count: i64 = c
@@ -2864,43 +2842,49 @@ mod tests {
         );
     }
 
-    #[test]
-    fn owner_edit_flag_persists_for_localize_across_sessions_without_blocking_later_receipts() {
+    #[tokio::test]
+    async fn owner_edit_flag_persists_for_localize_across_sessions_without_blocking_later_receipts()
+    {
         let d = tempfile::tempdir().unwrap();
         bot_config::seed_workspace(d.path(), "zh").unwrap();
         let a = fixture(d.path().to_str().unwrap());
-        let c = a.db.lock().unwrap();
 
         // Prime two active tabs.
-        let _ = note(&a, &c, "b", "", false).unwrap();
-        let _ = note(&a, &c, "b", "tab-2", false).unwrap();
+        let _ = note(&a, &a.db(), "b", "", false).unwrap();
+        let _ = note(&a, &a.db(), "b", "tab-2", false).unwrap();
 
         // Owner explicitly saves the Chinese seed persona & edits MEMORY.md.
         save_file(&d.path().join("MEMORY.md"), "Owner baseline").unwrap();
-        record_owner_edit(&c, "b", "AGENTS.md").unwrap();
-        record_owner_edit(&c, "b", "MEMORY.md").unwrap();
+        record_owner_edit(&a.db(), "b", "AGENTS.md").unwrap();
+        record_owner_edit(&a.db(), "b", "MEMORY.md").unwrap();
 
         // Both tabs independently learn about the owner edit once on resume.
-        let tab1 = note(&a, &c, "b", "", true).unwrap();
-        let tab2 = note(&a, &c, "b", "tab-2", true).unwrap();
+        let tab1 = note(&a, &a.db(), "b", "", true).unwrap();
+        let tab2 = note(&a, &a.db(), "b", "tab-2", true).unwrap();
         assert!(tab1.contains("用户刚改过 MEMORY.md"), "{tab1}");
         assert!(tab2.contains("用户刚改过 MEMORY.md"), "{tab2}");
-        assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
-        assert_eq!(note(&a, &c, "b", "tab-2", true).unwrap(), "");
+        assert_eq!(note(&a, &a.db(), "b", "", true).unwrap(), "");
+        assert_eq!(note(&a, &a.db(), "b", "tab-2", true).unwrap(), "");
 
         // `memory_edited:b:AGENTS.md` remains intact, so switching app language preserves the owner's seed.
         assert_eq!(
-            setting(&c, "memory_edited:b:AGENTS.md").unwrap().as_deref(),
+            setting(&a.db(), "memory_edited:b:AGENTS.md")
+                .unwrap()
+                .as_deref(),
             Some("1")
         );
-        settings::set_language(&c, "en").unwrap();
+        settings::set_language(&a.db(), "en").unwrap();
         assert_eq!(read(&d.path().join("AGENTS.md")), bot_config::seed("zh").0);
 
         // Subsequent bot turns still record memory receipts normally.
-        capture_turn_baseline(&c, "b", "t-after-owner").unwrap();
+        capture_turn_baseline_async(&a, "b", "t-after-owner")
+            .await
+            .unwrap();
         std::fs::write(d.path().join("MEMORY.md"), "Owner baseline\n- Bot learned").unwrap();
-        record_turn_receipt(&c, "b", "", "t-after-owner").unwrap();
-        let receipts = turn_receipts(&c, &["t-after-owner"]).unwrap();
+        record_turn_receipt_async(&a, "b", "", "t-after-owner")
+            .await
+            .unwrap();
+        let receipts = turn_receipts(&a.db(), &["t-after-owner"]).unwrap();
         assert_eq!(receipts["t-after-owner"]["memory_updated"], true);
     }
 

@@ -21,11 +21,13 @@ pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
-pub(crate) use execution::{ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER};
+pub(crate) use execution::{
+    ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER, READY,
+};
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
-    room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
+    room_turn, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
 pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop, noted};
@@ -61,33 +63,33 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     titles::init(c)?;
     Ok(())
 }
-/// A completed run's reply is in its final messages, so the deltas that streamed it are only
-/// weight: thousands of rows per run for every later page load. A stopped run and the
-/// attempts before a fallback keep them, because they may contain the only copy of that
-/// model's last words. `task` is the run just finished, found by
-/// its own events; without one, the last week's runs, for a trim that failed or never came
-/// (the server stopped right after a run) — never all of history again at every start.
-pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
-    // A single finished run must not search the output of every other task.
-    // The weekly sweep can cover most of the database, so leave its plan to SQLite.
-    let (runs, by_task) = match task {
-        Some(_) => (
-            "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
-            "INDEXED BY events_task_cursor",
-        ),
-        None => (
-            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-            "",
-        ),
+/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
+/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
+fn deltas(one: bool) -> String {
+    let runs = if one {
+        "SELECT id FROM tasks WHERE id=?1 AND status='completed'"
+    } else {
+        "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
     };
-    let deltas = format!(
-        "SELECT e.id FROM events e {by_task} LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events {by_task}
+    format!(
+        "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
+             SELECT task_id, max(id) AS last FROM events INDEXED BY events_task_cursor
              WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
          ) f ON f.task_id=e.task_id
          WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
-         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
-    );
+         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
+         AND json_extract(e.data,'$.event.type') IS NOT 'message_start'"
+    )
+}
+/// A completed run's reply is in its final messages, so the deltas that streamed it are only
+/// weight: thousands of rows per run for every later page load. A stopped run and the
+/// attempts before a fallback keep them, because they may contain the only copy of that
+/// model's last words. Each message keeps its first frame: clients show the reply under that
+/// entry, so marks and bookmarks point at it. `task` is the run just finished, found by
+/// its own events; without one, the last week's runs, for a trim that failed or never came
+/// (the server stopped right after a run) — never all of history again at every start.
+pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
+    let deltas = deltas(task.is_some());
     let task = || rusqlite::params_from_iter(task);
     let tx = c.unchecked_transaction()?;
     tx.prepare_cached(&format!(
@@ -248,7 +250,9 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
 }
 
 fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
-    let c = a.read_db();
+    let guard = a.read_db();
+    // One snapshot: a turn deleted between two of these reads would fail the whole list.
+    let c = guard.unchecked_transaction()?;
     // Only the entry's own read names a reader; a person's request never reaches this list.
     let shared = a.hooks.policy().shared(a);
     let reader = reader.filter(|_| shared);
@@ -411,6 +415,8 @@ pub struct ChatQuery {
     /// Fast streaming poll: incremental entries/tasks and current message delivery state.
     #[serde(default)]
     pub delta_only: bool,
+    /// The `details` of the last full reply. Older clients do not send it.
+    details: Option<u64>,
 }
 
 const PAGE: i64 = 250;
@@ -534,6 +540,138 @@ fn chat_entries(
     Ok((entries, more))
 }
 
+/// How to join a tab's entries and its tasks, as `ce`/`t` and `tt`.
+/// A short tab can run out of entries before LIMIT and scan the entire Bot.
+/// Bound both the number of entries and the number of tasks (including empty
+/// ones) before using the task index for the page and its latest status.
+/// A live poll on the newest task can skip counting and sorting the tab.
+fn tab_joins(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    live: bool,
+) -> rusqlite::Result<(&'static str, &'static str)> {
+    if thread.is_empty() {
+        return Ok((
+            "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
+            "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
+        ));
+    }
+    let live_tail = live
+        && c.prepare_cached(
+            "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
+                 SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
+             )",
+        )?
+        .exists(params![thread, bot])?;
+    Ok(if live_tail
+        || c.prepare_cached(
+            "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
+        )?
+        .exists(params![thread, PAGE])?
+    {
+        (
+            "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
+            "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
+        )
+    } else {
+        (
+            "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id AND tt.thread_id=?4",
+            "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
+        )
+    })
+}
+
+/// One page of a tab's entries between two cursors, and whether there are more.
+fn page(
+    c: &Connection,
+    source: &str,
+    bot: &str,
+    thread: &str,
+    (after, before, order): (i64, i64, &str),
+    viewer: Option<&str>,
+) -> rusqlite::Result<(Vec<Value>, bool)> {
+    // Most forward polls are already at the end. Skip the joined page, but
+    // still refresh permissions, pending cards, and tasks without new events.
+    if after > 0
+        && !c
+            .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
+            .exists(params![bot, after])?
+    {
+        return Ok((Vec::new(), false));
+    }
+    // What `remark` says has no message above it; the empty one would be drawn as a bubble.
+    // A `hidden` message is only for the bot, like where an answered key was saved.
+    // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
+    // they do not take up the page or obscure the actual messages when opening an existing chat.
+    let mut query = c.prepare_cached(&format!(
+        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
+         FROM {source}
+         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
+         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
+         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
+         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
+         ORDER BY ce.id {order} LIMIT ?5",
+        threads::entry_tab("tt.thread_id", "ce.bot_id")
+    ))?;
+    let rows = query.query(params![bot, after, before, thread, PAGE + 1])?;
+    chat_entries(rows, viewer)
+}
+
+fn latest_task(
+    c: &Connection,
+    tasks_join: &str,
+    bot: &str,
+    thread: &str,
+) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(&format!(
+        "SELECT t.id FROM {tasks_join} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
+         AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
+                 AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+         AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+         ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+    ))?
+    .query_row(params![bot, thread], |r| r.get(0))
+    .optional()
+}
+
+fn attach_files(c: &Connection, entries: &mut [Value]) -> rusqlite::Result<()> {
+    let sent = |e: &Value| e["kind"] == "user_message" && e["event"].is_null();
+    let tasks: Vec<&str> = entries
+        .iter()
+        .filter(|e| sent(e))
+        .filter_map(|e| e["task_id"].as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let files = attachments::for_tasks(c, &tasks)?;
+    for entry in entries.iter_mut().filter(|e| sent(e)) {
+        let task = entry["task_id"].as_str().unwrap();
+        entry["attachments"] = json!(files.get(task).map(Vec::as_slice).unwrap_or(&[]));
+    }
+    Ok(())
+}
+
+/// Which tab each task runs in, so another tab doesn't show it as going, and its room.
+fn place_tasks(
+    c: &Connection,
+    tasks: &mut [Value],
+    ids: &[&str],
+    room: Option<&str>,
+) -> rusqlite::Result<()> {
+    let tabs = threads::threads_of_batch(c, ids)?;
+    for task in tasks {
+        if let Some(room) = room {
+            task["room"] = json!(room);
+        }
+        let id = task["id"].as_str().unwrap_or_default();
+        task["thread"] = json!(tabs.get(id).map(String::as_str).unwrap_or(""));
+    }
+    Ok(())
+}
+
 async fn chat_for(
     a: App,
     id: String,
@@ -549,11 +687,19 @@ async fn chat_for(
         ));
     }
     let history = q.history_only && q.before.is_some();
+    let viewer = reader.map(|reader| reader.user);
+    // Before the data, so a change in between is read once more instead of missed.
+    let details = a.sync.chat_details(
+        &id,
+        a.hooks
+            .policy()
+            .central_private_thread_owner(&id, &q.thread)
+            .or(viewer),
+    );
     // Read entries and outstanding deliveries from the same snapshot, even if a
     // checkpoint consumes the queue between the two queries.
     let connection = a.read_db();
     let c = connection.unchecked_transaction()?;
-    let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
     let approval_event = |event: &Value| {
         matches!(
@@ -561,8 +707,19 @@ async fn chat_for(
             Some("connector_action" | "connector_action_started" | "connector_action_finished")
         ) && event["data"]["automatic"] != true
     };
-    let delta_candidate =
-        q.delta_only && q.after > 0 && !q.latest && q.before.is_none() && !history;
+    let owned_tab = || {
+        if q.thread.is_empty() {
+            Ok(Some(true))
+        } else {
+            threads::owned_open(&c, &id, &q.thread)
+        }
+    };
+    let delta_candidate = q.delta_only
+        && q.after > 0
+        && !q.latest
+        && q.before.is_none()
+        && !history
+        && q.details.is_none_or(|seen| seen == details);
     if delta_candidate {
         let team_thread_allowed = match reader {
             Some(r) if a.hooks.policy().shared(&a) && !r.admin => {
@@ -590,73 +747,19 @@ async fn chat_for(
                     }
                     other => other.into(),
                 })?;
-            let tab = if q.thread.is_empty() {
-                Some(true)
-            } else {
-                threads::owned_open(&c, &id, &q.thread)?
-            };
-            if tab == Some(true) {
-                let live_tail = !q.thread.is_empty()
-                    && c.prepare_cached(
-                        "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
-                             SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
-                         )",
-                    )?
-                    .exists(params![q.thread, id])?;
-                let (source, tasks_join) = if q.thread.is_empty() {
-                    (
-                        "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
-                        "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
-                    )
-                } else if live_tail
-                    || c.prepare_cached(
-                        "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-                         ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
-                    )?
-                    .exists(params![q.thread, PAGE])?
-                {
-                    (
-                        "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
-                        "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
-                    )
-                } else {
-                    (
-                        "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-                         ON ce.task_id=tt.task_id AND tt.thread_id=?4",
-                        "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
-                    )
-                };
-                let (mut entries, more) = if !c
-                    .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
-                    .exists(params![id, q.after])?
-                {
-                    (Vec::new(), false)
-                } else {
-                    let mut query = c.prepare_cached(&format!(
-                        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
-                         FROM {source}
-                         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
-                         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
-                         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
-                         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
-                         ORDER BY ce.id ASC LIMIT ?5",
-                        threads::entry_tab("tt.thread_id", "ce.bot_id")
-                    ))?;
-                    let rows = query.query(params![id, q.after, i64::MAX, q.thread, PAGE + 1])?;
-                    chat_entries(rows, viewer)?
-                };
+            if owned_tab()? == Some(true) {
+                let (source, tasks_join) = tab_joins(&c, &id, &q.thread, true)?;
+                let (mut entries, more) = page(
+                    &c,
+                    source,
+                    &id,
+                    &q.thread,
+                    (q.after, i64::MAX, "ASC"),
+                    viewer,
+                )?;
                 let has_approval_entry = entries.iter().any(|e| approval_event(&e["event"]));
                 if !has_approval_entry {
-                    let latest_task: Option<String> = c
-                        .prepare_cached(&format!(
-                            "SELECT t.id FROM {tasks_join} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
-                             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
-                                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
-                             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-                             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
-                        ))?
-                        .query_row(params![id, q.thread], |r| r.get(0))
-                        .optional()?;
+                    let latest_task = latest_task(&c, tasks_join, &id, &q.thread)?;
                     let room = bot_provider == rooms::PROVIDER;
                     let active = if room {
                         rooms::active(&c, &id)?
@@ -684,34 +787,8 @@ async fn chat_for(
                     let id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
                     let mut tasks = tasks_batch(&c, &id_list)?;
                     if !tasks.is_empty() && tasks.iter().all(|t| t["status"] == "running") {
-                        let user_msg_task_ids: Vec<&str> = entries
-                            .iter()
-                            .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
-                            .filter_map(|e| e["task_id"].as_str())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        if !user_msg_task_ids.is_empty() {
-                            let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
-                            for entry in &mut entries {
-                                if entry["kind"] == "user_message" && entry["event"].is_null() {
-                                    let tid = entry["task_id"].as_str().unwrap();
-                                    entry["attachments"] = json!(task_attachments
-                                        .get(tid)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]));
-                                }
-                            }
-                        }
-                        let task_threads = threads::threads_of_batch(&c, &id_list)?;
-                        for task in &mut tasks {
-                            if room {
-                                task["room"] = json!(id);
-                            }
-                            let tid = task["id"].as_str().unwrap_or_default();
-                            task["thread"] =
-                                json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
-                        }
+                        attach_files(&c, &mut entries)?;
+                        place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
                         let next_cursor = entries
                             .last()
                             .and_then(|v| v["cursor"].as_i64())
@@ -749,6 +826,7 @@ async fn chat_for(
     )?;
     let mut out = json!({});
     if !history {
+        out["details"] = details.into();
         let company_model = a
             .hooks
             .enrichment()
@@ -798,11 +876,7 @@ async fn chat_for(
         };
         Ok(json!({"tab":q.thread,"cursor":cursor,"needed":needed}))
     };
-    let tab = if q.thread.is_empty() {
-        Some(true)
-    } else {
-        threads::owned_open(&c, &id, &q.thread)?
-    };
+    let tab = owned_tab()?;
     if tab != Some(true) {
         // An unopened private tab still belongs to the team member. Its empty page can acknowledge a manual mark.
         let private_draft = viewer.is_some_and(|reader| {
@@ -834,99 +908,20 @@ async fn chat_for(
     } else {
         (q.after, i64::MAX, "ASC")
     };
-    // A short tab can run out of entries before LIMIT and scan the entire Bot.
-    // Bound both the number of entries and the number of tasks (including empty
-    // ones) before using the task index for the page and its latest status.
-    // A live poll on the newest task can skip counting and sorting the tab.
-    let live_tail = after > 0
-        && !q.thread.is_empty()
-        && c.prepare_cached(
-            "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
-                 SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
-             )",
-        )?
-        .exists(params![q.thread, id])?;
-    let (source, tasks) = if q.thread.is_empty() {
-        (
-            "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
-            "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
-        )
-    } else if live_tail
-        || c.prepare_cached(
-            "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-             ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
-        )?
-        .exists(params![q.thread, PAGE])?
-    {
-        (
-            "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
-            "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
-        )
-    } else {
-        (
-            "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
-             ON ce.task_id=tt.task_id AND tt.thread_id=?4",
-            "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
-        )
-    };
-    // What `remark` says has no message above it; the empty one would be drawn as a bubble.
-    // A `hidden` message is only for the bot, like where an answered key was saved.
-    // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
-    // they do not take up the page or obscure the actual messages when opening an existing chat.
-    // Most forward polls are already at the end. Skip the joined page, but
-    // still refresh permissions, pending cards, and tasks without new events.
-    let (mut entries, more) = if after > 0
-        && !c
-            .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
-            .exists(params![id, after])?
-    {
-        (Vec::new(), false)
-    } else {
-        let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
-        FROM {source}
-        LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
-        WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
-        AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
-        AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
-        ORDER BY ce.id {order} LIMIT ?5",threads::entry_tab("tt.thread_id","ce.bot_id")))?;
-        let rows = query.query(params![id, after, before, q.thread, PAGE + 1])?;
-        chat_entries(rows, viewer)?
-    };
+    let (source, tasks_join) = tab_joins(&c, &id, &q.thread, after > 0)?;
+    let (mut entries, more) = page(&c, source, &id, &q.thread, (after, before, order), viewer)?;
     if back {
         entries.reverse();
     }
-    let user_msg_task_ids: Vec<&str> = entries
-        .iter()
-        .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
-        .filter_map(|e| e["task_id"].as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
-    for entry in &mut entries {
-        if entry["kind"] == "user_message" && entry["event"].is_null() {
-            let tid = entry["task_id"].as_str().unwrap();
-            entry["attachments"] =
-                json!(task_attachments.get(tid).map(Vec::as_slice).unwrap_or(&[]));
-        }
-    }
+    attach_files(&c, &mut entries)?;
     let next_cursor = entries
         .last()
         .and_then(|v| v["cursor"].as_i64())
         .unwrap_or(q.after);
-    let latest_task: Option<String> = if history {
+    let latest_task = if history {
         None
     } else {
-        c
-        .prepare_cached(&format!(
-            "SELECT t.id FROM {tasks} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
-             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
-                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
-             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
-        ))?
-        .query_row(params![id, q.thread], |r| r.get(0))
-        .optional()?
+        latest_task(&c, tasks_join, &id, &q.thread)?
     };
     let room = bot["provider"] == rooms::PROVIDER;
     let active = if room && !history {
@@ -946,24 +941,10 @@ async fn chat_for(
     }
     let id_list: Vec<&str> = ids.into_iter().collect();
     let mut tasks = tasks_batch(&c, &id_list)?;
-    let task_threads = threads::threads_of_batch(&c, &id_list)?;
-    for task in &mut tasks {
-        if room {
-            task["room"] = json!(id);
-        }
-        // Which tab it runs in, so another tab doesn't show it as going.
-        let tid = task["id"].as_str().unwrap_or_default();
-        task["thread"] = json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
-    }
+    place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;
     let memory_receipts = crate::memory::turn_receipts(&c, &id_list)?;
     attach_memory_receipts(&c, &mut entries, &memory_receipts)?;
     // A card waiting in another tab is answered there.
-    let approval_event = |event: &Value| {
-        matches!(
-            event["kind"].as_str(),
-            Some("connector_action" | "connector_action_started" | "connector_action_finished")
-        ) && event["data"]["automatic"] != true
-    };
     let mut actions =
         if !history || (reader.is_some() && entries.iter().any(|e| approval_event(&e["event"]))) {
             approvals::in_thread(&a, &c, &id, &q.thread)?
@@ -1123,19 +1104,25 @@ pub async fn forget(
     Query(forget): Query<Forget>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    changeable(&a, &c, &headers, &bot, &task)?;
-    let thread = threads::thread_of(&c, &task)?;
-    let tx = c.unchecked_transaction()?;
-    delete_turn(&tx, &bot, &task)?;
-    if forget.all {
-        answers::delete(&tx, &task)?;
-    } else {
-        answers::gone(&tx, &bot, &thread, &task)?;
-    }
-    tx.commit()?;
-    a.sync.bump_chat(&bot);
+    let (thread, cancelled) = {
+        let c = a.db.lock().unwrap();
+        changeable(&a, &c, &headers, &bot, &task)?;
+        let thread = threads::thread_of(&c, &task)?;
+        let tx = c.unchecked_transaction()?;
+        let cancelled = delete_turn(&tx, &bot, &task)?;
+        if forget.all {
+            answers::delete(&tx, &task)?;
+        } else {
+            answers::gone(&tx, &bot, &thread, &task)?;
+        }
+        tx.commit()?;
+        (thread, cancelled)
+    };
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     a.sync.bump_bots();
+    if cancelled {
+        a.sync.bump_waiting();
+    }
     Ok(Json(json!({ "task_id": task })))
 }
 #[derive(Default, Deserialize)]
@@ -1145,10 +1132,13 @@ pub struct Forget {
     #[serde(default)]
     all: bool,
 }
-fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
-    unretry(c, &execution::retry_sources(c, task)?)?;
+fn delete_turn(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<bool> {
+    let sources = execution::retry_sources(c, task)?;
+    let mut cancelled = crate::approvals::cancel_leaving(c, &[task.to_owned()], true)?;
+    cancelled |= unretry(c, &sources)?;
     leave_chat(c, bot, task)?;
-    crate::memory::unshare(c, task)
+    crate::memory::unshare(c, task)?;
+    Ok(cancelled)
 }
 /// Whether this person may take `task` out of the chat now: it is shown, theirs to change and over.
 fn changeable(
@@ -1166,22 +1156,28 @@ fn changeable(
     if !shown {
         return Err(unknown("找不到这条消息"));
     }
-    if a.hooks.policy().shared(a) {
-        let user = a.hooks.policy().author(a, headers).map(|(user, _)| user);
-        let thread = a.hooks.policy().central_task_thread(c, task)?;
-        a.hooks.policy().central_watch_only(
-            a,
-            (user.as_deref(), a.hooks.policy().admin(headers)),
-            bot,
-            &thread,
-        )?;
+    let policy = a.hooks.policy();
+    if policy.shared(a) {
+        policy.central_same_bot(c, headers, task)?;
+        let thread = policy.central_task_thread(c, task)?;
+        if !policy.central_can_see_thread(a, headers, &thread) {
+            return Err(unknown("找不到这条消息"));
+        }
+        let main = bookmarks::effective_main(a, bot, headers)?;
+        if policy.central_archived_main(&thread, &main) {
+            return Err(conflict("这段主对话已经归档"));
+        }
+        let user = policy.author(a, headers).map(|(user, _)| user);
+        policy.central_watch_only(a, (user.as_deref(), policy.admin(headers)), bot, &thread)?;
     }
     let busy: bool = c.query_row(
-        "SELECT status IN ('queued','running') FROM tasks WHERE id=?1",
+        "SELECT t.status IN ('queued','running')
+             OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status='approved')
+         FROM tasks t WHERE t.id=?1",
         [task],
         |r| r.get(0),
     )?;
-    if busy {
+    if busy || fleet::active_descendants(c, task)? > 0 {
         return Err(conflict("请等这条回复结束后再删除"));
     }
     Ok(())
@@ -1190,8 +1186,9 @@ fn changeable(
 /// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
 /// `forgotten_turns` stays where readers have it (`forgotten`); `$.forgotten_at` dates the
 /// deletion now, with the deletion that comes with it, for the summaries made from them before
-/// (`execution::derived_gone`).
-fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
+/// (`execution::derived_gone`). What still waits on them goes too: returns whether anything did.
+fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<bool> {
+    let cancelled = crate::approvals::cancel_leaving(c, tasks, true)?;
     c.execute(
         "UPDATE bot_messages SET payload=json_set(json_remove(payload,'$.retried'),'$.forgotten_at',
              (SELECT COALESCE(MAX(rowid),0)+1 FROM forgotten_turns))
@@ -1199,7 +1196,7 @@ fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
            AND json_extract(payload,'$.retried') IS NOT NULL",
         [json!(tasks).to_string()],
     )?;
-    Ok(())
+    Ok(cancelled)
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
@@ -1786,3 +1783,6 @@ mod attach_queue_tests {
         assert!(check());
     }
 }
+
+#[cfg(test)]
+mod chat_bug_tests;

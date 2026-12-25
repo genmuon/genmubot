@@ -30,9 +30,12 @@ pub(crate) fn ask_for(s: &mut State, key: &str, edit: impl FnOnce(&mut State) ->
     s.edits.insert(MISSING.into(), TextEdit::new(&at));
 }
 
-/// The mark goes with the first letter typed, so what is typed is part of it.
+/// The mark goes with the first letter typed, so what is typed is part of it, as a hash keyed
+/// for this run: a password must not outlive its own field here.
 fn asked(key: &str, edit: &TextEdit) -> String {
-    format!("{key}\n{}", edit.text)
+    use std::hash::{BuildHasher, RandomState};
+    static KEYED: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{key}\n{:x}", KEYED.hash_one(&edit.text))
 }
 
 /// How a field stands: being typed in, and marked while it is the one [`ask_for`] stopped at.
@@ -107,4 +110,23 @@ pub(crate) fn field_error(k: &Kit, words: impl Into<String>) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_marked_password_is_not_kept_beside_its_field() {
+        let mut s = State::default();
+        ask_for(&mut s, "password", |s| {
+            let edit = s.edits.entry("password".into()).or_default();
+            *edit = TextEdit::new("hunter2").secure();
+            edit
+        });
+        assert!(state(&s, "password", &s.edits["password"]).invalid);
+        assert!(!s.edits[MISSING].text.contains("hunter2"));
+        s.edits.get_mut("password").unwrap().text.push('!');
+        assert!(!state(&s, "password", &s.edits["password"]).invalid);
+    }
 }

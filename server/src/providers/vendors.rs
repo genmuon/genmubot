@@ -432,26 +432,6 @@ fn key_in(a: &App, slot: &str) -> Option<String> {
         .remove("api_key")
         .filter(|key| !key.is_empty())
 }
-pub(super) fn normalize_vendor_models(id: &str, mut listed: Vec<Value>) -> Vec<Value> {
-    if id == GOOGLE || id == VERTEX {
-        for m in &mut listed {
-            if let Some(raw_id) = m["id"].as_str() {
-                let clean = crate::gemini_bridge::normalize_model_id(raw_id);
-                if clean != raw_id {
-                    m["id"] = json!(clean);
-                }
-            }
-            if let Some(raw_name) = m["name"].as_str() {
-                let clean = crate::gemini_bridge::normalize_model_id(raw_name);
-                if clean != raw_name {
-                    m["name"] = json!(clean);
-                }
-            }
-        }
-    }
-    listed
-}
-
 pub(super) fn valid_vendor_key(id: &str, key: &str, allow_op: bool) -> Result<(), ApiError> {
     if !allow_op && key.trim_start().starts_with("op://") {
         return Err(bad("API Key 无效"));
@@ -480,10 +460,7 @@ pub(super) fn valid_vendor_key(id: &str, key: &str, allow_op: bool) -> Result<()
 pub(super) fn vendor_options(r: &rusqlite::Row, selected: Option<&str>) -> rusqlite::Result<Value> {
     let id: String = r.get(0)?;
     let engine: String = r.get(2)?;
-    let listed = normalize_vendor_models(
-        &id,
-        serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-    );
+    let listed: Vec<Value> = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
     let chosen: Option<Vec<Value>> = r
         .get::<_, Option<String>>(6)?
         .and_then(|levels| serde_json::from_str(&levels).ok());
@@ -805,41 +782,37 @@ pub(super) fn clean_loopback_url_for(
     value: &str,
     blocked_ports: &[u16],
 ) -> Result<String, ApiError> {
-    let url = reqwest::Url::parse(value.trim())
-        .map_err(|_| bad("本地模型服务只允许填写本机地址（localhost / 127.0.0.1 / [::1]）"))?;
-    let local = crate::api_bridge::is_loopback_host(&url);
-    if !local
-        || !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(bad(
-            "本地模型服务只允许填写本机地址（localhost / 127.0.0.1 / [::1]）",
-        ));
-    }
-    if url
-        .port_or_known_default()
-        .is_some_and(|port| blocked_ports.contains(&port))
-    {
-        return Err(bad("无效的供应商地址"));
-    }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    vendor_url(value, blocked_ports, true)
 }
 
 /// Keys go to this address, so plain http is only for something on this machine, and never
 /// Genmubot's own local API port(s).
 pub(super) fn clean_url_for(value: &str, blocked_ports: &[u16]) -> Result<String, ApiError> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|_| bad("请填写完整的 https:// 地址"))?;
+    vendor_url(value, blocked_ports, false)
+}
+
+fn vendor_url(value: &str, blocked_ports: &[u16], local_only: bool) -> Result<String, ApiError> {
+    let refused = || {
+        bad(if local_only {
+            "本地模型服务只允许填写本机地址（localhost / 127.0.0.1 / [::1]）"
+        } else {
+            "请填写完整的 https:// 地址"
+        })
+    };
+    let url = reqwest::Url::parse(value.trim()).map_err(|_| refused())?;
     let local = crate::api_bridge::is_loopback_host(&url);
-    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+    let reachable = match url.scheme() {
+        "http" => local,
+        "https" => local || !local_only,
+        _ => false,
+    };
+    if !reachable
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(bad("请填写完整的 https:// 地址"));
+        return Err(refused());
     }
     if local
         && url
@@ -1603,7 +1576,11 @@ pub(super) async fn find_region(
             let messages = crate::api_bridge::anthropic_messages_url(base);
             let request = vendor_client().post(&messages).json(&json!({}));
             if let Err(error) = with_key(request, key, Some(&messages)).await {
-                refused = Err(error.into());
+                let error = String::from(error);
+                // An address that could not be asked may be the one that takes this key.
+                if error != KEY_REJECTED {
+                    refused = Err(error);
+                }
                 continue;
             }
         }
@@ -2238,19 +2215,25 @@ pub async fn update_vendor(
     }
     save_vendor(&a, &id, form).await
 }
-pub async fn delete_vendor(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
-    let mut c = a.db.lock().unwrap();
-    let tx = c.transaction()?;
-    if tx.execute("DELETE FROM model_vendors WHERE id=?1", [&id])? == 0 {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个供应商".into()));
-    }
-    let affected = change_vendor_binding(&tx, &id, None, None)?;
-    tx.execute("DELETE FROM provider_choices WHERE id=?1", [&id])?;
-    if tx.table_exists(Some("main"), "bot_backups")? {
-        tx.execute(
+/// Drops the vendor's row and what names it: whether it was there, and the Bots that ran on it.
+fn remove_vendor(c: &Connection, id: &str) -> rusqlite::Result<(bool, BTreeSet<String>)> {
+    let found = c.execute("DELETE FROM model_vendors WHERE id=?1", [id])? > 0;
+    let affected = change_vendor_binding(c, id, None, None)?;
+    c.execute("DELETE FROM provider_choices WHERE id=?1", [id])?;
+    if c.table_exists(Some("main"), "bot_backups")? {
+        c.execute(
             "DELETE FROM bot_backups WHERE provider=?1",
             [format!("vendor:{id}")],
         )?;
+    }
+    Ok((found, affected))
+}
+pub async fn delete_vendor(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    let mut c = a.db.lock().unwrap();
+    let tx = c.transaction()?;
+    let (found, affected) = remove_vendor(&tx, &id)?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个供应商".into()));
     }
     a.connectors.store.remove(&[&key_slot(&id)]).map_err(bad)?;
     tx.commit()?;
@@ -2342,16 +2325,9 @@ pub async fn company_keys(
             if !PRESETS.iter().any(|p| p.id == id) && !custom_ids.contains(id) {
                 let mut c = a.db.lock().unwrap();
                 let tx = c.transaction()?;
-                let _ = tx.execute("DELETE FROM model_vendors WHERE id=?1", [id]);
-                change_vendor_binding(&tx, id, None, None)?;
-                let _ = tx.execute("DELETE FROM provider_choices WHERE id=?1", [id]);
-                if tx.table_exists(Some("main"), "bot_backups")? {
-                    let _ = tx.execute(
-                        "DELETE FROM bot_backups WHERE provider=?1",
-                        [format!("vendor:{id}")],
-                    );
-                }
+                let (_, affected) = remove_vendor(&tx, id)?;
                 tx.commit()?;
+                notify_vendor_bots(a, affected);
                 a.connectors.store.remove(&[&slot]).map_err(bad)?;
                 a.probes.bump_vendor_version(id);
                 a.warm_pool.evict_provider("codex");

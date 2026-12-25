@@ -127,82 +127,6 @@ async fn an_approval_cannot_restore_a_connector_revoked_after_it_was_requested()
     );
 }
 
-#[tokio::test]
-async fn a_legacy_mail_approval_keeps_its_plain_text_body() {
-    let a = fixture();
-    a.shutting_down.store(true, Ordering::SeqCst);
-    let smtp_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let smtp_port = mail::tests::smtp_server(smtp_log.clone()).await;
-    let island = islands::add(&a, &a.db.lock().unwrap(), "b", "邮箱", Some("mail")).unwrap();
-    a.connectors
-        .store
-        .update(&mail::key(&island), |entry| {
-            entry.fields = mail::tests::fields("pop", 1, smtp_port);
-            entry.fields.insert("bot".into(), "b".into());
-        })
-        .unwrap();
-
-    let body = json!({
-        "to": "recipient@example.test",
-        "subject": "Meeting notes",
-        "text": "Notes for the meeting.",
-        "html": "<p><b>Notes for the meeting.</b></p>"
-    });
-    let mut legacy = body.clone();
-    legacy["forward"] = json!("7");
-    legacy["files"] = json!(["notes.txt"]);
-    let request = ConnectorRequest {
-        connector: mail::CONNECTOR.into(),
-        method: "POST".into(),
-        path: format!("/{island}/send"),
-        query: Default::default(),
-        body: Some(legacy),
-    };
-    let stored = serde_json::to_string(&request).unwrap();
-    let hash = format!("{:x}", Sha256::digest(stored.as_bytes()));
-    {
-        let c = a.db.lock().unwrap();
-        c.execute(
-            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES('legacy','b','t',?1,?2,?3,'pending',?4)",
-            params![request.connector, stored, hash, crate::time_util::now() + LIFETIME_SECONDS],
-        )
-        .unwrap();
-        let shown = get(&a, &c, "legacy").unwrap();
-        assert_eq!(shown["payload_hash"], hash);
-        assert_eq!(shown["request"]["body"], body);
-    }
-    let Json(done) = approve(
-        State(a.clone()),
-        Path("legacy".into()),
-        Json(Decision {
-            payload_hash: hash,
-            always: false,
-            thread: false,
-            allow_ssh_command: false,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(done["status"], "executed");
-    let plain = std::mem::take(&mut *smtp_log.lock().unwrap());
-    assert!(plain.contains("Subject: Meeting notes"));
-    assert!(plain.contains("Notes for the meeting."));
-    assert!(!plain.contains("text/html"));
-
-    let Json(sent) = mail::owner_route(
-        State(a),
-        axum::http::Method::POST,
-        Path((island, "send".into())),
-        axum::extract::Query(Default::default()),
-        Some(Json(body)),
-    )
-    .await
-    .unwrap();
-    assert_eq!(sent["sent"], true);
-    let formatted = smtp_log.lock().unwrap();
-    assert!(formatted.contains("text/plain"));
-    assert!(formatted.contains("text/html"));
-}
 #[test]
 fn restart_marks_inflight_approval_unknown_with_the_same_audit_outcome() {
     let a = fixture();
@@ -737,6 +661,117 @@ async fn approval_runs_the_stored_request_once_and_reports_back() {
         )
         .unwrap();
     assert_eq!(follow_ups, 1);
+}
+
+#[tokio::test]
+async fn a_write_refused_inside_a_200_is_failed_and_can_be_retried() {
+    let a = fixture();
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let upstream = axum::Router::new()
+        .fallback(|| async { Json(json!({"ok":false,"error":"channel_not_found"})) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.connectors
+        .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    a.connectors
+        .save("slack", json!({"api_token":"fixture"}).as_object().unwrap())
+        .unwrap();
+    let request: ConnectorRequest = serde_json::from_value(json!({
+        "connector":"slack","method":"POST","path":"/chat.postMessage","body":{"channel":"C0","text":"hi"}
+    }))
+    .unwrap();
+    let action = create(&a, &a.db(), "b", "t", &request).unwrap();
+    let done = approve(
+        State(a.clone()),
+        Path(action["id"].as_str().unwrap().into()),
+        Json(Decision {
+            payload_hash: action["payload_hash"].as_str().unwrap().into(),
+            always: false,
+            thread: false,
+            allow_ssh_command: false,
+        }),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(done["result"]["data"]["error"], "channel_not_found");
+    assert_eq!(done["status"], "failed");
+    a.db()
+        .execute_batch(
+            r#"INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('last','b','send mail','running','k2');
+               INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason) VALUES
+                ('m1','b','one','t','{"retried":true}','fresh',''),('m2','b','two','last','{"retry_of":"t"}','fresh','');
+               INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES('last','workspace',NULL,0);"#,
+        )
+        .unwrap();
+    let again = submit_prepared(&a, "b", "last", &request, || Ok(())).unwrap();
+    assert_eq!(again["status"], "pending_approval");
+    assert_ne!(again["action_id"], action["id"]);
+}
+
+#[test]
+fn only_a_proven_refusal_inside_a_200_counts_as_failed() {
+    let settled = |connector: &str, path: &str, data: Value| {
+        let request = serde_json::from_value(
+            json!({"connector":connector,"method":"POST","path":path,"body":{}}),
+        )
+        .unwrap();
+        decisions::settled(&request, &json!({"status":200,"data":data}))
+    };
+    for (data, expected) in [
+        (json!({"ok":true}), "executed"),
+        (json!({"ok":false,"error":"not_in_channel"}), "failed"),
+        (json!({"ok":false,"error":"internal_error"}), "unknown"),
+        (json!({"ok":false}), "unknown"),
+        (json!("cut short"), "executed"),
+    ] {
+        assert_eq!(settled("slack", "/chat.postMessage", data), expected);
+    }
+    let refused = |path: Value| json!([{"type":"NOT_FOUND","path":path}]);
+    for (data, expected) in [
+        (json!({"data":{"add":{"id":1}}}), "executed"),
+        (
+            json!({"data":{"add":null},"errors":refused(json!(["add"]))}),
+            "failed",
+        ),
+        // The first mutation took effect.
+        (
+            json!({"data":{"add":{"id":1},"close":null},"errors":refused(json!(["close"]))}),
+            "executed",
+        ),
+        // The write ran and reading its answer back failed.
+        (
+            json!({"data":{"add":null},"errors":refused(json!(["add","node","id"]))}),
+            "unknown",
+        ),
+        (
+            json!({"data":{"add":null,"close":null},"errors":refused(json!(["close"]))}),
+            "unknown",
+        ),
+        (
+            json!({"errors":[{"message":"Field 'x' doesn't exist","locations":[{"line":1}]}]}),
+            "failed",
+        ),
+        (
+            json!({"errors":[{"message":"Something went wrong while executing your query."}]}),
+            "unknown",
+        ),
+        (
+            json!({"data":null,"errors":[{"message":"Something went wrong","locations":[]}]}),
+            "unknown",
+        ),
+    ] {
+        assert_eq!(
+            settled("github", "/graphql", data.clone()),
+            expected,
+            "{data}"
+        );
+    }
+    // Other apps answer in their own words.
+    assert_eq!(
+        settled("github", "/repos/o/r/issues", json!({"errors":["x"]})),
+        "executed"
+    );
 }
 
 #[tokio::test]

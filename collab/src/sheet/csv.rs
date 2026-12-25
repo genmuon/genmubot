@@ -10,9 +10,9 @@ use super::{MAX_COL, MAX_ROW};
 /// The largest file a space holds; edits far out to the right or bottom would make more.
 const LARGEST: usize = 25 * 1024 * 1024;
 
-pub(super) struct Field<'a> {
+pub(crate) struct Field<'a> {
     /// As the file writes it.
-    raw: &'a str,
+    pub raw: &'a str,
     pub value: String,
     /// What comes after it: the separator, a line end, or nothing at the end of the file.
     after: &'a str,
@@ -22,7 +22,7 @@ pub(super) struct Field<'a> {
     open: bool,
 }
 
-pub(super) fn fields(text: &str, comma: char) -> impl Iterator<Item = Field<'_>> {
+pub(crate) fn fields(text: &str, comma: char) -> impl Iterator<Item = Field<'_>> {
     let mut from = 0;
     // A separator at the very end has an empty field after it, a line end nothing.
     let mut more = !text.is_empty();

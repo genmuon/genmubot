@@ -356,6 +356,10 @@ impl Chat {
         let mut path = self.path(bot, thread, false)?;
         if self.can_poll_delta_only(bot, thread, room) {
             path.push_str("&delta_only=true");
+            // The server answers in full when more than the running reply changed since.
+            if let Some(details) = self.body["details"].as_u64() {
+                path.push_str(&format!("&details={details}"));
+            }
         }
         Some(path)
     }
@@ -527,6 +531,9 @@ impl Chat {
 
     fn accept(&mut self, result: Value, before: bool) -> Result<bool, String> {
         if self.unchanged(&result, before) {
+            if let Some(details) = result.get("details") {
+                self.body["details"] = details.clone();
+            }
             return Ok(false);
         }
         self.merge(result, before)?;
@@ -928,7 +935,7 @@ impl Chat {
 
 enum ChatRead {
     Live { deadline: Instant, path: String },
-    Older(Option<SearchLocation>),
+    Older(Option<(SearchLocation, u64)>),
     MainAfterClosed(String),
 }
 
@@ -2073,19 +2080,44 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.backend.restart();
     }
 
+    fn finish_resume(&mut self) {
+        if let Some(poll) = self.chat_poll.take() {
+            match poll.read {
+                ChatRead::MainAfterClosed(tab) => {
+                    if let Some(bot) = self.selected.clone() {
+                        self.emit(Event::MainAfterClosedTab {
+                            view: self.chat_view,
+                            bot,
+                            tab,
+                            result: Err("无法确认主对话，正在重新读取。".into()),
+                        });
+                    }
+                }
+                ChatRead::Older(Some((location, serial))) => {
+                    self.emit(Event::SearchPage {
+                        location,
+                        serial,
+                        reply: Err("搜索结果无法读取，请重试。".into()),
+                    });
+                }
+                ChatRead::Live { .. } | ChatRead::Older(None) => {}
+            }
+        }
+        self.list_poll = None;
+        self.list_failures = 0;
+        self.chat_failures = 0;
+        self.reset_sync_state();
+        self.next_lists = Instant::now();
+        self.next_chat = Instant::now();
+    }
+
     fn run(&mut self) {
         loop {
             if self.control.is_quitting() {
                 break;
             }
             if self.backend.finish_resume() {
-                self.chat_poll = None;
-                self.list_poll = None;
-                self.list_failures = 0;
-                self.chat_failures = 0;
-                self.reset_sync_state();
-                self.next_lists = Instant::now();
-                self.next_chat = Instant::now();
+                self.finish_resume();
             }
             let state = self.backend.state();
             self.sync_backend_state(&state);
@@ -2209,6 +2241,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
 
     fn complete_send(&mut self, reply: Result<SendReceipt, String>) {
         let send = self.sending.take().unwrap();
+        if reply.is_ok()
+            && let Some(request_id) = send.request_id.as_deref()
+        {
+            self.retries.retain(|_, id| id != request_id);
+        }
         if mutation_api(&self.api, send.scope.session).is_ok() {
             let active_conversation = self.selected.as_deref()
                 == Some(send.scope.conversation.bot.as_str())
@@ -3234,7 +3271,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.next_chat = Instant::now();
             }
             Action::ReadPanel(path) => return self.handle_read_panel(session, path),
-            Action::FindOlder(location) => {
+            Action::FindOlder { location, serial } => {
                 let scope = &location.scope;
                 let conversation = &scope.conversation;
                 let matches = self.selected.as_deref() == Some(conversation.bot.as_str())
@@ -3251,18 +3288,20 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             client,
                             path,
                             None,
-                            ChatRead::Older(Some(location)),
+                            ChatRead::Older(Some((location, serial))),
                             self.wake.clone(),
                         ));
                     } else {
                         self.emit(Event::SearchPage {
                             location,
+                            serial,
                             reply: Ok(None),
                         });
                     }
                 } else {
                     self.emit(Event::SearchPage {
                         location,
+                        serial,
                         reply: Err("搜索会话已经改变。".into()),
                     });
                 }
@@ -3870,9 +3909,10 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             }
                             self.chat.accept(result, true)
                         });
-                    if let Some(location) = location {
+                    if let Some((location, serial)) = location {
                         self.emit(Event::SearchPage {
                             location,
+                            serial,
                             reply: reply.map(|changed| {
                                 changed.then(|| {
                                     Box::new(self.chat.prepare(
@@ -5959,6 +5999,180 @@ pub(super) fn parse_search_results(
 }
 
 #[cfg(test)]
+pub(super) fn run_finish_resume_with_main_after_closed(tab: &str) -> Vec<Event> {
+    let (mut worker, events) = etag_tests::test_worker();
+    let (_tx, rx) = mpsc::channel();
+    worker.selected = Some("alpha".into());
+    worker.thread = Some(tab.to_owned());
+    worker.chat_view = 9;
+    worker.chat_poll = Some(ChatPoll {
+        read: ChatRead::MainAfterClosed(tab.to_owned()),
+        reply: rx,
+    });
+    worker.finish_resume();
+    assert!(worker.chat_poll.is_none());
+    events.try_iter().collect()
+}
+
+#[cfg(test)]
+pub(super) fn run_finish_resume_with_find_older(
+    location: SearchLocation,
+    serial: u64,
+) -> Vec<Event> {
+    let (mut worker, events) = etag_tests::test_worker();
+    let (_tx, rx) = mpsc::channel();
+    worker.selected = Some(location.scope.conversation.bot.clone());
+    worker.chat_poll = Some(ChatPoll {
+        read: ChatRead::Older(Some((location, serial))),
+        reply: rx,
+    });
+    worker.finish_resume();
+    assert!(worker.chat_poll.is_none());
+    events.try_iter().collect()
+}
+
+#[cfg(test)]
+pub(super) fn run_retry_send_completion_cycle(
+    snapshot: &crate::composition::SendSnapshot,
+) -> (String, String, String) {
+    let (mut worker, _events) = etag_tests::test_worker();
+    let first = retry_request(snapshot, &mut worker.retries).unwrap();
+    let first_id = first.body.as_ref().unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Transient failure must retain the idempotency key for safe retry.
+    let (_tx1, rx1) = mpsc::channel();
+    worker.sending = Some(SendPoll {
+        request_id: Some(first_id.clone()),
+        scope: snapshot.scope.clone(),
+        origin: SendOrigin::Composer,
+        snapshot: None,
+        operation: 1,
+        sent: None,
+        unsent: None,
+        reply: rx1,
+    });
+    worker.complete_send(Err("network timeout".into()));
+    let after_err = retry_request(snapshot, &mut worker.retries).unwrap();
+    let after_err_id = after_err.body.as_ref().unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Successful send must clear the cached retry key so a 2nd Regenerate gets a new ID.
+    let (_tx2, rx2) = mpsc::channel();
+    worker.sending = Some(SendPoll {
+        request_id: Some(after_err_id.clone()),
+        scope: snapshot.scope.clone(),
+        origin: SendOrigin::Composer,
+        snapshot: None,
+        operation: 2,
+        sent: None,
+        unsent: None,
+        reply: rx2,
+    });
+    worker.complete_send(Ok(SendReceipt {
+        task_id: "task-regen-1".into(),
+        message: None,
+        task: None,
+    }));
+    let second = retry_request(snapshot, &mut worker.retries).unwrap();
+    let second_id = second.body.as_ref().unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (first_id, after_err_id, second_id)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn run_mutation_job_against_ok_server(
+    build_job: impl FnOnce(u32) -> MutationJob,
+) -> (u32, Result<UiApply, String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let home = tempfile::tempdir().unwrap();
+    let (server, session) = crate::controller::tests::ready_backend(port, home.path());
+    let mut raw_api = Api::new(port, server.clone(), Some(session));
+    raw_api.csrf = "fixture-csrf-token".into();
+    let api = Some(raw_api);
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let http_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut content_len = 0usize;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        line.clear();
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let body = r#"{"ok":true,"csrf":"test-csrf"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let job = build_job(session);
+    let mut chat = Chat::default();
+    let mut cache = ChatCache::default();
+    let mut create_attempt = None;
+    let mut providers_watched = false;
+    let mut refresh_providers = false;
+    let mut cli_watch = CliStatusWatch::default();
+    let hooks = crate::hooks::default_hooks();
+    let emit = |_: Event| {};
+    let mut ctx = MutationContext {
+        api: &api,
+        session,
+        selected: Some("alpha"),
+        thread: None,
+        chat: &mut chat,
+        cache: &mut cache,
+        create_attempt: &mut create_attempt,
+        providers_watched: &mut providers_watched,
+        refresh_providers: &mut refresh_providers,
+        cli_watch: &mut cli_watch,
+        hooks: hooks.as_ref(),
+        emit: &emit,
+        lifecycle: MutationLifecycle::None,
+    };
+    let out = (job.execute)(&mut ctx);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = http_thread.join();
+    server.quit();
+    (session, out)
+}
+
+#[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
 
@@ -6817,6 +7031,25 @@ mod etag_tests {
             .filter(|e| e["kind"] == "user_message" && e["task_id"] == "t-fast")
             .count();
         assert_eq!(user_fast_count, 1);
+
+        // What a full reply said about its details goes back with the next short poll, also when
+        // nothing else in it was new, and a short reply keeps it.
+        for (details, delta_only) in [(4, false), (5, false), (9, true)] {
+            let mut reply = chat.body.clone();
+            reply["entries"] = json!([]);
+            reply["details"] = json!(details);
+            if delta_only {
+                reply = json!({"delta_only": true, "next_cursor": 8, "has_more": false});
+            }
+            assert!(!chat.accept(reply, false).unwrap());
+            assert_eq!(
+                chat.live_path("alpha", None, false),
+                Some(format!(
+                    "/bots/alpha/chat?after=8&delta_only=true&details={}",
+                    details.min(5)
+                ))
+            );
+        }
 
         // Once the server omits delta_only on completion, full metadata replacement resumes.
         chat.merge(

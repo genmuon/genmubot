@@ -391,27 +391,58 @@ impl Hub {
                 .as_ref()
                 .is_err_and(|error| *error == unauthorized(c))
         };
-        let mut answer = self.mcp_once(a, c, method, params.clone()).await;
-        // The token may only be stale, whatever its expiry said: trade the refresh token once.
-        // Nothing ran on a 401, so asking again repeats no work.
-        if refused(&answer) && self.expire(c, None) {
-            answer = self.mcp_once(a, c, method, params).await;
+        let test_mode = self.allow_test(a);
+        let mut token = self.token(a, c).await?;
+        let mut answer = self
+            .mcp_with_token(test_mode, c, method, params.clone(), &token)
+            .await;
+        // The token may only be stale, whatever its expiry said. Nothing ran on a 401, so asking
+        // again repeats no work.
+        if refused(&answer) {
+            if let Some(next) = self.next_token(a, c, &token, false).await? {
+                token = next;
+                answer = self
+                    .mcp_with_token(test_mode, c, method, params, &token)
+                    .await;
+            }
         }
         if refused(&answer) {
-            self.lost(c, &unauthorized(c), None);
+            self.turned_away(c, &token);
         }
         answer
     }
-    async fn mcp_once(
+    /// The token to ask once more with after a 401 on `used`: the refresh token is traded while
+    /// `used` is still the stored one. Another request may have traded it already, and what it
+    /// got is used as it is, unless the caller is `bound` to the sign-in `used` came from.
+    async fn next_token(
         &self,
         a: &crate::App,
         c: &Connector,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        let token = self.token(a, c).await?;
-        self.mcp_with_token(self.allow_test(a), c, method, params, &token)
-            .await
+        used: &str,
+        bound: bool,
+    ) -> Result<Option<String>, String> {
+        let replaced = || {
+            self.store.with_entry(c.vault, |e| {
+                e.and_then(|e| e.fields.get("access_token"))
+                    .is_some_and(|token| token != used)
+            })
+        };
+        if !self.expire(c, Some(used)) && (bound || !replaced()) {
+            return Ok(None);
+        }
+        self.token_from(a, c, bound.then_some(used)).await.map(Some)
+    }
+    /// A 401 on `used` says nothing about a sign-in stored since. A pasted key has no access
+    /// token to compare.
+    fn turned_away(&self, c: &Connector, used: &str) {
+        let saved = self.store.get(c.vault).filter(|e| {
+            e.fields
+                .get("access_token")
+                .is_none_or(|token| token == used)
+        });
+        if let Some(saved) = saved {
+            self.lost(c, &unauthorized(c), Some(&saved.fields));
+        }
     }
     /// Use the token we checked, including on a retry after a 401. A second administrator
     /// can replace the Notion workspace while the first one still has a page open.
@@ -827,7 +858,16 @@ impl Hub {
         request: &Request,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
-        self.request_scoped(a, request, timeout, None).await
+        self.request_scoped(a, request, timeout, None, RESPONSE_LIMIT)
+            .await
+    }
+    /// For the owner's own widgets, which read more than a Bot is handed: a busy calendar week.
+    pub(crate) async fn request_whole(
+        &self,
+        a: &crate::App,
+        request: &Request,
+    ) -> Result<Value, String> {
+        self.request_scoped(a, request, None, None, MCP_LIMIT).await
     }
 
     /// Only trusted server queries with fixed GraphQL documents may enter here. The named input
@@ -862,6 +902,8 @@ impl Hub {
                 repositories,
                 directory,
             }),
+            // Read by this server, never handed to a Bot whole. One comment may run to 64 KiB.
+            8 * MCP_LIMIT,
         )
         .await
     }
@@ -872,16 +914,17 @@ impl Hub {
         request: &Request,
         timeout: Option<Duration>,
         github_query: Option<GitHubQuery<'_>>,
+        limit: usize,
     ) -> Result<Value, String> {
         let c = self.connector(&request.connector)?;
         if c.auth == Auth::Mcp {
             let result = self.call_tool(a, request).await?;
             let status = if result["isError"] == true { 500 } else { 200 };
             let text = result.to_string();
-            return Ok(if text.len() <= RESPONSE_LIMIT {
+            return Ok(if text.len() <= limit {
                 json!({"status": status, "data": result, "truncated": false})
             } else {
-                let cut = text.floor_char_boundary(RESPONSE_LIMIT);
+                let cut = text.floor_char_boundary(limit);
                 json!({"status": status, "data": text[..cut], "truncated": true})
             });
         }
@@ -890,7 +933,7 @@ impl Hub {
             return self.onepassword(a, request).await;
         }
         let reply = self
-            .rest(a, c, request, timeout, github_query, RESPONSE_LIMIT)
+            .rest(a, c, request, timeout, github_query, limit)
             .await?;
         reply.view(request)
     }
@@ -1024,42 +1067,36 @@ impl Hub {
                 github_query,
             )
             .await?;
+        let refused = |response: &Option<reqwest::Response>| {
+            response
+                .as_ref()
+                .is_none_or(|response| response.status() == 401)
+        };
         // A 401 from the selected installation list or the actual request gets one refresh.
-        let expected_token = (team_github || directory.is_some()).then_some(token.as_str());
-        if response
-            .as_ref()
-            .is_none_or(|response| response.status() == 401)
-            && self.expire(c, expected_token)
-        {
-            token = self.token_from(a, c, expected_token).await?;
-            response = self
-                .rest_scoped(
-                    test_mode,
-                    c,
-                    request,
-                    &token,
-                    timeout,
-                    installation,
-                    github_query,
-                )
-                .await?;
+        if refused(&response) {
+            let bound = team_github || directory.is_some();
+            if let Some(next) = self.next_token(a, c, &token, bound).await? {
+                token = next;
+                response = self
+                    .rest_scoped(
+                        test_mode,
+                        c,
+                        request,
+                        &token,
+                        timeout,
+                        installation,
+                        github_query,
+                    )
+                    .await?;
+            }
         }
-        if response
-            .as_ref()
-            .is_none_or(|response| response.status() == 401)
-        {
-            let expected = if let Some(id) = installation {
-                Some(self.team_github_entry(&token, id)?)
+        if refused(&response) {
+            if let Some(id) = installation {
+                self.team_github_entry(&token, id)?;
             } else if directory.is_some() {
-                Some(self.github_grant(&token).ok_or("授权会话已经改变。")?)
-            } else {
-                None
-            };
-            self.lost(
-                c,
-                &unauthorized(c),
-                expected.as_ref().map(|entry| &entry.fields),
-            );
+                self.github_grant(&token).ok_or("授权会话已经改变。")?;
+            }
+            self.turned_away(c, &token);
         }
         let response = response.ok_or("GitHub 安装已不可用，请重新连接团队 GitHub。")?;
         let reply = Reply::read(response, limit, token, installation).await?;
@@ -2123,43 +2160,33 @@ pub(super) async fn read_stdio_response<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     expected_id: u64,
     name: &str,
-    timeout: Duration,
 ) -> Result<Value, String> {
-    tokio::time::timeout(timeout, async {
-        let mut remaining_bytes = STDIO_MAX_TOTAL_BYTES;
-        let mut lines_read = 0usize;
-        loop {
-            if lines_read >= STDIO_MAX_LINES {
-                return Err(format!(
-                    "{name}: stdio MCP output exceeded {STDIO_MAX_LINES} lines without answering"
-                ));
-            }
-            let Some(line) =
-                read_bounded_line(reader, STDIO_MAX_LINE_BYTES, &mut remaining_bytes).await?
-            else {
-                return Err(format!("{name}: stdio process exited before answering"));
-            };
-            lines_read += 1;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                // Skip non-JSON log lines that some stdio servers print to stdout.
-                continue;
-            };
-            if is_jsonrpc_response(&msg, expected_id) {
-                if trimmed.len() > MCP_LIMIT {
-                    return Err(format!(
-                        "{name}: stdio MCP response exceeds {MCP_LIMIT} byte limit"
-                    ));
-                }
-                return Ok(msg);
-            }
+    let mut remaining_bytes = STDIO_MAX_TOTAL_BYTES;
+    let mut lines_read = 0usize;
+    loop {
+        if lines_read >= STDIO_MAX_LINES {
+            return Err(format!(
+                "{name}: stdio MCP output exceeded {STDIO_MAX_LINES} lines without answering"
+            ));
         }
-    })
-    .await
-    .map_err(|_| format!("{name}: stdio MCP request timed out"))?
+        let Some(line) =
+            read_bounded_line(reader, STDIO_MAX_LINE_BYTES, &mut remaining_bytes).await?
+        else {
+            return Err(format!("{name}: stdio process exited before answering"));
+        };
+        lines_read += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            // Skip non-JSON log lines that some stdio servers print to stdout.
+            continue;
+        };
+        if is_jsonrpc_response(&msg, expected_id) {
+            return Ok(msg);
+        }
+    }
 }
 
 async fn write_stdio_line(
@@ -2282,8 +2309,7 @@ pub(super) async fn mcp_stdio_with_timeouts(
         }
     };
 
-    let total_timeout = init_timeout.saturating_add(call_timeout);
-    let outcome = tokio::time::timeout(total_timeout, async {
+    let outcome = async {
         let mut stdin = child
             .stdin
             .take()
@@ -2306,7 +2332,7 @@ pub(super) async fn mcp_stdio_with_timeouts(
         });
         let mut init_resp = tokio::time::timeout(init_timeout, async {
             write_stdio_line(&mut stdin, &init_req, name).await?;
-            read_stdio_response(&mut reader, 1, name, init_timeout).await
+            read_stdio_response(&mut reader, 1, name).await
         })
         .await
         .map_err(|_| format!("{name}: stdio MCP request timed out"))??;
@@ -2331,11 +2357,20 @@ pub(super) async fn mcp_stdio_with_timeouts(
         let mut reply = tokio::time::timeout(call_timeout, async {
             write_stdio_line(&mut stdin, &initialized, name).await?;
             write_stdio_line(&mut stdin, &call_req, name).await?;
-            read_stdio_response(&mut reader, 2, name, call_timeout).await
+            read_stdio_response(&mut reader, 2, name).await
         })
         .await
         .map_err(|_| format!("{name}: stdio MCP request timed out"))??;
+        let listed = (method == "tools/list")
+            .then(|| reply["result"]["tools"].as_array().cloned())
+            .flatten();
         redact_env(&mut reply, env_map);
+        // A tool is called by the name its server gave it, so that one stays as it came.
+        for (index, tool) in listed.into_iter().flatten().enumerate() {
+            if tool["name"].is_string() {
+                reply["result"]["tools"][index]["name"] = tool["name"].clone();
+            }
+        }
         drop(stdin);
 
         if let Some(message) = jsonrpc_error_message(&reply) {
@@ -2345,10 +2380,8 @@ pub(super) async fn mcp_stdio_with_timeouts(
             .get_mut("result")
             .map(Value::take)
             .ok_or_else(|| format!("{name} returned an unreadable answer"))
-    })
-    .await
-    .map_err(|_| format!("{name}: stdio MCP request timed out"))
-    .and_then(|res| res);
+    }
+    .await;
 
     // Terminate the entire process group / Job Object before waiting so grandchildren never leak.
     #[cfg(unix)]

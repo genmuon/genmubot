@@ -733,22 +733,22 @@ pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry
     if s.is_room_selected() {
         super::coordination::open_records(s);
     }
-    if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
+    if let Some(index) = s
+        .messages
+        .iter()
+        .position(|m| crate::presentation::has_entry(m, entry_id))
+    {
+        s.search.location = None;
+        let key = s.message_key_at(index).into_owned();
+        s.flash_search_card(index, entry_id, None, tx);
+        tx.scroll_center_in_instant("chat-scroll", key);
+    } else if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
         s.search.location = Some(crate::model::SearchLocation {
             scope: crate::composition::Scope::new(session, bot.to_owned(), s.thread.as_deref()),
             entry_id,
             assistant: true,
             card: None,
         });
-    }
-    if let Some(index) = s
-        .messages
-        .iter()
-        .position(|m| crate::presentation::has_entry(m, entry_id))
-    {
-        let key = s.message_key_at(index).into_owned();
-        s.flash_search_card(index, entry_id, None, tx);
-        tx.scroll_center_in_instant("chat-scroll", key);
     }
 }
 

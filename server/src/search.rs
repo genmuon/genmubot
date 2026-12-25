@@ -31,9 +31,9 @@ const RECALLED: Window = Window {
     shown: 600,
 };
 
-/// Finding inside one conversation steps through every match, so only where each one is counts.
+/// Finding inside one conversation steps through matches up to a bounded cap.
 const FOUND: Window = Window {
-    hits: usize::MAX,
+    hits: 1000,
     before: 0,
     shown: 0,
 };
@@ -168,11 +168,12 @@ fn entry_spoken_text(
     user_content: Option<String>,
     event_kind: Option<&str>,
     event_data: Option<&str>,
+    origin: Option<&str>,
 ) -> Option<String> {
     if kind == "user_message" {
         user_content
     } else if event_kind == Some("output") {
-        event_data.and_then(spoken)
+        event_data.and_then(|data| searchable_output(data, origin))
     } else {
         None
     }
@@ -201,7 +202,8 @@ pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
                     e.data,
                     bm.rowid,
                     (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
-                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
+                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%',
+                    bm.origin
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
@@ -214,10 +216,17 @@ pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
             let event_data: Option<String> = r.get(3)?;
             let msg_rowid: Option<i64> = r.get(4)?;
             let excluded: bool = r.get(5)?;
+            let origin: Option<String> = r.get(6)?;
             let text = if excluded {
                 None
             } else {
-                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref())
+                entry_spoken_text(
+                    &kind,
+                    content,
+                    event_kind.as_deref(),
+                    event_data.as_deref(),
+                    origin.as_deref(),
+                )
             };
             Ok((text, msg_rowid))
         })
@@ -306,7 +315,8 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
                     e.kind,
                     e.data,
                     (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
-                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
+                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%',
+                    bm.origin
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
@@ -323,10 +333,17 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
             let event_kind: Option<String> = r.get(3)?;
             let event_data: Option<String> = r.get(4)?;
             let excluded: bool = r.get(5)?;
+            let origin: Option<String> = r.get(6)?;
             let text = if excluded {
                 None
             } else {
-                entry_spoken_text(&kind, content, event_kind.as_deref(), event_data.as_deref())
+                entry_spoken_text(
+                    &kind,
+                    content,
+                    event_kind.as_deref(),
+                    event_data.as_deref(),
+                    origin.as_deref(),
+                )
             };
             upsert_fts(&tx, id, text.as_deref())?;
             cursor = id;
@@ -444,6 +461,24 @@ pub fn spoken(data: &str) -> Option<String> {
         .map(readable_reply)
 }
 
+/// Non-Codex fork seeds (`origin == "handoff"`) and compaction fallback summaries emit only a
+/// terminal `result` event with no separate `assistant` message; index and search those summaries
+/// without duplicating normal assistant replies.
+fn seeded_summary(data: &str, origin: Option<&str>) -> Option<String> {
+    let v: Value = serde_json::from_str(data).ok()?;
+    if v["type"] != "result" || crate::bot_workbench::output_failed(&v) {
+        return None;
+    }
+    if origin != Some("handoff") && v["compact_fallback"] != true {
+        return None;
+    }
+    runner::final_reply("claude", &v).map(readable_reply)
+}
+
+fn searchable_output(data: &str, origin: Option<&str>) -> Option<String> {
+    spoken(data).or_else(|| seeded_summary(data, origin))
+}
+
 pub(crate) fn readable_reply(text: String) -> String {
     let stripped = bot_config::strip_cat_actions(&text);
     match genmubot_widget::reply::readable(&stripped) {
@@ -521,7 +556,8 @@ fn first_line_preview(text: &str) -> String {
 
 #[cfg(test)]
 fn find(c: &Connection, q: &str) -> rusqlite::Result<Vec<Value>> {
-    scan(c, q, &Scope::default(), &LISTED)
+    let fts_ready = sync_index_step(c, SYNC_BATCH_SIZE)?;
+    scan_with_sync(c, q, &Scope::default(), &LISTED, fts_ready)
 }
 
 /// Which chats a search reads: one Bot's only, without one run, and without the special Bots'.
@@ -538,19 +574,16 @@ struct Scope<'a> {
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
 /// session, so a new chat finds what another Bot did. A special Bot reads only its own, and no
 /// other Bot reads a special Bot's. The run that asks is left out, or its own question would be
-/// the first hit.
-pub fn recall(
-    a: &crate::App,
-    c: &Connection,
-    bot: &str,
-    task: &str,
-    q: &str,
-) -> Result<Value, String> {
+/// the first hit. It locks for itself, so the caller must not hold the database: a scan of a long
+/// history must not keep every other run from writing.
+pub fn recall(a: &crate::App, bot: &str, task: &str, q: &str) -> Result<Value, String> {
     let q = q.trim();
     if q.is_empty() || q.len() > 200 {
         return Err("Give one word or short phrase to search for".into());
     }
     let failed = |_| "Could not search chats".to_string();
+    let fts_ready = sync_index_chunked(a).map_err(failed)?;
+    let c = &a.read_db();
     // The team Bots' workbench holds Bots shared with different scopes and members' private chats.
     let shared = a.hooks.policy().shared(a);
     let alone = shared || crate::special::is(c, bot).map_err(failed)?;
@@ -563,7 +596,7 @@ pub fn recall(
         thread: thread.as_deref(),
         ..Scope::default()
     };
-    let hits = scan(c, q, &scope, &RECALLED).map_err(failed)?;
+    let hits = scan_with_sync(c, q, &scope, &RECALLED, fts_ready).map_err(failed)?;
     let hits: Vec<Value> = hits
         .iter()
         .map(|hit| {
@@ -577,6 +610,7 @@ pub fn recall(
     Ok(json!({"hits":hits}))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_hits(
     mut rows: rusqlite::Rows<'_>,
     q: &str,
@@ -585,13 +619,13 @@ fn collect_hits(
     main_cache: &mut HashMap<String, String>,
     hits: &mut Vec<Value>,
     seen: &mut HashSet<i64>,
-) -> rusqlite::Result<()> {
+    replies: &mut HashMap<(String, String), usize>,
+) -> rusqlite::Result<bool> {
     if hits.len() >= window.hits {
-        return Ok(());
+        return Ok(false);
     }
     let shared_viewer = scope.viewer.filter(|(a, _)| a.hooks.policy().shared(a));
-    // A reply can be stored again as it grows, and the chat shows the last one only.
-    let mut replies = HashSet::new();
+    let mut mutated = false;
     while let Some(r) = rows.next()? {
         let entry_id: i64 = r.get(0)?;
         if seen.contains(&entry_id) {
@@ -621,8 +655,11 @@ fn collect_hits(
         }
         let event: Option<String> = r.get(5)?;
         let data: Option<String> = r.get(6)?;
+        let origin: Option<String> = r.get(10)?;
         let text = match (&event, &data) {
-            (Some(kind), Some(data)) if kind == "output" => spoken(data),
+            (Some(kind), Some(data)) if kind == "output" => {
+                searchable_output(data, origin.as_deref())
+            }
             (Some(_), _) => None,
             (None, _) => r.get(3)?,
         };
@@ -630,6 +667,11 @@ fn collect_hits(
             continue;
         };
         let user = r.get::<_, String>(2)? == "user_message";
+        let task: String = r.get(9)?;
+        let reply = data
+            .filter(|_| !user)
+            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+            .and_then(|event| event["message"]["id"].as_str().map(str::to_owned));
         seen.insert(entry_id);
         let mut hit = json!({
             "entry_id": entry_id,
@@ -641,22 +683,27 @@ fn collect_hits(
             "thread": shown_thread,
         });
         if scope.shown.is_some() {
-            let task: String = r.get(9)?;
-            let reply = data
-                .filter(|_| !user)
-                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-                .and_then(|event| event["message"]["id"].as_str().map(str::to_owned));
-            if reply.is_some_and(|id| !replies.insert((task.clone(), id))) {
+            hit["task_id"] = task.clone().into();
+        }
+        // A reply can be stored again as it grows; keep only the newest snapshot across passes.
+        if let Some(id) = reply {
+            let key = (task, id);
+            if let Some(&idx) = replies.get(&key) {
+                if entry_id > hits[idx]["entry_id"].as_i64().unwrap_or(i64::MIN) {
+                    hits[idx] = hit;
+                    mutated = true;
+                }
                 continue;
             }
-            hit["task_id"] = task.into();
+            replies.insert(key, hits.len());
         }
         hits.push(hit);
+        mutated = true;
         if hits.len() >= window.hits {
             break;
         }
     }
-    Ok(())
+    Ok(mutated)
 }
 
 /// CROSS keeps the match outermost. For one Bot SQLite would otherwise run it again for each of
@@ -684,6 +731,7 @@ fn scan_with_sync(
     };
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
+    let mut replies = HashMap::new();
     let mut main_cache = HashMap::new();
     let mut search = |fts: Option<String>, hits: &mut Vec<Value>| {
         let (source, order, predicate, term, output) = if let Some(expr) = fts {
@@ -717,7 +765,7 @@ fn scan_with_sync(
         // A room shows a member's reply in its only tab, even when the task ran in another.
         let mut query = c.prepare_cached(&format!(
             "SELECT ce.id,ce.bot_id,ce.kind,{content},ce.created_at,e.kind,e.data,
-                    CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id
+                    CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id,bm.origin
              FROM {source}
              JOIN bots b ON b.id=ce.bot_id
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
@@ -739,26 +787,30 @@ fn scan_with_sync(
             scope.thread,
             crate::rooms::PROVIDER,
         ])?;
-        collect_hits(rows, q, window, scope, &mut main_cache, hits, &mut seen)
+        collect_hits(
+            rows,
+            q,
+            window,
+            scope,
+            &mut main_cache,
+            hits,
+            &mut seen,
+            &mut replies,
+        )
     };
     if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
         search(Some(expr), &mut hits)?;
         // Indexed ASCII terms are prefixes. Only fill remaining slots with infix matches.
-        if hits.len() == window.hits || !q.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+        if hits.len() >= window.hits || !q.chars().any(|ch| ch.is_ascii_alphanumeric()) {
             return Ok(hits);
         }
     }
     let before = hits.len();
-    search(None, &mut hits)?;
-    if before > 0 && hits.len() > before {
+    let mutated = search(None, &mut hits)?;
+    if before > 0 && mutated {
         hits.sort_by(|a, b| b["entry_id"].as_i64().cmp(&a["entry_id"].as_i64()));
     }
     Ok(hits)
-}
-
-fn scan(c: &Connection, q: &str, scope: &Scope, window: &Window) -> rusqlite::Result<Vec<Value>> {
-    let fts_ready = sync_index_step(c, SYNC_BATCH_SIZE)?;
-    scan_with_sync(c, q, scope, window, fts_ready)
 }
 
 fn is_searchable_text_file(name: &str) -> bool {
@@ -964,30 +1016,14 @@ struct MemoryBot {
 fn collect_memory_targets(
     c: &Connection,
     bot_id: Option<&str>,
-) -> rusqlite::Result<(Option<String>, Vec<MemoryBot>)> {
+) -> Result<(Option<String>, Vec<MemoryBot>), ApiError> {
     let shared = if bot_id.is_none() {
         Some(crate::memory::shared_text(c)?)
     } else {
         None
     };
-    let mut stmt = c.prepare(
-        "SELECT b.id, b.name
-         FROM bots b
-         JOIN managed_bot_workspaces w ON w.bot_id=b.id
-         LEFT JOIN bot_metadata m ON m.bot_id=b.id
-         WHERE m.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1)
-         ORDER BY b.created_at, b.id",
-    )?;
-    let rows = stmt
-        .query_map([bot_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut bots = Vec::new();
-    for (id, name) in rows {
-        if crate::special::is(c, &id)? {
-            continue;
-        }
+    for (id, name) in space::visible_bots(c, bot_id)? {
         let memory_path = crate::memory::hidden(c, &id, false).ok();
         let persona_path = crate::memory::hidden(c, &id, true).ok();
         let skills_dir = crate::memory::file(c, &id, "skills").ok();
@@ -1208,7 +1244,7 @@ pub async fn search(
 
     let app_bg = a.clone();
     let (hits, space_hits, memory_hits, widgets) =
-        tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let fts_ready = if want_chat {
                 sync_index_chunked(&app_bg)?
             } else {
@@ -1325,6 +1361,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bots_search_reads_while_another_run_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.sqlite3");
+        fixture()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let c = Connection::open(&path).unwrap();
+        init_db(&c).unwrap();
+        let a = crate::app(c);
+        // Too few indexed matches for a Latin word, so this also scans every entry.
+        let find = |a: &App| recall(a, "b", "asking", "ello").unwrap()["hits"].take();
+        assert_eq!(find(&a).as_array().unwrap().len(), 1);
+
+        let writing = a.db.lock().unwrap();
+        let (found, waits) = std::sync::mpsc::channel();
+        let reader = a.clone();
+        std::thread::spawn(move || found.send(find(&reader)));
+        let hits = waits.recv_timeout(std::time::Duration::from_secs(20));
+        drop(writing);
+        assert_eq!(hits.unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn reply_card_search_reads_both_event_shapes_and_finds_visible_calculated_text() {
         let c = fixture();
         let msg="```genmubot-card\n[{\"t\":\"slider\",\"p\":{\"key\":\"n\",\"value\":12}},{\"t\":\"stat\",\"p\":{\"label\":\"Elapsed\",\"value\":{\"field\":\"n\",\"mul\":5,\"suffix\":\" hours\"}}}]\n```";
@@ -1353,7 +1412,7 @@ mod tests {
             assert!(hits("slider").is_empty());
         }
         assert_eq!(
-            entry_spoken_text("user_message", Some(msg.to_owned()), None, None).as_deref(),
+            entry_spoken_text("user_message", Some(msg.to_owned()), None, None, None).as_deref(),
             Some(msg)
         );
     }
@@ -2426,5 +2485,222 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn non_codex_fork_and_compact_fallback_summaries_are_searchable_without_duplicating_normal_turns(
+    ) {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','ClaudeBot','claude','/tmp')",
+            [],
+        )
+        .unwrap();
+
+        let add_output = |c: &Connection,
+                          ev_id: i64,
+                          task: &str,
+                          thread: &str,
+                          origin: &str,
+                          data: Value| {
+            c.execute(
+                "INSERT OR IGNORE INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','prompt','completed',?1)",
+                [task],
+            )
+            .unwrap();
+            if !thread.is_empty() {
+                c.execute(
+                    "INSERT OR IGNORE INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                    [task, thread],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+                 VALUES(?1,'b',?1,?1,'{}','fresh','',?2)",
+                [task, origin],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO events(id,task_id,kind,data) VALUES(?1,?2,'output',?3)",
+                rusqlite::params![ev_id, task, data.to_string()],
+            )
+            .unwrap();
+            bot_workbench::record(c, task, ev_id).unwrap();
+        };
+
+        // 1. Normal Claude turn emits both assistant and result events -> must match only ONCE.
+        add_output(
+            &c,
+            1,
+            "t-normal",
+            "",
+            "user",
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"UniqueNormalReply done"}]}}),
+        );
+        add_output(
+            &c,
+            2,
+            "t-normal",
+            "",
+            "user",
+            json!({"type":"result","subtype":"success","is_error":false,"result":"UniqueNormalReply done"}),
+        );
+
+        // 2. Non-Codex fork seed emits ONLY a result event with origin='handoff'.
+        add_output(
+            &c,
+            3,
+            "t-fork",
+            "fork-1",
+            "handoff",
+            json!({"type":"result","subtype":"success","is_error":false,"result":"## Fork summary\nForkSeedMarker details"}),
+        );
+
+        // 3. Non-Codex compaction fallback emits ONLY a result event with compact_fallback=true.
+        add_output(
+            &c,
+            4,
+            "t-compact",
+            "",
+            "compact",
+            json!({"type":"result","subtype":"success","is_error":false,"compact_fallback":true,"result":"## Compaction\nCompactFallbackMarker details"}),
+        );
+
+        // 4. Error result on handoff/compact must NOT be indexed or returned.
+        add_output(
+            &c,
+            5,
+            "t-err",
+            "",
+            "handoff",
+            json!({"type":"result","subtype":"error","is_error":true,"result":"ErrorResultMarker"}),
+        );
+
+        assert!(sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
+        for fts in [false, true] {
+            let run = |q| scan_with_sync(&c, q, &Scope::default(), &LISTED, fts).unwrap();
+            assert_eq!(run("UniqueNormalReply").len(), 1, "fts={fts}");
+            assert_eq!(run("ForkSeedMarker").len(), 1, "fts={fts}");
+            assert_eq!(run("CompactFallbackMarker").len(), 1, "fts={fts}");
+            assert!(run("ErrorResultMarker").is_empty(), "fts={fts}");
+        }
+
+        let app = crate::app(c);
+        let Json(fork_hits) = in_chat(
+            State(app.clone()),
+            Path("b".into()),
+            HeaderMap::new(),
+            Query(InChat {
+                q: "ForkSeedMarker".into(),
+                thread: "fork-1".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fork_hits["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(fork_hits["hits"][0]["task_id"], "t-fork");
+
+        let Json(compact_hits) = in_chat(
+            State(app),
+            Path("b".into()),
+            HeaderMap::new(),
+            Query(InChat {
+                q: "CompactFallbackMarker".into(),
+                thread: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(compact_hits["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(compact_hits["hits"][0]["task_id"], "t-compact");
+    }
+
+    #[tokio::test]
+    async fn replies_dedup_across_fts_and_like_passes_and_in_chat_finds_infixes_beside_prefixes() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude','/tmp')",
+            [],
+        )
+        .unwrap();
+
+        // 1. Same assistant reply (`message.id = "m-grow"`) stored twice:
+        // earlier snapshot matches FTS ("bar prefix"), newer snapshot matches only Pass 2 LIKE ("foobar infix").
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t-grow','b','ask','completed','kg')",
+            [],
+        )
+        .unwrap();
+        let snap1 = json!({"type":"assistant","message":{"id":"m-grow","content":[{"type":"text","text":"bar prefix"}]}});
+        let snap2 = json!({"type":"assistant","message":{"id":"m-grow","content":[{"type":"text","text":"foobar infix"}]}});
+        for (ev_id, data) in [(1, snap1), (2, snap2)] {
+            c.execute(
+                "INSERT INTO events(id,task_id,kind,data) VALUES(?1,'t-grow','output',?2)",
+                rusqlite::params![ev_id, data.to_string()],
+            )
+            .unwrap();
+            bot_workbench::record(&c, "t-grow", ev_id).unwrap();
+        }
+        assert!(sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
+        let hits = scan_with_sync(&c, "bar", &Scope::default(), &LISTED, true).unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 deduped hit, got {hits:?}");
+        assert_eq!(hits[0]["text"], "foobar infix");
+
+        // 2. In-chat search lists every match: an indexed prefix does not hide the ASCII infixes
+        // only the LIKE pass finds.
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+               ('t-idx','b','Quartz indexed 100%_ 石英','completed','ki'),
+               ('t-unidx','b','Quartz unindexed','completed','ku');
+             INSERT INTO events(id,task_id,kind,data) VALUES(3,'t-idx','output','{}'),(4,'t-unidx','output','{}');",
+        )
+        .unwrap();
+        bot_workbench::record(&c, "t-idx", 3).unwrap();
+        bot_workbench::record(&c, "t-unidx", 4).unwrap();
+        // Out of FTS while `chat_search_state` is caught up, so only the LIKE pass can find it.
+        delete_task(&c, "t-unidx").unwrap();
+
+        let app = crate::app(c);
+        let run_in_chat = |q: &str| {
+            in_chat(
+                State(app.clone()),
+                Path("b".into()),
+                HeaderMap::new(),
+                Query(InChat {
+                    q: q.into(),
+                    thread: String::new(),
+                }),
+            )
+        };
+        // "indexed" is a word of one message and the end of a word in the other.
+        for q in ["quartz", "indexed"] {
+            let Json(found) = run_in_chat(q).await.unwrap();
+            let tasks: Vec<&str> = found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["task_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(tasks, ["t-idx", "t-unidx"], "{q}");
+        }
+
+        // ASCII infix query gets 0 FTS hits, so Pass 2 LIKE runs and finds both.
+        let Json(infix) = run_in_chat("uartz").await.unwrap();
+        let infix_tasks: Vec<&str> = infix["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["task_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(infix_tasks, ["t-idx", "t-unidx"]);
+
+        // Punctuation and CJK queries keep working.
+        let Json(punct) = run_in_chat("%_").await.unwrap();
+        assert_eq!(punct["hits"].as_array().unwrap().len(), 1);
+        let Json(cjk) = run_in_chat("石英").await.unwrap();
+        assert_eq!(cjk["hits"].as_array().unwrap().len(), 1);
     }
 }

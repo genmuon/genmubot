@@ -8,7 +8,6 @@ use genmubot_client_core::{
     i18n::{t, t_server},
 };
 use rune::{TextEdit, Tx};
-use rune_kit::TextArea;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -873,24 +872,13 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
             })
         }
     });
-    let textarea = TextArea::new(&state.paste)
+    let textarea = super::parts::Textarea::new(&state.paste)
         .label(tr("粘贴从其他 AI 导出的记忆"))
         .placeholder(tr("把从 ChatGPT、Claude、Gemini 等复制的记忆摘要贴到这里"))
-        .width(None)
-        .auto_grow(4, 7)
+        .rows(4)
         .disabled(blocked)
-        .on_edit(|s: &mut State| {
-            s.local_chats.invalidate_preview();
-            &mut s.local_chats.paste
-        })
-        .on_key(|s: &mut State, event, _| {
-            if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
-                return false;
-            }
-            s.local_chats.paste.insert("\n");
-            s.local_chats.invalidate_preview();
-            true
-        })
+        .on_edit(|s: &mut State| &mut s.local_chats.paste)
+        .on_change(|s: &mut State, _| s.local_chats.invalidate_preview())
         .build(k)
         .w_full()
         .key("migration-paste-input");
@@ -913,6 +901,9 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
     let pick_base = crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
         .key("migration-pick-files")
         .role("button")
+        .help(tr(
+            "支持 ChatGPT / Claude 导出包（.zip / conversations.json）、CLAUDE.md、AGENTS.md、.cursorrules",
+        ))
         .focusable(!blocked)
         .disabled(blocked)
         .px(10.0)
@@ -969,7 +960,8 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                         .color(k.c.text_base)
                         .grow(1.0)
                         .min_w(0.0)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate_middle(),
                 )
                 .child(
                     text(size)
@@ -983,7 +975,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                         .label(tr("移除文件"))
                         .focusable(!blocked)
                         .disabled(blocked)
-                        .size(20.0, 20.0)
+                        .size(24.0, 24.0)
                         .center()
                         .radius(crate::theme::radius::SM)
                         .child(rune::icon(&icons::X, 13.0).color(k.c.icon_base));
@@ -1002,14 +994,6 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
         .gap(6.0)
         .w_full()
         .child(row().child(pick_btn))
-        .child(
-            text(tr(
-                "支持 ChatGPT / Claude 导出包（.zip / conversations.json）、CLAUDE.md、AGENTS.md、.cursorrules",
-            ))
-            .font(crate::theme::font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .wrap_anywhere(),
-        )
         .children(
             state
                 .file_notice
@@ -1898,5 +1882,47 @@ mod tests {
         s.local_chats.create = Some(("Bot".into(), "🤖".into(), None, String::new()));
         s.local_chats.disconnected();
         assert!(s.local_chats.create.is_none());
+    }
+
+    #[test]
+    fn paste_textarea_preserves_preview_on_focus_and_ignores_enter_during_ime_preedit() {
+        let mut s = dialog();
+        s.local_chats.expanded = true;
+        s.local_chats.tab = Tab::Paste;
+        s.local_chats.paste = TextEdit::new("existing memory");
+        s.local_chats.preview = Some(
+            serde_json::from_value(json!({
+                "name": "Bot",
+                "provider": "codex",
+                "access": "full",
+                "folders": [],
+                "secrets": []
+            }))
+            .unwrap(),
+        );
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| picker(s, &crate::theme::for_state(s)).w(420.0),
+            (460.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("migration-paste-input").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.local_chats.preview.is_some(),
+            "focusing the paste textarea must not invalidate preview"
+        );
+        // During active IME composition, Enter must not insert a raw newline.
+        rt.ime(rune::Ime::Preedit("ni".into(), Some((0, 2)), Vec::new()));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.local_chats.paste.text.contains('\n'));
     }
 }

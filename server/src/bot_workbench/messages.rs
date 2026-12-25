@@ -214,8 +214,9 @@ fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<(String, Str
 }
 /// Only an explicit takeover or a direct answer may stop the current command.
 /// Other tabs, workflows, and another member's tasks always finish first.
+/// Stops the running turn in the sender's transaction. `drain` signals its process once that is
+/// committed, so a send refused further on leaves the turn running.
 pub fn steer_as(
-    a: &App,
     c: &Connection,
     bot: &str,
     thread: &str,
@@ -225,7 +226,7 @@ pub fn steer_as(
     let Some((task, doing)) = interruption_target(c, bot, thread, author)? else {
         return Ok((prompt.to_owned(), None));
     };
-    halt(a, c, &task)?;
+    crate::halt_tasks(c, &task, crate::STOP_REQUESTED, |_| {})?;
     Ok((steering_prompt(&doing, prompt), Some(task)))
 }
 
@@ -341,17 +342,8 @@ pub fn go_first(c: &Connection, halted: &str, task: &str) -> rusqlite::Result<us
 /// A member's turn in a room. Its brief is written when the turn starts. It runs in a tab of the
 /// member's for that room ([`rooms::thread`]), which no list shows: the group's session and the
 /// member's own chats never pick each other up or cut each other short.
+/// `note` is a word for the member after its brief.
 pub fn room_turn(
-    a: &crate::App,
-    tx: &Connection,
-    bot: &str,
-    room: &str,
-    hops: i64,
-) -> Result<String, ApiError> {
-    room_turn_told(a, tx, bot, room, hops, "")
-}
-/// [`room_turn`] with a word for the member after its brief.
-pub fn room_turn_told(
     a: &crate::App,
     tx: &Connection,
     bot: &str,
@@ -658,35 +650,29 @@ pub(super) fn retried(
 }
 // Server-added delivery state isn't part of the original request. Explicit queue
 // choices, by contrast, distinguish two requests with the same id.
-fn strip_server_payload(fields: &mut serde_json::Map<String, Value>, for_replay: bool) {
-    fields.remove("widget_context");
-    fields.remove("queued_prompt");
+fn strip_server_payload(fields: &mut serde_json::Map<String, Value>) {
     if fields.remove("follow_up").is_some() {
         fields.remove("queue");
     }
-    let extra: &[&str] = if for_replay {
-        &[
-            "personal_node_author",
-            "workbench_guest",
-            "handed_off",
-            "retried",
-            "halted",
-            "cut",
-        ]
-    } else {
-        &["retry_of", "answer_of", "retry_mentions"]
-    };
-    for key in extra {
-        fields.remove(*key);
+    for key in [
+        "widget_context",
+        "queued_prompt",
+        "personal_node_author",
+        "workbench_guest",
+        "handed_off",
+        "retried",
+        "forgotten_at",
+        "halted",
+        "cut",
+    ] {
+        fields.remove(key);
     }
-    if for_replay {
-        for (src, dst) in [
-            ("queued_original_content", "content"),
-            ("retry_mentions", "mentions"),
-        ] {
-            if let Some(original) = fields.remove(src) {
-                fields.insert(dst.into(), original);
-            }
+    for (src, dst) in [
+        ("queued_original_content", "content"),
+        ("retry_mentions", "mentions"),
+    ] {
+        if let Some(original) = fields.remove(src) {
+            fields.insert(dst.into(), original);
         }
     }
 }
@@ -710,15 +696,20 @@ fn recover_widget_mentions(
         )
         .optional()?;
     let mismatch = || bad("要重试的原消息已变更或不可用。");
-    let mut original = original
+    let original = original
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .ok_or_else(mismatch)?;
-    if let Some(fields) = original.as_object_mut() {
-        strip_server_payload(fields, false);
-    }
-    let mut request = payload.clone();
-    request.as_object_mut().unwrap().remove("retry_of");
-    if original != request || thread_of(c, source)? != thread {
+    // Only what was asked. How it was sent or delivered (queued, a follow-up, handed off)
+    // stays in the original's payload and is never part of a resend.
+    let asked = [
+        "content",
+        "attachments",
+        "reply",
+        "mentions",
+        "display_content",
+        "mode",
+    ];
+    if asked.iter().any(|key| original[key] != payload[key]) || thread_of(c, source)? != thread {
         return Err(mismatch());
     }
 
@@ -1010,7 +1001,7 @@ async fn send_as(
             let mut previous: Value = serde_json::from_str(&previous).unwrap_or_default();
             let queued = previous["queue"] == true;
             if let Some(fields) = previous.as_object_mut() {
-                strip_server_payload(fields, true);
+                strip_server_payload(fields);
             }
             if !same_sender || previous != payload || thread_of(&tx, &previous_task)? != m.thread {
                 return Err(conflict("这个请求 ID 已用于别的消息"));
@@ -1096,7 +1087,12 @@ async fn send_as(
                 return Err(conflict("问题已经变化，请重新读取。"));
             }
         }
-        let answered = if m.queue || m.supplement.is_some() || m.expected_task.is_some() {
+        let answered = if m.queue
+            || m.supplement.is_some()
+            || m.expected_task.is_some()
+            || m.retry_of.is_some()
+            || m.answer_of.is_some()
+        {
             approvals::ChatQuestion::None
         } else {
             approvals::answer_in_chat(&tx, &bot_id, &m.thread, by)?
@@ -1145,7 +1141,7 @@ async fn send_as(
         {
             (prompt, None)
         } else {
-            steer_as(&a, &tx, &bot_id, &m.thread, &prompt, by)?
+            steer_as(&tx, &bot_id, &m.thread, &prompt, by)?
         };
         // User text can change until claim. Keep its already-validated surrounding
         // context so attaching files, replying and selecting tools still use the sent snapshot.
@@ -1200,12 +1196,13 @@ async fn send_as(
                 super::answers::join(&tx, old, &task)?;
             }
         }
+        let mut replaced_cancelled = false;
         if let Some(old) = m
             .answer_of
             .as_deref()
             .filter(|_| !room && m.attachment_ids.is_empty())
         {
-            super::answers::replace(&tx, &bot_id, &m.thread, old, &task)?;
+            replaced_cancelled = super::answers::replace(&tx, &bot_id, &m.thread, old, &task)?;
         }
         if let Some(halted) = halted {
             noted(&tx, &task, &halted)?;
@@ -1227,7 +1224,10 @@ async fn send_as(
         if let Some(target) = payload["follow_up"].as_str() {
             let _ = a.sync.follow_ups.send(target.to_owned());
         }
-        (id, matches!(answered, approvals::ChatQuestion::Answered(_)))
+        (
+            id,
+            matches!(answered, approvals::ChatQuestion::Answered(_)) || replaced_cancelled,
+        )
     };
     let (message_id, answered_question) = message_id;
     crate::sync_hub::bump_chat_for_thread(&a, &bot_id, &m.thread);

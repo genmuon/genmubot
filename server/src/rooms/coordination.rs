@@ -111,12 +111,34 @@ pub(crate) fn lead(c: &Connection, room: &str) -> rusqlite::Result<String> {
         |r| r.get(0),
     )
 }
+pub(super) fn is_report(c: &Connection, room: &str, task: &str) -> rusqlite::Result<bool> {
+    let active: bool = c
+        .query_row(
+            "SELECT COALESCE(json_extract(plan,'$.report'),'')=?2
+             FROM room_coordination WHERE room_id=?1",
+            params![room, task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if active {
+        return Ok(true);
+    }
+    let isolated_thread = format!("room:{room}:{task}");
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_tasks WHERE task_id=?1 AND thread_id=?2)",
+        params![task, isolated_thread],
+        |r| r.get(0),
+    )
+}
 pub(crate) fn is_coordinated_turn(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.prepare_cached("SELECT EXISTS(SELECT 1 FROM room_runs r JOIN room_coordination p ON p.room_id=r.room_id WHERE r.task_id=?1)")?.query_row([task],|r|r.get(0))
 }
 pub(super) fn check_seats(c: &Connection, room: &str, first: &str) -> Result<(), ApiError> {
     let p = load(c, room)?;
-    if !matches!(p.phase.as_str(), "idle" | "done") || !active(c, room)?.is_empty() {
+    // Nobody can act on a plan whose commander is gone, so it may be replaced in any phase.
+    let led = members(c, room)?.iter().any(|(id, _)| *id == p.commander);
+    if led && !matches!(p.phase.as_str(), "idle" | "done") || !active(c, room)?.is_empty() {
         return Err(conflict("当前协作不能更换指挥官或成员"));
     }
     if first != p.commander {

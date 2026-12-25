@@ -865,6 +865,24 @@ fn localization_tests_model_link_fits_beside_or_above_the_starters() {
 }
 
 #[test]
+#[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+fn localization_tests_a_lost_chat_gives_its_reason_in_the_chosen_language() {
+    use genmubot_client_core::i18n::set_language;
+    set_language("en");
+    let trouble = offline_trouble(&State {
+        chat_read_error: Some("无法确认主对话，正在重新读取。".into()),
+        ..State::default()
+    });
+    set_language("zh");
+    assert_eq!(
+        trouble.as_deref(),
+        Some(
+            "Conversation disconnected, reconnecting. Couldn't confirm the main conversation. Reloading."
+        )
+    );
+}
+
+#[test]
 fn main_bot_greeting_shows_starters_and_model_cta_until_first_user_message() {
     use rune::{Env, Runtime};
 

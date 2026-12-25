@@ -163,7 +163,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
             "/bots.info" => json!({"ok":true,"bot":{"app_id":"A"}}),
             "/apps.connections.open" => json!({"ok":true,"url":socket}),
             "/conversations.history" => json!({"ok":true,"messages":[
-                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.3"},
+                {"type":"message","subtype":"thread_broadcast","user":"U","text":"也发到聊天",
+                    "ts":"1.3","thread_ts":"1.1"},
+                {"type":"message","bot_id":"B","text":"它自己的回复","ts":"1.1"},
                 {"type":"message","user":"U","text":"错过的","ts":"1.2"},
                 {"type":"message","subtype":"message_changed","ts":"1.1"},
             ]}),
@@ -198,9 +200,9 @@ async fn slack_acks_each_event_and_catches_up_on_connecting() {
         Some("https://slack.com/app_redirect?app=A&team=T")
     );
     let listening = tokio::spawn(slack::listen(a.clone(), "b".into(), "l".into(), slack));
-    until(|| messages(&a).len() == 2 && !acks.lock().unwrap().is_empty()).await;
+    until(|| messages(&a).len() == 3 && !acks.lock().unwrap().is_empty()).await;
     listening.abort();
-    assert_eq!(messages(&a), ["slack:1.2", "slack:1.4"]);
+    assert_eq!(messages(&a), ["slack:1.2", "slack:1.3", "slack:1.4"]);
     assert_eq!(acks.lock().unwrap()[0], r#"{"envelope_id":"e1"}"#);
     let payload: String =
         a.db.lock()
@@ -784,8 +786,7 @@ async fn revoked_slack_bot_token_marks_link_broken_during_catch_up_and_delivery(
         bot: "xoxb-revoked".into(),
         app: "xapp-valid".into(),
     });
-    let mut typed = None;
-    assert!(!speak_once(&a2, "b", "l", &client, &mut typed).await);
+    assert!(!speak_once(&a2, "b", "l", &client, &mut Speaker::default()).await);
     let (error, cursor): (Option<String>, i64) = a2
         .db
         .lock()
@@ -2691,7 +2692,8 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
         Router::new().fallback(move |body: Bytes| {
             let mut rows = log.lock().unwrap();
             rows.push(String::from_utf8_lossy(&body).into_owned());
-            let status = if rows.len() == 3 {
+            // The file is refused as often as one look tries it.
+            let status = if (3..=7).contains(&rows.len()) {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::OK
@@ -2741,24 +2743,24 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
                 }
             }
         }
-        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+        assert!(speak_once(&a, "b", "l", &client, &mut Speaker::default()).await);
     }
-    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(calls.lock().unwrap().len(), 7);
     for _ in 0..2 {
-        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+        assert!(speak_once(&a, "b", "l", &client, &mut Speaker::default()).await);
     }
     assert_eq!(messages(&a), requests);
     let rows = calls.lock().unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 9);
     for i in 0..2 {
         assert_eq!(
             serde_json::from_str::<Value>(&rows[i]).unwrap()["content"],
             requests[i]
         );
-        assert!(rows[i + 2].contains("checked body"));
     }
-    assert!(!rows[4].contains("checked body"));
-    assert!(serde_json::from_str::<Value>(&rows[4]).unwrap()["content"]
+    assert!(rows[2..8].iter().all(|row| row.contains("checked body")));
+    assert!(!rows[8].contains("checked body"));
+    assert!(serde_json::from_str::<Value>(&rows[8]).unwrap()["content"]
         .as_str()
         .is_some());
 }
@@ -3306,5 +3308,171 @@ fn looking_for_something_to_send_reads_only_the_events_since_the_last_look() {
     assert_eq!(
         first,
         "SEARCH e USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"
+    );
+}
+
+#[tokio::test]
+async fn a_part_refused_while_the_chat_is_down_goes_again_alone() {
+    use std::sync::atomic::AtomicUsize;
+    let calls = Calls::default();
+    let log = calls.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let base = serve(|_| {
+        Router::new().fallback(move |body: Bytes| {
+            log.lock().unwrap().push(body.len().to_string());
+            let status = match asked.fetch_add(1, Ordering::SeqCst) {
+                1 => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::OK,
+            };
+            async move { (status, Json(json!({}))) }
+        })
+    })
+    .await;
+    let discord = Discord {
+        base,
+        token: "t".into(),
+    };
+    assert_eq!(
+        discord.text("D1", &format!("{}b", "a".repeat(2000))).await,
+        Ok(())
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1], calls[2]);
+    assert_ne!(calls[0], calls[1]);
+}
+
+/// Slack tells its own faults inside a 200. They pass, so the message goes again; one that never
+/// gets through while others do gives way after a while, and an outage loses nothing.
+#[tokio::test]
+async fn a_message_the_chat_never_takes_holds_up_the_rest_only_for_a_while() {
+    use std::sync::atomic::AtomicUsize;
+    // How many more messages the chat is down for.
+    let (calls, down) = (Calls::default(), Arc::new(AtomicUsize::new(usize::MAX)));
+    let base = serve(|_| {
+        let (calls, down) = (calls.clone(), down.clone());
+        Router::new().fallback(move |uri: Uri, body: String| async move {
+            let mut fault = down.load(Ordering::SeqCst) > 0;
+            if uri.path() == "/chat.postMessage" {
+                down.store(
+                    down.load(Ordering::SeqCst).saturating_sub(1),
+                    Ordering::SeqCst,
+                );
+                fault |= body.contains("unsendable");
+                calls.lock().unwrap().push(body);
+            }
+            Json(json!({"ok": !fault, "error": "internal_error", "team_id": "T", "user_id": "U"}))
+        })
+    })
+    .await;
+    let client: Client = Arc::new(Slack {
+        base,
+        bot: "xoxb-1".into(),
+        app: "xapp-1".into(),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), None);
+    for text in ["unsendable", "later"] {
+        let mut c = a.db.lock().unwrap();
+        bot_workbench::enqueue(&a, &mut c, "b", text, "q", "q", "routine").unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [text],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        event(&c, &task, "output", reply).unwrap();
+        event(&c, &task, "completed", json!({})).unwrap();
+    }
+    let mut speaker = Speaker::default();
+    let reached = |text: &str| calls.lock().unwrap().iter().any(|call| call.contains(text));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    let first = speaker.stuck.expect("the first message waits");
+    // Too long ago, but the chat takes nothing at all.
+    speaker.stuck = Some((first.0, first.1 - GIVE_UP));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    assert!(!reached("later"));
+    // Back up right after the message was tried, or not yet for long: it is tried again before
+    // anything else is said.
+    for (faults, since) in [(5, first.1 - GIVE_UP), (0, first.1)] {
+        down.store(faults, Ordering::SeqCst);
+        calls.lock().unwrap().clear();
+        speaker.stuck = Some((first.0, since));
+        assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+        assert_eq!(down.load(Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|call| call.contains("unsendable")),
+            "{calls:?}"
+        );
+    }
+    speaker.stuck = Some((first.0, first.1 - GIVE_UP));
+    assert!(speak_once(&a, "b", "l", &client, &mut speaker).await);
+    let calls = calls.lock().unwrap();
+    let [.., notice, later] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert!(
+        !notice.contains("unsendable") && later.contains("later"),
+        "{calls:?}"
+    );
+}
+#[test]
+fn a_large_upload_gets_time_for_a_slow_uplink() {
+    let limit = |size| {
+        let request = upload(HTTP.post("http://127.0.0.1/"), size)
+            .build()
+            .unwrap();
+        *request.timeout().unwrap()
+    };
+    assert_eq!(limit(0), Duration::from_secs(120));
+    assert_eq!(limit(attachments::FILE_LIMIT), Duration::from_secs(920));
+}
+
+#[tokio::test]
+async fn a_file_the_chat_refuses_is_reported_there() {
+    use sha2::{Digest, Sha256};
+    let calls = Calls::default();
+    let log = calls.clone();
+    let base = serve(|_| {
+        Router::new().fallback(move |body: Bytes| {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let status = if body.contains("too large") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::OK
+            };
+            log.lock().unwrap().push(body);
+            async move { (status, Json(json!({}))) }
+        })
+    })
+    .await;
+    let client: Client = Arc::new(Discord {
+        base,
+        token: "t".into(),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "discord", Some("D1"), None);
+    let bytes = b"too large";
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('f','b','file.txt',?1,?2,?3,'sent')",
+            params![bytes.as_slice(), bytes.len() as i64, format!("{:x}", Sha256::digest(bytes))],
+        )
+        .unwrap();
+    let file = Out::File {
+        bot: "b".into(),
+        id: "f".into(),
+        name: "file.txt".into(),
+    };
+    assert_eq!(deliver(&a, &client, "D1", file).await, Delivery::Done);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[1]).unwrap()["content"],
+        channel_text("zh", ChannelPhrase::FileUnavailable)
     );
 }

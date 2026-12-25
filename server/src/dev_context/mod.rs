@@ -457,6 +457,7 @@ fn estimate_thread_text_tokens(
          WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2
            AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
            AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND (?3 IS NULL OR bm.origin <> 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+           AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT 200"
     ))?;
@@ -521,18 +522,20 @@ fn compute_thread_context(
              WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2
                AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
                AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+               AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)"
         ),
         params![bot, thread, compact_at, compact_rowid],
         |r| r.get::<_, i64>(0),
     )? as u64;
 
+    // From this conversation's turns to their events: by kind, SQLite would read every Bot's output.
     let latest_event_model: Option<String> = c
         .query_row(
             &format!(
                 "SELECT json_extract(e.data, '$.model')
-                 FROM events e
-                 JOIN tasks t ON t.id = e.task_id
+                 FROM tasks t
+                 CROSS JOIN events e INDEXED BY events_task_cursor ON e.task_id = t.id
                  WHERE t.bot_id = ?1 AND {thread_sql} = ?2
                    AND e.kind IN ('running', 'fallback')
                    AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
@@ -558,8 +561,8 @@ fn compute_thread_context(
             &format!(
                 "SELECT e.task_id, json_extract(e.data, '$.type'),
                         json_extract(e.data, '$.usage'), json_extract(e.data, '$.modelUsage')
-                 FROM events e
-                 JOIN tasks t ON t.id = e.task_id
+                 FROM tasks t
+                 CROSS JOIN events e INDEXED BY events_task_cursor ON e.task_id = t.id
                  LEFT JOIN bot_messages bm ON bm.task_id = t.id
                  WHERE t.bot_id = ?1 AND {thread_sql} = ?2
                    AND (?3 IS NULL OR t.created_at > ?3 OR (t.created_at = ?3 AND t.rowid > ?4))
@@ -632,8 +635,8 @@ fn compute_thread_context(
         c.query_row(
             &format!(
                 "SELECT EXISTS(
-                     SELECT 1 FROM events e
-                     JOIN tasks t ON t.id = e.task_id
+                     SELECT 1 FROM tasks t
+                     CROSS JOIN events e INDEXED BY events_task_cursor ON e.task_id = t.id
                      WHERE t.bot_id = ?1 AND {thread_sql} = ?2
                        AND e.kind = 'output'
                        AND json_extract(e.data, '$.type') IN ('thread.started', 'system', 'result')

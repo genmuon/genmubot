@@ -20,8 +20,10 @@ pub(crate) fn working(value: &serde_json::Value) -> bool {
 pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
     let value = s.panel_cache.get(PATH)?;
     let count = |key: &str| value[key].as_u64().unwrap_or(0).to_string();
+    let state_name = value["state"].as_str()?;
+    let working = state_name == "working";
     let (title, detail, buttons): (String, Option<String>, Vec<(String, ButtonVariant, Reply)>) =
-        match value["state"].as_str()? {
+        match state_name {
             "offer" => (
                 t(
                     "这台电脑以前做主服务器时的 {0} 个 Bot、{1} 段对话不在现在的主服务器上，要导入吗？",
@@ -42,7 +44,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     &[&count("bots"), &count("conversations")],
                 ),
                 None,
-                vec![(tr("关闭"), ButtonVariant::Submit, Reply::Close)],
+                vec![(tr("关闭"), ButtonVariant::Ghost, Reply::Close)],
             ),
             "failed" => (
                 tr("导入以前的对话没有完成"),
@@ -54,13 +56,23 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
             ),
             _ => return None,
         };
-    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(
-        text(title)
-            .role("heading")
-            .font(font(k, 13.0, 500.0).lh(line(k, 20.0)))
-            .color(k.c.text_base)
-            .wrap_anywhere(),
-    );
+    let title_el = text(title)
+        .role("heading")
+        .font(font(k, 13.0, 500.0).lh(line(k, 20.0)))
+        .color(k.c.text_base)
+        .wrap_anywhere();
+    let heading = if working {
+        row()
+            .key("old-data-working")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(super::parts::spinner(k, 14.0))
+            .child(title_el.grow(1.0).min_w(0.0))
+    } else {
+        title_el
+    };
+    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(heading);
     if let Some(detail) = detail {
         words = words.child(
             text(detail)
@@ -70,15 +82,24 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .wrap_anywhere(),
         );
     }
+    let disabled = s.busy || !s.ready;
+    let has_buttons = !buttons.is_empty();
     let actions = row().gap(8.0).children(buttons.into_iter().enumerate().map(
         |(i, (label, variant, reply))| {
             crate::theme::Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Regular)
+                .disabled(disabled)
                 .on_press(move |s: &mut State| match reply {
-                    Reply::Answer(import) => s.dispatch(Action::OldData(import)),
+                    Reply::Answer(import) => {
+                        if !s.busy && s.ready {
+                            s.dispatch(Action::OldData(import));
+                        }
+                    }
                     Reply::Close => {
-                        s.panel_cache.remove(PATH);
+                        if !s.busy && s.ready {
+                            s.panel_cache.remove(PATH);
+                        }
                     }
                 })
                 .build_beside_chat(s, k)
@@ -93,7 +114,13 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
             .padding(12.0)
             .gap(10.0)
             .child(words)
-            .child(row().w_full().child(rune::el().grow(1.0)).child(actions)),
+            .children(has_buttons.then(|| {
+                row()
+                    .key("old-data-footer")
+                    .w_full()
+                    .child(rune::el().grow(1.0))
+                    .child(actions)
+            })),
     )
 }
 
@@ -101,4 +128,54 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
 enum Reply {
     Answer(bool),
     Close,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    #[test]
+    fn old_data_card_disables_when_offline_or_busy_and_omits_empty_working_footer() {
+        let mut s = State {
+            ready: false,
+            busy: false,
+            ..State::default()
+        };
+        s.panel_cache.insert(
+            PATH.into(),
+            json!({"state": "offer", "bots": 1, "conversations": 2}),
+        );
+        let mut rt = Runtime::new(
+            s,
+            |s, _| card(s, &crate::theme::kit(false), 360.0).unwrap_or_else(rune::el),
+            (400.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("old-data-1") && e.disabled)
+        );
+        rt.update(|s, _| {
+            s.ready = true;
+            s.busy = true;
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("old-data-1") && e.disabled)
+        );
+        rt.update(|s, _| {
+            s.busy = false;
+            s.panel_cache
+                .insert(PATH.into(), json!({"state": "working"}));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("old-data-working").is_some());
+        assert!(rt.find("old-data-footer").is_none());
+    }
 }

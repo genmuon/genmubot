@@ -146,13 +146,20 @@ pub fn header_title(s: &State) -> Option<String> {
     {
         return Some(name.to_owned());
     }
-    data["presets"]
+    if let Some(preset) = data["presets"]
         .as_array()
         .into_iter()
         .flatten()
-        .chain(data["vendors"].as_array().into_iter().flatten())
         .find(|v| v["id"] == open)
-        .map(|v| tr(v["name"].as_str().unwrap_or(open)))
+    {
+        return Some(tr(preset["name"].as_str().unwrap_or(open)));
+    }
+    data["vendors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["id"] == open)
+        .map(|v| v["name"].as_str().unwrap_or(open).to_owned())
 }
 
 /// Group providers by connection type. The selected provider opens in the same pane.
@@ -378,9 +385,37 @@ fn choose_computer(s: &mut State, computer: Option<String>) {
     if s.providers_computer == computer {
         return;
     }
+    let reopened = s
+        .edits
+        .get("providers-open")
+        .map(|edit| edit.text.clone())
+        .filter(|id| !id.is_empty() && id != "new");
     s.providers_computer = computer;
     clear_node_edits(s);
+    if let Some(id) = reopened {
+        let data = s.providers_data();
+        let known = !data["providers"].is_array()
+            || data["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(data["presets"].as_array().into_iter().flatten())
+                .chain(data["vendors"].as_array().into_iter().flatten())
+                .any(|entry| entry["id"] == id);
+        if known {
+            s.edits.insert("providers-open".into(), TextEdit::new(&id));
+        }
+    }
     s.error = None;
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let limits = match &s.providers_computer {
+            Some(id) => format!("{}?computer={id}", crate::model::USAGE_LIMITS),
+            None => crate::model::USAGE_LIMITS.to_owned(),
+        };
+        if !s.panel_cache.contains_key(&limits) {
+            s.dispatch(Action::ReadPanel(limits));
+        }
+    }
     s.dispatch(Action::ReadPanel(s.providers_page()));
 }
 
@@ -391,12 +426,13 @@ pub fn clear_node_edits(s: &mut State) {
 }
 
 pub(crate) fn clear_session_edits(s: &mut State) {
-    s.edits
-        .retain(|key, _| !node_edit(key) || key.starts_with("vendor-name-"));
+    s.edits.retain(|key, _| {
+        !node_edit(key) || key == "providers-open" || key.starts_with("vendor-name-")
+    });
 }
 
 fn node_edit(key: &str) -> bool {
-    key.starts_with("vendor-") || key.starts_with("provider-")
+    key == "providers-open" || key.starts_with("vendor-") || key.starts_with("provider-")
 }
 
 fn listing(s: &State, k: &Kit, mobile: bool) -> El {
@@ -587,10 +623,13 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 .and_then(|v| v["error"].as_str())
                 .is_some_and(|e| !e.is_empty());
             let stale = !failed && saved.is_some_and(|v| v["stale"] == true);
-            let name = tr(preset
-                .or(saved)
-                .and_then(|v| v["name"].as_str())
-                .unwrap_or(&id));
+            let name = match preset.and_then(|v| v["name"].as_str()) {
+                Some(name) => tr(name),
+                None => saved
+                    .and_then(|v| v["name"].as_str())
+                    .unwrap_or(&id)
+                    .to_owned(),
+            };
             let subtitle = if let Some(error) = saved.and_then(vendor::error) {
                 error
             } else if stale {
@@ -1350,16 +1389,24 @@ fn current(s: &State, key: &str, initial: &str) -> String {
         .unwrap_or_else(|| initial.into())
 }
 
-pub(super) const OPENCODE_KEY: &str = "provider-key-opencode";
+const OPENCODE_KEY: &str = "provider-key-opencode";
 
 fn opencode_key_form(s: &State, k: &Kit) -> El {
-    let empty = s
-        .edits
-        .get(OPENCODE_KEY)
-        .is_none_or(|edit| edit.text.trim().is_empty());
-    let enabled = !empty && !locked(s);
+    let disabled = locked(s);
     let save = |s: &mut State| {
         if locked(s) {
+            return;
+        }
+        let empty = s
+            .edits
+            .get(OPENCODE_KEY)
+            .is_none_or(|edit| edit.text.trim().is_empty());
+        if empty {
+            crate::view::field::ask_for(s, OPENCODE_KEY, |s| {
+                let edit = s.edits.entry(OPENCODE_KEY.into()).or_default();
+                edit.set_secure(true);
+                edit
+            });
             return;
         }
         let Some(edit) = s.edits.remove(OPENCODE_KEY) else {
@@ -1387,7 +1434,7 @@ fn opencode_key_form(s: &State, k: &Kit) -> El {
                 |input| {
                     input
                         .placeholder(tr("OpenCode Console API 密钥"))
-                        .on_submit(on_submit(enabled, save))
+                        .on_submit(on_submit(!disabled, save))
                 },
             )
             .grow(1.0),
@@ -1403,7 +1450,7 @@ fn opencode_key_form(s: &State, k: &Kit) -> El {
         ))
         .child(settings_default(
             s,
-            primary(s, k, "provider-key-save-opencode", "保存", save).disabled(!enabled),
+            primary(s, k, "provider-key-save-opencode", "保存", save).disabled(disabled),
         ))
 }
 
@@ -1879,19 +1926,31 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
         let key_copy = key.clone();
         let pid = id.to_owned();
         let code_job = job_id.clone();
-        let enabled = !locked(s)
-            && valid_cli_code(&code)
-            && !submitted(s, id, &job_id).is_some_and(|record| record.accepted);
+        let accepted = submitted(s, id, &job_id).is_some_and(|record| record.accepted);
+        let invalid = !code.trim().is_empty() && !valid_cli_code(&code);
+        let blocked = locked(s) || accepted || invalid;
         let submit = move |s: &mut State| {
+            if locked(s) {
+                return;
+            }
             let code = current(s, &key_copy, "");
-            if !locked(s) && valid_cli_code(&code) && s.provider_code_submitted(&pid, &code_job) {
+            if code.trim().is_empty() {
+                crate::view::field::ask_for(s, &key_copy, |s| {
+                    let edit = s.edits.entry(key_copy.clone()).or_default();
+                    edit.set_secure(true);
+                    edit
+                });
+                return;
+            }
+            if valid_cli_code(&code) && s.provider_code_submitted(&pid, &code_job) {
                 request(s, &pid, "code", json!({"code":code.trim(),"job":code_job}));
             }
         };
         content = content
             .child(field_with(s, k, key, "授权码", "", true, |input| {
-                input.on_submit(on_submit(enabled, submit.clone()))
+                input.on_submit(on_submit(!blocked, submit.clone()))
             }))
+            .children(invalid.then(|| crate::view::field::field_error(k, tr("授权码格式无效。"))))
             .child(settings_default(
                 s,
                 primary(
@@ -1901,7 +1960,7 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
                     "提交授权码",
                     submit,
                 )
-                .disabled(!enabled),
+                .disabled(blocked),
             ));
     }
     if let Some(answer) = s.provider_code_feedback(id, &job_id) {

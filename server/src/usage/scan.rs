@@ -3,34 +3,10 @@ use super::*;
 
 /// Milliseconds since the epoch for `2026-11-01T08:45:38.318Z`, or the same time in `+00:00`.
 pub fn millis(text: &str) -> Option<i64> {
-    let text = text
-        .strip_suffix('Z')
-        .or_else(|| text.strip_suffix("+00:00"))?;
-    let (stamp, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if stamp.len() != 19 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * m + 2) / 5 + day - 1;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
-    let milliseconds = fraction
-        .bytes()
-        .take(3)
-        .zip([100, 10, 1])
-        .map(|(digit, scale)| i64::from(digit - b'0') * scale)
-        .sum::<i64>();
-    Some(seconds * 1000 + milliseconds)
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .filter(|at| at.offset().local_minus_utc() == 0)
+        .map(|at| at.timestamp_millis())
 }
 
 fn token(value: &Value) -> i64 {
@@ -444,10 +420,17 @@ fn read_transcript(
                     .read_until(b'\n', &mut line)
                     .map_err(|error| error.to_string())?;
                 if read as u64 > limit {
-                    return Err(format!(
-                        "Usage transcript line is too large in {}",
-                        path.display()
-                    ));
+                    // Too long to be parsed. What follows it in the file still counts.
+                    offset += read as i64;
+                    if line.last() != Some(&b'\n') {
+                        offset += reader
+                            .by_ref()
+                            .take(remaining - read as u64)
+                            .skip_until(b'\n')
+                            .map_err(|error| error.to_string())?
+                            as i64;
+                    }
+                    continue;
                 }
                 read
             } else {
@@ -544,7 +527,7 @@ pub(super) fn read_opencode(c: &mut Connection, path: &FsPath) -> Result<(), Str
         )
         .map_err(failed)?;
     let rows = statement.query_map([since], opencode_row).map_err(failed)?;
-    store_opencode(c, path, since, rows.map(|row| row.map_err(failed)))
+    store_opencode(c, path, since, "", rows.map(|row| row.map_err(failed)))
 }
 
 #[cfg(target_os = "linux")]
@@ -581,7 +564,7 @@ pub(super) fn read_worker_opencode(
     store_worker_opencode(c, &path, since, &output.stdout)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn store_worker_opencode(
     c: &mut Connection,
     path: &FsPath,
@@ -592,7 +575,8 @@ fn store_worker_opencode(
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice::<OpenCodeRow>(line).map_err(|error| error.to_string()));
-    store_opencode(c, path, since, rows)
+    // A team's OpenCode runs only on the company's Console key (`providers::validate_for`).
+    store_opencode(c, path, since, providers::OPENCODE_CONSOLE, rows)
 }
 
 #[cfg(target_os = "linux")]
@@ -625,10 +609,12 @@ fn write_worker_opencode(
     Ok(())
 }
 
+/// `vendor` is whose key paid for every reply: empty on the CLI's own account.
 fn store_opencode(
     c: &mut Connection,
     path: &FsPath,
     since: i64,
+    vendor: &str,
     rows: impl IntoIterator<Item = Result<OpenCodeRow, String>>,
 ) -> Result<(), String> {
     let failed = |e: rusqlite::Error| format!("{} ({e})", path.display());
@@ -637,7 +623,9 @@ fn store_opencode(
     let mut newest = since;
     {
         let mut insert = tx
-            .prepare_cached("INSERT OR REPLACE INTO calls VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,'')")
+            .prepare_cached(
+                "INSERT OR REPLACE INTO calls VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            )
             .map_err(failed)?;
         for row in rows {
             let (id, updated, data) = row?;
@@ -653,7 +641,9 @@ fn store_opencode(
                         call.input,
                         call.cached,
                         call.write,
-                        call.output
+                        call.output,
+                        !vendor.is_empty(),
+                        vendor
                     ])
                     .map_err(failed)?;
             }

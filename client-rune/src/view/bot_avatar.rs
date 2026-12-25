@@ -164,30 +164,46 @@ impl Look {
         }
     }
 
+    pub(crate) fn asking(&self) -> bool {
+        self.asking
+    }
+
+    pub(crate) fn dismiss_asking(&mut self) {
+        self.asking = false;
+    }
+
+    fn non_robot(&self) -> bool {
+        self.meme() || portraits::selection(&self.material).is_some()
+    }
+
     pub fn valid(&self) -> bool {
-        valid_tint(&self.body.text) && valid_tint(&self.face.text)
+        self.non_robot() || (valid_tint(&self.body.text) && valid_tint(&self.face.text))
     }
 
     pub fn changes(&self, saved: &Value) -> Map<String, Value> {
         let old = Self::from_bot(saved);
-        [
+        let non_robot = self.non_robot();
+        let mut fields = vec![
             ("avatar_shape", json!(self.shape), json!(old.shape)),
             ("avatar_angle", json!(self.angle), json!(old.angle)),
             ("avatar_material", json!(self.material), json!(old.material)),
-            (
+        ];
+        if !non_robot {
+            fields.push((
                 "avatar_body",
                 json!(self.body.text.trim()),
                 json!(old.body.text),
-            ),
-            (
+            ));
+            fields.push((
                 "avatar_face",
                 json!(self.face.text.trim()),
                 json!(old.face.text),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(key, value, saved)| (value != saved).then_some((key.into(), value)))
-        .collect()
+            ));
+        }
+        fields
+            .into_iter()
+            .filter_map(|(key, value, saved)| (value != saved).then_some((key.into(), value)))
+            .collect()
     }
 
     pub(crate) fn preview(&self, emoji: &str) -> Value {
@@ -204,6 +220,11 @@ pub(crate) fn random_look() -> Value {
            "avatar_body": SWATCHES[usize::from(bytes[1]) % SWATCHES.len()].0})
 }
 
+pub(crate) fn clear_custom_flags(s: &mut State) {
+    s.edits.remove("bot-avatar-body-custom");
+    s.edits.remove("bot-avatar-face-custom");
+}
+
 pub(crate) fn roll(s: &mut State, edit: fn(&mut State) -> &mut Look, use_robot: fn(&mut State)) {
     let mut bytes = [0_u8; 32];
     if getrandom::fill(&mut bytes).is_err() {
@@ -215,6 +236,7 @@ pub(crate) fn roll(s: &mut State, edit: fn(&mut State) -> &mut Look, use_robot: 
         (value >> 11) as f64 / ((1_u64 << 53) as f64)
     });
     edit(s).apply_roll(random);
+    clear_custom_flags(s);
     use_robot(s);
 }
 
@@ -538,7 +560,13 @@ impl Dialog<'_> {
             self.use_robot,
             self.close,
         );
-        let (controls, _) = self.controls(s, k, SHEET_W);
+        let window_w = super::island_dock::window_width(s);
+        let width = if window_w > 0.0 {
+            SHEET_W.min(window_w)
+        } else {
+            SHEET_W
+        };
+        let (controls, _) = self.controls(s, k, width);
         let picker = self.sheet(s, k, controls, None);
         let question = look.asking.then(|| {
             super::panels::question(
@@ -556,7 +584,10 @@ impl Dialog<'_> {
             "bot-avatar-editor",
             super::panels::asking(picker, question),
             (SHEET_W, true),
-            close,
+            move |s| {
+                clear_custom_flags(s);
+                close(s);
+            },
         )
     }
 
@@ -565,11 +596,11 @@ impl Dialog<'_> {
             (self.look, self.disabled, self.edit, self.use_robot);
         match self.choices {
             Choices::Full(emoji) => (
-                controls(s, k, look, emoji, disabled, edit, use_robot),
+                picker(s, k, look, emoji, disabled, edit, use_robot, true, width),
                 dialog_height(look, width, FULL_HEIGHT),
             ),
             Choices::Appearance => (
-                picker(s, k, look, "🤖", disabled, edit, use_robot, false),
+                picker(s, k, look, "🤖", disabled, edit, use_robot, false, width),
                 // Room for the error notice under the controls when there is one.
                 dialog_height(
                     look,
@@ -641,6 +672,7 @@ impl Dialog<'_> {
 
 /// The avatar picker: the faces seven to a row, then the angle and the two colours as
 /// settings rows, the robot's only.
+#[cfg(test)]
 fn controls(
     s: &State,
     k: &Kit,
@@ -650,7 +682,13 @@ fn controls(
     edit: fn(&mut State) -> &mut Look,
     use_robot: fn(&mut State),
 ) -> El {
-    picker(s, k, look, emoji, disabled, edit, use_robot, true)
+    let window_w = super::island_dock::window_width(s);
+    let width = if window_w > 0.0 {
+        SHEET_W.min(window_w)
+    } else {
+        SHEET_W
+    };
+    picker(s, k, look, emoji, disabled, edit, use_robot, true, width)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,6 +701,7 @@ fn picker(
     edit: fn(&mut State) -> &mut Look,
     use_robot: fn(&mut State),
     angle: bool,
+    width: f32,
 ) -> El {
     let robot = emoji.is_empty() || emoji == "🤖";
     if let Some((selected, automatic)) = portraits::selection(&look.material) {
@@ -825,7 +864,7 @@ fn picker(
         if angle {
             body = body
                 .child(crate::theme::hairline(k))
-                .child(angle_row(k, look, disabled, edit));
+                .child(angle_row(k, look, disabled, edit, width));
         }
         body = body
             .child(crate::theme::hairline(k))
@@ -886,8 +925,18 @@ pub(super) fn dialog_height(look: &Look, width: f32, full_height: f32) -> f32 {
 
 /// The picker's settings rows: the title on the left, the control flush right.
 /// The Angle row: a slider from -45° to 45° in 5° steps.
-fn angle_row(k: &Kit, look: &Look, disabled: bool, edit: fn(&mut State) -> &mut Look) -> El {
+fn angle_row(
+    k: &Kit,
+    look: &Look,
+    disabled: bool,
+    edit: fn(&mut State) -> &mut Look,
+    width: f32,
+) -> El {
     let angle = look.angle;
+    let label_w = rune::text::measure(&tr("角度"), &[], font(k, 13.0, 500.0), None)
+        .0
+        .ceil();
+    let slider_w = (width - SHEET_GUTTERS - label_w - 8.0).clamp(120.0, CONTROL_W);
     let slider = super::slider(
         k,
         "bot-avatar-angle",
@@ -895,10 +944,13 @@ fn angle_row(k: &Kit, look: &Look, disabled: bool, edit: fn(&mut State) -> &mut 
         angle as f32,
         -45.0..=45.0,
         5.0,
-        CONTROL_W,
+        slider_w,
         &format!("{angle}°"),
         move |s: &mut State, value| edit(s).angle = value.round() as i64,
-    );
+    )
+    .min_w(0.0)
+    .grow(1.0)
+    .max_w(CONTROL_W);
     let slider = if disabled {
         slider.disabled(true).opacity(0.45)
     } else {
@@ -1057,7 +1109,8 @@ fn tint(
         .role("radiogroup")
         .label(tr(name));
     for (index, &(color, title)) in SWATCHES.iter().enumerate() {
-        let selected = value.eq_ignore_ascii_case(color);
+        let selected = !custom && value.eq_ignore_ascii_case(color);
+        let clear_custom = custom_key.clone();
         let mut swatch = el()
             .key(format!("bot-avatar-{field}-swatch-{index}"))
             .role("radio")
@@ -1069,7 +1122,12 @@ fn tint(
             .radius(crate::theme::radius::PILL)
             .border(0.5, crate::theme::control_line(k, k.c.text_base.alpha(0.2)))
             .focus_halo(k, crate::theme::radius::PILL)
-            .on_press(move |s: &mut State| edit(s).replace_text(color));
+            .on_press(move |s: &mut State| {
+                let target = edit(s);
+                target.replace_text(color);
+                target.focused = false;
+                s.edits.remove(&clear_custom);
+            });
         swatch = match parse(color) {
             Some(fill) => swatch.fill(fill),
             None => {
@@ -1128,23 +1186,32 @@ fn tint(
         .child(row_with(k, name, swatches.child(wheel)));
     if custom {
         let input_label = genmubot_client_core::i18n::t("{0}：自定义", &[&tr(name)]);
+        let invalid = !valid_tint(&current.text);
         block = block.child(
-            crate::theme::well(
+            crate::theme::well_state(
                 k,
                 TextInput::new(current)
                     .label(format!("{input_label} (#RRGGBB)"))
                     .placeholder("#RRGGBB")
                     .width(None)
                     .height(32.0)
-                    .invalid(!valid_tint(&current.text))
+                    .invalid(invalid)
                     .disabled(disabled)
                     .on_edit(edit)
                     .plain()
                     .build(k),
-                current.focused,
+                crate::theme::Field::new(current.focused)
+                    .invalid(invalid)
+                    .disabled(disabled),
             )
             .key(format!("bot-avatar-{field}-color")),
         );
+        if invalid {
+            block = block.child(
+                super::field::field_error(k, "未知的头像颜色")
+                    .key(format!("bot-avatar-{field}-error")),
+            );
+        }
     }
     block
 }
@@ -1500,5 +1567,119 @@ mod tests {
             }
             genmubot_client_core::i18n::set_language("zh");
         }
+    }
+
+    #[test]
+    fn meme_and_portrait_stay_valid_omit_invalid_hidden_tints_and_show_hex_error() {
+        let saved = json!({"avatar_shape": "shape_05", "avatar_material": ""});
+        let mut state = State {
+            new_bot_look: Look::from_bot(&saved),
+            ..State::default()
+        };
+        state.new_bot_look.body.replace_text("not-a-hex");
+        let mut rt = Runtime::new(state, picker, (640.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.state.new_bot_look.valid());
+        assert!(rt.find("bot-avatar-body-error").is_some());
+
+        click(&mut rt, "bot-avatar-material-meme");
+        assert!(rt.state.new_bot_look.valid());
+        let meme_changes = rt.state.new_bot_look.changes(&saved);
+        assert!(meme_changes.contains_key("avatar_material"));
+        assert!(!meme_changes.contains_key("avatar_body"));
+        assert!(!meme_changes.contains_key("avatar_face"));
+
+        click(&mut rt, "bot-avatar-material-portrait");
+        assert!(rt.state.new_bot_look.valid());
+        let portrait_changes = rt.state.new_bot_look.changes(&saved);
+        assert!(portrait_changes.contains_key("avatar_material"));
+        assert!(!portrait_changes.contains_key("avatar_body"));
+        assert!(!portrait_changes.contains_key("avatar_face"));
+    }
+
+    #[test]
+    fn custom_color_flag_clears_on_swatch_press_and_close_without_dual_selection() {
+        let mut state = State {
+            new_bot_look: Look::from_bot(&json!({"avatar_body": "#6f50f2"})),
+            ..State::default()
+        };
+        state.new_bot_look.begin_edit();
+        let mut rt = Runtime::new(state, picker, (640.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "bot-avatar-body-wheel");
+        assert!(rt.state.edits.contains_key("bot-avatar-body-custom"));
+        assert!(rt.find("bot-avatar-body-color").is_some());
+        let wheel = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-avatar-body-wheel"))
+            .unwrap();
+        assert_eq!(wheel.expanded, Some(true));
+
+        click(&mut rt, "bot-avatar-body-swatch-2");
+        assert!(!rt.state.edits.contains_key("bot-avatar-body-custom"));
+        assert!(rt.find("bot-avatar-body-color").is_none());
+        let wheel = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-avatar-body-wheel"))
+            .unwrap();
+        assert_eq!(wheel.expanded, Some(false));
+        assert_eq!(rt.state.new_bot_look.body.text, "#2f7bf6");
+
+        click(&mut rt, "bot-avatar-body-wheel");
+        assert!(rt.state.edits.contains_key("bot-avatar-body-custom"));
+        rt.update(|s, _| clear_custom_flags(s));
+        assert!(!rt.state.edits.contains_key("bot-avatar-body-custom"));
+    }
+
+    #[test]
+    fn angle_slider_fits_360pt_phone_without_overflow() {
+        let state = State {
+            fixture: true,
+            new_bot_look: Look::from_bot(&json!({"avatar_shape": "shape_05"})),
+            ..State::default()
+        };
+        state.popouts.width.set(Some(360.0));
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                let buttons = [
+                    crate::theme::Button::new(tr("取消"))
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .build(&k),
+                    crate::theme::Button::new(tr("保存"))
+                        .variant(rune_kit::ButtonVariant::Submit)
+                        .build(&k),
+                ];
+                let (dialog, _) = Dialog {
+                    look: &s.new_bot_look,
+                    choices: Choices::Full("🤖"),
+                    disabled: false,
+                    edit: |s| &mut s.new_bot_look,
+                    use_robot: |_| {},
+                    close: |_| {},
+                    buttons,
+                    error: None,
+                }
+                .in_place(s, &k);
+                el().w_full().h_full().child(dialog)
+            },
+            (360.0, 760.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let angle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-avatar-angle"))
+            .expect("angle slider must render");
+        assert!(
+            angle.rect[0] + angle.rect[2] <= 360.0,
+            "angle slider {:?} must fit inside 360pt phone viewport",
+            angle.rect
+        );
     }
 }

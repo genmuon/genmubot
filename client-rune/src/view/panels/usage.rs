@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::theme::FocusHalo as _;
 use crate::theme::{font, parse, tnum};
-use genmubot_client_core::i18n::{t, t_server};
+use genmubot_client_core::i18n::t;
 use rune::{Align, Color, El, Side, TextEdit, col, el, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::Value;
@@ -431,7 +431,7 @@ fn report<H: Host>(
                 .children(if !quota_groups.is_empty() {
                     Some(bubble(limit_list(quota_groups, k, width), k))
                 } else {
-                    quota_error.map(|err| bubble(note(err, k), k))
+                    quota_error.map(|err| bubble(note(err, k).px(10.0).py(8.0), k))
                 }),
         );
     }
@@ -446,7 +446,13 @@ fn report<H: Host>(
     let departments = departments(s, k);
     if report.is_null() {
         if s.usage.error.is_none() {
-            body = body.child(crate::view::loading(k).key("usage-loading"));
+            if h.is_main() && !s.ready {
+                body = body.child(
+                    crate::view::notice::caution(k, tr("后台尚未连接。")).key("usage-offline"),
+                );
+            } else {
+                body = body.child(crate::view::loading(k).key("usage-loading"));
+            }
         }
     } else if number(totals, "requests") == 0 && number(totals, "runs") == 0 {
         // This workbench's own report is empty; the team's departments below say what was used,
@@ -825,6 +831,44 @@ fn parse_warn_percent(raw: &str) -> Result<u8, String> {
     Ok(parsed)
 }
 
+fn save_budget(s: &mut State) {
+    if !s.ready || s.usage.budget_busy || s.busy {
+        return;
+    }
+    let save_currency = Currency::new(s);
+    let daily_raw = s.edit(BUDGET_DAILY_KEY).text.clone();
+    let monthly_raw = s.edit(BUDGET_MONTHLY_KEY).text.clone();
+    let warn_raw = s.edit(BUDGET_WARN_KEY).text.clone();
+    let daily_usd = match parse_optional_budget_usd(&daily_raw, &save_currency) {
+        Ok(value) => value,
+        Err(err) => {
+            s.usage.budget_error = Some(err);
+            return;
+        }
+    };
+    let monthly_usd = match parse_optional_budget_usd(&monthly_raw, &save_currency) {
+        Ok(value) => value,
+        Err(err) => {
+            s.usage.budget_error = Some(err);
+            return;
+        }
+    };
+    let warn_percent = match parse_warn_percent(&warn_raw) {
+        Ok(value) => value,
+        Err(err) => {
+            s.usage.budget_error = Some(err);
+            return;
+        }
+    };
+    s.usage.budget_error = None;
+    s.usage.budget_busy = true;
+    s.dispatch(Action::SaveUsageBudget {
+        daily_usd,
+        monthly_usd,
+        warn_percent,
+    });
+}
+
 fn budget_input<H: Host>(
     s: &State,
     k: &Kit,
@@ -838,27 +882,23 @@ fn budget_input<H: Host>(
         .placeholder(placeholder)
         .width(None)
         .height(32.0)
+        .disabled(!s.ready || s.usage.budget_busy || s.busy)
         .on_edit(move |h: &mut H| h.edit_mut(key))
+        .on_submit(|h: &mut H, tx| {
+            if !tx.key_repeat() {
+                h.on_main(save_budget);
+            }
+        })
         .plain()
         .build(k);
-    super::settings_line()
-        .py(4.0)
-        .gap(12.0)
-        .child(
-            text(title)
-                .font(super::general::label_font(k))
-                .color(k.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere(),
-        )
-        .child(
-            crate::theme::well(k, input, current.focused)
-                .key(format!("field-{key}"))
-                .grow(1.0)
-                .min_w(96.0)
-                .max_w(220.0),
-        )
+    crate::view::field::field(
+        k,
+        title,
+        false,
+        crate::theme::well(k, input, current.focused).key(format!("field-{key}")),
+    )
+    .px(10.0)
+    .py(4.0)
 }
 
 pub(crate) fn has_budget_limits(s: &State) -> bool {
@@ -922,7 +962,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         crate::theme::Button::new(label)
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Mini)
-            .disabled(s.usage.budget_busy)
+            .disabled(!s.ready || s.usage.budget_busy)
             .build_beside_chat(s, k)
             .key("usage-budget-edit")
             .on_press(move |h: &mut H| {
@@ -930,6 +970,9 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
                 let m = init_monthly.clone();
                 let w = init_warn.clone();
                 h.on_main(move |s| {
+                    if !s.ready || s.usage.budget_busy {
+                        return;
+                    }
                     s.edits.insert(BUDGET_DAILY_KEY.into(), TextEdit::new(&d));
                     s.edits.insert(BUDGET_MONTHLY_KEY.into(), TextEdit::new(&m));
                     s.edits.insert(BUDGET_WARN_KEY.into(), TextEdit::new(&w));
@@ -956,27 +999,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
 
     if alert == "exceeded" {
         rows.push(
-            row()
-                .key("usage-budget-alert")
-                .role("alert")
-                .w_full()
-                .gap(6.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(crate::theme::radius::MD)
-                .fill(k.c.danger.bg)
-                .center_y()
-                .child(
-                    rune::icon(&crate::view::icons::CIRCLE_ALERT, 16.0)
-                        .color(crate::theme::danger(k))
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(tr("已超出设定的花费预算"))
-                        .font(font(k, 12.0, 500.0))
-                        .color(crate::theme::danger(k))
-                        .wrap_anywhere(),
-                ),
+            crate::view::notice::danger(k, tr("已超出设定的花费预算")).key("usage-budget-alert"),
         );
     } else if alert == "warning" {
         rows.push(
@@ -1081,49 +1104,10 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         let save_btn = crate::theme::Button::new(save_label)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .disabled(s.usage.budget_busy || s.busy)
+            .disabled(!s.ready || s.usage.budget_busy || s.busy)
             .build_beside_chat(s, k)
             .key("usage-budget-save")
-            .on_press(|h: &mut H| {
-                h.on_main(|s| {
-                    if s.usage.budget_busy || s.busy {
-                        return;
-                    }
-                    let save_currency = Currency::new(s);
-                    let daily_raw = s.edit(BUDGET_DAILY_KEY).text.clone();
-                    let monthly_raw = s.edit(BUDGET_MONTHLY_KEY).text.clone();
-                    let warn_raw = s.edit(BUDGET_WARN_KEY).text.clone();
-                    let daily_usd = match parse_optional_budget_usd(&daily_raw, &save_currency) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            s.usage.budget_error = Some(err);
-                            return;
-                        }
-                    };
-                    let monthly_usd = match parse_optional_budget_usd(&monthly_raw, &save_currency)
-                    {
-                        Ok(value) => value,
-                        Err(err) => {
-                            s.usage.budget_error = Some(err);
-                            return;
-                        }
-                    };
-                    let warn_percent = match parse_warn_percent(&warn_raw) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            s.usage.budget_error = Some(err);
-                            return;
-                        }
-                    };
-                    s.usage.budget_error = None;
-                    s.usage.budget_busy = true;
-                    s.dispatch(Action::SaveUsageBudget {
-                        daily_usd,
-                        monthly_usd,
-                        warn_percent,
-                    });
-                })
-            })
+            .on_press(|h: &mut H| h.on_main(save_budget))
             .press_scale(0.96);
         let cancel_btn = crate::theme::Button::new(tr("取消"))
             .variant(ButtonVariant::Ghost)
@@ -1140,22 +1124,10 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             .press_scale(0.96);
         let mut form = col().key("usage-budget-form").w_full().child(fields);
         if let Some(error) = &s.usage.budget_error {
-            form = form.child(
-                row()
-                    .key("usage-budget-error")
-                    .role("alert")
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(crate::theme::radius::MD)
-                    .fill(k.c.danger.bg)
-                    .child(
-                        text(t_server(error))
-                            .font(font(k, 12.0, 400.0))
-                            .color(crate::theme::danger(k))
-                            .wrap_anywhere(),
-                    ),
-            );
+            form =
+                form.child(el().w_full().px(10.0).py(6.0).child(
+                    crate::view::notice::danger(k, error.clone()).key("usage-budget-error"),
+                ));
         }
         form = form.child(crate::theme::hairline(k)).child(
             row()
@@ -1552,7 +1524,14 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     }
     let Some(report) = s.panel_cache.get(USAGE_STORAGE) else {
         if s.usage.storage_error.is_none() {
-            page = page.child(crate::view::loading(k).key("usage-storage-loading"));
+            if h.is_main() && !s.ready {
+                page = page.child(
+                    crate::view::notice::caution(k, tr("后台尚未连接。"))
+                        .key("usage-storage-offline"),
+                );
+            } else {
+                page = page.child(crate::view::loading(k).key("usage-storage-loading"));
+            }
         }
         if s.team().is_none() && h.is_main() {
             page = page.child(storage_backup_for(

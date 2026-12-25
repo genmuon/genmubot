@@ -380,42 +380,44 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
     let mut content = if s.startup_update {
         col().items_center().child(words.w_full().items_center())
     } else {
-        row().center_y().child(words)
+        row()
+            .center_y()
+            .flex_wrap()
+            .justify_end()
+            .child(words.flex_basis(140.0))
     }
     .w(width)
     .min_h(52.0)
     .padding(12.0)
     .gap(12.0);
-    if let Some((label, command)) = action {
-        content = content.child(
-            crate::theme::Button::new(label)
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .disabled(s.update_command.is_some())
-                .on_press(move |s: &mut State| {
-                    let current = matches!(
-                        (&s.update_notice, command),
-                        (Some(UpdateNotice::Ready(_)), UpdateCommand::Restart)
-                            | (Some(UpdateNotice::Failed(_)), UpdateCommand::Check)
-                    );
-                    if current
-                        && !(s.startup_update && command == UpdateCommand::Restart)
-                        && s.update_command.is_none()
-                    {
-                        s.update_command = Some(command);
-                    }
-                })
-                .build_beside_chat(s, k)
-                .key("desktop-update-action"),
-        );
-    }
+    let action_btn = action.map(|(label, command)| {
+        crate::theme::Button::new(label)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .disabled(s.update_command.is_some())
+            .on_press(move |s: &mut State| {
+                let current = matches!(
+                    (&s.update_notice, command),
+                    (Some(UpdateNotice::Ready(_)), UpdateCommand::Restart)
+                        | (Some(UpdateNotice::Failed(_)), UpdateCommand::Check)
+                );
+                if current
+                    && !(s.startup_update && command == UpdateCommand::Restart)
+                    && s.update_command.is_none()
+                {
+                    s.update_command = Some(command);
+                }
+            })
+            .build_beside_chat(s, k)
+            .key("desktop-update-action")
+    });
     let dismissible = !s.startup_update
         && matches!(
             status,
             UpdateNotice::Downloading(_) | UpdateNotice::Ready(_) | UpdateNotice::Failed(_)
         );
-    if dismissible {
-        content = content.child(super::icon_button_off(
+    let dismiss_btn = dismissible.then(|| {
+        super::icon_button_off(
             "desktop-update-dismiss",
             tr("稍后"),
             &super::icons::X,
@@ -425,7 +427,18 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             |s: &mut State| {
                 s.dismissed_update = s.update_notice.clone();
             },
-        ));
+        )
+    });
+    if s.startup_update {
+        content = content.children(action_btn);
+    } else if action_btn.is_some() || dismiss_btn.is_some() {
+        content = content.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .children(action_btn)
+                .children(dismiss_btn),
+        );
     }
     Some(
         content
@@ -1694,6 +1707,31 @@ mod tests {
         assert!(
             rt.find("about-history-list").is_some(),
             "narrow viewport navigates directly to about-history-list rather than top-level settings nav"
+        );
+    }
+
+    #[test]
+    fn narrow_non_startup_update_notice_wraps_buttons_instead_of_squeezing_words() {
+        let state = State {
+            ready: true,
+            update_notice: Some(UpdateNotice::Failed(
+                "A long update error message that must stay readable on narrow widths".into(),
+            )),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            |s, _| content(s, &crate::theme::for_state(s), 240.0).unwrap_or_else(el),
+            (260.0, 260.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let detail = rt.presented("desktop-update-detail").unwrap().0;
+        let action = rt.presented("desktop-update-action").unwrap().0;
+        assert!(detail[2] >= 140.0, "detail text squeezed: {detail:?}");
+        assert!(
+            action[0] + action[2] <= 240.0,
+            "action overflows: {action:?}"
         );
     }
 }

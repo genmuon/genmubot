@@ -764,7 +764,11 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
                 .on_edit(move |s: &mut State| s.edit_mut(&bind))
                 // Return is a new line here, as in any text a letter or a page carries.
                 .on_key(move |s: &mut State, event, _| {
-                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
+                    if s.edits.get(&line).is_some_and(|e| e.preedit().is_some())
+                        || event.key != rune::Key::Enter
+                        || event.mods.cmd
+                        || event.mods.ctrl
+                    {
                         return false;
                     }
                     s.edit_mut(&line).insert("\n");

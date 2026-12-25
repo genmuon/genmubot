@@ -395,14 +395,17 @@ pub(crate) fn repositories_read(
     true
 }
 
-fn available(s: &State) -> bool {
+fn form_available(s: &State) -> bool {
     active(s)
         && s.ready
-        && !s.fixture
         && !s.busy
         && s.backend_session.is_some()
         && s.connections.pending.is_none()
         && s.connections.authorization.is_none()
+}
+
+fn available(s: &State) -> bool {
+    form_available(s) && !s.fixture
 }
 
 fn allowed_id(id: &str) -> bool {
@@ -571,7 +574,7 @@ fn is_custom(item: &Value) -> bool {
 }
 
 /// Splits whitespace-separated CLI arguments, preserving single- and double-quoted segments.
-fn parse_cli_args(raw: &str) -> Vec<String> {
+fn parse_cli_args(raw: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -619,10 +622,13 @@ fn parse_cli_args(raw: &str) -> Vec<String> {
             }
         }
     }
+    if let Some(unclosed) = quote {
+        return Err(format!("{}: {unclosed}", tr("启动参数")));
+    }
     if in_token {
         args.push(current);
     }
-    args
+    Ok(args)
 }
 
 fn format_cli_args(args: &[&str]) -> String {
@@ -643,7 +649,8 @@ fn valid_env_key(key: &str) -> bool {
     let Some(first) = bytes.next() else {
         return false;
     };
-    (first.is_ascii_alphabetic() || first == b'_')
+    key.len() <= 128
+        && (first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -669,16 +676,37 @@ fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(env)
 }
 
+fn active_add_mode(s: &State) -> AddMode {
+    if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
+        AddMode::Https
+    } else {
+        s.connections.add_mode
+    }
+}
+
+fn add_or_ask(s: &mut State) {
+    if !available(s) || !s.connections.adding || !may_add(s) {
+        return;
+    }
+    let needed: &'static [&'static str] = match active_add_mode(s) {
+        AddMode::Https => &["name", "url"],
+        AddMode::Stdio => &["name", "command"],
+        AddMode::Json => &["json"],
+    };
+    match needed.iter().find(|key| typed_in(s, key).is_empty()) {
+        Some(key) => super::super::field::ask_for(s, key, |s| {
+            s.connections.edits.entry((*key).to_owned()).or_default()
+        }),
+        None => add(s),
+    }
+}
+
 /// Sends the add form according to the active mode (HTTPS, local Stdio, or batch JSON import).
 fn add(s: &mut State) {
     if !available(s) || !s.connections.adding || !may_add(s) {
         return;
     }
-    let mode = if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
-        AddMode::Https
-    } else {
-        s.connections.add_mode
-    };
+    let mode = active_add_mode(s);
     let (id, kind, credentials) = match mode {
         AddMode::Https => {
             let (name, url, key) = (
@@ -689,7 +717,11 @@ fn add(s: &mut State) {
             if name.is_empty() {
                 return;
             }
-            if https(&url).is_none() {
+            if name.chars().count() > 40 || name.chars().any(char::is_control) {
+                s.connections.error = Some(t_server("名字要 1 到 40 个字"));
+                return;
+            }
+            if https(&url).is_none() || url.len() > 2000 {
                 s.connections.error = Some(tr("地址要以 https:// 开头"));
                 return;
             }
@@ -707,7 +739,21 @@ fn add(s: &mut State) {
             if name.is_empty() || command.is_empty() {
                 return;
             }
-            let args = parse_cli_args(&typed_in(s, "args"));
+            if name.chars().count() > 60 || name.chars().any(char::is_control) {
+                s.connections.error = Some(tr("名称不能超过 60 个字符"));
+                return;
+            }
+            if command.chars().count() > 512 || command.chars().any(char::is_control) {
+                s.connections.error = Some(t_server("命令里不能有换行"));
+                return;
+            }
+            let args = match parse_cli_args(&typed_in(s, "args")) {
+                Ok(args) => args,
+                Err(error) => {
+                    s.connections.error = Some(error);
+                    return;
+                }
+            };
             let env = match parse_env_lines(&typed_in(s, "env")) {
                 Ok(env) => env,
                 Err(error) => {
@@ -746,7 +792,8 @@ fn https(raw: &str) -> Option<Url> {
     (url.scheme() == "https"
         && url.host_str().is_some()
         && url.username().is_empty()
-        && url.password().is_none())
+        && url.password().is_none()
+        && url.fragment().is_none())
     .then_some(url)
 }
 
@@ -1145,13 +1192,27 @@ pub(crate) fn finish(
         }
         return true;
     }
-    // Account ownership changes even if the detail view has closed in the meantime.
+    // Account ownership and catalog entries change even if the detail view closed in the meantime.
     match &reply {
         Ok(Answer::Connector(next)) => {
             super::super::connector_widget::account_changed(s, scope.team, &scope.id, Some(next));
+            if let Some(entry) = rows(s, scope.team)
+                .and_then(|rows| rows.iter_mut().find(|row| row["id"] == scope.id))
+            {
+                *entry = next.clone();
+            }
+            if !scope.team {
+                s.dispatch(Action::Refresh);
+            }
         }
         Ok(Answer::Removed) => {
             super::super::connector_widget::account_changed(s, scope.team, &scope.id, None);
+            if let Some(rows) = rows(s, scope.team) {
+                rows.retain(|row| row["id"] != scope.id.as_str());
+            }
+            if !scope.team {
+                s.dispatch(Action::Refresh);
+            }
         }
         _ => {}
     }
@@ -1199,24 +1260,10 @@ pub(crate) fn finish(
             {
                 state.invite = true;
             }
-            if let Some(entry) = rows(s, scope.team)
-                .and_then(|rows| rows.iter_mut().find(|row| row["id"] == scope.id))
-            {
-                *entry = connector;
-            }
-            if !scope.team {
-                s.dispatch(Action::Refresh);
-            }
             read_repositories(s);
         }
         Ok(Answer::Removed) => {
-            if let Some(rows) = rows(s, scope.team) {
-                rows.retain(|row| row["id"] != scope.id.as_str());
-            }
             select(s, None);
-            if !scope.team {
-                s.dispatch(Action::Refresh);
-            }
         }
         Ok(Answer::Imported { .. }) => {}
         Err(error) => {
@@ -1892,7 +1939,8 @@ fn take_key(s: &mut State, key: &str, file: &std::path::Path) {
 
 fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
     let mut rows = Vec::new();
-    let locked = s.connections.pending.is_some() || s.connections.authorization.is_some();
+    let disabled = !available(s) || item["policy"] == "closed";
+    let locked = !form_available(s) || item["policy"] == "closed";
     for field in credential_fields(item) {
         let Some(key) = field["key"].as_str() else {
             continue;
@@ -1927,6 +1975,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
                 .placeholder(placeholder)
                 .secure()
                 .rows(3)
+                .asked(s, &format!("connection-{field_key}"))
                 .disabled(locked)
                 .on_edit(move |s: &mut State| editor(s, &key))
                 .build(k)
@@ -1959,7 +2008,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
                 .width(None)
                 .disabled(locked)
                 .on_edit(move |s: &mut State| editor(s, &key))
-                .on_submit(|s: &mut State, _| request(s, Kind::Save))
+                .on_submit(|s: &mut State, _| save_or_ask(s))
                 .plain();
             let input = if public { input } else { input.secure() };
             crate::theme::well_state(
@@ -1980,12 +2029,17 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
     } else {
         "保存并验证"
     };
-    let disabled = !available(s) || item["policy"] == "closed";
+    let saving = s
+        .connections
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.kind == Kind::Save);
     rows.push(
         row().w_full().justify_end().child(
             crate::theme::Button::new(tr(label))
                 .variant(ButtonVariant::Submit)
                 .disabled(disabled)
+                .loading(saving)
                 .on_press(save_or_ask)
                 .build(k)
                 .key("connection-form-save"),
@@ -1998,6 +2052,9 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
 
 /// Saves the form, or stops at the first box that still has to be filled in.
 fn save_or_ask(s: &mut State) {
+    if !available(s) || item(s).is_some_and(|item| item["policy"] == "closed") {
+        return;
+    }
     let missing = item(s).and_then(|item| {
         credential_fields(item).iter().find_map(|field| {
             let key = field["key"].as_str()?;
@@ -2095,9 +2152,15 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             },
         )
     };
+    let pending_kind = state
+        .authorization
+        .is_none()
+        .then(|| state.pending.as_ref().map(|pending| pending.kind))
+        .flatten();
     let primary = crate::theme::Button::new(tr(label))
         .variant(ButtonVariant::Submit)
         .disabled(!can_request(s, item, operation))
+        .loading(pending_kind == Some(operation))
         .on_press(move |s| request(s, operation))
         .build(k)
         .key("connection-primary");
@@ -2111,47 +2174,73 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     let form_shown = (keyed && !connected) || (advanced && state.disclosure);
     let saved_below = operation == Kind::Save && form_shown;
     use crate::view::badge::{Tone, badge};
-    let (standing, tone) = match item["status"].as_str() {
-        Some("connected") => ("已连接", Tone::Success),
-        Some("configured_unverified") => ("已保存，未通过验证", Tone::Warning),
-        _ => ("未连接", Tone::Plain),
+    let standing = match item["status"].as_str() {
+        Some("connected") => badge(tr("已连接"), Tone::Success, k),
+        Some("configured_unverified") => badge(tr("已保存，未通过验证"), Tone::Warning, k),
+        _ => note(&tr("未连接"), k),
     };
     let account = item["account"]
         .as_str()
         .filter(|account| !account.is_empty() && item["status"] == "connected");
+    let mut actions = Vec::new();
+    if item["status"] == "configured_unverified" && !typed {
+        actions.push(
+            crate::theme::Button::new(tr("重新验证"))
+                .disabled(!can_request(s, item, Kind::Verify))
+                .loading(pending_kind == Some(Kind::Verify))
+                .on_press(|s| request(s, Kind::Verify))
+                .build(k)
+                .key("connection-verify"),
+        );
+    }
+    if !settled && !saved_below {
+        actions.push(primary);
+    }
+    if !disconnected || own(item) {
+        actions.push(leave(
+            s,
+            k,
+            own(item),
+            pending_kind == Some(Kind::Disconnect),
+        ));
+    }
     // The app's own card: who it is and how it stands, then what the server last knew of it.
     let mut facts = vec![
         row()
             .center_y()
+            .flex_wrap()
             .gap(10.0)
             .padding(10.0)
-            .child(mark(item, k))
             .child(
-                // A long name keeps its line and what stands beside it takes the next one.
                 row()
                     .grow(1.0)
+                    .flex_basis(180.0)
                     .min_w(0.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(mark(item, k))
+                    .child(
+                        // A long name keeps its line and what stands beside it takes the next one.
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(copy(name.clone(), k).max_lines(1).shrink().min_w(0.0))
+                            .child(standing)
+                            .children(policy(item, k))
+                            .children(account.map(|account| note(account, k).shrink().min_w(0.0))),
+                    ),
+            )
+            .children((!actions.is_empty()).then(|| {
+                row()
                     .gap(6.0)
                     .center_y()
                     .flex_wrap()
-                    .child(copy(name.clone(), k).max_lines(1).shrink().min_w(0.0))
-                    .child(badge(tr(standing), tone, k))
-                    .children(policy(item, k))
-                    .children(account.map(|account| note(account, k).shrink().min_w(0.0))),
-            )
-            .children(
-                (item["status"] == "configured_unverified" && !typed).then(|| {
-                    button_off(
-                        "connection-verify",
-                        tr("重新验证"),
-                        k,
-                        !can_request(s, item, Kind::Verify),
-                        |s| request(s, Kind::Verify),
-                    )
-                }),
-            )
-            .children((!settled && !saved_below).then_some(primary))
-            .children((!disconnected || own(item)).then(|| leave(s, k, own(item)))),
+                    .justify_end()
+                    .children(actions)
+            })),
     ];
     if connected
         && item["policy"] != "closed"
@@ -2168,20 +2257,6 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             })
     {
         facts.push(browser_link(k, "connection-repositories", "选择仓库", url));
-    }
-    if state.pending.is_some() && state.authorization.is_none() {
-        let message = tr("正在处理");
-        facts.push(
-            row()
-                .min_h(32.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .role("status")
-                .label(message.clone())
-                .child(crate::view::parts::spinner(k, 14.0))
-                .child(note(&message, k)),
-        );
     }
     if let Some(verified) = item["verified_at"].as_str() {
         // The server's RFC 3339 instant, in this computer's time.
@@ -2379,8 +2454,15 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             vec![browser_link(k, "connection-help", &label, url)],
         ));
     }
+    let redirects = if s.connections.team {
+        s.panel_cache
+            .get(TEAM)
+            .and_then(|value| value["redirect_uris"].as_array())
+    } else {
+        s.boot["redirect_uris"].as_array()
+    };
     if (item["needs_setup"] == true || editing_oauth)
-        && let Some(redirects) = s.boot["redirect_uris"].as_array()
+        && let Some(redirects) = redirects
     {
         for (index, redirect) in redirects.iter().filter_map(Value::as_str).enumerate() {
             let copy_key = format!("connection-redirect-{index}");
@@ -2432,10 +2514,11 @@ fn own(item: &Value) -> bool {
     is_custom(item) && item["company"] != true
 }
 
-fn leave(s: &State, k: &Kit, custom: bool) -> El {
+fn leave(s: &State, k: &Kit, custom: bool, loading: bool) -> El {
     crate::theme::Button::new(tr(if custom { "移除" } else { "断开" }))
         .danger_ghost()
         .disabled(!available(s))
+        .loading(loading)
         .on_press(|s| s.connections.confirm = true)
         .build(k)
         .key("connection-disconnect")
@@ -2468,7 +2551,7 @@ fn add_text_field(s: &State, k: &Kit, spec: AddField<'_>, locked: bool) -> El {
                 .entry(key.to_owned())
                 .or_insert_with(blank)
         })
-        .on_submit(|s: &mut State, _| add(s))
+        .on_submit(|s: &mut State, _| add_or_ask(s))
         .plain();
     if secure {
         input = input.secure();
@@ -2513,12 +2596,9 @@ fn add_textarea_field(s: &State, k: &Kit, spec: AddField<'_>, rows: usize, locke
 
 /// A server of the owner's own: remote HTTPS, local Stdio command, or batch JSON import.
 fn add_form(s: &State, k: &Kit, width: f32) -> El {
-    let locked = s.connections.pending.is_some();
-    let mode = if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
-        AddMode::Https
-    } else {
-        s.connections.add_mode
-    };
+    let locked = !form_available(s) || !may_add(s);
+    let submit_disabled = !available(s) || !may_add(s);
+    let mode = active_add_mode(s);
     let mut form = crate::theme::card(k)
         .padding(10.0)
         .gap(4.5)
@@ -2616,46 +2696,29 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
             ));
         }
         AddMode::Json => {
+            let example = r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#;
+            let placeholder = format!(
+                "{}\n{example}",
+                tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）")
+            );
             fields.push(
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .child(add_textarea_field(
-                        s,
-                        k,
-                        field_spec("json", "JSON 配置", tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）"), false, false),
-                        6,
-                        locked,
-                    ))
-                    .child(
-                        text(r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#)
-                            .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
-                            .color(k.c.text_muted)
-                            .wrap_anywhere(),
-                    ),
+                add_textarea_field(
+                    s,
+                    k,
+                    field_spec("json", "JSON 配置", placeholder, false, false),
+                    6,
+                    locked,
+                )
+                .help(example),
             );
         }
-    }
-    if locked {
-        let message = tr("正在处理");
-        fields.push(
-            row()
-                .min_h(32.0)
-                .gap(6.0)
-                .center_y()
-                .role("status")
-                .label(message.clone())
-                .child(crate::view::parts::spinner(k, 14.0))
-                .child(note(&message, k)),
-        );
     }
     if let Some(error) = s.connections.error.as_deref() {
         fields.push(crate::view::notice::danger(k, error));
     }
-    let (submit_label, needed): (_, &'static [&'static str]) = match mode {
-        AddMode::Https => ("添加", &["name", "url"]),
-        AddMode::Stdio => ("添加", &["name", "command"]),
-        AddMode::Json => ("导入", &["json"]),
+    let submit_label = match mode {
+        AddMode::Https | AddMode::Stdio => "添加",
+        AddMode::Json => "导入",
     };
     form.child(crate::view::divided(k, fields).gap(4.5).instant_changes())
         .child(crate::theme::hairline(k))
@@ -2663,15 +2726,9 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
             row().w_full().justify_end().child(
                 crate::theme::Button::new(tr(submit_label))
                     .variant(ButtonVariant::Submit)
-                    .disabled(!available(s))
-                    .on_press(move |s: &mut State| {
-                        match needed.iter().find(|key| typed_in(s, key).is_empty()) {
-                            Some(key) => super::super::field::ask_for(s, key, |s| {
-                                s.connections.edits.entry((*key).to_owned()).or_default()
-                            }),
-                            None => add(s),
-                        }
-                    })
+                    .disabled(submit_disabled)
+                    .loading(s.connections.pending.is_some())
+                    .on_press(add_or_ask)
                     .build(k)
                     .key("connection-add-submit"),
             ),

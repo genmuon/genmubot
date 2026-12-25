@@ -802,6 +802,84 @@ async fn cancelled_and_unknown_actions_settle_commander_room_steps_to_failed() {
     assert_eq!(recovered["tasks"][0]["status"], "failed");
 }
 
+async fn delete_bot(a: &App, id: &str) {
+    // The fixture's hold on the Bot's lane ends first.
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='completed' WHERE id='hold-'||?1",
+            [id],
+        )
+        .unwrap();
+    let _ = bot_config::delete(State(a.clone()), Path(id.to_owned()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_worker_closes_its_card_and_fails_its_step() {
+    let (a, _dir, room) = fixture().await;
+    let (_, worker, _) = started(&a, &room).await;
+    let card = worker_card(&a, &worker, "one");
+    finish(&a, &worker, "Waiting on approval");
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "running");
+    delete_bot(&a, "a").await;
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "failed");
+    let closed: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='connector_action_finished'
+             AND json_extract(data,'$.action_id')=?2",
+            params![worker, card["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1);
+}
+
+#[tokio::test]
+async fn a_plan_whose_commander_was_deleted_can_be_given_another() {
+    for phase in ["proposed", "review", "failed", "paused"] {
+        let (a, _dir, room) = fixture().await;
+        let lead = request(&a, &room, "Plan it").await;
+        input(&a, &lead);
+        propose(&a, &lead, &plan());
+        a.db()
+            .execute(
+                "UPDATE room_coordination SET plan=json_set(plan,'$.phase',?2) WHERE room_id=?1",
+                params![room, phase],
+            )
+            .unwrap();
+        let reseat = || {
+            let seats = json!({"members":["c","a","d"]});
+            set_members(
+                State(a.clone()),
+                Path(room.clone()),
+                Json(serde_json::from_value(seats).unwrap()),
+            )
+        };
+        assert_eq!(reseat().await.unwrap_err().0, StatusCode::CONFLICT);
+        delete_bot(&a, "b").await;
+        // A member still at work keeps the seats as they are.
+        a.db()
+            .execute_batch(&format!(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('busy','c','','queued','busy');
+                 INSERT INTO room_runs(task_id,room_id,hops) VALUES('busy','{room}',0);"
+            ))
+            .unwrap();
+        assert_eq!(reseat().await.unwrap_err().0, StatusCode::CONFLICT);
+        a.db()
+            .execute("UPDATE tasks SET status='completed' WHERE id='busy'", [])
+            .unwrap();
+        let _ = reseat().await.unwrap();
+        let board = board(&a, &room);
+        assert_eq!(
+            (&board["commander"], &board["phase"]),
+            (&json!("c"), &json!("idle")),
+            "{phase}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn wake_queues_commander_chat_even_when_isolated_report_is_queued() {
     let (a, _dir, room) = fixture().await;
@@ -904,4 +982,48 @@ async fn a_dropped_permission_card_leaves_a_finished_step_completed() {
     let step = board(&a, &room)["tasks"][0].take();
     assert_eq!(step["status"], "completed");
     assert_eq!(step["summary"], "api-ready");
+}
+
+#[tokio::test]
+async fn retrying_failed_acceptance_report_via_room_turn_retry_is_rejected() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    finish(&a, &worker, "Worker done");
+
+    // Commander ("b") now has the isolated acceptance report task.
+    let report = queued(&a, &room, "b");
+    assert_eq!(board(&a, &room)["report"], report);
+    input(&a, &report);
+    a.db()
+        .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&report])
+        .unwrap();
+    pass(&a, &mut a.db(), &report);
+    let failed_board = board(&a, &room);
+    assert_eq!(failed_board["phase"], "failed");
+    assert_eq!(failed_board["report"], report);
+
+    // Calling the chat-turn retry endpoint on the failed acceptance report must fail with 409
+    // instead of waking the commander with an empty planner prompt and corrupting coordination.
+    let err = super::conversation::retry(State(a.clone()), Path((room.clone(), report.clone())))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    let still_board = board(&a, &room);
+    assert_eq!(still_board["phase"], "failed");
+    assert_eq!(still_board["report"], report);
+    assert!(still_board.get("revision").is_none());
+
+    // Retrying via the coordination board still works and queues a fresh acceptance report.
+    let _ = action(&a, &room, &still_board, "retry").await.unwrap();
+    let new_report = queued(&a, &room, "b");
+    assert_ne!(new_report, report);
+    assert_eq!(board(&a, &room)["phase"], "running");
+    assert_eq!(board(&a, &room)["report"], new_report);
 }

@@ -89,9 +89,12 @@ fn cleaning_up(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
     }
     Ok(false)
 }
+const TASKS_ACTIVE: &str = "等这个 Bot 正在处理和排队的消息都完成";
+const CLEANING_UP: &str = "等这个 Bot 的后台清理完成";
+
 pub fn change_blocker(a: &App, c: &Connection, id: &str) -> rusqlite::Result<Option<&'static str>> {
     if a.hooks.execution().moving(a, id) {
-        return Ok(Some("正在复制 Bot 文件夹，请稍后再试。"));
+        return Ok(Some(bot_workbench::WORK_COPYING));
     }
     let active: i64 = c
         .prepare_cached(
@@ -99,10 +102,10 @@ pub fn change_blocker(a: &App, c: &Connection, id: &str) -> rusqlite::Result<Opt
         )?
         .query_row([id], |r| r.get(0))?;
     if active > 0 {
-        return Ok(Some("等这个 Bot 正在处理和排队的消息都完成"));
+        return Ok(Some(TASKS_ACTIVE));
     }
     if cleaning_up(a, c, id)? {
-        return Ok(Some("等这个 Bot 的后台清理完成"));
+        return Ok(Some(CLEANING_UP));
     }
     Ok(None)
 }
@@ -141,11 +144,11 @@ pub fn enrich_from(
     let reason = match batch {
         Some(b) => {
             if b.is_moving(id) {
-                Some("正在复制 Bot 文件夹，请稍后再试。")
+                Some(bot_workbench::WORK_COPYING)
             } else if b.has_active_tasks(id) {
-                Some("等这个 Bot 正在处理和排队的消息都完成")
+                Some(TASKS_ACTIVE)
             } else if b.is_cleaning_up(id) {
-                Some("等这个 Bot 的后台清理完成")
+                Some(CLEANING_UP)
             } else {
                 None
             }

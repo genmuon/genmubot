@@ -103,25 +103,31 @@ fn poll_find(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let scope = state.composition_scope();
-    let find = &mut state.search.find;
-    let words = find.input.text.trim();
-    let read = scope
-        .filter(|_| !words.is_empty() && words.len() <= 200)
-        .map(|scope| FindRead {
-            scope,
-            words: words.to_owned(),
-        });
-    let changed = find.read != read;
+    let words = state.search.find.input.text.trim();
+    let valid = scope.filter(|_| !words.is_empty() && words.len() <= 200);
+    let same = match (&state.search.find.read, &valid) {
+        (Some(current), Some(scope)) => current.scope == *scope && current.words == words,
+        (None, None) => true,
+        _ => false,
+    };
+    let changed = !same;
     if changed {
-        find.hits = None;
-        find.due = read.as_ref().map(|_| now + DEBOUNCE.as_secs_f64());
-        find.read = read;
+        state.search.find.hits = None;
+        state.search.find.due = valid.as_ref().map(|_| now + DEBOUNCE.as_secs_f64());
+        state.search.find.read = valid.map(|scope| {
+            state.search.find_serial = state.search.find_serial.wrapping_add(1);
+            FindRead {
+                scope,
+                serial: state.search.find_serial,
+                words: words.to_owned(),
+            }
+        });
     }
-    if let Some(due) = find.due.filter(|_| state.ready) {
+    if let Some(due) = state.search.find.due.filter(|_| state.ready) {
         if due > now {
             tx.wake_after(Duration::from_secs_f64(due - now));
-        } else if let Some(read) = find.read.clone() {
-            find.due = None;
+        } else if let Some(read) = state.search.find.read.clone() {
+            state.search.find.due = None;
             state.dispatch(Action::FindInChat(read));
         }
     }
@@ -182,12 +188,14 @@ pub(crate) fn jump_to_match(state: &mut State, tx: &mut Tx) {
         card: None,
     });
     // One newer than the page is shown by the chat's next read. What a compaction kept stands in
-    // its own row, under the entry that asked for it.
+    // its own row, under the entry that asked for it, and a streamed reply under its first frame.
     if crate::model::max_message_entry_id(&state.messages).is_some_and(|newest| entry_id <= newest)
-        || state
-            .messages
-            .iter()
-            .any(|message| compaction(message, &entry["task_id"]))
+        || state.messages.iter().any(|message| {
+            compaction(message, &entry["task_id"])
+                || assistant
+                    && message["role"] == "assistant"
+                    && message["task_id"] == entry["task_id"]
+        })
     {
         after_chat(state, &[entry], tx);
     }
@@ -210,7 +218,8 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
         .iter()
         .position(|message| has_entry(message, entry_id))
         .map(|index| (index, entry_id));
-    // Presentation can coalesce a spoken stream event into the final message of its turn.
+    // Presentation can coalesce a spoken stream event into the final message of its turn, and
+    // shows a streamed reply under the frame that began it, which comes before the hit.
     let row = row.or_else(|| {
         let entry = entries
             .iter()
@@ -234,7 +243,7 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
                     .chain(message["id"].as_i64())
                     .map(move |id| (index, id))
             })
-            .min_by_key(|(_, id)| id.abs_diff(entry_id))
+            .min_by_key(|(_, id)| (*id > entry_id, id.abs_diff(entry_id)))
     });
     if let Some((index, entry)) = row {
         let card = location.card;
@@ -250,7 +259,11 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
         if !state.search.reading_history {
             let location = location.clone();
             state.search.reading_history = true;
-            state.dispatch(Action::FindOlder(location));
+            state.search.page_serial = state.search.page_serial.wrapping_add(1);
+            state.dispatch(Action::FindOlder {
+                location,
+                serial: state.search.page_serial,
+            });
         }
         false
     } else {
@@ -399,16 +412,18 @@ mod tests {
         });
         assert!(
             matches!(rt.state.actions.as_slice(), [Action::Scoped {session:17,action}]
-                if matches!(action.as_ref(),Action::FindOlder(next) if next==&location))
+                if matches!(action.as_ref(), Action::FindOlder { location: next, .. } if next == &location))
         );
         assert!(rt.find("message-5").is_none());
         let mut loaded = vec![entry(5)];
         loaded.extend((100..165).map(entry));
         rt.update_if(|state, tx| {
+            let serial = state.search.page_serial;
             apply(
                 state,
                 Event::SearchPage {
                     location,
+                    serial,
                     reply: Ok(Some(prepared_fixture(
                         json!({"entries": loaded, "older": false}),
                     ))),
@@ -683,10 +698,12 @@ mod tests {
         ];
         loaded.extend(later);
         rt.update_if(|s, tx| {
+            let serial = s.search.page_serial;
             apply(
                 s,
                 Event::SearchPage {
                     location,
+                    serial,
                     reply: Ok(Some(prepared_fixture(
                         json!({"entries":loaded,"older":false}),
                     ))),
@@ -800,7 +817,7 @@ mod tests {
             .iter()
             .filter_map(|action| match action {
                 Action::Scoped { action, .. } => match &**action {
-                    Action::FindOlder(location) => Some(location.clone()),
+                    Action::FindOlder { location, .. } => Some(location.clone()),
                     _ => None,
                 },
                 _ => None,
@@ -972,7 +989,18 @@ mod tests {
             let reply = Ok(Some(prepared_fixture(
                 json!({"entries": &loaded, "older": false}),
             )));
-            rt.update_if(|state, tx| apply(state, Event::SearchPage { location, reply }, tx));
+            rt.update_if(|state, tx| {
+                let serial = state.search.page_serial;
+                apply(
+                    state,
+                    Event::SearchPage {
+                        location,
+                        serial,
+                        reply,
+                    },
+                    tx,
+                )
+            });
             for _ in 0..10 {
                 rt.frame(1.0 / 60.0);
             }
@@ -994,8 +1022,17 @@ mod tests {
         assert_eq!(rt.state.messages.len(), 67);
         assert!(rt.state.search.highlight.is_none());
         rt.update_if(|state, tx| {
+            let serial = state.search.page_serial;
             let (location, reply) = (reads[0].clone(), Err("offline".into()));
-            apply(state, Event::SearchPage { location, reply }, tx)
+            apply(
+                state,
+                Event::SearchPage {
+                    location,
+                    serial,
+                    reply,
+                },
+                tx,
+            )
         });
         assert!(rt.state.error.is_none());
     }
@@ -1110,10 +1147,12 @@ mod tests {
         state.follow_search_hit(&hit());
         let location = state.search.location.clone().unwrap();
         state.select_thread(Some("another-tab".into()));
+        let serial = state.search.page_serial;
         let changed = apply(
             &mut state,
             Event::SearchPage {
                 location,
+                serial,
                 reply: Ok(Some(prepared_fixture(json!({"entries": [entry(5)]})))),
             },
             &mut Tx::default(),
@@ -1250,6 +1289,59 @@ mod tests {
                 now.fill, *fill,
                 "card jump must not wash the enclosing message bubble"
             );
+        }
+    }
+
+    #[test]
+    fn a_hit_in_a_streamed_reply_lands_on_the_message_that_holds_it() {
+        let output = |id: i64, data: Value| {
+            json!({"id": id, "task_id": "t", "kind": "task_event",
+                "event": {"kind": "output", "data": data}})
+        };
+        let start = |id, message: &str| {
+            output(
+                id,
+                json!({"type": "stream_event",
+                    "event": {"type": "message_start", "message": {"id": message}}}),
+            )
+        };
+        let reply = |id, message: &str, text: &str| {
+            output(
+                id,
+                json!({"type": "assistant", "message": {"id": message,
+                    "content": [{"type": "text", "text": text}]}}),
+            )
+        };
+        let entries = json!([
+            {"id": 1, "task_id": "t", "kind": "user_message", "content": "Run check"},
+            start(2, "first"),
+            reply(6, "first", "Checking the build logs first."),
+            start(7, "second"),
+            reply(9, "second", "Build succeeded cleanly."),
+        ]);
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        let mut tx = Tx::default();
+        let view = state.chat_view;
+        apply(
+            &mut state,
+            Event::ChatPrepared {
+                view,
+                bot: "alpha".into(),
+                thread: None,
+                prepared: prepared_fixture(json!({"entries": entries})),
+            },
+            &mut tx,
+        );
+        // Also in the newest reply, although the hit is newer than every entry on the page.
+        for (hit, shown) in [(6, 2), (9, 7)] {
+            state.search.find.hits = Some(vec![FindHit {
+                entry_id: hit,
+                from: "bot".into(),
+                task_id: "t".into(),
+            }]);
+            jump_to_match(&mut state, &mut tx);
+            assert_eq!(state.search.highlight.as_ref().unwrap().0, shown);
         }
     }
 

@@ -1104,27 +1104,26 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             || chosen["available"] == false
             || missing_node_model(&bot, data, &groups))
     {
-        menu = menu.raw(
-            note(
-                if recover && !groups.is_empty() {
-                    "为 Bot 选择新的默认模型"
-                } else {
-                    "模型已不可用，请重新选择。"
-                },
-                k,
-            )
-            .padding(8.0),
-            wide - 8.0,
-            36.0,
-        );
-        fixed += 40.0;
+        let words = if recover && !groups.is_empty() {
+            "为 Bot 选择新的默认模型"
+        } else {
+            "模型已不可用，请重新选择。"
+        };
+        let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
+        let (_, measured) = rune::text::measure(&tr(words), &[], style, Some(wide - 24.0));
+        let height = (16.0 + measured).max(36.0);
+        menu = menu.raw(note(words, k).padding(8.0), wide - 8.0, height);
+        fixed += height + 4.0;
     }
     if !company
         && bot["can_change_provider"] == false
         && let Some(reason) = bot["provider_change_blocked_reason"].as_str()
     {
-        menu = menu.raw(note(reason, k).padding(8.0), wide - 8.0, 36.0);
-        fixed += 40.0;
+        let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
+        let (_, measured) = rune::text::measure(&tr(reason), &[], style, Some(wide - 24.0));
+        let height = (16.0 + measured).max(36.0);
+        menu = menu.raw(note(reason, k).padding(8.0), wide - 8.0, height);
+        fixed += height + 4.0;
     }
     if stale || groups.is_empty() {
         let retry = action(

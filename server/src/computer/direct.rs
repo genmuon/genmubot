@@ -195,15 +195,10 @@ async fn serve_control_stream(
                 continue;
             }
         };
-        let id = frame.get("id").cloned();
-        let reply = match frame["type"].as_str() {
+        let mut reply = match frame["type"].as_str() {
             Some("ping") => {
                 let ts = frame["ts"].as_u64().unwrap_or(0);
-                let mut msg = json!({"type":"pong","ts":ts,"server_ms":server_ms()});
-                if let Some(id) = id {
-                    msg["id"] = id;
-                }
-                msg
+                json!({"type":"pong","ts":ts,"server_ms":server_ms()})
             }
             Some("input") => {
                 let payload = frame["payload"].clone();
@@ -212,30 +207,15 @@ async fn serve_control_stream(
                     None => Err((503, "不支持的电脑操作。".into())),
                 };
                 match outcome {
-                    Ok(()) => {
-                        let mut msg = json!({"type":"ok"});
-                        if let Some(id) = id {
-                            msg["id"] = id;
-                        }
-                        msg
-                    }
-                    Err((status, error)) => {
-                        let mut msg = json!({"type":"err","status":status,"error":error});
-                        if let Some(id) = id {
-                            msg["id"] = id;
-                        }
-                        msg
-                    }
+                    Ok(()) => json!({"type":"ok"}),
+                    Err((status, error)) => json!({"type":"err","status":status,"error":error}),
                 }
             }
-            _ => {
-                let mut msg = json!({"type":"err","status":400,"error":"输入无效"});
-                if let Some(id) = id {
-                    msg["id"] = id;
-                }
-                msg
-            }
+            _ => json!({"type":"err","status":400,"error":"输入无效"}),
         };
+        if let Some(id) = frame.get("id") {
+            reply["id"] = id.clone();
+        }
         let out = reply.to_string() + "\n";
         if send.write_all(out.as_bytes()).await.is_err() {
             break;
@@ -260,7 +240,6 @@ where
     host_with_control(viewer, open, None, current).await
 }
 
-#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 async fn host_with_control<F, Fut, R>(
     viewer: &[SocketAddr],
     open: F,
@@ -383,68 +362,60 @@ pub(super) async fn offer(
     signal: Signal,
     current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<Value, String> {
-    #[cfg(any(unix, windows))]
-    {
-        let mut watch_cfg = signal.watch;
-        if watch_cfg.display.is_none() {
-            watch_cfg.display = signal.display;
-        }
-        let watch = serde_json::to_value(&watch_cfg).map_err(failed)?;
-        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
-        let app_for_video = a.clone();
-        let app_for_ctrl = a.clone();
-        let current_for_ctrl = current.clone();
-        let on_input: ControlHandler = Arc::new(move |payload: Value| {
-            let a = app_for_ctrl.clone();
-            let current = current_for_ctrl.clone();
-            Box::pin(async move {
-                if !current() {
-                    return Err((503, "电脑操作所属会话已变化。".into()));
-                }
-                let parsed: screen::Input =
-                    serde_json::from_value(payload).map_err(|_| (400, "输入无效".to_owned()))?;
-                if !parsed.valid() {
-                    return Err((400, "输入无效".to_owned()));
-                }
-                let control = a.computers.control(&a, LOCAL).map_err(|e| (503, e))?;
-                let _turn = control.turn.lock().await;
-                if !current() {
-                    return Err((503, "电脑操作所属会话已变化。".into()));
-                }
-                if !a.computers.held(&a) {
-                    return Err((409, "先接管这台电脑，再操作。".to_owned()));
-                }
-                let check = current.clone();
-                let reply = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    a.computers
-                        .local_checked("input", json!(parsed), move |_| check()),
-                )
-                .await
-                .map_err(|_| (503, "电脑操作超时了。".to_owned()))?
-                .map_err(|e| (503, e))?;
-                if reply["isError"] == true {
-                    return Err((
-                        503,
-                        text_of(&reply).unwrap_or("电脑操作失败了。").to_owned(),
-                    ));
-                }
-                Ok(())
-            })
-        });
-        host_with_control(
-            &signal.candidates,
-            move || async move { app_for_video.computers.stream_local(watch).await },
-            Some(on_input),
-            move || current(),
-        )
-        .await
+    let mut watch_cfg = signal.watch;
+    if watch_cfg.display.is_none() {
+        watch_cfg.display = signal.display;
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (a, signal, current);
-        Err("这台电脑还不能传视频。".into())
-    }
+    let watch = serde_json::to_value(&watch_cfg).map_err(failed)?;
+    let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
+    let app_for_video = a.clone();
+    let app_for_ctrl = a.clone();
+    let current_for_ctrl = current.clone();
+    let on_input: ControlHandler = Arc::new(move |payload: Value| {
+        let a = app_for_ctrl.clone();
+        let current = current_for_ctrl.clone();
+        Box::pin(async move {
+            if !current() {
+                return Err((503, "电脑操作所属会话已变化。".into()));
+            }
+            let parsed: screen::Input =
+                serde_json::from_value(payload).map_err(|_| (400, "输入无效".to_owned()))?;
+            if !parsed.valid() {
+                return Err((400, "输入无效".to_owned()));
+            }
+            let control = a.computers.control(&a, LOCAL).map_err(|e| (503, e))?;
+            let _turn = control.turn.lock().await;
+            if !current() {
+                return Err((503, "电脑操作所属会话已变化。".into()));
+            }
+            if !a.computers.held(&a) {
+                return Err((409, "先接管这台电脑，再操作。".to_owned()));
+            }
+            let check = current.clone();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(15),
+                a.computers
+                    .local_checked("input", json!(parsed), move |_| check()),
+            )
+            .await
+            .map_err(|_| (503, "电脑操作超时了。".to_owned()))?
+            .map_err(|e| (503, e))?;
+            if reply["isError"] == true {
+                return Err((
+                    503,
+                    text_of(&reply).unwrap_or("电脑操作失败了。").to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    });
+    host_with_control(
+        &signal.candidates,
+        move || async move { app_for_video.computers.stream_local(watch).await },
+        Some(on_input),
+        move || current(),
+    )
+    .await
 }
 
 struct ControlStream {
@@ -783,14 +754,6 @@ fn bind_dual_stack_v6() -> std::io::Result<tokio::net::UdpSocket> {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn bind_dual_stack_v6() -> std::io::Result<tokio::net::UdpSocket> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "dual-stack IPv6 not supported",
-    ))
-}
-
 fn push_unique_candidate(out: &mut Vec<SocketAddr>, addr: SocketAddr) {
     if !valid_peer(addr) || addr.ip().is_loopback() {
         return;
@@ -944,14 +907,6 @@ fn enumerate_interface_candidates(v4_port: u16, v6_port: Option<u16>, found: &mu
         }
         return;
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn enumerate_interface_candidates(
-    _v4_port: u16,
-    _v6_port: Option<u16>,
-    _found: &mut Vec<SocketAddr>,
-) {
 }
 
 /// Combines LAN candidates with high-priority reflexive (STUN) candidates while staying within
@@ -1137,7 +1092,6 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// A key for this one offer, sent as a raw public key (RFC 7250): no certificate to make.
-#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn key() -> Result<(Arc<rustls::sign::CertifiedKey>, Vec<u8>), String> {
     let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
         .map_err(|_| "key")?;
@@ -1166,7 +1120,6 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn server(key: Arc<rustls::sign::CertifiedKey>) -> Result<quinn::ServerConfig, String> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
