@@ -44,11 +44,20 @@ pub fn active_page(s: &State) -> Option<&str> {
 
 pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let page = active_page(s);
+    let mobile_index = view[0] <= 760.0
+        && s.panel.as_deref().is_some_and(|p| {
+            is_settings_page(p)
+                && !(p == OWNED_TEAMS_PAGE && !cfg!(any(target_os = "ios", target_os = "android")))
+        })
+        && !s
+            .edits
+            .get("settings-mobile-reading")
+            .is_some_and(|e| e.text == "on");
     let mut layer = Vec::new();
     if let Some(company) = s.hooks.navigation().company_stage() {
         company.overlays(s, k, &mut layer);
     }
-    if page == Some("providers") {
+    if page == Some("providers") && !mobile_index {
         layer = providers::overlays(s, k);
     } else if page == Some(screen::PAGE) {
         layer = screen::overlays(s, k, view);
@@ -60,15 +69,15 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     }
     if super::bot_details::showing(s) {
         super::bot_details::overlays(s, k, view)
-    } else if s.panel.as_deref() == Some("settings") {
+    } else if s.panel.as_deref() == Some("settings") && !mobile_index {
         let mut layer = Vec::new();
         general::language_select(s, k, Some(&mut layer));
         layer
-    } else if s.panel.as_deref() == Some("appearance") {
+    } else if s.panel.as_deref() == Some("appearance") && !mobile_index {
         let mut layers = appearance::colour_card(s, k);
         general::ask_select(s, k, Some(&mut layers));
         layers
-    } else if s.panel.as_deref() == Some("account") {
+    } else if s.panel.as_deref() == Some("account") && !mobile_index {
         s.hooks.navigation().account_reward_dialog(s, k, view)
     } else if s.panel.as_deref() == Some("new-bot") {
         let mut layer = Vec::new();
@@ -584,6 +593,12 @@ pub fn step_back(s: &mut State) -> bool {
     if vault::dismiss_personal_form(s) {
         return true;
     }
+    if general::avatar_editor_open(s) {
+        if !s.busy {
+            general::clear_avatar_editor(s);
+        }
+        return true;
+    }
     if s.panel.as_deref() == Some("bot-settings") && super::bot_details::step_back_panel(s) {
         return true;
     }
@@ -595,16 +610,46 @@ pub fn step_back(s: &mut State) -> bool {
     if s.panel.as_deref() == Some(routines::PAGE) && routines::step_back(s) {
         return true;
     }
+    if active_page(s) == Some("providers") {
+        let has_provider_confirm = s.edits.keys().any(|key| {
+            key.starts_with("vendor-confirm-")
+                || key.starts_with("provider-confirm-")
+                || key == "vendor-sync-open"
+        });
+        if has_provider_confirm {
+            if !s.busy {
+                s.edits.retain(|key, _| {
+                    !key.starts_with("vendor-confirm-")
+                        && !key.starts_with("provider-confirm-")
+                        && key != "vendor-sync-open"
+                });
+            }
+            return true;
+        }
+        if s.edits.remove(super::SELECT_OPEN).is_some() {
+            return true;
+        }
+        if s.edits.remove("providers-open").is_some() {
+            providers::clear_node_edits(s);
+            return true;
+        }
+    }
     if s.panel.as_deref() == Some(storage::PAGE)
         && s.with_hooks(|h, s| h.navigation().primary_server_step_back(s))
     {
         return true;
     }
-    let before = s.edits.len();
-    let had_confirm = s.backup_delete_confirm.take().is_some()
+    if s.backup_delete_confirm.is_some()
         || s.backup_import_confirm.is_some()
-        || s.backup_export_confirm.is_some();
-    storage::clear_transfer(s);
+        || s.backup_export_confirm.is_some()
+    {
+        if !s.backup_busy {
+            s.backup_delete_confirm = None;
+            storage::clear_transfer(s);
+        }
+        return true;
+    }
+    let before = s.edits.len();
     let had_budget_edit = std::mem::take(&mut s.usage.budget_editing);
     if had_budget_edit {
         s.usage.budget_error = None;
@@ -613,11 +658,43 @@ pub fn step_back(s: &mut State) -> bool {
     s.with_hooks(|h, s| h.navigation().team_put_away_questions(s));
     s.edits.remove(storage::PICKED);
     s.edits.remove(super::SELECT_OPEN);
-    connections::put_away_questions(s) || had_confirm || had_budget_edit || s.edits.len() != before
+    connections::put_away_questions(s) || had_budget_edit || s.edits.len() != before
+}
+
+fn leave_settings_page(s: &mut State, next_panel: Option<&str>) {
+    if next_panel != Some("appearance") {
+        general::clear_avatar_editor(s);
+        appearance::close_colour_card(s);
+    }
+    s.edits.remove(super::SELECT_OPEN);
+    if next_panel != Some(storage::PAGE) {
+        storage::clear_transfer(s);
+        s.edits.remove(storage::PICKED);
+        s.backup_delete_confirm = None;
+        s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
+    }
+    // The company's own providers page has no panel: what opens over it leaves its form alone.
+    if s.panel.as_deref() == Some("providers") && next_panel != Some("providers") {
+        providers::clear_node_edits(s);
+    }
+    if s.panel.as_deref() == Some(routines::PAGE) && next_panel != Some(routines::PAGE) {
+        routines::close(s);
+    }
+    if s.panel.as_deref() == Some(vault::PERSONAL_PAGE) && next_panel != Some(vault::PERSONAL_PAGE)
+    {
+        vault::discard_personal(s);
+    }
+    if matches!(s.panel.as_deref(), Some("mail" | "mail-card")) && s.panel.as_deref() != next_panel
+    {
+        s.mail.hide();
+    }
+    if s.panel.as_deref() == Some(OWNED_TEAMS_PAGE) && next_panel != Some(OWNED_TEAMS_PAGE) {
+        s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
+        choose_owned_team_settings(s, None);
+    }
 }
 
 pub fn close(s: &mut State) {
-    storage::clear_transfer(s);
     match s.panel.as_deref() {
         Some("emoji-picker") => return super::emoji_picker::close(s),
         Some("room") => return super::room::close(s),
@@ -692,7 +769,7 @@ pub fn close(s: &mut State) {
         return;
     }
     // A question left open goes with the sheet, so Escape never has a hidden one to put away.
-    s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
+    leave_settings_page(s, None);
     step_back(s);
     s.panel = None;
     s.edits.remove("settings-mobile-reading");
@@ -913,11 +990,9 @@ pub fn owned_team_server_binding(s: &State, k: &Kit, id: &str, replace: bool) ->
     let explanation = |message| super::copy(tr(message), k).color(k.c.text_muted);
     col()
         .w_full()
-        .gap(10.0)
+        .gap(16.0)
         .child(
-            col()
-                .w_full()
-                .gap(4.0)
+            card(k)
                 .child(general::label("团队 ID", k))
                 .child(copy_field(
                     s,
@@ -927,46 +1002,57 @@ pub fn owned_team_server_binding(s: &State, k: &Kit, id: &str, replace: bool) ->
                     id,
                 )),
         )
-        .child(heading(
-            k,
-            if replace {
-                "更换服务器"
-            } else {
-                "绑定服务器"
-            },
-            None,
-        ))
-        .children(replace.then(|| {
-            explanation("先备份并停止旧服务器，再在新服务器恢复该团队的数据。团队 ID 保持不变。")
-        }))
-        .child(explanation("在新服务器的部署目录中，把下方配置填入 .env。"))
-        .child(copy_field(
-            s,
-            k,
-            "owned-team-server-config",
-            "服务器配置",
-            &format!("GENMUBOT_TEAM_COMPANY={id}"),
-        ))
-        .child(explanation(
-            "使用团队所有者的 GenmuID 登录，然后启动服务。服务上线后点刷新。",
-        ))
-        .children(
-            replace.then(|| explanation("如果已从备份恢复原入口的登录信息，可以直接启动服务。")),
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(heading(
+                    k,
+                    if replace {
+                        "更换服务器"
+                    } else {
+                        "绑定服务器"
+                    },
+                    None,
+                ))
+                .child(
+                    card(k)
+                        .key("owned-team-server-binding-card")
+                        .children(replace.then(|| {
+                            explanation(
+                                "先备份并停止旧服务器，再在新服务器恢复该团队的数据。团队 ID 保持不变。",
+                            )
+                        }))
+                        .child(explanation("在新服务器的部署目录中，把下方配置填入 .env。"))
+                        .child(copy_field(
+                            s,
+                            k,
+                            "owned-team-server-config",
+                            "服务器配置",
+                            &format!("GENMUBOT_TEAM_COMPANY={id}"),
+                        ))
+                        .child(explanation(
+                            "使用团队所有者的 GenmuID 登录，然后启动服务。服务上线后点刷新。",
+                        ))
+                        .children(replace.then(|| {
+                            explanation("如果已从备份恢复原入口的登录信息，可以直接启动服务。")
+                        }))
+                        .child(copy_field(
+                            s,
+                            k,
+                            "owned-team-server-login",
+                            "登录命令",
+                            "docker compose run --rm --no-deps entry team login",
+                        ))
+                        .child(copy_field(
+                            s,
+                            k,
+                            "owned-team-server-start",
+                            "启动命令",
+                            "docker compose up -d",
+                        )),
+                ),
         )
-        .child(copy_field(
-            s,
-            k,
-            "owned-team-server-login",
-            "登录命令",
-            "docker compose run --rm --no-deps entry team login",
-        ))
-        .child(copy_field(
-            s,
-            k,
-            "owned-team-server-start",
-            "启动命令",
-            "docker compose up -d",
-        ))
 }
 
 pub fn open_personal_vault(s: &mut State) {
@@ -976,17 +1062,9 @@ pub fn open_personal_vault(s: &mut State) {
 }
 
 pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
-    if panel != storage::PAGE {
-        storage::clear_transfer(s);
-    }
+    leave_settings_page(s, Some(panel));
     if panel == vault::PERSONAL_PAGE && super::stage::shows(s, super::stage::COMPANY) {
         super::stage::close(s);
-    }
-    if s.panel.as_deref() == Some(vault::PERSONAL_PAGE) && panel != vault::PERSONAL_PAGE {
-        vault::discard_personal(s);
-    }
-    if s.panel.as_deref() == Some(routines::PAGE) && panel != routines::PAGE {
-        routines::close(s);
     }
     if panel == "providers"
         && s.with_hooks(|h, s| {
@@ -1000,9 +1078,6 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     s.edits.remove(super::sidebar::SIGN_OUT_CONFIRM);
     s.mail.cancel_assistant();
     s.with_hooks(|h, s| h.navigation().account_leave_team(s));
-    if panel != "providers" {
-        s.edits.remove(providers::OPENCODE_KEY);
-    }
     s.with_hooks(|h, s| {
         if h.session().account_active(s) != (panel == "account")
             || (s.panel.as_deref() == Some("appearance")) != (panel == "appearance")
@@ -1010,15 +1085,10 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
             h.session().account_reset(s);
         }
     });
-    if matches!(s.panel.as_deref(), Some("mail" | "mail-card")) && s.panel.as_deref() != Some(panel)
-    {
-        s.mail.hide();
-    }
     if panel == "mail" {
         super::mail::open_settings(s);
     }
     if panel == storage::PAGE {
-        s.panel_cache.remove(storage::PATH);
         s.dispatch(Action::ReadPanel("/settings".into()));
         if s.team().is_none() {
             s.dispatch(Action::ReadPanel(storage::BACKUPS.into()));
@@ -1026,8 +1096,6 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     if panel == storage::PAGE && storage::personal_desktop(s) {
         s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
-    } else if panel != storage::PAGE {
-        s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     }
     s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
     choose_owned_team_settings(s, None);
@@ -1037,6 +1105,9 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     s.error = None;
     s.edits
         .insert("settings-mobile-reading".into(), TextEdit::new("on"));
+    if panel == "providers" {
+        s.dispatch(Action::ReadPanel("/computers".into()));
+    }
     if panel == BILLING_PAGE {
         s.with_hooks(|h, s| h.navigation().billing_read(s));
     } else if let Some(path) = path {
@@ -1178,22 +1249,12 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
                 if let Some((_, back)) = under {
                     return back(s);
                 }
-                if s.panel.as_deref() == Some("mail") {
-                    s.mail.hide();
-                }
-                if s.panel.as_deref() == Some(vault::PERSONAL_PAGE) {
-                    vault::discard_personal(s);
-                }
-                if s.panel.as_deref() == Some(OWNED_TEAMS_PAGE) {
-                    s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
-                    choose_owned_team_settings(s, None);
-                }
+                leave_settings_page(s, None);
                 s.with_hooks(|h, s| {
                     if h.navigation().account_plan_page(s) {
                         h.session().account_reset(s);
                     }
                 });
-                s.edits.remove(providers::OPENCODE_KEY);
                 s.edits.remove("settings-mobile-reading");
             },
         ));
@@ -1311,9 +1372,10 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         .min_h(0.0)
         .child(header)
         .children(
-            (page != "usage" || s.usage.error.as_deref() != s.error.as_deref())
-                .then(|| page_alert(s, k, if mobile { 12.0 } else { 20.0 }))
-                .flatten(),
+            ((page != "usage" || s.usage.error.as_deref() != s.error.as_deref())
+                && !(page == "appearance" && general::avatar_editor_open(s)))
+            .then(|| page_alert(s, k, if mobile { 12.0 } else { 20.0 }))
+            .flatten(),
         );
     let page_content = if page == "usage" {
         page_content.children(usage::ranges(s, k, usage_width).map(|line| line.px(body_inset)))
@@ -1675,9 +1737,8 @@ fn new_bot(s: &State, k: &Kit) -> El {
         face = face.opacity(0.45);
     }
     let name_field = input_well(s, k, "new-bot-name", "Bot 名称", "", |input| {
-        input.placeholder(tr("名称"))
-    })
-    .disabled(draft_locked);
+        input.placeholder(tr("名称")).disabled(draft_locked)
+    });
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
     let purpose_field = col()
         .gap(4.0)
@@ -1952,12 +2013,13 @@ pub(in crate::view) fn dialog_sheet(
                     .grow(1.0),
             )
             .children(close.map(|close| {
-                super::icon_button(
+                super::icon_button_off(
                     "panel-close",
                     tr("关闭面板"),
                     &super::icons::X,
                     28.0,
                     k,
+                    s.panel.as_deref() == Some("new-bot") && s.local_chats.locked(),
                     close,
                 )
             }))
@@ -2320,7 +2382,7 @@ pub(super) fn team_scope_choices(s: &State) -> Vec<(String, String)> {
                 continue;
             }
             if label.trim() == company || label.trim() == nobody {
-                label = format!("{} / {}", tr("部门"), label.trim());
+                label = format!("{}\u{2003}{}", tr("部门"), label.trim());
             }
             choices.push((id, label));
         }
@@ -2961,5 +3023,153 @@ mod tests {
         assert_eq!(templates[4].1, "📰");
         assert!(!templates[4].2.is_empty());
         assert!(new_bot_height(&s, &k, 200.) >= new_bot_height(&s, &k, 400.));
+    }
+
+    #[test]
+    fn settings_step_back_and_leave_page_clear_overlays_and_guard_busy_states() {
+        let mut s = State {
+            ready: true,
+            panel: Some("appearance".into()),
+            ..State::default()
+        };
+        s.edits
+            .insert("general-avatar-open".into(), TextEdit::new("on"));
+        s.edits.insert("general-avatar".into(), TextEdit::new("😀"));
+        s.busy = true;
+        // While busy, Escape is consumed without dismissing the avatar editor.
+        assert!(step_back(&mut s));
+        assert!(general::avatar_editor_open(&s));
+        s.busy = false;
+        assert!(step_back(&mut s));
+        assert!(!general::avatar_editor_open(&s));
+
+        // Providers: Escape dismisses confirmation first, then providers-open.
+        s.panel = Some("providers".into());
+        s.edits
+            .insert("providers-open".into(), TextEdit::new("claude"));
+        s.edits
+            .insert("provider-confirm-logout-claude".into(), TextEdit::new("on"));
+        assert!(step_back(&mut s));
+        assert!(!s.edits.contains_key("provider-confirm-logout-claude"));
+        assert!(s.edits.contains_key("providers-open"));
+        assert!(step_back(&mut s));
+        assert!(!s.edits.contains_key("providers-open"));
+
+        // Backup busy blocks Escape from clearing backup confirmation dialogs.
+        s.panel = Some(storage::PAGE.into());
+        s.backup_import_confirm = Some("/tmp/a.age".into());
+        s.backup_busy = true;
+        assert!(step_back(&mut s));
+        assert!(s.backup_import_confirm.is_some());
+        s.backup_busy = false;
+        assert!(step_back(&mut s));
+        assert!(s.backup_import_confirm.is_none());
+
+        // Opening storage keeps cached storage::PATH instead of evicting it.
+        s.panel_cache
+            .insert(storage::PATH.into(), serde_json::json!({"path": "/keep"}));
+        open(&mut s, storage::PAGE, None);
+        assert_eq!(s.panel_cache[storage::PATH]["path"], "/keep");
+
+        // Opening providers fetches /computers and clears prior storage state.
+        s.actions.clear();
+        s.edits
+            .insert(storage::PICKED.into(), TextEdit::new("/tmp/next"));
+        open(&mut s, "providers", Some("/providers"));
+        assert!(!s.edits.contains_key(storage::PICKED));
+        assert!(
+            s.actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == "/computers"))
+        );
+    }
+
+    #[test]
+    fn closing_another_card_keeps_a_half_typed_provider_form() {
+        let mut s = State {
+            ready: true,
+            panel: Some("search".into()),
+            ..State::default()
+        };
+        s.edits
+            .insert("vendor-key-acme".into(), TextEdit::new("half a key"));
+        close(&mut s);
+        assert!(s.panel.is_none());
+        assert_eq!(s.edits["vendor-key-acme"].text, "half a key");
+        s.panel = Some("providers".into());
+        close(&mut s);
+        assert!(!s.edits.contains_key("vendor-key-acme"));
+    }
+
+    #[test]
+    fn mobile_settings_index_suppresses_page_overlays() {
+        let mut s = State {
+            ready: true,
+            panel: Some("appearance".into()),
+            ..State::default()
+        };
+        s.edits
+            .insert("custom-theme".into(), TextEdit::new("#3a4fd1"));
+        let k = crate::theme::for_state(&s);
+        // Without settings-mobile-reading on mobile width, overlays must not float over the index.
+        assert!(overlays(&s, &k, [390.0, 844.0]).is_empty());
+        // With settings-mobile-reading on, the colour card overlay renders.
+        s.edits
+            .insert("settings-mobile-reading".into(), TextEdit::new("on"));
+        assert!(!overlays(&s, &k, [390.0, 844.0]).is_empty());
+    }
+
+    #[test]
+    fn team_scope_choices_avoids_slash_separator() {
+        let mut s = State::default();
+        s.panel_cache.insert(
+            "/team/org".into(),
+            serde_json::json!({"departments": [{"id": "d1", "name": "全公司"}]}),
+        );
+        for (_, label) in team_scope_choices(&s) {
+            assert!(
+                !label.contains(" / "),
+                "unexpected slash separator: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_shows_offline_notice_instead_of_spinner_and_disables_budget_when_offline() {
+        let s = State {
+            ready: false,
+            panel: Some("usage".into()),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| usage::panel(s, &crate::theme::for_state(s), 520.0),
+            (560.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("usage-offline").is_some());
+        assert!(rt.find("usage-loading").is_none());
+
+        rt.update(|s, _| s.usage.storage = true);
+        rt.frame(0.0);
+        assert!(rt.find("usage-storage-offline").is_some());
+        assert!(rt.find("usage-storage-loading").is_none());
+
+        // With a cached report while offline, budget edit button is disabled.
+        rt.update(|s, _| {
+            s.usage.storage = false;
+            s.usage.report = serde_json::json!({
+                "days": 30,
+                "priced": true,
+                "totals": {"requests": 1, "runs": 1, "tokens": 100, "cost": 1.0}
+            });
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("usage-budget-edit") && e.disabled)
+        );
     }
 }
