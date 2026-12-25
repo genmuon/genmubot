@@ -897,7 +897,7 @@ pub(super) fn minimize(s: &mut State, id: &str) {
     if id == COLLAB {
         s.collaboration_filter = None;
     } else if id == SPACE {
-        s.space.exit_selection();
+        super::space::leave_selection(s);
     } else if island(s, id).is_some_and(|i| i["kind"] == "mail") {
         s.mail.activate(Some(id.to_owned()));
         s.mail.settings_page = false;

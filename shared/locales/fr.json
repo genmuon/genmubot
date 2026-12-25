@@ -1268,7 +1268,6 @@
     "将导入 {0} 段对话、{1} 份记忆资料": "{0} conversations et {1} fichiers de mémoire seront importés",
     "将这把公钥添加到目标服务器的登录账号后，再保存 SSH 服务器。": "Ajoutez cette clé publique au compte de connexion du serveur cible, puis enregistrez le serveur SSH.",
     "将退出 {0}，并从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。": "Se déconnecte de {0} et retire ce widget de messagerie de la barre latérale sans supprimer les e-mails du serveur.",
-    "将选中的 {0} 项移到…": "Déplacer les {0} éléments sélectionnés vers…",
     "小时": "h",
     "小猫": "Minou",
     "小黄鸭": "Canard en plastique",

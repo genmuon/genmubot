@@ -1268,7 +1268,6 @@
     "将导入 {0} 段对话、{1} 份记忆资料": "Will import {0} conversations and {1} memory files",
     "将这把公钥添加到目标服务器的登录账号后，再保存 SSH 服务器。": "Add this public key to the server's login account, then save the SSH server.",
     "将退出 {0}，并从侧栏移除该邮箱挂件，不会删除邮箱服务器上的邮件。": "Signs out of {0} and removes this mailbox widget from the sidebar without deleting emails on the mail server.",
-    "将选中的 {0} 项移到…": "Move {0} selected items to…",
     "小时": "hr",
     "小猫": "Kitty",
     "小黄鸭": "Rubber duck",

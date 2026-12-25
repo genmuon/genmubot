@@ -210,6 +210,11 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("market", fixtures::market),
             ("space", |s| fixtures::space(s, "")),
             ("space-mine", |s| fixtures::space(s, "mine")),
+            ("space-select", |s| fixtures::space(s, "select")),
+            ("space-select-move", |s| fixtures::space(s, "select-move")),
+            ("space-select-delete", |s| {
+                fixtures::space(s, "select-delete")
+            }),
             ("space-deep", |s| fixtures::space(s, "deep")),
             ("space-deep-long", |s| fixtures::space(s, "deep-long")),
             ("space-bot", |s| fixtures::space(s, "bot")),
@@ -222,6 +227,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("phone-me", fixtures::phone_me),
             ("phone-space", |s| fixtures::phone_space(s, "")),
             ("phone-space-mine", |s| fixtures::phone_space(s, "mine")),
+            ("phone-space-select", |s| fixtures::phone_space(s, "select")),
             ("widget-checks", fixtures::widget_checks),
             ("board-games", fixtures::board_games),
             ("widget-gallery", fixtures::widget_gallery),

@@ -438,6 +438,7 @@ fn has_active_preedit(s: &State) -> bool {
 
 fn has_modal_overlay(s: &State) -> bool {
     s.mail.confirming()
+        || space::confirming_delete(s)
         || content::pending_link(s).is_some()
         || s.context_menu.is_some()
         || context_menu::is_standard_open(s)
@@ -561,7 +562,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     }
     if s.panel.is_none()
         && s.stage.open.is_none()
-        && (conversation::find::close(s) || island_dock::glance::escape(s))
+        && (conversation::find::close(s)
+            || island_dock::glance::escape(s)
+            || space::escape_selection(s))
     {
         return true;
     }
@@ -2774,6 +2777,11 @@ fn menu_layer(
         ),
         space::MENU => (space::item_menu(s)?, space::menu_anchor(s, panel), "菜单"),
         space::ADD => (space::add_menu(s), space::menu_anchor(s, panel), "新建"),
+        space::BATCH_MOVE => (
+            space::batch_move_menu(s)?,
+            space::menu_anchor(s, panel),
+            "移动到…",
+        ),
         space::CRUMBS => (
             space::crumbs_menu(s),
             space::menu_anchor(s, panel),
@@ -2908,7 +2916,7 @@ fn menu_layer(
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
         let end = key.starts_with("island-more-")
-            || matches!(key, "new-bot" | space::ADD)
+            || matches!(key, "new-bot" | space::ADD | space::BATCH_MOVE)
             || ext_menu.is_some_and(|(kind, _)| {
                 kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
             })

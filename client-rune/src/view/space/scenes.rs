@@ -153,6 +153,18 @@ pub(crate) fn fixture(s: &mut State, at: &str) {
                 ]),
             ));
         }
+        "select" | "select-move" | "select-delete" => {
+            s.space.seen = Some("mine".into());
+            s.space.enter_selection(Some(report_path.clone()));
+            s.space.selected_paths.insert(clients_path.clone());
+            s.space
+                .insert_listing(format!("mine/{folder_projects}"), Ok((Vec::new(), true)));
+            if at == "select-move" {
+                s.panel = Some(BATCH_MOVE.into());
+            } else if at == "select-delete" {
+                s.space.batch_confirm_delete = true;
+            }
+        }
         _ => {}
     }
     crate::view::island_dock::fixture_show(s, BOOKMARK);

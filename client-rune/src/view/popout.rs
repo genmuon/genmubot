@@ -458,7 +458,7 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
             Some(island_dock::COLLAB)
         }
         Some("bot-menu" | "bot-add") => Some(island_dock::BOT),
-        Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
+        Some(space::ADD | space::CRUMBS | space::MENU | space::BATCH_MOVE) => Some(space::BOOKMARK),
         Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),
         Some(context_menu::PANEL) => match &s.context_menu {
             Some(
@@ -561,12 +561,7 @@ fn prompt(s: &State) -> Option<Prompt> {
         (("content-link", [400., 220.]), super::content::dismiss_link)
     } else if let Some(dialog) = island_dock::dialog_size(s) {
         (dialog, island_dock::dismiss)
-    } else if s
-        .space
-        .deleting
-        .as_ref()
-        .is_some_and(|item| item["path"].is_string())
-    {
+    } else if space::confirming_delete(s) {
         (("space-delete", [400., 220.]), space::dismiss_delete)
     } else if s.mail.confirming() {
         (("mail-confirm", [400., 220.]), mail::dismiss_confirm)
@@ -625,6 +620,7 @@ pub(super) fn sheet_panel(s: &State) -> Option<&str> {
         | space::MENU
         | space::ADD
         | space::CRUMBS
+        | space::BATCH_MOVE
         | mail::FOLDERS_MENU
         | connector_widget::MENU
         | connector_widget::TEAM_MENU => None,

@@ -617,7 +617,7 @@ pub(crate) fn mail_covered(s: &State) -> bool {
     let card = s.panel.as_deref() == Some(super::mail::CARD);
     (s.panel.is_some() && !card)
         || (s.stage.open.is_some() && !s.popouts.has_stage())
-        || s.space.deleting.is_some()
+        || super::space::confirming_delete(s)
         || s.connector_widgets.notion.deleting
         || super::island_dock::covers_content(s)
         || s.mail.confirming()
