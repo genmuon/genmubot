@@ -91,7 +91,7 @@ columns (limit, reset, share left) named on a tinted band, a row a window, a lin
 between columns, every cell at its column's left, and no bar. Leaving runs it backwards in 280 ms.
 The slab always covers the resting pointer and the window never resizes while it moves. Every CLI's
 table has the same columns so their lines meet, and the card is as wide as the tables need, between
-168 and 288. Another computer's limits name the computer over the first CLI. A click on the bar
+168 and 488. Another computer's limits name the computer over the first CLI. A click on the bar
 grows it into the usage page; nothing sticks out of its inner edge.
 
 ## Scales the tests enforce

@@ -48,7 +48,7 @@ const DETACH: f32 = 28.0;
 const DWELL: Duration = Duration::from_millis(300);
 /// The card a resting pointer opens is as wide as its tables need, between these; and its
 /// inset from the slab's sides and end curves.
-const CARD: f32 = 288.0;
+const CARD: f32 = 488.0;
 const CARD_MIN: f32 = 168.0;
 const CARD_PAD: f32 = 14.0;
 /// In the card: a CLI's tile and name; from them down to its table; in the table, the band
@@ -153,8 +153,8 @@ pub(crate) struct Edge {
     /// card tightens around that.
     pointed: f32,
     rested: f32,
-    /// How wide the open card is, measured where the view has the fonts.
-    fit: Cell<f32>,
+    /// How wide the open card is, measured with its limits so the slab and its tables agree.
+    fit: f32,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
@@ -652,7 +652,7 @@ impl Bar {
                     apply_storage(view, shown.storage);
                     view.boot = shown.boot;
                     view.bots = shown.bots;
-                    edge.set_rings(shown.rings, bottom_margin);
+                    edge.refresh(shown.rings, bottom_margin, tx);
                     // Queue placement and visibility together for Rune's next turn.
                     if reveal && let Some(handle) = &edge.handle {
                         handle.fade_in(FADE);
@@ -834,7 +834,7 @@ impl Edge {
             slide: None,
             pointed: 0.0,
             rested: 0.0,
-            fit: Cell::new(CARD),
+            fit: CARD,
             press_watch: PressWatch::default(),
             computer: None,
             primary_name: crate::theme::tr("主服务器"),
@@ -848,12 +848,27 @@ impl Edge {
         }
     }
 
+    /// New limits. An open card's slab takes its new width at once, so its tables do too.
+    fn refresh(
+        &mut self,
+        rings: Vec<Ring>,
+        bottom: impl Fn(f32) -> Option<f32>,
+        tx: &mut rune::Tx,
+    ) {
+        let fit = self.fit;
+        self.set_rings(rings, bottom);
+        if self.reveal > 0.0 && self.fit != fit {
+            tx.instant();
+        }
+    }
+
     fn set_rings(&mut self, rings: Vec<Ring>, bottom: impl Fn(f32) -> Option<f32>) {
         let rings = fitted(rings, bottom(0.0).map_or(f32::MAX, |most| most - TOP));
         let clamped = fit_with_limit(self.at, bottom(height(&rings)));
         let changed = (clamped - self.at).abs() > 0.5;
         self.at = clamped;
         self.rings = rings;
+        self.fit = card_width(self, &crate::theme::with_system_unscaled(&self.view, false));
         self.place(bottom);
         if changed {
             self.save_position();
@@ -865,7 +880,7 @@ impl Edge {
         opened(
             &self.rings,
             self.computer.is_some(),
-            self.fit.get(),
+            self.fit,
             self.reveal,
             self.rested,
         )
@@ -1510,7 +1525,8 @@ fn cli_name(ring: &Ring) -> &str {
 }
 
 /// A table's three columns, the same for every CLI so their lines meet: which limit, when it
-/// starts over, the share left. Each is as wide as its longest cell or its own name.
+/// starts over, the share left. Each is as wide as its longest cell or its own name; past the
+/// widest card, the limit's name is what gives way, never when it starts over.
 fn columns(edge: &Edge, k: &rune_kit::Kit) -> [f32; 3] {
     let wide = |words: &str, weight| {
         let style = crate::theme::tnum(crate::theme::font(k, 12.0, weight));
@@ -1527,6 +1543,8 @@ fn columns(edge: &Edge, k: &rune_kit::Kit) -> [f32; 3] {
             *column = column.max(cell);
         }
     }
+    let room = CARD - 2.0 * CARD_PAD - 6.0 * CELL - 2.0;
+    columns[0] = columns[0].min((room - columns[1] - columns[2]).max(0.0));
     columns
 }
 
@@ -1603,7 +1621,7 @@ fn table(k: &rune_kit::Kit, rings: &[Ring], columns: [f32; 3]) -> El {
 /// rings already do, so opening it never reads a report or shows a hidden subscription.
 fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     let card = edge.opened();
-    let wide = edge.fit.get();
+    let wide = edge.fit;
     let columns = columns(edge, k);
     let travel = card.travel;
     let half = lerp(TRAVEL.0, TRAVEL.1, 0.5);
@@ -1753,7 +1771,6 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
     crate::theme::observe(&edge.view, cx);
     let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
-    edge.fit.set(card_width(edge, &k));
     let Geo {
         size,
         slab: [x, y, w, h],

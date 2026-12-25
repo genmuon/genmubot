@@ -208,7 +208,7 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
     // The slab ends under the last window, the pointer still inside it.
     let [left, top, w, h] = rt.state.geo.slab;
     // As wide as its longest line needs and no wider, every window still on one line.
-    let fit = rt.state.fit.get();
+    let fit = rt.state.fit;
     assert_eq!(w, fit);
     assert!((CARD_MIN..super::CARD).contains(&fit), "{fit}");
     assert_eq!(windows[2], fit - 2.0 * CARD_PAD);
@@ -230,6 +230,54 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
     poll(&mut rt, Duration::ZERO);
     assert_eq!(rt.state.reveal, 0.0);
     assert_eq!(rt.state.geo.size.0, STRIP_WINDOW);
+}
+
+#[test]
+fn the_card_keeps_every_reset_whole_and_follows_limits_that_change_while_it_is_open() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let limits = |name: &str, label: &str, reset: &str| {
+        rings(&json!({"groups":[{"id":"antigravity:1","name":name,"rows":[
+            {"label":"5 小时","left":75,"reset":"59 分钟后重置"},
+            {"label":label,"left":100,"reset":reset},
+        ]}]}))
+    };
+    let mut e = edge(&app, 100.0);
+    e.set_rings(
+        limits("Antigravity · Gemini", "每周", "59 分钟后重置"),
+        |_| None,
+    );
+    let mut rt = rune::Runtime::new(e, view, (STRIP_WINDOW, 900.0), rune::Env::new(false, 1.0));
+    rt.update(|edge, _| {
+        (edge.hover, edge.reveal) = (true, 1.0);
+        edge.place(|_| None);
+    });
+    rt.frame(0.0);
+    let before = rt.state.geo.slab[2];
+    let long = "a model whose name is far too long for any card".repeat(3);
+    for (label, reset) in [
+        ("每周", "Réinitialisation dans 6 j 23 h"),
+        (long.as_str(), "Réinitialisation dans 6 j 23 h"),
+    ] {
+        rt.update(|edge, tx| {
+            let shown = limits("Antigravity · Claude / GPT", label, reset);
+            edge.refresh(shown, |_| None, tx);
+        });
+        rt.frame(0.0);
+        // The slab is as wide as the tables on it, at once.
+        let slab = rt.state.geo.slab[2];
+        assert!(slab > before && slab <= super::CARD, "{slab}");
+        let (table, _) = rt.presented("usage-edge-windows-antigravity").unwrap();
+        assert_eq!(table[2], slab - 2.0 * CARD_PAD);
+        let k = crate::theme::with_system_unscaled(&rt.state.view, false);
+        let style = crate::theme::tnum(crate::theme::font(&k, 12.0, 400.0));
+        let need = rune::text::measure(reset, &[], style, None).0;
+        let elements = rt.elements();
+        let cell = elements
+            .iter()
+            .find(|el| el.text.as_deref() == Some(reset))
+            .unwrap();
+        assert!(cell.rect[2] >= need - 0.5, "{:?} < {need}", cell.rect);
+    }
 }
 
 #[test]
@@ -337,7 +385,7 @@ fn a_stationary_pointer_stays_on_the_card_while_it_opens_and_closes() {
         rt.frame(0.0);
         sweep(&mut rt, 1.0);
         // Cross the card before leaving through the transparent margin.
-        rt.pointer_move(size.0 - rt.state.fit.get() + 1.0, y);
+        rt.pointer_move(size.0 - rt.state.fit + 1.0, y);
         rt.frame(0.0);
         assert!(rt.state.hover && rt.state.slide.is_none());
         rt.pointer_move(LEFT / 2.0, y);
