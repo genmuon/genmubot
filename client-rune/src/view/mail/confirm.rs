@@ -217,7 +217,7 @@ pub(super) fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
             row()
                 .gap(6.0)
                 .flex_wrap()
-                .child(btn(
+                .child(compact_btn(
                     s,
                     "mail-transfer-reconcile",
                     "重新读取聊天附件",
@@ -230,7 +230,7 @@ pub(super) fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
                         }
                     },
                 ))
-                .child(btn(
+                .child(compact_btn(
                     s,
                     "mail-transfer-retry",
                     "重试未确认上传",
@@ -249,20 +249,21 @@ pub(super) fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
                         }
                     },
                 ))
-                .child(btn(
-                    s,
-                    "mail-transfer-dismiss",
-                    "结束核对",
-                    blocked,
-                    k,
-                    |s| {
-                        s.mail.transfer_retry = None;
-                        s.mail.transfer_needs_retry = false;
-                        s.mail.transfer_reconcile_requested = false;
-                        s.mail.error = None;
-                        s.mail.notice = Some(tr("已保留成功上传的附件。"));
-                    },
-                )),
+                .child(
+                    crate::theme::Button::new(tr("结束核对"))
+                        .compact()
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(blocked)
+                        .on_press(s.action(|s| {
+                            s.mail.transfer_retry = None;
+                            s.mail.transfer_needs_retry = false;
+                            s.mail.transfer_reconcile_requested = false;
+                            s.mail.error = None;
+                            s.mail.notice = Some(tr("已保留成功上传的附件。"));
+                        }))
+                        .build_beside_chat(s, k)
+                        .key("mail-transfer-dismiss"),
+                ),
         )
 }
 

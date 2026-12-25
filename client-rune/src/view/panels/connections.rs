@@ -1,6 +1,6 @@
 //! The owner’s connection catalog and transient authorization state.
 use super::*;
-use crate::view::{bot_details, button, button_off, connector_widget, ghost, icons as glyphs};
+use crate::view::{bot_details, compact_off, connector_widget, icons as glyphs};
 use genmubot_client_core::{Api, i18n::t_server};
 use rune::Tx;
 use rune_kit::ButtonVariant;
@@ -2109,22 +2109,27 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
         .is_none()
         .then(|| state.pending.as_ref().map(|pending| pending.kind))
         .flatten();
-    let primary = crate::theme::Button::new(tr(label))
-        .variant(ButtonVariant::Submit)
-        .disabled(!can_request(s, item, operation))
-        .loading(pending_kind == Some(operation))
-        .on_press(move |s| request(s, operation))
-        .build(k)
-        .key("connection-primary");
     // An added server that answers has nothing to sign in to again, nor a key app a form to save.
     // A local Stdio MCP server never uses URL/OAuth sign-in.
     let settled =
         stdio || (connected && (custom.is_some() || (operation == Kind::Save && !editing_oauth)));
     // An app that can also take typed credentials folds them behind a disclosure.
     let advanced = !stdio && (!connected || oauth) && !credential_fields(item).is_empty();
-    // An open credential form ends in its own save button, so the card does not repeat it.
+    // An open credential form ends in its own save button, so the card does not repeat it
+    // or compete with it via a second solid Submit button.
     let form_shown = (keyed && !connected) || (advanced && state.disclosure);
     let saved_below = operation == Kind::Save && form_shown;
+    let primary = crate::theme::Button::new(tr(label))
+        .variant(if form_shown {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Submit
+        })
+        .disabled(!can_request(s, item, operation))
+        .loading(pending_kind == Some(operation))
+        .on_press(move |s| request(s, operation))
+        .build(k)
+        .key("connection-primary");
     use crate::view::badge::{Tone, badge};
     let standing = match item["status"].as_str() {
         Some("connected") => note("已连接", k),
@@ -2279,7 +2284,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
         }
     }
     if item["cli_missing"] == true && item["policy"] != "closed" {
-        let install = button_off(
+        let install = compact_off(
             "connection-install",
             tr("安装"),
             k,
@@ -2327,6 +2332,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                         } else {
                             "打开浏览器"
                         }))
+                        .compact()
                         .on_press(|s: &mut State| {
                             if let Some(auth) = &s.connections.authorization {
                                 s.connections.error =
@@ -2336,16 +2342,25 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                         .build(k)
                         .key("connection-auth-open"),
                     )
-                    .child(button(
+                    .child(crate::view::icon_button(
                         "connection-auth-refresh",
                         tr("刷新"),
+                        &crate::view::icons::REFRESH,
+                        24.0,
                         k,
                         refresh_catalog,
                     ))
-                    .child(ghost("connection-auth-cancel", tr("取消"), k, |s| {
-                        cancel_wait(s);
-                        s.connections.widget = None;
-                    })),
+                    .child(
+                        crate::theme::Button::new(tr("取消"))
+                            .compact()
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut State| {
+                                cancel_wait(s);
+                                s.connections.widget = None;
+                            })
+                            .build(k)
+                            .key("connection-auth-cancel"),
+                    ),
             ),
         );
     } else if !stdio

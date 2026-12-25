@@ -455,7 +455,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .children(remove)
         }),
     );
-    let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
+    let split = compact_off("glance-unstack", tr("拆分书签"), k, false, move |s| {
         toggle_stack(s, &first)
     })
     .tab_index(tab)

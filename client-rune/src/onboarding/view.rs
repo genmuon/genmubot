@@ -1415,7 +1415,7 @@ pub(super) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             }
         },
         buttons: [
-            panels::action(k, "onboarding-back-look", "返回", o.busy, back_to_look),
+            panels::ghost_action(k, "onboarding-back-look", "返回", o.busy, back_to_look),
             panels::primary(
                 k,
                 "onboarding-look-done",
@@ -1832,9 +1832,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 card = card
                     .child(label(k, &tr("GenmuID 已登录，主服务器连接未完成。")))
                     .child(actions([
-                        button(k, "onboarding-refresh", &tr("重试"), busy, |s| {
-                            s.onboarding.call(Call::Session)
-                        }),
+                        styled_button(
+                            k,
+                            "onboarding-refresh",
+                            &tr("重试"),
+                            busy,
+                            ButtonVariant::Neutral,
+                            |s| s.onboarding.call(Call::Session),
+                        ),
                         button(k, "onboarding-signout", &tr("换个账号"), busy, |s| {
                             s.onboarding.call(Call::SignOut)
                         }),
@@ -2009,7 +2014,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         ))
                         .child(actions([
                             crate::theme::Button::new(tr("从备份恢复"))
-                                .variant(ButtonVariant::GhostMuted)
+                                .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Large)
                                 .disabled(busy)
                                 .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
@@ -2042,21 +2047,31 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     tr("正在安装或检查模型…")
                 },
             ));
+            let takes_code = waiting && o.job_status["takes_code"] == true;
             if let Some(url) = o.job_status["url"]
                 .as_str()
                 .and_then(|raw| auth_url(o.provider.as_deref().unwrap_or(""), raw))
             {
-                card = card.child(
-                    styled_button(
+                let open_url = move |s: &mut State| {
+                    s.dispatch(crate::model::Action::OpenUrl(url.clone()));
+                };
+                card = card.child(if takes_code {
+                    pill_button(
                         k,
                         "onboarding-browser",
                         &tr("在浏览器授权"),
                         false,
-                        ButtonVariant::Submit,
-                        move |s| s.dispatch(crate::model::Action::OpenUrl(url.clone())),
+                        open_url,
                     )
-                    .w_full(),
-                );
+                } else {
+                    primary(
+                        k,
+                        "onboarding-browser",
+                        &tr("在浏览器授权"),
+                        false,
+                        open_url,
+                    )
+                });
             }
             if let Some(code) = o.job_status["code"].as_str() {
                 card = card.child(
@@ -2066,7 +2081,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         .selectable(true),
                 );
             }
-            if waiting && o.job_status["takes_code"] == true {
+            if takes_code {
                 card = card
                     .child(input(
                         s,
@@ -2464,9 +2479,14 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
             tr("团队账号已登录，正在连接工作台…")
         };
         return card.child(label(k, &message)).child(actions([
-            button(k, "onboarding-team-retry", &tr("重试"), busy, |s| {
-                s.onboarding.call(Call::TeamResume)
-            }),
+            styled_button(
+                k,
+                "onboarding-team-retry",
+                &tr("重试"),
+                busy,
+                ButtonVariant::Neutral,
+                |s| s.onboarding.call(Call::TeamResume),
+            ),
             button(
                 k,
                 "onboarding-team-relogin",

@@ -306,7 +306,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
                 "market-back",
                 tr("返回"),
                 &super::super::icons::ARROW_LEFT,
-                28.0,
+                super::super::panels::KEY,
                 k,
                 |_| {},
             )
@@ -778,33 +778,59 @@ fn matches_skill(skill: &Value, query: &str) -> bool {
             .any(|field| str_at(skill, field).to_lowercase().contains(query))
 }
 
+fn clear_shared_skill_draft(s: &mut State) {
+    s.error = None;
+    s.edits.remove(SHARED_SKILL_DELETE);
+    for key in [SHARED_SKILL_DRAFT, SHARED_SKILL_NAME, SHARED_SKILL_CONTENT] {
+        s.edits.remove(key);
+    }
+}
+
 fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
     let creating = s.edits.contains_key(SHARED_SKILL_DRAFT);
+    let toggle_label = tr(if creating { "取消" } else { "新建" });
+    let toggle_glyph = if creating {
+        &super::super::icons::X
+    } else {
+        &super::super::icons::PLUS
+    };
+    let toggle_look = if creating {
+        super::super::icon_key::Look::default()
+    } else {
+        super::super::icon_key::Look::accent()
+    }
+    .disabled(s.busy);
     let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
         super::super::panels::heading_with(
             k,
             "共享技能",
             Some(
-                super::super::panels::line_action(
-                    k,
+                super::super::icon_key::icon_key(
                     "shared-skill-new",
-                    if creating { "取消" } else { "新建" },
-                    s.busy,
+                    toggle_label.clone(),
+                    toggle_glyph,
+                    super::super::panels::HEADING_KEY,
+                    k,
+                    toggle_look,
                     move |s| {
-                        s.error = None;
-                        s.edits.remove(SHARED_SKILL_DELETE);
                         if creating {
-                            for key in [SHARED_SKILL_DRAFT, SHARED_SKILL_NAME, SHARED_SKILL_CONTENT]
-                            {
-                                s.edits.remove(key);
-                            }
+                            clear_shared_skill_draft(s);
                         } else {
+                            s.error = None;
+                            s.edits.remove(SHARED_SKILL_DELETE);
                             s.edits
                                 .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
                         }
                     },
                 )
-                .help(tr("所有 Bot 都会加载已启用的共享技能")),
+                .help(if creating {
+                    toggle_label
+                } else {
+                    format!(
+                        "{toggle_label}（{}）",
+                        tr("所有 Bot 都会加载已启用的共享技能")
+                    )
+                }),
             ),
         )
         .key("shared-skills-header"),
@@ -864,6 +890,13 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
                 .w_full()
                 .justify_end()
                 .gap(6.0)
+                .child(super::super::panels::quiet_action(
+                    k,
+                    "shared-skill-cancel",
+                    "取消",
+                    busy,
+                    clear_shared_skill_draft,
+                ))
                 .child(super::super::panels::small_primary(
                     k,
                     "shared-skill-save",
@@ -1151,7 +1184,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
                 press,
             )
         } else {
-            super::super::panels::small_action(k, &key, "设为共享", !can_mutate, press)
+            super::super::panels::line_action(k, &key, "设为共享", !can_mutate, press)
         }
     });
     let (toggle_bot, toggle_stem) = (bot, stem);
@@ -1234,38 +1267,63 @@ fn is_team_admin(s: &State) -> bool {
     s.hooks.session().is_team_admin(s)
 }
 
+fn clear_template_draft(s: &mut State) {
+    s.error = None;
+    s.edits.remove(TEAM_TEMPLATE_DELETE);
+    for key in [
+        TEMPLATE_DRAFT,
+        TEMPLATE_NAME,
+        TEMPLATE_EMOJI,
+        TEMPLATE_SUMMARY,
+        TEMPLATE_SOUL,
+    ] {
+        s.edits.remove(key);
+    }
+}
+
 fn template_tools(s: &State, k: &Kit) -> Option<El> {
     let admin = is_team_admin(s);
     if !admin {
         return None;
     }
     let creating = s.edits.contains_key(TEMPLATE_DRAFT);
-    Some(row().w_full().center_y().justify_end().gap(8.0).child(
-        super::super::panels::small_primary(
-            k,
-            "team-template-new",
-            if creating { "取消" } else { "发布模板" },
-            s.busy,
-            move |s| {
-                s.error = None;
-                s.edits.remove(TEAM_TEMPLATE_DELETE);
-                if creating {
-                    for key in [
-                        TEMPLATE_DRAFT,
-                        TEMPLATE_NAME,
-                        TEMPLATE_EMOJI,
-                        TEMPLATE_SUMMARY,
-                        TEMPLATE_SOUL,
-                    ] {
-                        s.edits.remove(key);
+    let label = tr(if creating { "取消" } else { "发布模板" });
+    let glyph = if creating {
+        &super::super::icons::X
+    } else {
+        &super::super::icons::PLUS
+    };
+    let look = if creating {
+        super::super::icon_key::Look::default()
+    } else {
+        super::super::icon_key::Look::accent()
+    }
+    .disabled(s.busy);
+    Some(
+        row()
+            .w_full()
+            .center_y()
+            .justify_end()
+            .gap(8.0)
+            .child(super::super::icon_key::icon_key(
+                "team-template-new",
+                label,
+                glyph,
+                super::super::panels::KEY,
+                k,
+                look,
+                move |s| {
+                    if creating {
+                        clear_template_draft(s);
+                    } else {
+                        s.error = None;
+                        s.edits.remove(TEAM_TEMPLATE_DELETE);
+                        s.edits
+                            .insert(TEMPLATE_DRAFT.into(), rune::TextEdit::new("1"));
                     }
-                } else {
-                    s.edits
-                        .insert(TEMPLATE_DRAFT.into(), rune::TextEdit::new("1"));
-                }
-            },
-        ),
-    ))
+                },
+            )),
+    )
 }
 
 fn team_templates(s: &State, k: &Kit) -> El {
@@ -1343,6 +1401,13 @@ fn template_form(s: &State, k: &Kit) -> El {
                 .w_full()
                 .justify_end()
                 .gap(6.0)
+                .child(super::super::panels::quiet_action(
+                    k,
+                    "team-template-cancel",
+                    "取消",
+                    busy,
+                    clear_template_draft,
+                ))
                 .child(super::super::panels::small_primary(
                     k,
                     "team-template-save",
@@ -1429,10 +1494,12 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
     } else {
         actions = actions
             .children(admin.then(|| {
-                super::super::panels::small_action(
+                super::super::icon_button_off(
+                    format!("team-template-delete-{delete_id}"),
+                    tr("删除"),
+                    &super::super::icons::TRASH_2,
+                    super::super::panels::KEY,
                     k,
-                    &format!("team-template-delete-{delete_id}"),
-                    "删除",
                     s.busy,
                     move |s| {
                         s.error = None;

@@ -18,30 +18,23 @@ pub(super) fn close_settings_account(s: &mut State) {
 
 pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let add = crate::view::link_button(
-        k,
+    let add = crate::view::icon_key::icon_key(
         "mail-settings-add",
-        &tr("添加邮箱"),
+        tr("添加邮箱"),
         &crate::view::icons::PLUS,
-        |s| {
+        crate::view::panels::HEADING_KEY,
+        k,
+        crate::view::icon_key::Look::accent().disabled(blocked),
+        s.action(|s| {
             close_settings_account(s);
             s.mail.enqueue(MailAction::CreateMailbox { settings: true });
-        },
+        }),
     );
-    let mut body =
-        col()
-            .key("mail-settings-page")
-            .w_full()
-            .gap(5.0)
-            .child(crate::view::panels::heading_with(
-                k,
-                "账号",
-                Some(if blocked {
-                    add.disabled(true).focusable(false).opacity(0.45)
-                } else {
-                    add
-                }),
-            ));
+    let mut body = col()
+        .key("mail-settings-page")
+        .w_full()
+        .gap(5.0)
+        .child(crate::view::panels::heading_with(k, "账号", Some(add)));
     if let Some(error) = &s.mail.error {
         let mut alert = row().w_full().center_y().gap(8.0).child(
             crate::view::notice::danger(k, error.as_str())
@@ -49,9 +42,16 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 .w(0.0),
         );
         if s.mail.current.is_some() {
-            alert = alert.child(btn(s, "mail-settings-retry", "刷新", blocked, k, |s| {
-                s.mail.refresh();
-            }));
+            alert = alert.child(compact_btn(
+                s,
+                "mail-settings-retry",
+                "刷新",
+                blocked,
+                k,
+                |s| {
+                    s.mail.refresh();
+                },
+            ));
         }
         body = body.child(alert);
     }

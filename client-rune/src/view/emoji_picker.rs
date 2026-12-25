@@ -449,10 +449,12 @@ fn body(
     for (id, label, icon) in CATEGORIES {
         let chosen = group == id;
         let host = host.clone();
+        let cat_label = tr(label);
         let tile = el()
             .key(format!("emoji-category-{id}"))
             .role("button")
-            .label(tr(label))
+            .label(cat_label.clone())
+            .help(cat_label)
             .focusable(true)
             .checked(chosen)
             .grow(1.0)
@@ -504,26 +506,13 @@ fn body(
     );
     if variant.is_some() {
         caption = caption.child(
-            row()
-                .key("emoji-variants-back")
-                .role("button")
-                .label(tr("返回"))
-                .focusable(true)
-                .h(24.0)
-                .px(12.0)
-                .radius(crate::theme::radius::MD)
-                .focus_halo(k, crate::theme::radius::MD)
-                .center()
-                .fill(crate::theme::tint(k))
-                .hover(crate::theme::hover_fill(k))
-                .child(
-                    text(tr("返回"))
-                        .font(font(k, 12.0, 500.0))
-                        .color(k.c.text_muted),
-                )
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            crate::theme::Button::new(tr("返回"))
+                .compact()
+                .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
                     back(s, tx);
-                }),
+                })
+                .build(k)
+                .key("emoji-variants-back"),
         );
     }
     let found = items(s, host.as_ref()).len();

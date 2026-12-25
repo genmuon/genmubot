@@ -2159,7 +2159,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
                 "grid-csv",
                 tr("下载为 CSV"),
                 &icons::DOWNLOAD,
-                28.0,
+                super::panels::KEY,
                 k,
                 |_| {},
             )
@@ -2573,7 +2573,7 @@ fn new_field_menu(s: &State, k: &Kit, path: &str) -> Menu {
         }
     }
     menu.sep().raw(
-        row().w_full().px(2.0).child(
+        row().w_full().px(2.0).center_y().child(
             crate::theme::Button::new(tr("添加"))
                 .variant(rune_kit::ButtonVariant::Submit)
                 .control_size(rune_kit::ControlSize::Small)
@@ -2583,7 +2583,7 @@ fn new_field_menu(s: &State, k: &Kit, path: &str) -> Menu {
                 .grow(1.0),
         ),
         200.0,
-        28.0,
+        36.0,
     )
 }
 

@@ -19,6 +19,32 @@ fn button_off(
     keeps_typing(super::button_off(key, caption, k, off, action))
 }
 
+fn compact_off(
+    key: impl rune::memo::IntoMemoKey,
+    caption: impl Into<String>,
+    k: &Kit,
+    off: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    keeps_typing(super::compact_off(key, caption, k, off, action))
+}
+
+fn compact_ghost(
+    key: impl rune::memo::IntoMemoKey,
+    caption: impl Into<String>,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    keeps_typing(
+        crate::theme::Button::new(caption)
+            .compact()
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .on_press(action)
+            .build_wrapped(k)
+            .key(key),
+    )
+}
+
 fn ghost(
     key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
@@ -809,13 +835,16 @@ fn preview_result(s: &State, k: &Kit, key: &str, path: &str, result: &Value) -> 
                     view: s.chat_view,
                     head_sha: head_sha.to_owned(),
                 };
-                return Some(button_off(
-                    format!("{key}-preview"),
-                    tr("打开预览"),
-                    k,
-                    !s.ready,
-                    move |s| dispatch_preview_open(s, &read),
-                ));
+                return Some(
+                    compact_off(
+                        format!("{key}-preview"),
+                        tr("打开预览"),
+                        k,
+                        !s.ready,
+                        move |s| dispatch_preview_open(s, &read),
+                    )
+                    .self_start(),
+                );
             }
             tr("预览暂不可用")
         }
@@ -839,17 +868,35 @@ fn github_ci(s: &State, k: &Kit, key: &str, task: &str, url: &str) -> Option<El>
     {
         return None;
     }
-    let label = if loaded.is_some_and(Value::is_object) {
-        tr("刷新")
-    } else if s.developer {
-        tr("检查结果")
+    let has_loaded = loaded.is_some_and(Value::is_object);
+    let refresh_key = format!("{key}-refresh");
+    let refresh_off = pending || !s.ready;
+    let request = if has_loaded {
+        icon_button_off(
+            refresh_key,
+            tr("刷新"),
+            &icons::REFRESH,
+            24.0,
+            k,
+            refresh_off,
+            {
+                let path = path.clone();
+                move |s: &mut State| request_ci(s, &path)
+            },
+        )
+        .self_start()
     } else {
-        tr("预览")
+        let label = if s.developer {
+            tr("检查结果")
+        } else {
+            tr("预览")
+        };
+        compact_off(refresh_key, label, k, refresh_off, {
+            let path = path.clone();
+            move |s: &mut State| request_ci(s, &path)
+        })
+        .self_start()
     };
-    let request = button_off(format!("{key}-refresh"), label, k, pending || !s.ready, {
-        let path = path.clone();
-        move |s: &mut State| request_ci(s, &path)
-    });
     let mut result = col().gap(3.0).min_w(0.0).px(6.0).child(request);
     if pending && !loaded.is_some_and(Value::is_object) {
         return Some(result.child(super::loading(k)));
@@ -1048,15 +1095,27 @@ fn rollback_preview_card(
         .padding(8.0)
         .radius(crate::theme::radius::MD)
         .fill(crate::theme::well_fill(k));
-    let cancel = || {
-        ghost(
-            format!("{key}-rollback-cancel"),
-            tr("取消"),
-            k,
-            |s: &mut State| {
-                s.changes.preview = None;
-            },
-        )
+    let in_bubble = !key.starts_with("side-changes-");
+    let cancel = |compact: bool| {
+        if compact {
+            compact_ghost(
+                format!("{key}-rollback-cancel"),
+                tr("取消"),
+                k,
+                |s: &mut State| {
+                    s.changes.preview = None;
+                },
+            )
+        } else {
+            ghost(
+                format!("{key}-rollback-cancel"),
+                tr("取消"),
+                k,
+                |s: &mut State| {
+                    s.changes.preview = None;
+                },
+            )
+        }
     };
     if preview.loading {
         return card.child(
@@ -1069,7 +1128,7 @@ fn rollback_preview_card(
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted),
                 )
-                .child(cancel()),
+                .child(cancel(true)),
         );
     }
     match &preview.result {
@@ -1120,29 +1179,44 @@ fn rollback_preview_card(
                 );
             }
             let go_task = task.to_owned();
+            let confirm_btn = if in_bubble {
+                compact_off(
+                    format!("{key}-rollback-confirm"),
+                    tr("确认撤回到此处"),
+                    k,
+                    off || !s.ready || blocked,
+                    move |s: &mut State| {
+                        if s.queue_revert_turn_with(&go_task, Vec::new(), true, false) {
+                            s.changes.preview = None;
+                        }
+                    },
+                )
+            } else {
+                button_off(
+                    format!("{key}-rollback-confirm"),
+                    tr("确认撤回到此处"),
+                    k,
+                    off || !s.ready || blocked,
+                    move |s: &mut State| {
+                        if s.queue_revert_turn_with(&go_task, Vec::new(), true, false) {
+                            s.changes.preview = None;
+                        }
+                    },
+                )
+            };
             card.child(
                 row()
                     .min_w(0.0)
                     .shrink()
                     .flex_wrap()
                     .gap(8.0)
-                    .child(button_off(
-                        format!("{key}-rollback-confirm"),
-                        tr("确认撤回到此处"),
-                        k,
-                        off || !s.ready || blocked,
-                        move |s: &mut State| {
-                            if s.queue_revert_turn_with(&go_task, Vec::new(), true, false) {
-                                s.changes.preview = None;
-                            }
-                        },
-                    ))
-                    .child(cancel()),
+                    .child(cancel(in_bubble))
+                    .child(confirm_btn),
             )
         }
         Some(Err(err)) => card
             .child(super::field::field_error(k, err))
-            .child(cancel()),
+            .child(cancel(true).self_start()),
         None => card,
     }
 }
@@ -1215,6 +1289,21 @@ fn list_with(
     let mut keys = None;
     let off = !s.ready || s.busy;
     let active_preview = s.changes.preview.as_ref().filter(|p| p.key == skey);
+    let in_bubble = prefix != "side-changes";
+    let action_btn = |btn_key: String, caption: String, press: Box<dyn Fn(&mut State)>| {
+        if in_bubble {
+            compact_off(btn_key, caption, k, off, press)
+        } else {
+            button_off(btn_key, caption, k, off, press)
+        }
+    };
+    let cancel_btn = |btn_key: String, press: Box<dyn Fn(&mut State)>| {
+        if in_bubble {
+            compact_ghost(btn_key, tr("取消"), k, press)
+        } else {
+            ghost(btn_key, tr("取消"), k, press)
+        }
+    };
     if !files.is_empty() && can_mutate {
         let mut actions = row()
             .min_w(0.0)
@@ -1248,14 +1337,12 @@ fn list_with(
                     )
                 };
                 actions = actions
-                    .child(button_off(
+                    .child(cancel_btn(format!("{key}-revert-cancel"), Box::new(ask)))
+                    .child(action_btn(
                         format!("{key}-revert-go"),
                         confirm_label,
-                        k,
-                        off,
-                        go,
-                    ))
-                    .child(ghost(format!("{key}-revert-cancel"), tr("取消"), k, ask));
+                        Box::new(go),
+                    ));
             } else {
                 let ask = toggle(confirm.clone());
                 let label = if !selected_paths.is_empty() {
@@ -1266,19 +1353,17 @@ fn list_with(
                 } else {
                     tr("撤回这些改动")
                 };
-                actions = actions.child(button_off(format!("{key}-revert"), label, k, off, ask));
+                actions = actions.child(action_btn(format!("{key}-revert"), label, Box::new(ask)));
             }
         }
         if !revertable_paths.is_empty() && has_later_changes(s, &task) && active_preview.is_none() {
             has_actions = true;
             let preflight_task = task.clone();
             let preflight_key = skey.clone();
-            actions = actions.child(button_off(
+            actions = actions.child(action_btn(
                 format!("{key}-rollback-here"),
                 tr("撤回到此处"),
-                k,
-                off,
-                move |s: &mut State| {
+                Box::new(move |s: &mut State| {
                     if s.queue_revert_turn_with(&preflight_task, Vec::new(), true, true) {
                         if !preflight_task.is_empty() {
                             s.edits
@@ -1293,7 +1378,7 @@ fn list_with(
                             result: None,
                         });
                     }
-                },
+                }),
             ));
         }
         if any_reverted {
@@ -1301,12 +1386,10 @@ fn list_with(
             let reapply_task = task.clone();
             let reapply_confirm = confirm.clone();
             let reapply_skey = skey.clone();
-            actions = actions.child(button_off(
+            actions = actions.child(action_btn(
                 format!("{key}-reapply"),
                 tr("重新应用"),
-                k,
-                off,
-                move |s: &mut State| {
+                Box::new(move |s: &mut State| {
                     s.edits.remove(&reapply_confirm);
                     if s.changes
                         .preview
@@ -1316,7 +1399,7 @@ fn list_with(
                         s.changes.preview = None;
                     }
                     s.queue_reapply_turn(&reapply_task, Vec::new());
-                },
+                }),
             ));
         }
         if has_actions {

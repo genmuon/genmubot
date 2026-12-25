@@ -541,20 +541,18 @@ impl CodeBlock {
                 .truncate()
                 .grow(1.0)
         };
+        let copy_label = tr(if done { "已复制" } else { "复制代码" });
         let copy_button = super::icon_key::keeps_typing(row(), super::quota::PHONE)
             .key(format!("code-copy-{}", self.id))
             .role("button")
-            .label(tr(if done { "已复制" } else { "复制代码" }))
+            .label(copy_label.clone())
+            .help(copy_label)
             .focusable(true)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .min_h(24.0)
-            .min_w(0.0)
+            .focus_halo(k, crate::theme::radius::MD)
+            .size(24.0, 24.0)
             .shrink()
-            .px(6.0)
-            .py(1.0)
-            .gap(4.0)
-            .center_y()
-            .radius(crate::theme::radius::PILL)
+            .center()
+            .radius(crate::theme::radius::MD)
             .fill(if clay {
                 Color::TRANSPARENT
             } else {
@@ -569,17 +567,9 @@ impl CodeBlock {
                     } else {
                         &super::icons::COPY
                     },
-                    16.0,
+                    13.0,
                 )
-                .color(k.c.icon_base),
-            )
-            .child(
-                text(tr(if done { "已复制" } else { "复制" }))
-                    .font(font(k, 12.0, 600.0))
-                    .color(ink)
-                    .max_lines(1)
-                    .truncate()
-                    .shrink(),
+                .color(if done { k.c.success.fg } else { k.c.icon_base }),
             )
             .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx));
         let controls = row()

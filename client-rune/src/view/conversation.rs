@@ -1159,7 +1159,7 @@ pub(super) fn chat(
                     )
                     .child(goes_on_typing(
                         s,
-                        button("reconnect", tr("重试"), k, |s| {
+                        compact_off("reconnect", tr("重试"), k, false, |s| {
                             s.dispatch(Action::Refresh)
                         }),
                     )),

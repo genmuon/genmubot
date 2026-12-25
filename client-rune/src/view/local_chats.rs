@@ -815,48 +815,39 @@ fn toggle_label(state: &ImportState) -> String {
 fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
     let state = &s.local_chats;
     let copied = s.copied(COPY_KEY);
-    let copy_base = crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
-        .key("migration-copy-prompt")
-        .role("button")
-        .focusable(!blocked)
-        .disabled(blocked)
-        .px(10.0)
-        .h(28.0)
-        .gap(5.0)
-        .center_y()
-        .radius(crate::theme::radius::MD)
-        .child(
-            rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 15.0).color(if copied {
-                k.c.success.fg
-            } else {
-                k.c.icon_base
-            }),
-        )
-        .child(
-            text(tr(if copied {
-                "已复制导出提示词"
-            } else {
-                "复制导出提示词"
-            }))
-            .font(crate::theme::font(k, 12.0, 500.0))
-            .color(if copied {
-                k.c.success.fg
-            } else {
-                k.c.text_base
-            }),
-        );
-    let copy_btn = if blocked {
-        copy_base.opacity(0.45)
+    let copy_caption = tr(if copied {
+        "已复制导出提示词"
     } else {
-        copy_base
-            .hover(crate::theme::key_hover(k))
-            .focus_halo(k, crate::theme::radius::MD)
-            .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(tr(EXPORT_PROMPT));
-                s.mark_copied(COPY_KEY);
-                tx.wake_after(COPY_SHOWN);
-            })
-    };
+        "复制导出提示词"
+    });
+    let copy_label = copy_caption.clone();
+    let success_fg = k.c.success.fg;
+    let copy_btn = crate::theme::Button::new(copy_caption)
+        .compact()
+        .disabled(blocked)
+        .label_with(move |style, color| {
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 13.0)
+                        .color(if copied { success_fg } else { color })
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(copy_label)
+                        .font(style)
+                        .color(if copied { success_fg } else { color })
+                        .a11y_hidden(),
+                )
+        })
+        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+            tx.copy(tr(EXPORT_PROMPT));
+            s.mark_copied(COPY_KEY);
+            tx.wake_after(COPY_SHOWN);
+        })
+        .build_wrapped(k)
+        .key("migration-copy-prompt");
     let clear_btn = (!state.paste.text.is_empty()).then(|| {
         let ink = k.c.text_accent;
         let link = super::link_capsule(k, "migration-clear-paste", &tr("清空"), ink, None);
@@ -1067,7 +1058,7 @@ fn local_cli_tab(s: &State, k: &Kit, blocked: bool) -> El {
     } else if let Some(error) = &state.listing_error {
         body = body
             .child(issue(error.clone(), k))
-            .child(row().w_full().child(super::panels::small_action(
+            .child(row().w_full().child(super::panels::line_action(
                 k,
                 "local-chat-retry",
                 "重试",

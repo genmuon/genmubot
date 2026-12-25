@@ -1,8 +1,6 @@
 //! Space: the Bot's own folder there, then the files sent in the chat and the documents it
 //! cites; a Bot working in a folder of the owner's has that folder browsed instead. Metadata only.
-use super::{
-    BotAction, Kit, Resource, State, Tab, button, col, error, heading, muted, request, row, tr,
-};
+use super::{BotAction, Kit, Resource, State, Tab, col, error, heading, muted, request, row, tr};
 use crate::theme::FocusHalo as _;
 use crate::{
     attachments::{attachment_kind, file_kind},
@@ -435,10 +433,10 @@ fn status(
         super::card(k).child(muted(tr("未能加载文件列表"), k))
     };
     section.child(notice).child(
-        button(
-            k,
+        super::super::compact_off(
             format!("bot-library-retry-{key}"),
             tr("重试"),
+            k,
             !s.ready,
             move |s| match &resource {
                 Resource::LibraryFiles(bot) if current(s, bot) => read_files(s, bot),

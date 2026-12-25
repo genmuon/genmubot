@@ -57,10 +57,12 @@ fn build(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El {
         .font(k.ty.mono)
         .color(k.c.text_base)
         .wrap_anywhere();
+    let copy_label = genmubot_client_core::i18n::t("复制{0}", &[&tr(label)]);
     crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
         .key(key)
         .role("button")
-        .label(genmubot_client_core::i18n::t("复制{0}", &[&tr(label)]))
+        .label(copy_label.clone())
+        .help(copy_label)
         .focusable(true)
         .w_full()
         .min_w(0.0)

@@ -610,7 +610,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                     .wrap_anywhere(),
             );
         if !s.attachments_ready() {
-            banner = banner.child(button_off(
+            banner = banner.child(compact_off(
                 "attachment-reload",
                 tr("重试"),
                 k,

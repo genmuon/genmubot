@@ -2,7 +2,7 @@ mod effort;
 mod picker;
 
 use super::super::menu::Menu;
-use super::{action, note, tr};
+use super::{line_action, note, tr};
 use crate::composition::models;
 use crate::model::{
     Action, CatalogueRead, JsonExt, ModelChangeStatus, ModelTarget, NODE_API_UPGRADE, State,
@@ -37,7 +37,7 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
     rows.push(super::settings_row(
         "开源协议",
         crate::theme::Button::new("GNU AGPL-3.0")
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
             .variant(rune_kit::ButtonVariant::Ghost)
             .on_press(|s: &mut State| {
                 s.dispatch(Action::OpenUrl(
@@ -1123,7 +1123,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         fixed += height + 4.0;
     }
     if stale || groups.is_empty() {
-        let retry = action(
+        let retry = line_action(
             k,
             "load-models",
             if pending {

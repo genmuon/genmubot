@@ -73,11 +73,13 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
         icons::action_hover_ink(k, ink)
     };
     s.motion.mark_mounted_anchor(APPROVAL_MENU);
+    let approval_label = format!("{}, {}", tr("批准方式"), tr(caption));
     Some(
         row()
             .key(APPROVAL_MENU)
             .role("button")
-            .label(format!("{}, {}", tr("批准方式"), tr(caption)))
+            .label(approval_label.clone())
+            .help(approval_label)
             .expanded(open)
             .focusable(!disabled)
             .disabled(disabled)
@@ -484,30 +486,31 @@ fn runtime_selects(
         rows.extend(status);
         if needs_return {
             let target = id.clone();
-            rows.push(line("", k).child(panels::beside_chat(
-                s,
-                k,
-                rune_kit::ButtonVariant::Neutral,
-                "bot-computer-return",
-                "迁回当前工作台",
-                disabled || stop_pending,
-                move |s| {
-                    if s.bots.iter().any(|bot| {
-                        bot["id"] == target
-                            && may_return(s, bot)
-                            && bot["node_stop_pending"] != true
-                    }) {
-                        queue(
-                            s,
-                            BotAction::SetComputer {
-                                bot: target.clone(),
-                                computer: None,
-                                copy: true,
-                            },
-                        );
-                    }
-                },
-            )));
+            rows.push(
+                line("", k).child(
+                    crate::theme::Button::new(tr("迁回当前工作台"))
+                        .compact()
+                        .disabled(disabled || stop_pending)
+                        .on_press(move |s: &mut State| {
+                            if s.bots.iter().any(|bot| {
+                                bot["id"] == target
+                                    && may_return(s, bot)
+                                    && bot["node_stop_pending"] != true
+                            }) {
+                                queue(
+                                    s,
+                                    BotAction::SetComputer {
+                                        bot: target.clone(),
+                                        computer: None,
+                                        copy: true,
+                                    },
+                                );
+                            }
+                        })
+                        .build_beside_chat(s, k)
+                        .key("bot-computer-return"),
+                ),
+            );
         }
     } else if moves(s, bot) {
         rows.push(node_row(s, k, bot, select_w, layer.as_deref_mut()));
@@ -765,14 +768,10 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         let bot_id = bot["id"].as_str()?.to_owned();
         let target = target.map(str::to_owned);
         contents = contents.child(
-            panels::beside_chat(
-                s,
-                k,
-                rune_kit::ButtonVariant::Neutral,
-                "bot-computer-copy-retry",
-                "重试",
-                disabled,
-                move |s| {
+            crate::theme::Button::new(tr("重试"))
+                .compact()
+                .disabled(disabled)
+                .on_press(move |s: &mut State| {
                     queue(
                         s,
                         BotAction::SetComputer {
@@ -781,9 +780,10 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
                             copy: true,
                         },
                     );
-                },
-            )
-            .self_start(),
+                })
+                .build_beside_chat(s, k)
+                .key("bot-computer-copy-retry")
+                .self_start(),
         );
     }
     Some(contents)
@@ -1270,7 +1270,7 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
         }
     } else if let Some(err) = error(s, &path, k) {
         section = section.child(err).child(
-            button(k, "bot-ssh-retry", tr("重试"), !s.ready, move |s| {
+            super::super::compact_off("bot-ssh-retry", tr("重试"), k, !s.ready, move |s| {
                 s.bot_details.errors.remove(&path);
                 s.dispatch(Action::ReadPanel(path.clone()));
             })
@@ -1383,10 +1383,10 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
                     .child(tag)
             };
             let line = row().gap(8.0).py(2.0).center_y().child(toggle).child(
-                button(
-                    k,
+                super::super::compact_off(
                     format!("{prefix}-revoke-{index}"),
                     tr("撤销"),
+                    k,
                     disabled,
                     move |s| {
                         queue(
@@ -1672,10 +1672,10 @@ fn computer_grants<'a>(
                     muted(format!("{computer_name}\u{2003}{expiry}"), k),
                 ))
                 .child(
-                    button(
-                        k,
+                    super::super::compact_off(
                         format!("bot-grant-revoke-{index}"),
                         tr("撤销"),
+                        k,
                         disabled,
                         move |s| {
                             queue(
@@ -1789,10 +1789,10 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(muted(tr("正在读取电脑状态…"), k).grow(1.0).min_w(0.0))
-                        .child(button(
-                            k,
+                        .child(super::super::compact_off(
                             "bot-computers-reload",
                             tr("重新读取"),
+                            k,
                             !s.ready,
                             move |s| {
                                 request(
@@ -1842,8 +1842,7 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                 .flex_basis(160.0),
             );
         if computer["installed"] == true {
-            line = line.child(button(
-                k,
+            line = line.child(super::super::compact_off(
                 format!("bot-computer-control-{id}"),
                 tr(if control == "bot" {
                     "由我接管"
@@ -1852,6 +1851,7 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                 } else {
                     "交回 Bot"
                 }),
+                k,
                 disabled || control == "taking",
                 move |s| {
                     queue(
@@ -1868,10 +1868,10 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
         if lacks_permission(computer) {
             let target = bot.to_owned();
             let computer_id = id.clone();
-            line = line.child(button(
-                k,
+            line = line.child(super::super::compact_off(
                 format!("bot-computer-permissions-{id}"),
                 tr("打开系统权限"),
+                k,
                 disabled,
                 move |s| {
                     queue(
@@ -2102,10 +2102,10 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     if let Some(error) = error(s, &mailbox_path, k) {
         let bot = id.clone();
         section = section.child(error).child(
-            button(
-                k,
+            super::super::compact_off(
                 "bot-mailboxes-retry",
                 tr("重试"),
+                k,
                 !s.ready || s.bot_details.reading.contains(&mailbox_path),
                 move |s| {
                     request(
@@ -2122,10 +2122,10 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         && let Some(error) = error(s, &path, k)
     {
         section = section.child(error).child(
-            button(
-                k,
+            super::super::compact_off(
                 "bot-connectors-retry",
                 tr("重试"),
+                k,
                 !s.ready,
                 move |s| {
                     s.bot_details.errors.remove(&path);
@@ -2319,7 +2319,7 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
     };
     let mut rows = vec![
         line("仓库", k).child(
-            button(k, "bot-github-repos", summary, false, move |s| {
+            super::super::compact_off("bot-github-repos", summary, k, false, move |s| {
                 s.bot_details.repos_open = !s.bot_details.repos_open;
                 if s.bot_details.repos_open {
                     crate::view::connector_widget::read_bot_repositories(s, team);
@@ -2498,10 +2498,10 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(button(
-                    k,
+                .child(super::super::compact_off(
                     format!("bot-process-stop-{pid}"),
                     tr("关掉"),
+                    k,
                     locked(s),
                     move |s| {
                         queue(

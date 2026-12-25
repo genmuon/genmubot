@@ -225,9 +225,11 @@ pub(crate) fn buttons(s: &State, k: &Kit) -> El {
 }
 
 fn button(k: &Kit, key: &str, label: &str, glyph: &'static Icon) -> El {
+    let translated = crate::theme::tr(label);
     el().key(key)
         .role("button")
-        .label(crate::theme::tr(label))
+        .label(translated.clone())
+        .help(translated)
         .focusable(true)
         .focus_ring(1.5, -1.0, k.c.border_focus)
         .size(46.0, HEIGHT)

@@ -361,6 +361,9 @@ pub fn primary_key_tx(
 /// Liquid Glass UI's compact row: every key of a panel row is 32pt tall.
 pub const KEY: f32 = 32.0;
 
+/// An icon key on a section or card heading row: compact (`24pt`) so it sits level with the heading.
+pub const HEADING_KEY: f32 = 24.0;
+
 /// A page toolbar's one height, the icon keys' own: its search and what rides in it line up
 /// with the keys beside them.
 pub(in crate::view) const TOOLBAR: f32 = KEY;
@@ -957,10 +960,25 @@ pub(crate) fn owned_team_server_settings(
     let name = team["name"].as_str().unwrap_or_default();
     let host = &team["host"];
     let replace = !host.is_null();
-    let back = small_action(k, "owned-team-settings-back", "返回", false, |s| {
-        choose_owned_team_settings(s, None);
-    });
-    let refresh = small_action(k, "owned-team-server-refresh", "刷新", busy, refresh);
+    let back = super::icon_button(
+        "owned-team-settings-back",
+        tr("返回"),
+        &super::icons::ARROW_LEFT,
+        28.0,
+        k,
+        |s| {
+            choose_owned_team_settings(s, None);
+        },
+    );
+    let refresh = super::icon_button_off(
+        "owned-team-server-refresh",
+        tr("刷新"),
+        &super::icons::REFRESH,
+        28.0,
+        k,
+        busy,
+        refresh,
+    );
     Some(
         col()
             .w_full()
@@ -2355,7 +2373,7 @@ pub(super) fn team_scope_retry(s: &State, k: &Kit) -> Option<El> {
     s.bot_details
         .errors
         .contains_key(path)
-        .then(|| small_action(k, "team-scope-retry", "重试", s.busy, refresh_team_scope))
+        .then(|| line_action(k, "team-scope-retry", "重试", s.busy, refresh_team_scope))
 }
 
 fn selected_team_scope(s: &State) -> Option<(String, String)> {

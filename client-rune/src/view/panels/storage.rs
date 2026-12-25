@@ -1,6 +1,6 @@
 //! Settings → Storage: the folder the primary keeps My files and every Bot's own folder in, and
 //! where this device saves what it downloads (docs/space.md).
-use super::{settings_row, small_action, usage};
+use super::{settings_row, usage};
 use crate::model::{Action, State};
 use crate::theme::{font, tnum, tr};
 use chrono::Local;
@@ -108,7 +108,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
             .unwrap_or_else(|| crate::theme::tr("保存目录不可用。"));
         let change = crate::theme::Button::new(crate::theme::tr("更改"))
             .variant(rune_kit::ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
             .disabled(!s.ready || s.busy)
             .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
                 super::pick_folder(s, tx, "选择文件夹", |s, folder| {
@@ -150,17 +150,16 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     if s.download_folder.is_empty() {
         downloads = downloads.child(shown(crate::theme::tr("每次询问")));
     } else {
-        downloads = downloads
-            .child(shown(s.download_folder.clone()))
-            .child(small_action(
-                k,
-                "download-folder-ask",
-                "每次询问",
-                false,
-                |s| {
+        downloads = downloads.child(shown(s.download_folder.clone())).child(
+            crate::theme::Button::new(crate::theme::tr("每次询问"))
+                .variant(rune_kit::ButtonVariant::GhostMuted)
+                .compact()
+                .on_press(|s: &mut State| {
                     s.download_folder.clear();
-                },
-            ));
+                })
+                .build(k)
+                .key("download-folder-ask"),
+        );
     }
     common_rows.push(settings_row(
         "下载位置",
@@ -762,15 +761,17 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
             trailing = trailing.child(cancel_btn).child(confirm_btn);
         } else {
             // Upgrade snapshots contain only the database, not a portable workbench.
+            let action_off = offline || s.backup_busy || s.busy;
             if matches!(kind, "daily" | "manual") {
                 let export_target = id.to_owned();
-                let export_btn = crate::theme::Button::new(tr("导出"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .disabled(offline || s.backup_busy || s.busy)
-                    .build(k)
-                    .key(format!("backup-export-{id}"))
-                    .on_press(move |h: &mut H| {
+                let export_btn = crate::view::icon_key::icon_key_in(
+                    format!("backup-export-{id}"),
+                    tr("导出"),
+                    &crate::view::icons::DOWNLOAD,
+                    24.0,
+                    k,
+                    crate::view::icon_key::Look::default().disabled(action_off),
+                    move |h: &mut H| {
                         let target = export_target.clone();
                         h.on_main(move |s| {
                             if !s.backup_busy && !s.busy && s.ready {
@@ -780,18 +781,20 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                                 s.backup_export_confirm = Some(target);
                             }
                         })
-                    })
-                    .press_scale(0.96);
+                    },
+                    |e| e,
+                );
                 trailing = trailing.child(export_btn);
             }
             let target = id.to_owned();
-            let delete_btn = crate::theme::Button::new(tr("删除"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .disabled(offline || s.backup_busy || s.busy)
-                .build(k)
-                .key(format!("backup-delete-{id}"))
-                .on_press(move |h: &mut H| {
+            let delete_btn = crate::view::icon_key::icon_key_in(
+                format!("backup-delete-{id}"),
+                tr("删除"),
+                &crate::view::icons::TRASH_2,
+                24.0,
+                k,
+                crate::view::icon_key::Look::default().disabled(action_off),
+                move |h: &mut H| {
                     let target = target.clone();
                     h.on_main(move |s| {
                         if !s.backup_busy && !s.busy && s.ready {
@@ -799,8 +802,9 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                             s.backup_delete_confirm = Some(target);
                         }
                     })
-                })
-                .press_scale(0.96);
+                },
+                |e| e,
+            );
             trailing = trailing.child(delete_btn);
         }
     }

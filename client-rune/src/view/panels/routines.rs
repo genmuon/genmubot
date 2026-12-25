@@ -801,7 +801,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         if s.error.is_none() {
             return body.child(crate::view::loading(k));
         }
-        return body.child(super::small_action(
+        return body.child(super::line_action(
             k,
             "routines-reload",
             "重新读取",

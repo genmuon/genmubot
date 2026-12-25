@@ -679,7 +679,7 @@ fn writer(s: &State, k: &Kit) -> El {
     }
     let add_label = tr("段落");
     let add_btn = theme::Button::new(add_label.clone())
-        .control_size(rune_kit::ControlSize::Small)
+        .compact()
         .disabled(blocked)
         .label_with(move |style, color| {
             row()

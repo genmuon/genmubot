@@ -511,7 +511,7 @@ fn failed<H: Host>(s: &State, key: &str, error: &str, k: &Kit, retry: fn(&mut St
         )
         .child(
             crate::theme::Button::new(tr("重新读取"))
-                .control_size(ControlSize::Small)
+                .compact()
                 .build_beside_chat(s, k)
                 .key(format!("{key}-retry"))
                 .on_press(move |h: &mut H| h.on_main(retry))

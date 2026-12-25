@@ -3,7 +3,6 @@
 //! Each reads its route into `panel_cache`; a failed read is kept there as `{"error": …}` until
 //! the owner refreshes. A team's admin has each once more through the team Bots' connectors
 //! (Team connectors): kind `team-github` and so on, read under `/team/`, marked on its bookmark.
-use super::panels::small_action;
 use super::tabs::{choices, named};
 use super::*;
 use crate::theme::{self, radius};
@@ -1390,29 +1389,25 @@ fn needs_reauth(value: &Value) -> bool {
 }
 
 fn retry_button(s: &State, k: &Kit, key: &str, kind: &'static str) -> El {
-    super::panels::beside_chat(
-        s,
-        k,
-        rune_kit::ButtonVariant::Neutral,
-        &format!("{key}-{kind}"),
-        "重试",
-        !s.ready,
-        move |s| manual_refresh(s, kind),
-    )
+    theme::Button::new(tr("重试"))
+        .compact()
+        .variant(rune_kit::ButtonVariant::Neutral)
+        .disabled(!s.ready)
+        .on_press(move |s| manual_refresh(s, kind))
+        .build_beside_chat(s, k)
+        .key(format!("{key}-{kind}"))
 }
 
 fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Option<El> {
     use super::panels::connections;
     (needs_reauth(value) && connections::can_reconnect(s, team(kind))).then(|| {
-        super::panels::beside_chat(
-            s,
-            k,
-            rune_kit::ButtonVariant::Submit,
-            &format!("connector-reconnect-{kind}"),
-            "重新连接",
-            !s.ready || s.busy,
-            move |s| connections::reconnect(s, team(kind), Some(app(kind))),
-        )
+        theme::Button::new(tr("重新连接"))
+            .compact()
+            .variant(rune_kit::ButtonVariant::Neutral)
+            .disabled(!s.ready || s.busy)
+            .on_press(move |s| connections::reconnect(s, team(kind), Some(app(kind))))
+            .build_beside_chat(s, k)
+            .key(format!("connector-reconnect-{kind}"))
     })
 }
 
@@ -1764,7 +1759,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 "github-repos-failed",
                 t_server(err),
                 theme::danger(k),
-                Some(row().child(small_action(
+                Some(row().child(super::panels::line_action(
                     k,
                     "github-repo-menu-retry",
                     "重试",
@@ -2935,6 +2930,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             .build_beside_chat(s, k)
             .key(format!("calendar-today{tail}"))
             .help(tr("回到今天"))
+            .h(28.0)
             .grow(1.0)
             .min_w(0.0)
     };
@@ -3125,7 +3121,7 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             format!("notion-new{tail}"),
             tr("新建页面"),
             &icons::PLUS,
-            28.0,
+            super::panels::KEY,
             k,
             !s.ready || state.notion_grants[slot].is_none(),
             move |s: &mut State| notion::create(s, kind),

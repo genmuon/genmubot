@@ -1859,7 +1859,7 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
         k,
         "widget-schedule-fix",
         "让 AI 修",
-        Btn::Ghost,
+        Btn::Line,
         !s.ready || s.busy,
         move |s| {
             island_dock::ask_fix(s, &island, &said, "schedule");

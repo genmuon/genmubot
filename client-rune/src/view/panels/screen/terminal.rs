@@ -563,7 +563,13 @@ pub(super) fn page(s: &State, k: &Kit, docked: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(crate::view::notice::danger(k, failed.clone()).grow(1.0))
-                .child(small_action(k, "terminal-retry", "重试", !s.ready, retry)),
+                .child(super::super::line_action(
+                    k,
+                    "terminal-retry",
+                    "重试",
+                    !s.ready,
+                    retry,
+                )),
         );
     }
     if term.ended {
@@ -574,7 +580,7 @@ pub(super) fn page(s: &State, k: &Kit, docked: bool) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(crate::view::muted_selectable(tr("终端已结束"), k).grow(1.0))
-                    .child(small_action(
+                    .child(super::super::line_action(
                         k,
                         "terminal-restart",
                         "重新打开",

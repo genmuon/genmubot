@@ -442,7 +442,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
         }
         return row().child(
             crate::theme::Button::new(tr("重试"))
-                .control_size(ControlSize::Small)
+                .compact()
                 .variant(ButtonVariant::Ghost)
                 .disabled(!s.ready || s.busy)
                 .on_press(|s: &mut State| {
@@ -763,7 +763,7 @@ pub(super) fn more_trigger(k: &Kit) -> El {
         format!("{MORE}-trigger"),
         tr("更多操作"),
         &crate::view::icons::DOTS,
-        28.0,
+        super::KEY,
         k,
         crate::view::icon_key::Look::default(),
         |s: &mut State| crate::view::toggle_select(s, MORE),
@@ -1718,7 +1718,7 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
     let pid = id.to_owned();
     let enable_edge = (!s.usage_edge).then(|| {
         crate::theme::Button::new(tr("开启侧边用量栏"))
-            .control_size(ControlSize::Small)
+            .compact()
             .variant(ButtonVariant::Ghost)
             .on_press(|s: &mut State| crate::view::island_dock::set_usage_edge(s, true))
             .build(k)
@@ -1886,17 +1886,21 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
     let job_id = job["id"].as_str().unwrap_or("").to_owned();
     let url_job = job_id.clone();
     let provider = id.to_owned();
-    content = content.child(button(
-        s,
-        k,
-        &format!("provider-login-url-{id}"),
-        "打开登录页",
-        move |s| {
-            if active_login(s, &provider, &url_job).is_some_and(|job| job["url"] == url) {
-                s.dispatch(Action::OpenUrl(url.clone()));
-            }
-        },
-    ));
+    content = content.child(
+        keyed(
+            s,
+            k,
+            &format!("provider-login-url-{id}"),
+            "打开登录页",
+            ButtonVariant::Neutral,
+            move |s| {
+                if active_login(s, &provider, &url_job).is_some_and(|job| job["url"] == url) {
+                    s.dispatch(Action::OpenUrl(url.clone()));
+                }
+            },
+        )
+        .self_start(),
+    );
     if let Some(code) = job["code"].as_str().filter(|v| !v.is_empty()) {
         let copy = code.to_owned();
         let copy_job = job_id.clone();

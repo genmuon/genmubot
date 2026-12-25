@@ -23,7 +23,7 @@ pub(super) fn pressable_with_corner(k: &Kit, selected: bool, corner: f32) -> El 
 /// A pressable row's states: `theme::hover_fill` under the pointer, `selected` on
 /// `theme::chosen` (and then no hover), pressed sunk to `--gm-sunken-fill` at 98.5%, and the
 /// keyboard's `--gm-focus-ring`.
-pub(super) fn states(k: &Kit, e: El, selected: bool) -> El {
+pub fn states(k: &Kit, e: El, selected: bool) -> El {
     states_with_corner(k, e, selected, crate::theme::radius::MD)
 }
 

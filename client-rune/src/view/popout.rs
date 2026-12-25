@@ -844,7 +844,7 @@ pub(super) fn retry_layer(s: &State, k: &rune_kit::Kit, key: Option<&str>) -> Op
         .as_ref()
         .is_some_and(|h| h.window.key() == host.window.key());
     let retry = Button::new(tr("重试"))
-        .control_size(rune_kit::ControlSize::Small)
+        .compact()
         .on_press(move |s: &mut State| {
             let slot = if stage_slot {
                 &mut s.popouts.stage

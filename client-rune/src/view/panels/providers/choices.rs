@@ -338,9 +338,15 @@ pub(super) fn choices(
     }
     if !all.is_empty() {
         let hidden = list(p, "hidden");
+        let search = all.len() > 12 || !needle.is_empty();
+        let has_search_well = paired && search;
         let mut heading = row()
             .w_full()
-            .min_h(crate::view::panels::TOOLBAR)
+            .min_h(if has_search_well {
+                crate::view::panels::TOOLBAR
+            } else {
+                24.0
+            })
             .px(6.0)
             .gap(8.0)
             .flex_wrap()
@@ -353,8 +359,7 @@ pub(super) fn choices(
                     .color(k.c.text_muted)
                     .grow(1.0),
             );
-        let search = all.len() > 12 || !needle.is_empty();
-        if paired && search {
+        if has_search_well {
             heading = heading.child(
                 crate::view::panels::search_well(s, k, &filter, "搜索模型", Vec::new())
                     .w(180.0)
@@ -381,30 +386,36 @@ pub(super) fn choices(
             let pid = id.to_owned();
             let provider = p.clone();
             let body = payload(p, vendor);
-            buttons.push(button(
-                s,
-                k,
-                &format!(
-                    "provider-{id}-{}",
-                    if hide { "hide-all" } else { "show-all" }
-                ),
-                title,
-                move |s| {
-                    let mut body = body.clone();
-                    let mut hidden = list(&body, "hidden");
-                    if hide {
-                        for id in &ids {
-                            if !is_hidden(&provider, &hidden, id) {
-                                hidden.push(id.clone());
-                            }
+            let key = format!(
+                "provider-{id}-{}",
+                if hide { "hide-all" } else { "show-all" }
+            );
+            let handler = move |s: &mut State| {
+                let mut body = body.clone();
+                let mut hidden = list(&body, "hidden");
+                if hide {
+                    for id in &ids {
+                        if !is_hidden(&provider, &hidden, id) {
+                            hidden.push(id.clone());
                         }
-                    } else {
-                        hidden.retain(|h| !ids.iter().any(|id| matches_model_id(&provider, h, id)));
                     }
-                    set_hidden(&provider, &mut body, hidden);
-                    request(s, &pid, "choices", body);
-                },
-            ));
+                } else {
+                    hidden.retain(|h| !ids.iter().any(|id| matches_model_id(&provider, h, id)));
+                }
+                set_hidden(&provider, &mut body, hidden);
+                request(s, &pid, "choices", body);
+            };
+            buttons.push(if has_search_well {
+                button(s, k, &key, title, handler)
+            } else {
+                crate::theme::Button::new(tr(title))
+                    .compact()
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(locked(s))
+                    .on_press(handler)
+                    .build(k)
+                    .key(key)
+            });
         }
         if !buttons.is_empty() {
             heading = heading.child(

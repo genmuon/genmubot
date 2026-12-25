@@ -340,7 +340,7 @@ pub(super) fn card(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(words(k, tr("加载失败")).color(k.c.danger.fg))
-                .child(button_off(
+                .child(compact_off(
                     "exchange-retry",
                     tr("重试"),
                     k,

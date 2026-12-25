@@ -44,7 +44,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     &[&count("bots"), &count("conversations")],
                 ),
                 None,
-                vec![(tr("关闭"), ButtonVariant::Ghost, Reply::Close)],
+                Vec::new(),
             ),
             "failed" => (
                 tr("导入以前的对话没有完成"),
@@ -61,6 +61,8 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
         .font(font(k, 13.0, 500.0).lh(line(k, 20.0)))
         .color(k.c.text_base)
         .wrap_anywhere();
+    let done = state_name == "done";
+    let disabled = s.busy || !s.ready;
     let heading = if working {
         row()
             .key("old-data-working")
@@ -69,6 +71,25 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
             .center_y()
             .child(super::parts::spinner(k, 14.0))
             .child(title_el.grow(1.0).min_w(0.0))
+    } else if done {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(title_el.grow(1.0).min_w(0.0))
+            .child(super::icon_button_off(
+                "old-data-0",
+                tr("关闭"),
+                &super::icons::X,
+                28.0,
+                k,
+                disabled,
+                |s| {
+                    if !s.busy && s.ready {
+                        s.panel_cache.remove(PATH);
+                    }
+                },
+            ))
     } else {
         title_el
     };
@@ -82,7 +103,6 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .wrap_anywhere(),
         );
     }
-    let disabled = s.busy || !s.ready;
     let has_buttons = !buttons.is_empty();
     let actions = row().gap(8.0).children(buttons.into_iter().enumerate().map(
         |(i, (label, variant, reply))| {
@@ -94,11 +114,6 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     Reply::Answer(import) => {
                         if !s.busy && s.ready {
                             s.dispatch(Action::OldData(import));
-                        }
-                    }
-                    Reply::Close => {
-                        if !s.busy && s.ready {
-                            s.panel_cache.remove(PATH);
                         }
                     }
                 })
@@ -127,7 +142,6 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
 #[derive(Clone, Copy)]
 enum Reply {
     Answer(bool),
-    Close,
 }
 
 #[cfg(test)]

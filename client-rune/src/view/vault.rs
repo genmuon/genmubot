@@ -10,7 +10,7 @@ use crate::model::{Action, State, TeamChange, segment};
 use crate::theme::{self, FocusHalo as _, font, tr};
 use crate::view::{
     icons, muted, panels,
-    panels::{field_with, small_action, small_primary, value},
+    panels::{field_with, small_primary, value},
     reading, stage, tabs,
 };
 
@@ -1513,7 +1513,7 @@ fn extra_fields(
     }
     let full = extra_rows(s).count() + usize::from(scalar_field(s)) >= MAX_EXTRA_FIELDS;
     body.child(
-        small_action(
+        panels::line_action(
             k,
             "vault-add-field",
             "添加字段",
@@ -1658,10 +1658,12 @@ fn credential_fields(
             && (t.sensitive(key) || !loaded_done || s.edits.contains_key(&loaded_key(key)));
         let control = control.key(id);
         let control = if can_remove {
-            let action = small_action(
+            let action = super::icon_button_off(
+                format!("vault-remove-{key}"),
+                tr(if removed { "恢复" } else { "移除" }),
+                if removed { &icons::UNDO } else { &icons::MINUS },
+                32.0,
                 k,
-                &format!("vault-remove-{key}"),
-                if removed { "恢复" } else { "移除" },
                 disabled,
                 move |s| {
                     s.edits.remove(DELETE);
@@ -1722,11 +1724,18 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let generate_pending = s.edits.contains_key(SSH_GENERATE_PENDING);
     let public_key = s.edits.get(SSH_PUBLIC_KEY);
     let disabled = !scope.may_manage(s) || generate_pending;
+    let confirming_delete = draft.existing && s.edits.contains_key(DELETE);
     let cancel_button = theme::Button::new(tr("取消"))
         .control_size(ControlSize::Small)
         .variant(ButtonVariant::Ghost)
         .disabled(s.busy || generate_pending)
-        .on_press(close_form)
+        .on_press(move |s| {
+            if confirming_delete {
+                s.edits.remove(DELETE);
+            } else {
+                close_form(s);
+            }
+        })
         .build(k)
         .key("company-vault-cancel");
     if draft.needs_fields(s) {
@@ -1744,22 +1753,30 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                     .color(k.c.text_base)
                     .truncate(),
             );
-        let mut actions = row().w_full().gap(8.0).justify_end().child(cancel_button);
         if s.edits.contains_key(PREFILL_TICKET) {
             content = content.child(reading(s, k));
         } else {
             let target = scope.owned();
-            content = content
-                .child(super::field::field_error(k, tr("无法读取项目")).key("vault-read-error"));
-            actions = actions.child(small_primary(
-                k,
-                "vault-retry",
-                "重试",
-                disabled,
-                move |s| request_prefill(s, target.borrowed(), &draft),
-            ));
+            content = content.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        super::field::field_error(k, tr("无法读取项目"))
+                            .key("vault-read-error")
+                            .grow(1.0),
+                    )
+                    .child(panels::line_action(
+                        k,
+                        "vault-retry",
+                        "重试",
+                        disabled,
+                        move |s| request_prefill(s, target.borrowed(), &draft),
+                    )),
+            );
         }
-        return content.child(actions);
+        return content.child(row().w_full().gap(8.0).justify_end().child(cancel_button));
     }
     let name_needed = draft.kind.is_key() && scope.bot().is_some();
     let duplicate = name_needed
@@ -1909,7 +1926,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         let pending = s.edits.contains_key(VIEW_TICKET);
         let detail_draft = draft.clone();
         theme::Button::new(tr(if visible { "隐藏" } else { "查看" }))
-            .control_size(ControlSize::Small)
+            .compact()
             .variant(ButtonVariant::Ghost)
             .disabled(!visible && disabled)
             .loading(pending)
@@ -1924,15 +1941,16 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .key("vault-view")
     });
     let delete_button = draft.existing.then(|| {
-        let confirm = s.edits.contains_key(DELETE);
+        let confirm = confirming_delete;
         let del_draft = draft.clone();
-        theme::Button::new(tr(if confirm { "确认删除" } else { "删除" }))
-            .control_size(ControlSize::Small)
-            .variant(if confirm {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Ghost
-            })
+        let builder = theme::Button::new(tr(if confirm { "确认删除" } else { "删除" }))
+            .control_size(ControlSize::Small);
+        let builder = if confirm {
+            builder.variant(ButtonVariant::Danger)
+        } else {
+            builder.danger_ghost()
+        };
+        builder
             .disabled(disabled)
             .on_press(move |s| {
                 let scope = del_target.borrowed();
@@ -2103,7 +2121,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 .child(crate::view::field::field_error(k, hint).key("vault-ssh-validation-hint"));
         }
     }
-    let save_button = (!(details && visible)).then(|| {
+    let save_button = (!(details && visible) && !confirming_delete).then(|| {
         small_primary(
             k,
             "company-vault-save",
@@ -2118,14 +2136,20 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             try_submit,
         )
     });
+    let (left_delete, right_confirm_delete) = if confirming_delete {
+        (None, delete_button)
+    } else {
+        (delete_button, None)
+    };
     body.child(theme::hairline(k)).child(
         row()
             .w_full()
             .center_y()
             .gap(8.0)
-            .children(delete_button)
+            .children(left_delete)
             .child(rune::el().grow(1.0))
             .child(cancel_button)
+            .children(right_confirm_delete)
             .children(save_button),
     )
 }
@@ -2157,24 +2181,34 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
         k,
         close_form,
     );
-    let mut right = row().center_y().gap(8.0);
-    if !visible && !pending {
+    let retry_row = (!visible && !pending).then(|| {
         // Opening a shared item already requested its details.
-        right = right.child(
-            theme::Button::new(tr("重试"))
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .disabled(!Scope::Shared.may_view(s))
-                .on_press(move |s| request_details(s, Scope::Shared, &draft))
-                .build(k)
-                .key("vault-view"),
-        );
-    }
-    if s.hooks.session().is_team_admin(s) {
-        right = right.child(small_action(
-            k,
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                super::field::field_error(k, tr("无法读取项目"))
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                theme::Button::new(tr("重试"))
+                    .compact()
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!Scope::Shared.may_view(s))
+                    .on_press(move |s| request_details(s, Scope::Shared, &draft))
+                    .build(k)
+                    .key("vault-view"),
+            )
+    });
+    let edit_key = s.hooks.session().is_team_admin(s).then(|| {
+        super::icon_button_off(
             "vault-edit-shared",
-            "编辑",
+            tr("编辑"),
+            &panels::icons::PENCIL,
+            28.0,
+            k,
             !Scope::Shared.may_manage(s) || (matches!(kind, Kind::Credential(_)) && !visible),
             |s| {
                 if Scope::Shared.may_manage(s) {
@@ -2182,8 +2216,8 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
                     set_text(s, SHARED_EDIT, "1");
                 }
             },
-        ));
-    }
+        )
+    });
     theme::card(k)
         .key("vault-editor")
         .w_full()
@@ -2217,20 +2251,13 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
                                 .font(font(k, 12.0, 400.0))
                                 .color(k.c.text_muted),
                         ),
-                ),
+                )
+                .children(edit_key),
         )
         .children(pending.then(|| reading(s, k)))
+        .children(retry_row)
         .children(visible.then(|| theme::hairline(k)))
         .children(visible.then(|| detail_fields(s, k, kind)))
-        .child(theme::hairline(k))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .justify_end()
-                .child(right),
-        )
 }
 
 fn ssh_field(row: usize, field: &str) -> String {
@@ -2445,35 +2472,110 @@ fn ssh_settings(
     } else {
         "添加连接"
     });
-    let add_text = add_label.clone();
-    let add_button = theme::Button::new(add_label)
-        .control_size(ControlSize::Small)
-        .variant(ButtonVariant::Ghost)
-        .disabled(disabled)
-        .on_press(add_ssh_target)
-        .label_with(move |style, color| {
-            row()
-                .center_y()
-                .gap(4.0)
-                .child(rune::icon(&icons::PLUS, 14.0).color(color).a11y_hidden())
-                .child(text(add_text).font(style).color(color).a11y_hidden())
-        })
-        .build(k)
-        .key("vault-ssh-add");
-    let mut block = col().w_full().gap(10.0).key("vault-ssh-settings").child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(tr("SSH / SFTP"))
-                    .font(font(k, 13.0, 600.0))
-                    .color(k.c.text_base)
-                    .min_w(0.0)
-                    .grow(1.0),
-            )
-            .child(add_button),
+    let add_button = super::icon_key::icon_key(
+        "vault-ssh-add",
+        add_label,
+        &icons::PLUS,
+        panels::HEADING_KEY,
+        k,
+        super::icon_key::Look::accent().disabled(disabled),
+        add_ssh_target,
     );
+    let sub_actions = active.map(|active| {
+        let mut sub_actions = row().center_y().gap(6.0);
+        if draft.existing && s.edits.contains_key(SSH_ORIGINAL) && entered(s, "value").is_none() {
+            let target = ssh_connection(s, active);
+            let pending_row = s
+                .edits
+                .get(SSH_PENDING)
+                .and_then(|pending| serde_json::from_str::<(usize, Value)>(&pending.text).ok())
+                .map(|(row, _)| row);
+            let any_testing = s.edits.contains_key(SSH_PENDING);
+            let testing = pending_row == Some(active);
+            let tested = target.as_ref().is_some_and(|target| {
+                s.edits
+                    .get(&ssh_field(active, "tested"))
+                    .and_then(|edit| serde_json::from_str::<Value>(&edit.text).ok())
+                    .as_ref()
+                    == Some(target)
+            });
+            let item = draft.clone();
+            let target_scope = scope.owned();
+            if tested {
+                sub_actions = sub_actions.child(
+                    text(tr("SSH 连接成功"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                );
+            }
+            sub_actions = sub_actions.child(
+                theme::Button::new(tr("测试连接"))
+                    .compact()
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(disabled || target.is_none() || any_testing)
+                    .loading(testing)
+                    .on_press(move |s| {
+                        let scope = target_scope.borrowed();
+                        if !scope.may_manage(s)
+                            || !item.ssh_available(s, scope)
+                            || !s.edits.contains_key(SSH_ORIGINAL)
+                            || !s.edits.contains_key(&ssh_field(active, "name"))
+                            || !item.is_open(s, scope)
+                            || entered(s, "value").is_some()
+                            || s.edits.contains_key(SSH_PENDING)
+                        {
+                            return;
+                        }
+                        let Some(target) = ssh_connection(s, active) else {
+                            return;
+                        };
+                        let (path, _) = item.request(scope);
+                        set_text(s, SSH_PENDING, &json!([active, target]).to_string());
+                        s.edits.remove(&ssh_field(active, "tested"));
+                        s.error = None;
+                        s.dispatch(Action::team_page(
+                            format!("{path}/ssh-test"),
+                            TeamChange::Post(target),
+                            SSH_TEST_RESULT,
+                        ));
+                    })
+                    .build(k)
+                    .key("vault-ssh-test"),
+            );
+        }
+        sub_actions.child(super::icon_button_off(
+            "vault-ssh-remove",
+            tr("移除 SSH 连接"),
+            &icons::TRASH_2,
+            panels::HEADING_KEY,
+            k,
+            disabled,
+            move |s| {
+                s.edits.remove(DELETE);
+                let prefix = ssh_field(active, "");
+                s.edits.retain(|key, _| !key.starts_with(&prefix));
+                s.edits.remove(SSH_ACTIVE);
+            },
+        ))
+    });
+    let mut heading_row = row().w_full().center_y().gap(6.0).child(
+        text(tr("SSH / SFTP"))
+            .font(font(k, 13.0, 600.0))
+            .color(k.c.text_base)
+            .min_w(0.0)
+            .grow(1.0),
+    );
+    let mut tab_sub_actions = None;
+    if rows.len() > 1 {
+        tab_sub_actions = sub_actions;
+    } else if let Some(actions) = sub_actions {
+        heading_row = heading_row.child(actions);
+    }
+    let mut block = col()
+        .w_full()
+        .gap(10.0)
+        .key("vault-ssh-settings")
+        .child(heading_row.child(add_button));
     if rows.len() > 1 {
         let choices =
             tabs::choices(k, "vault-ssh-targets", "SSH / SFTP").children(rows.iter().map(|&row| {
@@ -2493,7 +2595,14 @@ fn ssh_settings(
                     move |s| set_text(s, SSH_ACTIVE, &row.to_string()),
                 )
             }));
-        block = block.child(row().w_full().min_w(0.0).scroll_x().child(choices));
+        block = block.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(row().grow(1.0).min_w(0.0).scroll_x().child(choices))
+                .children(tab_sub_actions),
+        );
     }
     let Some(active) = active else {
         return block;
@@ -2520,88 +2629,6 @@ fn ssh_settings(
                 .on_submit(panels::on_submit(can_submit, submit.clone()))
         })
     };
-    let active_name = value(s, &ssh_field(active, "name"), "");
-    let active_title = if active_name.trim().is_empty() {
-        tr("未命名连接")
-    } else {
-        active_name
-    };
-    let mut sub_actions = row().center_y().gap(4.0);
-    if draft.existing && s.edits.contains_key(SSH_ORIGINAL) && entered(s, "value").is_none() {
-        let target = ssh_connection(s, active);
-        let pending_row = s
-            .edits
-            .get(SSH_PENDING)
-            .and_then(|pending| serde_json::from_str::<(usize, Value)>(&pending.text).ok())
-            .map(|(row, _)| row);
-        let any_testing = s.edits.contains_key(SSH_PENDING);
-        let testing = pending_row == Some(active);
-        let tested = target.as_ref().is_some_and(|target| {
-            s.edits
-                .get(&ssh_field(active, "tested"))
-                .and_then(|edit| serde_json::from_str::<Value>(&edit.text).ok())
-                .as_ref()
-                == Some(target)
-        });
-        let item = draft.clone();
-        let target_scope = scope.owned();
-        if tested {
-            sub_actions = sub_actions.child(
-                text(tr("SSH 连接成功"))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted),
-            );
-        }
-        sub_actions = sub_actions.child(
-            theme::Button::new(tr("测试连接"))
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .disabled(disabled || target.is_none() || any_testing)
-                .loading(testing)
-                .on_press(move |s| {
-                    let scope = target_scope.borrowed();
-                    if !scope.may_manage(s)
-                        || !item.ssh_available(s, scope)
-                        || !s.edits.contains_key(SSH_ORIGINAL)
-                        || !s.edits.contains_key(&ssh_field(active, "name"))
-                        || !item.is_open(s, scope)
-                        || entered(s, "value").is_some()
-                        || s.edits.contains_key(SSH_PENDING)
-                    {
-                        return;
-                    }
-                    let Some(target) = ssh_connection(s, active) else {
-                        return;
-                    };
-                    let (path, _) = item.request(scope);
-                    set_text(s, SSH_PENDING, &json!([active, target]).to_string());
-                    s.edits.remove(&ssh_field(active, "tested"));
-                    s.error = None;
-                    s.dispatch(Action::team_page(
-                        format!("{path}/ssh-test"),
-                        TeamChange::Post(target),
-                        SSH_TEST_RESULT,
-                    ));
-                })
-                .build(k)
-                .key("vault-ssh-test"),
-        );
-    }
-    sub_actions = sub_actions.child(
-        theme::Button::new(tr("移除"))
-            .control_size(ControlSize::Small)
-            .variant(ButtonVariant::Ghost)
-            .disabled(disabled)
-            .on_press(move |s| {
-                s.edits.remove(DELETE);
-                let prefix = ssh_field(active, "");
-                s.edits.retain(|key, _| !key.starts_with(&prefix));
-                s.edits.remove(SSH_ACTIVE);
-            })
-            .build(k)
-            .key("vault-ssh-remove")
-            .help(tr("移除 SSH 连接")),
-    );
     let shell_field = ssh_field(active, "shell");
     let shell_on = value(s, &shell_field, "") == "true";
     let shell_row = ssh_setting_row(
@@ -2642,22 +2669,6 @@ fn ssh_settings(
         .w_full()
         .gap(4.5)
         .child(theme::hairline(k))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(active_title)
-                        .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_weak)
-                        .truncate()
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(sub_actions),
-        )
-        .child(theme::hairline(k))
         .child(field(("name", "服务器名称", "")))
         .children(
             [host, port, user]
@@ -2690,18 +2701,21 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
     let copy_key = format!("vault-copy-{field}");
     let copied = s.copied(&copy_key);
     let copy_id = copy_key.clone();
-    let copy = theme::Button::new(tr(if copied { "已复制" } else { "复制" }))
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s, tx| {
+    let copy = super::icon_key::icon_key_tx(
+        copy_key,
+        tr(if copied { "已复制" } else { "复制" }),
+        if copied { &icons::CHECK } else { &icons::COPY },
+        28.0,
+        k,
+        super::icon_key::Look::default(),
+        move |s, tx| {
             if let Some(value) = s.edits.get(&key) {
                 let _ = tx.copy_secret(value.text.clone(), std::time::Duration::from_secs(30));
                 s.mark_copied(&copy_id);
                 tx.wake_after(std::time::Duration::from_secs(2));
             }
-        })
-        .build(k)
-        .key(copy_key);
+        },
+    );
     Some(
         row()
             .w_full()
@@ -3288,7 +3302,7 @@ fn workspace(s: &State, k: &Kit, team_page: bool, answer: Option<&Value>) -> El 
             muted(tr("还没有 Bot"), k)
         }
     } else if s.error.is_some() {
-        row().w_full().child(small_action(
+        row().w_full().child(panels::line_action(
             k,
             "vault-retry",
             "重试",

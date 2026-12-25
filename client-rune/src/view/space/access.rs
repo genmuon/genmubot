@@ -110,13 +110,14 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             return crate::view::loading(k);
         }
         let path = path.to_owned();
-        return crate::view::panels::small_action(
+        return crate::view::panels::line_action(
             k,
             "space-access-retry",
             "重试",
             s.busy,
             move |s| read(s, &path),
-        );
+        )
+        .self_start();
     };
     let all = s.hooks.decorators().department_choices(data);
     let read = data["read"].as_array().map(|_| ids(&data["read"]));
