@@ -65,6 +65,8 @@ type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
 /// while theirs was still on its way are built again.
 static FORMULAS_SET: AtomicU64 = AtomicU64::new(0);
 static FORMULAS: LazyLock<rune_kit::math::Client> = LazyLock::new(Default::default);
+static FAILED_FORMULAS: LazyLock<std::sync::Mutex<std::collections::HashSet<(u64, usize)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 pub(crate) fn wake_for_formulas(wake: rune::Waker) {
     FORMULAS.set_waker(wake);
@@ -360,27 +362,302 @@ fn before_open_formula(source: &str) -> &str {
             }
         }
     }
-    match formula_at.filter(|_| fence.is_some()) {
-        Some(start) => &source[..start],
-        None => source,
+    if let Some(start) = formula_at.filter(|_| fence.is_some()) {
+        return &source[..start];
     }
+    if fence.is_none() && !source.ends_with('\n') {
+        let line_start = source.rfind('\n').map_or(0, |i| i + 1);
+        if let Some(rel) = open_inline_formula_offset(&source[line_start..]) {
+            return &source[..line_start + rel];
+        }
+    }
+    source
+}
+
+fn is_math_func(word: &str) -> bool {
+    matches!(
+        word,
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "log"
+            | "ln"
+            | "lg"
+            | "exp"
+            | "max"
+            | "min"
+            | "sup"
+            | "inf"
+            | "lim"
+            | "arg"
+            | "det"
+            | "dim"
+            | "gcd"
+            | "lcm"
+            | "mod"
+            | "deg"
+            | "ker"
+            | "hom"
+            | "sgn"
+            | "sqrt"
+            | "abs"
+    )
+}
+
+fn alpha_runs(tex: &str) -> Vec<(usize, usize, &str)> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in tex.char_indices() {
+        if ch.is_alphabetic() {
+            start.get_or_insert(idx);
+        } else if let Some(s) = start.take() {
+            runs.push((s, idx, &tex[s..idx]));
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, tex.len(), &tex[s..]));
+    }
+    runs
+}
+
+fn is_valid_math_word(tex: &str, end: usize, word: &str) -> bool {
+    let chars = word.chars().count();
+    if chars == 1 {
+        return true;
+    }
+    if word.len() == 2
+        && word.starts_with('d')
+        && word.as_bytes()[1].is_ascii_alphabetic()
+        && tex.contains('/')
+    {
+        return true;
+    }
+    is_math_func(word)
+        || (word.len() <= 6
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && tex[end..].starts_with('('))
 }
 
 /// Whether what stands between two `$` can be a formula and not words between two prices or two
-/// column names: `$x$`, `$f(x)$`, `$E = mc^2$`, but not `($) and Revenue ($)` or `$5 or 10$`.
+/// column names: `$x$`, `$f(x)$`, `$2x + 1$`, `$1/2$`, `$dx/dt$`, `$sin(x)$`, `$E = mc^2$`, but
+/// not `($) and Revenue ($)`, `$5 or 10$`, or inline CJK text unsupported by RaTeX fonts.
 fn may_be_formula(tex: &str) -> bool {
-    let marks = tex.contains(['=', '^', '_', '\\']);
-    let letters: Vec<bool> = tex.chars().map(char::is_alphabetic).collect();
-    let symbols = letters.contains(&true) && !letters.windows(2).any(|two| two == [true, true]);
-    !tex.starts_with([')', '）'])
+    if tex.is_empty()
+        || tex.contains(cjk)
+        || tex.starts_with([')', '）'])
+        || tex.ends_with(['(', '（'])
+        || tex.contains('\n')
+        || tex.trim() != tex
+    {
+        return false;
+    }
+    if tex.contains(['=', '^', '_', '\\']) {
+        return true;
+    }
+    let runs = alpha_runs(tex);
+    if runs.is_empty() {
+        return !tex.chars().any(char::is_whitespace)
+            && tex.chars().any(|c| c.is_ascii_digit())
+            && tex.contains(['/', '*', '±', '×', '÷'])
+            && tex.chars().all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '.' | '/' | '*' | '+' | '-' | '(' | ')' | '±' | '×' | '÷')
+            });
+    }
+    if !runs
+        .iter()
+        .all(|&(_, end, word)| is_valid_math_word(tex, end, word))
+    {
+        return false;
+    }
+    if tex.starts_with(|c: char| c.is_ascii_digit()) {
+        let digit_var = runs
+            .iter()
+            .any(|&(start, _, _)| tex[..start].ends_with(|c: char| c.is_ascii_digit()));
+        let has_op = tex.contains(['+', '-', '*', '/', '<', '>', '±', '×', '÷', '!', '(', ')']);
+        return digit_var || has_op;
+    }
+    true
+}
+
+fn is_cjk_inline_formula(tex: &str) -> bool {
+    tex.contains(cjk)
+        && !tex.starts_with([')', '）'])
         && !tex.ends_with(['(', '（'])
         && !tex.contains('\n')
         && tex.trim() == tex
-        && (marks || symbols && !tex.starts_with(|c: char| c.is_ascii_digit()))
+        && (tex.contains(['=', '^', '_', '\\', '×', '÷', '±', '≤', '≥', '≠', '≈'])
+            || tex.contains(" + ")
+            || tex.contains(" - "))
+}
+
+fn humanize_cjk_tex(tex: &str) -> String {
+    let mut out = tex.to_owned();
+    for (needle, sym) in [
+        ("\\times", "×"),
+        ("\\div", "÷"),
+        ("\\pm", "±"),
+        ("\\cdot", "·"),
+        ("\\leq", "≤"),
+        ("\\geq", "≥"),
+        ("\\neq", "≠"),
+        ("\\approx", "≈"),
+        ("\\rightarrow", "→"),
+        ("\\leftarrow", "←"),
+        ("\\infty", "∞"),
+        ("\\le", "≤"),
+        ("\\ge", "≥"),
+        ("\\ne", "≠"),
+        ("\\to", "→"),
+        ("\\%", "%"),
+    ] {
+        out = out.replace(needle, sym);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn open_inline_formula_offset(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let trailing_slashes = |pos: usize| {
+        bytes[..pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+    };
+    let mut i = 0;
+    let mut dollars = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - tick_start;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let close_start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    if i - close_start == ticks {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if bytes[i] == b'\\'
+            && trailing_slashes(i).is_multiple_of(2)
+            && bytes.get(i + 1) == Some(&b'(')
+        {
+            let mut j = i + 2;
+            let mut found_close = false;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'\\'
+                    && trailing_slashes(j).is_multiple_of(2)
+                    && bytes[j + 1] == b')'
+                {
+                    found_close = true;
+                    i = j + 2;
+                    break;
+                }
+                j += 1;
+            }
+            if !found_close {
+                return Some(i);
+            }
+            continue;
+        }
+        if bytes[i] == b'$' && trailing_slashes(i).is_multiple_of(2) {
+            if bytes.get(i + 1) == Some(&b'$') {
+                if let Some(close_rel) = line[i + 2..].find("$$") {
+                    i += 2 + close_rel + 2;
+                    continue;
+                }
+                return Some(i);
+            }
+            dollars.push(i);
+        }
+        i += 1;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut next = 0;
+    while let Some(&at) = dollars.get(next) {
+        let closed = dollars.get(next + 1).is_some_and(|&end| {
+            let tex = &line[at + 1..end];
+            !line[..at].ends_with(word)
+                && !line[end + 1..].starts_with(word)
+                && (may_be_formula(tex) || is_cjk_inline_formula(tex))
+        });
+        if closed {
+            next += 2;
+        } else if next + 1 == dollars.len()
+            && may_open_streaming_formula(&line[..at], &line[at + 1..])
+        {
+            return Some(at);
+        } else {
+            next += 1;
+        }
+    }
+    None
+}
+
+fn may_open_streaming_formula(before: &str, tail: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if before.ends_with(word) {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    if tail.starts_with(char::is_whitespace) || tail.starts_with([')', '）']) {
+        return false;
+    }
+    if tail.contains(['=', '^', '_', '\\']) {
+        return true;
+    }
+    if tail.contains(cjk) {
+        return false;
+    }
+    let runs = alpha_runs(tail);
+    // Any completed word (not still being typed at the end of `tail`) must be valid math.
+    if !runs
+        .iter()
+        .filter(|&&(_, end, _)| end < tail.len())
+        .all(|&(_, end, w)| is_valid_math_word(tail, end, w))
+    {
+        return false;
+    }
+    if tail.starts_with(|c: char| c.is_ascii_digit()) {
+        let digit_var = runs
+            .iter()
+            .any(|&(start, _, _)| tail[..start].ends_with(|c: char| c.is_ascii_digit()));
+        let has_op = tail.contains(['+', '*', '/', '<', '>', '±', '×', '÷', '!']);
+        return digit_var || has_op;
+    }
+    true
 }
 
 /// `source` with every single `$` that opens no formula escaped: Rune takes any two on a line for
-/// one. `$$` is left alone, and so is a `$` on a line of its own, which opens a block.
+/// one. `$$` is left alone, and so is a `$` on a line of its own, which opens a block. Inline CJK
+/// formulas (`$...$`) are converted to clean inline prose because RaTeX math fonts carry no CJK.
 fn with_plain_dollars(mut source: String) -> String {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
     if !source.contains('$') {
@@ -411,41 +688,46 @@ fn with_plain_dollars(mut source: String) -> String {
         let own_line = line.trim().is_empty() && after.lines().next().is_none_or(str::is_empty);
         slashes % 2 == 0 && !before.ends_with('$') && !after.starts_with('$') && !own_line
     });
-    let (mut escaped, mut next) = (Vec::new(), 0);
+    enum Edit {
+        Escape(usize),
+        Replace(std::ops::Range<usize>, String),
+    }
+    let (mut edits, mut next) = (Vec::new(), 0);
     while let Some(&at) = dollars.get(next) {
-        let formula = |&end: &usize| {
+        let boundary = |end: usize| {
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            !source[..at].ends_with(word)
-                && !source[end + 1..].starts_with(word)
-                && may_be_formula(&source[at + 1..end])
+            !source[..at].ends_with(word) && !source[end + 1..].starts_with(word)
         };
-        if dollars.get(next + 1).is_some_and(formula) {
-            next += 2;
-        } else {
-            escaped.push(at);
-            next += 1;
+        if let Some(&end) = dollars.get(next + 1)
+            && boundary(end)
+        {
+            let tex = &source[at + 1..end];
+            if may_be_formula(tex) {
+                next += 2;
+                continue;
+            }
+            if is_cjk_inline_formula(tex) {
+                edits.push(Edit::Replace(at..end + 1, humanize_cjk_tex(tex)));
+                next += 2;
+                continue;
+            }
+        }
+        edits.push(Edit::Escape(at));
+        next += 1;
+    }
+    for edit in edits.into_iter().rev() {
+        match edit {
+            Edit::Escape(at) => source.insert(at, '\\'),
+            Edit::Replace(range, text) => source.replace_range(range, &text),
         }
     }
-    for at in escaped.into_iter().rev() {
-        source.insert(at, '\\');
-    }
     source
-}
-
-/// Every cell starts at the left, whatever side the source asks for: a table reads the same way
-/// in words as it does on a card.
-fn from_the_left(table: &str) -> String {
-    let mut lines: Vec<String> = table.split_inclusive('\n').map(str::to_owned).collect();
-    if let Some(rule) = lines.get_mut(1).filter(|rule| rule.contains('|')) {
-        *rule = rule.replace(':', "");
-    }
-    lines.concat()
 }
 
 /// A footnote as the page would print it: its number raised where it is called, and before the
 /// note itself. Rune's Markdown has no footnotes and reads one as a link to its first word.
 fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     if !source.contains("[^") {
         return source.into();
     }
@@ -462,6 +744,9 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
     let is_digits = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
     let mut used_numbers = std::collections::HashSet::<usize>::new();
     let mut hits: Vec<(std::ops::Range<usize>, String, bool)> = Vec::new();
+    let mut def_start: Option<usize> = None;
+    let mut def_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut fence_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
             Event::FootnoteReference(label) => {
@@ -478,6 +763,7 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
                 {
                     used_numbers.insert(n);
                 }
+                def_start = Some(range.start);
                 if let Some(rel) = source[range.clone()].find("]:") {
                     hits.push((
                         range.start..range.start + rel + 2,
@@ -486,6 +772,12 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
                     ));
                 }
             }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(start) = def_start.take() {
+                    def_ranges.push(start..range.end);
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => fence_ranges.push(range),
             _ => {}
         }
     }
@@ -511,24 +803,188 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
         assigned.insert(key, shown.clone());
         shown
     };
-    let said: Vec<_> = hits
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = hits
         .into_iter()
         .map(|(range, label, is_def)| {
             let raised = mark(&label);
-            // Notes on lines of their own would otherwise run into one paragraph.
             let words = if is_def {
-                format!("\n{raised}")
+                let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                let before = &source[line_start..range.start];
+                let quote_prefix = if before.trim_start().starts_with('>') {
+                    before
+                } else {
+                    ""
+                };
+                let after = &source[range.end..];
+                let sep = if after.is_empty() || after.starts_with([' ', '\t', '\n', '\r']) {
+                    ""
+                } else {
+                    " "
+                };
+                format!("\n{quote_prefix}{raised}{sep}")
             } else {
                 raised
             };
             (range, words)
         })
         .collect();
+    // Dedent up to 4 spaces on non-code continuation lines inside footnote definitions so
+    // multi-paragraph notes do not turn into 4-space indented code blocks.
+    for def in def_ranges {
+        let Some(first_nl) = source[def.clone()].find('\n') else {
+            continue;
+        };
+        let mut offset = def.start + first_nl + 1;
+        while offset < def.end {
+            let line = source[offset..def.end]
+                .split_inclusive('\n')
+                .next()
+                .unwrap_or("");
+            let line_end = offset + line.len();
+            let in_code = fence_ranges
+                .iter()
+                .any(|r| offset >= r.start && offset < r.end);
+            if !in_code {
+                let mut base = offset;
+                let trimmed = line.trim_start_matches(' ');
+                if let Some(after_gt) = trimmed.strip_prefix('>') {
+                    let gt_pos = offset + (line.len() - trimmed.len()) + 1;
+                    base = if after_gt.starts_with(' ') {
+                        gt_pos + 1
+                    } else {
+                        gt_pos
+                    };
+                }
+                let spaces = source[base..line_end]
+                    .bytes()
+                    .take(4)
+                    .take_while(|&b| b == b' ')
+                    .count();
+                if spaces >= 2 {
+                    edits.push((base..base + spaces, String::new()));
+                }
+            }
+            offset = line_end;
+        }
+    }
+    edits.sort_by_key(|(range, _)| range.start);
     let mut out = source.to_owned();
-    for (range, words) in said.into_iter().rev() {
+    for (range, words) in edits.into_iter().rev() {
         out.replace_range(range, &words);
     }
     out.into()
+}
+
+fn escape_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if matches!(ch, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn image_fallback_label(dest_url: &str) -> String {
+    let trimmed = dest_url.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let cleaned = without_query.trim_end_matches(['/', '\\']);
+    let last_seg = cleaned.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let candidate =
+        if !last_seg.is_empty() && !last_seg.contains(':') && last_seg != "." && last_seg != ".." {
+            last_seg.to_owned()
+        } else if let Ok(parsed) = url::Url::parse(trimmed)
+            && let Some(host) = parsed.host_str()
+        {
+            host.strip_prefix("www.").unwrap_or(host).to_owned()
+        } else if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            tr("图片")
+        };
+    if candidate == trimmed
+        && let Some((stem, ext)) = candidate.rsplit_once('.')
+        && !stem.is_empty()
+        && (1..=8).contains(&ext.len())
+    {
+        return stem.to_owned();
+    }
+    candidate
+}
+
+/// Rewrites Markdown images `![alt](url)` in prose into clickable links `[label](url)` so remote
+/// images open cleanly as links/chips and local workspace image paths open in `image_region`.
+fn with_images_as_links(prose: String) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    if !prose.contains("![") {
+        return prose;
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut link_depth = 0usize;
+    let mut active_image: Option<(std::ops::Range<usize>, String, String, bool)> = None;
+    let mut image_depth = 0usize;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (event, range) in Parser::new_ext(&prose, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { .. }) if active_image.is_none() => {
+                link_depth += 1;
+            }
+            Event::End(TagEnd::Link) if active_image.is_none() => {
+                link_depth = link_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if image_depth == 0 {
+                    active_image =
+                        Some((range, dest_url.into_string(), String::new(), link_depth > 0));
+                }
+                image_depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+                if image_depth == 0
+                    && let Some((img_range, dest_url, alt, inside_link)) = active_image.take()
+                {
+                    let alt_clean = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let label = if alt_clean.is_empty() {
+                        image_fallback_label(&dest_url)
+                    } else {
+                        alt_clean
+                    };
+                    let escaped_label = escape_link_label(&label);
+                    let dest = dest_url.trim();
+                    let replacement = if inside_link || dest.is_empty() {
+                        escaped_label
+                    } else if dest.contains(char::is_whitespace) || dest.contains(['(', ')']) {
+                        format!("[{escaped_label}](<{dest}>)")
+                    } else {
+                        format!("[{escaped_label}]({dest})")
+                    };
+                    edits.push((img_range, replacement));
+                }
+            }
+            Event::Text(part) | Event::Code(part) => {
+                if let Some((_, _, alt, _)) = active_image.as_mut() {
+                    alt.push_str(&part);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, alt, _)) = active_image.as_mut() {
+                    alt.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return prose;
+    }
+    let mut out = prose;
+    for (range, replacement) in edits.into_iter().rev() {
+        out.replace_range(range, &replacement);
+    }
+    out
 }
 
 /// A quote's own words: every line without its outer `>`.
@@ -546,11 +1002,11 @@ fn may_quote(prose: &str) -> bool {
     prose.lines().any(|line| line.trim_start().starts_with('>'))
 }
 
-/// Parses one prose chunk in a single pulldown-cmark pass: splits top-level tables and quotes,
-/// starts a table's cells at the left, and inserts zero-width breaks around inline code spans.
+/// Parses one prose chunk in a single pulldown-cmark pass: splits top-level tables and quotes
+/// and inserts zero-width breaks around inline code spans.
 fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-    let prose = with_plain_dollars(prose);
+    let prose = with_images_as_links(with_plain_dollars(prose));
     let has_pipe = prose.contains('|');
     let has_tick = prose.contains('`');
     if !has_pipe && !has_tick && !may_quote(&prose) {
@@ -635,12 +1091,7 @@ fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
             cut_idx += 1;
         }
         let local_cuts = &code_cuts[cuts_start..cut_idx];
-        let with_zwsp = insert_zwsp(part, local_cuts, start);
-        let final_text = if table {
-            from_the_left(&with_zwsp)
-        } else {
-            with_zwsp
-        };
+        let final_text = insert_zwsp(part, local_cuts, start);
         let has_table = table
             || nested_table_starts
                 .iter()
@@ -670,7 +1121,7 @@ fn push_prose(out: &mut Vec<Segment>, prose: String) {
     if prose.trim().is_empty() {
         return;
     }
-    if !prose.contains(['$', '|', '`']) && !may_quote(&prose) {
+    if !prose.contains(['$', '|', '`']) && !prose.contains("![") && !may_quote(&prose) {
         let text: Arc<str> = Arc::from(prose);
         let hash = hash_str(&text);
         out.push(Segment::Markdown {
@@ -867,13 +1318,36 @@ pub(super) fn render_in<S: 'static>(
             continue;
         }
         body = body.child(match segment {
-            Segment::Markdown { text: source, .. } => {
+            Segment::Markdown {
+                text: source,
+                has_table,
+                quote,
+                ..
+            } => {
+                let unquoted = (*quote).then(|| without_quote_marks(source));
+                let md_base = unquoted.as_deref().unwrap_or(source);
+                let normalized = if *has_table {
+                    normalize_markdown_tables(md_base)
+                } else {
+                    std::borrow::Cow::Borrowed(md_base)
+                };
+                let md_src = normalized.as_ref();
                 let on_link = on_link.clone();
-                Markdown::new(source.as_ref())
+                let mut built = Markdown::new(md_src)
                     .streaming(streaming)
                     .selectable(true)
+                    .link_targets(|url| !is_tone_url(url))
+                    .highlights(collect_tone_highlights(k, md_src))
                     .on_link_tx(move |s: &mut S, url, tx| on_link(s, url.to_owned(), tx))
-                    .render(&style)
+                    .render(&style);
+                if md_src.contains("[~]") {
+                    patch_in_progress_task_marks(&mut built, k);
+                }
+                if *quote {
+                    crate::theme::inset(k).px(12.0).py(8.0).child(built)
+                } else {
+                    built
+                }
             }
             Segment::Code(code) => {
                 let on_copy = on_copy.clone();
@@ -982,6 +1456,8 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         .table_cell_padding(if doc { 10.0 } else { 12.0 }, if doc { 6.0 } else { 9.0 })
         // A bubble's table is as wide as the bubble; a page's keeps to its content.
         .table_full_width(!doc)
+        // Every cell starts at the left, matching card tables without mutating cell Markdown.
+        .table_column_align(false)
         // Short cells stay on one line and the long ones wrap.
         .table_shrink(rune_kit::markdown::TableShrink::WidestFirst)
         .inline_code_bg(well)
@@ -989,7 +1465,7 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
             if doc { 0.88 } else { 0.9 },
             if doc { 500.0 } else { 400.0 },
         )
-        .inline_code_pad(if doc { 6.0 } else { 5.0 })
+        .inline_code_pad(if doc { 6.0 } else { 2.0 })
         // `Shift+Enter` keeps the look, and the capitals, of the other code beside it.
         .shortcut_keycaps(false)
         .quote_rule(if doc {
@@ -1219,10 +1695,16 @@ pub(super) fn file_mark(name: &str) -> &'static rune::Icon {
     }
 }
 
+fn is_tone_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tone:"))
+}
+
 /// What a reply's coloured words mean, never a colour of the Bot's own: each ink here reads on
 /// every ground of every theme. Any other name leaves the words as they are.
 fn tone_ink(k: &Kit, name: &str) -> Option<Color> {
-    Some(match name {
+    let lower = name.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
         "accent" => k.c.text_accent,
         "success" => k.c.success.fg,
         "warning" => k.c.warning.fg,
@@ -1231,6 +1713,287 @@ fn tone_ink(k: &Kit, name: &str) -> Option<Color> {
         "muted" => k.c.text_muted,
         _ => return None,
     })
+}
+
+fn collect_tone_highlights(
+    k: &Kit,
+    md_src: &str,
+) -> Vec<(std::ops::Range<usize>, rune_kit::markdown::Highlight)> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut out: Vec<(std::ops::Range<usize>, rune_kit::markdown::Highlight)> =
+        genmubot_widget::reply::tones(md_src)
+            .into_iter()
+            .filter_map(|tone| {
+                let look = rune_kit::markdown::Highlight::new().bg(Color::TRANSPARENT);
+                Some((tone.words, look.fg(tone_ink(k, tone.name)?)))
+            })
+            .collect();
+    let has_mixed_case = md_src
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"tone:") && w != b"tone:");
+    if !has_mixed_case {
+        return out;
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut active_fg: Option<Color> = None;
+    let mut span_range: Option<std::ops::Range<usize>> = None;
+    for (event, range) in Parser::new_ext(md_src, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) if is_tone_url(&dest_url) => {
+                if !dest_url.starts_with("tone:") {
+                    active_fg = tone_ink(k, &dest_url[5..]);
+                    span_range = None;
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let (Some(fg), Some(span)) = (active_fg.take(), span_range.take()) {
+                    let look = rune_kit::markdown::Highlight::new()
+                        .bg(Color::TRANSPARENT)
+                        .fg(fg);
+                    out.push((span, look));
+                }
+            }
+            Event::Text(_) | Event::Code(_) if active_fg.is_some() => {
+                span_range = Some(match span_range.take() {
+                    Some(prev) => prev.start..range.end,
+                    None => range,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn patch_in_progress_task_marks(node: &mut El, k: &Kit) {
+    if node.key.as_deref() == Some("control")
+        && node
+            .children
+            .first()
+            .is_some_and(|c| c.key.as_deref() == Some("active"))
+    {
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        const D: f32 = 16.0;
+        let ink = k.c.text_accent;
+        let arc_pts = |r: f32, to: f32| -> Vec<[f32; 2]> {
+            const STEPS: usize = 24;
+            (0..=STEPS)
+                .map(|i| {
+                    let a = -FRAC_PI_2 + to * (i as f32 / STEPS as f32);
+                    [D * 0.5 + r * a.cos(), D * 0.5 + r * a.sin()]
+                })
+                .collect()
+        };
+        let shape = rune::Shape::new()
+            .view_box(D, D)
+            .stroke_with(arc_pts(6.75, TAU), true, 1.5, rune::LineCap::Round, ink)
+            .fill(arc_pts(4.0, PI), ink);
+        let cleared = std::mem::replace(node, el())
+            .role("img")
+            .border(0.0, Color::TRANSPARENT)
+            .fill(Color::TRANSPARENT);
+        *node = cleared;
+        node.children = vec![rune::canvas(shape).key("active").size(D, D).a11y_hidden()];
+        return;
+    }
+    for child in &mut node.children {
+        patch_in_progress_task_marks(child, k);
+    }
+}
+
+fn split_pipe_cells(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
+        &inner[..inner.len() - 1]
+    } else {
+        inner
+    };
+    let bytes = inner.as_bytes();
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut in_ticks = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let t0 = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let count = i - t0;
+            if in_ticks == 0 {
+                in_ticks = count;
+            } else if in_ticks == count {
+                in_ticks = 0;
+            }
+            continue;
+        }
+        if in_ticks == 0 && bytes[i] == b'|' {
+            let slashes = i - inner[..i].trim_end_matches('\\').len();
+            if slashes % 2 == 0 {
+                cells.push(&inner[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    cells.push(&inner[start..]);
+    Some(cells)
+}
+
+fn is_delimiter_row(cells: &[&str], raw_line: &str) -> bool {
+    raw_line.contains('|')
+        && !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let c = cell.trim().trim_matches(':');
+            !c.is_empty() && c.bytes().all(|b| b == b'-')
+        })
+}
+
+fn fallback_table_header(col: usize, col_count: usize, body_rows: &[Vec<&str>]) -> String {
+    if col == 0 && col_count > 1 {
+        return tr("名称");
+    }
+    let mut non_empty = 0usize;
+    let mut currency = 0usize;
+    let mut numeric = 0usize;
+    for row in body_rows {
+        let Some(raw) = row.get(col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        non_empty += 1;
+        if raw.contains(['$', '¥', '€', '£', '₩', '元']) {
+            currency += 1;
+        } else if raw.chars().any(|c| c.is_ascii_digit())
+            && raw.chars().all(|c| {
+                c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | '+' | '-' | '−' | ' ' | '/')
+            })
+        {
+            numeric += 1;
+        }
+    }
+    if non_empty > 0 && currency == non_empty {
+        tr("金额")
+    } else if non_empty > 0 && numeric == non_empty {
+        tr("数值")
+    } else if col == 0 {
+        tr("内容")
+    } else {
+        tr("说明")
+    }
+}
+
+/// Fills blank table header cells with localized fallback names and pads empty/trailing body cells
+/// with U+200B so `rune_kit` draws unbroken vertical column rules across every row.
+fn normalize_markdown_tables(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains('|') {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    if lines.len() < 2 {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(source.len() + 32);
+    let mut idx = 0usize;
+    let mut fence: Option<(char, usize)> = None;
+    while idx < lines.len() {
+        let line = lines[idx];
+        if let Some(open) = fence {
+            if fence_closes(line, open) {
+                fence = None;
+            }
+            out.push_str(line);
+            idx += 1;
+            continue;
+        }
+        if let Some(open) = fence_opens(line) {
+            fence = Some(open);
+            out.push_str(line);
+            idx += 1;
+            continue;
+        }
+        if idx + 1 < lines.len()
+            && let (Some(head_cells), Some(delim_cells)) =
+                (split_pipe_cells(line), split_pipe_cells(lines[idx + 1]))
+            && is_delimiter_row(&delim_cells, lines[idx + 1])
+            && head_cells.len() == delim_cells.len()
+        {
+            let col_count = delim_cells.len();
+            let mut end = idx + 2;
+            let mut body_rows: Vec<(Vec<&str>, bool)> = Vec::new();
+            while end < lines.len() {
+                let row_line = lines[end];
+                if row_line.trim().is_empty() || fence_opens(row_line).is_some() {
+                    break;
+                }
+                let Some(cells) = split_pipe_cells(row_line) else {
+                    break;
+                };
+                if !row_line.contains('|') {
+                    break;
+                }
+                body_rows.push((cells, row_line.ends_with('\n')));
+                end += 1;
+            }
+            let raw_only: Vec<Vec<&str>> = body_rows.iter().map(|(r, _)| r.clone()).collect();
+            let needs_head_fix = head_cells.iter().any(|c| c.trim().is_empty());
+            let needs_body_fix = body_rows.iter().any(|(r, _)| {
+                r.len() < col_count || r.iter().take(col_count).any(|c| c.trim().is_empty())
+            });
+            if needs_head_fix || needs_body_fix {
+                changed = true;
+                let head_nl = if line.ends_with('\n') { "\n" } else { "" };
+                let lead = &line[..line.len() - line.trim_start().len()];
+                out.push_str(lead);
+                out.push('|');
+                for (c, raw_cell) in head_cells.iter().enumerate() {
+                    let trimmed = raw_cell.trim();
+                    let label = if trimmed.is_empty() {
+                        fallback_table_header(c, col_count, &raw_only)
+                    } else {
+                        trimmed.to_owned()
+                    };
+                    out.push(' ');
+                    out.push_str(&label);
+                    out.push_str(" |");
+                }
+                out.push_str(head_nl);
+                out.push_str(lines[idx + 1]);
+                for (row_cells, has_nl) in &body_rows {
+                    out.push_str(lead);
+                    out.push('|');
+                    for c in 0..col_count {
+                        let trimmed = row_cells.get(c).map(|s| s.trim()).unwrap_or("");
+                        out.push(' ');
+                        if trimmed.is_empty() {
+                            out.push('\u{200b}');
+                        } else {
+                            out.push_str(trimmed);
+                        }
+                        out.push_str(" |");
+                    }
+                    if *has_nl {
+                        out.push('\n');
+                    }
+                }
+                idx = end;
+                continue;
+            }
+        }
+        out.push_str(line);
+        idx += 1;
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
 }
 
 enum Prose<'a> {
@@ -1244,15 +2007,55 @@ enum Prose<'a> {
     },
 }
 
-/// Offsets for Rune block keys are local to each prose segment. Fenced code has its own segment.
-fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
+fn clean_heading_title(raw: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+    let raw = raw.trim().trim_end_matches('#').trim();
+    let unescaped = raw.replace('\u{200b}', "").replace(r"\$", "$");
+    let options = Options::ENABLE_STRIKETHROUGH;
+    let mut out = String::with_capacity(unescaped.len());
+    for event in Parser::new_ext(&unescaped, options) {
+        match event {
+            Event::Text(part) | Event::Code(part) => out.push_str(&part),
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        unescaped
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Offsets for Rune block keys are local to each non-quoted prose segment. Fenced code and
+/// blockquotes have their own segments.
+fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, String)> {
     let mut items = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let Segment::Markdown { text: source, .. } = segment else {
+        let Segment::Markdown {
+            text: source,
+            quote: false,
+            ..
+        } = segment
+        else {
             continue;
         };
         let mut offset = 0;
+        let mut fence = None;
         for line in source.split_inclusive('\n') {
+            if let Some(open) = fence {
+                if fence_closes(line, open) {
+                    fence = None;
+                }
+                offset += line.len();
+                continue;
+            }
+            if let Some(open) = fence_opens(line) {
+                fence = Some(open);
+                offset += line.len();
+                continue;
+            }
             let (start, indent) = spaced(line);
             if indent <= 3
                 && let Some(title) = start
@@ -1261,7 +2064,10 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
                     .or_else(|| start.strip_prefix("### "))
                 && !title.trim().is_empty()
             {
-                items.push((index, offset, title.trim()));
+                let cleaned = clean_heading_title(title);
+                if !cleaned.is_empty() {
+                    items.push((index, offset, cleaned));
+                }
             }
             offset += line.len();
         }
@@ -1269,12 +2075,16 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
     items
 }
 
-/// The width a table needs before it reads badly: every column its longest word, and its cells
-/// whole up to four characters, since a line may break inside any CJK word. A table that needs more
-/// than its bubble has is given this width and scrolls; any other takes the bubble's own.
+/// The width a table needs before it reads badly: every column keeps short cells up to four
+/// characters whole, while longer words and addresses wrap inside the bubble instead of forcing
+/// horizontal scroll on narrow screens.
 fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let wide = |words: &str| rune::text::measure(words, &[], face, None).0;
+    let floor = face.size * 4.0;
+    let is_break = |c: char| {
+        c.is_whitespace() || cjk(c) || matches!(c, '/' | '\\' | '-' | '_' | '.' | '?' | '&' | '=')
+    };
     let mut columns: Vec<f32> = Vec::new();
     let (mut column, mut words, mut code, mut needs) = (0, String::new(), 0.0, 0.0_f32);
     for event in Parser::new_ext(source, Options::ENABLE_TABLES) {
@@ -1283,18 +2093,35 @@ fn table_needs(source: &str, face: rune::TextStyle) -> f32 {
             Event::Start(Tag::TableHead | Tag::TableRow) => column = 0,
             Event::Start(Tag::TableCell) => (words, code) = (String::new(), 0.0),
             Event::Text(part) => words.push_str(&part),
+            Event::SoftBreak | Event::HardBreak | Event::Html(_) => words.push(' '),
             Event::Code(part) => {
                 words.push_str(&part);
-                code = 24.0;
+                code = 10.0;
             }
             Event::End(TagEnd::TableCell) => {
-                let widest = words
-                    .split(|c: char| c.is_whitespace() || cjk(c))
-                    .map(wide)
-                    .fold(wide(&words).min(face.size * 4.0), f32::max);
+                let clean_cell = words.trim().trim_matches('\u{200b}');
+                let base = if clean_cell.is_empty() {
+                    0.0
+                } else {
+                    (wide(clean_cell) + code).min(floor)
+                };
+                // Natural prose words (including long German/Russian compounds) and URLs/paths
+                // wrap inside the 4-character floor; truly unbreakable blobs (> 40 contiguous
+                // chars with no punctuation or spaces, such as hashes) scroll the table sideways.
+                let widest = clean_cell
+                    .split(is_break)
+                    .map(|tok| {
+                        let tok = tok.trim_matches('\u{200b}');
+                        if tok.chars().count() > 40 {
+                            wide(tok) + code
+                        } else {
+                            (wide(tok) + code).min(floor)
+                        }
+                    })
+                    .fold(base, f32::max);
                 if let Some(width) = columns.get_mut(column) {
                     // The padding, and the rule beside the column.
-                    *width = width.max(widest.ceil() + code + 25.0);
+                    *width = width.max(widest.ceil() + 25.0);
                 }
                 column += 1;
             }
@@ -1326,33 +2153,133 @@ fn diagram(
     room: f32,
 ) -> Option<El> {
     const PAD: f32 = 12.0;
+    const MAX_HEIGHT: f32 = 360.0;
+    let max_h = MAX_HEIGHT - 2.0 * PAD;
     let lines = match source.rfind('\n') {
         Some(end) if arriving => &source[..end],
         _ => source,
     };
-    let room = if room > 0.0 { room - 2.0 * PAD } else { 640.0 };
-    let Some(drawn) = rune_kit::mermaid::drawing(lines, style, room) else {
+    let room = if room > 0.0 {
+        (room - 2.0 * PAD).max(0.0)
+    } else {
+        640.0
+    };
+    let Some(mut drawn) = rune_kit::mermaid::drawing(lines, style, room) else {
         return (arriving && rune_kit::mermaid::may_draw(lines)).then(el);
     };
-    let wide = drawn.size[0] > room;
-    let picture = drawn.el.label(tr("图表"));
+    if drawn.size[1] > max_h && drawn.size[1] > 0.0 {
+        let cap_w = (drawn.size[0] * (max_h / drawn.size[1])).min(room);
+        let uncapped = style.clone().diagram_min_scale(0.0);
+        if let Some(shrunk) = rune_kit::mermaid::drawing(lines, &uncapped, cap_w) {
+            drawn = shrunk;
+        }
+    }
+    let (picture, drawn_w) = if drawn.size[1] > max_h && drawn.size[1] > 0.0 {
+        let fit = max_h / drawn.size[1];
+        let fit_w = drawn.size[0] * fit;
+        (
+            el().size(fit_w, max_h)
+                .child(drawn.el.origin(0.0, 0.0).scale(fit)),
+            fit_w,
+        )
+    } else {
+        (drawn.el, drawn.size[0])
+    };
+    let wide = drawn_w > room;
     let block = crate::theme::inset(k).padding(PAD);
     let block = if wide {
         block.child(row().min_w(0.0).scroll_x().child(picture))
     } else {
         block.items_center().child(picture)
     };
+    let menu_source = source.to_owned();
+    let block = block.on_secondary_press(move |s: &mut State, at, _| {
+        super::context_menu::open(
+            s,
+            super::context_menu::Target::Code(menu_source.clone()),
+            at,
+        )
+    });
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let block = {
         let source = source.to_owned();
-        block
+        super::icon_key::keeps_typing(block, super::quota::PHONE)
+            .role("button")
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::MD)
+            .hover(crate::theme::hover_fill(k))
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State| super::code_block::open_diagram(s, source.clone()))
     };
     Some(block)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_block_formula<F: Fn(El) -> El>(
+    s: &State,
+    k: &Kit,
+    style: &rune_kit::markdown::MarkdownStyle,
+    code: &CodeBlock,
+    message_key: Option<&str>,
+    streaming: bool,
+    room: f32,
+    whole_width: F,
+) -> El {
+    let raw = code.source().trim();
+    if raw.is_empty() || raw.len() > 16 * 1024 {
+        return code.markdown(s, k, message_key, streaming, room);
+    }
+    let id = (crate::fnv1a_64(raw.as_bytes()), raw.len());
+    if FAILED_FORMULAS
+        .lock()
+        .is_ok_and(|failed| failed.contains(&id))
+    {
+        return code.markdown(s, k, message_key, streaming, room);
+    }
+    let tex = format!("```latex\n{}\n```", code.source());
+    let formula_style = style
+        .clone()
+        .code_block(Color::TRANSPARENT, Color::TRANSPARENT);
+    let formula_style = if room > 0.0 {
+        formula_style.text_width((room - 24.0).max(0.0))
+    } else {
+        formula_style
+    };
+    let probe_key = format!("math-block:{:016x}:{}", id.0, id.1);
+    let ver_before = rune_kit::math::version(&probe_key);
+    let fell_through = std::rc::Rc::new(std::cell::Cell::new(false));
+    let fell_flag = std::rc::Rc::clone(&fell_through);
+    let set = rune_kit::math::collect(&probe_key, || {
+        // Attach a no-op `on_link` so `Markdown::render` evaluates synchronously inside `collect`
+        // instead of deferring `poll_or_enqueue` behind `rune::memo::cached`.
+        Markdown::new(&tex)
+            .scroll_wide(true)
+            .selectable(true)
+            .on_link(|_: &mut State, _: &str| {})
+            .fence_placeholder("latex", move |_src, _style| {
+                fell_flag.set(true);
+                Some(el())
+            })
+            .render(&formula_style)
+    });
+    if !fell_through.get() {
+        return whole_width(crate::theme::inset(k).px(12.0).py(4.0).child(set));
+    }
+    let ver_after = rune_kit::math::version(&probe_key);
+    if ver_before > 0 || ver_after > 0 {
+        if let Ok(mut set_failed) = FAILED_FORMULAS.lock() {
+            if set_failed.len() >= 256 {
+                set_failed.clear();
+            }
+            set_failed.insert(id);
+        }
+        return code.markdown(s, k, message_key, streaming, room);
+    }
+    whole_width(crate::theme::inset(k).min_h(36.0))
+}
+
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
+    let _ = poll_formulas();
     let (reply, from, cat_actions, message_key, highlighted_card) = match prose {
         Prose::Reply {
             from,
@@ -1394,13 +2321,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         if sections.len() >= 2 {
             let key = format!("outline-{}-{id}", s.draft_key());
             let open = s.edits.contains_key(&key);
-            let mut outline = col().w_full().child(
+            let mut outline = col().w_full().gap(4.0).child(
                 super::quiet_disclosure(k, key.clone(), tr("目录"), open)
                     .self_start()
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&key);
                     }),
             );
+            let mut toc_rows = crate::theme::inset(k).padding(4.0);
             for (i, (segment, offset, title)) in sections.into_iter().enumerate() {
                 let target = format!("section-{id}-{i}");
                 marks
@@ -1408,8 +2336,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     .or_default()
                     .push((offset, target.clone()));
                 if open {
-                    let title = title.replace(r"\$", "$");
-                    outline = outline.child(
+                    toc_rows = toc_rows.child(
                         super::list_row::pressable(k, false)
                             .key(format!("jump-{target}"))
                             .label(title.as_str())
@@ -1419,6 +2346,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                                     .font(font(k, 13.0, 500.0))
                                     .color(k.c.text_accent)
                                     .max_lines(1)
+                                    .truncate()
                                     .min_w(0.0),
                             )
                             .on_press(move |_: &mut State, tx: &mut rune::Tx| {
@@ -1426,6 +2354,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             }),
                     );
                 }
+            }
+            if open {
+                outline = outline.child(toc_rows);
             }
             body = body.child(outline);
         }
@@ -1462,9 +2393,10 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 has_table,
                 quote,
             } => {
-                let quote = *quote && (reply || typed);
-                let room = if quote && room > 0.0 {
-                    room - 24.0
+                let in_bubble = reply || typed;
+                let quote = *quote && in_bubble;
+                let segment_room = if quote && room > 0.0 {
+                    (room - 24.0).max(0.0)
                 } else {
                     room
                 };
@@ -1477,16 +2409,21 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     hasher.finish()
                 };
                 // Words without a table stay cached while a window or a pane is resized.
-                let room = if *has_table { room } else { 0.0 };
+                let table_room = if *has_table { segment_room } else { 0.0 };
+                let seg_style_hash = if *has_table {
+                    style_hash ^ hash_str(&tr("名称"))
+                } else {
+                    style_hash
+                };
                 let cache_key = RenderedCacheKey {
                     source_hash: *source_hash,
                     source_len: source.len(),
-                    style_hash,
+                    style_hash: seg_style_hash,
                     typed,
                     reveal,
                     from_hash,
                     block_keys_hash,
-                    room: room.to_bits(),
+                    room: table_room.to_bits(),
                     formulas: if rune_kit::math::may_have_math(source) {
                         FORMULAS_SET.load(Ordering::Relaxed)
                     } else {
@@ -1509,6 +2446,12 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     let written = source;
                     let unquoted = quote.then(|| without_quote_marks(source));
                     let source = unquoted.as_deref().unwrap_or(source);
+                    let normalized = if *has_table && !typed {
+                        normalize_markdown_tables(source)
+                    } else {
+                        std::borrow::Cow::Borrowed(source)
+                    };
+                    let source = normalized.as_ref();
                     let hard_breaks;
                     let md_src = if typed && source.contains('\n') {
                         // Two spaces before a line's end are Markdown's hard break.
@@ -1517,18 +2460,17 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     } else {
                         source
                     };
-                    let needs = if room > 0.0 {
+                    let needs = if table_room > 0.0 {
                         table_needs(source, crate::theme::tnum(font(k, TABLE_SIZE, 600.0)))
                     } else {
                         0.0
                     };
-                    let wide = needs > room;
+                    let wide = table_room > 0.0 && needs > table_room;
                     let mut style = style.clone();
                     if wide {
                         style = style.text_width(needs);
-                    } else if room > 0.0 {
-                        // A column stops shrinking at its longest word, however long.
-                        style = style.table_min_column(room);
+                    } else if table_room > 0.0 {
+                        style = style.table_min_column(TABLE_SIZE * 4.0);
                     }
                     // Paint the incoming suffix in graphemes, including unspaced CJK and
                     // joined emoji. Layout and selection always see the entire message.
@@ -1550,31 +2492,22 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         md.link_pill(move |url| {
                             link_marks.get(url).map(|&mark| (chip.icon(mark), None))
                         })
-                        .link_pill_key((style_hash, *source_hash))
+                        .link_pill_key((seg_style_hash, *source_hash))
                     } else {
                         md
                     };
-                    let built = md
-                        .link_targets(|url| !url.starts_with("tone:"))
-                        .highlights(
-                            // What the owner typed is shown as typed.
-                            (if typed {
-                                Vec::new()
-                            } else {
-                                genmubot_widget::reply::tones(md_src)
-                            })
-                            .into_iter()
-                            .filter_map(|tone| {
-                                let look =
-                                    rune_kit::markdown::Highlight::new().bg(Color::TRANSPARENT);
-                                Some((tone.words, look.fg(tone_ink(k, tone.name)?)))
-                            }),
-                        )
+                    let mut built = md
+                        .link_targets(|url| !is_tone_url(url))
+                        .highlights(if typed {
+                            Vec::new()
+                        } else {
+                            collect_tone_highlights(k, md_src)
+                        })
                         // Code in a list or a quote keeps wrapping.
                         .scroll_wide(wide)
-                        .wrap_code(room > 0.0)
+                        .wrap_code(in_bubble)
                         // An address longer than the bubble breaks inside itself.
-                        .wrap_anywhere(room == 0.0)
+                        .wrap_anywhere(!wide)
                         .block_keys(block_keys.clone())
                         .selectable(true)
                         .on_link({
@@ -1592,6 +2525,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             }
                         })
                         .render_str(&style, md_src);
+                    if !typed && md_src.contains("[~]") {
+                        patch_in_progress_task_marks(&mut built, k);
+                    }
                     render_cache.with(|cache| {
                         cache
                             .borrow_mut()
@@ -1600,7 +2536,12 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     built
                 };
                 if quote {
-                    crate::theme::inset(k).px(12.0).py(8.0).child(words)
+                    let quoted = crate::theme::inset(k).px(12.0).py(8.0).child(words);
+                    if *has_table {
+                        whole_width(quoted)
+                    } else {
+                        quoted
+                    }
                 } else if *has_table {
                     whole_width(words)
                 } else {
@@ -1641,7 +2582,9 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             .color(k.c.text_muted)
                             .wrap_anywhere()
                     };
-                    col()
+                    crate::theme::inset(k)
+                        .px(12.0)
+                        .py(8.0)
                         .gap(2.0)
                         .children(said.map(line))
                         .child(line(tr("卡片没能显示")))
@@ -1652,22 +2595,21 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             // Known limit: the typesetter's fonts have no CJK, so such a formula keeps its source
             // and the key that previews it.
             Segment::Code(code) if formula(&code.language) && !code.source().contains(cjk) => {
-                let tex = format!("```latex\n{}\n```", code.source());
-                let style = style
-                    .clone()
-                    .code_block(Color::TRANSPARENT, Color::TRANSPARENT);
-                let style = if room > 0.0 {
-                    style.text_width(room - 24.0)
-                } else {
-                    style
-                };
-                let set = Markdown::new(&tex)
-                    .scroll_wide(true)
-                    .selectable(true)
-                    .render(&style);
-                whole_width(crate::theme::inset(k).px(12.0).py(4.0).child(set))
+                render_block_formula(
+                    s,
+                    k,
+                    &style,
+                    code,
+                    message_key,
+                    streaming,
+                    room,
+                    whole_width,
+                )
             }
-            Segment::Code(code) if code.language.eq_ignore_ascii_case("mermaid") => {
+            Segment::Code(code)
+                if code.language.eq_ignore_ascii_case("mermaid")
+                    || code.language.eq_ignore_ascii_case("mmd") =>
+            {
                 let last = index + 1 == parsed.len();
                 let arriving = streaming && last && !source.trim_end().ends_with("```");
                 diagram(k, &style, code.source(), arriving, room)
@@ -2156,22 +3098,41 @@ mod tests {
         let whole = rune::text::measure("企业版", &[], face, None).0;
         assert!(needs("企业版") >= whole + 20.0);
         assert!(needs(&"很长的说明".repeat(20)) <= 15.0 * 4.0 + 28.0);
+        // Long German/Russian words and URLs cap at the 4-char floor so narrow bubbles wrap,
+        // while unbreakable >40-char blobs still trigger horizontal table scroll.
+        assert!(needs("Verantwortlichkeiten") <= 15.0 * 4.0 + 28.0);
+        assert!(needs("https://github.com/genmuon/genmubot/pull/266/files") <= 15.0 * 4.0 + 28.0);
         assert!(needs(&"x".repeat(80)) > 400.0);
     }
 
     #[test]
     fn every_cell_starts_at_the_left_whatever_the_source_asks_for() {
-        let shown = |table: &str| -> String {
-            parse_prose_parts(table.to_owned())
-                .iter()
-                .map(|part| part.text.to_string())
+        let x_positions = |rule: &str| -> Vec<f32> {
+            let mut st = State::default();
+            st.composer.text = format!("| At | Spend |\n{rule}\n| 9:30 | 80 |");
+            let mut rt = rune::Runtime::new(
+                st,
+                |st, _| {
+                    let k = crate::theme::kit(false);
+                    let s = style(15.0, &k, true);
+                    col()
+                        .w(360.0)
+                        .child(Markdown::new(&st.composer.text).render(&s))
+                },
+                (400.0, 200.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.text.is_some())
+                .map(|e| e.rect[0])
                 .collect()
         };
-        let table = |rule: &str| format!("| At | Spend |\n{rule}\n| 9:30 | 80 |");
+        let baseline = x_positions("|---|---|");
         for rule in ["|---:|:---:|", "|:---|---|"] {
-            assert_eq!(shown(&table(rule)), table("|---|---|"));
+            assert_eq!(x_positions(rule), baseline);
         }
-        assert_eq!(shown("At | n\n--- | --:\na | 1"), "At | n\n--- | --\na | 1");
     }
 
     #[test]
@@ -2461,6 +3422,179 @@ mod tests {
             bot_rt.find("code-wrap-0").is_none(),
             "same line fitting inside reply_room should not offer wrap in bot reply"
         );
+    }
+
+    #[test]
+    fn richtext_audit_regressions_images_formulas_mermaid_tables_and_inline_code_pad() {
+        use rune::{Env, Runtime};
+
+        // 1. Markdown images rewrite to clickable links and file/app chips without dead boxes.
+        let rewritten = with_images_as_links(
+            "See ![Architecture](docs/arch.png), ![](https://github.com/org/repo/assets/1.png) and [![CI](https://img.shields.io/ci.svg)](https://github.com/org/repo/actions)".into(),
+        );
+        assert_eq!(
+            rewritten,
+            "See [Architecture](docs/arch.png), [1.png](https://github.com/org/repo/assets/1.png) and [CI](https://github.com/org/repo/actions)"
+        );
+        assert!(link_mark("docs/arch.png", &rewritten).is_some());
+
+        // 2. Inline CJK math stays readable inline text, while ASCII math expressions are accepted
+        // and price ranges stay escaped.
+        assert_eq!(
+            with_plain_dollars("所以 $总成本 = 单价 \\times 数量$.".into()),
+            "所以 总成本 = 单价 × 数量."
+        );
+        let math = "check $2x + 1$, $1/2$, $dx/dt$, $sin(x)$ and $max(a, b)$";
+        assert_eq!(with_plain_dollars(math.into()), math);
+        for prices in [
+            (
+                "between $5 or 10$ per seat",
+                r"between \$5 or 10\$ per seat",
+            ),
+            ("from $100 to 200$ monthly", r"from \$100 to 200\$ monthly"),
+        ] {
+            assert_eq!(with_plain_dollars(prices.0.into()), prices.1);
+        }
+
+        // 3. Streaming unclosed inline `\$` and `\(` hold back on the final incomplete line.
+        assert_eq!(before_open_formula("Result: $E = mc"), "Result: ");
+        assert_eq!(before_open_formula("Result: \\(a + b"), "Result: ");
+        assert_eq!(before_open_formula("Result: $2x + "), "Result: ");
+        assert_eq!(
+            before_open_formula("Result: \\(a + b\\) done"),
+            "Result: \\(a + b\\) done"
+        );
+
+        // 4. Mermaid height cap (`<= 360pt`), `mmd` fence support, diagram-kind a11y label,
+        // and Pending/Failed block formulas (no 375pt overflow, fallback to CodeBlock on error).
+        let tall_mmd = format!(
+            "```mmd\nflowchart TD\n{}\n```",
+            (0..22)
+                .map(|i| format!("  N{i}[Step {i}] --> N{}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut s = State::default();
+        s.widgets.reply_room.set(320.0);
+        s.composer.text = format!("{tall_mmd}\n\n```latex\n\\invalidUnknownCommand{{\n```");
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                col().w(320.0).child(reply(
+                    s,
+                    &s.composer.text,
+                    false,
+                    &k,
+                    None,
+                    false,
+                    Some("m1"),
+                ))
+            },
+            (375.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let diag = rt.presented("diagram-0").expect("mmd diagram rendered").0;
+        assert!(
+            diag[3] <= 360.5,
+            "inline Mermaid diagram must cap height at 360pt: {diag:?}"
+        );
+        let els = rt.elements();
+        assert!(
+            els.iter()
+                .any(|e| e.role == "figure" && e.label.as_deref() == Some("Flowchart")),
+            "diagram must preserve rune_kit::mermaid diagram-kind label instead of generic overwrite"
+        );
+        for e in &els {
+            assert!(
+                e.rect[0] + e.rect[2] <= 375.5,
+                "375pt viewport overflow while formula pending/failed: {:?} {:?}",
+                e.key,
+                e.rect
+            );
+        }
+        // Wait briefly for the background RaTeX worker to mark the invalid block formula Failed,
+        // then verify it falls back to CodeBlock with Copy & Preview controls.
+        for _ in 0..80 {
+            if poll_formulas() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        rt.update(|_, _| {});
+        rt.frame(0.0);
+        assert!(
+            rt.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("code-copy-"))),
+            "failed LaTeX block must fall back to CodeBlock with Copy action"
+        );
+
+        // 5. Footnote `[^1]:First` space + blockquote safety, TOC quote skipping + Markdown
+        // stripping, blank table header localization + trailing empty cell padding, and case-
+        // insensitive `tone:`.
+        assert_eq!(
+            with_plain_notes("Ref[^1].\n\n[^1]:First."),
+            "Ref¹.\n\n\n¹ First."
+        );
+        assert_eq!(
+            with_plain_notes("> Quote[^1]\n>\n> [^1]:Note"),
+            "> Quote¹\n>\n> \n> ¹ Note"
+        );
+        let norm_table = normalize_markdown_tables("| | 金额 |\n|---|---|\n| 订阅 | |\n");
+        assert!(norm_table.contains(&tr("名称")), "{norm_table}");
+        assert!(norm_table.contains('\u{200b}'), "{norm_table}");
+        assert!(
+            is_tone_url("TONE:danger") && tone_ink(&crate::theme::kit(false), "DANGER").is_some()
+        );
+        let toc_segs = segments(
+            "> # Quoted heading\n\n# **Real** `Code` [Title](https://a.example)\n\n## Second \\$100",
+        );
+        let heads = reply_headings(&toc_segs);
+        assert_eq!(heads.len(), 2);
+        assert_eq!(heads[0].2, "Real Code Title");
+        assert_eq!(heads[1].2, "Second $100");
+
+        // 6. LOW-13: 375x800 CJK inline code (`pomo start 25`) must not overflow the 263pt bubble
+        // text column.
+        for lang in ["zh", "ja"] {
+            let mut gallery = State {
+                fixture: true,
+                ready: true,
+                language: lang.into(),
+                ..State::default()
+            };
+            crate::fixtures::chat_gallery_page(&mut gallery, Some("0"));
+            let mut grt = Runtime::new(
+                gallery,
+                crate::view::view,
+                (375.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            for _ in 0..4 {
+                grt.frame(0.0);
+            }
+            grt.settle_all();
+            grt.frame(0.0);
+            let mut found_b0 = false;
+            for e in grt.elements() {
+                if e.key.as_deref() == Some("b0")
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains("pomo start 25"))
+                {
+                    found_b0 = true;
+                    assert!(
+                        e.rect[2] <= 263.1,
+                        "{lang}: inline code paragraph overflowed 263pt bubble text width: {:?}",
+                        e.rect
+                    );
+                }
+            }
+            assert!(found_b0, "{lang}: expected b0 paragraph with inline code");
+        }
     }
 
     proptest::proptest! {

@@ -1228,9 +1228,14 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
             ]
         }
         Some("8") => {
-            // A run's changes and results open under its reply, one file's diff open.
+            // A run's changes and results open in the docked Changes tab, one file's diff open.
             s.developer = true;
-            s.ed_map(json!({"changes-t2": "", "changes-t2-src/money.rs": ""}));
+            s.chat_side = true;
+            s.chat_side_tab = crate::model::ChatSideTab::Changes;
+            s.ed_map(json!({
+                "side-changes-t2-src/money.rs": "",
+                "plan-done-t2": ""
+            }));
             let mut changes = said(3, "changes", "", 19, 2);
             changes["task_id"] = json!("t2");
             changes["files"] = json!([
@@ -1256,29 +1261,26 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 2,
             );
             reply["task_id"] = json!("t2");
-            reply["steps"] = json!([
-                [
-                    t(
+            reply["run_steps"] = json!([
+                {
+                    "kind": "edit",
+                    "text": t(
                         "更新金额格式",
                         "Update currency formatting",
                         "金額フォーマットを更新"
                     ),
-                    "completed",
-                    18,
-                    ["edit"]
-                ],
-                [
-                    t("导出示例账目", "Export sample ledger", "サンプル帳簿を出力"),
-                    "completed",
-                    24,
-                    ["command"]
-                ],
-                [
-                    t("核对舍入测试", "Verify rounding tests", "丸めテストを確認"),
-                    "completed",
-                    30,
-                    ["command"]
-                ]
+                    "status": "done"
+                },
+                {
+                    "kind": "command",
+                    "text": t("导出示例账目", "Export sample ledger", "サンプル帳簿を出力"),
+                    "status": "done"
+                },
+                {
+                    "kind": "command",
+                    "text": t("核对舍入测试", "Verify rounding tests", "丸めテストを確認"),
+                    "status": "done"
+                }
             ]);
             reply["activity"] = json!({"elapsed_secs":72,"bots":[{"name":t("检查 Bot", "Check Bot", "チェック Bot"),"status":"completed"}]});
             vec![

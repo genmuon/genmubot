@@ -226,7 +226,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
             .radius(crate::theme::radius::PILL)
             .fill(crate::theme::well_fill(k))
             .child(
-                rune::icon(&super::icons::ARCHIVE, 13.0)
+                rune::icon(&super::icons::ARCHIVE, 14.0)
                     .color(k.c.icon_base)
                     .a11y_hidden(),
             )
@@ -1248,11 +1248,8 @@ pub(super) fn message_row_indexed(
     if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_none()) {
         content = content.child(message_quote(s, quote, bot_name, false, k));
     }
-    let cat_actions = !user
-        && role == "assistant"
-        && speaker.is_none()
-        && m["speaker"].is_null()
-        && bot.is_some_and(|b| b["special"] == "cat");
+    let cat_actions =
+        !user && role == "assistant" && speaker.or(bot).is_some_and(|b| b["special"] == "cat");
     if user {
         if m["mode"] == "plan" {
             content = content.child(
@@ -1581,7 +1578,7 @@ pub(super) fn message_row_indexed(
         let (key_box, key_glyph) = if prose && super::island_dock::narrow(s) {
             (super::panels::KEY, 16.0)
         } else {
-            (24.0, 14.0)
+            (24.0, 13.0)
         };
         let tool_key = |key: String, label: &str, glyph: &'static rune::Icon, k: &Kit| {
             tool_key(key, label, glyph, key_glyph, k).size(key_box, key_box)
@@ -2046,6 +2043,7 @@ fn reply_warning(k: &Kit, words: El, failed: bool) -> El {
     row()
         .gap(6.0)
         .min_w(0.0)
+        .center_y()
         .child(
             el().h(line(k, 14.0 * 1.6)).center().child(
                 rune::icon(&icons::TRIANGLE_ALERT, 16.0)
@@ -2418,7 +2416,7 @@ fn answer_keys(s: &State, task: &str, k: &Kit) -> Option<El> {
     let (key_box, key_glyph) = if super::island_dock::narrow(s) {
         (super::panels::KEY, 16.0)
     } else {
-        (24.0, 14.0)
+        (24.0, 13.0)
     };
     let key = |name: &str, label: &str, glyph: &'static rune::Icon, to: Option<&Value>| {
         let show = to
@@ -2703,8 +2701,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     }
     list = list
         .item("message-save", tr("存到资料空间"), |s| {
-            let text = tools_target(s)
-                .and_then(|(_, message)| message["text"].as_str().map(str::to_owned));
+            let text = tools_target(s).map(|(_, message)| message_text(message));
             super::panels::close(s);
             if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
                 super::space::save(s, &genmubot_widget::reply::toneless(text.into()));
@@ -2768,8 +2765,10 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .message_menu
                     .as_ref()
                     .and_then(|menu| menu.selected.clone());
-                let body = tools_target(s).and_then(|(_, message)| message["text"].as_str());
-                if let Some(words) = picked.or_else(|| body.map(speech::words)) {
+                let body = tools_target(s)
+                    .map(|(_, message)| message_text(message))
+                    .filter(|text| !text.trim().is_empty());
+                if let Some(words) = picked.or_else(|| body.as_deref().map(speech::words)) {
                     speech::read(&words);
                     super::panels::close(s);
                 }
@@ -2779,12 +2778,14 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     }
     if deletable(message).is_some() {
         list = list
+            .sep()
             .item("message-delete-open", tr("删除"), |s| {
                 if let Some(menu) = &mut s.message_menu {
                     menu.confirm_delete = true;
                 }
             })
             .icon(&icons::TRASH_2)
+            .danger()
             .disabled(off);
     }
     Some(list)
@@ -3278,35 +3279,38 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     let hash = payload_hash.clone();
                     let submit_questions = questions.clone();
                     let next = step_key.clone();
-                    field = field.child(
-                        crate::theme::well(
-                            k,
-                            TextInput::new(&s.edit(&text_key))
-                                .width(None)
-                                .label(format!("{prompt}：{}", tr("直接回答")))
-                                .placeholder(tr("直接回答"))
-                                .disabled(!s.ready || s.busy)
-                                .on_edit(move |s: &mut State| s.edit_mut(&bind))
-                                .on_change(move |s: &mut State, _| {
-                                    if !multiple {
-                                        s.edits.remove(&clear_choices);
-                                    }
-                                })
-                                .on_submit(move |s: &mut State, _| {
-                                    // Enter on an earlier question moves on; only the last sends.
-                                    if index + 1 < count {
-                                        *s.edit_mut(&next) =
-                                            rune::TextEdit::new((index + 1).to_string());
-                                    } else {
-                                        submit_answers(s, &submit_id, &hash, &submit_questions)
-                                    }
-                                })
-                                .plain()
-                                .build(k),
-                            s.edit(&text_key).focused,
-                        )
-                        .key(format!("question-answer-{id}-{index}")),
-                    );
+                    let answer_focused = s.edit(&text_key).focused;
+                    let mut answer_well = crate::theme::well(
+                        k,
+                        TextInput::new(&s.edit(&text_key))
+                            .width(None)
+                            .label(format!("{prompt}：{}", tr("直接回答")))
+                            .placeholder(tr("直接回答"))
+                            .disabled(!s.ready || s.busy)
+                            .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                            .on_change(move |s: &mut State, _| {
+                                if !multiple {
+                                    s.edits.remove(&clear_choices);
+                                }
+                            })
+                            .on_submit(move |s: &mut State, _| {
+                                // Enter on an earlier question moves on; only the last sends.
+                                if index + 1 < count {
+                                    *s.edit_mut(&next) =
+                                        rune::TextEdit::new((index + 1).to_string());
+                                } else {
+                                    submit_answers(s, &submit_id, &hash, &submit_questions)
+                                }
+                            })
+                            .plain()
+                            .build(k),
+                        answer_focused,
+                    )
+                    .key(format!("question-answer-{id}-{index}"));
+                    if !answer_focused && s.ready && !s.busy {
+                        answer_well = answer_well.fill(crate::theme::inset_paper(k));
+                    }
+                    field = field.child(answer_well);
                 }
                 body.push(
                     col()
@@ -3644,16 +3648,18 @@ fn terminal_card(
         let area = rune_kit::TextArea::new(&edit_state)
             .width(None)
             .auto_grow(3, 6)
-            .label(tr("终端输出或备注（可选）"))
-            .placeholder(tr("粘贴终端输出或备注（可选）"))
+            .label(tr("终端输出"))
+            .placeholder(tr("终端输出"))
             .disabled(!s.ready || s.busy)
             .on_edit(move |s: &mut State| s.edit_mut(&bind))
             .build(k);
-        body.push(
-            crate::theme::well(k, area.w_full(), focused)
-                .pl(8.0)
-                .key(format!("terminal-output-{id}")),
-        );
+        let mut output_well = crate::theme::well(k, area.w_full(), focused)
+            .pl(8.0)
+            .key(format!("terminal-output-{id}"));
+        if !focused && s.ready && !s.busy {
+            output_well = output_well.fill(crate::theme::inset_paper(k));
+        }
+        body.push(output_well);
     }
 
     let toggle = out_toggle_key.clone();

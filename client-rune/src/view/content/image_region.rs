@@ -494,26 +494,14 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
             row()
                 .w_full()
                 .center_y()
+                .justify_end()
                 .gap(8.0)
                 .px(12.0)
                 .pt(8.0)
-                .children((p.preparing.is_some() || p.selection.is_none()).then(|| {
-                    let caption = if p.preparing.is_some() {
-                        "正在准备选区…"
-                    } else {
-                        "拖动圈出要问的区域。"
-                    };
-                    text(tr(caption))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere()
-                        .min_w(0.0)
-                        .grow(1.0)
-                }))
-                .children((p.selection.is_some() && p.preparing.is_none()).then(|| el().grow(1.0)))
                 .child(
                     crate::theme::Button::new(tr("问 Bot"))
                         .control_size(rune_kit::ControlSize::Small)
+                        .loading(p.preparing.is_some())
                         .disabled(p.selection.is_none() || !can_select(s, p))
                         .on_press(ask)
                         .build(k)

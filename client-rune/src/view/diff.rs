@@ -139,7 +139,7 @@ pub(super) fn parse(patch: &str) -> (Vec<DiffLine<&str>>, bool) {
     let unified = patch
         .lines()
         .take(MAX_LINES)
-        .any(|s| s.starts_with("@@ -") || s.starts_with("diff --git ") || s.starts_with("--- "));
+        .any(|s| s.starts_with("@@ -") || s.starts_with("diff --git "));
     let mut old = if unified { 0..0 } else { 1..u32::MAX };
     let mut new = old.clone();
     let mut out = Vec::new();
@@ -294,6 +294,86 @@ pub(super) fn wrap_card(k: &Kit, rows: El, wrap: bool) -> El {
     block.clip_rounded(crate::theme::radius::SM).min_w(0.0)
 }
 
+/// Renders an interactive diff card where inline `after` blocks (such as open annotation editors)
+/// sit outside `scroll_x()` so they remain bounded to the visible card width instead of stretching
+/// to the widest unwrapped code line.
+pub(super) fn render_card(
+    k: &Kit,
+    patch: &str,
+    mut decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>),
+) -> El {
+    let mono = super::code_block::mono(k);
+    let parsed = parse_cached(patch);
+    let digits = (parsed.max_num.ilog10() + 1) as f32;
+    let gutter_w = digits * 7.5 + 12.0;
+    let gutter = |n: Option<u32>| {
+        row().w(gutter_w).pr(6.0).justify_end().child(
+            text(n.map(|n| n.to_string()).unwrap_or_default())
+                .font(mono)
+                .color(k.c.text_muted),
+        )
+    };
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .fill(crate::theme::well_fill(k))
+        .clip_rounded(crate::theme::radius::SM);
+    let mut chunk: Vec<El> = Vec::new();
+    let mut first_chunk = true;
+    let flush_chunk = |card: El, chunk: &mut Vec<El>, first: &mut bool, last: bool| {
+        if chunk.is_empty() {
+            return card;
+        }
+        let mut rows = col().grow(1.0);
+        if *first {
+            rows = rows.pt(4.0);
+            *first = false;
+        }
+        if last {
+            rows = rows.pb(4.0);
+        }
+        rows = rows.children(std::mem::take(chunk));
+        card.child(row().w_full().min_w(0.0).scroll_x().child(rows))
+    };
+    for (idx, line) in parsed.lines.iter().enumerate() {
+        let (fill, ink) = match line.raw.as_bytes().first() {
+            Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
+            _ if line.old_num.is_none() && line.new_num.is_none() => (None, k.c.text_muted),
+            Some(b'+') => (Some(k.c.success.fg.alpha(0.12)), k.c.text_base),
+            Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
+            _ => (None, k.c.text_base),
+        };
+        let code = text(line.raw.as_str())
+            .font(mono)
+            .color(ink)
+            .selectable(true)
+            .pr(12.0);
+        let mut shown = row()
+            .child(gutter(line.old_num))
+            .child(gutter(line.new_num))
+            .child(code);
+        if let Some(fill) = fill {
+            shown = shown.fill(fill);
+        }
+        let (shown, after) = decorate(&parsed, idx, line, shown);
+        chunk.push(shown);
+        if !after.is_empty() {
+            card = flush_chunk(card, &mut chunk, &mut first_chunk, false);
+            for extra in after {
+                card = card.child(extra);
+            }
+        }
+    }
+    if parsed.clipped {
+        let banner = text(tr("只显示前 400 行"))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .px(8.0);
+        chunk.push(banner);
+    }
+    flush_chunk(card, &mut chunk, &mut first_chunk, true)
+}
+
 /// A read-only unified diff with dual-gutter line numbers and horizontal scrolling.
 pub(super) fn plain(k: &Kit, patch: &str) -> El {
     let rows = render_body(k, patch, false, |_, _, _, shown| (shown, Vec::new()));
@@ -329,6 +409,15 @@ mod tests {
         let snippet = parse_cached("-before\n+after");
         assert_eq!(snippet.lines[0].old_num, Some(1));
         assert_eq!(snippet.lines[1].new_num, Some(1));
+
+        // Headerless snippets with `--- ` lines still number lines instead of suppressing gutters.
+        let yaml_or_rule = parse_cached("--- removed frontmatter\n+title: Notes\n context");
+        assert_eq!(yaml_or_rule.lines[0].old_num, Some(1));
+        assert_eq!(yaml_or_rule.lines[0].new_num, None);
+        assert_eq!(yaml_or_rule.lines[1].old_num, None);
+        assert_eq!(yaml_or_rule.lines[1].new_num, Some(1));
+        assert_eq!(yaml_or_rule.lines[2].old_num, Some(2));
+        assert_eq!(yaml_or_rule.lines[2].new_num, Some(2));
     }
 
     #[test]

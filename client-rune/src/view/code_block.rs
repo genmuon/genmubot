@@ -169,6 +169,7 @@ fn preview_title(kind: CodePreviewKind) -> String {
 /// The larger view of a diagram a reply draws.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn open_diagram(s: &mut State, source: String) {
+    crate::documents::set_active_theme(s);
     let kind = CodePreviewKind::Mermaid;
     let title = preview_title(kind);
     let request = crate::content_host::Request::CodePreview {
@@ -321,20 +322,34 @@ impl CodeBlock {
                 s.set_collapsed_code_override(&fold_id, next_collapsed);
             }
         });
-        block
+        let code_key = format!("code-{}", self.id);
+        let built = block
             .copied(copied)
             .wrap(s.code_wrap)
             .collapsible(collapsible, collapsed)
             .sunken()
             .build_with_fold(k, on_fold)
-            .ml(step)
             .on_secondary_press(move |s: &mut State, at, tx| {
-                let target = match super::context_menu::selection(tx) {
+                let scoped_selection = tx
+                    .text_selection()
+                    .filter(|sel| {
+                        sel.texts()
+                            .iter()
+                            .any(|t| t.path().split('/').any(|seg| seg == code_key))
+                    })
+                    .map(|sel| sel.text().to_owned())
+                    .filter(|text| !text.is_empty());
+                let target = match scoped_selection {
                     Some(text) => super::context_menu::Target::Text(text),
                     None => super::context_menu::Target::Code(held.to_string()),
                 };
                 super::context_menu::open(s, target, at)
-            })
+            });
+        if step > 0.0 {
+            col().w_full().min_w(0.0).pl(step).child(built)
+        } else {
+            built
+        }
     }
 
     pub(crate) fn language(mut self, language: impl Into<String>) -> Self {
@@ -383,20 +398,25 @@ impl CodeBlock {
     fn build_with_fold(self, k: &Kit, on_fold: StateAction<State>) -> El {
         let copy_id = self.copy_key();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let preview_action = preview_kind(&self.language).map(|kind| {
-            let source = self.source.clone();
-            let action: StateAction<State> = Rc::new(move |s: &mut State| {
-                super::content::open(
-                    s,
-                    crate::content_host::Request::CodePreview {
-                        kind,
-                        source: source.to_string(),
-                        title: preview_title(kind),
-                    },
-                );
+        let preview_action = preview_kind(&self.language)
+            .filter(|&kind| {
+                kind != CodePreviewKind::Mermaid || rune_kit::mermaid::supported(&self.source)
+            })
+            .map(|kind| {
+                let source = self.source.clone();
+                let action: StateAction<State> = Rc::new(move |s: &mut State| {
+                    crate::documents::set_active_theme(s);
+                    super::content::open(
+                        s,
+                        crate::content_host::Request::CodePreview {
+                            kind,
+                            source: source.to_string(),
+                            title: preview_title(kind),
+                        },
+                    );
+                });
+                action
             });
-            action
-        });
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let preview_action: Option<StateAction<State>> = None;
         self.build_impl(
@@ -429,12 +449,10 @@ impl CodeBlock {
         on_preview: Option<StateAction<S>>,
     ) -> El {
         let clay = crate::theme::is_clay(k);
-        let well = if clay {
-            crate::theme::well_fill(k)
-        } else if self.sunken {
+        let bar_coat = if self.sunken {
             crate::theme::inset_fill(k)
         } else {
-            k.c.text_base.alpha(0.05)
+            crate::theme::well_fill(k)
         };
         let mono = mono(k);
         let ink = k.c.text_weak;
@@ -504,68 +522,88 @@ impl CodeBlock {
             super::diff::render_body(k, &displayed, true, |_, _, _, line| (line, Vec::new()))
         });
 
-        let bar = row()
+        let lang_style = font(k, 12.0, 400.0);
+        let lang_trimmed = self.language.trim();
+        let language_head = if lang_trimmed.is_empty() {
+            el().grow(1.0)
+        } else {
+            let lang_min = rune::text::measure(lang_trimmed, &[], lang_style, None)
+                .0
+                .ceil()
+                .min(96.0);
+            text(self.language)
+                .font(lang_style)
+                .color(k.c.text_weak)
+                .pl(4.0)
+                .min_w(lang_min)
+                .shrink()
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+        };
+        let copy_button = super::icon_key::keeps_typing(row(), super::quota::PHONE)
+            .key(format!("code-copy-{}", self.id))
+            .role("button")
+            .label(tr(if done { "已复制" } else { "复制代码" }))
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::PILL)
             .min_h(24.0)
-            .py(2.0)
-            .pl(10.0)
-            .pr(2.0)
-            .gap(8.0)
+            .min_w(0.0)
+            .shrink()
+            .px(6.0)
+            .py(1.0)
+            .gap(4.0)
             .center_y()
-            .flex_wrap()
-            .fill(well)
+            .radius(crate::theme::radius::PILL)
+            .fill(if clay {
+                Color::TRANSPARENT
+            } else {
+                k.c.text_base.alpha(0.07)
+            })
+            .hover(crate::theme::ghost_hover(k))
+            .press(k.c.pressed)
             .child(
-                text(self.language)
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_weak)
-                    .min_w(0.0)
+                rune::icon(
+                    if done {
+                        &super::icons::CHECK
+                    } else {
+                        &super::icons::COPY
+                    },
+                    16.0,
+                )
+                .color(k.c.icon_base),
+            )
+            .child(
+                text(tr(if done { "已复制" } else { "复制" }))
+                    .font(font(k, 12.0, 600.0))
+                    .color(ink)
                     .max_lines(1)
                     .truncate()
-                    .grow(1.0),
+                    .shrink(),
             )
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx));
+        let controls = row()
+            .min_w(0.0)
+            .shrink()
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
             .children(preview_button)
             .children(fold_button)
             .children(wrap_button)
-            .child(
-                super::icon_key::keeps_typing(row(), super::quota::PHONE)
-                    .key(format!("code-copy-{}", self.id))
-                    .role("button")
-                    .label(tr(if done { "已复制" } else { "复制代码" }))
-                    .focusable(true)
-                    .focus_halo(k, crate::theme::radius::PILL)
-                    .min_h(24.0)
-                    .px(6.0)
-                    .py(1.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(crate::theme::radius::PILL)
-                    // Clay: a ghost key in the clay ink, 700.
-                    .fill(if clay {
-                        Color::TRANSPARENT
-                    } else {
-                        k.c.text_base.alpha(0.07)
-                    })
-                    .hover(crate::theme::ghost_hover(k))
-                    .press(k.c.pressed)
-                    .child(
-                        rune::icon(
-                            if done {
-                                &super::icons::CHECK
-                            } else {
-                                &super::icons::COPY
-                            },
-                            16.0,
-                        )
-                        .color(k.c.icon_base),
-                    )
-                    .child(
-                        text(tr(if done { "已复制" } else { "复制" }))
-                            .font(font(k, 12.0, if clay { 700.0 } else { 600.0 }))
-                            .color(ink)
-                            .wrap_anywhere()
-                            .shrink(),
-                    )
-                    .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx)),
-            );
+            .child(copy_button);
+        let bar = row()
+            .w_full()
+            .min_w(0.0)
+            .min_h(24.0)
+            .py(2.0)
+            .px(6.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .fill(bar_coat)
+            .child(language_head)
+            .child(controls);
 
         let mut code = text(displayed)
             .font(mono)
@@ -604,7 +642,7 @@ impl CodeBlock {
                         .px(10.0)
                         .py(3.0)
                         .center()
-                        .fill(well)
+                        .fill(bar_coat)
                         .hover(crate::theme::ghost_hover(k))
                         .press(k.c.pressed)
                         .child(text(label).font(font(k, 12.0, 500.0)).color(ink))
@@ -613,10 +651,7 @@ impl CodeBlock {
         });
 
         let shell = if self.sunken {
-            col()
-                .fill(well)
-                // CodeBlock.css: no stroke, a faint inset lip, and the bar a shade deeper.
-                .box_shadow(crate::theme::well_shade(k))
+            crate::theme::inset(k)
         } else {
             crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
         };
@@ -625,11 +660,7 @@ impl CodeBlock {
             .min_w(0.0)
             .radius(crate::theme::radius::MD)
             .clip_rounded(crate::theme::radius::MD)
-            .child(if self.sunken {
-                bar
-            } else {
-                bar.fill(crate::theme::well_fill(k))
-            })
+            .child(bar)
             // CodeBlock.css: the bar's 1px separator underneath (24pt in all).
             .child(el().h(1.0).w_full().fill(crate::theme::separator(k)))
             .child(body)
@@ -657,6 +688,8 @@ fn bar_pill(key: String, label: String, active: bool, clay: bool, ink: Color, k:
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
         .min_h(24.0)
+        .min_w(0.0)
+        .shrink()
         .px(6.0)
         .py(1.0)
         .center_y()
@@ -666,9 +699,10 @@ fn bar_pill(key: String, label: String, active: bool, clay: bool, ink: Color, k:
         .press(k.c.pressed)
         .child(
             text(label)
-                .font(font(k, 12.0, if clay { 700.0 } else { 600.0 }))
+                .font(font(k, 12.0, 600.0))
                 .color(text_color)
-                .wrap_anywhere()
+                .max_lines(1)
+                .truncate()
                 .shrink(),
         )
 }
@@ -1207,5 +1241,86 @@ mod tests {
         click(&mut rt, "code-wrap-0");
         assert!(!rt.state.code_wrap);
         assert!(rt.find("code-wrap-0").is_none());
+    }
+
+    #[test]
+    fn narrow_header_keeps_language_visible_and_unsupported_mermaid_hides_preview() {
+        let mut s = State {
+            developer: true,
+            code_wrap: true,
+            ..State::default()
+        };
+        s.composer.text = sample_lines(25);
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                // 165pt forces the action pills to wrap beneath the language label just like long
+                // German/Russian labels on a 375pt phone screen.
+                col()
+                    .w(165.0)
+                    .gap(8.0)
+                    .child(
+                        CodeBlock::new("0", s.composer.text.clone())
+                            .language("typescript")
+                            .markdown(s, &k, Some("m1"), false, 165.0),
+                    )
+                    .child(bar_pill(
+                        "de-pill".into(),
+                        "Zeilenumbruch aufheben".into(),
+                        true,
+                        false,
+                        k.c.text_weak,
+                        &k,
+                    ))
+            },
+            (375.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        let lang_el = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("typescript"))
+            .expect("language label rendered");
+        assert!(
+            lang_el.rect[2] >= 40.0,
+            "language label collapsed on narrow wrapped header: {:?}",
+            lang_el.rect
+        );
+        for key in ["code-fold-0", "code-wrap-0", "code-copy-0", "de-pill"] {
+            let rect = rt.presented(key).unwrap().0;
+            assert!(
+                rect[3] <= 30.0,
+                "pill {key} broke vertically across multiple lines: {rect:?}"
+            );
+        }
+
+        // Unsupported Mermaid syntax hides the Preview pill; supported Mermaid keeps it.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let mut mmd_rt = Runtime::new(
+                State::default(),
+                |s, _| {
+                    let k = crate::theme::kit(false);
+                    col()
+                        .child(
+                            CodeBlock::new("bad", "not a mermaid diagram")
+                                .language("mermaid")
+                                .markdown(s, &k, None, false, 300.0),
+                        )
+                        .child(
+                            CodeBlock::new("ok", "flowchart TD\nA-->B")
+                                .language("mmd")
+                                .markdown(s, &k, None, false, 300.0),
+                        )
+                },
+                (375.0, 300.0),
+                Env::new(false, 1.0),
+            );
+            mmd_rt.frame(0.0);
+            assert!(mmd_rt.find("code-preview-bad").is_none());
+            assert!(mmd_rt.find("code-preview-ok").is_some());
+        }
     }
 }

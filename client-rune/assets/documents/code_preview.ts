@@ -2019,7 +2019,7 @@ import { groundFor } from "./ground.ts";
       }
     } else if (kind === "mermaid") {
       stageEl.classList.add("cp-mermaid-host");
-      let diagram = null;
+      let diagram: SVGSVGElement | null = null;
       try {
         diagram = renderMermaid(source);
       } catch (_) {
@@ -2028,12 +2028,7 @@ import { groundFor } from "./ground.ts";
       if (diagram) {
         zoomWrap.appendChild(diagram);
       } else {
-        zoomWrap.appendChild(
-          renderFallback(
-            labels.unsupportedMermaid || failBanner,
-            source
-          )
-        );
+        zoomWrap.appendChild(renderFallback(failBanner, source));
       }
     } else if (kind === "latex") {
       const stack = el("div", "cp-math-stack");
