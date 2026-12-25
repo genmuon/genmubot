@@ -167,7 +167,7 @@ fn the_reset_follows_the_limiting_window_and_never_another_pool() {
 }
 
 #[test]
-fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
+fn resting_on_the_bar_slides_the_lines_out_once_without_mounting_the_report() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);
     let visible = visible_rings(&board(), &["claude".into(), "antigravity".into()]);
@@ -187,15 +187,22 @@ fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
     };
     rt.pointer_move(x, y);
     rt.frame(0.0);
-    poll(&mut rt, TAB_DWELL / 2);
+    // Passing over the bar opens nothing.
+    poll(&mut rt, DWELL / 2);
     assert_eq!(rt.state.reveal, 0.0);
-    poll(&mut rt, TAB_DWELL / 2 + Duration::from_millis(5));
-    assert_eq!(rt.state.reveal, TITLE);
-    assert!(rt.presented("usage-edge-peek").is_some());
-    assert!(rt.presented("usage-peek-device").is_none());
-    poll(&mut rt, PREVIEW_DWELL);
-    assert_eq!(rt.state.reveal, PREVIEW);
-    assert!(rt.presented("usage-peek-device").is_some());
+    assert!(rt.presented("usage-edge-peek").is_none());
+    poll(&mut rt, DWELL / 2 + Duration::from_millis(5));
+    // As wide as the longest name with its reset, and no wider.
+    let fit = rt.state.fit.get();
+    assert!(fit < PREVIEW && rt.state.reveal == fit);
+    // Each line is level with its ring, and the other computer is named over the first.
+    let (ring, _) = rt.presented("usage-edge-ring-codex#5 小时").unwrap();
+    let (line, _) = rt.presented("usage-edge-line-codex#5 小时").unwrap();
+    assert_eq!((line[1], line[3]), (ring[1], ring[3]));
+    let (device, _) = rt.presented("usage-peek-device").unwrap();
+    assert!(device[1] + device[3] <= line[1]);
+    // The grip that used to stick out of the inner edge is gone: a click on the bar opens it.
+    assert!(rt.find("usage-edge-zoom").is_none());
     let elements = rt.elements();
     let names: Vec<_> = elements
         .iter()
@@ -252,32 +259,22 @@ fn a_stationary_pointer_stays_on_the_rings_through_both_hover_stages() {
                         .any(|r| r[0] <= x && x < r[2] && r[1] <= y && y < r[3])
                 );
                 assert_eq!(rt.state.hover, target > 0.0);
-                if target > 0.0 || step < 8 {
-                    let (grip, _) = rt.presented("usage-edge-zoom").unwrap();
-                    assert!((grip[0] + grip[2] - left).abs() <= 1.0);
-                }
             }
             assert_eq!(rt.state.reveal, target);
         };
         rt.pointer_move(x, y);
         rt.frame(0.0);
-        for (wait, target) in [(TAB_DWELL, TITLE), (PREVIEW_DWELL, PREVIEW)] {
-            rt.frame(wait.as_secs_f64() + 0.01);
-            rt.frame(0.0);
-            sweep(&mut rt, target);
-        }
-        // Cross the preview and its grip before leaving through the transparent margin.
-        for px in [size.0 - PREVIEW, LEFT / 2.0] {
-            rt.pointer_move(px, y);
-            rt.frame(0.0);
-            assert!(rt.state.hover && rt.state.slide.is_none());
-        }
-        rt.pointer_move(LEFT / 2.0, y - GRIP);
+        rt.frame(DWELL.as_secs_f64() + 0.01);
+        rt.frame(0.0);
+        let fit = rt.state.fit.get();
+        sweep(&mut rt, fit);
+        // Cross the lines before leaving through the transparent margin.
+        rt.pointer_move(size.0 - WIDTH - fit + 1.0, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover && rt.state.slide.is_none());
+        rt.pointer_move(LEFT / 2.0, y);
         rt.frame(0.0);
         sweep(&mut rt, 0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        assert!(rt.presented("usage-edge-zoom").is_none());
     }
 }
 
@@ -413,7 +410,6 @@ fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
     rt.frame(0.0);
     assert_eq!(rt.presented("usage-edge-card"), Some((card, opacity)));
     assert!(rt.presented("usage-report").is_some());
-    assert!(rt.presented("usage-edge-zoom").is_none());
 }
 
 #[test]
@@ -607,8 +603,6 @@ fn the_windows_region_follows_the_slab_outline() {
     // into eight lines after the five straight ones.
     assert!(points.iter().any(|&[x, _]| (x - LEFT).abs() < 0.01));
     assert_eq!(points.len(), 1 + 5 + 4 * 8);
-    // The grip sits in the strip the window keeps left of the slab, halfway down.
-    assert_eq!(key_at(geo), [LEFT / 2.0, 100.0]);
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
-//! Only Flow on macOS uses system glass. Hover to reveal limits, drag vertically
-//! to reposition or inward to detach. Click for the report or double-click for the app.
+//! Only Flow on macOS uses system glass. Rest on it and a line slides out beside each ring: whose
+//! limit it is and when it resets. Drag vertically to reposition or inward to detach. Click
+//! for the report or double-click for the app.
 use crate::model::{State, USAGE_STORAGE};
-use crate::view::island_dock::{PREVIEW_DWELL, TAB_DWELL};
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -31,10 +31,8 @@ const FADE: Duration = Duration::from_millis(250);
 const INSET: f32 = 14.0;
 /// The most of the page the card shows at once; the rest scrolls.
 const PAGE: f32 = 640.0;
-/// The grip on the slab's inner edge, as a widget's resize handle: a 4 × 40 bar in a strip
-/// this wide the window reaches past the slab by.
+/// The window reaches this far past the slab's inner edge.
 const LEFT: f32 = 11.0;
-const GRIP: f32 = 48.0;
 /// While the card is open, how often a press outside it is looked for.
 const OUTSIDE: Duration = Duration::from_millis(50);
 /// How long the bar takes to grow into the card, or the card to fold back.
@@ -44,12 +42,19 @@ const SINGLE: Duration = Duration::from_millis(250);
 /// A wheel turn this long over the collapsed bar moves it to the next computer's limits.
 const NOTCH: f32 = 40.0;
 const DETACH: f32 = 28.0;
+/// A line's inset from the slab's inner edge, its space before the rings' column, and the least
+/// between a name and its reset.
+const LINE_LEFT: f32 = 16.0;
+const LINE_RIGHT: f32 = 4.0;
+const LINE_GAP: f32 = 12.0;
 /// Begin fading in labels once the sliding strip has room for text.
 const LABEL_START: f32 = 36.0;
-/// Width added to the resting strip by each bookmark hover stage.
-const TITLE: f32 = 100.0;
-const PREVIEW: f32 = 198.0;
-/// Keep the same native surface through both hover stages. A queued resize can
+/// The pointer rests on the bar this long before the lines slide out: passing along the
+/// screen's edge, to a scroll bar there, must not open them.
+const DWELL: Duration = Duration::from_millis(300);
+/// The most the lines beside the rings add to the resting strip; a longer name is cut short.
+const PREVIEW: f32 = 272.0;
+/// Keep the same native surface while the lines are out. A queued resize can
 /// otherwise move the mask out of the still-narrow window under a resting pointer.
 const STRIP_WINDOW: f32 = LEFT + WIDTH + PREVIEW;
 /// How long the computer's name shows on the bar after it moved to it.
@@ -101,8 +106,8 @@ pub(crate) struct Edge {
     wheel_watched: bool,
     /// Whether the bar is currently requested visible (true after fade_in, false after fade_out).
     visible: bool,
-    /// The window as last cut: the window identity, the slab, and whether the grip was out.
-    shaped: Option<(u64, (Geo, bool))>,
+    /// The window as last cut: the window identity and the slab.
+    shaped: Option<(u64, Geo)>,
     /// The overlay's window, found by its title.
     #[cfg(target_os = "windows")]
     hwnd: Option<windows_sys::Win32::Foundation::HWND>,
@@ -123,11 +128,13 @@ pub(crate) struct Edge {
     pending: Option<Instant>,
     doubled: Option<Instant>,
     geo: Geo,
-    /// Whether the pointer is over the bar or card, which slides the zoom key out of the edge.
+    /// Whether the pointer is over the bar or card: a press elsewhere folds the card.
     hover: bool,
-    /// Exposed width of the quota labels and the active interpolation, in points.
+    /// Exposed width of the lines beside the rings and the active interpolation, in points.
     reveal: f32,
     slide: Option<(f32, f32, Instant)>,
+    /// How wide the lines are, as the view last measured them: where the slide stops.
+    fit: Cell<f32>,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
@@ -713,6 +720,7 @@ impl Edge {
             hover: false,
             reveal: 0.0,
             slide: None,
+            fit: Cell::new(PREVIEW),
             press_watch: PressWatch::default(),
             computer: None,
             primary_name: crate::theme::tr("主服务器"),
@@ -802,11 +810,6 @@ impl Edge {
 
     fn save_position(&self) {
         let _ = std::fs::write(&self.place, self.at.round().to_string());
-    }
-
-    fn show_grip(&self) -> bool {
-        // Keep the handle attached during the retreat, then fade it at rest.
-        (self.hover || self.reveal > 0.0) && !self.open && self.grow == 0.0
     }
 
     fn slide_to(&mut self, width: f32) {
@@ -1007,7 +1010,7 @@ fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
         .items_center()
         .role("progressbar")
         .label(ring.tip.clone())
-        .child(ring_mark(k, ring, RING))
+        .child(ring_mark(k, ring, RING).key(format!("usage-edge-ring-{}", ring.key)))
         .child(col().items_center().child(share).children(name))
 }
 
@@ -1043,7 +1046,7 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
         tx.wake_after(Duration::ZERO);
     }
     if edge.visible {
-        let shape = (edge.geo, cfg!(target_os = "windows") && edge.show_grip());
+        let shape = edge.geo;
         #[cfg(target_os = "macos")]
         let done = match edge.window.get() {
             Some((generation, window)) => {
@@ -1079,12 +1082,7 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
                         true
                     } else {
                         let scale = windows_work_area().map_or(1.0, |(_, scale)| scale);
-                        if win::cut(
-                            hwnd,
-                            &polygon(edge.geo),
-                            edge.show_grip().then(|| key_at(edge.geo)),
-                            scale,
-                        ) {
+                        if win::cut(hwnd, &polygon(edge.geo), scale) {
                             edge.shaped = Some((id, shape));
                             true
                         } else {
@@ -1143,12 +1141,6 @@ fn press_state() -> (u32, bool) {
     return win::press_state();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     (0, false)
-}
-
-/// The grip's centre: in the strip left of the slab, halfway down it.
-fn key_at(geo: Geo) -> [f32; 2] {
-    let [x, y, _, h] = geo.slab;
-    [x - LEFT / 2.0, y + h / 2.0]
 }
 
 /// The slab's outline in the overlay window's points, its curves in short lines, for a window
@@ -1374,91 +1366,98 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     if opacity < 0.5 { clip.inert() } else { clip }
 }
 
-/// Grow the labels beside their own rings. This uses only the already filtered
-/// snapshot, so hovering never reads a report or exposes a hidden subscription.
-fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
-    let width = edge.reveal;
-    let extra = ease(((width - TITLE) / (PREVIEW - TITLE)).clamp(0.0, 1.0));
-    let mut labels = col()
-        .key("usage-edge-peek")
-        .w(width)
-        .absolute(0.0, FILLET + PAD)
-        .pl(16.0)
-        .pr(4.0)
-        .gap(GAP)
-        .opacity(opacity * ease(((width - LABEL_START) / (TITLE - LABEL_START)).clamp(0.0, 1.0)))
-        .a11y_hidden();
-    for (i, ring) in edge.rings.iter().enumerate() {
-        let height = RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 };
-        let mut info = col().w_full().min_w(0.0).gap(6.0);
-        if i == 0 {
-            let header = row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .child(
-                    text(crate::theme::tr("用量"))
-                        .font(crate::theme::font(k, 13.0, 600.0))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .children((extra > 0.0).then(|| {
-                    let name = edge
-                        .computer
-                        .clone()
-                        .unwrap_or_else(|| edge.primary_name.clone());
-                    text(name)
-                        .key("usage-peek-device")
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate()
-                        .opacity(extra)
-                }));
-            info = info.child(header);
-        }
-        let title = if ring.name.is_none() && ring.title != ring.display_label {
-            format!("{}\u{2003}{}", ring.title, ring.display_label)
-        } else {
-            ring.title.clone()
-        };
-        info = info.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .child(
-                    text(title)
-                        .font(crate::theme::font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .children((extra > 0.0 && !ring.reset.is_empty()).then(|| {
-                    text(ring.reset.clone())
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_w((width - 20.0) * 0.55)
-                        .max_lines(1)
-                        .truncate()
-                        .opacity(extra)
-                })),
-        );
-        // Reserve the meter's space so the label doesn't jump when details fade in.
-        let tone = crate::theme::parse(&ring.color).unwrap_or(k.c.bg_accent);
-        info = info.child(
-            crate::view::parts::progress(k, f32::from(ring.left) / 100.0, tone, ring.tip.clone())
-                .opacity(extra),
-        );
-        labels = labels.child(row().w_full().h(height).center_y().child(info));
+/// What a ring's line calls it: the CLI, and the pool or model the ring doesn't name itself.
+fn line_title(ring: &Ring) -> String {
+    if ring.name.is_none() && ring.title != ring.display_label {
+        format!("{}\u{2003}{}", ring.title, ring.display_label)
+    } else {
+        ring.title.clone()
     }
-    labels
+}
+
+/// The lines' width: the longest name with its reset, and the other computer's name, up to
+/// [`PREVIEW`].
+fn lines_width(edge: &Edge, k: &rune_kit::Kit) -> f32 {
+    let wide = |words: &str, style| rune::text::measure(words, &[], style, None).0;
+    let name = crate::theme::font(k, 13.0, 500.0);
+    let reset = crate::theme::tnum(crate::theme::font(k, 12.0, 400.0));
+    let lines = edge.rings.iter().map(|ring| {
+        let reset = if ring.reset.is_empty() {
+            0.0
+        } else {
+            LINE_GAP + wide(&ring.reset, reset)
+        };
+        wide(&line_title(ring), name) + reset
+    });
+    let computer = edge
+        .computer
+        .iter()
+        .map(|name| wide(name, crate::theme::font(k, 12.0, 600.0)));
+    let words = lines.chain(computer).fold(0.0, f32::max);
+    (LINE_LEFT + words + LINE_RIGHT)
+        .ceil()
+        .clamp(LABEL_START + 24.0, PREVIEW)
+}
+
+/// A line beside each ring, level with it: whose limit it is and when it resets. The ring
+/// is the meter and the share is under it, so neither is said twice. This uses only the
+/// already filtered snapshot, so hovering never reads a report or exposes a hidden subscription.
+fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
+    let fit = edge.fit.get();
+    let shown = ease(((edge.reveal - LABEL_START) / (fit - LABEL_START)).clamp(0.0, 1.0));
+    let mut lines = col()
+        .w_full()
+        .absolute(0.0, FILLET + PAD)
+        .pl(LINE_LEFT)
+        .pr(LINE_RIGHT)
+        .gap(GAP);
+    for ring in &edge.rings {
+        let height = RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 };
+        let line = row()
+            .key(format!("usage-edge-line-{}", ring.key))
+            .w_full()
+            .h(RING)
+            .min_w(0.0)
+            .center_y()
+            .gap(LINE_GAP)
+            .child(
+                text(line_title(ring))
+                    .font(crate::theme::font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .truncate(),
+            )
+            .children((!ring.reset.is_empty()).then(|| {
+                text(ring.reset.clone())
+                    .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+            }));
+        lines = lines.child(col().w_full().h(height).child(line));
+    }
+    // Another computer's limits say whose they are, over the first line.
+    let computer = edge.computer.as_ref().map(|name| {
+        text(name.clone())
+            .key("usage-peek-device")
+            .font(crate::theme::font(k, 12.0, 600.0))
+            .color(k.c.text_muted)
+            .max_w(fit - LINE_LEFT - LINE_RIGHT)
+            .max_lines(1)
+            .truncate()
+            .absolute(LINE_LEFT, 4.0)
+    });
+    // Laid out at its full width and held against the rings, so the slab uncovers the lines as
+    // it slides and no word moves or cuts short on the way.
+    rune::el()
+        .key("usage-edge-peek")
+        .size(fit, height(&edge.rings))
+        .absolute(edge.reveal - fit, 0.0)
+        .opacity(opacity * shown)
+        .a11y_hidden()
+        .child(lines)
+        .children(computer)
 }
 
 fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
@@ -1467,6 +1466,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
     crate::theme::observe(&edge.view, cx);
     let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
+    edge.fit.set(lines_width(edge, &k));
     let Geo {
         size,
         slab: [x, y, w, h],
@@ -1487,7 +1487,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         |bar, shown| bar.child(ring(&k, shown)),
     );
     // The computer the wheel just moved to, over the top of the rings for a moment.
-    let bar = if edge.named.is_some() && edge.reveal <= TITLE {
+    let bar = if edge.named.is_some() && edge.reveal <= LABEL_START {
         let name = edge
             .computer
             .clone()
@@ -1529,6 +1529,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
             1.0
         })
         .hit()
+        .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(crate::theme::tr("用量"))
         .on_drag(drag)
@@ -1539,28 +1540,6 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
             }
         })
         .on_double_press(Edge::double);
-    // The grip on the bar's inner edge, drawn as a widget's resize handle, shows under the
-    // pointer: a click or a pull to the left opens the card, which folds with its close key.
-    let [gx, gy] = key_at(edge.geo);
-    // Its own hit region: the overlay takes input only there, so without it a click on the
-    // grip fell through to whatever is under it, and the hover that shows it was lost.
-    let zoom = rune::el()
-        .key("usage-edge-zoom")
-        .hit()
-        .role("button")
-        .label(crate::theme::tr("展开用量"))
-        .size(LEFT, GRIP)
-        .absolute(gx - LEFT / 2.0, gy - GRIP / 2.0)
-        .center()
-        .cursor(rune::Cursor::ResizeColumn)
-        .child(crate::view::parts::resize_bar(&k, true, true))
-        .transition(rune::Transition::opacity())
-        .on_drag(|edge: &mut Edge, drag: &mut rune::Drag, _: &mut rune::Tx| {
-            if drag.phase == rune::Phase::Move && drag.dx < -LEFT {
-                edge.set_open(true);
-            }
-        })
-        .on_press(|edge: &mut Edge| edge.set_open(true));
     let native = crate::theme::native_glass(&edge.view);
     let root = rune::el().size(size.0, size.1);
     // The Mac mask cuts the material to the slab. Other looks paint just the outline.
@@ -1586,9 +1565,9 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
                 1.0
             }),
     );
-    // Only the slab and its grip should trigger hover. The unused part of the
-    // preview window belongs to the application underneath.
-    let mut hovered = rune::el()
+    // Only the slab should trigger hover. The unused part of the preview window belongs to the
+    // application underneath.
+    let hovered = rune::el()
         .size(size.0, size.1)
         .hover_passes_below()
         .child(slab)
@@ -1599,28 +1578,19 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
                 tx.wake_after(Duration::ZERO);
             }
         });
-    if edge.show_grip() {
-        hovered = hovered.child(zoom);
-    }
-    // Rune cancels these waits on exit or press, just as it does for a bookmark.
-    for (delay, width) in [(TAB_DWELL, TITLE), (TAB_DWELL + PREVIEW_DWELL, PREVIEW)] {
-        hovered = rune::el()
-            .size(size.0, size.1)
-            .child(hovered)
-            .hover_passes_below()
-            .hover_delays(delay, Duration::ZERO)
-            .on_hover_change(move |edge: &mut Edge, inside, tx| {
-                if inside
-                    && !tx.pressing()
-                    && !edge.open
-                    && edge.grow == 0.0
-                    && edge.pending.is_none()
-                {
-                    edge.slide_to(width);
-                    tx.wake_after(Duration::ZERO);
-                }
-            });
-    }
+    // Rune cancels this wait on exit or press, just as it does for a bookmark.
+    let hovered = rune::el()
+        .size(size.0, size.1)
+        .child(hovered)
+        .hover_passes_below()
+        .hover_delays(DWELL, Duration::ZERO)
+        .on_hover_change(|edge: &mut Edge, inside, tx| {
+            if inside && !tx.pressing() && !edge.open && edge.grow == 0.0 && edge.pending.is_none()
+            {
+                edge.slide_to(edge.fit.get());
+                tx.wake_after(Duration::ZERO);
+            }
+        });
     root.child(hovered.absolute(0.0, 0.0))
 }
 
@@ -1796,9 +1766,7 @@ mod win {
     };
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, POINT},
-        Graphics::Gdi::{
-            CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, WINDING,
-        },
+        Graphics::Gdi::{CreatePolygonRgn, WINDING},
         System::Threading::GetCurrentProcessId,
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -1940,9 +1908,8 @@ mod win {
         (count, down)
     }
 
-    /// Cuts the window to the slab's outline, and the grip's strip while it is out. Points
-    /// become pixels at `scale`.
-    pub fn cut(hwnd: HWND, outline: &[[f32; 2]], key: Option<[f32; 2]>, scale: f64) -> bool {
+    /// Cuts the window to the slab's outline. Points become pixels at `scale`.
+    pub fn cut(hwnd: HWND, outline: &[[f32; 2]], scale: f64) -> bool {
         let px = |v: f32| (f64::from(v) * scale).round() as i32;
         let points: Vec<POINT> = outline
             .iter()
@@ -1954,14 +1921,6 @@ mod win {
             let region = CreatePolygonRgn(points.as_ptr(), points.len() as i32, WINDING);
             if region.is_null() {
                 return false;
-            }
-            if let Some([x, y]) = key {
-                let (w, h) = (super::LEFT / 2.0, super::GRIP / 2.0);
-                let strip = CreateRectRgn(px(x - w), px(y - h), px(x + w) + 1, px(y + h) + 1);
-                if !strip.is_null() {
-                    CombineRgn(region, region, strip, RGN_OR);
-                    DeleteObject(strip);
-                }
             }
             crate::desktop::windows_chrome::set_region(hwnd, region)
         }

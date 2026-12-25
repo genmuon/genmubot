@@ -80,6 +80,14 @@ selects its words. A card that moves is dragged by a bare part or its title. Key
 window titles and the remote terminal, which takes typing, are left out. A text drawn as a mark,
 such as a line number, says `unselectable()` so it stays out of what is copied.
 
+The usage bar at the screen's edge (`desktop/edge.rs`) opens once, after the pointer has rested on
+it for 300 ms, so a pointer passing along the edge opens nothing. A line slides out beside each
+ring, level with it: the name on the left, the reset time on the right. The ring is the meter and
+the share is under it, so the line draws no bar and repeats no figure. The lines are as wide as
+the longest of them, up to 272, and are laid out at that width before the slab uncovers them.
+Another computer's limits name the computer over the first line. A click on the bar grows it into
+the usage page; nothing sticks out of its inner edge.
+
 ## Scales the tests enforce
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
