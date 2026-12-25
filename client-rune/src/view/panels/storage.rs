@@ -374,7 +374,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
             backups
                 .iter()
                 .enumerate()
-                .map(|(i, item)| backup_row::<H>(s, k, i, item, offline)),
+                .map(|(i, item)| backup_row(h, k, i, item, offline)),
         );
         content = content.child(list);
     }
@@ -682,7 +682,24 @@ fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str, of
         )
 }
 
-fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, offline: bool) -> El {
+fn backup_row<H: usage::Host>(h: &H, k: &Kit, index: usize, item: &Value, offline: bool) -> El {
+    let s = h.usage_state();
+    // Only the workbench has the bubble that says a key's name to a rested finger.
+    let key_size = if h.is_main() {
+        super::heading_key(s)
+    } else {
+        super::HEADING_KEY
+    };
+    let named = |name: String| {
+        let main = h.is_main();
+        move |key: El| {
+            if main {
+                crate::view::icon_key::say_name(key, name)
+            } else {
+                key
+            }
+        }
+    };
     let divided = index > 0;
     let id = item["id"].as_str().unwrap_or("");
     let when = item["created_at"]
@@ -768,7 +785,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                     format!("backup-export-{id}"),
                     tr("导出"),
                     &crate::view::icons::DOWNLOAD,
-                    24.0,
+                    key_size,
                     k,
                     crate::view::icon_key::Look::default().disabled(action_off),
                     move |h: &mut H| {
@@ -782,7 +799,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                             }
                         })
                     },
-                    |e| e,
+                    named(tr("导出")),
                 );
                 trailing = trailing.child(export_btn);
             }
@@ -791,7 +808,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                 format!("backup-delete-{id}"),
                 tr("删除"),
                 &crate::view::icons::TRASH_2,
-                24.0,
+                key_size,
                 k,
                 crate::view::icon_key::Look::default().disabled(action_off),
                 move |h: &mut H| {
@@ -803,7 +820,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value, of
                         }
                     })
                 },
-                |e| e,
+                named(tr("删除")),
             );
             trailing = trailing.child(delete_btn);
         }

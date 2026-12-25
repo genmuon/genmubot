@@ -2476,7 +2476,7 @@ fn ssh_settings(
         "vault-ssh-add",
         add_label,
         &icons::PLUS,
-        panels::HEADING_KEY,
+        panels::heading_key(s),
         k,
         super::icon_key::Look::accent().disabled(disabled),
         add_ssh_target,
@@ -2547,7 +2547,7 @@ fn ssh_settings(
             "vault-ssh-remove",
             tr("移除 SSH 连接"),
             &icons::TRASH_2,
-            panels::HEADING_KEY,
+            panels::heading_key(s),
             k,
             disabled,
             move |s| {
@@ -2558,7 +2558,7 @@ fn ssh_settings(
             },
         ))
     });
-    let mut heading_row = row().w_full().center_y().gap(6.0).child(
+    let mut heading_row = row().w_full().center_y().flex_wrap().gap(6.0).child(
         text(tr("SSH / SFTP"))
             .font(font(k, 13.0, 600.0))
             .color(k.c.text_base)
@@ -2600,7 +2600,16 @@ fn ssh_settings(
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(row().grow(1.0).min_w(0.0).scroll_x().child(choices))
+                .flex_wrap()
+                .justify_end()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .flex_basis(180.0)
+                        .min_w(0.0)
+                        .scroll_x()
+                        .child(choices),
+                )
                 .children(tab_sub_actions),
         );
     }

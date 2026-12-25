@@ -809,7 +809,7 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
                     "shared-skill-new",
                     toggle_label.clone(),
                     toggle_glyph,
-                    super::super::panels::HEADING_KEY,
+                    super::super::panels::heading_key(s),
                     k,
                     toggle_look,
                     move |s| {
@@ -827,7 +827,7 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
                     toggle_label
                 } else {
                     format!(
-                        "{toggle_label}（{}）",
+                        "{toggle_label}\n{}",
                         tr("所有 Bot 都会加载已启用的共享技能")
                     )
                 }),

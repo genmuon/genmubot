@@ -2930,7 +2930,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             .build_beside_chat(s, k)
             .key(format!("calendar-today{tail}"))
             .help(tr("回到今天"))
-            .h(28.0)
+            .min_h(28.0)
             .grow(1.0)
             .min_w(0.0)
     };

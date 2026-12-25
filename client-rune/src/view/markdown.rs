@@ -2237,7 +2237,7 @@ fn diagram(
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let block = {
         let source = source.to_owned();
-        let zoom_label = tr("放大查看图表");
+        let zoom_label = tr("放大预览");
         super::icon_key::keeps_typing(block, super::quota::PHONE)
             .role("button")
             .label(zoom_label.clone())

@@ -496,7 +496,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 "room-add",
                 tr("添加成员"),
                 &icons::PLUS,
-                super::panels::HEADING_KEY,
+                super::panels::heading_key(s),
                 k,
                 s.busy,
                 |s| s.room.adding = !s.room.adding,

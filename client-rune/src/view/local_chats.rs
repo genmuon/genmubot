@@ -846,7 +846,7 @@ fn paste_tab(s: &State, k: &Kit, blocked: bool) -> El {
             s.mark_copied(COPY_KEY);
             tx.wake_after(COPY_SHOWN);
         })
-        .build_wrapped(k)
+        .build(k)
         .key("migration-copy-prompt");
     let clear_btn = (!state.paste.text.is_empty()).then(|| {
         let ink = k.c.text_accent;

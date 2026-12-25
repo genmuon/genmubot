@@ -3661,6 +3661,11 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                             grow_text(name.clone(), font(k, 13.0, 500.0), k.c.text_base)
                                 .max_lines(1),
                         )
+                        .child(
+                            text(tr("切换"))
+                                .font(font(k, 12.0, 500.0))
+                                .color(k.c.text_accent),
+                        )
                         .on_press(move |s: &mut State| apply_layout(s, &target)),
                 )
                 .child(icon_button(

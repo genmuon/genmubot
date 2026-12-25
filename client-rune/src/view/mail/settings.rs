@@ -22,7 +22,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
         "mail-settings-add",
         tr("添加邮箱"),
         &crate::view::icons::PLUS,
-        crate::view::panels::HEADING_KEY,
+        crate::view::panels::heading_key(s),
         k,
         crate::view::icon_key::Look::accent().disabled(blocked),
         s.action(|s| {

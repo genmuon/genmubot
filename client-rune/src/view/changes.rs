@@ -1337,12 +1337,13 @@ fn list_with(
                     )
                 };
                 actions = actions
-                    .child(cancel_btn(format!("{key}-revert-cancel"), Box::new(ask)))
+                    // Not under a double click on the key these replace.
                     .child(action_btn(
                         format!("{key}-revert-go"),
                         confirm_label,
                         Box::new(go),
-                    ));
+                    ))
+                    .child(cancel_btn(format!("{key}-revert-cancel"), Box::new(ask)));
             } else {
                 let ask = toggle(confirm.clone());
                 let label = if !selected_paths.is_empty() {
