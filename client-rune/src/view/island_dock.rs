@@ -6690,9 +6690,9 @@ mod tests {
             rt.frame(0.0);
             // The top card, in window points like the pointer.
             let (rect, _) = rt.presented("widget-card-r.0").expect("a card was drawn");
-            // The card's bare edge (a drag on its words selects them), a PR row in it (which opens
-            // on a click and is quoted on its own), and a pressable stat.
-            let face = (rect[0] + 20.0, rect[1] + 5.0);
+            // The card's own title, a PR row in it (which opens on a click and is quoted on its
+            // own), and a pressable stat.
+            let face = (rect[0] + 20.0, rect[1] + 12.0);
             let row = rt.find("widget-row-r.0.0.0").unwrap();
             let stat = rt.find("widget-stat-r.1.0.0").unwrap();
             for (part, from, card) in [

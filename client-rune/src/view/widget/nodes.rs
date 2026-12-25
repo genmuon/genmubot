@@ -2102,7 +2102,11 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     let hero = str_of(node, "hero");
     let mut shut = false;
     if let Some(title) = title {
-        let words = wtxt(k, 14.0, 600.0, k.c.text_base, title.to_owned());
+        let mut words = wtxt(k, 14.0, 600.0, k.c.text_base, title.to_owned());
+        if carries(cx) {
+            // The card is dragged by its title.
+            words = words.unselectable();
+        }
         let reset = title_reset(cx, node).then(|| answers::reset_icon(cx.s, k, cx.id));
         let title_row = match answers::folds(node).then(|| str_of(node, "fold").unwrap_or(path)) {
             None if reply => match cx.handle {
@@ -2295,9 +2299,14 @@ fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
     )
 }
 
+/// Whether a card here can be dragged into the chat.
+fn carries(cx: &Cx) -> bool {
+    !(cx.is_reply() || cx.id.is_empty() || cx.read_only)
+}
+
 /// `inert`: nothing opens when `body` is clicked.
 fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>, inert: bool) -> El {
-    if cx.is_reply() || cx.id.is_empty() || cx.read_only {
+    if !carries(cx) {
         return body;
     }
     let (id, run, session) = (

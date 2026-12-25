@@ -49,6 +49,10 @@ fn stuck(rt: &mut Runtime<State>, root: &str) -> Vec<String> {
                 && up(i).any(|i| all[i].key.as_deref() == Some(root))
                 // The window is dragged by its title.
                 && !up(i).any(|i| all[i].key.as_deref() == Some("settings-page-header"))
+                // So is a widget's card.
+                && !e.parent.is_some_and(|i| {
+                    all[i].key.as_deref().is_some_and(|k| k.starts_with("widget-card-"))
+                })
                 && !up(i).any(|i| {
                     matches!(
                         all[i].role,
