@@ -207,7 +207,11 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
     assert!(device[1] + device[3] <= name[1]);
     // The slab ends under the last window, the pointer still inside it.
     let [left, top, w, h] = rt.state.geo.slab;
-    assert_eq!(w, super::CARD);
+    // As wide as its longest line needs and no wider, every window still on one line.
+    let fit = rt.state.fit.get();
+    assert_eq!(w, fit);
+    assert!((CARD_MIN..super::CARD).contains(&fit), "{fit}");
+    assert_eq!(windows[2], fit - 2.0 * CARD_PAD);
     assert!((windows[1] + windows[3] + CARD_PAD + FILLET - (top + h)).abs() < 0.5);
     assert!(left <= x && x < left + w && top <= y && y < top + h);
     let elements = rt.elements();
@@ -216,7 +220,10 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
         .filter_map(|el| el.text.as_deref())
         .collect();
     assert!(names.contains(&"Studio") && names.contains(&"Codex"));
-    assert!(names.contains(&"剩 5%") && names.contains(&"剩 100%"));
+    // Its limits are a table: the columns named once, then a row a window.
+    for cell in ["额度", "重置", "剩余", "5 小时", "每周", "5%", "100%"] {
+        assert!(names.contains(&cell), "{cell}");
+    }
     assert!(!names.contains(&"Claude"));
     assert!(!rt.state.open && rt.presented("usage-edge-page").is_none());
     rt.pointer_move(-10.0, -10.0);
@@ -229,7 +236,7 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
 fn the_card_opens_in_three_moves_one_setting_off_before_the_last_settles() {
     let rings: Vec<_> = rings(&board()).into_iter().take(5).collect();
     let bar = height(&rings);
-    let at = |p: f32| opened(&rings, false, p, 0.0);
+    let at = |p: f32| opened(&rings, false, super::CARD, p, 0.0);
     // At rest it is the bar, and the rings have not left.
     let rest = at(0.0);
     assert_eq!((rest.top, rest.height, rest.width), (0.0, bar, WIDTH));
@@ -263,11 +270,11 @@ fn the_card_opens_in_three_moves_one_setting_off_before_the_last_settles() {
     assert_eq!(open.width, super::CARD);
     // A pointer resting low on the bar has the list fold around it, and the windows still
     // unfold downward, past the bar's foot.
-    let low = opened(&rings, false, 1.0, bar - 30.0);
+    let low = opened(&rings, false, super::CARD, 1.0, bar - 30.0);
     assert!(low.top > 0.0 && low.top <= bar - 30.0);
     assert_eq!(low.height, open.height);
     assert!(low.top + low.height > bar);
-    let folded_low = opened(&rings, false, UNFOLD.0, bar - 30.0);
+    let folded_low = opened(&rings, false, super::CARD, UNFOLD.0, bar - 30.0);
     assert!(folded_low.top + folded_low.height <= bar + 0.5);
 }
 
@@ -330,7 +337,7 @@ fn a_stationary_pointer_stays_on_the_card_while_it_opens_and_closes() {
         rt.frame(0.0);
         sweep(&mut rt, 1.0);
         // Cross the card before leaving through the transparent margin.
-        rt.pointer_move(size.0 - super::CARD + 1.0, y);
+        rt.pointer_move(size.0 - rt.state.fit.get() + 1.0, y);
         rt.frame(0.0);
         assert!(rt.state.hover && rt.state.slide.is_none());
         rt.pointer_move(LEFT / 2.0, y);
@@ -541,7 +548,7 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
     edge.body = 300.0;
     let bar = height(&edge.rings);
     // The window also holds the hover card, which one ring's windows make taller than the bar.
-    let low = opened(&edge.rings, false, 1.0, bar);
+    let low = opened(&edge.rings, false, super::CARD, 1.0, bar);
     let reach = low.top + low.height;
     assert!(reach > bar);
     assert_eq!(

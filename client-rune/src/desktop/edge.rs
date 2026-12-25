@@ -1,7 +1,7 @@
 //! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
 //! Only Flow on macOS uses system glass. Rest on it and it opens into a card in three moves: the
-//! slab widens, the rings travel left to become their CLI's tile, and each CLI's windows unfold
-//! under it. Drag vertically to reposition or inward to detach. Click for the report or
+//! slab widens, the rings travel left to become their CLI's tile, and each CLI's limits unfold
+//! under it as a table. Drag vertically to reposition or inward to detach. Click for the report or
 //! double-click for the app.
 use crate::model::{State, USAGE_STORAGE};
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
@@ -46,16 +46,20 @@ const DETACH: f32 = 28.0;
 /// The pointer rests on the bar this long before the card opens: passing along the screen's
 /// edge, to a scroll bar there, must not open it.
 const DWELL: Duration = Duration::from_millis(300);
-/// The card a resting pointer opens, and its inset from the slab's sides and end curves.
+/// The card a resting pointer opens is as wide as its tables need, between these; and its
+/// inset from the slab's sides and end curves.
 const CARD: f32 = 288.0;
+const CARD_MIN: f32 = 168.0;
 const CARD_PAD: f32 = 14.0;
-/// In the card: a CLI's tile and name; from them down to its windows; a window (a line of
-/// words, 6, its bar) and the gap to the next; between two CLIs, unfolded and folded.
+/// In the card: a CLI's tile and name; from them down to its table; in the table, the band
+/// naming its columns, a row under its line, and a cell's side padding; between two CLIs,
+/// unfolded and folded.
 const HEAD: f32 = 24.0;
 const HEAD_GAP: f32 = 8.0;
-const WINDOW: f32 = LINE + 12.0;
-const WINDOW_GAP: f32 = 8.0;
-const APART: f32 = 16.0;
+const NAMES: f32 = 26.0;
+const ROW: f32 = 28.0;
+const CELL: f32 = 8.0;
+const APART: f32 = 14.0;
 const FOLDED: f32 = 10.0;
 /// The card keeps this much of itself past the resting pointer as it tightens around its lines.
 const KEEP: f32 = 20.0;
@@ -149,6 +153,8 @@ pub(crate) struct Edge {
     /// card tightens around that.
     pointed: f32,
     rested: f32,
+    /// How wide the open card is, measured where the view has the fonts.
+    fit: Cell<f32>,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
@@ -727,7 +733,7 @@ struct Opened {
 }
 
 fn windows_height(count: usize) -> f32 {
-    count as f32 * WINDOW + count.saturating_sub(1) as f32 * WINDOW_GAP
+    NAMES + count as f32 * (1.0 + ROW)
 }
 
 /// The card at `p` of its opening, with the pointer resting `rested` down the bar. While the
@@ -735,7 +741,7 @@ fn windows_height(count: usize) -> f32 {
 /// so it stays inside; then each CLI's windows unfold, one a little after the one above, and
 /// the slab grows down with them, past the bar's foot when the pointer rests low.
 /// `captioned` leaves a line for another computer's name.
-fn opened(rings: &[Ring], captioned: bool, p: f32, rested: f32) -> Opened {
+fn opened(rings: &[Ring], captioned: bool, wide: f32, p: f32, rested: f32) -> Opened {
     let bar = height(rings);
     let travel = glide(span(p, TRAVEL));
     let down = span(p, UNFOLD);
@@ -771,7 +777,7 @@ fn opened(rings: &[Ring], captioned: bool, p: f32, rested: f32) -> Opened {
     Opened {
         top: (rested + KEEP - folded).clamp(0.0, (bar - folded).max(0.0)) * travel,
         height: lerp(bar, lines, travel),
-        width: lerp(WIDTH, CARD, glide(span(p, WIDEN))),
+        width: lerp(WIDTH, wide, glide(span(p, WIDEN))),
         travel,
         listed,
     }
@@ -828,6 +834,7 @@ impl Edge {
             slide: None,
             pointed: 0.0,
             rested: 0.0,
+            fit: Cell::new(CARD),
             press_watch: PressWatch::default(),
             computer: None,
             primary_name: crate::theme::tr("主服务器"),
@@ -858,6 +865,7 @@ impl Edge {
         opened(
             &self.rings,
             self.computer.is_some(),
+            self.fit.get(),
             self.reveal,
             self.rested,
         )
@@ -872,7 +880,7 @@ impl Edge {
         let card = self.opened();
         // The window holds the card fully open wherever the pointer rests, so it never resizes
         // under it.
-        let low = opened(&self.rings, self.computer.is_some(), 1.0, bar);
+        let low = opened(&self.rings, self.computer.is_some(), CARD, 1.0, bar);
         let reach = (low.top + low.height).max(bar);
         let window_top = bar_top.min(fit_with_limit(self.at, bottom(reach)));
         let rest = [
@@ -1118,16 +1126,19 @@ pub(crate) fn ring_mark(k: &rune_kit::Kit, ring: &Ring, size: f32) -> El {
 }
 
 /// Under a ring at rest: what is left, and the window or model it is for.
-fn ring_words(k: &rune_kit::Kit, ring: &Ring) -> El {
-    // The usage page's colours: red at 10% or less, amber at 25% or less.
-    let ink = match ring.left {
+/// The usage page's colours for a share left: red at 10% or less, amber at 25% or less.
+fn share_ink(k: &rune_kit::Kit, left: u8) -> rune::Color {
+    match left {
         0..=10 => crate::theme::danger(k),
         11..=25 => k.c.warning.fg,
         _ => k.c.text_base,
-    };
+    }
+}
+
+fn ring_words(k: &rune_kit::Kit, ring: &Ring) -> El {
     let share = text(format!("{}%", ring.left))
         .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
-        .color(ink)
+        .color(share_ink(k, ring.left))
         .a11y_hidden();
     let name = ring.name.as_ref().map(|name| {
         text(name.clone())
@@ -1493,12 +1504,107 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     if opacity < 0.5 { clip.inert() } else { clip }
 }
 
+/// The CLI a ring's limit belongs to, as the card names it.
+fn cli_name(ring: &Ring) -> &str {
+    ring.title.split(" · ").next().unwrap_or_default()
+}
+
+/// A table's three columns, the same for every CLI so their lines meet: which limit, when it
+/// starts over, the share left. Each is as wide as its longest cell or its own name.
+fn columns(edge: &Edge, k: &rune_kit::Kit) -> [f32; 3] {
+    let wide = |words: &str, weight| {
+        let style = crate::theme::tnum(crate::theme::font(k, 12.0, weight));
+        rune::text::measure(words, &[], style, None).0.ceil()
+    };
+    let mut columns = column_names().map(|name| wide(&name, 600.0));
+    for ring in &edge.rings {
+        let cells = [
+            wide(&ring.display_label, 500.0),
+            wide(&ring.reset, 400.0),
+            wide(&format!("{}%", ring.left), 500.0),
+        ];
+        for (column, cell) in columns.iter_mut().zip(cells) {
+            *column = column.max(cell);
+        }
+    }
+    columns
+}
+
+fn column_names() -> [String; 3] {
+    ["额度", "重置", "剩余"].map(|name| genmubot_client_core::i18n::t(name, &[]))
+}
+
+/// How wide the open card is: as wide as its tables need, or its longest name, so no blank
+/// band is left down the middle of it.
+fn card_width(edge: &Edge, k: &rune_kit::Kit) -> f32 {
+    let wide = |words: &str, size| {
+        rune::text::measure(words, &[], crate::theme::font(k, size, 600.0), None).0
+    };
+    let names = edge
+        .rings
+        .iter()
+        .map(|ring| HEAD + 8.0 + wide(cli_name(ring), 13.0));
+    let computer = edge.computer.iter().map(|name| wide(name, 12.0));
+    let table = columns(edge, k).iter().sum::<f32>() + 6.0 * CELL + 2.0;
+    (names.chain(computer).fold(table, f32::max) + 2.0 * CARD_PAD)
+        .ceil()
+        .clamp(CARD_MIN, CARD)
+}
+
+/// A CLI's limits as a table: its columns named on a tinted band, then a row a window, a line
+/// between two rows and between two columns, every cell starting at its column's left. The
+/// middle column takes what room is left.
+fn table(k: &rune_kit::Kit, rings: &[Ring], columns: [f32; 3]) -> El {
+    let words = |words: String, weight, color| {
+        text(words)
+            .font(crate::theme::tnum(crate::theme::font(k, 12.0, weight)))
+            .color(color)
+            .max_lines(1)
+            .truncate()
+    };
+    let line = |cells: [El; 3], height: f32| {
+        let [limit, reset, left] = cells.map(|cell| row().h_full().px(CELL).center_y().child(cell));
+        row()
+            .w_full()
+            .h(height)
+            .child(limit.w(columns[0] + 2.0 * CELL))
+            .child(crate::theme::column_rule(k, 0.0))
+            .child(reset.grow(1.0).min_w(0.0))
+            .child(crate::theme::column_rule(k, 0.0))
+            .child(left.w(columns[2] + 2.0 * CELL))
+    };
+    let names = column_names().map(|name| words(name, 600.0, k.c.text_weak));
+    let mut table = crate::theme::inset(k).child(
+        line(names, NAMES)
+            .corners([crate::theme::radius::MD, crate::theme::radius::MD, 0.0, 0.0])
+            .fill(crate::theme::inset_fill(k)),
+    );
+    for ring in rings {
+        let reset = if ring.reset.is_empty() {
+            "—".to_owned()
+        } else {
+            ring.reset.clone()
+        };
+        table = table.child(crate::theme::hairline(k)).child(line(
+            [
+                words(ring.display_label.clone(), 500.0, k.c.text_base),
+                words(reset, 400.0, k.c.text_weak),
+                words(format!("{}%", ring.left), 500.0, share_ink(k, ring.left)),
+            ],
+            ROW,
+        ));
+    }
+    table
+}
+
 /// The bar, and the card it opens into: each ring with its share under it; on the way, each
 /// travelling left to its CLI's name row, where the first becomes the CLI's tile and the rest
-/// fade into it; and under each name the CLI's windows, unfolding. The card says only what the
+/// fade into it; and under each name the CLI's limits as a table, unfolding. The card says only what the
 /// rings already do, so opening it never reads a report or shows a hidden subscription.
 fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     let card = edge.opened();
+    let wide = edge.fit.get();
+    let columns = columns(edge, k);
     let travel = card.travel;
     let half = lerp(TRAVEL.0, TRAVEL.1, 0.5);
     // The words under a ring go as it leaves; the names come as it arrives.
@@ -1523,7 +1629,7 @@ fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
         .collect();
     for cli in &card.listed {
         let first = &edge.rings[cli.rings.start];
-        let name = first.title.split(" · ").next().unwrap_or_default();
+        let name = cli_name(first);
         for i in cli.rings.clone() {
             let ring = &edge.rings[i];
             let at = FILLET + PAD + rest[i];
@@ -1577,46 +1683,23 @@ fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
                         text(name.to_owned())
                             .font(crate::theme::font(k, 13.0, 600.0))
                             .color(k.c.text_base)
-                            .max_w(CARD - 2.0 * CARD_PAD - HEAD - 8.0)
+                            .max_w(wide - 2.0 * CARD_PAD - HEAD - 8.0)
                             .max_lines(1)
                             .truncate(),
                     ),
             );
         }
         if cli.open > 0.0 {
-            let color = crate::theme::parse(&first.color).unwrap_or(k.c.bg_accent);
-            let windows = col().w_full().gap(WINDOW_GAP).children(
-                edge.rings[cli.rings.clone()]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ring)| {
-                        // A CLI with one window has nothing to call it but its own name.
-                        let label = if ring.display_label == name {
-                            ""
-                        } else {
-                            &ring.display_label
-                        };
-                        crate::view::panels::usage::limit_window(
-                            k,
-                            i,
-                            name,
-                            label,
-                            &ring.reset,
-                            i64::from(ring.left),
-                            color,
-                        )
-                    }),
-            );
             let unfolding = col()
                 .key(format!("usage-edge-windows-{}", first.provider))
-                .w(CARD - 2.0 * CARD_PAD)
+                .w(wide - 2.0 * CARD_PAD)
                 .absolute(CARD_PAD, cli.y + HEAD + HEAD_GAP)
                 .opacity(cli.open)
-                .child(windows);
+                .child(table(k, &edge.rings[cli.rings.clone()], columns));
             face = face.child(if cli.open < 1.0 {
                 unfolding
                     .h(windows_height(cli.rings.len()) * cli.open)
-                    .clip_rounded(0.0)
+                    .clip_rounded(crate::theme::radius::MD)
             } else {
                 unfolding
             });
@@ -1629,7 +1712,7 @@ fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
                 .key("usage-peek-device")
                 .font(crate::theme::font(k, 12.0, 600.0))
                 .color(k.c.text_muted)
-                .max_w(CARD - 2.0 * CARD_PAD)
+                .max_w(wide - 2.0 * CARD_PAD)
                 .max_lines(1)
                 .truncate()
                 .absolute(CARD_PAD, FILLET + CARD_PAD)
@@ -1670,6 +1753,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
     crate::theme::observe(&edge.view, cx);
     let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
+    edge.fit.set(card_width(edge, &k));
     let Geo {
         size,
         slab: [x, y, w, h],
