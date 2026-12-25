@@ -115,10 +115,10 @@ pub(crate) fn prompt(
     text_key: impl Into<String>,
     copy_key_prefix: &str,
     content: &str,
-    font_size: f32,
+    face: TextStyle,
 ) -> El {
     let text_key = text_key.into();
-    let (rich, urls) = selectable_text(content, font(k, font_size, 400.0), k.c.text_base, k);
+    let (rich, urls) = selectable_text(content, face, k.c.text_base, k);
     let rich = rich
         .key(text_key)
         .on_link(|s: &mut State, url, _| super::open_link_from(s, url, None))

@@ -190,6 +190,14 @@ dismiss key (Cancel, Skip, Later) beside a primary or destructive one wears the 
 `confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
 built by hand.
 
+In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A
+short word on the way to it ("Let me look at that first"), and whatever a running turn said last,
+goes without (`TimelineIndex::on_the_way`); a right-click or a long press still opens its menu.
+It stands 8pt from what follows in its turn, where messages stand 16 apart. A question that was
+answered is a sentence again, as large as any reply (`said_question`): the owner's answer is right
+under it, so only another ending (Expired, Cancelled) is written beside it. A long one, or several,
+shows its first line with "1/3" and a chevron. One that asked for a key or a command keeps its card.
+
 A page's own tabs (such as Market's Personal and Team)
 stand at the right end of its title row; below 500pt they move to a row under the title, at its
 right. The page's tools (month picker, search, its one primary button) go in the row under the

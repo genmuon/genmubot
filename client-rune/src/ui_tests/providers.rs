@@ -1201,15 +1201,63 @@ fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_rea
     settle_rt(&mut rt);
     rt.shown(&["thinking-asking", "thinking-other"]);
     assert!(rt.no("asked-q-0"));
-    // What was asked and how it went share a line.
-    let all = rt.elements();
-    let middle = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.;
-    let asked = all.iter().find(|e| e.key.as_deref() == Some("asked-q"));
-    let state = all.iter().find(|e| e.text.as_deref() == Some("已回答"));
-    let (asked, state) = (asked.unwrap(), state.unwrap());
-    assert!((middle(asked) - middle(state)).abs() < 1. && state.rect[0] > asked.rect[0]);
+    // Folded it is a sentence like any other: its first question, no word that it was answered.
+    assert!(rt.shows("想看什么比赛？") && rt.shows("1/2") && !rt.shows("已回答"));
     rt.tap_key("asked-q");
     assert!(rt.has("asked-q-1"));
+}
+
+#[test]
+fn words_on_the_way_wear_no_keys_and_an_answered_question_is_a_sentence_again() {
+    let said = |id: i64, task: &str, text: &str| {
+        json!({"id":id,"entry":id,"role":"assistant","task_id":task,"text":text,
+            "created_at":"2026-11-06T12:00:00Z"})
+    };
+    let asked = |status: &str| {
+        json!({"id":"q-entry","role":"question","task_id":"one","text":"","action":{"id":"q",
+            "payload_hash":"shown","status":status,"request":{"body":{"questions":[
+                {"question":"加到多少？","options":["$100","$150"],"multiple":false}]}}}})
+    };
+    for size in [(1120.0, 780.0), (390.0, 844.0)] {
+        let mut s = state();
+        s.thinking = vec![("two".into(), "alpha".into(), String::new())];
+        s.messages = vec![
+            said(2, "one", "我先看一眼现在的消耗。"),
+            asked("answered"),
+            json!({"id":4,"entry":4,"role":"user","task_id":"two","text":"加到 $150"}),
+            said(5, "two", "好，我去改预算。"),
+        ];
+        let mut rt = runtime(s, size);
+        // A word before a question, and the last word while the turn still runs.
+        rt.hidden(&["reply-actions", "message-reply-2", "message-reply-5"]);
+        assert!(rt.shows("加到多少？") && !rt.shows("已回答") && rt.no("asked-q"));
+        let tall: Vec<f32> = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("message-bubble"))
+            .map(|e| e.rect[3])
+            .collect();
+        assert!((tall[0] - tall[1]).abs() < 1.0, "{tall:?}");
+        // Its menu still answers and copies it.
+        let (x, y) = rt.find("message-bubble").unwrap();
+        right_tap(&mut rt, x, y);
+        assert!(rt.has("message-reply") && rt.has("message-copy"));
+        rt.upd(|s| {
+            s.panel = None;
+            s.thinking.clear();
+        });
+        settle_rt(&mut rt);
+        rt.shown(&["message-reply-5"]);
+        assert!(rt.no("message-reply-2"));
+    }
+    // A long answer keeps its keys when a question follows, and another ending is named.
+    let mut s = state();
+    s.messages = vec![
+        said(2, "one", &"这是完整的分析。".repeat(40)),
+        asked("expired"),
+    ];
+    let rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.has("message-reply-2") && rt.shows("已过期"));
 }
 
 #[test]
@@ -1265,10 +1313,9 @@ fn question_prompt_links_are_clickable_right_clickable_and_copyable() {
     );
     key_press(&mut rt, Key::Escape);
 
-    // After answering, the expanded "view questions" disclosure also keeps links clickable and copyable.
+    // After answering, its words keep links clickable and copyable.
     rt.state.messages[0]["action"]["status"] = json!("answered");
-    rt.frame(0.0);
-    rt.tap_key("asked-q-url");
+    settle_rt(&mut rt);
     assert!(rt.has("asked-q-url-0"));
     assert!(rt.has("asked-q-url-0-copy-link-0"));
     clipboard.set_text("");
