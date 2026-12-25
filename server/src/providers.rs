@@ -1960,42 +1960,14 @@ pub fn quick_choice(
     }
 }
 
-fn contains_ascii_word(lower: &str, word: &str) -> bool {
+/// `word` where a word starts in `lower` and, when `whole`, ends there too.
+fn contains_ascii_word(lower: &str, word: &str, whole: bool) -> bool {
     let bytes = lower.as_bytes();
-    let needle = word.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(offset) = lower[start..].find(word) {
-        let pos = start + offset;
-        let end = pos + needle.len();
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + 1;
-    }
-    false
-}
-
-fn contains_ascii_word_prefix(lower: &str, prefix: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let needle = prefix.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(offset) = lower[start..].find(prefix) {
-        let pos = start + offset;
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        if before_ok {
-            return true;
-        }
-        start = pos + 1;
-    }
-    false
+    lower.match_indices(word).any(|(at, _)| {
+        let end = at + word.len();
+        (at == 0 || !bytes[at - 1].is_ascii_alphanumeric())
+            && (!whole || end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+    })
 }
 
 fn has_file_line_reference(lower: &str) -> bool {
@@ -2125,7 +2097,7 @@ pub(crate) fn auto_effort_for_prompt(
             "concurrency",
         ]
         .iter()
-        .any(|w| contains_ascii_word(&lower, w))
+        .any(|w| contains_ascii_word(&lower, w, true))
         || [
             "architect",
             "refactor",
@@ -2135,7 +2107,7 @@ pub(crate) fn auto_effort_for_prompt(
             "bottleneck",
         ]
         .iter()
-        .any(|p| contains_ascii_word_prefix(&lower, p));
+        .any(|p| contains_ascii_word(&lower, p, false));
 
     if chars > 600
         || trimmed.contains("```")
@@ -2215,8 +2187,7 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
         {
             continue;
         }
-        let listed =
-            normalize_vendor_models(&id, serde_json::from_str(&models).unwrap_or_default());
+        let listed: Vec<Value> = serde_json::from_str(&models).unwrap_or_default();
         if let Some(model) = preferred_vendor_model(&listed, saved.get(&id), false) {
             out.push((id, engine, Some(model)));
         }
@@ -2259,7 +2230,7 @@ pub(crate) fn initial_vendor_model(c: &Connection, id: &str) -> Option<String> {
             r.get(0)
         })
         .ok()?;
-    let listed = normalize_vendor_models(id, serde_json::from_str(&raw).unwrap_or_default());
+    let listed: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
     let choices = choices_for(c, id).ok().flatten();
     preferred_vendor_model(&listed, choices.as_ref(), true)
 }
@@ -2503,15 +2474,14 @@ pub async fn validate_choice(
             if explicit {
                 return Ok(());
             }
-            Some(normalize_vendor_models(
-                id,
+            Some(
                 c.query_row("SELECT models FROM model_vendors WHERE id=?1", [id], |r| {
                     r.get::<_, String>(0)
                 })
                 .ok()
                 .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
                 .unwrap_or_default(),
-            ))
+            )
         } else {
             if explicit {
                 return Ok(());

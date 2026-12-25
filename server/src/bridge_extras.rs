@@ -57,6 +57,9 @@ pub struct LaunchEnvelope {
     pub lease_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_token: Option<String>,
+    /// The model's window from the price list, which only the server process reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 impl Drop for LaunchEnvelope {
@@ -91,6 +94,7 @@ impl LaunchEnvelope {
                 credential: None,
                 lease_endpoint: None,
                 lease_token: None,
+                context_window: None,
             })
         }
     }
@@ -792,6 +796,7 @@ pub(crate) fn provider_aborted(reason: &str) -> bool {
             | "canceled"
             | "error"
             | "failed"
+            | "insufficient_system_resource"
             | "refusal"
             | "content_filter"
             | "safety"

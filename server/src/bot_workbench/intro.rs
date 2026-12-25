@@ -271,11 +271,18 @@ fn claim(c: &Connection, bot: &str, input: Source, now: i64) -> rusqlite::Result
         if ids == entries && (retry_at == 0 || retry_at > now) {
             return Ok(Attempt::Ready(intro));
         }
-        // A new request may extend the previous history. A closed or deleted
+        // New turns push the oldest out of the list. A closed or deleted
         // thread must never contribute to an older description we return.
-        if serde_json::from_str::<Vec<i64>>(&ids)
-            .is_ok_and(|old| !old.is_empty() && input.ids.ends_with(&old))
-        {
+        let gone: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) old
+             LEFT JOIN bot_chat_entries ce ON ce.id=old.value
+             LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
+             WHERE ce.id IS NULL
+                OR x.thread_id IN (SELECT thread_id FROM closed_bot_threads))",
+            [ids],
+            |r| r.get(0),
+        )?;
+        if !gone {
             fallback = intro;
         }
     }
@@ -484,6 +491,46 @@ mod tests {
         c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task])
             .unwrap();
         assert!(matches!(claim(&c, "b", read(), 902).unwrap(), Attempt::Ready(v) if v.is_empty()));
+    }
+
+    #[test]
+    fn a_seventh_turn_keeps_the_last_intro_until_its_tab_is_closed() {
+        let a = fixture();
+        turn(&a, "zero", "tab", "Review request zero");
+        for n in ["one", "two", "three", "four", "five"] {
+            turn(&a, n, "", &format!("Review request {n}"));
+        }
+        let c = a.db();
+        let read = || source(&a, &c, "b", None, None).unwrap();
+        let Attempt::Generate(input, until) = claim(&c, "b", read(), 10).unwrap() else {
+            panic!("first hover should generate");
+        };
+        assert_eq!(input.ids.len(), 6);
+        finish(&c, "b", &input, until, Some("Reviews.".into())).unwrap();
+        drop(c);
+        turn(&a, "six", "", "Review request six");
+        let c = a.db();
+        let shown = || {
+            c.query_row("SELECT intro FROM bot_intros WHERE bot_id='b'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let read = || source(&a, &c, "b", None, None).unwrap();
+        let before = c
+            .query_row("SELECT entries FROM bot_intros", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap();
+        claim(&c, "b", read(), 20).unwrap();
+        assert_eq!(shown(), "Reviews.");
+        // The oldest turn's tab is closed: the intro made from it goes.
+        c.execute("UPDATE bot_intros SET entries=?1", [before])
+            .unwrap();
+        c.execute("INSERT INTO closed_bot_threads VALUES('tab')", [])
+            .unwrap();
+        claim(&c, "b", read(), 30).unwrap();
+        assert_eq!(shown(), "");
     }
 
     #[tokio::test]

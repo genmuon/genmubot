@@ -34,7 +34,7 @@ pub fn spawn_stay_online(a: App) {
     tokio::spawn(async move {
         let mut held: Option<std::process::Child> = None;
         loop {
-            let want = stay_online(&a.db.lock().unwrap());
+            let want = stay_online(&a.db());
             let running = held
                 .as_mut()
                 .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
@@ -64,24 +64,12 @@ pub fn default_provider(c: &Connection) -> rusqlite::Result<Option<String>> {
         |r| r.get(0),
     )
 }
-/// The owner's default API vendor (explicit `default_vendor` or a vendor ID in `default_provider`),
-/// else the main Bot's configured API vendor when no explicit `default_provider` overrides it.
+/// The main Bot's API vendor, unless the owner chose a default provider.
 pub fn default_vendor(c: &Connection) -> rusqlite::Result<Option<String>> {
     c.query_row(
-        "SELECT COALESCE(
-            (SELECT value FROM app_settings WHERE key='default_vendor' AND value<>''),
-            CASE
-                WHEN EXISTS(SELECT 1 FROM app_settings WHERE key='default_provider' AND value<>'')
-                THEN (
-                    SELECT v.id FROM model_vendors v
-                    WHERE v.id=(SELECT value FROM app_settings WHERE key='default_provider')
-                )
-                ELSE (
-                    SELECT m.vendor FROM bot_metadata m
-                    WHERE m.is_main=1 AND m.deleted_at IS NULL AND m.vendor IS NOT NULL AND m.vendor<>''
-                )
-            END
-        )",
+        "SELECT (SELECT m.vendor FROM bot_metadata m
+            WHERE m.is_main=1 AND m.deleted_at IS NULL AND m.vendor<>''
+              AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='default_provider' AND value<>''))",
         [],
         |r| r.get(0),
     )
@@ -407,7 +395,7 @@ pub fn rates(a: &App, c: &Connection) -> Value {
                 Some(rates) => json!({"at": now, "rates": rates}),
                 None => json!({"at": now - 86_400 + 3_600, "rates": stale}),
             };
-            if set(&a.db.lock().unwrap(), "rates", &kept.to_string()).is_ok() {
+            if set(&a.db(), "rates", &kept.to_string()).is_ok() {
                 a.sync.bump_boot();
             }
             a.rates_refreshing

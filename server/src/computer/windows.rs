@@ -736,7 +736,17 @@ mod desktop {
 
     fn button_input(button: Button, up: bool) -> INPUT {
         match button {
-            Button::Key(vk) => key(vk, 0, if up { KEYEVENTF_KEYUP } else { 0 }),
+            Button::Key(vk) => {
+                // Without the flag these are the keypad's: with Num Lock on, Shift+arrow then
+                // moves the caret and selects nothing.
+                let extended = matches!(vk, VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE);
+                key(
+                    vk,
+                    0,
+                    if extended { KEYEVENTF_EXTENDEDKEY } else { 0 }
+                        | if up { KEYEVENTF_KEYUP } else { 0 },
+                )
+            }
             Button::Unicode(unit) => key(
                 0,
                 unit,

@@ -173,7 +173,8 @@ pub async fn read_response_capped(
 }
 
 pub fn redact_bearer_and_oauth_tokens(input: &str) -> String {
-    // 1. Redact accidental `Bearer <token>` echoed by proxies/errors (case-insensitive).
+    // 1. Redact accidental `Bearer <token>` echoed by proxies/errors (case-insensitive). Source
+    // code and prose after the word stay whole: a Bot edits files from what it is shown here.
     const BEARER: &[u8] = b"bearer ";
     let mut after_bearer = String::with_capacity(input.len());
     let mut rest = input;
@@ -187,9 +188,10 @@ pub fn redact_bearer_and_oauth_tokens(input: &str) -> String {
         let after = &rest[after_start..];
         let token_len = after
             .bytes()
-            .take_while(|b| !b.is_ascii_whitespace() && *b != b'"' && *b != b'\'' && *b != b',')
+            .take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/=|:".contains(b))
             .count();
-        if token_len > 0 {
+        let has_digit = after[..token_len].bytes().any(|b| b.is_ascii_digit());
+        if token_len >= 20 || (token_len >= 8 && has_digit) {
             after_bearer.push_str("[REDACTED]");
             rest = &after[token_len..];
         } else {
@@ -370,13 +372,17 @@ pub async fn run_shell_command(
     timeout: Duration,
     max_stream_half_bytes: usize,
 ) -> Result<ShellCommandOutput, String> {
-    let mut command = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut command = {
         let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", cmd_str]);
-        #[cfg(windows)]
+        // `args` would write each quote as `\"`, which cmd.exe does not understand. `/S` strips
+        // only the outer pair added here.
+        c.raw_arg(format!("/S /C \"{cmd_str}\""));
         c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut command = {
         let mut c = tokio::process::Command::new("/bin/sh");
         c.args(["-c", cmd_str]);
         #[cfg(unix)]
@@ -397,8 +403,14 @@ pub async fn run_shell_command(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to execute command: {e}"))?;
+    // Dropped at every end, a cancelled job included, it takes down what the command started.
     #[cfg(unix)]
-    let mut pg_guard = crate::runner::ProcessGroupGuard(child.id());
+    let tree = crate::runner::ProcessTreeGuard(crate::runner::ProcessGroupGuard(child.id()));
+    // Without a job the command still runs, and its end reaches only `cmd`.
+    #[cfg(windows)]
+    let tree =
+        crate::runner::windows::attach_kill_on_close_job(&child, "Missing command process handle")
+            .ok();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut out_task = tokio::spawn(async move {
@@ -424,8 +436,7 @@ pub async fn run_shell_command(
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            #[cfg(unix)]
-            pg_guard.terminate();
+            drop(tree);
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
@@ -433,8 +444,7 @@ pub async fn run_shell_command(
             return Err(format!("Failed to wait for command: {e}"));
         }
         Err(_) => {
-            #[cfg(unix)]
-            pg_guard.terminate();
+            drop(tree);
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
@@ -458,11 +468,10 @@ pub async fn run_shell_command(
     })
     .await
     .is_ok();
-    #[cfg(unix)]
-    pg_guard.terminate();
+    drop(tree);
     if !drain_ok {
         // A background grandchild kept stdout/stderr open after the shell exited.
-        // Wait briefly after terminating the process group so buffered pipe bytes
+        // Wait briefly after terminating the process tree so buffered pipe bytes
         // written before exit drain to EOF instead of being silently discarded.
         let _ = tokio::time::timeout(Duration::from_millis(250), async {
             let out_fut = async {

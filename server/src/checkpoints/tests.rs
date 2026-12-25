@@ -1693,3 +1693,81 @@ async fn cumulative_rollback_in_a_team_group_reaches_its_members_turns_and_refre
     let chats: Vec<&str> = chats.iter().map(|(chat, _)| chat.as_str()).collect();
     assert_eq!(chats, ["b", "g", "other"]);
 }
+
+#[test]
+fn a_failed_write_leaves_no_partial_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::create_dir_all(target.join("not empty")).unwrap();
+    assert!(write_atomic(&target, b"text", 0o644).is_err());
+    let left = std::fs::read_dir(dir.path()).unwrap();
+    assert_eq!(left.count(), 1, "only the folder in the way");
+}
+
+#[test]
+fn a_name_that_only_changed_case_is_reapplied_and_rolled_back_with_later_turns() {
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let store = store(data.path(), root);
+    let (old, new) = (root.join("readme.md"), root.join("README.md"));
+    std::fs::write(&old, "one\n").unwrap();
+    std::fs::write(root.join("other.txt"), "one\n").unwrap();
+    let ignores_case = new.exists();
+    let first = take(&store, root).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    std::fs::write(root.join("other.txt"), "changed\n").unwrap();
+    let second = take(&store, root).unwrap();
+    std::fs::write(&new, "one and two\n").unwrap();
+    let third = take(&store, root).unwrap();
+
+    let turn = |before: &Snapshot, after: &Snapshot| {
+        let changes = changes(&store, root, before, after, &[]).unwrap();
+        let paths = selected_files(&changes, None)
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        let checkpoint = TurnCheckpoint {
+            task_id: "t".into(),
+            event_id: 1,
+            created_at: String::new(),
+            changes,
+            all_paths: paths.iter().cloned().collect(),
+            reverted_files: BTreeSet::new(),
+        };
+        (checkpoint, paths)
+    };
+    let plan = [turn(&second, &third), turn(&first, &second)];
+    let (renamed, paths) = &plan[1];
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    let clean = (Vec::new(), Vec::new());
+    assert_eq!(simulate_rollback(&store, root, &plan), clean);
+    std::fs::write(&new, "mine\n").unwrap();
+    assert!(!simulate_rollback(&store, root, &plan).0.is_empty());
+    std::fs::write(&new, "one and two\n").unwrap();
+
+    for (checkpoint, paths) in &plan {
+        let (_, left) = revert_selected(&store, root, &checkpoint.changes, Some(paths));
+        assert!(left.is_empty(), "{left:?}");
+    }
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(), ["other.txt", "readme.md"]);
+    // A file of another case that this turn does not take away is someone's: all stays as it is.
+    if ignores_case {
+        let without = BTreeSet::from(["README.md".to_owned(), "other.txt".to_owned()]);
+        let refused = reapply_selected(&store, root, &renamed.changes, &without).unwrap_err();
+        assert_eq!(refused.0, ["README.md"]);
+        assert_eq!(names(), ["other.txt", "readme.md"]);
+    }
+    let (done, left) = reapply_selected(&store, root, &renamed.changes, paths).unwrap();
+    assert_eq!((done.len(), left.len()), (3, 0));
+    assert_eq!(names(), ["README.md", "other.txt"]);
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "one\n");
+}

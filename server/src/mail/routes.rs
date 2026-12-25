@@ -293,7 +293,7 @@ pub(super) async fn dispatch(
             let (mut letter, validity) =
                 read(a, &account, folder, m, identify, owner_opens).await?;
             if owner_opens {
-                changed(&account);
+                changed(a, &account);
             }
             if let Some(validity) = validity {
                 let fingerprint = watch_fingerprint(&account);
@@ -317,13 +317,13 @@ pub(super) async fn dispatch(
             } else {
                 draft(&acct, folder, body, caller).await?
             };
-            changed(&acct);
+            changed(a, &acct);
             result
         }
         ("PATCH", [id, "messages", m]) => {
             let acct = account(a, hub, id).await?;
             let result = change(a, &acct, folder, m, body).await?;
-            changed(&acct);
+            changed(a, &acct);
             result
         }
         ("DELETE", [id, "messages", m]) => {
@@ -333,7 +333,7 @@ pub(super) async fn dispatch(
                 // The upstream deletion already succeeded, so a local cleanup failure must not invite a repeat.
                 let _ = mark_pop(a, &acct, &m.split(',').collect::<Vec<_>>(), false);
             }
-            changed(&acct);
+            changed(a, &acct);
             result
         }
         _ => return Err(format!("邮箱不支持这个请求。{HINT}")),
@@ -349,12 +349,14 @@ pub(super) async fn dispatch(
 pub(super) static CHANGES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(Default::default);
 
-pub(super) fn changed(account: &Account) {
+pub(super) fn changed(a: &App, account: &Account) {
     *CHANGES
         .lock()
         .unwrap()
         .entry(watch_fingerprint(account))
         .or_insert_with(crate::connectors::now) += 1;
+    // Only then: whoever this wakes reads the count.
+    a.sync.bump_islands();
 }
 
 pub fn changes(store: &Store, island: &str) -> u64 {
@@ -477,6 +479,7 @@ pub(super) async fn connect_mailbox(
         "UPDATE islands SET name=?2 WHERE id=?1",
         params![island, address.chars().take(24).collect::<String>()],
     )?;
+    a.sync.bump_islands();
     if a.hooks.telemetry().enabled(a) {
         a.hooks.telemetry().track(
             a,
@@ -671,6 +674,7 @@ pub async fn logout_route(
     READ.lock().unwrap().clear();
     IDLE.lock().unwrap().clear();
     c.execute("UPDATE islands SET name='邮箱' WHERE id=?1", [&island])?;
+    a.sync.bump_islands();
     Ok(Json(islands::list(&a, &c, None)?))
 }
 #[derive(Deserialize)]
@@ -785,6 +789,8 @@ pub async fn bot_route(State(a): State<App>, Path(island): Path<String>) -> ApiR
     store
         .update(&key(&island), |e| {
             e.fields.insert("bot".into(), id.clone());
+            // Its first look marks where the inbox stands, not where an earlier assistant stopped.
+            e.fields.remove("watched");
             // Made for this mailbox, so it may use it whatever the owner picked before.
             if let Some(list) = e.fields.get_mut("bots") {
                 list.push_str(&format!(",{id}"));

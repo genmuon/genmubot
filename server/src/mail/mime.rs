@@ -1,5 +1,6 @@
 //! MIME header/body parsing, HTML letter rendering, and POP3 local read tracking.
 use super::*;
+use async_imap::imap_proto::AttributeValue;
 
 /// Header words without the marks that turn text around (U+202E and kin): a forged sender
 /// uses them to show one address while being another.
@@ -65,17 +66,31 @@ pub(super) fn summarize(
 pub(super) const IMAP_SUMMARY_QUERY: &str =
     "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
 
-pub(super) fn summarize_fetched(f: &async_imap::types::Fetch) -> (Value, Option<String>) {
+/// One answer to that query: the letter's UID, its line and its only sender. An answer without a
+/// UID is about flags changed elsewhere.
+pub(super) fn summarize_fetched(
+    fetched: &[AttributeValue<'_>],
+) -> Option<(u32, Value, Option<String>)> {
+    let mut uid = None;
+    let mut header: &[u8] = &[];
     let mut seen = false;
     let mut flagged = false;
-    for flag in f.flags() {
-        match flag {
-            async_imap::types::Flag::Seen => seen = true,
-            async_imap::types::Flag::Flagged => flagged = true,
+    for value in fetched {
+        match value {
+            AttributeValue::Uid(n) => uid = Some(*n),
+            AttributeValue::BodySection {
+                data: Some(data), ..
+            }
+            | AttributeValue::Rfc822Header(Some(data)) => header = data,
+            AttributeValue::Flags(flags) => {
+                seen |= flags.iter().any(|flag| flag == "\\Seen");
+                flagged |= flags.iter().any(|flag| flag == "\\Flagged");
+            }
             _ => {}
         }
     }
-    let header = MessageParser::default().parse_headers(f.header().unwrap_or_default());
+    let uid = uid?;
+    let header = MessageParser::default().parse_headers(header);
     let single_sender = header.as_ref().and_then(|message| {
         let mut addresses = message.from()?.iter();
         let address = addresses.next().and_then(|from| from.address());
@@ -84,13 +99,8 @@ pub(super) fn summarize_fetched(f: &async_imap::types::Fetch) -> (Value, Option<
             _ => None,
         }
     });
-    let item = summarize(
-        f.uid.unwrap_or_default().to_string(),
-        header.as_ref(),
-        Some(seen),
-        Some(flagged),
-    );
-    (item, single_sender)
+    let item = summarize(uid.to_string(), header.as_ref(), Some(seen), Some(flagged));
+    Some((uid, item, single_sender))
 }
 /// Only the display fields of a letter exported by the mailbox belong in the timeline.
 /// Reading a conversation never opens the mailbox or reads a file from a Bot's workspace.
@@ -169,6 +179,8 @@ pub(super) const STYLE: &str = "html{overflow-wrap:anywhere;background:#fff;colo
 body{margin:14px;font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','PingFang SC','Microsoft YaHei',sans-serif}\
 img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap}\
 blockquote{margin:8px 0;padding-left:10px;border-left:3px solid #d4d4dc;color:#5c5c66}";
+/// Room for the pictures of a letter that shows some of them more than once.
+pub(super) const PICTURES: usize = 32 << 20;
 pub(super) fn page(raw: &[u8]) -> Option<String> {
     use base64::Engine;
     let m = MessageParser::default().parse(raw)?;
@@ -193,17 +205,30 @@ pub(super) fn page(raw: &[u8]) -> Option<String> {
         &letter[..at],
         &letter[at..]
     );
-    for part in &m.parts {
+    let limit = page.len() + raw.len() * 2 + PICTURES;
+    let mut parts: Vec<_> = m.parts.iter().collect();
+    // Longest id first: `cid:img1` is also the start of `cid:img10`.
+    parts.sort_by_key(|part| std::cmp::Reverse(part.content_id().map_or(0, str::len)));
+    for part in parts {
         let (Some(id), Some(kind)) = (part.content_id(), part.content_type()) else {
             continue;
         };
+        let reference = format!("cid:{id}");
+        let shown = page.matches(&reference).count();
+        if shown == 0 {
+            continue;
+        }
         let data = format!(
             "data:{}/{};base64,{}",
             kind.ctype(),
             kind.subtype().unwrap_or("octet-stream"),
             base64::engine::general_purpose::STANDARD.encode(part.contents())
         );
-        page = page.replace(&format!("cid:{id}"), &data);
+        // Each mention is a whole copy, so a small letter could ask for gigabytes. Past the
+        // limit a picture stays missing; every picture shown once always fits.
+        if page.len().saturating_add(shown.saturating_mul(data.len())) <= limit {
+            page = page.replace(&reference, &data);
+        }
     }
     Some(page)
 }

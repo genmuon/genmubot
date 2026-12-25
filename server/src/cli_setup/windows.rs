@@ -57,11 +57,7 @@ async fn install_npm(profile: &Profile, provider: &str) -> Result<(), Box<dyn st
         .as_str()
         .and_then(updates::version)
         .ok_or("Invalid official native CLI version")?;
-    let version = selected
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
+    let version = updates::shown(&selected);
     let release = if provider == "codex" {
         let native_version = format!("{version}-win32-x64");
         if release["optionalDependencies"]["@openai/codex-win32-x64"]
@@ -107,28 +103,8 @@ async fn install_npm(profile: &Profile, provider: &str) -> Result<(), Box<dyn st
         return Err("Invalid native CLI release integrity".into());
     }
     let stage = PathBuf::from(std::env::var_os(INSTALL_STAGE).ok_or("Missing CLI install stage")?);
-    let mut response = client
-        .get(archive_url)
-        .timeout(INSTALL_LIMIT)
-        .send()
-        .await?
-        .error_for_status()?;
-    let mut file = tokio::fs::File::create(stage.join("native.tgz")).await?;
-    let mut length = 0;
-    let mut checksum = Sha512::new();
-    while let Some(chunk) = response.chunk().await? {
-        length += chunk.len();
-        if length > 512 * 1024 * 1024 {
-            return Err("Native CLI package is too large".into());
-        }
-        checksum.update(&chunk);
-        file.write_all(&chunk).await?;
-    }
-    file.flush().await?;
-    drop(file);
-    if checksum.finalize().as_slice() != expected {
-        return Err("Native CLI package integrity mismatch".into());
-    }
+    let expected: String = expected.iter().map(|byte| format!("{byte:02x}")).collect();
+    download_checked::<Sha512>(archive_url, &stage.join("native.tgz"), &expected).await?;
     if provider == "claude" {
         extract_native(profile, &stage, "native.tgz", "package/claude.exe").await?;
         let candidate = stage.join("package/claude.exe");
@@ -137,7 +113,7 @@ async fn install_npm(profile: &Profile, provider: &str) -> Result<(), Box<dyn st
             readiness::windows_claude_path().ok_or("Cannot find the Claude install directory")?;
         replace_native(&candidate, &destination).await?;
     } else {
-        extract_codex(profile, &stage).await?;
+        extract(profile, &stage, "native.tgz", CODEX_ROOT, regular_tree).await?;
         let candidate = stage.join(CODEX_ROOT);
         verify_codex(profile, &candidate, &selected).await?;
         let root = readiness::windows_managed_codex_root()
@@ -187,33 +163,31 @@ fn regular_tree(listing: &str, prefix: &str) -> bool {
         && !names.is_empty()
 }
 
-async fn extract_codex(profile: &Profile, stage: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    extract_tree(profile, stage, "native.tgz", CODEX_ROOT).await
-}
-
-async fn extract_tree(
+/// Extracts one member of an archive once `regular` accepts its listing.
+async fn extract(
     profile: &Profile,
     stage: &Path,
     archive: &str,
-    root: &str,
+    member: &str,
+    regular: fn(&str, &str) -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tar = system_program(r"System32\tar.exe")?;
     let listing = windows_setup_cli(profile, &tar)
         .current_dir(stage)
-        .args(["-tvf", archive, root])
+        .args(["-tvf", archive, member])
         .output()
         .await?;
-    if !listing.status.success() || !regular_tree(&String::from_utf8_lossy(&listing.stdout), root) {
-        return Err("CLI bundle contains links, duplicate members or unsafe paths".into());
+    if !listing.status.success() || !regular(&String::from_utf8_lossy(&listing.stdout), member) {
+        return Err("CLI archive contains links, duplicate members or unsafe paths".into());
     }
     let status = windows_setup_cli(profile, tar)
         .current_dir(stage)
-        .args(["-xf", archive, root])
+        .args(["-xf", archive, member])
         .stderr(Stdio::inherit())
         .status()
         .await?;
     if !status.success() {
-        return Err("Windows could not extract the CLI bundle".into());
+        return Err("Windows could not extract the CLI archive".into());
     }
     Ok(())
 }
@@ -437,44 +411,12 @@ async fn download_opencode(
         .as_str()
         .filter(|url| url.starts_with("https://github.com/anomalyco/opencode/releases/download/"))
         .ok_or("Invalid official OpenCode release URL")?;
-    let expected_bytes = asset["size"]
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= 512 * 1024 * 1024)
-        .ok_or("Invalid OpenCode release size")?;
     let expected_hash = asset["digest"]
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("OpenCode release has no SHA256 digest")?;
-    let mut response = client
-        .get(url)
-        .timeout(INSTALL_LIMIT)
-        .header(reqwest::header::USER_AGENT, user_agent)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(reqwest::Error::without_url)?;
-    let mut file = tokio::fs::File::create(archive).await?;
-    let mut length = 0;
-    let mut sha256 = Sha256::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        length += chunk.len();
-        if length as u64 > expected_bytes {
-            return Err("OpenCode archive is larger than the official release".into());
-        }
-        sha256.update(&chunk);
-        file.write_all(&chunk).await?;
-    }
-    file.flush().await?;
-    if length as u64 != expected_bytes
-        || format!("{:x}", sha256.finalize()) != expected_hash.to_ascii_lowercase()
-    {
-        return Err("OpenCode archive does not match the official release".into());
-    }
+    download_checked::<Sha256>(url, archive, &expected_hash.to_ascii_lowercase()).await?;
     Ok(selected)
 }
 
@@ -484,27 +426,11 @@ async fn extract_native(
     archive: &str,
     member: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let tar = system_program(r"System32\tar.exe")?;
-    let listing = windows_setup_cli(profile, &tar)
-        .current_dir(stage)
-        .args(["-tvf", archive, member])
-        .output()
-        .await?;
-    let text = String::from_utf8_lossy(&listing.stdout);
-    if !listing.status.success() || !regular_member(&text, member) {
-        return Err("CLI archive must contain exactly one regular executable, not a link".into());
-    }
-    let status = windows_setup_cli(profile, &tar)
-        .current_dir(stage)
-        .args(["-xf", archive, member])
-        .stderr(Stdio::inherit())
-        .status()
-        .await?;
-    if !status.success()
-        || !tokio::fs::symlink_metadata(stage.join(member))
-            .await?
-            .file_type()
-            .is_file()
+    extract(profile, stage, archive, member, regular_member).await?;
+    if !tokio::fs::symlink_metadata(stage.join(member))
+        .await?
+        .file_type()
+        .is_file()
     {
         return Err("Windows could not extract a regular CLI executable".into());
     }
@@ -544,13 +470,19 @@ async fn download_checked<D: Digest>(
     let mut response = crate::http_client::https()
         .get(url)
         .timeout(INSTALL_LIMIT)
+        .header(reqwest::header::USER_AGENT, "Genmubot CLI installer")
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
     let mut out = tokio::fs::File::create(file).await?;
     let mut length = 0;
     let mut digest = D::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         length += chunk.len();
         if length > 512 * 1024 * 1024 {
             return Err("CLI download is too large".into());
@@ -591,7 +523,7 @@ async fn install_cursor(profile: &Profile) -> Result<(), Box<dyn std::error::Err
         .ok_or("Cursor's Windows release has no SHA256 checksum")?;
     let stage = PathBuf::from(std::env::var_os(INSTALL_STAGE).ok_or("Missing CLI install stage")?);
     download_checked::<Sha256>(&package, &stage.join("cursor.zip"), &checksum).await?;
-    extract_tree(profile, &stage, "cursor.zip", CURSOR_ROOT).await?;
+    extract(profile, &stage, "cursor.zip", CURSOR_ROOT, regular_tree).await?;
     let candidate = stage.join(CURSOR_ROOT);
     verify_cursor(profile, &candidate, &version).await?;
     let root = readiness::windows_managed_cursor_root()
@@ -656,15 +588,7 @@ async fn install_opencode(profile: &Profile) -> Result<(), Box<dyn std::error::E
     let selected = download_opencode(&archive, target.as_deref()).await?;
     extract_native(profile, &stage, "opencode.zip", "opencode.exe").await?;
     let candidate = stage.join("opencode.exe");
-    let output = windows_setup_cli(profile, &candidate)
-        .arg("--version")
-        .output()
-        .await?;
-    if !output.status.success()
-        || updates::version(&String::from_utf8_lossy(&output.stdout)) != Some(selected)
-    {
-        return Err("OpenCode executable does not match the selected release".into());
-    }
+    verify_version(profile, &candidate, &selected).await?;
     // The staging directory is on the same filesystem, so discovery never sees a partial binary.
     replace_native(&candidate, &destination).await?;
     Ok(())
