@@ -1988,10 +1988,7 @@ fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_error
         s.bots[0]["backups"] = json!(["vendor:ollama"]);
     });
     rt.frame(0.0);
-    assert_eq!(
-        hint(&rt).as_deref(),
-        Some("额度用完或服务临时异常时，按顺序自动切换。")
-    );
+    assert!(rt.find("bot-backup-hint").is_none());
     tap(&mut rt, "bot-backup-1-trigger");
     tap(&mut rt, "option2");
     assert!(
@@ -2354,7 +2351,7 @@ fn access_overview_opens_one_section_and_resets_on_bot_switch() {
         .into_iter()
         .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
         .and_then(|e| e.label);
-    assert_eq!(badge.as_deref(), Some("1/2 已启用"));
+    assert_eq!(badge.as_deref(), Some("1\u{2003}2 已启用"));
 
     rt.update(|s, _| {
         let open = TextEdit::new("bot-stale-select");
@@ -2605,7 +2602,7 @@ fn connectors_sort_enabled_first_and_collapse_overflow_beyond_six_disabled() {
         .into_iter()
         .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
         .and_then(|e| e.label);
-    assert_eq!(badge.as_deref(), Some("2/10 已启用"));
+    assert_eq!(badge.as_deref(), Some("2\u{2003}10 已启用"));
 
     // Enabled connectors sort above disabled ones while preserving relative order.
     let y = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];
@@ -2750,10 +2747,10 @@ fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access()
             .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
             .and_then(|e| e.label)
     };
-    assert_eq!(badge(&rt).as_deref(), Some("0/1 已启用"));
+    assert_eq!(badge(&rt).as_deref(), Some("0\u{2003}1 已启用"));
     rt.update(|s, _| s.boot["team"]["mail_allowed"] = json!(true));
     rt.frame(0.0);
-    assert_eq!(badge(&rt).as_deref(), Some("1/1 已启用"));
+    assert_eq!(badge(&rt).as_deref(), Some("1\u{2003}1 已启用"));
 }
 
 #[test]

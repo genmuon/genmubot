@@ -1045,7 +1045,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         for id in members {
             if let Some(member) = s.bots.iter().find(|b| b["id"] == *id) {
                 icons_row = icons_row.child(
-                    crate::art::avatar(s, member, 26., k.dark)
+                    crate::art::avatar(s, member, 24., k.dark)
                         .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
                 );
             }
@@ -1180,19 +1180,16 @@ fn fold_with(
 
 fn context_category_color(k: &Kit, key: super::conversation::ContextCategoryKey) -> rune::Color {
     use super::conversation::ContextCategoryKey::*;
+    use crate::theme::palette::*;
     let hex = match (key, k.dark) {
-        (Messages, false) => "#3B82F6",
-        (Messages, true) => "#60A5FA",
-        (McpTools, false) => "#EA580C",
-        (McpTools, true) => "#FB923C",
-        (SystemTools, false) => "#10B981",
-        (SystemTools, true) => "#34D399",
-        (SystemPrompt, false) => "#F59E0B",
-        (SystemPrompt, true) => "#FBBF24",
-        (Skills, false) => "#6366F1",
-        (Skills, true) => "#818CF8",
-        (Memory, false) => "#64748B",
-        (Memory, true) => "#94A3B8",
+        (Messages, _) => SKY_500,
+        (McpTools, false) => CORAL_500,
+        (McpTools, true) => CORAL_300,
+        (SystemTools, _) => SAGE_500,
+        (SystemPrompt, _) => AMBER_400,
+        (Skills, _) => INDIGO_400,
+        (Memory, false) => SLATE_600,
+        (Memory, true) => GRAPHITE_400,
     };
     crate::theme::parse(hex).unwrap_or(k.c.text_accent)
 }
@@ -1299,7 +1296,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
         .then(|| {
             meter.max_tokens.map(|max| {
                 format!(
-                    "{} / {}",
+                    "{}\u{2003}{}",
                     format_context_tokens(meter.used_tokens),
                     format_context_tokens(max)
                 )
@@ -1506,7 +1503,6 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
         .disabled(disabled || summarizing)
         .min_h(24.0)
         .px(6.0)
-        .mr(-6.0)
         .center_y()
         .radius(crate::theme::radius::SM)
         .hover(crate::theme::hover_fill(k))
@@ -1528,6 +1524,10 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
         .on_press(|s: &mut State| {
             s.queue_handoff_thread();
         });
+    let summarize = match disabled_hint {
+        Some(hint) => summarize.help(hint),
+        None => summarize,
+    };
 
     let remaining_label = meter.free_tokens.and_then(|free| {
         let (label, color) = match meter.tone() {
@@ -1585,14 +1585,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 .min_w(0.0)
                 .gap(2.0)
                 .children(beside.map(|words| row().child(words)))
-                .children(below.map(|words| row().child(words)))
-                .children(disabled_hint.map(|hint| {
-                    text(hint)
-                        .key("chat-side-context-hint")
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(2)
-                })),
+                .children(below.map(|words| row().child(words))),
         )
         .child(summarize);
 
@@ -2492,11 +2485,19 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("chat-side-context-items-memory").is_none());
 
-        // While Bot is running, footer explains why compaction is temporarily disabled.
+        // While Bot is running, compaction button is disabled and explains why via tooltip.
+        let handoff = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("chat-side-context-handoff"))
+                .unwrap()
+        };
         assert!(rt.find("chat-side-context-hint").is_none());
+        assert!(!handoff(&rt).disabled);
         rt.update(|s, _| s.running = true);
         rt.frame(0.0);
-        assert!(rt.find("chat-side-context-hint").is_some());
+        assert!(rt.find("chat-side-context-hint").is_none());
+        assert!(handoff(&rt).disabled);
     }
 
     #[test]

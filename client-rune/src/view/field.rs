@@ -38,13 +38,17 @@ fn asked(key: &str, edit: &TextEdit) -> String {
     format!("{key}\n{:x}", KEYED.hash_one(&edit.text))
 }
 
-/// How a field stands: being typed in, and marked while it is the one [`ask_for`] stopped at.
-pub(crate) fn state(s: &State, key: &str, edit: &TextEdit) -> crate::theme::Field {
-    let marked = edit.focused
+/// Whether [`ask_for`] stopped at `key` and its text has not changed yet.
+pub(crate) fn marked(s: &State, key: &str, edit: &TextEdit) -> bool {
+    edit.focused
         && s.edits
             .get(MISSING)
-            .is_some_and(|at| at.text == asked(key, edit));
-    crate::theme::Field::new(edit.focused).invalid(marked)
+            .is_some_and(|at| at.text == asked(key, edit))
+}
+
+/// How a field stands: being typed in, and marked while it is the one [`ask_for`] stopped at.
+pub(crate) fn state(s: &State, key: &str, edit: &TextEdit) -> crate::theme::Field {
+    crate::theme::Field::new(edit.focused).invalid(marked(s, key, edit))
 }
 
 pub(crate) fn field(k: &Kit, label: impl Into<String>, optional: bool, control: El) -> El {

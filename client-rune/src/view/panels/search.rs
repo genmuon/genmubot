@@ -754,14 +754,11 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         results = results.child(crate::view::loading(k));
     } else if let Some(error) = &s.search.error {
         results = results.child(crate::view::notice::danger(k, error.as_str()));
-    } else if total_items == 0 {
-        let note = if words.is_empty() {
-            match s.search.scope {
-                SearchScope::Space => "输入关键词搜索资料空间",
-                SearchScope::Memory => "输入关键词搜索记忆与技能",
-                _ => "没有找到",
-            }
-        } else if !s.ready {
+    } else if total_items == 0
+        && (!words.is_empty()
+            || !matches!(s.search.scope, SearchScope::Space | SearchScope::Memory))
+    {
+        let note = if !words.is_empty() && !s.ready {
             "后台未连接，暂时无法搜索"
         } else {
             "没有找到"
@@ -885,30 +882,22 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
 fn chat_row(s: &State, bot: &Value, hit: SearchHit, key: String, selected: bool, k: &Kit) -> El {
     let name = bot["name"].as_str().unwrap_or("Bot");
     let preview = collapse_preview(&hit.text);
-    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
-        text(name)
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .truncate(),
-    );
-    let label = if preview.is_empty() {
-        name.to_owned()
+    let title = text(name)
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1);
+    let (label, description) = if preview.is_empty() {
+        (name.to_owned(), title.grow(1.0).min_w(0.0))
     } else {
-        let a11y = format!("{name} {preview}");
-        description = description.child(
-            text(preview)
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .wrap_anywhere()
-                .max_lines(2),
-        );
-        a11y
+        (
+            format!("{name} {preview}"),
+            crate::view::titled(k, title, &preview, crate::theme::row_caption(k, selected)),
+        )
     };
     crate::view::list_row::pressable(k, selected)
         .key(key)
         .label(label)
-        .min_h(54.0)
+        .min_h(44.0)
         .child(crate::art::avatar(s, bot, 24.0, k.dark))
         .child(description)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -1012,27 +1001,20 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
         Some(snippet) => format!("{shown_path}\u{2003}{snippet}"),
         None => shown_path,
     };
-    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(
-        text(display_name.clone())
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .truncate(),
-    );
-    if !subtitle.is_empty() {
-        description = description.child(
-            text(subtitle.clone())
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .wrap_anywhere()
-                .max_lines(2),
-        );
-    }
+    let title = text(display_name.clone())
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1);
+    let description = if subtitle.is_empty() {
+        title.grow(1.0).min_w(0.0)
+    } else {
+        crate::view::titled(k, title, &subtitle, crate::theme::row_caption(k, selected))
+    };
     let target = hit.clone();
     crate::view::list_row::pressable(k, selected)
         .key(key)
         .label(format!("{display_name} {subtitle}"))
-        .min_h(54.0)
+        .min_h(44.0)
         .child(lead)
         .child(description)
         .on_press(move |s: &mut State| open_space_hit(s, &target))
@@ -1060,7 +1042,7 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
     } else {
         kind_label.clone()
     };
-    let title = match bot {
+    let title_words = match bot {
         Some(bot) if hit.kind != "shared_memory" => format!("{bot}\u{2003}{base_name}"),
         _ => base_name,
     };
@@ -1076,60 +1058,39 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
         .a11y_hidden();
 
-    let badge = row()
-        .px(6.0)
-        .py(1.0)
-        .radius(crate::theme::radius::PILL)
-        .fill(crate::theme::well_fill(k))
-        .child(
-            text(kind_label.clone())
-                .font(font(k, 12.0, 500.0))
-                .color(crate::theme::row_caption(k, selected))
-                .max_lines(1),
-        );
-
-    let top = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(
-            text(title.clone())
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .max_lines(1)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(badge);
-
     let snippet = hit
         .snippet
         .as_deref()
         .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(collapse_preview)
         .filter(|text| !text.is_empty());
-    let mut description = col().grow(1.0).min_w(0.0).gap(3.0).child(top);
-    if let Some(snippet) = snippet {
-        description = description.child(
-            text(snippet.to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::row_caption(k, selected))
-                .max_lines(2)
-                .wrap_anywhere(),
-        );
-    }
+    let caption_color = crate::theme::row_caption(k, selected);
+    let title = text(title_words.clone())
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .max_lines(1);
+    let description = match snippet.as_deref() {
+        Some(words) => crate::view::titled(k, title, words, caption_color),
+        None => title.grow(1.0).min_w(0.0),
+    };
+    let kind_caption = text(kind_label.clone())
+        .font(font(k, 12.0, 400.0))
+        .color(caption_color)
+        .max_lines(1);
 
-    let a11y_label = match snippet {
-        Some(snippet) => format!("{title} {kind_label} {snippet}"),
-        None => format!("{title} {kind_label}"),
+    let a11y_label = match snippet.as_deref() {
+        Some(snippet) => format!("{title_words} {kind_label} {snippet}"),
+        None => format!("{title_words} {kind_label}"),
     };
     let target = hit.clone();
     crate::view::list_row::pressable(k, selected)
         .key(key)
         .label(a11y_label)
-        .min_h(54.0)
+        .min_h(44.0)
         .child(lead)
         .child(description)
+        .child(kind_caption)
         .on_press(move |s: &mut State| open_memory_hit(s, &target))
 }
 
@@ -1632,8 +1593,8 @@ mod tests {
             .unwrap()
             .rect;
         assert!(
-            chat_preview[1] > chat_row_rect[1] + 16.0,
-            "chat preview should stack below title"
+            chat_row_rect[3] <= 48.0 && chat_preview[1] >= chat_row_rect[1],
+            "chat preview renders inline on the 44pt titled row"
         );
         let space_title = find_text("tokyo-notes.md");
         let space_preview = elements
@@ -1646,8 +1607,8 @@ mod tests {
             .expect("collapsed space preview")
             .rect;
         assert!(
-            space_preview[1] >= space_title[1] + space_title[3] - 1.0,
-            "space preview should stack below title"
+            (space_preview[1] - space_title[1]).abs() <= 4.0,
+            "space preview renders inline beside title"
         );
 
         // Activating a loaded chat hit scrolls in place without reloading or wiping the draft.

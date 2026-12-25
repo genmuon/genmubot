@@ -541,7 +541,7 @@ fn button<S: 'static>(s: &State, k: &Kit, id: &str) -> Option<(String, String, E
         .flatten()
         .and_then(|(id, _)| s.bots.iter().find(|b| b["id"] == id.as_str()));
     if let Some(bot) = bot {
-        let face = crate::art::avatar_in::<S>(s, bot, 18.0, k.dark).a11y_hidden();
+        let face = crate::art::avatar_in::<S>(s, bot, 20.0, k.dark).a11y_hidden();
         return Some((tr("问 Bot"), t("问 {0}", &[&named(bot).1]), face));
     }
     let (label, glyph) = match id {

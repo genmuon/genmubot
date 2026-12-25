@@ -677,7 +677,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
                         super::select_quality(s, preset);
                     },
                 )
-                .detail(preset.detail())
+                .help(preset.detail())
                 .checked(s.screen.quality == preset);
         }
         layer.extend(hung_menu(s, k, QUALITY_MENU, &tr("画质"), menu, 220.0));
@@ -729,7 +729,11 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
                 },
             )
             .icon(&icons::UPLOAD)
-            .disabled(!held || clip_busy)
+            .disabled(!held || clip_busy);
+        if !held {
+            menu = menu.help(tr("接管操作后可用"));
+        }
+        menu = menu
             .item(
                 "screen-clip-pull",
                 tr("拉取剪贴板"),
@@ -754,7 +758,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
             .checked(s.screen.auto_clipboard)
             .disabled(!held);
         if !held {
-            menu = menu.detail(tr("接管操作后可用"));
+            menu = menu.help(tr("接管操作后可用"));
         }
         layer.extend(hung_menu(s, k, CLIPBOARD_MENU, &tr("剪贴板"), menu, 200.0));
     } else if select_open(s, ACTIONS_MENU) {
@@ -765,32 +769,28 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
         let search_key = if remote_mac { "cmd+space" } else { "win" };
         let copy_key = if remote_mac { "cmd+c" } else { "ctrl+c" };
         let paste_key = if remote_mac { "cmd+v" } else { "ctrl+v" };
-        let mut menu = Menu::new(240.0);
-        if !held {
-            menu = menu
-                .raw(
-                    row().w_full().h(24.0).px(10.0).center_y().child(
-                        text(tr("接管操作后可用"))
-                            .font(crate::theme::font(k, 12.0, 400.0))
-                            .color(k.c.text_muted),
-                    ),
-                    220.0,
-                    24.0,
+        let takeover_help = (!held).then(|| tr("接管操作后可用"));
+        let with_help = |mut menu: Menu<State>| {
+            if let Some(help) = takeover_help.as_ref() {
+                menu = menu.help(help.clone());
+            }
+            menu
+        };
+        let mut menu = with_help(
+            Menu::new(240.0)
+                .item(
+                    "screen-act-switch",
+                    tr("切换窗口"),
+                    move |s: &mut State| {
+                        toggle_select(s, ACTIONS_MENU);
+                        send(s, serde_json::json!({"kind":"key","key":switch_key}));
+                    },
                 )
-                .sep();
-        }
-        menu = menu
-            .item(
-                "screen-act-switch",
-                tr("切换窗口"),
-                move |s: &mut State| {
-                    toggle_select(s, ACTIONS_MENU);
-                    send(s, serde_json::json!({"kind":"key","key":switch_key}));
-                },
-            )
-            .detail(if remote_mac { "Cmd+Tab" } else { "Alt+Tab" })
-            .disabled(!held)
-            .item(
+                .detail(if remote_mac { "Cmd+Tab" } else { "Alt+Tab" })
+                .disabled(!held),
+        );
+        menu = with_help(
+            menu.item(
                 "screen-act-desktop",
                 tr("回到桌面"),
                 move |s: &mut State| {
@@ -799,36 +799,45 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
                 },
             )
             .detail(if remote_mac { "Cmd+F3" } else { "Win+D" })
-            .disabled(!held)
-            .item("screen-act-search", tr("搜索"), move |s: &mut State| {
+            .disabled(!held),
+        );
+        menu = with_help(
+            menu.item("screen-act-search", tr("搜索"), move |s: &mut State| {
                 toggle_select(s, ACTIONS_MENU);
                 send(s, serde_json::json!({"kind":"key","key":search_key}));
             })
             .detail(if remote_mac { "Cmd+Space" } else { "Win" })
-            .disabled(!held)
-            .item("screen-act-copy", tr("复制"), move |s: &mut State| {
+            .disabled(!held),
+        );
+        menu = with_help(
+            menu.item("screen-act-copy", tr("复制"), move |s: &mut State| {
                 toggle_select(s, ACTIONS_MENU);
                 send(s, serde_json::json!({"kind":"key","key":copy_key}));
             })
-            .disabled(!held)
-            .item("screen-act-paste", tr("粘贴"), move |s: &mut State| {
+            .disabled(!held),
+        );
+        menu = with_help(
+            menu.item("screen-act-paste", tr("粘贴"), move |s: &mut State| {
                 toggle_select(s, ACTIONS_MENU);
                 send(s, serde_json::json!({"kind":"key","key":paste_key}));
             })
-            .disabled(!held)
-            .sep()
-            .item("screen-act-wake", tr("唤醒屏幕"), |s: &mut State| {
-                toggle_select(s, ACTIONS_MENU);
-                ask(s, Ask::Power("wake"));
-            })
-            .item("screen-act-lock", tr("锁定屏幕"), |s: &mut State| {
-                toggle_select(s, ACTIONS_MENU);
-                if can_input(s) {
-                    s.screen.confirm_lock = true;
-                }
-            })
-            .danger()
-            .disabled(!held);
+            .disabled(!held),
+        );
+        menu = with_help(
+            menu.sep()
+                .item("screen-act-wake", tr("唤醒屏幕"), |s: &mut State| {
+                    toggle_select(s, ACTIONS_MENU);
+                    ask(s, Ask::Power("wake"));
+                })
+                .item("screen-act-lock", tr("锁定屏幕"), |s: &mut State| {
+                    toggle_select(s, ACTIONS_MENU);
+                    if can_input(s) {
+                        s.screen.confirm_lock = true;
+                    }
+                })
+                .danger()
+                .disabled(!held),
+        );
         layer.extend(hung_menu(s, k, ACTIONS_MENU, &tr("快捷操作"), menu, 210.0));
     }
     layer

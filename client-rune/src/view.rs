@@ -1460,7 +1460,7 @@ fn button_off(
     crate::theme::Button::new(caption)
         .disabled(off)
         .on_press(action)
-        .build(k)
+        .build_wrapped(k)
         .key(key)
 }
 
@@ -1487,7 +1487,7 @@ fn ghost_off(
         .variant(rune_kit::ButtonVariant::Ghost)
         .disabled(off)
         .on_press(action)
-        .build(k)
+        .build_wrapped(k)
         .key(key)
 }
 
@@ -1530,7 +1530,11 @@ pub fn empty_state(s: &State, k: &Kit, glyph: &'static rune::Icon, title: &str, 
         .child(
             text(title.to_owned())
                 .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere()
+                .align(rune::Align::Center),
         )
 }
 
@@ -1550,7 +1554,11 @@ pub fn empty_note(k: &Kit, line: &str) -> El {
         .child(
             text(tr(line))
                 .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere()
+                .align(rune::Align::Center),
         )
 }
 

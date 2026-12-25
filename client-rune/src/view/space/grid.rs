@@ -1168,18 +1168,20 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
                 chips(data, field, value)
             };
             for (word, at) in names.into_iter().zip(items(value)) {
-                let mut tag = if matches!(kind, "select" | "multi") {
+                let tag = if matches!(kind, "select" | "multi") {
                     option_tag(k, field, &word)
-                } else {
-                    badge::badge(word.clone(), badge::Tone::Plain, k)
-                };
-                if kind == "file" {
+                } else if kind == "file" {
                     let path = path.clone();
-                    tag = tag
+                    badge::badge(word.clone(), badge::Tone::Plain, k)
                         .role("link")
                         .label(word)
-                        .on_press(move |s: &mut State| open_file(s, &path, &at));
-                }
+                        .on_press(move |s: &mut State| open_file(s, &path, &at))
+                } else {
+                    text(word)
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(1)
+                };
                 tags = tags.child(tag);
             }
             tags
@@ -1197,6 +1199,11 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
         path.clone(),
         (path.clone(), entryid.clone(), field_id.clone()),
     );
+    let content = if others.is_some() {
+        content.min_w(0.0).shrink()
+    } else {
+        content.grow(1.0).min_w(0.0)
+    };
     let mut cell = row()
         .key(key)
         .role("gridcell")
@@ -1204,8 +1211,9 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
         .w(COL)
         .h_full()
         .px(10.0)
+        .gap(6.0)
         .center_y()
-        .child(content.grow(1.0).min_w(0.0))
+        .child(content)
         .on_press(move |s: &mut State| {
             choose(s, &pick, Some((entryid.clone(), field_id.clone())));
         })
@@ -1215,13 +1223,16 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
             start(s, path, None);
         });
     if let Some(others) = others {
-        let mut tags = row().pin(None, Some(-8.0), Some(4.0), None).gap(2.0);
+        let mut tags = row().gap(2.0).center_y();
         for (name, color) in others {
             cell = cell.outline(1.5, -1.5, *color);
             tags = tags.child(
                 text(name.clone())
                     .font(font(k, 12.0, 500.0))
-                    .color(crate::theme::parse("#1d1d1f").unwrap_or(Color::BLACK))
+                    .color(
+                        crate::theme::parse(crate::theme::palette::GRAPHITE_900)
+                            .unwrap_or(Color::BLACK),
+                    )
                     .max_lines(1)
                     .px(4.0)
                     .radius(crate::theme::radius::XS)

@@ -111,12 +111,11 @@ fn status(task: &Value) -> String {
     })
 }
 
-fn status_tone(task: &Value) -> badge::Tone {
-    match task["status"].as_str() {
-        Some("completed") => badge::Tone::Success,
-        Some("running") => badge::Tone::Iris,
-        Some("failed" | "cancelled") => badge::Tone::Danger,
-        _ => badge::Tone::Plain,
+fn status_el(task: &Value, k: &Kit) -> El {
+    if matches!(task["status"].as_str(), Some("failed" | "cancelled")) {
+        badge::badge(status(task), badge::Tone::Danger, k)
+    } else {
+        caption(k, status(task))
     }
 }
 
@@ -132,7 +131,7 @@ fn byline(k: &Kit, s: &State, bot: &Value) -> El {
         .center_y()
         .gap(6.0)
         .min_w(0.0)
-        .child(crate::art::avatar(s, bot, 22.0, k.dark))
+        .child(crate::art::avatar(s, bot, 24.0, k.dark))
         .child(
             text(bot_name(bot))
                 .font(font(k, 13.0, 500.0))
@@ -254,19 +253,19 @@ fn detail(k: &Kit, s: &State, p: &Value, i: usize) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(byline(k, s, member(s, &task["bot_id"])).grow(1.0))
-                .children(
-                    (p["phase"] != "proposed")
-                        .then(|| badge::badge(status(task), status_tone(task), k)),
-                )
-                .child(icon_key::icon_key(
-                    "coord-close",
-                    tr("收起"),
-                    &icons::X,
-                    28.0,
-                    k,
-                    icon_key::Look::inline(),
-                    |s| s.collaboration_ui.detail = None,
-                )),
+                .children((p["phase"] != "proposed").then(|| status_el(task, k)))
+                .child(
+                    icon_key::icon_key(
+                        "coord-close",
+                        tr("收起"),
+                        &icons::X,
+                        28.0,
+                        k,
+                        icon_key::Look::inline(),
+                        |s| s.collaboration_ui.detail = None,
+                    )
+                    .help(tr("收起")),
+                ),
         )
         .child(
             text(title(task))
@@ -747,7 +746,7 @@ pub(super) fn content(
     let n = tasks.iter().filter(|t| t["status"] == "completed").count();
     let count = reporting(p)
         .map(tr)
-        .unwrap_or_else(|| t("{0}/{1} 完成", &[&n.to_string(), &tasks.len().to_string()]));
+        .unwrap_or_else(|| format!("{n}\u{2003}{}\u{2003}{}", tasks.len(), tr("已完成")));
     let heading = header(s, k, p, width, &count, n as f32 / tasks.len() as f32);
     let page = col()
         .key("coord-work")

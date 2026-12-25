@@ -105,7 +105,7 @@ pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
         let (mark, height) = if nap {
             (
                 text("z")
-                    .font(font(k, 14.0, 700.0))
+                    .font(font(k, 14.0, 600.0))
                     .color(accent)
                     .key(format!("dot-{i}")),
                 line(k, 14.0) * 1.4,
@@ -705,7 +705,7 @@ impl Textarea {
                 .center_y()
                 .justify_end()
                 .child(
-                    text(format!("{used} / {limit}"))
+                    text(format!("{used}\u{2003}{limit}"))
                         .key("count")
                         .font(tnum(font(k, 12.0, 400.0)))
                         .color(if used > limit {

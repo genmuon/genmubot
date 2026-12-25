@@ -789,8 +789,7 @@ fn nav_identity(s: &State, k: &Kit, bot: &Value) -> El {
             .max_lines(2),
     );
     if bot["main"] == true {
-        meta =
-            meta.child(super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k).self_start());
+        meta = meta.child(muted(tr("主 Bot"), k).self_start());
     }
     row()
         .w_full()
@@ -1047,17 +1046,22 @@ fn restore_hidden_row(k: &Kit, id: &str, disabled: bool) -> El {
 }
 
 fn submit_rename(s: &mut State, bot: &str) {
-    if !locked(s) && bot_name_error(&s.bot_details.name.text).is_none() {
-        let name: String = s.bot_details.name.text.trim().into();
-        s.bot_details.rename_pending = Some((bot.to_owned(), name.clone()));
-        queue(
-            s,
-            BotAction::Rename {
-                bot: bot.to_owned(),
-                name,
-            },
-        );
+    if locked(s) {
+        return;
     }
+    if bot_name_error(&s.bot_details.name.text).is_some() {
+        super::field::ask_for(s, "bot-name-input", |s| &mut s.bot_details.name);
+        return;
+    }
+    let name: String = s.bot_details.name.text.trim().into();
+    s.bot_details.rename_pending = Some((bot.to_owned(), name.clone()));
+    queue(
+        s,
+        BotAction::Rename {
+            bot: bot.to_owned(),
+            name,
+        },
+    );
 }
 
 fn rename_controls(
@@ -1067,10 +1071,15 @@ fn rename_controls(
     disabled: bool,
     enter_saves: bool,
 ) -> (El, El, El, Option<&'static str>) {
-    let err = bot_name_error(&s.bot_details.name.text);
+    let raw_err = bot_name_error(&s.bot_details.name.text);
+    let show_err = !s.bot_details.name.focused
+        || super::field::marked(s, "bot-name-input", &s.bot_details.name);
+    let err = show_err.then_some(raw_err).flatten();
     let key_target = id.to_owned();
     let save_target = id.to_owned();
-    let input = crate::theme::well(
+    let mut field_state = super::field::state(s, "bot-name-input", &s.bot_details.name);
+    field_state.invalid |= err.is_some();
+    let input = crate::theme::well_state(
         k,
         TextInput::new(&s.bot_details.name)
             .label(tr("Bot 名称"))
@@ -1079,6 +1088,7 @@ fn rename_controls(
             .on_edit(|s: &mut State| &mut s.bot_details.name)
             .on_key(move |s: &mut State, event, _| match event.key {
                 rune::Key::Escape => {
+                    s.edits.remove("missing-field");
                     s.bot_details.renaming = false;
                     s.bot_details.rename_pending = None;
                     true
@@ -1091,18 +1101,15 @@ fn rename_controls(
             })
             .plain()
             .build(k),
-        s.bot_details.name.focused,
+        field_state,
     )
     .key("bot-name-input");
-    let save = button(
-        k,
-        "bot-name-save",
-        tr("保存"),
-        disabled || err.is_some(),
-        move |s| submit_rename(s, &save_target),
-    )
+    let save = button(k, "bot-name-save", tr("保存"), disabled, move |s| {
+        submit_rename(s, &save_target)
+    })
     .default_button();
     let cancel = super::panels::quiet_action(k, "bot-name-cancel", "取消", disabled, |s| {
+        s.edits.remove("missing-field");
         s.bot_details.renaming = false;
         s.bot_details.rename_pending = None;
     });
@@ -1170,19 +1177,19 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     profile_actions(k, bot, &id, disabled, &mut items);
     section = section.child(rows(k, items));
     if bot["main"] != true && bot["special"].is_null() {
-        section = section.child(
-            crate::theme::Button::new(tr("删除这个 Bot"))
-                .danger_ghost()
-                .control_size(ControlSize::Small)
-                .disabled(disabled || bot["can_change_provider"] == false)
-                .on_press(start_delete)
-                .build(k)
-                .key("bot-details-delete")
-                .self_start(),
-        );
-        if bot["can_change_provider"] == false {
-            section = section.child(card(k).child(muted(tr("Bot 正在工作，请停止后再删除。"), k)));
+        let busy_working = bot["can_change_provider"] == false;
+        let mut delete_btn = crate::theme::Button::new(tr("删除这个 Bot"))
+            .danger_ghost()
+            .control_size(ControlSize::Small)
+            .disabled(disabled || busy_working)
+            .on_press(start_delete)
+            .build(k)
+            .key("bot-details-delete")
+            .self_start();
+        if busy_working {
+            delete_btn = delete_btn.help(tr("Bot 正在工作，请停止后再删除。"));
         }
+        section = section.child(delete_btn);
     }
     section
 }
@@ -1212,6 +1219,7 @@ fn bot_name_error(text: &str) -> Option<&'static str> {
 
 /// The name being edited where it stands, the caret in it.
 fn start_rename(s: &mut State, name: &str) {
+    s.edits.remove("missing-field");
     s.bot_details.name = TextEdit::new(name);
     s.bot_details.name.focused = true;
     s.bot_details.renaming = true;
@@ -1346,10 +1354,11 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
             title = crate::theme::focus_ring(k, title, radius::MD);
         }
         if main {
-            row().center_y().child(title.shrink()).child(
-                super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
-                    .key("bot-side-main-tag"),
-            )
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(title.shrink())
+                .child(muted(tr("主 Bot"), k).key("bot-side-main-tag"))
         } else {
             title
         }

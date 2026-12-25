@@ -1196,7 +1196,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                     .gap(6.0)
                     .center_y()
                     .child(
-                        rune::icon(&icons::USERS, 15.0)
+                        rune::icon(&icons::USERS, 16.0)
                             .key("team-group-icon")
                             .color(k.c.icon_base)
                             .a11y_hidden(),

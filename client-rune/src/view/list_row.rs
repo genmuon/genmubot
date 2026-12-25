@@ -40,3 +40,60 @@ pub fn boxed(k: &Kit, e: El) -> El {
         .press(super::menu::sunken(k))
         .focus_ring(1.5, -1.5, k.c.border_focus)
 }
+
+/// A full-width setting row whose switch toggles when pressing anywhere on the row.
+pub fn switch_row(
+    k: &Kit,
+    key: impl rune::memo::IntoMemoKey,
+    title: impl Into<String>,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut crate::model::State) + 'static,
+) -> El {
+    switch_row_with(k, key, title, None, checked, disabled, on_toggle)
+}
+
+pub(crate) fn switch_row_with(
+    k: &Kit,
+    key: impl rune::memo::IntoMemoKey,
+    title: impl Into<String>,
+    lead: Option<El>,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut crate::model::State) + 'static,
+) -> El {
+    let title = title.into();
+    let label_font = crate::theme::font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2));
+    let mut line = row()
+        .key(key)
+        .role("switch")
+        .label(title.clone())
+        .checked(checked)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .w_full()
+        .min_h(36.0)
+        .px(10.0)
+        .py(3.0)
+        .gap(12.0)
+        .center_y()
+        .radius(crate::theme::radius::MD);
+    if let Some(lead) = lead {
+        line = line.child(lead);
+    }
+    line = line
+        .child(
+            rune::text(title)
+                .font(label_font)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .a11y_hidden(),
+        )
+        .child(crate::theme::switch_track(checked, disabled, k));
+    if disabled {
+        return line.opacity(0.5);
+    }
+    states(k, line, false).on_press(on_toggle)
+}

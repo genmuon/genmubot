@@ -238,16 +238,11 @@ pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
             .key("mail-signature"),
     ));
     // Under the two fields it saves: the folder boxes and the switch below save themselves.
-    let dirty = if s.mail.settings_page {
-        !mail_profile_changes(b).is_empty()
-    } else {
-        !mail_settings_changes(b).is_empty()
-    };
     rows.push(row().w_full().justify_end().child(btn(
         s,
         "mail-save-settings",
         "保存",
-        blocked || !dirty,
+        blocked,
         k,
         save_mail_profile_or_settings,
     )));

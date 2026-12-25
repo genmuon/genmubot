@@ -35,18 +35,18 @@ fn build(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El {
             .child(
                 el().absolute(side * 0.3, side * 0.3)
                     .size(side * 0.4, side * 0.4)
-                    .radius(side * 0.2)
+                    .radius(crate::theme::radius::PILL)
                     .border(1.5, success)
                     .sequence(rune::Sequence::new(&RING)),
             )
             .child(
-                rune::icon(&icons::CHECK, 15.0)
+                rune::icon(&icons::CHECK, 16.0)
                     .color(success)
                     .sequence(rune::Sequence::new(&POP)),
             )
     } else {
         el().size(side, side).center().child(
-            rune::icon(&icons::COPY, 15.0)
+            rune::icon(&icons::COPY, 16.0)
                 .color(k.c.icon_base)
                 .group_color(k.c.text_accent),
         )

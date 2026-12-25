@@ -188,6 +188,16 @@ fn toggle(
         .build(k)
         .key(key)
 }
+fn switch_line(
+    k: &Kit,
+    key: impl rune::memo::IntoMemoKey,
+    title: impl Into<String>,
+    checked: bool,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::view::list_row::switch_row(k, key, title, checked, disabled, press).min_h(32.0)
+}
 /// The open select's menu, mounted over the card.
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
     let mut layer = Vec::new();
@@ -429,14 +439,14 @@ fn security_selects(
         rows.extend(panels::team_scope_retry(s, k));
         let target = id;
         let private = bot["team"]["private"] == true;
-        rows.push(line("允许私密聊天", k).child(toggle(
+        rows.push(switch_line(
             k,
             "bot-private-chat",
             tr("允许私密聊天"),
             private,
             disabled,
             move |s| change_sharing(s, &target, json!({"private":!private})),
-        )));
+        ));
     }
     rows
 }
@@ -694,18 +704,6 @@ fn runtime_selects(
                     layer.as_deref_mut(),
                 ),
             ));
-        }
-        if !backups.is_empty() {
-            let hint = tr("额度用完或服务临时异常时，按顺序自动切换。");
-            rows.push(
-                col().w_full().min_w(0.0).padding(8.0).child(
-                    muted(hint, k)
-                        .key("bot-backup-hint")
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                ),
-            );
         }
     }
     rows
@@ -1128,11 +1126,7 @@ fn ssh_target_row(
         ))
         .children(production.then(|| {
             crate::view::badge::badge(tr("正式环境"), crate::view::badge::Tone::Warning, k)
-        }))
-        .children(
-            (!can_command)
-                .then(|| crate::view::badge::badge("SFTP", crate::view::badge::Tone::Plain, k)),
-        );
+        }));
     let meta = (!key_title.is_empty()).then(|| {
         row()
             .w_full()
@@ -1161,7 +1155,7 @@ fn ssh_target_row(
             let label = tr(label);
             let restricted = field == "command" && !can_command;
             let on = !restricted && target[field] == true;
-            ssh_grant_chip(
+            let chip = ssh_grant_chip(
                 k,
                 format!("bot-ssh-target-{id}-{field}"),
                 format!("{name}, {label}"),
@@ -1169,7 +1163,12 @@ fn ssh_target_row(
                 on,
                 disabled || restricted,
                 move |s| set_ssh_grant(s, &path, &id, field),
-            )
+            );
+            if restricted {
+                chip.help(tr("此连接仅允许 SFTP。"))
+            } else {
+                chip
+            }
         }));
     Some(
         col()
@@ -1179,13 +1178,7 @@ fn ssh_target_row(
             .py(10.0)
             .gap(8.0)
             .child(col().w_full().gap(3.0).child(header).children(meta))
-            .child(switches)
-            .children((!can_command).then(|| {
-                text(tr("此连接仅允许 SFTP。"))
-                    .font(font(k, 13.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere()
-            })),
+            .child(switches),
     )
 }
 
@@ -1196,27 +1189,36 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
         let can_manage = manage_ssh(s, answer);
         if let Some(enabled) = answer["ssh_enabled"].as_bool() {
             let target = path.clone();
-            let mut ssh_row = line("SSH / SFTP", k);
-            if !can_manage {
-                ssh_row = ssh_row.child(muted(tr("仅管理员可修改"), k));
-            }
-            ssh_row = ssh_row.child(toggle(
-                k,
-                "bot-ssh-toggle",
-                tr("SSH / SFTP"),
-                enabled,
-                disabled || !can_manage,
-                move |s| {
-                    if locked(s) || !can_manage {
-                        return;
-                    }
-                    s.dispatch(Action::Team {
-                        path: target.clone(),
-                        change: TeamChange::Put(json!({"enabled": !enabled})),
-                        reply: TeamReply::ReloadOnError(target.clone()),
-                    });
-                },
-            ));
+            let ssh_row = if can_manage {
+                switch_line(
+                    k,
+                    "bot-ssh-toggle",
+                    tr("SSH / SFTP"),
+                    enabled,
+                    disabled,
+                    move |s| {
+                        if locked(s) {
+                            return;
+                        }
+                        s.dispatch(Action::Team {
+                            path: target.clone(),
+                            change: TeamChange::Put(json!({"enabled": !enabled})),
+                            reply: TeamReply::ReloadOnError(target.clone()),
+                        });
+                    },
+                )
+            } else {
+                line("SSH / SFTP", k)
+                    .child(muted(tr("仅管理员可修改"), k))
+                    .child(toggle(
+                        k,
+                        "bot-ssh-toggle",
+                        tr("SSH / SFTP"),
+                        enabled,
+                        true,
+                        |_| {},
+                    ))
+            };
             section = section.child(rows(k, vec![ssh_row]).key("bot-ssh-controls"));
         }
         let available = can_manage
@@ -1461,8 +1463,7 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
                         genmubot_client_core::i18n::t("对话 {0}", &[&short])
                     }
                 });
-            let tag = crate::view::badge::badge(thread_label, crate::view::badge::Tone::Plain, k)
-                .key(format!("bot-thread-grant-thread-{index}"));
+            let tag = muted(thread_label, k).key(format!("bot-thread-grant-thread-{index}"));
             render_grant_row(index, grant, "bot-thread-grant", 15, tag)
         });
         section = section
@@ -1504,10 +1505,10 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     if !room {
         let target = id.clone();
         let widgets = bot["widgets_enabled"] != false;
-        capabilities.push(line("挂件", k).child(toggle(
+        capabilities.push(switch_line(
             k,
             "bot-widgets",
-            genmubot_client_core::i18n::t("允许使用 {0}", &[&tr("挂件")]),
+            tr("挂件"),
             widgets,
             disabled,
             move |s| {
@@ -1519,16 +1520,16 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                     },
                 )
             },
-        )));
+        ));
     }
     let computer_use = bot["computer_use"] == true;
     let show_computer = crate::capabilities::node_computer_use(s);
     if show_computer {
         let target = id.clone();
-        capabilities.push(line("操作电脑", k).child(toggle(
+        capabilities.push(switch_line(
             k,
             "bot-computer-use",
-            tr("让它操作电脑上的应用"),
+            tr("操作电脑"),
             computer_use,
             disabled,
             move |s| {
@@ -1540,7 +1541,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                     },
                 )
             },
-        )));
+        ));
     }
     if !capabilities.is_empty() {
         page = page.child(rows(k, capabilities));
@@ -1666,13 +1667,10 @@ fn computer_grants<'a>(
                 .py(6.0)
                 .gap(8.0)
                 .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(copy(name, k))
-                        .child(muted(format!("{computer_name}\u{2003}{expiry}"), k)),
-                )
+                .child(crate::view::titled_or_under(
+                    copy(name, k),
+                    muted(format!("{computer_name}\u{2003}{expiry}"), k),
+                ))
                 .child(
                     button(
                         k,
@@ -1830,19 +1828,18 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
             .center_y()
             .flex_wrap()
             .child(
-                col()
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .flex_basis(160.0)
-                    .child(copy(
+                crate::view::titled_or_under(
+                    copy(
                         if id == "mac" {
                             crate::view::primary_computer(s, "/computers")
                         } else {
                             computer["name"].as_str().unwrap_or(&id).to_owned()
                         },
                         k,
-                    ))
-                    .child(muted(status, k)),
+                    ),
+                    muted(status, k),
+                )
+                .flex_basis(160.0),
             );
         if computer["installed"] == true {
             line = line.child(button(
@@ -2047,7 +2044,8 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         let count_label = genmubot_client_core::i18n::t(
             "{0}/{1} 已启用",
             &[&enabled_count.to_string(), &total_count.to_string()],
-        );
+        )
+        .replace('/', "\u{2003}");
         header_end = header_end.child(
             text(count_label.clone())
                 .font(font(k, 12.0, 500.0))
@@ -2094,10 +2092,11 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             ));
     if bot["project_tools_unavailable"] == true {
         section = section.child(
-            card(k).key("bot-project-tools-unavailable").child(muted(
-                tr("这个 Bot 使用你已有的文件夹，当前引擎无法弹出密钥的安全输入框。请勿把密钥发到聊天里。要填写第三方 API 密钥，请新建一个 Bot，让 Genmubot 为它创建工作目录。"),
+            crate::view::notice::caution(
                 k,
-            )),
+                tr("这个 Bot 使用你已有的文件夹，当前引擎无法弹出密钥的安全输入框。请勿把密钥发到聊天里。要填写第三方 API 密钥，请新建一个 Bot，让 Genmubot 为它创建工作目录。"),
+            )
+            .key("bot-project-tools-unavailable"),
         );
     }
     if let Some(error) = error(s, &mailbox_path, k) {
@@ -2162,11 +2161,22 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         let cid = connector["id"].as_str().unwrap_or("").to_owned();
         let target = id.clone();
         let active = connector_enabled(bot, &cid);
-        let mut title = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .child(copy(connector["name"].as_str().unwrap_or(&cid), k));
-        if connector["status"] != "connected" {
+        let cname = connector["name"].as_str().unwrap_or(&cid).to_owned();
+        let changed = cid.clone();
+        if connector["status"] == "connected" {
+            items.push(switch_line(
+                k,
+                format!("bot-connector-{cid}"),
+                cname,
+                active,
+                disabled,
+                move |s| {
+                    if s.bot_details.bot.as_deref() == Some(&target) {
+                        change_connector(s, &target, team, &changed, active);
+                    }
+                },
+            ));
+        } else {
             let mut status = row()
                 .center_y()
                 .flex_wrap()
@@ -2183,28 +2193,28 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
                     },
                 ));
             }
-            title = title.child(status);
+            let title = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(copy(&cname, k))
+                .child(status);
+            items.push(line("", k).child(title).child(toggle(
+                k,
+                format!("bot-connector-{cid}"),
+                genmubot_client_core::i18n::t("允许使用 {0}", &[&cname]),
+                active,
+                disabled,
+                move |s| {
+                    if s.bot_details.bot.as_deref() == Some(&target) {
+                        change_connector(s, &target, team, &changed, active);
+                    }
+                },
+            )));
         }
-        let changed = cid.clone();
-        items.push(line("", k).child(title).child(toggle(
-            k,
-            format!("bot-connector-{cid}"),
-            genmubot_client_core::i18n::t(
-                "允许使用 {0}",
-                &[connector["name"].as_str().unwrap_or(&cid)],
-            ),
-            active,
-            disabled,
-            move |s| {
-                if s.bot_details.bot.as_deref() == Some(&target) {
-                    change_connector(s, &target, team, &changed, active);
-                }
-            },
-        )));
         // Like an agent app's auto-fix: news on the PRs it linked wakes it. PRs are for developers.
         if cid == "github" && active && crate::capabilities::github_auto_follow(s) {
             let (target, on) = (id.clone(), bot["follow_pulls"] == true);
-            items.push(line("自动跟进 PR", k).child(toggle(
+            items.push(switch_line(
                 k,
                 "bot-follow-pulls",
                 tr("自动跟进 PR"),
@@ -2219,7 +2229,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
                         },
                     )
                 },
-            )));
+            ));
         }
         if cid == "github" && active && crate::capabilities::github_repos_config(s) {
             items.extend(repositories(s, k, bot, disabled));
@@ -2241,27 +2251,39 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         let island = mailbox["island"].as_str().unwrap_or("").to_owned();
         let target = id.clone();
         let on = mailbox["on"] == true;
-        let mut mailbox_row = line_raw(mailbox["address"].as_str().unwrap_or(""), k);
+        let address = mailbox["address"].as_str().unwrap_or("").to_owned();
         if mail_blocked {
-            mailbox_row = mailbox_row.child(muted(tr("公司未开放邮箱"), k));
+            items.push(
+                line_raw(&address, k)
+                    .child(muted(tr("公司未开放邮箱"), k))
+                    .child(toggle(
+                        k,
+                        format!("bot-mailbox-{island}"),
+                        tr("允许使用邮箱"),
+                        false,
+                        true,
+                        |_| {},
+                    )),
+            );
+        } else {
+            items.push(switch_line(
+                k,
+                format!("bot-mailbox-{island}"),
+                address,
+                on,
+                disabled,
+                move |s| {
+                    queue(
+                        s,
+                        BotAction::SetMailbox {
+                            bot: target.clone(),
+                            island: island.clone(),
+                            on: !on,
+                        },
+                    )
+                },
+            ));
         }
-        items.push(mailbox_row.child(toggle(
-            k,
-            format!("bot-mailbox-{island}"),
-            tr("允许使用邮箱"),
-            on && !mail_blocked,
-            disabled || mail_blocked,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::SetMailbox {
-                        bot: target.clone(),
-                        island: island.clone(),
-                        on: !on,
-                    },
-                )
-            },
-        )));
     }
     section.child(rows(k, items))
 }
@@ -2328,69 +2350,49 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
     let chosen = chosen.map(Rc::new);
     let names = Rc::new(names);
     let (target, all) = (id.clone(), names.clone());
-    let all_row = line("", k)
-        .child(copy(tr("全部仓库"), k).grow(1.0).min_w(0.0))
-        .child(toggle(
-            k,
-            "bot-github-repos-all",
-            genmubot_client_core::i18n::t("允许使用 {0}", &[&tr("全部仓库")]),
-            chosen.is_none(),
-            disabled,
-            move |s| {
-                let repos = s
-                    .bots
-                    .iter()
-                    .find(|b| b["id"] == target.as_str())
-                    .is_some_and(|b| b["github_repos"].is_null())
-                    // A large catalog starts with an empty selection instead of
-                    // submitting more repositories than the server can save.
-                    .then(|| {
-                        if oversized {
-                            Vec::new()
-                        } else {
-                            all.as_ref().clone()
-                        }
-                    });
-                queue(
-                    s,
-                    BotAction::SetGithubRepos {
-                        bot: target.clone(),
-                        repos,
-                    },
-                );
-            },
-        ));
+    let mut all_row = switch_line(
+        k,
+        "bot-github-repos-all",
+        tr("全部仓库"),
+        chosen.is_none(),
+        disabled,
+        move |s| {
+            let repos = s
+                .bots
+                .iter()
+                .find(|b| b["id"] == target.as_str())
+                .is_some_and(|b| b["github_repos"].is_null())
+                // A large catalog starts with an empty selection instead of
+                // submitting more repositories than the server can save.
+                .then(|| {
+                    if oversized {
+                        Vec::new()
+                    } else {
+                        all.as_ref().clone()
+                    }
+                });
+            queue(
+                s,
+                BotAction::SetGithubRepos {
+                    bot: target.clone(),
+                    repos,
+                },
+            );
+        },
+    );
     if oversized {
-        rows.push(
-            col().w_full().child(all_row).child(
-                muted(
-                    tr("仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。"),
-                    k,
-                )
-                .px(10.0)
-                .pb(6.0),
-            ),
-        );
+        all_row = all_row.help(tr(
+            "仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。",
+        ));
     } else if at_limit {
-        rows.push(
-            col().w_full().child(all_row).child(
-                muted(
-                    tr("最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。"),
-                    k,
-                )
-                .px(10.0)
-                .pb(6.0),
-            ),
-        );
-    } else {
-        rows.push(all_row);
+        all_row = all_row.help(tr(
+            "最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。",
+        ));
     }
+    rows.push(all_row);
     for name in names.iter() {
         let on = chosen.as_deref().is_none_or(|list| picks(name, list));
-        let full = !on
-            && chosen
-                .as_ref()
-                .is_some_and(|list| list.len() >= MAX_GITHUB_REPOS);
+        let full = !on && at_limit;
         let (target, all, now, repo) = (id.clone(), names.clone(), chosen.clone(), name.clone());
         let preview = s.developer
             && on
@@ -2399,36 +2401,62 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
             } else {
                 s.team().is_none()
             };
-        rows.push(
+        let repo_disabled = disabled || oversized || full;
+        let limit_help = if oversized {
+            Some(tr(
+                "仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。",
+            ))
+        } else if full {
+            Some(tr(
+                "最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。",
+            ))
+        } else {
+            None
+        };
+        let flip = move |s: &mut State| {
+            let mut next = now
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| all.as_ref().clone());
+            if on {
+                next.retain(|r| !r.eq_ignore_ascii_case(&repo));
+            } else {
+                next.push(repo.clone());
+            }
+            queue(
+                s,
+                BotAction::SetGithubRepos {
+                    bot: target.clone(),
+                    repos: Some(next),
+                },
+            );
+        };
+        let mut repo_row = if preview {
             line("", k)
                 .child(copy(name.as_str(), k).grow(1.0).min_w(0.0))
-                .children(preview.then(|| super::preview::toggle(s, k, team, name)))
+                .child(super::preview::toggle(s, k, team, name))
                 .child(toggle(
                     k,
                     format!("bot-github-repo-{name}"),
                     genmubot_client_core::i18n::t("允许使用 {0}", &[name]),
                     on,
-                    disabled || oversized || full,
-                    move |s| {
-                        let mut next = now
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_else(|| all.as_ref().clone());
-                        if on {
-                            next.retain(|r| !r.eq_ignore_ascii_case(&repo));
-                        } else {
-                            next.push(repo.clone());
-                        }
-                        queue(
-                            s,
-                            BotAction::SetGithubRepos {
-                                bot: target.clone(),
-                                repos: Some(next),
-                            },
-                        );
-                    },
-                )),
-        );
+                    repo_disabled,
+                    flip,
+                ))
+        } else {
+            switch_line(
+                k,
+                format!("bot-github-repo-{name}"),
+                name.clone(),
+                on,
+                repo_disabled,
+                flip,
+            )
+        };
+        if let Some(help) = limit_help {
+            repo_row = repo_row.help(help);
+        }
+        rows.push(repo_row);
         if preview {
             rows.extend(super::preview::form(s, k, team, name, disabled || s.busy));
         }

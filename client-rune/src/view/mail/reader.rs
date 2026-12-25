@@ -438,7 +438,7 @@ pub(super) fn part_row(part: &Part, k: &Kit) -> El {
     list_line_static(
         32.0,
         Some(file_mark(&part.name, k)),
-        row_title(part.name.clone(), k, false),
+        row_title(part.name.clone(), k, false).truncate_middle(),
         Some(row_subtitle(size_label(part.size), k, false)),
     )
 }
@@ -526,7 +526,8 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
                     k,
                     crate::view::icon_key::Look::default().disabled(blocked),
                     |_| {},
-                );
+                )
+                .help(tr("下载"));
                 line = line.child(if blocked {
                     key
                 } else {

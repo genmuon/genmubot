@@ -821,16 +821,20 @@ fn main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked() 
     assert!(!runtime.state.onboarding.bot_ready());
     assert!(runtime.state.onboarding.take_request().is_none());
     runtime.frame(0.0);
-    // The disabled Done button is explained until the box is ticked.
-    assert!(runtime.find("onboarding-full-hint").is_some());
+    // Before submit, the form stays free of helper text; pressing Done unchecked surfaces the error.
+    assert!(runtime.find("onboarding-full-error").is_none());
+    press(&mut runtime, "onboarding-open");
+    runtime.frame(0.0);
+    assert!(runtime.state.onboarding.take_request().is_none());
+    assert!(runtime.find("onboarding-full-error").is_some());
     let [_, y, _, height] = runtime.presented("onboarding-bot-form").unwrap().0;
-    for key in ["onboarding-full", "onboarding-full-hint"] {
+    for key in ["onboarding-full", "onboarding-full-error"] {
         let [_, top, _, h] = runtime.presented(key).unwrap().0;
         assert!(top >= y && top + h <= y + height, "{key} outside the form");
     }
     press(&mut runtime, "onboarding-full");
     runtime.frame(0.0);
-    assert!(runtime.find("onboarding-full-hint").is_none());
+    assert!(runtime.find("onboarding-full-error").is_none());
     runtime.state.onboarding.save_bot();
     let Some(Request::Call {
         session: 7,
@@ -2314,18 +2318,17 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
                 .unwrap_or_else(|| panic!("missing {label} at {width}"))
                 .rect
         };
-        for (title, detail) in [
-            (line("使用免费模型"), line("无需 AI 订阅")),
-            (line("使用我的 AI 订阅"), rect("onboarding-mark-codex")),
-            (line("使用 API Key"), line("无需安装 CLI")),
-        ] {
-            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
-            assert!(
-                (center(title) - center(detail)).abs() < 2.0,
-                "{title:?} {detail:?}"
-            );
-            assert!(title[0] + title[2] <= detail[0] + 0.5);
-        }
+        let (title, detail) = (line("使用我的 AI 订阅"), rect("onboarding-mark-codex"));
+        let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+        assert!(
+            (center(title) - center(detail)).abs() < 2.0,
+            "{title:?} {detail:?}"
+        );
+        assert!(title[0] + title[2] <= detail[0] + 0.5);
+        assert!(!elements.iter().any(|e| {
+            e.text.as_deref() == Some(&tr("无需 AI 订阅"))
+                || e.text.as_deref() == Some(&tr("无需安装 CLI"))
+        }));
         for pair in [free, own] {
             assert_eq!([api[0], api[2], api[3]], [pair[0], pair[2], pair[3]]);
         }
@@ -2903,7 +2906,7 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
     assert_eq!(rt.state.onboarding.vendor_preset.as_deref(), Some("ollama"));
     assert!(rt.find("onboarding-vendor-key").is_none());
     assert!(rt.find("onboarding-vendor-keys-page").is_none());
-    assert!(rt.find("onboarding-vendor-local-guidance").is_some());
+    assert!(rt.find("onboarding-vendor-local-guidance").is_none());
     assert!(rt.find("onboarding-vendor-save").is_some());
 
     // Submitting with an empty key dispatches SaveVendor with empty api_key.
@@ -2978,7 +2981,7 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
     assert!(rt.state.onboarding.vendor_error.is_none());
     assert!(rt.find("onboarding-vendor-key").is_none());
     assert!(rt.find("onboarding-vendor-keys-page").is_none());
-    assert!(rt.find("onboarding-vendor-local-guidance").is_some());
+    assert!(rt.find("onboarding-vendor-local-guidance").is_none());
 
     press(&mut rt, "onboarding-vendor-save");
     assert!(matches!(

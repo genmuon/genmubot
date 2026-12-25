@@ -340,13 +340,25 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             heading.color(k.c.text_base)
         })
         .children(crumb.map(|crumb| {
-            text(format!("› {crumb}"))
-                .key("market-crumb")
-                .font(crate::theme::title_font(s, k))
-                .color(k.c.text_base)
-                .max_lines(1)
+            row()
+                .gap(4.0)
+                .center_y()
                 .min_w(0.0)
                 .shrink()
+                .child(
+                    rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                        .color(k.c.icon_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(crumb)
+                        .key("market-crumb")
+                        .font(crate::theme::title_font(s, k))
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .min_w(0.0)
+                        .shrink(),
+                )
         }))
         .child(super::super::stage::header_tools(tabs))
         .child(super::super::stage::close_key(k).self_start())
@@ -426,10 +438,11 @@ fn crumb_of(s: &State) -> Option<String> {
     }
 }
 
-const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
+const STARTER_TEMPLATES: &[(&str, &str, &rune::Icon, &str, &str, &str)] = &[
     (
         "daily-brief",
         "📰",
+        &icons::NEWSPAPER,
         "每日简报助手",
         "汇总待办、重点动态与日程提醒",
         "每天帮我整理关键待办、近期进展与需要优先处理的事项，用精炼要点输出。",
@@ -437,6 +450,7 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "code-reviewer",
         "🔍",
+        &icons::SEARCH,
         "代码审查助手",
         "检查代码改动中的缺陷、边界与可维护性问题",
         "负责审查代码变更，重点指出潜在缺陷、安全隐患、边界条件遗漏与更简洁的实现方式。",
@@ -444,6 +458,7 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "writer",
         "✍️",
+        &super::super::panels::icons::PENCIL,
         "写作与润色助手",
         "起草文档、邮件与多语言地道翻译",
         "帮我起草和润色文档、公告与往来邮件，保持表达自然清晰，并按需提供地道的多语言翻译。",
@@ -451,6 +466,7 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "researcher",
         "🧭",
+        &icons::GLOBE,
         "调研分析助手",
         "围绕课题搜集资料、对比方案并提炼结论",
         "针对我给出的主题或问题展开深入调研，梳理关键事实、对比不同方案优劣并给出明确建议。",
@@ -458,6 +474,7 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "ops-monitor",
         "🛡️",
+        &super::super::panels::icons::SHIELD_CHECK,
         "巡检监控助手",
         "定时检查服务状态或关键指标，有异常才提醒",
         "按计划巡检我指定的服务、接口或数据变化，平时保持静默，发现异常或重要变化时及时提醒并给出排查建议。",
@@ -465,6 +482,7 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "widget-maker",
         "🧩",
+        &icons::LAYOUT_DASHBOARD,
         "桌面挂件助手",
         "根据需求设计并持续迭代原生桌面挂件",
         "根据我想关注的信息和交互方式，帮我构思、生成并优化工作台原生桌面挂件。",
@@ -476,7 +494,7 @@ pub(in crate::view) fn bot_templates(s: &State) -> Vec<(String, String, String)>
     if assistants(s) {
         STARTER_TEMPLATES
             .iter()
-            .map(|(_, emoji, name, _, purpose)| (tr(name), emoji.to_string(), tr(purpose)))
+            .map(|(_, emoji, _, name, _, purpose)| (tr(name), emoji.to_string(), tr(purpose)))
             .collect()
     } else {
         s.panel_cache
@@ -513,6 +531,17 @@ fn template_row(k: &Kit, key: String, emoji: &str, name: &str, summary: String, 
     let face = text(emoji.to_owned())
         .font(crate::theme::font(k, 20.0, 400.0))
         .color(k.c.text_base);
+    template_row_with_face(k, key, face, name, summary, keys)
+}
+
+fn template_row_with_face(
+    k: &Kit,
+    key: String,
+    face: El,
+    name: &str,
+    summary: String,
+    keys: El,
+) -> El {
     let title = text(name.to_owned())
         .font(crate::theme::font(k, 13.0, 600.0))
         .color(k.c.text_base)
@@ -544,9 +573,10 @@ fn template_row(k: &Kit, key: String, emoji: &str, name: &str, summary: String, 
 fn starter_template_row(
     s: &State,
     k: &Kit,
-    &(id, emoji, name, summary, purpose): &(
+    &(id, emoji, glyph, name, summary, purpose): &(
         &'static str,
         &'static str,
+        &'static rune::Icon,
         &'static str,
         &'static str,
         &'static str,
@@ -571,10 +601,17 @@ fn starter_template_row(
             });
         },
     );
-    template_row(
+    let face = el()
+        .size(32.0, 32.0)
+        .radius(crate::theme::radius::MD)
+        .fill(k.c.layer_02)
+        .center()
+        .child(rune::icon(glyph, 16.0).color(k.c.icon_base))
+        .a11y_hidden();
+    template_row_with_face(
         k,
         format!("starter-template-{id}"),
-        emoji,
+        face,
         &tr(name),
         tr(summary),
         install,
@@ -995,7 +1032,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                 },
             ))
             .child(
-                crate::theme::Button::new(tr("确认删除"))
+                crate::theme::Button::new(tr("删除"))
                     .control_size(rune_kit::ControlSize::Small)
                     .variant(rune_kit::ButtonVariant::Danger)
                     .disabled(busy || name.is_empty())
@@ -1068,6 +1105,11 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
         .center_y()
         .child(icon_box)
         .child(body)
+        .child(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.icon_base)
+                .a11y_hidden(),
+        )
         .on_press(move |s: &mut State| {
             if shown(s) {
                 super::super::stage::close(s);
@@ -1228,15 +1270,7 @@ fn team_templates(s: &State, k: &Kit) -> El {
     }
     if all.is_empty() {
         return out.child(
-            super::super::empty_note(
-                k,
-                if admin {
-                    "还没有团队模板，点右上角发布第一个模板"
-                } else {
-                    "团队还没有发布 Bot 模板"
-                },
-            )
-            .key("team-template-none"),
+            super::super::empty_note(k, "团队还没有发布 Bot 模板").key("team-template-none"),
         );
     }
     let rows = all
@@ -1361,7 +1395,7 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
                 },
             ))
             .child(
-                crate::theme::Button::new(tr("确认删除"))
+                crate::theme::Button::new(tr("删除"))
                     .control_size(rune_kit::ControlSize::Small)
                     .variant(rune_kit::ButtonVariant::Danger)
                     .disabled(s.busy)

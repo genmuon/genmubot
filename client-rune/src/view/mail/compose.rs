@@ -350,6 +350,7 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                     .child(file_mark(&file.name, k))
                     .child(
                         row_title(file.name.clone(), k, true)
+                            .truncate_middle()
                             .min_w(0.0)
                             .shrink()
                             .help(file.name.clone()),

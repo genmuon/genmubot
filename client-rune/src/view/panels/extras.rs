@@ -483,6 +483,12 @@ fn with_tab_model(s: &State, bot: &Value) -> Value {
 }
 
 pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
+    const NARROW_MODEL_CHIP: f32 = 40.0;
+    let chip_h = if narrow {
+        NARROW_MODEL_CHIP
+    } else {
+        MODEL_CHIP
+    };
     let Some(selected) = open_bot(s) else {
         return el();
     };
@@ -497,7 +503,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         let source = bot["vendor"].as_str().unwrap_or(provider);
         // The interactive chip's geometry, so the label keeps its distance from the placeholder.
         return row()
-            .h(MODEL_CHIP)
+            .h(chip_h)
             .px(10.0)
             .gap(4.0)
             .center_y()
@@ -577,8 +583,8 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         })
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
-        // The model chip: a 34px pill, 10px sides, 12/600 ink-2, 16px glyphs.
-        .h(MODEL_CHIP)
+        // The model chip: a 34px pill (40px on narrow viewports), 10px sides, 12/600 ink-2, 16px glyphs.
+        .h(chip_h)
         .px(10.0)
         .gap(4.0)
         .radius(crate::theme::radius::PILL)
@@ -856,14 +862,11 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
     let mut bolts = row().center_y().gap(-7.0).a11y_hidden();
     for i in 0..index.clamp(1, 3) {
         bolts = bolts.child(
-            icon(
-                &super::super::icons::ZAP,
-                if index > 1 { 15.0 } else { 16.0 },
-            )
-            .key(format!("composer-speed-bolt-{i}"))
-            .transition(crate::view::motion::mark_enter())
-            .color(ink)
-            .group_color(hover_ink),
+            icon(&super::super::icons::ZAP, 16.0)
+                .key(format!("composer-speed-bolt-{i}"))
+                .transition(crate::view::motion::mark_enter())
+                .color(ink)
+                .group_color(hover_ink),
         );
     }
     let button = row()

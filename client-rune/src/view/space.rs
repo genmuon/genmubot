@@ -3908,7 +3908,7 @@ fn when_relative(at: i64) -> String {
     }
 }
 
-fn recent_source(s: &State, item: &Value) -> (String, super::badge::Tone) {
+fn recent_source(s: &State, item: &Value) -> String {
     let path = item["path"].as_str().unwrap_or_default();
     let source = item["source"].as_str().unwrap_or_else(|| {
         if path.starts_with("company/") {
@@ -3920,7 +3920,7 @@ fn recent_source(s: &State, item: &Value) -> (String, super::badge::Tone) {
         }
     });
     match source {
-        "company" => (tr("公司空间"), super::badge::Tone::Success),
+        "company" => tr("公司空间"),
         "outputs" => {
             let bot_name = item
                 .str_nonempty("bot_name")
@@ -3937,12 +3937,9 @@ fn recent_source(s: &State, item: &Value) -> (String, super::badge::Tone) {
                         .or_else(|| Some(bot_id.to_owned()))
                 })
                 .unwrap_or_else(|| tr("Bot"));
-            (
-                genmubot_client_core::i18n::t("{0} 的成果物", &[&bot_name]),
-                super::badge::Tone::Iris,
-            )
+            genmubot_client_core::i18n::t("{0} 的成果物", &[&bot_name])
         }
-        _ => (tr("我的资料"), super::badge::Tone::Plain),
+        _ => tr("我的资料"),
     }
 }
 
@@ -3973,7 +3970,7 @@ fn recent(s: &State, k: &Kit) -> El {
                     let path = item["path"].as_str().unwrap_or_default().to_owned();
                     let kind = item["kind"].as_str().unwrap_or_default();
                     let name = title(item);
-                    let (source_label, source_tone) = recent_source(s, item);
+                    let source_label = recent_source(s, item);
                     let meta = [
                         item["modified"].as_i64().map(when_relative),
                         item["size"]
@@ -4003,9 +4000,12 @@ fn recent(s: &State, k: &Kit) -> El {
                         )
                     });
                     let said = format!("{source_label}\u{2003}{meta}");
-                    let mut sub = row().gap(6.0).center_y().min_w(0.0).child(
-                        super::badge::badge(source_label, source_tone, k)
-                            .key(format!("space-recent-source-{path}")),
+                    let mut sub = row().gap(8.0).center_y().min_w(0.0).child(
+                        text(source_label)
+                            .key(format!("space-recent-source-{path}"))
+                            .font(font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                            .max_lines(1),
                     );
                     if !meta.is_empty() {
                         sub = sub.child(

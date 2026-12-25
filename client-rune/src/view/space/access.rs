@@ -174,6 +174,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         if all.is_empty() {
             page = page.child(crate::view::empty_note(k, "还没有部门"));
         } else {
+            // Nothing is saved until a department is ticked: say the folder is still open to all.
             if picking {
                 page = page.child(crate::view::empty_note(
                     k,

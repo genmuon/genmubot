@@ -173,7 +173,7 @@ fn new_bot_avatar(s: &State, k: &Kit) -> Option<Question> {
                 primary(
                     k,
                     "new-bot-avatar-done",
-                    "选择",
+                    "保存",
                     disabled || !s.new_bot_look.valid(),
                     |s| s.new_bot_look.finish_edit(),
                 ),
@@ -1028,33 +1028,41 @@ pub fn owned_team_server_binding(s: &State, k: &Kit, id: &str, replace: bool) ->
                                 "先备份并停止旧服务器，再在新服务器恢复该团队的数据。团队 ID 保持不变。",
                             )
                         }))
-                        .child(explanation("在新服务器的部署目录中，把下方配置填入 .env。"))
-                        .child(copy_field(
-                            s,
+                        .child(super::field::field(
                             k,
-                            "owned-team-server-config",
-                            "服务器配置",
-                            &format!("GENMUBOT_TEAM_COMPANY={id}"),
+                            tr("服务器配置"),
+                            false,
+                            copy_field(
+                                s,
+                                k,
+                                "owned-team-server-config",
+                                "服务器配置",
+                                &format!("GENMUBOT_TEAM_COMPANY={id}"),
+                            ),
                         ))
-                        .child(explanation(
-                            "使用团队所有者的 GenmuID 登录，然后启动服务。服务上线后点刷新。",
-                        ))
-                        .children(replace.then(|| {
-                            explanation("如果已从备份恢复原入口的登录信息，可以直接启动服务。")
-                        }))
-                        .child(copy_field(
-                            s,
+                        .child(super::field::field(
                             k,
-                            "owned-team-server-login",
-                            "登录命令",
-                            "docker compose run --rm --no-deps entry team login",
+                            tr("登录命令"),
+                            false,
+                            copy_field(
+                                s,
+                                k,
+                                "owned-team-server-login",
+                                "登录命令",
+                                "docker compose run --rm --no-deps entry team login",
+                            ),
                         ))
-                        .child(copy_field(
-                            s,
+                        .child(super::field::field(
                             k,
-                            "owned-team-server-start",
-                            "启动命令",
-                            "docker compose up -d",
+                            tr("启动命令"),
+                            false,
+                            copy_field(
+                                s,
+                                k,
+                                "owned-team-server-start",
+                                "启动命令",
+                                "docker compose up -d",
+                            ),
                         )),
                 ),
         )
@@ -1783,23 +1791,12 @@ fn new_bot(s: &State, k: &Kit) -> El {
         let start_private = s.edits.contains_key(START_PRIVATE);
         // What a switch does to who can read a chat is in its tooltip.
         let toggle = |key: &str, title: &str, hint: &str, on: bool, flag: &'static str| {
-            row()
-                .w_full()
-                .min_h(32.0)
-                .gap(8.0)
-                .center_y()
-                .help(tr(hint))
-                .child(
-                    text(tr(title))
-                        .font(crate::theme::font(k, 13.0, 400.0))
-                        .color(k.c.text_base)
-                        .wrap_anywhere()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(general::switch(k, key, title, on, locked, move |s| {
-                    s.toggle_edit_flag(flag);
-                }))
+            super::list_row::switch_row(k, key, tr(title), on, locked, move |s| {
+                s.toggle_edit_flag(flag);
+            })
+            .min_h(32.0)
+            .px(0.0)
+            .help(tr(hint))
         };
         let switches = vec![
             toggle(

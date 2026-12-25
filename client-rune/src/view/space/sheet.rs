@@ -996,11 +996,11 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
             row()
                 .gap(6.0)
                 .children((!writable).then(|| badge::badge(tr("只读"), badge::Tone::Plain, k)))
-                .children(
-                    sheet
-                        .cut
-                        .then(|| badge::badge(tr("只显示了一部分"), badge::Tone::Plain, k)),
-                ),
+                .children(sheet.cut.then(|| {
+                    text(tr("只显示了一部分"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                })),
         );
     }
     view = view.child(bar(&data, doc, &edited)).child(

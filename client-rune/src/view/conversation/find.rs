@@ -127,7 +127,7 @@ pub(super) fn bar(s: &State, k: &Kit, room: f32, right: f32) -> Option<El> {
                 .justify_end()
                 .children(count.map(|count| {
                     let at = if none { 0 } else { find.at + 1 };
-                    text(format!("{at} / {count}"))
+                    text(format!("{at}\u{2003}{count}"))
                         .font(crate::theme::tnum(font(k, 12.0, 400.0)))
                         .color(k.c.text_muted)
                 })),

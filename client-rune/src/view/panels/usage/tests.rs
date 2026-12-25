@@ -769,7 +769,7 @@ fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
             let [x, y, w, h] = rt
                 .elements()
                 .iter()
-                .find(|e| e.text.as_deref() == Some("1.2K / 2.5M"))
+                .find(|e| e.text.as_deref() == Some("1.2K\u{2003}2.5M"))
                 .unwrap()
                 .rect;
             let [_, top, _, height] = rt.presented("usage-today-a").unwrap().0;

@@ -581,7 +581,7 @@ pub(super) fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     // Keyed by language, so each pick says hello anew.
                     text(hello(now))
                         .key(format!("onboarding-hello-{now}"))
-                        .font(crate::theme::font(k, 32.0, 700.0))
+                        .font(crate::theme::font(k, 32.0, 600.0))
                         .color(k.c.text_base)
                         .role("heading")
                         .transition(
@@ -845,13 +845,12 @@ fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
             .ceil()
     };
     let title = |name| measure(name, if compact { 14.0 } else { 15.0 }, 600.0);
-    let row = |name, hint| title(name) + measure(hint, 12.0, 500.0);
     let count = o.subscriptions().count();
     let (size, gap) = mark_spacing(compact);
     let logos = count as f32 * size + count.saturating_sub(1) as f32 * gap;
-    let content = row("使用免费模型", "无需 AI 订阅")
+    let content = title("使用免费模型")
         .max(title("使用我的 AI 订阅") + logos)
-        .max(row("使用 API Key", "无需安装 CLI"));
+        .max(title("使用 API Key"));
     // Outer padding, row insets, leading tile, three gaps and the disclosure arrow.
     let edges = if compact {
         2.0 * COMPACT_PADDING + 16.0 + 3.0 * 6.0
@@ -859,20 +858,6 @@ fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
         2.0 * CARD_PADDING + 24.0 + 3.0 * 12.0
     };
     edges + MODEL_TILE + 16.0 + content
-}
-
-fn model_hint(k: &Kit, line: String, compact: bool) -> ChoiceDetail {
-    let value = text(line.clone())
-        .font(crate::theme::font(k, 12.0, 500.0))
-        .color(k.c.text_muted)
-        .min_w(0.0)
-        .max_lines(1)
-        .truncate();
-    ChoiceDetail {
-        trailing: Some((line, value)),
-        compact,
-        ..Default::default()
-    }
 }
 
 fn subscription_marks(k: &Kit, o: &Onboarding, compact: bool) -> ChoiceDetail {
@@ -1121,24 +1106,6 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         ));
     }
     if key_optional {
-        let guidance = match active_id {
-            "ollama" => {
-                "本地运行 Ollama，无需 API Key；请先在本机启动 Ollama，点击连接即可自动拉取已下载模型。"
-            }
-            "lmstudio" => {
-                "本地运行 LM Studio，无需 API Key；请在 LM Studio 开启本地服务后点击连接。"
-            }
-            _ => "",
-        };
-        if !guidance.is_empty() {
-            form = form.child(
-                text(tr(guidance))
-                    .key("onboarding-vendor-local-guidance")
-                    .font(crate::theme::font(k, 13.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere(),
-            );
-        }
         form = form.children(o.vendor_error.as_deref().map(alert));
     } else {
         form = form.child(vendor_input(
@@ -1271,11 +1238,27 @@ pub(super) fn arrive(element: El, delay: f32) -> El {
         .enter_delay(delay)
 }
 
+const FULL_ASKED: &str = "onboarding-full-asked";
+
+fn finish_bot(s: &mut State) {
+    let name = s.onboarding.bot_name.text.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        ask_for(s, "onboarding-bot-name", |s| &mut s.onboarding.bot_name);
+        return;
+    }
+    if s.onboarding.needs_file_consent() && !s.onboarding.allow_full {
+        s.edits.insert(FULL_ASKED.into(), TextEdit::new("1"));
+        return;
+    }
+    s.edits.remove(FULL_ASKED);
+    s.onboarding.save_bot();
+}
+
 /// The greeting behind the avatar dialog, then the Main Bot form.
 pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32) -> El {
     let o = &s.onboarding;
     let busy = o.busy;
-    let save_bot = when(!busy && o.bot_ready(), |s| s.onboarding.save_bot());
+    let save_bot = when(!busy, finish_bot);
     if o.stage != BotStage::Details {
         let hello = header(s, k, &tr("一起设置你的主 Bot 吧！"), width);
         return col()
@@ -1347,22 +1330,23 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32
         } else {
             "允许此 Bot 读写主服务器上的所有文件"
         };
+        let hint = tr("在 Windows 上，Bot 需要这项权限才能工作。勾选后才能完成。");
         let mut consent = col().w_full().gap(4.0).padding(12.0).child(
             Checkbox::new(o.allow_full)
                 .label(genmubot_client_core::i18n::t(full_label, &[]))
-                .on_toggle(|s: &mut State| s.onboarding.allow_full = !s.onboarding.allow_full)
+                .on_toggle(|s: &mut State| {
+                    s.onboarding.allow_full = !s.onboarding.allow_full;
+                    if s.onboarding.allow_full {
+                        s.edits.remove(FULL_ASKED);
+                    }
+                })
                 .build(k)
+                .help(hint.clone())
                 .key("onboarding-full"),
         );
-        // Done stays off until the box is ticked, so say why.
-        if !o.allow_full {
-            consent = consent.child(
-                label(
-                    k,
-                    &tr("在 Windows 上，Bot 需要这项权限才能工作。勾选后才能完成。"),
-                )
-                .key("onboarding-full-hint"),
-            );
+        if !o.allow_full && s.edits.contains_key(FULL_ASKED) {
+            consent = consent
+                .child(crate::view::field::field_error(k, hint).key("onboarding-full-error"));
         }
         form = form.child(crate::theme::hairline(k)).child(consent);
     }
@@ -1376,8 +1360,8 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32
                 k,
                 "onboarding-open",
                 &tr("完成"),
-                busy || !o.bot_ready(),
-                |s| s.onboarding.save_bot(),
+                busy || !o.look.valid(),
+                finish_bot,
             ),
             0.10,
         ));
@@ -2077,7 +2061,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             if let Some(code) = o.job_status["code"].as_str() {
                 card = card.child(
                     text(code.to_owned())
-                        .font(crate::theme::font(k, 20.0, 700.0))
+                        .font(crate::theme::font(k, 20.0, 600.0))
                         .color(k.c.text_base)
                         .selectable(true),
                 );
@@ -2131,7 +2115,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     } else {
                         tr("使用免费模型")
                     },
-                    model_hint(k, tr("无需 AI 订阅"), compact_models),
+                    ChoiceDetail {
+                        compact: compact_models,
+                        ..Default::default()
+                    },
                     busy,
                     |s| s.onboarding.open_model_page(ModelPage::Free),
                 ));
@@ -2161,7 +2148,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     } else {
                         tr("使用 API Key")
                     },
-                    model_hint(k, tr("无需安装 CLI"), compact_models),
+                    ChoiceDetail {
+                        compact: compact_models,
+                        ..Default::default()
+                    },
                     busy,
                     |s| s.onboarding.open_model_page(ModelPage::Api),
                 ));
@@ -2500,7 +2490,7 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
                 .child(
                     text(code.clone())
                         .key("onboarding-team-code")
-                        .font(crate::theme::font(k, 32.0, 700.0).tracking(2.0))
+                        .font(crate::theme::font(k, 32.0, 600.0))
                         .color(k.c.text_base)
                         .selectable(true),
                 )
@@ -2540,11 +2530,15 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
             ),
         ))
         .children(
-            hooks
-                .session()
-                .team_login()
-                .is_some_and(|t| t.company_invalid(&f.company.text))
-                .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
+            ((!f.company.focused
+                || crate::view::field::marked(s, "onboarding-team-company", &f.company))
+                && hooks
+                    .session()
+                    .team_login()
+                    .is_some_and(|t| t.company_invalid(&f.company.text)))
+            .then(|| {
+                crate::view::field::field_error(k, tr("填管理员给你的团队 ID，或主账号的 GenmuID"))
+            }),
         )
         .child(crate::theme::hairline(k))
         .child(named(
@@ -2561,11 +2555,14 @@ pub(super) fn team_page(s: &State, k: &Kit, card: El, o: &Onboarding) -> El {
             ),
         ))
         .children(
-            hooks
-                .session()
-                .team_login()
-                .is_some_and(|t| t.user_invalid(&f.user.text))
-                .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
+            ((!f.user.focused || crate::view::field::marked(s, "onboarding-team-user", &f.user))
+                && hooks
+                    .session()
+                    .team_login()
+                    .is_some_and(|t| t.user_invalid(&f.user.text)))
+            .then(|| {
+                crate::view::field::field_error(k, tr("子账号是 2 到 32 位字母或数字，或邮箱"))
+            }),
         )
         .child(crate::theme::hairline(k))
         .child(named(

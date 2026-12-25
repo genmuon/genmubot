@@ -267,7 +267,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .min_h(36.0)
                     .px(10.0)
                     .gap(10.0)
-                    .child(crate::art::avatar(s, bot, 26.0, k.dark))
+                    .child(crate::art::avatar(s, bot, 24.0, k.dark))
                     .child(
                         text(name)
                             .font(font(k, 14.0, 500.0))
@@ -305,7 +305,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .px(10.0)
                     .gap(10.0)
                     .disabled(disabled)
-                    .child(crate::art::avatar(s, bot, 26.0, k.dark))
+                    .child(crate::art::avatar(s, bot, 24.0, k.dark))
                     .child(
                         text(name)
                             .font(font(k, 14.0, 500.0))
@@ -346,7 +346,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         .px(10.0)
                         .gap(10.0)
                         .disabled(disabled)
-                        .child(crate::art::avatar(s, bot, 28.0, k.dark))
+                        .child(crate::art::avatar(s, bot, 32.0, k.dark))
                         .child(
                             text(name)
                                 .font(font(k, 14.0, 500.0))
@@ -384,11 +384,11 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             row()
                 .center_y()
                 .gap(8.0)
-                .child(super::badge::badge(
-                    tr("指挥官"),
-                    super::badge::Tone::Iris,
-                    k,
-                ))
+                .child(
+                    text(tr("指挥官"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                )
                 .children((!frozen && room.members.len() >= FEWEST).then(|| {
                     button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
                         s.room.previous_members = Some(s.room.members.clone());
@@ -398,7 +398,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         } else if frozen {
             el()
         } else {
-            icon_button_off(
+            let remove_key = icon_button_off(
                 format!("room-remove-{id}"),
                 genmubot_client_core::i18n::t("将 {0} 移出协作", &[name]),
                 &icons::X,
@@ -410,7 +410,15 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         s.room.members.retain(|id| id != &member);
                     }
                 },
-            )
+            );
+            if !can_remove {
+                remove_key.help(genmubot_client_core::i18n::t(
+                    "至少保留 {0} 位",
+                    &[&FEWEST.to_string()],
+                ))
+            } else {
+                remove_key
+            }
         };
         list.push(
             row()
@@ -418,7 +426,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .gap(10.0)
                 .min_h(36.0)
                 .px(10.0)
-                .child(crate::art::avatar(s, bot, 26.0, k.dark))
+                .child(crate::art::avatar(s, bot, 24.0, k.dark))
                 .child(
                     text(name)
                         .font(font(k, 14.0, 500.0))
@@ -481,27 +489,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             );
         }
         fields = fields.child(name_card);
-        let mut header_end = row().center_y().gap(8.0).child(
-            text(if room.members.len() < FEWEST {
-                genmubot_client_core::i18n::t(
-                    "至少选择 {0} 位（最多 {1} 位）",
-                    &[&FEWEST.to_string(), &MOST.to_string()],
-                )
-            } else if editing && room.members.len() == FEWEST {
-                format!(
-                    "{} / {}\u{2003}{}",
-                    room.members.len(),
-                    MOST,
-                    genmubot_client_core::i18n::t("至少保留 {0} 位", &[&FEWEST.to_string()])
-                )
-            } else {
-                format!("{} / {}", room.members.len(), MOST)
-            })
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .min_w(0.0)
-            .wrap_anywhere(),
-        );
+        let mut header_end = row().center_y().gap(8.0);
         if editing && available && !full && !frozen {
             header_end =
                 header_end.child(button_off("room-add", tr("添加成员"), k, s.busy, |s| {

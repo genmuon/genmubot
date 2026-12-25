@@ -2067,7 +2067,12 @@ fn virtual_browser_skips_video_displays_ping_and_drives_takeover_and_url_navigat
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.find("virtual-browser-watch-hint").is_some());
+    assert!(rt.find("virtual-browser-watch-hint").is_none());
+    assert!(rt.find("virtual-browser-takeover").is_some());
+    assert!(rt.elements().iter().any(|e| {
+        e.help.as_deref()
+            == Some(tr("Bot 正在操作虚拟浏览器，点「接管操作」可手动登录或处理验证").as_str())
+    }));
     assert!(rt.find("virtual-browser-url-readonly").is_some());
     assert!(rt.find("virtual-browser-url").is_none());
 
