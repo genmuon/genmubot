@@ -3745,7 +3745,7 @@ pub fn widget_checks(s: &mut State) {
 pub fn tool_permission_notice(s: &mut State) {
     chat(s);
     s.boot["team"] = json!({"user":"owner","admin":true});
-    s.bots[0]["team"] = json!({"role":"member"});
+    s.bots[0]["team"] = json!({"role":"admin"});
     let event = |id, kind, data| {
         json!({"id":id,"task_id":"fixture-permission","kind":"task_event",
             "event":{"kind":kind,"data":data}})

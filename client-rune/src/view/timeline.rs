@@ -2120,9 +2120,11 @@ fn reply_warning(k: &Kit, words: El, failed: bool) -> El {
     if !failed {
         return words;
     }
+    // Beside a key in a wrapping row, long words take the line's width and wrap inside it.
     row()
         .gap(6.0)
         .min_w(0.0)
+        .max_w_full()
         .center_y()
         .child(
             el().h(line(k, 14.0 * 1.6)).center().child(

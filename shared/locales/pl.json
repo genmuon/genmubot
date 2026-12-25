@@ -3486,6 +3486,7 @@
     "CSRF 令牌缺失或无效": "Brak lub nieprawidłowy token CSRF",
     "CSV 不能存格式": "Plik CSV nie przechowuje formatowania",
     "CSV 文件是空的": "Plik CSV jest pusty",
+    "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。": "Ten krok zablokował sam Claude Code; uprawnienia Bota nie są przyczyną. Może to być reguła odmowy lub pytania albo hook w ustawieniach Claude Code lub jego ochrona przed niebezpiecznymi poleceniami.",
     "Discord 没有接受这个令牌": "Discord odrzucił ten token",
     "Genmu Account 登录未接入": "Logowanie kontem Genmu nie jest jeszcze połączone",
     "Genmu 账号服务暂时不可用（{0}）": "Usługa kont Genmu jest chwilowo niedostępna ({0})",

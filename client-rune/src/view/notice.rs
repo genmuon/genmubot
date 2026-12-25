@@ -39,6 +39,8 @@ fn mentions(message: &str, causes: &[&str]) -> bool {
         .any(|&key| matches(key) || matches(&genmubot_client_core::i18n::t_server(key)))
 }
 
+/// Claude Code refused a step by its own rules: nothing on the Bot's access page can change that.
+const CLAUDE_DENIED: &str = "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。";
 const TEAM_GITHUB: &[&str] = &[
     "请重新连接团队 GitHub，单独授权团队仓库",
     "GitHub 安装已不可用，请重新连接团队 GitHub。",
@@ -195,7 +197,9 @@ pub(super) fn recovery_button(
         ));
     }
     let setup = provider_action(message);
-    let permission = (turn.is_some_and(|m| m["execution_permission"] == true) && setup.is_none())
+    let permission = (turn.is_some_and(|m| m["execution_permission"] == true)
+        && setup.is_none()
+        && !mentions(message, &[CLAUDE_DENIED]))
         || mentions(
             message,
             &[
@@ -866,6 +870,42 @@ mod tests {
         );
         assert_eq!(rt.state.composer.text, "draft");
         assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
+    fn a_long_refusal_wraps_inside_its_card_and_claudes_own_rules_offer_no_access_page() {
+        const TIER: &str = "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。";
+        for (message, access) in [(TIER, true), (super::CLAUDE_DENIED, false)] {
+            for width in [320.0, 640.0, 1000.0] {
+                let state = State {
+                    ready: true,
+                    selected: Some("helper".into()),
+                    bots: vec![json!({"id":"helper","team":{"role":"admin"}})],
+                    messages: vec![json!({
+                        "role":"system","task_id":"t","notice":true,"execution_permission":true,
+                        "text":format!("Bash\u{2003}{}", genmubot_client_core::i18n::t_server(message))
+                    })],
+                    ..Default::default()
+                };
+                let mut rt = Runtime::new(state, failed_turn, (width, 400.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                assert_eq!(
+                    rt.find("open-access-error-t").is_some(),
+                    access,
+                    "{message}"
+                );
+                let elements = rt.elements();
+                let words = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some("system-notice"))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    words[0] + words[2] <= width.min(640.0),
+                    "{width}: {words:?}"
+                );
+            }
+        }
     }
 
     #[test]

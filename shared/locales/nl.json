@@ -3486,6 +3486,7 @@
     "CSRF 令牌缺失或无效": "CSRF-token ontbreekt of is ongeldig",
     "CSV 不能存格式": "Een CSV-bestand kan geen opmaak bewaren",
     "CSV 文件是空的": "Het CSV-bestand is leeg",
+    "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。": "Claude Code heeft deze stap zelf geblokkeerd; de rechten van de Bot zijn niet de oorzaak. Het kan een weiger- of vraagregel of een hook in je Claude Code-instellingen zijn, of de eigen bescherming tegen gevaarlijke opdrachten.",
     "Discord 没有接受这个令牌": "Discord heeft dit token geweigerd",
     "Genmu Account 登录未接入": "Inloggen met Genmu-account is nog niet verbonden",
     "Genmu 账号服务暂时不可用（{0}）": "De Genmu-accountservice is tijdelijk niet beschikbaar ({0})",
