@@ -3498,6 +3498,7 @@
     "Google 云端硬盘": "Google Диск",
     "Google 日历": "Google Календарь",
     "Jira 和 Confluence": "Jira и Confluence",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "OpenCode в Linux пока не поддерживает режим «Рабочая область». Выберите «Только чтение» или «Full access».",
     "Microsoft 没有完成这次登录，重新试一次": "Microsoft не завершил этот вход. Повторите попытку.",
     "Microsoft 没有完成这次登录：{0}": "Microsoft не завершил этот вход: {0}",
     "Microsoft 没有给出长期登录，重新试一次": "Microsoft не выдал долгосрочный вход. Повторите попытку.",

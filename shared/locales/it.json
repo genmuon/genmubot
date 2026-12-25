@@ -3498,6 +3498,7 @@
     "Google 云端硬盘": "Google Drive",
     "Google 日历": "Google Calendar",
     "Jira 和 Confluence": "Jira e Confluence",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "Per ora OpenCode non supporta «Area di lavoro» su Linux. Scegli «Sola lettura» o «Full access».",
     "Microsoft 没有完成这次登录，重新试一次": "Microsoft non ha completato questo accesso. Riprova.",
     "Microsoft 没有完成这次登录：{0}": "Microsoft non ha completato questo accesso: {0}",
     "Microsoft 没有给出长期登录，重新试一次": "Microsoft non ha concesso un accesso duraturo. Riprova.",

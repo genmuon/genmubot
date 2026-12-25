@@ -3498,6 +3498,7 @@
     "Google 云端硬盘": "Google ドライブ",
     "Google 日历": "Google カレンダー",
     "Jira 和 Confluence": "Jira と Confluence",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "Linux の OpenCode は現在「ワークスペース」に対応していません。「読み取り専用」か「フルアクセス」を選んでください。",
     "Microsoft 没有完成这次登录，重新试一次": "Microsoft でのログインが完了しませんでした。もう一度お試しください",
     "Microsoft 没有完成这次登录：{0}": "Microsoft でのログインが完了しませんでした：{0}",
     "Microsoft 没有给出长期登录，重新试一次": "Microsoft から継続的なログインが許可されませんでした。もう一度お試しください",

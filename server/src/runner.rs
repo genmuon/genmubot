@@ -2023,6 +2023,9 @@ async fn run_cold(
         walls.paths.extend(owner_homes(&project, &launch));
         walls.offline = true;
     }
+    let open_network = vault_boundary.is_some_and(local_vault::Boundary::is_bubblewrap);
+    // The built-in runners have no network rule for their commands.
+    walls.offline |= open_network && (use_api_bridge || provider == "gemini");
     let mut settings = None;
     let mut bridge_stdin: Option<String> = None;
     #[cfg(unix)]
@@ -2294,6 +2297,7 @@ async fn run_cold(
                 opencode_config_for_mode(
                     capped_access,
                     read_only_mode,
+                    open_network,
                     mcp,
                     launch
                         .vendor
