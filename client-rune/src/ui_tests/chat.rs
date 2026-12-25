@@ -3990,4 +3990,10 @@ fn the_keys_inside_a_reply_bubble_are_compact() {
     for key in ["retry-t5", "ask-cat-error-t5"] {
         assert_eq!(rect(&rt, key)[3], 24.0, "{key}");
     }
+    // In the recycle bin Restore is a glyph, the size of Delete for good beside it.
+    let mut s = state();
+    crate::fixtures::space(&mut s, "trash");
+    let rt = runtime(s, (1180.0, 800.0));
+    let (restore, purge) = (rect(&rt, "space-restore-a1"), rect(&rt, "space-purge-a1"));
+    assert_eq!((restore[2], restore[3]), (purge[2], purge[3]));
 }

@@ -3893,17 +3893,21 @@ fn trash(s: &State, k: &Kit) -> El {
                         .gap(2.0)
                         .center_y()
                         .child(
-                            crate::theme::Button::new(tr("恢复"))
-                                .control_size(rune_kit::ControlSize::Small)
-                                .disabled(off)
-                                .on_press(move |s: &mut State| {
+                            icon_button_off(
+                                format!("space-restore-{id}"),
+                                tr("恢复"),
+                                &icons::UNDO,
+                                28.0,
+                                k,
+                                off,
+                                move |s| {
                                     let (path, id) = back.clone();
                                     if let Some(action) = s.space.queue(Op::Restore { path, id }) {
                                         s.dispatch(action);
                                     }
-                                })
-                                .build_beside_chat(s, k)
-                                .key(format!("space-restore-{id}")),
+                                },
+                            )
+                            .help(tr("恢复")),
                         )
                         .child(icon_button_off(
                             format!("space-purge-{id}"),

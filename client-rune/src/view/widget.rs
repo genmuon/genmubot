@@ -1598,7 +1598,8 @@ pub(super) fn body(s: &State, k: &Kit, id: &str) -> El {
 
 #[derive(Clone, Copy)]
 enum Btn {
-    Plain,
+    /// The compact key, on the line that says what went wrong.
+    Line,
     Submit,
     Ghost,
     BusySubmit,
@@ -1620,7 +1621,7 @@ fn btn(
     let b = match kind {
         Btn::Submit | Btn::BusySubmit => b.variant(BV::Submit),
         Btn::Ghost => b.variant(BV::Ghost),
-        Btn::Plain => b,
+        Btn::Line => b.compact(),
     };
     super::icon_key::keeps_typing(b.build_wrapped(k), super::quota::PHONE).key(key.into())
 }
@@ -1892,19 +1893,14 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
 fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
     let (again, island, said) = (id.to_owned(), id.to_owned(), error.to_owned());
     let controls = btn_row([
-        btn(
-            k,
-            "widget-retry",
-            "重试",
-            Btn::Plain,
-            !s.ready,
-            move |s| s.widgets.drop_live(&again),
-        ),
+        btn(k, "widget-retry", "重试", Btn::Line, !s.ready, move |s| {
+            s.widgets.drop_live(&again)
+        }),
         btn(
             k,
             "widget-fix",
             "让 AI 修",
-            Btn::Plain,
+            Btn::Line,
             !s.ready || s.busy,
             move |s| {
                 island_dock::ask_fix(s, &island, &said, "runtime");

@@ -1997,13 +1997,13 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 s.dispatch(Action::ReadPanel(memory_history_path(&history_scope)));
             }
         };
-        let history = if narrow {
+        let history = {
             use crate::view::icon_key::{Look, icon_key};
             icon_key(
                 "memory-history-toggle",
                 tr("历史版本"),
                 &super::HISTORY,
-                32.0,
+                24.0,
                 k,
                 if history_open {
                     Look::accent()
@@ -2012,17 +2012,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 },
                 toggle,
             )
-        } else {
-            crate::theme::Button::new(tr("历史版本"))
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if history_open {
-                    rune_kit::ButtonVariant::Neutral
-                } else {
-                    rune_kit::ButtonVariant::Ghost
-                })
-                .on_press(toggle)
-                .build_beside_chat(s, k)
-                .key("memory-history-toggle")
+            .help(tr("历史版本"))
         };
         top = top.child(history);
     }
@@ -2038,25 +2028,19 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             s.mark_copied(&copy_key);
             tx.wake_after(std::time::Duration::from_secs(2));
         };
-        let button = if narrow {
+        let button = {
             use crate::view::{icon_key, icons};
             let glyph = if copied { &icons::CHECK } else { &icons::COPY };
             icon_key::icon_key_tx(
                 "page-copy",
-                label,
+                label.clone(),
                 glyph,
-                32.0,
+                24.0,
                 k,
                 icon_key::Look::default(),
                 copy,
             )
-        } else {
-            crate::theme::Button::new(label)
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .on_press_tx(copy)
-                .build_beside_chat(s, k)
-                .key("page-copy")
+            .help(label)
         };
         top = top.child(button);
     }

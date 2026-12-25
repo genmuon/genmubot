@@ -256,7 +256,7 @@ pub(super) fn select_button(s: &State, k: &Kit) -> Option<El> {
     };
     Some(
         crate::theme::Button::new(tr(label))
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
             .variant(rune_kit::ButtonVariant::Ghost)
             .disabled(!can_select(s, p))
             .on_press(|s| {

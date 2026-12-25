@@ -413,10 +413,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                             &bot_id,
                             routine,
                         ))
-                        .child(super::super::panels::beside_chat(
-                            s,
+                        .child(super::super::panels::line_action(
                             k,
-                            rune_kit::ButtonVariant::Neutral,
                             &format!("{prefix}-retry-{rid}"),
                             retry_label,
                             disabled,
@@ -728,10 +726,11 @@ pub(super) fn tools(s: &State, k: &Kit, bot: &Value) -> El {
             !s.ready,
             super::super::panels::routines::open,
         ))
-        .child(super::super::panels::small_primary(
+        .child(super::super::panels::primary_key(
             k,
             "bot-routines-new",
             "新建",
+            &super::super::icons::PLUS,
             locked(s),
             move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
         ))

@@ -1,5 +1,5 @@
 //! One server-owned background per Bot. Reads are scoped to the current selected workspace.
-use super::{BotAction, El, Kit, State, Tx, button, copy, el, locked, queue, row, tr};
+use super::{BotAction, El, Kit, State, Tx, copy, el, locked, queue, row, tr};
 use crate::bot_operations::{BACKGROUND_LIMIT, background_format};
 use genmubot_client_core::Api;
 use rune::{Pixels, SurfaceFit};
@@ -248,17 +248,17 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     );
     if key.is_some() {
         let target = id.clone();
-        line = line.child(button(
-            k,
+        line = line.child(super::super::compact_off(
             "bot-background-clear",
             tr("移除"),
+            k,
             disabled,
             move |s| clear_bg(s, &target),
         ));
     }
     line = line.child(
         crate::theme::Button::new(choose_label(key.is_some()))
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
             .disabled(disabled)
             .on_press_tx(move |s: &mut State, tx| pick(s, tx, id.clone()))
             .build(k)

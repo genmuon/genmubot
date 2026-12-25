@@ -564,7 +564,7 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         )
         .child(
             crate::theme::Button::new(tr("应用"))
-                .control_size(ControlSize::Mini)
+                .control_size(ControlSize::Small)
                 .disabled(!valid)
                 .on_press(apply_custom)
                 .build(k)

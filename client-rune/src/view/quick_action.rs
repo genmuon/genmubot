@@ -48,12 +48,12 @@ pub(super) fn button(
     press: impl Fn(&mut State) + 'static,
 ) -> rune::El {
     let working = tr("正在处理");
-    // Small button: two 12pt insets, plus a 16pt spinner and 6pt gap while running.
-    let style = crate::theme::font(k, 12.0, 600.0);
+    // Compact key: two 10pt insets, plus a 16pt spinner and 4pt gap while running.
+    let style = crate::theme::font(k, 12.0, 500.0);
     let measure = |label: &str| rune::text::measure(label, &[], style, None).0;
-    let width = measure(&title).max(measure(&working) + 22.0).ceil() + 24.0;
+    let width = measure(&title).max(measure(&working) + 20.0).ceil() + 20.0;
     crate::theme::Button::new(if loading { working } else { title })
-        .control_size(rune_kit::ControlSize::Small)
+        .compact()
         .loading(loading)
         .disabled(disabled)
         .on_press(press)

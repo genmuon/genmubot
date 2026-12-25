@@ -3086,7 +3086,7 @@ fn here_lacks(s: &State, k: &Kit) -> Option<El> {
                     .flex_basis(BESIDE)
                     .min_w(0.0),
             )
-            .child(small_action(
+            .child(super::line_action(
                 k,
                 "screen-here-permissions",
                 "打开系统权限",
@@ -3151,7 +3151,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         ));
     if crate::view::bot_details::lacks_permission(computer) && computer["online"] == true {
         let id = computer["id"].as_str().unwrap_or_default().to_owned();
-        head = head.child(small_action(
+        head = head.child(super::line_action(
             k,
             "screen-permissions",
             "打开系统权限",
