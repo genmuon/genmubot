@@ -145,7 +145,9 @@ pub(crate) struct Edge {
     /// How far the card under a resting pointer has opened, 0 to 1, and where it is going.
     reveal: f32,
     slide: Option<(f32, f32, Instant)>,
-    /// How far down the resting bar the pointer last moved: the card tightens around it.
+    /// How far down the bar the pointer last moved, and where it was when the card set off: the
+    /// card tightens around that.
+    pointed: f32,
     rested: f32,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
@@ -824,6 +826,7 @@ impl Edge {
             hover: false,
             reveal: 0.0,
             slide: None,
+            pointed: 0.0,
             rested: 0.0,
             press_watch: PressWatch::default(),
             computer: None,
@@ -1693,9 +1696,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .label(crate::theme::tr("用量"))
         .on_drag(drag)
         .on_pointer_move_local(|edge: &mut Edge, at, _| {
-            if edge.reveal == 0.0 && edge.slide.is_none() {
-                edge.rested = at.y;
-            }
+            edge.pointed = at.y + edge.opened().top;
         })
         .on_press(|edge: &mut Edge, tx: &mut rune::Tx| {
             edge.press();
@@ -1751,6 +1752,9 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .on_hover_change(|edge: &mut Edge, inside, tx| {
             if inside && !tx.pressing() && !edge.open && edge.grow == 0.0 && edge.pending.is_none()
             {
+                if edge.reveal == 0.0 {
+                    edge.rested = edge.pointed;
+                }
                 edge.slide_to(1.0);
                 tx.wake_after(Duration::ZERO);
             }

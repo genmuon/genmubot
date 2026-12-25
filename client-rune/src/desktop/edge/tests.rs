@@ -446,6 +446,60 @@ fn the_edge_tracks_storage_loading_errors_reports_and_return_to_usage() {
 }
 
 #[test]
+fn a_pointer_back_elsewhere_while_the_card_closes_has_the_next_one_open_around_it() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut e = edge(&app, 100.0);
+    e.set_rings(rings(&board()).into_iter().take(5).collect(), |_| None);
+    let size = e.geo.size;
+    let mut rt = rune::Runtime::new(e, view, size, rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    let (x, _) = rt.find("usage-edge").unwrap();
+    let low = height(&rt.state.rings) - 40.0;
+    let slide = |rt: &mut rune::Runtime<Edge>, part: f32| {
+        rt.update(|e, tx| {
+            let (from, to, start) = e.slide.as_mut().unwrap();
+            let whole = if to > from { OPEN } else { CLOSE };
+            *start = Instant::now() - whole.mul_f32((*to - *from).abs() * part);
+            tick(e, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    let rest = |rt: &mut rune::Runtime<Edge>| {
+        rt.frame(0.0);
+        rt.frame(DWELL.as_secs_f64() + 0.01);
+        rt.frame(0.0);
+    };
+    rt.pointer_move(x, FILLET + 10.0);
+    rest(&mut rt);
+    slide(&mut rt, 1.0);
+    rt.pointer_move(-10.0, -10.0);
+    rt.frame(0.0);
+    // Back on the bar near its foot before the card has closed, and still from then on.
+    slide(&mut rt, 0.7);
+    assert!(rt.state.slide.is_some());
+    rt.pointer_move(x, low);
+    rt.frame(0.0);
+    slide(&mut rt, 1.0);
+    assert_eq!(rt.state.reveal, 0.0);
+    rest(&mut rt);
+    for step in 1..=16 {
+        assert_eq!(rt.state.slide.map(|(_, to, _)| to), Some(1.0));
+        let part = step as f32 / 16.0;
+        rt.update(|e, tx| {
+            e.slide = Some((0.0, 1.0, Instant::now() - OPEN.mul_f32(part)));
+            tick(e, 0.0, tx);
+        });
+        rt.frame(0.0);
+        let [_, top, _, h] = rt.state.geo.slab;
+        assert!(
+            rt.state.hover && top <= low && low < top + h,
+            "{step}: {top} {h}"
+        );
+    }
+    assert_eq!(rt.state.reveal, 1.0);
+}
+
+#[test]
 fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);
