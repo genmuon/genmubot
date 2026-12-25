@@ -1099,13 +1099,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let window = sidebar::guard_decisions(
         s,
         cx,
-        col()
-            .key("widget-window")
-            .w_full()
-            .h_full()
-            .hover_group()
-            .clip_rounded(theme::corner(s, 5))
-            .fill(k.c.page),
+        col().key("widget-window").w_full().h_full().hover_group(),
     );
     let ((w, h), zoom) = (cx.window_size(), theme::zoom(s));
     let size = [w / zoom, h / zoom];
@@ -1119,7 +1113,9 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         s,
         &k,
         size,
-    );
+    )
+    .radius(theme::corner(s, 5))
+    .clip_rounded(theme::corner(s, 5));
     if matches!(id.as_str(), BOT | COLLAB) {
         s.characters.begin_view();
     }

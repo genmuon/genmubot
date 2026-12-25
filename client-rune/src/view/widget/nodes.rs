@@ -1888,7 +1888,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             keeps_typing(cx, txt(k, 13.0, 500.0, k.c.text_accent, lbl))
                 .role("link")
                 .focusable(true)
-                .focus_ring(1.5, 1.0, k.c.border_focus)
+                .focus_halo(k, R::XS)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| super::open_url(s, &id, url.clone()))
         }
@@ -2107,7 +2107,11 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
         })
         .collect();
     let one_line = actions.iter().map(|(_, _, w)| w).sum::<f32>() <= cx.room;
-    let mut group = wrap_row(0.0).fill(T::tint(k)).radius(R::MD);
+    let count = actions.len();
+    let mut group = wrap_row(0.0)
+        .fill(T::tint(k))
+        .radius(R::MD)
+        .clip_rounded(R::MD);
     for (index, (key, item, width)) in actions.into_iter().enumerate() {
         let link = tag(item) == "link";
         let (kind, words) = (if link { "link" } else { "button" }, label(item).to_owned());
@@ -2124,6 +2128,17 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
                 .fill(T::separator(k))
                 .a11y_hidden()
         });
+        let corners = if !one_line {
+            [0.0; 4]
+        } else if count <= 1 {
+            [R::MD; 4]
+        } else if index == 0 {
+            [R::MD, 0.0, 0.0, R::MD]
+        } else if index + 1 == count {
+            [0.0, R::MD, R::MD, 0.0]
+        } else {
+            [0.0; 4]
+        };
         let cell = flex(
             row()
                 .key(format!("widget-{kind}-{key}"))
@@ -2135,7 +2150,6 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
         .px(6.0)
         .gap(5.0)
         .center()
-        .radius(R::MD)
         .children(sep)
         .children(
             str_of(item, "icon")
@@ -2143,16 +2157,17 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
                 .map(|g| ico(g, 14.0, color)),
         )
         .children((!words.is_empty()).then(|| stxt(face, color, words).min_w(0.0).wrap_anywhere()));
+        let active_cell =
+            |cell: El| lr::boxed(k, keeps_typing(cx, cell).focusable(true)).corners(corners);
         group = group.child(if link {
             let (url, id) = (prop_str(item, "url"), cx.id.to_owned());
-            pressable_box(cx, cell)
-                .on_press(move |s: &mut State| super::open_url(s, &id, url.clone()))
+            active_cell(cell).on_press(move |s: &mut State| super::open_url(s, &id, url.clone()))
         } else if let Some(h) = handler(item, "press")
             && props(item)["disabled"] != true
         {
-            pressable_box(cx, cell).on_press(fire_on(cx, h, Value::Null))
+            active_cell(cell).on_press(fire_on(cx, h, Value::Null))
         } else {
-            cell.disabled(true).opacity(0.45)
+            cell.corners(corners).disabled(true).opacity(0.45)
         });
     }
     group
@@ -2182,11 +2197,16 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     if let Some(cover) = str_of(node, "cover") {
         let f = el()
             .self_stretch()
-            .mx(-12.0)
-            .mt(-12.0)
             .aspect_ratio(16.0 / 9.0)
-            .clip_corners([R::MD, R::MD, 0.0, 0.0])
             .fill(mat(k, false));
+        let f = if reply {
+            f.radius(R::MD).clip_rounded(R::MD)
+        } else {
+            f.mx(-12.0)
+                .mt(-12.0)
+                .corners([R::MD, R::MD, 0.0, 0.0])
+                .clip_corners([R::MD, R::MD, 0.0, 0.0])
+        };
         body = body.child(shown(f, fetched(cx, cover), SurfaceFit::Fill, None));
     }
     let hero = str_of(node, "hero");
@@ -2228,6 +2248,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
             Some(fold) => {
                 let (toggled, flip) = cw::folding(cx.s, cx.id, fold);
                 shut = (props(node)["folded"] == true) ^ toggled;
+                let fold_corner = if reply { R::MD } else { R::XS };
                 let btn = keeps_typing(cx, row())
                     .key(format!("widget-fold-{path}"))
                     .role("button")
@@ -2237,9 +2258,9 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                     .px(6.0)
                     .gap(8.0)
                     .center_y()
-                    .radius(R::MD)
+                    .radius(fold_corner)
                     .hover(T::hover_fill(k))
-                    .focus_halo(k, R::MD)
+                    .focus_halo(k, fold_corner)
                     .child(grow(words))
                     .child(crate::view::disclosure_chevron(k, !shut))
                     .on_press(flip);
@@ -2733,8 +2754,13 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     } else {
         32.0
     };
+    let row_corner = if cx.card.is_some() && !reply {
+        R::XS
+    } else {
+        R::MD
+    };
     let mut e = if !inert {
-        lr::pressable(k, false)
+        lr::pressable_with_corner(k, false, row_corner)
     } else {
         hrow(8.0).px(if reply { 0.0 } else { 8.0 })
     }
@@ -2744,7 +2770,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         let c = if props(node)["round"] == true {
             R::PILL
         } else {
-            R::SM
+            R::XS
         };
         shown(
             rounded_box(el().size(40.0, 40.0), c, mat(k, false)),
@@ -3163,13 +3189,18 @@ fn stat(cx: &Cx, node: &Value) -> El {
     };
     // On a card a figure is read, not pressed: no second card under it.
     let flat = cx.card.is_some() && !cx.keys && !stat_key(node);
+    let corner = if cx.card.is_some() && !cx.is_reply() {
+        R::XS
+    } else {
+        R::MD
+    };
     let mut e = if flat {
         col().min_w(0.0)
     } else {
         T::raise_on(k, col(), fill)
             .px(10.0)
             .py(8.0)
-            .radius(R::MD)
+            .radius(corner)
             .min_w(72.0)
     }
     .shrink()
@@ -3186,15 +3217,18 @@ fn stat(cx: &Cx, node: &Value) -> El {
         e = e.border(1.0, k.c.border_focus);
     }
     match handler(node, "press") {
-        Some(h) => {
-            carry_card(
-                cx,
-                pressable_box(cx, crate::view::readable::on_key(e).role("button"))
-                    .on_press(fire_on(cx, h, Value::Null)),
-                node,
+        Some(h) => carry_card(
+            cx,
+            lr::states_with_corner(
+                k,
+                keeps_typing(cx, crate::view::readable::on_key(e).role("button")).focusable(true),
                 false,
+                corner,
             )
-        }
+            .on_press(fire_on(cx, h, Value::Null)),
+            node,
+            false,
+        ),
         None => e,
     }
 }
@@ -4861,11 +4895,17 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         }
         None => tessellate_draw(k, p, width, height, scale),
     };
+    let corner = if cx.card.is_some() && !cx.is_reply() {
+        R::XS
+    } else {
+        R::MD
+    };
     let (mut e, span) = (
         canvas(shape)
             .w_full()
             .aspect_ratio(width / height)
-            .clip_rounded(R::MD),
+            .radius(corner)
+            .clip_rounded(corner),
         width * scale,
     );
     // Words stay words at any width, and their centering box never extends outside the canvas.
@@ -4931,7 +4971,7 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
     }
     if let Some(h) = handler(node, "key") {
         let (id, run) = (cx.id.to_owned(), run_scope(cx.s, cx.id));
-        e = T::focus_ring(k, e.focusable(true), R::MD).on_key(
+        e = T::focus_ring(k, e.focusable(true), corner).on_key(
             move |s: &mut State, ev: &rune::KeyEvent, _| {
                 use rune::Key;
                 if ev.mods != rune::Mods::default() {
@@ -4987,6 +5027,8 @@ fn image(cx: &Cx, node: &Value) -> El {
     };
     let corner = if round {
         R::PILL
+    } else if cx.card.is_some() && !cx.is_reply() {
+        R::XS
     } else if width == Some(48.0) {
         R::SM
     } else {

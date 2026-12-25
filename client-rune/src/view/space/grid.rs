@@ -1002,16 +1002,13 @@ fn head(s: &State, k: &Kit, data: &Rows, field: &Field) -> El {
         );
     if data.writable {
         let (id, name) = (field.id.clone(), field.name.clone());
-        cell = cell
-            .focusable(true)
-            .expanded(open)
-            .focus_halo(k, crate::theme::radius::SM)
-            .hover(crate::theme::hover_fill(k))
-            .on_press(move |s: &mut State| {
+        cell = crate::view::list_row::boxed(k, cell.focusable(true).expanded(open)).on_press(
+            move |s: &mut State| {
                 s.grid.name = TextEdit::new(&name);
                 s.grid.sure = false;
                 s.grid.menu = Some(Open::Field(id.clone()));
-            });
+            },
+        );
     }
     row().h_full().child(divider(k)).child(cell)
 }
@@ -1054,13 +1051,11 @@ fn line(s: &State, data: &Rows, i: usize, n: usize) -> El {
         );
     if data.writable {
         let id = r.id.clone();
-        lead = lead
-            .role("button")
-            .label(tr("行菜单"))
-            .focusable(true)
-            .focus_halo(k, crate::theme::radius::SM)
-            .hover(crate::theme::hover_fill(k))
-            .on_press(move |s: &mut State| s.grid.menu = Some(Open::Row(id.clone())));
+        lead = crate::view::list_row::boxed(
+            k,
+            lead.role("button").label(tr("行菜单")).focusable(true),
+        )
+        .on_press(move |s: &mut State| s.grid.menu = Some(Open::Row(id.clone())));
     }
     let mut cells = row().w_full().h(LINE).child(lead);
     for field in &data.table.fields {
@@ -2320,7 +2315,7 @@ fn add_line(k: &Kit, key: String, off: bool, action: impl Fn(&mut State) + 'stat
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .child(rune::icon(&icons::PLUS, 14.0).color(ink).a11y_hidden())
         .child(
             text(tr("新建"))
@@ -2331,7 +2326,7 @@ fn add_line(k: &Kit, key: String, off: bool, action: impl Fn(&mut State) + 'stat
     if off {
         return line.opacity(0.45);
     }
-    line.focus_halo(k, crate::theme::radius::SM)
+    line.focus_halo(k, crate::theme::radius::MD)
         .hover(crate::theme::hover_fill(k))
         .on_press(action)
 }
@@ -2393,7 +2388,7 @@ fn lane(
         .self_start()
         .gap(6.0)
         .padding(8.0)
-        .radius(crate::theme::radius::MD)
+        .radius(crate::theme::radius::XL)
         .fill(crate::theme::tint(k))
         .child(
             row()

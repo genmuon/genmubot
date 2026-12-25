@@ -4,6 +4,11 @@ use rune_kit::Kit;
 
 /// A row that can be pressed, before its children: 8pt in and between, and `states`.
 pub fn pressable(k: &Kit, selected: bool) -> El {
+    pressable_with_corner(k, selected, crate::theme::radius::MD)
+}
+
+/// A pressable row stepped down to `corner` when nested inside a padded card.
+pub(super) fn pressable_with_corner(k: &Kit, selected: bool, corner: f32) -> El {
     let e = row()
         .role("button")
         .focusable(true)
@@ -11,14 +16,18 @@ pub fn pressable(k: &Kit, selected: bool) -> El {
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(crate::theme::radius::MD);
-    states(k, e, selected)
+        .radius(corner);
+    states_with_corner(k, e, selected, corner)
 }
 
 /// A pressable row's states: `theme::hover_fill` under the pointer, `selected` on
 /// `theme::chosen` (and then no hover), pressed sunk to `--gm-sunken-fill` at 98.5%, and the
 /// keyboard's `--gm-focus-ring`.
 pub(super) fn states(k: &Kit, e: El, selected: bool) -> El {
+    states_with_corner(k, e, selected, crate::theme::radius::MD)
+}
+
+pub(super) fn states_with_corner(k: &Kit, e: El, selected: bool, corner: f32) -> El {
     let e = e
         .hover_group()
         .press(super::menu::sunken(k))
@@ -29,7 +38,7 @@ pub(super) fn states(k: &Kit, e: El, selected: bool) -> El {
     } else {
         e.hover(crate::theme::hover_fill(k))
     };
-    crate::theme::focus_ring(k, e, crate::theme::radius::MD)
+    crate::theme::focus_ring(k, e, corner)
 }
 
 /// `states` for a row running edge to edge in a card that clips (`parts::list_box`): no hover

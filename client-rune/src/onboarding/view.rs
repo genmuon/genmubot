@@ -914,7 +914,7 @@ pub(super) fn choice_card(
                 .center_y()
                 .child(
                     el().size(tile, tile)
-                        .radius(crate::theme::radius::MD)
+                        .radius(crate::theme::radius::XS)
                         .fill(wash)
                         .center()
                         .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(glyph))

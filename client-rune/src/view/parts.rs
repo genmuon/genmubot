@@ -337,11 +337,12 @@ pub(super) fn toast_toned(
                 .a11y_hidden(),
         )
         .children(action)
-        .child(super::icon_button(
+        .child(super::icon_button_corner(
             format!("{key}-close"),
             crate::theme::tr("关闭提示"),
             &super::icons::X,
             28.0,
+            crate::theme::radius::XS,
             k,
             close,
         ))
@@ -435,6 +436,7 @@ impl Slider {
             .range_step(f64::from(step))
             .a11y_value(self.value_text)
             .size(width, 24.0)
+            .focus_halo(k, crate::theme::radius::MD)
             .child(
                 crate::theme::groove(k, el())
                     .size(width - 2.0 * pad, 6.0)
@@ -462,7 +464,7 @@ impl Slider {
                 let r = if stepped { 2.0 } else { 1.0 };
                 e = e.child(
                     el().size(2.0 * r, 2.0 * r)
-                        .radius(r)
+                        .radius(crate::theme::radius::PILL)
                         .absolute(inset + share * travel - r, 12.0 - r)
                         .fill(if defined && share <= at + 1e-4 {
                             k.c.knob_on
@@ -485,7 +487,6 @@ impl Slider {
                     .radius(crate::theme::radius::PILL)
                     .center()
                     .motion(slide)
-                    .focus_halo(k, crate::theme::radius::PILL)
                     .child(crate::theme::knob_mark(k).size(7.0, 7.0))
                     .a11y_hidden(),
             );
@@ -500,7 +501,6 @@ impl Slider {
                     .radius(crate::theme::radius::SM)
                     .center()
                     .motion(fast())
-                    .focus_halo(k, crate::theme::radius::SM)
                     .child(crate::theme::knob_mark(k).size(2.0, 8.0))
                     .a11y_hidden(),
             );

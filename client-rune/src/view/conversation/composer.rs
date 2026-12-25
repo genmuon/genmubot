@@ -637,8 +637,8 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             rune::Curve::tween(0.20, rune::Easing::EASE_OUT),
             rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
         )
-        .px(12.0)
-        .pt(6.0)
+        .px(8.0)
+        .pt(8.0)
         .gap(2.0)
         .children((card_waiting && messages.iter().any(|m| !m.held)).then(|| {
             text(tr("Bot 在等你批准，这些消息排在后面"))
@@ -1476,7 +1476,7 @@ pub(super) fn composer(
     });
     let controls = row()
         .key("composer-controls")
-        .px(8.0)
+        .px(if compact { INLINE_PAD } else { 8.0 })
         .pt(if compact { INLINE_PAD } else { 2.0 })
         .pb(if compact { INLINE_PAD } else { 8.0 })
         .gap(4.0)
@@ -1576,7 +1576,7 @@ pub(super) fn composer(
     };
     let actions = actions
         .children((!show_controls || options_open || fold_settings).then(|| {
-            super::icon_key::icon_key(
+            super::icon_key::round_icon_key(
                 "composer-options",
                 tr("输入选项"),
                 &icons::SLIDERS_HORIZONTAL,

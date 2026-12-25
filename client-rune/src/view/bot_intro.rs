@@ -289,8 +289,8 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
         return None;
     }
     const HEADER: f32 = 28.;
-    const PADDING: f32 = 8.;
     const GAP: f32 = 4.;
+    let inset = crate::theme::corner(s, 9) - crate::theme::radius::MD;
     let jump = id.to_owned();
     let header = row()
         .key(format!("bot-intro-header-{id}"))
@@ -331,7 +331,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
         .min_w(0.)
         .min_h(0.)
         .shrink()
-        .padding(PADDING)
+        .padding(inset)
         .gap(GAP)
         .child(header);
     if let Some(cached) = cached {
@@ -347,10 +347,11 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
             .min_w(0.)
             .min_h(0.)
             .shrink()
-            .max_h((max_height - 2. * PADDING - HEADER - GAP).max(1.))
+            .max_h((max_height - 2. * inset - HEADER - GAP).max(1.))
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
+            // Room for the cards' shadows inside the scroll's clip.
             .px(3.)
             .pt(1.)
             .pb(4.)

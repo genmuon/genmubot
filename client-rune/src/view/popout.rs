@@ -1031,7 +1031,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(crate::theme::page_probe(s).key("page"))
     } else {
         crate::theme::desktop_canvas(canvas, s, &k, size)
-    };
+    }
+    .radius(crate::theme::corner(s, 5))
+    .clip_rounded(crate::theme::corner(s, 5));
     // Move only client-painted content. Native readers must stay aligned
     // with their host, and a standalone prompt has its own entrance.
     let body = body.w_full().h_full().window_drag();
@@ -1076,8 +1078,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_escape(escape)
             .w_full()
             .h_full()
-            .clip_rounded(crate::theme::corner(s, 5))
-            .fill(k.c.page)
             .on_selection_change(|s: &mut State, change, _| super::selection_bar::heard(s, change))
             .on_window_focus(|s: &mut State, focused, _| {
                 if !focused {

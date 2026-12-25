@@ -287,7 +287,7 @@ fn quoted(k: &Kit, quote: &str, lines: usize) -> El {
         .min_w(0.0)
         .px(6.0)
         .py(2.0)
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::XS)
         .fill(crate::theme::tint(k))
 }
 
@@ -319,11 +319,12 @@ fn note(k: &Kit, path: &str, comment: &Value, people: &[String]) -> El {
     // A reply names whom it answers; there is someone to answer only where others see the page.
     if !done && people.contains(&who) {
         let (at, name) = (path.to_owned(), who.clone());
-        head = head.child(crate::view::icon_button(
+        head = head.child(crate::view::icon_button_corner(
             format!("page-note-reply-{id}"),
             tr("回复"),
             &crate::view::icons::REPLY,
             24.0,
+            crate::theme::radius::XS,
             k,
             move |s| {
                 if let Some(ed) = s.pages.get_mut(&at) {
@@ -335,7 +336,7 @@ fn note(k: &Kit, path: &str, comment: &Value, people: &[String]) -> El {
         ));
     }
     let (at, which) = (path.to_owned(), id.clone());
-    head = head.child(crate::view::icon_button(
+    head = head.child(crate::view::icon_button_corner(
         format!("page-note-done-{id}"),
         tr(if done { "重新打开" } else { "解决" }),
         if done {
@@ -344,16 +345,18 @@ fn note(k: &Kit, path: &str, comment: &Value, people: &[String]) -> El {
             &crate::view::icons::CHECK
         },
         24.0,
+        crate::theme::radius::XS,
         k,
         move |s| settle(s, &at, &which, Some(!done)),
     ));
     if comment["mine"] == true {
         let (at, which) = (path.to_owned(), id.clone());
-        head = head.child(crate::view::icon_button(
+        head = head.child(crate::view::icon_button_corner(
             format!("page-note-delete-{id}"),
             tr("删除"),
             &crate::view::icons::TRASH_2,
             24.0,
+            crate::theme::radius::XS,
             k,
             move |s| settle(s, &at, &which, None),
         ));
@@ -405,6 +408,7 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 all = all.child(
                     crate::view::quiet_disclosure(k, "page-notes-resolved", title, notes.resolved)
                         .self_start()
+                        .radius(crate::theme::radius::XS)
                         .on_press(move |s: &mut State| {
                             if let Some(ed) = s.pages.get_mut(&at) {
                                 ed.notes.resolved = !ed.notes.resolved;
@@ -439,11 +443,12 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(quoted(k, quote, 1).grow(1.0))
-                .child(crate::view::icon_button(
+                .child(crate::view::icon_button_corner(
                     "page-notes-unquote",
                     tr("不引用"),
                     &crate::view::icons::X,
                     24.0,
+                    crate::theme::radius::XS,
                     k,
                     move |s| {
                         if let Some(ed) = s.pages.get_mut(&at) {
@@ -543,9 +548,9 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 .px(8.0)
                 .gap(8.0)
                 .center_y()
-                .radius(crate::theme::radius::SM)
+                .radius(crate::theme::radius::XS)
                 .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::SM)
+                .focus_halo(k, crate::theme::radius::XS)
                 .child(
                     text(label)
                         .font(font(k, 13.0, 500.0))

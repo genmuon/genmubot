@@ -93,7 +93,12 @@ impl Checkbox {
         self
     }
     pub fn build(self, k: &Kit) -> El {
-        let mark = face(k, self.checked, self.mixed).focus_halo(k, crate::theme::radius::XS);
+        let mark = face(k, self.checked, self.mixed);
+        let corner = if self.show_label {
+            crate::theme::radius::MD
+        } else {
+            crate::theme::radius::XS
+        };
         let frame = if self.show_label {
             crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
         } else {
@@ -110,7 +115,8 @@ impl Checkbox {
             .focusable(!self.disabled)
             .disabled(self.disabled)
             .min_h(28.0)
-            .radius(crate::theme::radius::MD)
+            .radius(corner)
+            .focus_halo(k, corner)
             .child(
                 el().w(28.0)
                     .self_stretch()

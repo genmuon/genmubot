@@ -2,7 +2,7 @@
 use super::{Menu, Popup, close_popup, island};
 use crate::composition::{ReferenceVersion, References, Scope, SendSnapshot, trim_js};
 use crate::model::{Action, SendOrigin, State};
-use crate::theme::{self, FocusHalo as _, radius, tr};
+use crate::theme::{self, FocusHalo as _, tr};
 use crate::view::icons;
 use genmubot_client_core::i18n::{bundled_t, t};
 use rune::{El, row};
@@ -371,10 +371,10 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
         .role("button")
         .label(tr("发送"))
         .focusable(ready)
-        .focus_halo(k, radius::MD)
+        .focus_halo(k, crate::theme::radius::XS)
         .size(28.0, 28.0)
         .center()
-        .radius(radius::MD)
+        .radius(crate::theme::radius::XS)
         .fill(if ready {
             k.c.bg_accent
         } else {

@@ -69,7 +69,7 @@ pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
         .gap(GAP)
         .center_y()
         .motion(motion())
-        .radius(HEIGHT / 2.0 + INSET)
+        .radius(crate::theme::radius::PILL)
         .fill(crate::theme::well_fill(k))
 }
 

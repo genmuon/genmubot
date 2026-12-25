@@ -630,24 +630,23 @@ impl CodeBlock {
             col()
                 .w_full()
                 .child(el().h(1.0).w_full().fill(crate::theme::separator(k)))
-                .child(
+                .child(super::list_row::boxed(
+                    k,
                     super::icon_key::keeps_typing(row(), super::quota::PHONE)
                         .key(format!("code-expand-{}", self.id))
                         .role("button")
                         .label(&label)
                         .focusable(true)
-                        .focus_halo(k, crate::theme::radius::SM)
                         .w_full()
                         .min_h(24.0)
                         .px(10.0)
                         .py(3.0)
                         .center()
+                        .corners([0.0, 0.0, crate::theme::radius::MD, crate::theme::radius::MD])
                         .fill(bar_coat)
-                        .hover(crate::theme::ghost_hover(k))
-                        .press(k.c.pressed)
                         .child(text(label).font(font(k, 12.0, 500.0)).color(ink))
                         .on_press(move |s: &mut S| toggle(s)),
-                )
+                ))
         });
 
         let shell = if self.sunken {

@@ -2004,12 +2004,13 @@ pub(in crate::view) fn dialog_sheet(
         .children(buttons);
     // In a page's own place the page is already named above.
     let header = close.is_some().then(|| {
+        let inset = crate::theme::corner(s, 5) - crate::theme::radius::MD;
         row()
             .key("settings-page-header")
             .w_full()
-            .pt(6.0)
+            .pt(inset)
             .pl(12.0)
-            .pr(6.0)
+            .pr(inset)
             .gap(4.0)
             .center_y()
             .child(
@@ -2104,7 +2105,7 @@ pub(in crate::view) fn question(
         col().h_full().child(content)
     } else {
         crate::theme::surface(
-            col().child(content.clip_rounded(crate::theme::glass_radius(s))),
+            col().child(content.clip_rounded(crate::theme::corner(s, 7))),
             s,
             k,
             7,
@@ -2156,7 +2157,7 @@ pub(in crate::view) fn stacked_w(
     let h = height.min(760.0).min(view[1] - 32.0);
     let label = sheet.label_ref().map(str::to_owned);
     let mut dialog = crate::theme::surface(
-        super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
+        super::clip_inside(sheet, [crate::theme::corner(s, 13); 4]),
         s,
         k,
         13,
@@ -2203,7 +2204,7 @@ fn modal_surface(
     shell: ModalShell,
     bounds: [f32; 2],
 ) -> (El, [f32; 4]) {
-    let radius = crate::theme::glass_radius(s);
+    let radius = crate::theme::corner(s, 13);
     let left = (bounds[0] - shell.width) * 0.5;
     let top = if shell.fixed_height {
         (bounds[1] - shell.height) * 0.5

@@ -3001,7 +3001,7 @@ fn tile(k: &Kit, mark: marks::Mark) -> El {
     if mark.coloured() {
         lead.child(mark.el(32.0, k))
     } else {
-        lead.radius(crate::theme::radius::MD)
+        lead.radius(crate::theme::radius::XS)
             .fill(k.c.text_base.alpha(0.07))
             .child(mark.el(20.0, k))
     }
@@ -3909,11 +3909,12 @@ fn trash(s: &State, k: &Kit) -> El {
                             )
                             .help(tr("恢复")),
                         )
-                        .child(icon_button_off(
+                        .child(super::icon_button_off_corner(
                             format!("space-purge-{id}"),
                             tr("彻底删除"),
                             &icons::TRASH_2,
                             28.0,
+                            crate::theme::radius::XS,
                             k,
                             off,
                             move |s| {
@@ -4137,21 +4138,27 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                         .color(k.c.icon_base)
                         .a11y_hidden();
                     let look = (path.to_owned(), id.clone());
-                    pressable(
+                    goes_on_typing(
                         s,
-                        k,
-                        list_row(
+                        super::list_row::states_with_corner(
                             k,
-                            format!("space-version-{id}"),
-                            lead,
-                            &at,
-                            k.c.text_base,
-                            (!who.is_empty()).then(|| who.join(&tr("、"))),
-                            None,
-                        )
-                        .role("button")
-                        .label(at)
-                        .focusable(true),
+                            list_row(
+                                k,
+                                format!("space-version-{id}"),
+                                lead,
+                                &at,
+                                k.c.text_base,
+                                (!who.is_empty()).then(|| who.join(&tr("、"))),
+                                None,
+                            )
+                            .px(6.0)
+                            .mx(-6.0)
+                            .role("button")
+                            .label(at)
+                            .focusable(true),
+                            false,
+                            crate::theme::radius::XS,
+                        ),
                     )
                     .on_press(move |s: &mut State| {
                         let (path, id) = look.clone();

@@ -288,15 +288,20 @@ pub(super) fn render_body(
 /// A wrapped diff is a page's own card; one that scrolls sideways stands inside a card, so it is
 /// sunk into it.
 pub(super) fn wrap_card(k: &Kit, rows: El, wrap: bool) -> El {
-    let block = if wrap {
-        crate::theme::card(k).child(rows)
+    if wrap {
+        crate::theme::card(k)
+            .clip_rounded(crate::theme::radius::MD)
+            .min_w(0.0)
+            .child(rows)
     } else {
         col()
             .w_full()
+            .min_w(0.0)
+            .radius(crate::theme::radius::SM)
+            .clip_rounded(crate::theme::radius::SM)
             .fill(crate::theme::well_fill(k))
             .child(row().min_w(0.0).scroll_x().child(rows))
-    };
-    block.clip_rounded(crate::theme::radius::SM).min_w(0.0)
+    }
 }
 
 /// Renders an interactive diff card where inline `after` blocks (such as open annotation editors)
@@ -327,7 +332,8 @@ pub(super) fn render_card(
         .w_full()
         .min_w(0.0)
         .fill(crate::theme::well_fill(k))
-        .clip_rounded(crate::theme::radius::SM);
+        .radius(crate::theme::radius::MD)
+        .clip_rounded(crate::theme::radius::MD);
     let mut chunk: Vec<El> = Vec::new();
     let mut first_chunk = true;
     let flush_chunk = |card: El, chunk: &mut Vec<El>, first: &mut bool, last: bool| {

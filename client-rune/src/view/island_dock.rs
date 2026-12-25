@@ -1386,8 +1386,8 @@ pub(super) fn header(key: &str) -> El {
         .center_y()
         .gap(2.)
         .pl(12.)
-        .pr(6.)
-        .pt(6.)
+        .pr(4.)
+        .pt(4.)
         .pb(4.)
 }
 
@@ -1416,6 +1416,10 @@ pub(super) fn header_actions(
     minimize_key: impl Into<String>,
 ) -> El {
     let (desktop, size, has_menu) = (detached(s, id), key_size(s, id), has_header_menu(s, id));
+    if desktop || !narrow(s) {
+        let inset = crate::theme::glass_radius(s) - crate::theme::radius::MD;
+        head = head.pr(inset).pt(inset);
+    }
     if has_menu || (!narrow(s) && windows::allowed(s, id)) {
         let target = id.to_owned();
         head = head.on_secondary_press(move |s: &mut State, at, _| {
@@ -3284,11 +3288,10 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             .center_y()
             .px(6.0)
             .gap(8.0)
-            .radius(radius::MD)
             .role("button")
             .focusable(enabled);
         if enabled {
-            super::list_row::states(k, line, false)
+            super::list_row::boxed(k, line)
         } else {
             line.disabled(true).opacity(0.55)
         }

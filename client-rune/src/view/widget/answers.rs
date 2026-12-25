@@ -625,11 +625,16 @@ fn pin_handle(
                 label,
             )
         }
-        None => icon_key::icon_key_tx(
+        None => icon_key::icon_key_corner_tx(
             key,
             label,
             glyph,
             if recent.is_some() { 24.0 } else { 28.0 },
+            if recent.is_some() {
+                crate::theme::radius::XS
+            } else {
+                crate::theme::radius::MD
+            },
             k,
             if pinned {
                 icon_key::Look::accent()

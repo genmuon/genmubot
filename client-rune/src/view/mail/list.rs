@@ -429,11 +429,12 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             let mut actions = row()
                 .gap(2.0)
                 .center_y()
-                .child(tool(
+                .child(tool_corner(
                     s,
                     "mail-mark-true",
                     "标为已读",
                     &crate::view::icons::CHECK,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     |s| {
@@ -446,11 +447,12 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         });
                     },
                 ))
-                .child(tool(
+                .child(tool_corner(
                     s,
                     "mail-mark-false",
                     "标为未读",
                     &crate::view::panels::icons::MAIL,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     |s| {
@@ -463,7 +465,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         });
                     },
                 ))
-                .child(tool(
+                .child(tool_corner(
                     s,
                     "mail-mark-star",
                     if all_starred {
@@ -472,6 +474,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         "标星"
                     },
                     &crate::view::icons::STAR,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     move |s| {
@@ -485,11 +488,12 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     },
                 ));
             if let Some(archive) = archive_folder {
-                actions = actions.child(tool(
+                actions = actions.child(tool_corner(
                     s,
                     "mail-select-archive",
                     "归档",
                     &crate::view::icons::ARCHIVE,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     move |s| {
@@ -500,7 +504,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                 ));
             }
             actions = actions
-                .child(tool(
+                .child(tool_corner(
                     s,
                     "mail-delete",
                     if b.permanent_delete() {
@@ -509,6 +513,7 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         "删除"
                     },
                     &crate::view::icons::TRASH_2,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     |s| {
@@ -516,11 +521,12 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         action_result(s, result);
                     },
                 ))
-                .child(tool(
+                .child(tool_corner(
                     s,
                     "mail-select-to-chat",
                     "引用摘要到聊天",
                     &crate::view::icons::QUOTE_TEXT,
+                    crate::theme::radius::XS,
                     none,
                     k,
                     |s| {
@@ -534,11 +540,12 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         }
                     },
                 ));
-            let cancel = tool(
+            let cancel = tool_corner(
                 s,
                 "mail-select-cancel",
                 "取消",
                 &crate::view::icons::X,
+                crate::theme::radius::XS,
                 false,
                 k,
                 |s| {
@@ -974,13 +981,13 @@ pub(super) fn star_button(
         .key(key)
         .size(24.0, 24.0)
         .center()
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::XS)
         .hover(crate::theme::hover_fill(k))
         .role("button")
         .label(tip.clone())
         .help(tip)
         .focusable(true)
-        .focus_halo(k, crate::theme::radius::SM)
+        .focus_halo(k, crate::theme::radius::XS)
         .child(glyph.a11y_hidden());
     if blocked {
         button.aria_disabled(true).opacity(0.45)
@@ -1116,27 +1123,32 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
         .unwrap_or_else(|| tr("（无主题）"));
     let label = format!("{who}, {subject}");
     let chip_subject = subject.clone();
-    let line = list_line(
+    let line = crate::view::list_row::states_with_corner(
         k,
-        44.0,
-        Some(leading),
-        // A letter keeps its subject under its sender: both are read, and neither fits beside
-        // the other in a narrow mailbox.
-        col()
-            .gap(2.0)
-            .child(row_title(who, k, unread))
-            .child(row_subtitle(subject, k, unread)),
+        list_line(
+            k,
+            44.0,
+            Some(leading),
+            // A letter keeps its subject under its sender: both are read, and neither fits beside
+            // the other in a narrow mailbox.
+            col()
+                .gap(2.0)
+                .child(row_title(who, k, unread))
+                .child(row_subtitle(subject, k, unread)),
+        )
+        .child(small(when(item.date.as_deref(), &s.language, false), k))
+        .key(format!("mail-message-{id}"))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .preserve_focus_on_press(crate::view::conversation::typing(
+            s,
+            crate::view::quota::PHONE,
+        ))
+        .radius(crate::theme::radius::XS),
+        false,
+        crate::theme::radius::XS,
     )
-    .child(small(when(item.date.as_deref(), &s.language, false), k))
-    .key(format!("mail-message-{id}"))
-    .role("button")
-    .label(label)
-    .focusable(true)
-    .preserve_focus_on_press(crate::view::conversation::typing(
-        s,
-        crate::view::quota::PHONE,
-    ))
-    .focus_halo(k, crate::theme::radius::MD)
     .press_scale(0.985);
     let line = line
         .on_press(s.action(move |s: &mut State| {

@@ -259,7 +259,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         let leader = (!room.needs_lead || choosing) && room.members.first() == Some(&member);
         if choosing {
             list.push(
-                super::list_row::pressable(k, leader)
+                super::list_row::pressable_with_corner(k, leader, crate::theme::radius::XS)
                     .key(format!("room-lead-{id}"))
                     .role("radio")
                     .checked(leader)
@@ -296,7 +296,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         if !editing {
             let disabled = s.busy || (!selected && full);
             list.push(
-                super::list_row::pressable(k, selected)
+                super::list_row::pressable_with_corner(k, selected, crate::theme::radius::XS)
                     .key(format!("room-member-{id}"))
                     .role("checkbox")
                     .checked(selected)
@@ -338,7 +338,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             if room.adding {
                 let disabled = s.busy || full;
                 free.push(
-                    super::list_row::pressable(k, false)
+                    super::list_row::pressable_with_corner(k, false, crate::theme::radius::XS)
                         .key(format!("room-member-{id}"))
                         .role("button")
                         .label(genmubot_client_core::i18n::t("选中 {0}", &[name]))
@@ -398,13 +398,14 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         } else if frozen {
             el()
         } else {
-            let remove_key = icon_button_off(
+            let remove_key = super::icon_key::icon_key_corner(
                 format!("room-remove-{id}"),
                 genmubot_client_core::i18n::t("将 {0} 移出协作", &[name]),
                 &icons::X,
                 28.0,
+                crate::theme::radius::XS,
                 k,
-                s.busy || !can_remove,
+                super::icon_key::Look::default().disabled(s.busy || !can_remove),
                 move |s| {
                     if s.room.members.len() > FEWEST {
                         s.room.members.retain(|id| id != &member);

@@ -99,7 +99,7 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
             } else {
                 k.c.pressed
             })
-            .focus_halo(k, crate::theme::radius::MD)
+            .focus_halo(k, crate::theme::radius::PILL)
             .child(
                 rune::icon(&panels::icons::SHIELD_CHECK, 20.0)
                     .color(ink)

@@ -81,9 +81,9 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
             .padding(6.0)
             .gap(8.0)
             .center_y()
-            .radius(crate::theme::radius::SM)
+            .radius(crate::theme::radius::XS)
             .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::SM)
+            .focus_halo(k, crate::theme::radius::XS)
             .focusable(true)
             .role("button")
             .label(address.unwrap_or(name))
@@ -422,6 +422,7 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
     let table = col().w_full().child(
         crate::view::disclosure_head(k, "mail-grants", tr("允许哪些 Bot 使用这个邮箱"), open)
             .px(0.0)
+            .radius(crate::theme::radius::XS)
             .on_press(s.action(|s: &mut State| {
                 s.mail.grants_open = !s.mail.grants_open;
             })),

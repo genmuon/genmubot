@@ -115,6 +115,38 @@ pub(in crate::view) fn round_icon_key_tx(
     )
 }
 
+/// An [`icon_key`] stepped down to `corner` when nested inside a padded card or row.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn icon_key_corner(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    corner: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    icon_key_corner_tx(key, label, glyph, size, corner, k, look, move |s, _| {
+        action(s)
+    })
+}
+
+/// An [`icon_key`] stepped down to `corner` whose press handler also receives [`rune::Tx`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn icon_key_corner_tx(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    corner: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    icon_key_radius(key, label, glyph, size, corner, k, look, action)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn icon_key_radius(
     key: impl Into<String>,

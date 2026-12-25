@@ -1378,7 +1378,8 @@ fn picture_el(s: &State, k: &Kit, path: &str, name: &str) -> El {
             el().key(format!("page-picture-{name}"))
                 .w_full()
                 .h(height)
-                .radius(radius::MD)
+                .radius(radius::XS)
+                .clip_rounded(radius::XS)
                 .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
                 .label(name.to_owned())
         }
@@ -1603,11 +1604,12 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
         .filter(|(from, _)| Some(from) == baseline.as_ref())
         .map(|(_, text)| text);
     let close_path = path.to_owned();
-    let close = crate::view::icon_button(
+    let close = crate::view::icon_button_corner(
         "space-changed-close",
         tr("关闭提示"),
         &crate::view::icons::X,
         24.0,
+        radius::XS,
         k,
         move |s: &mut State| {
             if let Some(link) = super::document(s, &close_path).cloned()
@@ -2171,7 +2173,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 .w_full()
                 .px(8.0)
                 .py(4.0)
-                .radius(radius::MD)
+                .radius(radius::XS)
                 .fill(k.c.bg_accent.alpha(0.06))
                 .child(field(k, path, ed, r, from)),
             None => {
@@ -2187,7 +2189,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .w_full()
                     .px(8.0)
                     .py(3.0)
-                    .radius(radius::MD)
+                    .radius(radius::XS)
                     .child(shown);
                 if writable {
                     let path = path.to_owned();

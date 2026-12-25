@@ -148,7 +148,7 @@ fn icons_come_from_the_icon_scale() {
 #[test]
 fn control_heights_come_from_the_control_scale() {
     let scale = [24.0, 28.0, 32.0, 36.0];
-    let mut found = off_scale(r"\bicon_button(?:_off)?\(", 3, &scale, |_| true);
+    let mut found = off_scale(r"\bicon_button(?:_off)?(?:_corner)?\(", 3, &scale, |_| true);
     found.extend(off_scale(r"\.(h|min_h)\(", 0, &scale, |size| {
         (22.0..=40.0).contains(&size)
     }));
@@ -418,9 +418,10 @@ fn tabs_choices_guardrail_catches_chained_vars_and_ignores_fields_and_rebindings
 fn everything_focusable_wears_the_one_focus_ring() {
     let function = regex::Regex::new(r"(?m)^(    )?(pub(\([^)]*\))? )?fn \w+").unwrap();
     let focusable = regex::Regex::new(r"\.focusable\(").unwrap();
-    let ring =
-        regex::Regex::new(r"focus_halo|focus_ring|list_row::|\bstates\(|\bpressable\(|\bboxed\(")
-            .unwrap();
+    let ring = regex::Regex::new(
+        r"focus_halo|focus_ring|list_row::|\bstates(?:_with_corner)?\(|\bpressable(?:_with_corner)?\(|\bboxed\(",
+    )
+    .unwrap();
     let mut found = Vec::new();
     for (name, text) in views() {
         let mut starts: Vec<usize> = function.find_iter(&text).map(|m| m.start()).collect();
@@ -915,11 +916,13 @@ fn element_level_focusable_has_focus_ring() {
     let function = regex::Regex::new(r"(?m)^(    )?(pub(\([^)]*\))? )?fn \w+").unwrap();
     let focusable = regex::Regex::new(r"\.focusable\(").unwrap();
     let ring = regex::Regex::new(
-        r"focus_halo|focus_ring|list_row::|\blist_row\(|\bstates\(|\bpressable\(|\bboxed\(",
+        r"focus_halo|focus_ring|list_row::|\blist_row\(|\bstates(?:_with_corner)?\(|\bpressable(?:_with_corner)?\(|\bboxed\(",
     )
     .unwrap();
-    let ring_wrapper =
-        regex::Regex::new(r"(?:focus_ring|states|pressable|boxed|list_row)\s*$").unwrap();
+    let ring_wrapper = regex::Regex::new(
+        r"(?:focus_ring|states(?:_with_corner)?|pressable(?:_with_corner)?|boxed|list_row)\s*$",
+    )
+    .unwrap();
     let pass_through = regex::Regex::new(r"(?:raise_on|raised_on|raise)\s*$").unwrap();
     let binding =
         regex::Regex::new(r"^\s*(?:let\s+(?:mut\s+)?)?([a-zA-Z_]\w*)\s*(?::[^=]+)?=").unwrap();
@@ -1042,7 +1045,7 @@ fn element_level_focusable_has_focus_ring() {
                     }
                     if vars.iter().any(|v| {
                         regex::Regex::new(&format!(
-                            r"(?:focus_ring|states|pressable|boxed)\([^;]*\b{v}\b|\b{v}\b[^;]*\.focus_halo\("
+                            r"(?:focus_ring|states(?:_with_corner)?|pressable(?:_with_corner)?|boxed)\([^;]*\b{v}\b|\b{v}\b[^;]*\.focus_halo\("
                         ))
                         .unwrap()
                         .is_match(rest)
@@ -1152,4 +1155,109 @@ fn document_assets_follow_motion_and_radius_scales() {
         "off-scale CSS border-radius in document assets:\n{}",
         bad.join("\n")
     );
+}
+
+/// Panel headers (`bot-panel`, widget panes) and `dialog_sheet` headers keep their trailing
+/// `radius::MD` (8pt) icon keys concentric (`R_outer - inset == radius::MD`) across Flow (12pt),
+/// Solid (12pt), and Clay (16pt).
+#[test]
+fn panel_and_dialog_headers_run_concentric_across_all_three_looks() {
+    use crate::{fixtures, model::State, theme};
+    use rune::{Env, Runtime};
+
+    for mode in ["flow", "solid", "clay"] {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            glass_mode: mode.into(),
+            ..State::default()
+        };
+        fixtures::shelf(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let panel_corner = theme::corner(&rt.state, 1);
+        let [px, py, pw, _] = rt.presented("bot-panel").expect("bot-panel").0;
+        let [kx, ky, kw, _] = rt
+            .presented("sidebar-minimize")
+            .expect("sidebar-minimize")
+            .0;
+        let right_inset = (px + pw) - (kx + kw);
+        let top_inset = ky - py;
+        assert!(
+            (panel_corner - right_inset - theme::radius::MD).abs() < 0.5,
+            "{mode}: bot-panel right inset {right_inset} vs outer {panel_corner}"
+        );
+        assert!(
+            (panel_corner - top_inset - theme::radius::MD).abs() < 0.5,
+            "{mode}: bot-panel top inset {top_inset} vs outer {panel_corner}"
+        );
+
+        rt.update(|s, _| {
+            crate::view::sidebar::open_new_bot(s);
+        });
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let dialog_corner = theme::corner(&rt.state, 5);
+        let [dx, dy, dw, _] = rt
+            .presented("settings-page-header")
+            .expect("settings-page-header")
+            .0;
+        let [cx, cy, cw, _] = rt.presented("panel-close").expect("panel-close").0;
+        let d_right = (dx + dw) - (cx + cw);
+        let d_top = cy - dy;
+        assert!(
+            (dialog_corner - d_right - theme::radius::MD).abs() < 0.5,
+            "{mode}: dialog right inset {d_right} vs outer {dialog_corner}"
+        );
+        assert!(
+            (dialog_corner - d_top - theme::radius::MD).abs() < 0.5,
+            "{mode}: dialog top inset {d_top} vs outer {dialog_corner}"
+        );
+    }
+}
+
+/// Single-row composer capsule pads its circular end keys symmetrically on all sides, and
+/// nested controls inside `MD` (8pt) cards step down to `XS` (4pt) (`8 - 4 = 4`).
+#[test]
+fn composer_capsule_and_nested_card_keys_follow_concentric_steps() {
+    use crate::{fixtures, model::State, theme};
+    use rune::{Env, Runtime};
+
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        ..State::default()
+    };
+    fixtures::shelf(&mut s);
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let [bx, by, _, bh] = rt.presented("composer").expect("composer").0;
+    let [ax, ay, _, ah] = rt.presented("composer-plus").expect("composer-plus").0;
+    let left_pad = ax - bx;
+    let top_pad = ay - by;
+    let bottom_pad = (by + bh) - (ay + ah);
+    assert!(
+        (left_pad - top_pad).abs() < 0.5 && (top_pad - bottom_pad).abs() < 0.5,
+        "single-row composer capsule must pad circular left key concentrically: left={left_pad}, top={top_pad}, bottom={bottom_pad}"
+    );
+
+    let k = theme::with_system(&rt.state, false);
+    let toast = crate::view::parts::toast(&k, "test-toast", "Failed", |_| {});
+    assert_eq!(toast.vis.radii(), [theme::radius::MD; 4]);
+    let close = toast.children.last().expect("toast close key");
+    assert_eq!(close.vis.radii(), [theme::radius::XS; 4]);
 }
