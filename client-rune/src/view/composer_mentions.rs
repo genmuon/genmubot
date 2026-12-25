@@ -59,6 +59,25 @@ fn fuzzy_parent_dir(path: &str) -> String {
         .unwrap_or_else(|| tr("工作目录"))
 }
 
+fn matching_fuzzy_listing<'a>(
+    s: &'a State,
+    called: &Trigger,
+) -> Option<&'a composition::WorkspaceListing> {
+    s.mention_listing.as_ref().filter(|listing| {
+        listing.scope == called.scope
+            && listing.path.strip_prefix(composition::SEARCH_PREFIX) == Some(called.query.as_str())
+    })
+}
+
+fn clear_mention_loading(s: &mut State) {
+    s.mention_listing = None;
+    if s.mention_loading {
+        s.mention_loading = false;
+        s.mention_read = s.mention_read.wrapping_add(1);
+    }
+    s.mention_picker.clear_requested();
+}
+
 fn fuzzy_file_choices(s: &State, bot: &Value, called: &Trigger) -> Vec<Choice> {
     if !workspace_search_available(s, bot)
         || s.mention_picker.folder.is_some()
@@ -66,9 +85,7 @@ fn fuzzy_file_choices(s: &State, bot: &Value, called: &Trigger) -> Vec<Choice> {
     {
         return Vec::new();
     }
-    let Some(listing) = s.mention_listing.as_ref().filter(|listing| {
-        listing.scope == called.scope && listing.path.starts_with(composition::SEARCH_PREFIX)
-    }) else {
+    let Some(listing) = matching_fuzzy_listing(s, called) else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
@@ -101,7 +118,7 @@ fn fuzzy_file_choices(s: &State, bot: &Value, called: &Trigger) -> Vec<Choice> {
     hits
 }
 
-fn choices(s: &State, called: &Trigger) -> Vec<Choice> {
+pub(in crate::view) fn choices(s: &State, called: &Trigger) -> Vec<Choice> {
     let Some(bot) = bot(s, &called.scope) else {
         return Vec::new();
     };
@@ -246,9 +263,10 @@ fn files_enabled(s: &State) -> bool {
         && s.selected_attachments().len() < crate::attachments::MAX_DRAFT_FILES
 }
 
-pub(in crate::view) fn sync(s: &mut State) {
+pub(crate) fn sync(s: &mut State) {
     super::sync_dev_context(s);
     let Some(scope) = s.composition_scope() else {
+        clear_mention_loading(s);
         return;
     };
     let selection = selection(s);
@@ -258,37 +276,44 @@ pub(in crate::view) fn sync(s: &mut State) {
         .mention_picker
         .observe(&s.composer.text, Some(selection), &scope, enabled);
     let Some(called) = called else {
-        s.mention_listing = None;
+        clear_mention_loading(s);
         return;
     };
     if let Some(folder) = space_folder(s).map(str::to_owned) {
+        clear_mention_loading(s);
         super::space::for_mention(s, &folder, false);
         return;
     }
-    let Some(bot) = bot(s, &scope) else { return };
+    let Some(bot) = bot(s, &scope) else {
+        clear_mention_loading(s);
+        return;
+    };
     if !workspace_search_available(s, bot) {
+        clear_mention_loading(s);
         return;
     }
     if s.mention_picker.folder.is_none() && !called.query.is_empty() {
         let search_path = format!("{}{}", composition::SEARCH_PREFIX, called.query);
-        if !s.mention_loading
-            && !s
-                .mention_listing
-                .as_ref()
-                .is_some_and(|listing| listing.scope == scope && listing.path == search_path)
-        {
+        let loaded = s
+            .mention_listing
+            .as_ref()
+            .is_some_and(|listing| listing.scope == scope && listing.path == search_path);
+        let loading = s.mention_loading && s.mention_picker.is_requested(&scope, &search_path);
+        if !loaded && !loading {
+            s.mention_picker.set_requested(scope, search_path);
             s.queue_mention_search(&called.query);
         }
         return;
     }
-    let path = s.mention_picker.folder.as_deref().unwrap_or("");
-    if !s.mention_loading
-        && !s
-            .mention_listing
-            .as_ref()
-            .is_some_and(|listing| listing.scope == scope && listing.path == path)
-    {
-        s.queue_mention_files(path.to_owned());
+    let path = s.mention_picker.folder.clone().unwrap_or_default();
+    let loaded = s
+        .mention_listing
+        .as_ref()
+        .is_some_and(|listing| listing.scope == scope && listing.path == path);
+    let loading = s.mention_loading && s.mention_picker.is_requested(&scope, &path);
+    if !loaded && !loading {
+        s.mention_picker.set_requested(scope, path.clone());
+        s.queue_mention_files(path);
     }
 }
 
@@ -316,6 +341,8 @@ fn choose(s: &mut State, called: &Trigger, choice: &Choice) {
     match picked.effect {
         PickEffect::Browse(path) => {
             s.mention_picker.open_folder(path.clone());
+            s.mention_picker
+                .set_requested(called.scope.clone(), path.clone());
             s.queue_mention_files(path);
         }
         PickEffect::AttachWorkspace { path, size, .. } => s.queue_workspace_file(path, size),
@@ -342,7 +369,7 @@ fn popup_nav_key(event: &KeyEvent, accept_tab: bool) -> Option<&Key> {
     (plain && nav).then_some(&event.key)
 }
 
-pub(super) fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+pub(in crate::view) fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(nav) = popup_nav_key(event, true) else {
         return false;
     };
@@ -351,6 +378,7 @@ pub(super) fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     };
     if *nav == Key::Escape {
         s.mention_picker.dismiss(&called);
+        clear_mention_loading(s);
         return true;
     }
     let rows = choices(s, &called);
@@ -448,9 +476,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<El> {
     let called = current(s)?;
     let fuzzy = s.mention_picker.folder.is_none()
         && !called.query.is_empty()
-        && s.mention_listing
-            .as_ref()
-            .is_some_and(|listing| listing.path.starts_with(composition::SEARCH_PREFIX));
+        && matching_fuzzy_listing(s, &called).is_some();
     let choices = choices(s, &called);
     let active = s.mention_picker.active.min(choices.len().saturating_sub(1));
     let browsing = s.mention_picker.folder.is_some() && files_enabled(s);
@@ -689,7 +715,7 @@ fn chip(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SlashKind {
+pub(in crate::view) enum SlashKind {
     Plan,
     Review,
     Compact,
@@ -698,7 +724,7 @@ pub(super) enum SlashKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SlashCommand {
+pub(in crate::view) struct SlashCommand {
     pub id: String,
     pub name: String,
     pub title: String,
@@ -750,7 +776,7 @@ fn sync_slash(s: &mut State, scope: &Scope, sel: Selection, active: bool) {
     }
 }
 
-pub(super) fn slash_choices(s: &State, called: &Trigger) -> Vec<SlashCommand> {
+pub(in crate::view) fn slash_choices(s: &State, called: &Trigger) -> Vec<SlashCommand> {
     if !crate::capabilities::slash_general(s) {
         return Vec::new();
     }
@@ -759,7 +785,7 @@ pub(super) fn slash_choices(s: &State, called: &Trigger) -> Vec<SlashCommand> {
     };
     let room = bot["members"].is_array();
     let mut all = Vec::new();
-    if !room {
+    if crate::capabilities::plan_mode_for_bot(s, bot) {
         all.push(SlashCommand {
             id: "cmd:plan".into(),
             name: "plan".into(),

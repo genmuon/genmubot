@@ -3102,10 +3102,9 @@ mod tests {
         });
         rt.frame(0.);
         tap(&mut rt, "waiting-tray-item-first");
-        assert_eq!(
-            rt.state.search.location.as_ref().map(|loc| loc.entry_id),
-            Some(42)
-        );
+        // The question is on the page already: it is marked there and no older page is asked for.
+        assert_eq!(rt.state.search.highlight.map(|(entry, _)| entry), Some(42));
+        assert!(rt.state.search.location.is_none());
         tap(&mut rt, "waiting-tray-item-secret");
         assert_eq!(rt.state.thread.as_deref(), Some("other"));
     }

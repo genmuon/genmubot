@@ -668,7 +668,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             "queued-input",
             tr("编辑排队消息"),
         )
-        .on_edit(|s: &mut State| &mut s.queue_editor.as_mut().expect("visible queue editor").text)
+        .on_edit_opt(|s: &mut State| s.queue_editor.as_mut().map(|edit| &mut edit.text))
         .on_input_paste(|s: &mut State, content, _| reject_protected_text(s, content.text()))
         .on_input_change(|s: &mut State, _| {
             let text = s
@@ -1314,7 +1314,8 @@ pub(super) fn composer(
         .iter()
         .find(|b| b["id"].as_str() == s.selected.as_deref());
     let room = bot.is_some_and(|bot| bot["members"].is_array());
-    let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
+    let plan_available =
+        bot.is_some_and(|bot| crate::capabilities::plan_mode_for_bot(s, bot)) && !archived(s);
     let plan_active = plan_available && s.is_plan_mode();
     let lead = bot.and_then(|b| super::room::commander(s, b));
     let name = lead
