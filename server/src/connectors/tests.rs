@@ -2421,6 +2421,7 @@ async fn a_refresh_that_lands_after_disconnecting_does_not_connect_again() {
 #[tokio::test]
 async fn github_signs_in_at_github_and_the_relay_hands_the_token_only_to_its_verifier() {
     let a = crate::solo_app();
+    crate::init_db(&a.db.lock().unwrap()).unwrap();
     let hub = hub();
     hub.store
         .update("github", |e| {
@@ -4171,6 +4172,39 @@ async fn a_standing_yes_goes_when_a_new_key_or_a_new_sign_in_may_bring_another_a
     assert_eq!(card(), "pending");
     let (_, reply) = send(&a, "POST", &wait, json!({})).await;
     assert_eq!(reply["connector"]["status"], "connected");
+    assert_eq!(card(), "cancelled");
+
+    // The app that stops waiting while the new login is being checked leaves no old card behind.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE connector_actions SET status='pending'", [])
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *a.connectors.test_base.lock().unwrap() =
+        Some(format!("http://{}", listener.local_addr().unwrap()));
+    let next = a
+        .connectors
+        .connect_desktop(&a, "github", origin, SCOPE, true)
+        .await
+        .unwrap();
+    let wait = format!(
+        "/api/connectors/github/wait/{}",
+        next["github"]["state"].as_str().unwrap()
+    );
+    tokio::select! {
+        _ = send(&a, "POST", &wait, json!({})) => panic!("the check was never answered"),
+        _ = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 8192]).await.unwrap();
+            let token = r#"{"access_token":"other"}"#;
+            let length = token.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{token}"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            listener.accept().await.unwrap();
+        } => {}
+    }
     assert_eq!(card(), "cancelled");
 }
 #[tokio::test]

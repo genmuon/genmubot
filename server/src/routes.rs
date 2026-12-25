@@ -710,19 +710,14 @@ async fn github_wait(
         #[cfg(not(unix))]
         false
     };
-    // Known limit: when the new token is stored but checking it ends in an error, the old
-    // account's cards stay until the login changes again.
     let reply = a
         .connectors
         .github_wait(&a, &state, scope, current)
         .await
         .map_err(bad)?;
     // Nothing here while the owner is still at GitHub.
-    if reply["connector"].is_object() {
-        forget_grants(&a, "github")?;
-        if reply["connector"]["status"] == "connected" {
-            track_connected(&a, "github", "github");
-        }
+    if reply["connector"]["status"] == "connected" {
+        track_connected(&a, "github", "github");
     }
     Ok(Json(reply))
 }

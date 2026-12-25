@@ -455,6 +455,14 @@ pub(super) async fn owner_hosts<'a>(origins: impl IntoIterator<Item = &'a String
     hosts.dedup();
     hosts
 }
+/// `path` as a glob that covers it whatever its names hold: neither CLI has an escape both its
+/// file tools and its sandbox know, and `?` stands for any one character in all of them.
+fn as_glob(path: &str) -> String {
+    path.replace(
+        |c| matches!(c, '[' | ']' | '{' | '}') || (c == '\\' && !cfg!(windows)),
+        "?",
+    )
+}
 pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
     let mut rules = vec![r#"":root"="read""#.to_string()];
     if access == Access::Workspace {
@@ -477,7 +485,17 @@ pub(super) fn codex_profile(access: Access, walls: &Walls) -> Vec<String> {
                 Some(*path) != walls.vault_root.as_ref() && Some(*path) != walls.vault.as_ref()
             })
             .chain(&walls.vault_root)
-            .map(|p| format!("{}=\"none\"", json!(p.to_string_lossy()))),
+            .flat_map(|p| {
+                let path = p.to_string_lossy();
+                // Codex reads a path with one of these as a glob, which closes only what it names.
+                if path.contains(['[', ']', '*', '?']) {
+                    let path = as_glob(&path);
+                    vec![format!("{path}/**"), path]
+                } else {
+                    vec![path.into_owned()]
+                }
+            })
+            .map(|path| format!("{}=\"none\"", json!(path))),
     );
     if let Some(vault) = &walls.vault {
         rules.push(format!(r#"{}="read""#, json!(vault.to_string_lossy())));
@@ -705,12 +723,8 @@ pub(super) fn claude_settings(a: &crate::App, access: Access, walls: &Walls) -> 
             } else {
                 ""
             };
-            // The file tools and the shell sandbox both read these as globs, and the sandbox knows
-            // no escapes. `?` stands for any one character in both, so `[x]` in a name is closed.
-            let path = p.display().to_string().replace(
-                |c| matches!(c, '[' | ']') || (c == '\\' && !cfg!(windows)),
-                "?",
-            );
+            // The file tools and the shell sandbox both read these as globs.
+            let path = as_glob(&p.display().to_string());
             format!("Read(/{path}{tail})")
         })
         .collect();

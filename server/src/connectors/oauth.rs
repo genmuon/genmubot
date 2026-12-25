@@ -1164,7 +1164,10 @@ impl Hub {
             e.fields.insert("token_endpoint".into(), endpoint.clone());
             token_fields(&mut e.fields, granted, token);
         })?;
+        // Not after the check: the new login is in use already, and the app may stop waiting.
+        crate::forget_grants(a, c.id).map_err(|_| "Could not forget the previous sign-in")?;
         self.verify(a, c.id).await?;
+        a.sync.bump_boot();
         Ok(json!({"connector": self.entry(a, c)}))
     }
 }

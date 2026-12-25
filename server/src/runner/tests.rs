@@ -730,6 +730,7 @@ fn walls_become_each_clis_own_rules() {
             PathBuf::from("/data/credentials.json"),
             PathBuf::from("/data with space/x"),
             PathBuf::from("/spaces/[dev] bot"),
+            PathBuf::from("/spaces/{a}*"),
         ],
         hosts: vec![
             "127.0.0.1".into(),
@@ -746,6 +747,9 @@ fn walls_become_each_clis_own_rules() {
         let fs = codex.iter().find(|a| a.contains(".filesystem=")).unwrap();
         assert!(fs.contains(r#""/data/credentials.json"="none""#));
         assert!(fs.contains(r#""/data with space/x"="none""#));
+        // A name Codex would read as a pattern is closed with all that is in it.
+        assert!(fs.contains(r#""/spaces/?dev? bot/**"="none","/spaces/?dev? bot"="none""#));
+        assert!(fs.contains(r#""/spaces/?a?*/**"="none","/spaces/?a?*"="none""#));
     }
     let read = args("codex", Access::ReadOnly);
     assert!(!read.join(" ").contains("write"));
