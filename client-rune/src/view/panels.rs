@@ -673,9 +673,9 @@ fn leave_settings_page(s: &mut State, next_panel: Option<&str>) {
         s.backup_delete_confirm = None;
         s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     }
-    if next_panel != Some("providers") {
+    // The company's own providers page has no panel: what opens over it leaves its form alone.
+    if s.panel.as_deref() == Some("providers") && next_panel != Some("providers") {
         providers::clear_node_edits(s);
-        s.edits.remove(providers::OPENCODE_KEY);
     }
     if s.panel.as_deref() == Some(routines::PAGE) && next_panel != Some(routines::PAGE) {
         routines::close(s);
@@ -3082,6 +3082,23 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::ReadPanel(p) if p == "/computers"))
         );
+    }
+
+    #[test]
+    fn closing_another_card_keeps_a_half_typed_provider_form() {
+        let mut s = State {
+            ready: true,
+            panel: Some("search".into()),
+            ..State::default()
+        };
+        s.edits
+            .insert("vendor-key-acme".into(), TextEdit::new("half a key"));
+        close(&mut s);
+        assert!(s.panel.is_none());
+        assert_eq!(s.edits["vendor-key-acme"].text, "half a key");
+        s.panel = Some("providers".into());
+        close(&mut s);
+        assert!(!s.edits.contains_key("vendor-key-acme"));
     }
 
     #[test]

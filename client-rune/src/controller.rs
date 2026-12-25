@@ -3527,6 +3527,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                             .and_then(|others| others.first())
                             .map(|(number, ..)| *number);
                         crate::desktop::downloads::cancel_pending();
+                        // A backup being saved went with it.
+                        state.backup_busy = false;
                     }
                     bridge.next_operation += 1;
                     let operation = bridge.next_operation;
@@ -4651,6 +4653,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.panel_cache.clear();
     state.replies.recent_read = None;
     state.providers_computers_checked = None;
+    state.settings_pending = false;
     state.connector_widgets.reading.clear();
     state.connector_widgets.discarded.clear();
     state.connector_widgets.no_card = [false; 2];
@@ -5644,6 +5647,9 @@ fn apply_displayed_panel(
 pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>) -> bool {
     use crate::view::panels::{OWNED_TEAMS_PAGE, active_page, owned_team_nodes_path};
 
+    if path == "/settings" {
+        state.settings_pending = false;
+    }
     if quick_action::reads(&path) {
         return quick_action::received(state, &path, value);
     }
@@ -6900,6 +6906,7 @@ fn reset_business_state(state: &mut State) {
     state.replies.recent_read = None;
     state.providers_computer = None;
     state.providers_computers_checked = None;
+    state.settings_pending = false;
     state.usage_edge_computer = None;
     state.connector_widgets = Default::default();
     state.preview_polls = Default::default();

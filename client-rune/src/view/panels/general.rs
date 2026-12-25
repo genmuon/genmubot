@@ -407,7 +407,7 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
         || machine["os"].as_str().is_some()
         || machine["currency"].as_str().is_some();
     if !machine_loaded {
-        let loading = s.busy || (s.ready && s.error.is_none());
+        let loading = s.ready && s.settings_pending;
         let status_row = row()
             .w_full()
             .min_h(32.0)
@@ -1006,6 +1006,7 @@ mod tests {
             (540.0, 900.0),
             Env::new(false, 1.0),
         );
+        rt.update(|s, _| s.dispatch(Action::ReadPanel("/settings".into())));
         rt.frame(0.0);
         assert!(rt.find("general-machine-status").is_some());
         assert!(rt.find("general-machine-retry").is_none());
@@ -1015,7 +1016,13 @@ mod tests {
                 .any(|e| e.text.as_deref() == Some(tr("正在读取这台电脑的设置…").as_str()))
         );
 
-        rt.update(|s, _| s.error = Some("failed".into()));
+        rt.update(|s, _| {
+            s.panel = Some("settings".into());
+            crate::controller::apply_panel(s, "/settings".into(), Err("failed".into()));
+        });
+        assert_eq!(rt.state.error.as_deref(), Some("failed"));
+        // The next action takes the message away, not the way to try again.
+        rt.update(|s, _| s.error = None);
         rt.frame(0.0);
         assert!(rt.find("general-machine-retry").is_some());
         assert!(
@@ -1023,6 +1030,10 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some(tr("尚未读取这台电脑的设置").as_str()))
         );
+
+        rt.click("general-machine-retry");
+        rt.frame(0.0);
+        assert!(rt.find("general-machine-retry").is_none());
     }
 
     #[test]

@@ -1350,7 +1350,7 @@ fn current(s: &State, key: &str, initial: &str) -> String {
         .unwrap_or_else(|| initial.into())
 }
 
-pub(super) const OPENCODE_KEY: &str = "provider-key-opencode";
+const OPENCODE_KEY: &str = "provider-key-opencode";
 
 fn opencode_key_form(s: &State, k: &Kit) -> El {
     let empty = s

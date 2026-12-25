@@ -6565,3 +6565,17 @@ fn turn_edit_stashes_and_restores_draft_attachments_and_repos_and_preserves_focu
     assert_eq!(state.selected_attachments()[0]["id"], "att-next");
     assert_eq!(state.selected_repositories(), ["org/next-repo"]);
 }
+
+#[test]
+fn a_failed_sign_out_leaves_backups_usable_after_it_cancelled_an_export() {
+    let (mut state, _commands, _events) = connected();
+    state.backup_busy = true;
+    state.dispatch(Action::AccountSignOut);
+    poll_once(&mut state);
+    apply(
+        &mut state,
+        Event::SignOutFinished(false),
+        &mut Tx::default(),
+    );
+    assert!(!state.backup_busy);
+}
