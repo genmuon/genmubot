@@ -890,6 +890,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             "/api/bots/{id}/files/search",
             get(attachments::workspace_files::search),
         )
+        .route("/api/bots/{id}/exchanges/{peer}", get(fleet::get_exchange))
         .route("/api/bots/{id}/skills", get(dev_context::skills))
         .route("/api/bots/{id}/dev-context", get(dev_context::dev_context))
         .route("/api/dev-overview", get(dev_context::dev_overview))

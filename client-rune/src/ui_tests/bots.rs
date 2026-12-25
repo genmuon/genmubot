@@ -3329,3 +3329,75 @@ fn overview_stays_once_its_own_key_is_pressed() {
         assert_eq!(rt.has("chat-side-context"), !asked);
     }
 }
+
+#[test]
+fn a_job_from_another_bot_is_one_line_in_the_chat_and_opens_what_the_two_said() {
+    use crate::view::bot_exchange::{CARD, fixture};
+    let mut s = state();
+    fixture::chat(&mut s);
+    s.ready = true;
+    // The job going on needs the owner once: that stays in the chat.
+    s.messages.push(
+        json!({"id":"q","role":"question","task_id":"next","text":"",
+        "exchange":{"bot":"fixture-main","name":"运营主管","job":"next"},"created_at":"2026-11-06T03:31:00Z",
+        "action":{"id":"q","task_id":"next","payload_hash":"h","status":"pending","request":{"body":{
+            "questions":[{"question":"要包含退款吗？","options":["要","不要"],"multiple":false}]}}}}),
+    );
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let texts = |rt: &Runtime<State>| -> String {
+        let shown = rt.elements();
+        shown.iter().filter_map(|e| e.text.as_deref()).collect()
+    };
+    let chat = texts(&rt);
+    assert_eq!(chat.matches("派来的活").count(), 2, "{chat}");
+    assert!(chat.contains("进行中") && chat.contains("要包含退款吗？"));
+    assert!(chat.contains("已发消息给 3 个 Bot") && chat.contains("给搜索广告加预算"));
+    for hidden in ["搜索广告的转化最好", "看一下上周的投放", "交回的结果"] {
+        assert!(!chat.contains(hidden), "{hidden}: {chat}");
+    }
+    rt.hidden(&["thinking-next"]);
+
+    rt.tap_key("handed-job");
+    assert_eq!(rt.panel(), Some(CARD));
+    let path = "/bots/fixture-ads/exchanges/fixture-main?limit=50&job=job";
+    assert!(rt.read(path));
+    rt.upd(|s| {
+        s.panel_cache.insert(
+            path.into(),
+            json!({"bots":[],"older":false,"messages":[
+                {"id":"job","job":"job","bot":"fixture-main","text":"看一下上周的投放。","created_at":"2026-11-05T12:20:00Z"},
+                {"id":"job:answer","job":"job","bot":"fixture-ads","status":"completed","text":"搜索广告的转化最好。","created_at":"2026-11-05T12:23:00Z"},
+            ]}),
+        );
+    });
+    let window = texts(&rt);
+    assert!(window.contains("看一下上周的投放") && window.contains("搜索广告的转化最好"));
+    rt.tap_key("exchange-close");
+    assert_eq!(rt.panel(), None);
+
+    // Several Bots were asked: one window, a tab for each.
+    rt.tap_key("asked:own");
+    assert!(rt.read("/bots/fixture-ads/exchanges/fixture-data?limit=50&job=for-fixture-data"));
+    rt.tap_key("exchange-peers-1");
+    assert!(rt.read("/bots/fixture-ads/exchanges/fixture-copy?limit=50&job=for-fixture-copy"));
+}
+
+#[test]
+fn a_search_hit_inside_a_job_between_bots_lands_on_its_line() {
+    let mut s = state();
+    crate::view::bot_exchange::fixture::chat(&mut s);
+    let at = |s: &State, text: &str| {
+        s.messages
+            .iter()
+            .position(|m| m["text"].as_str().is_some_and(|t| t.contains(text)))
+            .unwrap()
+    };
+    let (asked, said) = (at(&s, "看一下上周的投放"), at(&s, "搜索广告的转化最好"));
+    let line = s.message_key_at(asked).into_owned();
+    assert_eq!(crate::view::message_search_target(&s, said, 2, None), line);
+    let own = at(&s, "哪个渠道该加预算");
+    assert_eq!(
+        crate::view::message_search_target(&s, own, 3, None),
+        s.message_key_at(own)
+    );
+}

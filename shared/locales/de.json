@@ -1338,6 +1338,8 @@
     "已发出，但原来的草稿没能删掉": "Gesendet, aber der alte Entwurf konnte nicht gelöscht werden",
     "已发出，但没能存进「已发送」": "Gesendet. Die Kopie konnte nicht in „Gesendet“ gespeichert werden.",
     "已发出，但没能存进「已发送」，原来的草稿也没能删掉": "Gesendet. Die Kopie konnte nicht in „Gesendet“ gespeichert und der ursprüngliche Entwurf nicht gelöscht werden.",
+    "已发消息给 {0}": "Nachricht an {0}",
+    "已发消息给 {0} 个 Bot": "Nachricht an {0} Bots",
     "已发送": "Gesendet",
     "已发送 {0}": "{0} gesendet",
     "已发送 {0} 个文件": "{0} Dateien gesendet",

@@ -40,6 +40,7 @@ pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The terminal event or a directly delivered notice, saved in the same transaction as that entry.
+/// What a Bot did for another is that one's to tell.
 pub fn delivered(a: &App, c: &Connection, task: &str) -> rusqlite::Result<()> {
     if !a.hooks.policy().shared(a) {
         c.prepare_cached(
@@ -51,6 +52,7 @@ pub fn delivered(a: &App, c: &Connection, task: &str) -> rusqlite::Result<()> {
              WHERE ce.task_id=?1 AND ce.kind='task_event'
                AND json_extract(m.payload,'$.hidden') IS NULL AND m.origin<>'room_work'
                AND COALESCE(tt.thread_id,'') NOT LIKE 'bg:%'
+               AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=ce.task_id AND d.from_bot<>ce.bot_id)
                AND (COALESCE(tt.thread_id,'') NOT LIKE 'room:%' OR instr(tt.thread_id||':','room:'||ce.bot_id||':')=1)
              ORDER BY ce.id DESC LIMIT 1",
         )?

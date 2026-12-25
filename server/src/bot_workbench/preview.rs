@@ -182,6 +182,11 @@ macro_rules! preview_visible_where {
              AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=",
             $x,
             ".thread_id)
+             AND NOT EXISTS(SELECT 1 FROM delegations handed WHERE handed.task_id=",
+            $ce,
+            ".task_id AND handed.from_bot<>",
+            $ce,
+            ".bot_id)
              AND ((",
             $ce,
             ".kind='user_message' AND COALESCE(",

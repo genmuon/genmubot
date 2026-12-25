@@ -1390,3 +1390,176 @@ fn listing_background_runs_starts_from_the_live_turns() {
     let (live, turn) = (at("SCAN live"), at("SEARCH t USING"));
     assert!(live.is_some() && live < turn, "{plan:#?}");
 }
+
+async fn exchange(a: &App, bot: &str, peer: &str, query: &str) -> ApiResult {
+    let uri: axum::http::Uri = format!("http://x/?{query}").parse().unwrap();
+    get_exchange(
+        State(a.clone()),
+        Path((bot.into(), peer.into())),
+        Query::try_from_uri(&uri).unwrap(),
+        Default::default(),
+    )
+    .await
+}
+fn field(messages: &Value, key: &str) -> Vec<String> {
+    let all = messages.as_array().unwrap();
+    all.iter()
+        .map(|m| m[key].as_str().unwrap_or("-").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn what_two_bots_say_to_each_other_is_read_apart_from_the_owners_chat() {
+    let a = crew();
+    let first = hand(&a, "a", "t", "Bob");
+    // Bob needs Carol for it, which is not between Alice and Bob.
+    let helper = hand(&a, "b", &first, "Carol");
+    end(&a, &first, "Waiting for Carol");
+    let Json(read) = exchange(&a, "a", "b", "").await.unwrap();
+    assert_eq!(field(&read["messages"], "bot"), ["a", "b"]);
+    assert_eq!(read["messages"][0]["text"], "Do your part");
+    assert_eq!(read["messages"][1]["status"], "running");
+    assert!(
+        read["messages"][1]["text"].is_null(),
+        "not the last word yet"
+    );
+    end(&a, &helper, "Carol's part");
+    let resumed = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &resumed);
+    a.db()
+        .execute(
+            "INSERT INTO events(task_id,kind,data) VALUES(?1,'bot_file',?2)",
+            params![
+                resumed,
+                json!({"file":{"id":"f","filename":"a.md"}}).to_string()
+            ],
+        )
+        .unwrap();
+    end(&a, &resumed, "All done");
+    let second = hand(&a, "a", "t", "Bob");
+    a.db()
+        .execute_batch(&format!(
+            "UPDATE tasks SET status='failed' WHERE id='{second}';
+             INSERT INTO events(task_id,kind,data) VALUES('{second}','failed','{{\"message\":\"No network\"}}');"
+        ))
+        .unwrap();
+    // The same from either side.
+    for (one, other) in [("a", "b"), ("b", "a")] {
+        let Json(read) = exchange(&a, one, other, "").await.unwrap();
+        assert_eq!(read["bots"][0]["id"], one);
+        let messages = &read["messages"];
+        assert_eq!(field(messages, "bot"), ["a", "b", "a", "b"]);
+        assert_eq!(
+            field(messages, "job"),
+            [&*first, &*first, &*second, &*second]
+        );
+        assert_eq!(field(messages, "status"), ["-", "completed", "-", "failed"]);
+        assert_eq!(messages[1]["text"], "All done");
+        assert_eq!(messages[1]["files"][0]["bot_id"], "b");
+        assert_eq!(messages[3]["reason"], "No network");
+        assert_eq!(read["older"], false);
+    }
+    let Json(read) = exchange(&a, "b", "c", "").await.unwrap();
+    assert_eq!(field(&read["messages"], "bot"), ["b", "c"]);
+    // One job a page, and an old one brings what came after it.
+    let Json(read) = exchange(&a, "a", "b", "limit=1").await.unwrap();
+    assert_eq!(field(&read["messages"], "job"), [&*second, &*second]);
+    assert_eq!(read["older"], true);
+    let query = format!("limit=1&job={first}");
+    let Json(read) = exchange(&a, "a", "b", &query).await.unwrap();
+    assert_eq!(read["messages"].as_array().unwrap().len(), 4);
+    // A deleted Bot keeps its name in what it said; its own chat is gone.
+    a.db()
+        .execute(
+            "UPDATE bot_metadata SET deleted_at='2026-01-01' WHERE bot_id='b'",
+            [],
+        )
+        .unwrap();
+    let Json(read) = exchange(&a, "a", "b", "").await.unwrap();
+    assert_eq!(read["bots"][1]["name"], "Bob");
+    assert!(exchange(&a, "b", "a", "").await.is_err());
+}
+
+#[tokio::test]
+async fn a_chat_page_says_which_turns_are_between_bots() {
+    let a = crew();
+    a.db()
+        .execute_batch(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+             VALUES('m','a','k','t','{}','fresh','');
+             INSERT INTO bot_threads(id,bot_id) VALUES('tab-1','a');
+             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('a','t','k','user_message','p','2026-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    let job = hand(&a, "a", "t", "Bob");
+    let helper = hand(&a, "b", &job, "Carol");
+    end(&a, &job, "Waiting for Carol");
+    end(&a, &helper, "Carol's part");
+    let resumed = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &resumed);
+    end(&a, &resumed, "All done");
+    let report = reports(&a, "a").pop().unwrap().0;
+    let page = |bot: &'static str, thread: &str| {
+        let query = Query(serde_json::from_value(json!({"thread": thread})).unwrap());
+        bot_workbench::chat(State(a.clone()), Path(bot.into()), query)
+    };
+    let of = |page: &Value, task: &str| {
+        let tasks = page["tasks"].as_array().unwrap();
+        tasks.iter().find(|t| t["id"] == task).unwrap().clone()
+    };
+    let Json(bob) = page("b", "").await.unwrap();
+    // Every turn of the job, the one that brought Carol's answer too.
+    for turn in [&job, &resumed] {
+        let turn = of(&bob, turn);
+        assert_eq!(
+            turn["exchange"],
+            json!({"bot":"a","name":"Alice","job":job})
+        );
+    }
+    assert_eq!(of(&bob, &job)["asked"][0]["job"], *helper);
+    assert_eq!(of(&bob, &resumed)["reported"]["bot"], "c");
+    let Json(alice) = page("a", "tab-1").await.unwrap();
+    assert!(of(&alice, "t")["exchange"].is_null());
+    assert_eq!(
+        of(&alice, "t")["asked"],
+        json!([{"bot":"b","name":"Bob","job":job}])
+    );
+    let report = of(&alice, &report);
+    assert_eq!(
+        report["reported"],
+        json!({"bot":"b","name":"Bob","job":job})
+    );
+    assert!(
+        report["exchange"].is_null(),
+        "Alice's own answer to the owner"
+    );
+}
+
+#[tokio::test]
+async fn a_job_from_another_bot_is_neither_news_nor_the_last_word_in_the_list() {
+    let a = crew();
+    a.db()
+        .execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('own','b','Hi','completed','own');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+             VALUES('m','b','own','own','{}','fresh','');
+             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','own','own','user_message','Hi','2026-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    let job = hand(&a, "a", "t", "Bob");
+    end(&a, &job, "A long report for Alice");
+    let Json(list) = bot_workbench::list(State(a.clone())).await.unwrap();
+    let bots = list["bots"].as_array().unwrap();
+    let bob = bots.iter().find(|b| b["id"] == "b").unwrap();
+    assert_eq!(bob["last_message_preview"], "Hi");
+    assert_eq!(bob["last_preview"], "Hi");
+    assert_ne!(bob["unread"], true);
+    assert_eq!(bot_workbench::receipts::latest(&a.db(), "b").unwrap(), 0);
+    // What Alice then has to say about it is news.
+    let report = reports(&a, "a").pop().unwrap().0;
+    begin(&a, &report);
+    end(&a, &report, "Bob is done");
+    assert_ne!(bot_workbench::receipts::latest(&a.db(), "a").unwrap(), 0);
+}

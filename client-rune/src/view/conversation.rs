@@ -1681,6 +1681,11 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut active = Vec::new();
     for (i, (task, ..)) in s.thinking.iter().enumerate() {
         if !s.thinking[..i].iter().any(|(id, ..)| id == task)
+            // The line of a job from another Bot says that it goes on.
+            && !s
+                .messages
+                .iter()
+                .any(|m| m["task_id"] == *task && m["exchange"].is_object())
             && let WorkState::Active(run) = work_state(s, task)
             && let Some((who, step)) = worker(s, task)
         {

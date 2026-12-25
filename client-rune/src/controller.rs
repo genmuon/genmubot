@@ -6165,6 +6165,9 @@ fn apply_panel_default(
                     .is_some_and(|old| !old.is_null());
                 return PanelDefaultOutcome::Handled(removed);
             }
+            if crate::view::bot_exchange::keeps(state, path) {
+                return PanelDefaultOutcome::Handled(false);
+            }
             if crate::view::github_ci_read(path) || crate::model::dev_workbench_read(path) {
                 let github_ci = crate::view::github_ci_read(path);
                 state

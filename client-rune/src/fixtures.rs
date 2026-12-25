@@ -5022,6 +5022,14 @@ mod localization_tests {
             ("groups", Box::new(groups)),
             ("questions", Box::new(questions)),
             ("terminal-handoff", Box::new(terminal_handoff)),
+            (
+                "bot-exchange-chat",
+                Box::new(view::bot_exchange::fixture::chat),
+            ),
+            (
+                "bot-exchange",
+                Box::new(view::bot_exchange::fixture::window),
+            ),
             ("bot-intro", Box::new(bot_intro)),
             ("models", Box::new(models)),
             (

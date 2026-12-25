@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 
 pub mod background;
 mod delegation;
+mod exchange;
 pub mod relay;
 
 pub use delegation::active_descendants_batch;
@@ -13,6 +14,8 @@ pub use delegation::{
     active_descendants, ask, back, continue_in, delegated, descendants, lineage, scope, source,
     stopped,
 };
+
+pub use exchange::{get_exchange, mark as mark_exchanges};
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     // A returned report is a descendant too, but does not owe another report.
