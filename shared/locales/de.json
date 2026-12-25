@@ -3498,7 +3498,7 @@
     "Google 云端硬盘": "Google Drive",
     "Google 日历": "Google Calendar",
     "Jira 和 Confluence": "Jira und Confluence",
-    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。": "OpenCode unterstützt unter Linux den Modus „Arbeitsbereich“ derzeit nicht. Wähle „Nur lesen“ oder „Full access“.",
+    "Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全。": "OpenCode unterstützt unter Linux den Modus „Arbeitsbereich“ derzeit nicht. Wähle „Nur lesen“ oder „Voll“.",
     "Microsoft 没有完成这次登录，重新试一次": "Microsoft hat diese Anmeldung nicht abgeschlossen. Versuche es erneut.",
     "Microsoft 没有完成这次登录：{0}": "Microsoft hat diese Anmeldung nicht abgeschlossen: {0}",
     "Microsoft 没有给出长期登录，重新试一次": "Microsoft hat keine dauerhafte Anmeldung gewährt. Versuche es erneut.",

@@ -969,6 +969,18 @@ pub(super) fn opencode_config_for_mode(
     config
 }
 
+/// A project's OpenCode config may start MCP commands and plugins outside the shell permission.
+/// Where those could reach this computer's own services, OpenCode reads none of it.
+pub(super) fn skip_opencode_project_config(
+    command: &mut tokio::process::Command,
+    provider: &str,
+    open_network: bool,
+) {
+    if provider == "opencode" && open_network {
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1");
+    }
+}
+
 pub(super) fn team_opencode_args(
     choice: &ModelChoice,
     args: &mut Vec<String>,
@@ -1765,6 +1777,23 @@ mod plan_mode_tests {
                 cfg["provider"]["google"]["options"]["apiKey"],
                 "{file:/tmp/google-vendor.key}"
             );
+        }
+    }
+
+    #[test]
+    fn opencode_reads_no_project_config_where_the_network_is_open() {
+        for provider in ["opencode", "claude", "codex", "gemini"] {
+            for open_network in [false, true] {
+                let mut command = tokio::process::Command::new(provider);
+                skip_opencode_project_config(&mut command, provider, open_network);
+                let env: Vec<_> = command.as_std().get_envs().collect();
+                if provider == "opencode" && open_network {
+                    let key = std::ffi::OsStr::new("OPENCODE_DISABLE_PROJECT_CONFIG");
+                    assert_eq!(env, [(key, Some(std::ffi::OsStr::new("1")))]);
+                } else {
+                    assert!(env.is_empty(), "{provider} open={open_network}");
+                }
+            }
         }
     }
 

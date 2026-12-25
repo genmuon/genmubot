@@ -133,7 +133,7 @@ The local vault boundary covers all restricted turns, including turns with no ke
 
 - **Codex** needs CLI 0.173.0 or later for local restricted turns. The bridge verifies the effective named profile on start and resume. On macOS it uses the native profile alone. On Linux the native deny hides the whole staging directory. Turns with keys also use Bubblewrap to mount a private read-only view of their own files while keeping the native profile in force.
 - **Claude** Workspace needs Code 2.1.285 or later and a working native Bash sandbox. The current turn's staged files are readable through sandboxed Bash. Read-only keeps its usual file tools and inherits the host vault boundary.
-- **OpenCode** keeps its CLI tool permissions and inherits the host vault boundary. The inherited launcher is macOS Seatbelt or Linux Bubblewrap (`/usr/bin/bwrap` with working user namespaces).
+- **OpenCode** keeps its CLI tool permissions and inherits the host vault boundary. The inherited launcher is macOS Seatbelt or Linux Bubblewrap (`/usr/bin/bwrap` with working user namespaces). Under Bubblewrap it reads no OpenCode config from the project, whose MCP commands and plugins would run outside its permissions with the network open.
 - **Cursor** restricted local turns stop until its filesystem boundary can be verified. Full can still launch it.
 
 ## MCP configuration

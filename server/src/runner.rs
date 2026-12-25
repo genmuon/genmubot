@@ -2504,6 +2504,7 @@ async fn run_cold(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_environment(&mut command, scoped_desktop)?;
+    skip_opencode_project_config(&mut command, provider, open_network);
     if team_opencode {
         let input = launch
             .lease

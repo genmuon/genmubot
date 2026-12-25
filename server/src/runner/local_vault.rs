@@ -49,7 +49,7 @@ pub(super) fn boundary(
     match provider {
         // Bubblewrap leaves the network as it is, and OpenCode has no rule for its shell's.
         "opencode" if cfg!(target_os = "linux") && access == Access::Workspace => {
-            Err("Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全访问。")
+            Err("Linux 上的 OpenCode 暂不支持工作区模式，请改成只读或完全。")
         }
         // Codex's Linux sandbox masks the whole denied subtree, including a read-only
         // exception under it. Open a private read-only view outside that subtree.
