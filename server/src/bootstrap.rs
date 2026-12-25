@@ -221,11 +221,8 @@ pub fn run_cli(bundle: ServerBundle) -> Result<(), Box<dyn std::error::Error>> {
         ["api-bridge", ..] => return block_on_current_thread(api_bridge::run(&args[1..]))?,
         ["codex-bridge", ..] => return block_on_current_thread(codex_bridge::run(&args[1..]))?,
         ["gemini-bridge", ..] => return block_on_current_thread(gemini_bridge::run(&args[1..]))?,
-        [cli_setup::OPENCODE_KEY] => {
-            return block_on_current_thread(cli_setup::opencode_key_command())?;
-        }
-        [cli_setup::OPENCODE_LOGOUT] => {
-            return block_on_current_thread(cli_setup::opencode_logout_command())?;
+        [operation @ (cli_setup::OPENCODE_KEY | cli_setup::OPENCODE_LOGOUT)] => {
+            return block_on_current_thread(cli_setup::opencode_key_command(operation))?;
         }
         #[cfg(target_os = "linux")]
         ["team-usage-opencode", since] => return usage::emit_worker_opencode(since),
@@ -283,29 +280,23 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             crash::dir(&service::home()),
         );
     }
-    let listener = {
-        Some(match bind_listener(desktop, port()).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                if desktop && error.kind() == std::io::ErrorKind::AddrInUse {
-                    println!("GENMUBOT_DESKTOP_PORT_IN_USE");
-                }
-                return Err(error.into());
+    let listener = match bind_listener(desktop, port()).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            if desktop && error.kind() == std::io::ErrorKind::AddrInUse {
+                println!("GENMUBOT_DESKTOP_PORT_IN_USE");
             }
-        })
+            return Err(error.into());
+        }
     };
     // Keep the desktop port reserved if HTTP stops before the process finishes draining.
     // A native connection checked against a live child must still belong to that child.
-    let (listener, _desktop_port) = match listener {
-        Some(listener) if desktop => {
-            let listener = listener.into_std()?;
-            let held = listener.try_clone()?;
-            (
-                Some(tokio::net::TcpListener::from_std(listener)?),
-                Some(held),
-            )
-        }
-        listener => (listener, None),
+    let (listener, _desktop_port) = if desktop {
+        let listener = listener.into_std()?;
+        let held = listener.try_clone()?;
+        (tokio::net::TcpListener::from_std(listener)?, Some(held))
+    } else {
+        (listener, None)
     };
     let data = service::data_dir()?;
     let database = data.join("genmubot.sqlite3");
@@ -357,15 +348,10 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     // only opens for business use once the broker confirms this installation is the primary.
     let mut a = app(desktop_runtime_db()?);
     a.desktop = desktop;
-    a.desktop_origin = listener
-        .as_ref()
-        .filter(|_| desktop)
-        .map(|listener| {
-            listener
-                .local_addr()
-                .map(|addr| format!("http://127.0.0.1:{}", addr.port()))
-        })
-        .transpose()?;
+    if desktop {
+        let port = listener.local_addr()?.port();
+        a.desktop_origin = Some(format!("http://127.0.0.1:{port}"));
+    }
     a.workspace_root = Arc::new(data.join("bot-workspaces"));
     a.data = Arc::new(data.clone());
     a.space = Arc::new(space::Hub::kept(
@@ -388,7 +374,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         // Node keys stay with the machine, separately from a primary backup or migration.
         a.node_providers = Arc::new(credentials::Store::open(data.join("node-providers.json"))?);
     }
-    hooks.lifecycle().recover_primary_move(&a, &data).await;
     hooks.lifecycle().verify_desktop_primary(&mut a).await?;
     let business = hooks.lifecycle().is_business_mode(&a);
     // A hot-updated backend runs from the data directory; the helper stays in the app.
@@ -428,6 +413,10 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         service::add_cli_path();
     }
     if business {
+        if backup::unfinished(&data) {
+            preopened_db = None;
+            backup::recover(&data)?;
+        }
         let c = match preopened_db.take() {
             #[cfg(unix)]
             Some(c) if preopened_id.is_some() && preopened_id == db_file_id(&database) => c,
@@ -488,6 +477,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         a.limits.refresh(&a);
         providers::warm(&a);
         runner::warm_pool::WarmPool::start_reaper(&a.warm_pool);
+        backup::sweep_imports(data.clone(), backup::dir());
         backup::spawn_daily(
             data.clone(),
             (*a.workspace_root).clone(),
@@ -495,26 +485,14 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             a.shutting_down.clone(),
         );
         a.hooks.execution().spawn_backups(a.clone());
-        // Another machine took this server's place while it was off or before it stopped itself:
-        // its data stays, and what would answer the same channels and routines twice is not run.
-        let replaced = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            a.hooks.lifecycle().is_replaced_headless(&a),
-        )
-        .await
-        .unwrap_or(false);
-        if replaced {
-            eprintln!("这个 GenmuID 的主服务器已经换成别的机器：这台不再运行定时任务、渠道和邮件。要换回这台，重新运行 genmubot login。");
-        } else {
-            bot_workbench::resume_waiting(&a)?;
-            routines::spawn_scheduler(a.clone());
-            mail::spawn_watch(a.clone());
-            bot_pulls::follow::spawn(a.clone());
-            islands::spawn_scheduler(a.clone());
-            channels::spawn_all(&a);
-        }
+        bot_workbench::resume_waiting(&a)?;
+        routines::spawn_scheduler(a.clone());
+        mail::spawn_watch(a.clone());
+        bot_pulls::follow::spawn(a.clone());
+        islands::spawn_scheduler(a.clone());
+        channels::spawn_all(&a);
         node::take_back(&a);
-        a.hooks.lifecycle().start_background_tasks(&a, replaced)?;
+        a.hooks.lifecycle().start_background_tasks(&a, false)?;
     } else {
         drop(preopened_db);
     }
@@ -524,7 +502,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         computer::spawn_agent(a.clone());
     }
     start_desktop_execution(&a);
-    let listener = listener.ok_or("Genmubot has no listener")?;
     let shutdown = a.clone();
     // A NAS or Linux server: say plainly when the CLIs' sandboxes cannot work here, and offer the
     // browser setup until it is set up (deploy/nas/README.md).

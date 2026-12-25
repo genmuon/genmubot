@@ -173,7 +173,23 @@ fn open_pty_cloexec(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), String> 
 /// Close every running shell and discard its buffered history (e.g. on account switch or shutdown).
 pub(super) fn close() {
     let old = std::mem::take(&mut *SHELLS.lock().unwrap());
-    for shell in old.into_values() {
+    hang_up(old.into_values());
+}
+
+/// The same for a deleted bot's shell alone.
+pub fn close_bot_shell(bot: &str) {
+    #[cfg(unix)]
+    {
+        let old = SHELLS.lock().unwrap().remove(&format!("bot:{bot}"));
+        hang_up(old.into_iter());
+    }
+    #[cfg(not(unix))]
+    let _ = bot;
+}
+
+#[cfg(unix)]
+fn hang_up(shells: impl Iterator<Item = Shell>) {
+    for shell in shells {
         // SAFETY: kill takes no pointers; the shell called setsid, so -pid is its process group.
         let _ = unsafe { libc::kill(-(shell.pid as libc::pid_t), libc::SIGHUP) };
         shell.out.lock().unwrap().alive = false;
@@ -480,8 +496,13 @@ pub async fn route(
     let reply = if let Some(bot) = id.strip_prefix("bot:") {
         let dir: Option<String> = {
             let c = a.db.lock().unwrap_or_else(|e| e.into_inner());
-            c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| r.get(0))
-                .optional()?
+            c.query_row(
+                "SELECT project FROM bots WHERE id=?1
+                  AND NOT EXISTS(SELECT 1 FROM bot_metadata WHERE bot_id=?1 AND deleted_at IS NOT NULL)",
+                [bot],
+                |r| r.get(0),
+            )
+            .optional()?
         };
         let dir = dir.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "没有这个 Bot".into()))?;
         tokio::time::timeout(
@@ -594,6 +615,18 @@ mod tests {
         let folder = folder.path().canonicalize().unwrap();
         assert!(String::from_utf8_lossy(&said).contains(folder.to_str().unwrap()));
         assert_ne!(shell, next_shell);
+        // Deleting the bot ends its shell, and it cannot be opened again.
+        let (a, _folder) = crate::tests::with_bot();
+        let ask = |a: &App| {
+            let step = serde_json::from_value(json!({"input":"\n","restart":true})).unwrap();
+            route(State(a.clone()), Path("bot:b".into()), None, Json(step))
+        };
+        let _ = ask(&a).await.unwrap();
+        let _ = crate::bot_config::delete(State(a.clone()), Path("b".into()))
+            .await
+            .unwrap();
+        assert!(!SHELLS.lock().unwrap().contains_key("bot:b"));
+        assert_eq!(ask(&a).await.unwrap_err().0, StatusCode::NOT_FOUND);
         // Closing drops every shell and clears its history so a later account never sees it.
         close();
         assert!(SHELLS.lock().unwrap().is_empty());

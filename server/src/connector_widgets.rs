@@ -1056,7 +1056,7 @@ async fn whole(
     };
     let reply = a
         .connectors
-        .request(a, &request)
+        .request_whole(a, &request)
         .await
         .map_err(connector_error)?;
     let write = !matches!(method, "GET" | "HEAD" | "TOOL");
@@ -2009,6 +2009,44 @@ mod tests {
             cached_notion(&a),
             Some(json!({"sections": [{"label": "fresh"}]}))
         );
+    }
+
+    #[tokio::test]
+    async fn a_busy_calendar_week_is_read_whole() {
+        let items: Vec<Value> = (0..EVENTS)
+            .map(|n| {
+                json!({
+                    "id": format!("e{n}"),
+                    "summary": "Fixture",
+                    "description": "x".repeat(8 * 1024),
+                    "start": {"dateTime": "2026-11-11T10:00:00Z"},
+                    "end": {"dateTime": "2026-11-11T10:30:00Z"}
+                })
+            })
+            .collect();
+        let upstream = axum::Router::new().fallback(move || async move {
+            Json(json!({"kind": "calendar#events", "items": items}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = crate::solo_app();
+        a.connectors
+            .store
+            .update("google", |e| {
+                e.fields.insert("access_token".into(), "tok".into());
+                e.fields.insert("expires_at".into(), "0".into());
+            })
+            .unwrap();
+        a.connectors
+            .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let query = CalendarQuery {
+            week_offset: 0,
+            calendar_id: None,
+            fresh: false,
+        };
+        let week = calendar(State(a), Query(query)).await.unwrap().0;
+        assert_eq!(week["events"].as_array().unwrap().len(), EVENTS);
+        server.abort();
     }
 
     #[tokio::test]

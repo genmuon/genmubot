@@ -104,18 +104,6 @@ pub fn is_sheet(file: &FsPath) -> bool {
     collab::sheet::kind_of(&file.file_name().unwrap_or_default().to_string_lossy()).is_some()
 }
 
-/// `bytes` in place of `file`, keeping who may read it.
-fn replace(file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut saved = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(FsPath::new(".")))?;
-    saved.write_all(bytes)?;
-    if let Ok(metadata) = std::fs::symlink_metadata(file) {
-        let _ = saved.as_file().set_permissions(metadata.permissions());
-    }
-    saved.persist(file)?;
-    Ok(())
-}
-
 fn current(file: &FsPath) -> Result<Vec<u8>, ApiError> {
     let metadata = std::fs::symlink_metadata(file).map_err(|_| not_found())?;
     if !metadata.is_file() {
@@ -196,7 +184,7 @@ pub fn save_at(
     let kept = removes
         .then(|| keep::record_bytes(keep, key, None, &before, &Default::default(), true))
         .flatten();
-    replace(file, &after).map_err(|_| bad("没能保存"))?;
+    keep::save_bytes(file, &after).map_err(|_| bad("没能保存"))?;
     // The file as it was when someone first changed it here, then one version every ten
     // minutes while they keep typing, as pages and tables keep theirs.
     keep::record_bytes(
@@ -255,7 +243,10 @@ pub fn restore_at(
 ) -> ApiResult {
     let earlier = keep::version_bytes(keep, key, id).ok_or_else(not_found)?;
     let before = current(file)?;
-    replace(file, &earlier).map_err(|_| bad("没能保存"))?;
+    // What it says now may be on no shelf yet (written by a Bot or another app).
+    keep::record_bytes(keep, key, None, &before, &Default::default(), true)
+        .ok_or_else(|| bad("没能保存"))?;
+    keep::save_bytes(file, &earlier).map_err(|_| bad("没能保存"))?;
     keep::record_bytes(
         keep,
         key,
@@ -267,15 +258,6 @@ pub fn restore_at(
     Ok(Json(json!({"ok": true})))
 }
 
-pub fn writable(a: &crate::App, c: &Connection, path: &str) -> Result<(String, PathBuf), ApiError> {
-    let path = parts(path)?.join("/");
-    match place(a, c, &path)? {
-        Place::Mine(file, depth) if depth > 0 && is_sheet(&file) => Ok((path, file)),
-        Place::Files(file, depth) if depth > 0 && is_sheet(&file) => Err(read_only()),
-        _ => Err(bad("这份文件不能在这里编辑")),
-    }
-}
-
 pub async fn save(
     State(a): State<App>,
     reader: Reader,
@@ -283,7 +265,8 @@ pub async fn save(
     Json(save): Json<Save>,
 ) -> ApiResult {
     let (_, who) = live::viewer("sheet", &save.name)?;
-    let (key, file) = writable(&a, &a.db.lock().unwrap(), &save.path)?;
+    let view = SpaceDbView::for_paths(&a.db.lock().unwrap(), &[&save.path], false)?;
+    let (key, file) = sheet_writable_with_view(&a, &view, &save.path)?;
     let keep = keep_dir(&a.space.live)?.to_owned();
     let saved = on_disk(&a.space.live, move || {
         save_at(

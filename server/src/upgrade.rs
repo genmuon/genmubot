@@ -8,7 +8,7 @@ use super::*;
 use crate::local_chats::{self, Roots};
 use serde::de::{self, value::MapAccessDeserializer, value::SeqAccessDeserializer, Visitor};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt, fs,
     io::Write,
     path::{Path as FsPath, PathBuf},
@@ -19,14 +19,11 @@ mod secret_values;
 pub use import_formats::{ImportedFile, SkippedItem, REQUEST_LIMIT};
 #[cfg(windows)]
 pub use secret_values::create_private_file;
-pub use secret_values::{
-    has_matching_value, load_instructions, remove_matching_value, sync_workspace_values,
-    workspace_values,
-};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use secret_values::{keep_value, kept_entries};
 pub use secret_values::{kept_values, secret_names, without_secrets};
+pub use secret_values::{load_instructions, sync_workspace_values, workspace_values};
 pub const SECRETS: &str = SECRET_FILE;
 use secret_values::{mask, redact, scan, secrets, walk, write_secrets};
 
@@ -145,6 +142,7 @@ struct Gathered {
     /// Keyed by stable label or path string so duplicates are only included once.
     memory: BTreeMap<String, (String, String)>,
     memory_bytes: usize,
+    looked_at: HashSet<PathBuf>,
     secrets: Found,
     widest: Option<runner::Access>,
     accepted_files: usize,
@@ -153,25 +151,42 @@ struct Gathered {
     skipped: Vec<SkippedItem>,
 }
 
+/// Takes the memory file at `path`, or says why not. Each path is looked at once, however many
+/// of the picked chats share it.
 fn remember(path: PathBuf, into: &mut Gathered) {
-    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MEMORY_LIMIT as u64);
-    let key = path.to_string_lossy().into_owned();
-    if small
-        && !into.memory.contains_key(&key)
-        && into.memory.len() < import_formats::MAX_MEMORY_ITEMS
-    {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if into.memory_bytes.saturating_add(text.len()) > MEMORY_LIMIT {
-                return;
-            }
+    let Ok(meta) = fs::metadata(&path) else {
+        return;
+    };
+    if !meta.is_file() || !into.looked_at.insert(path.clone()) {
+        return;
+    }
+    let file = import_formats::safe_label(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("memory.md"),
+    );
+    let room = MEMORY_LIMIT.saturating_sub(into.memory_bytes) as u64;
+    let taken = if into.memory.len() >= import_formats::MAX_MEMORY_ITEMS {
+        Err("记忆资料条数超过上限")
+    } else if meta.len() > room {
+        Err("记忆资料总大小超过 1 MB 上限")
+    } else {
+        fs::read_to_string(&path).map_err(|_| "文件内容不是有效 UTF-8")
+    };
+    match taken {
+        Ok(text) => {
             scan(&text, &mut into.secrets);
-            let file = import_formats::safe_label(
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("memory.md"),
-            );
             into.memory_bytes += text.len();
-            into.memory.insert(key, (file, text));
+            into.memory
+                .insert(path.to_string_lossy().into_owned(), (file, text));
+        }
+        Err(reason) => {
+            into.skipped.push(SkippedItem {
+                source: file,
+                reason: reason.into(),
+                count: 1,
+            });
+            into.skipped_files += 1;
         }
     }
 }
@@ -280,11 +295,18 @@ fn gather_migration(roots: Option<&Roots>, input: &MigrationInput) -> Result<Gat
                         .as_deref()
                         .and_then(FsPath::parent)
                         .map(|p| p.join("memory"));
-                    let notes = dir.and_then(|d| fs::read_dir(d).ok());
-                    for note in notes.into_iter().flatten().flatten() {
-                        if note.path().extension().is_some_and(|e| e == "md") {
-                            remember(note.path(), &mut all);
-                        }
+                    let mut notes: Vec<PathBuf> = dir
+                        .and_then(|d| fs::read_dir(d).ok())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|note| note.path())
+                        .filter(|note| note.extension().is_some_and(|e| e == "md"))
+                        .collect();
+                    // The index first: it must not be what the limits leave out.
+                    notes.sort_by_key(|note| (!note.ends_with("MEMORY.md"), note.clone()));
+                    for note in notes {
+                        remember(note, &mut all);
                     }
                 }
                 _ => {}

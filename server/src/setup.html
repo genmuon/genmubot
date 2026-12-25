@@ -17,8 +17,6 @@ button { margin-top: 16px; width: 100%; padding: 10px; border: 0; border-radius:
 button:disabled { opacity: .5; }
 .link { background: none; color: var(--accent); width: auto; padding: 0; margin-top: 8px; font-weight: 400; }
 .error { color: var(--bad); margin-top: 12px; }
-.soft { color: var(--soft); font-size: 13px; }
-.quiet { background: transparent; color: var(--accent); border: 1px solid var(--line); }
 .agree { display: flex; gap: 8px; align-items: flex-start; color: var(--text); font-size: 14px; }
 details { border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; margin-top: 8px; }
 details div { max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 13px; color: var(--soft); }
@@ -45,16 +43,6 @@ details div { max-height: 180px; overflow: auto; white-space: pre-wrap; font-siz
     <button data-t="finish"></button>
     <button type="button" class="link" id="resend" data-t="resend"></button>
   </form>
-  <section id="move" hidden>
-    <p id="moveText"></p>
-    <button type="button" id="moveCopy"></button>
-    <p id="moveOffline" class="soft" hidden></p>
-    <label data-t="backupFolder"></label>
-    <input id="backup" type="text" autocomplete="off" placeholder="/data/backups/…">
-    <button type="button" class="quiet" id="moveBackup" data-t="fromBackup"></button>
-    <button type="button" class="quiet" id="moveEmpty" data-t="fromEmpty"></button>
-    <p id="moveStep" class="soft" hidden></p>
-  </section>
   <section id="done" hidden>
     <p id="doneText"></p>
     <p id="doneNext"></p>
@@ -101,9 +89,10 @@ $("second").onsubmit = async (event) => {
   try {
     const done = await ask("/setup/verify", { otp: $("otp").value });
     $("second").hidden = true;
-    if (done.kind === "elsewhere") return offerMove(done);
     $("done").hidden = false;
-    if (done.kind === "team") {
+    if (done.kind === "elsewhere") {
+      $("doneText").textContent = t("elsewhere", done.name);
+    } else if (done.kind === "team") {
       $("doneText").textContent = t("team", done.company);
       $("doneNext").textContent = t("teamNext");
     } else {
@@ -112,45 +101,6 @@ $("second").onsubmit = async (event) => {
     }
   } catch (error) { show(error.message); } finally { busy($("second"), false); }
 };
-function offerMove(there) {
-  $("move").hidden = false;
-  $("moveText").textContent = t("elsewhere", there.name);
-  $("moveCopy").textContent = t("fromThere", there.name);
-  $("moveCopy").disabled = !there.online;
-  $("moveOffline").textContent = t("offline", there.name);
-  $("moveOffline").hidden = there.online;
-  const go = async (body) => {
-    show(); busy($("move"), true);
-    try { await ask("/setup/move", body); follow(); }
-    catch (error) { show(error.message); busy($("move"), false); $("moveCopy").disabled = !there.online; }
-  };
-  $("moveCopy").onclick = () => go({});
-  // Neither brings what is on the old primary: asked once more before the account's primary changes.
-  $("moveBackup").onclick = () => {
-    const from = $("backup").value.trim();
-    if (!from) return $("backup").focus();
-    if (confirm(t("sureBackup", there.name))) go({ from });
-  };
-  $("moveEmpty").onclick = () => { if (confirm(t("sureEmpty", there.name))) go({ empty: true }); };
-}
-async function follow() {
-  let s;
-  try { s = await (await fetch("/setup/status?locale=" + locale)).json(); }
-  catch { return setTimeout(follow, 2000); }
-  const m = s.move || {};
-  if (m.state === "done") {
-    $("move").hidden = true; $("done").hidden = false;
-    $("doneText").textContent = t("moved", $("email").value);
-    $("doneNext").textContent = t("movedNext");
-    return;
-  }
-  if (m.state === "failed") { show(m.error); busy($("move"), false); $("moveStep").hidden = true; return; }
-  const step = m.step === "busy" ? t("busy")
-    : m.step === "copy" && m.total ? t("copying", Math.floor((100 * m.done) / m.total))
-    : t("restoring");
-  $("moveStep").textContent = step; $("moveStep").hidden = false;
-  setTimeout(follow, 2000);
-}
 </script>
 </body>
 </html>

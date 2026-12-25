@@ -29,15 +29,17 @@ pub struct ToolContext<'a> {
 
 impl ToolContext<'_> {
     pub fn bot_name(&self) -> String {
-        self.app
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT name FROM bots WHERE id=?1", [self.bot], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "Bot".into())
+        bot_name(self.app, self.bot)
     }
+}
+
+/// The name a Bot's change is kept under in a document's versions.
+fn bot_name(app: &App, bot: &str) -> String {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))
+        .unwrap_or_else(|_| "Bot".into())
 }
 
 /// Pluggable provider for additional bot tools (e.g. company ERP tools in enterprise builds).
@@ -202,6 +204,53 @@ fn repositories_for_task(c: &Connection, task: &str) -> Result<Option<Vec<String
         }
     }
     Ok(allowed)
+}
+
+/// Whether another Bot handed out this run and may do less than `bot` does by itself: the rules
+/// a delegated run is held to, read as one. A routine made here would run without them.
+fn held_to_less(a: &App, c: &Connection, task: &str, bot: &str) -> Result<bool, String> {
+    let error = |_| "Could not check who asked for this task".to_owned();
+    let mut others = fleet::lineage(c, task).map_err(error)?;
+    if others.is_empty() {
+        return Err(error(rusqlite::Error::QueryReturnedNoRows));
+    }
+    others.retain(|(_, other)| other != bot);
+    if others.is_empty() {
+        return Ok(false);
+    }
+    let (access, connectors) = bot_config::run_settings(c, bot).map_err(error)?;
+    let connectors = bot_config::connector_selection(a, connectors);
+    let own = (access, connectors, bot_config::computer_use(c, bot));
+    if fleet::scope(c, task, own.0, own.1.clone(), own.2).map_err(error)? != own
+        || repositories_for_task(c, task)? != bot_config::github_repos(c, bot)
+    {
+        return Ok(true);
+    }
+    // Modes go from most to least asking.
+    let mode = |modes: &Value, of: &str| approvals::MODES.iter().position(|m| modes[of] == *m);
+    let modes = approvals::team_modes(c, bot);
+    for (_, other) in others {
+        let theirs = approvals::team_modes(c, &other);
+        let standing: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT computer,app FROM computer_grants
+                               WHERE bot_id=?1 AND (expires_at IS NULL OR expires_at>?3)
+                               EXCEPT SELECT computer,app FROM computer_grants WHERE bot_id=?2 AND expires_at IS NULL)
+                     OR EXISTS(SELECT connector,tool,mark FROM connector_grants WHERE bot_id=?1
+                               EXCEPT SELECT connector,tool,mark FROM connector_grants WHERE bot_id=?2)",
+                params![bot, other, crate::time_util::now()],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if standing
+            || approvals::TEAM_OPERATIONS
+                .iter()
+                .any(|of| mode(&theirs, of) < mode(&modes, of))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The same check for one Bot's own widgets, which run under that Bot alone.
@@ -702,12 +751,12 @@ impl Scope {
                 let read = self.read.lock().unwrap().get(&key).cloned();
                 (
                     "/space/write",
-                    json!({"path": path, "text": text, "read": read, "bot": self.bot_name()}),
+                    json!({"path": path, "text": text, "read": read, "bot": bot_name(&self.app, &self.bot)}),
                 )
             }
             "table_edit" => (
                 "/space/table",
-                json!({"bot": self.bot_name(), "edit": arguments}),
+                json!({"bot": bot_name(&self.app, &self.bot), "edit": arguments}),
             ),
             "space_delete" => ("/space/delete", json!({"path": path})),
             "space_move" => {
@@ -850,21 +899,10 @@ impl Scope {
     fn author(&self) -> crate::space::live::ChangeAuthor {
         crate::space::live::ChangeAuthor::Bot {
             id: self.bot.clone(),
-            name: self.bot_name(),
+            name: bot_name(&self.app, &self.bot),
         }
     }
 
-    /// The name a Bot's change is kept under in a document's versions.
-    fn bot_name(&self) -> String {
-        self.app
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT name FROM bots WHERE id=?1", [&self.bot], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "Bot".into())
-    }
     fn other_outputs_owners(&self, name: &str, arguments: &Value) -> Vec<String> {
         if !space_tool(name) || name == "space_search" || arguments["scope"] == "company" {
             return Vec::new();
@@ -1170,6 +1208,9 @@ impl Scope {
                     .map_err(|_| "Could not check team task access")?
             {
                 return Err("团队 Bot 替同事做事时不能用这个工具，只有管理员发起的能用".into());
+            }
+            if name == "routine_create" && held_to_less(&self.app, &c, &self.task, &self.bot)? {
+                return Err("The Bot that asked for this may do less than you, so you cannot schedule it. Do not retry: put the schedule and the full instruction in your reply, for that Bot or the owner to set up.".into());
             }
             let is_cat = cat::is(&c, &self.bot).unwrap_or(false);
             if matches!(name, report::TOOL | cat::MANUAL_TOOL) && !is_cat {
@@ -1607,11 +1648,12 @@ impl Scope {
                 let path = arguments["path"].as_str().ok_or("Give the path")?;
                 let to = arguments["to"].as_str();
                 use crate::space::tools::mine;
-                let moved = match crate::space::tools::moved(
+                let moved = match crate::space::tools::moved_by(
                     &self.app,
                     path,
                     to,
                     arguments["name"].as_str(),
+                    self.author(),
                 ) {
                     Ok(moved) => moved,
                     Err(error) => {
@@ -1635,14 +1677,11 @@ impl Scope {
                 )
             }
             "chat_search" => {
-                let c = self.app.db.lock().unwrap();
-                crate::search::recall(
-                    &self.app,
-                    &c,
-                    &self.bot,
-                    &self.task,
-                    arguments["query"].as_str().unwrap_or(""),
-                )
+                let (a, bot, task) = (self.app.clone(), self.bot.clone(), self.task.clone());
+                let query = arguments["query"].as_str().unwrap_or("").to_owned();
+                tokio::task::spawn_blocking(move || crate::search::recall(&a, &bot, &task, &query))
+                    .await
+                    .map_err(|_| "Could not search chats")?
             }
             "shared_skill_read" => {
                 let name = arguments["name"]

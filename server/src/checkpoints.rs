@@ -107,6 +107,34 @@ pub fn store(data: &Path, project: &Path) -> PathBuf {
     data.join("checkpoints").join(name)
 }
 
+/// A workspace's folder moved: what is kept of it follows.
+pub(crate) fn follow(data: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let (from, to) = (store(data, Path::new(from)), store(data, Path::new(to)));
+    if from == to || !from.exists() {
+        return Ok(());
+    }
+    if !to.exists() {
+        return std::fs::rename(from, to);
+    }
+    // A workspace was at `to` before. Contents are named by their hash, so both sets fit.
+    for shard in std::fs::read_dir(from.join("objects"))
+        .into_iter()
+        .flatten()
+    {
+        let shard = shard?;
+        let into = to.join("objects").join(shard.file_name());
+        std::fs::create_dir_all(&into)?;
+        for file in std::fs::read_dir(shard.path())? {
+            let file = file?;
+            std::fs::rename(file.path(), into.join(file.file_name()))?;
+        }
+    }
+    match std::fs::rename(from.join("manifest.json"), to.join("manifest.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => std::fs::remove_dir_all(from),
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -141,19 +169,28 @@ fn object(store: &Path, hash: &str) -> PathBuf {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    #[cfg(not(unix))]
-    let _ = mode;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    replace(path, bytes, mode)
+}
+
+/// A failure at any step leaves no partial file beside `path`. With `mode` 0 it gets the default
+/// permissions.
+fn replace(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    if mode != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    (|| {
+        std::fs::write(&tmp, bytes)?;
+        #[cfg(unix)]
+        if mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        std::fs::rename(&tmp, path)
+    })()
+    .inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -189,15 +226,12 @@ fn write_object_atomic(
             .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(());
     }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    replace(&path, bytes, 0)
 }
 
 /// The workspace now. `None` when it is past the limits or cannot be read.
 /// An oversized workspace keeps its previous snapshot under the usual retention policy.
+#[cfg(test)]
 pub fn take(store: &Path, root: &Path) -> Option<Snapshot> {
     take_with_read_dir(store, root, true, |dir| std::fs::read_dir(dir))
 }
@@ -882,44 +916,86 @@ fn read_sim_state(root: &Path, path: &str) -> SimState {
     }
 }
 
+/// The name a file at `path` has on disk: one that ignores case opens README.md as readme.md too.
+fn name_on_disk(root: &Path, path: &str) -> PathBuf {
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let path = Path::new(path);
+    root.join(path)
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.strip_prefix(root).ok().map(Path::to_owned))
+        .filter(|real| folded(real) == folded(path))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// What changes to files would leave, worked out without touching the disk.
+#[derive(Default)]
+struct Simulation {
+    /// What each file changed so far would hold, by its name on disk.
+    state: BTreeMap<PathBuf, SimState>,
+    changed: BTreeSet<String>,
+    missing: BTreeSet<String>,
+}
+
+impl Simulation {
+    /// Takes `files` from `expected` to `desired`, in the order [`apply_files`] does.
+    fn apply(
+        &mut self,
+        store: &Path,
+        root: &Path,
+        mut files: Vec<&Value>,
+        expected: &str,
+        desired: &str,
+    ) {
+        order_changes(&mut files, desired);
+        for file in files {
+            let path = file["path"].as_str().unwrap_or_default();
+            let current = self
+                .state
+                .entry(name_on_disk(root, path))
+                .or_insert_with(|| read_sim_state(root, path));
+            if !current.matches(&file[expected], root, path) {
+                self.changed.insert(path.to_owned());
+                continue;
+            }
+            if let Some(hash) = file[desired].as_str() {
+                if !object(store, hash).exists() {
+                    self.missing.insert(path.to_owned());
+                    continue;
+                }
+                *current = SimState::File(hash.to_owned());
+            } else {
+                *current = SimState::Absent;
+            }
+        }
+    }
+
+    /// `(changed, missing)`
+    fn result(self) -> PathLists {
+        (
+            self.changed.into_iter().collect(),
+            self.missing.into_iter().collect(),
+        )
+    }
+}
+
 /// Pure in-memory simulation of reversing `plan` (ordered newest-to-oldest) without touching disk.
 /// Returns `(changed, missing)`.
 fn simulate_rollback(
     store: &Path,
     root: &Path,
     plan: &[(TurnCheckpoint, BTreeSet<String>)],
-) -> (Vec<String>, Vec<String>) {
-    let mut changed = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    let mut state: BTreeMap<String, SimState> = BTreeMap::new();
+) -> PathLists {
+    let mut simulation = Simulation::default();
     for (turn, selected) in plan {
         let Some(real_root) = verified_root(root, &turn.changes) else {
-            changed.extend(selected.iter().cloned());
+            simulation.changed.extend(selected.iter().cloned());
             continue;
         };
-        let mut files = selected_files(&turn.changes, Some(selected));
-        order_changes(&mut files, "before");
-        for file in files {
-            let path = file["path"].as_str().unwrap_or_default();
-            let current = state
-                .entry(path.to_owned())
-                .or_insert_with(|| read_sim_state(&real_root, path));
-            if !current.matches(&file["after"], &real_root, path) {
-                changed.insert(path.to_owned());
-                continue;
-            }
-            if let Some(before_hash) = file["before"].as_str() {
-                if !object(store, before_hash).exists() {
-                    missing.insert(path.to_owned());
-                    continue;
-                }
-                *current = SimState::File(before_hash.to_owned());
-            } else {
-                *current = SimState::Absent;
-            }
-        }
+        let files = selected_files(&turn.changes, Some(selected));
+        simulation.apply(store, &real_root, files, "after", "before");
     }
-    (changed.into_iter().collect(), missing.into_iter().collect())
+    simulation.result()
 }
 
 fn reapply_selected(
@@ -939,22 +1015,11 @@ fn reapply_selected(
     let root = real_root.as_path();
 
     // Pre-flight check every selected file before mutating disk so we never leave a half-reapplied state.
-    let mut changed = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    for file in &files {
-        let path = file["path"].as_str().unwrap_or_default();
-        if !read_sim_state(root, path).matches(&file["before"], root, path) {
-            changed.insert(path.to_owned());
-            continue;
-        }
-        if let Some(after_hash) = file["after"].as_str() {
-            if !object(store, after_hash).exists() {
-                missing.insert(path.to_owned());
-            }
-        }
-    }
+    let mut simulation = Simulation::default();
+    simulation.apply(store, root, files.clone(), "before", "after");
+    let (changed, missing) = simulation.result();
     if !changed.is_empty() || !missing.is_empty() {
-        return Err((changed.into_iter().collect(), missing.into_iter().collect()));
+        return Err((changed, missing));
     }
 
     let (done, failed) = apply_files(store, root, files, "before", "after");
@@ -1043,47 +1108,17 @@ fn read_checkpoint_events(
     created_at: String,
 ) -> rusqlite::Result<Option<TurnCheckpoint>> {
     let mut events = c.prepare(
-        "SELECT e.id, e.kind, e.data FROM events e
-         WHERE e.task_id=?1 AND e.kind IN ('file_changes','files_reverted')
-         ORDER BY e.id ASC",
+        "SELECT id, data FROM events WHERE task_id=?1 AND kind='file_changes' ORDER BY id DESC",
     )?;
-    let mut event_id = None;
-    let mut changes: Option<Value> = None;
-    let mut reverted_files = BTreeSet::new();
-    for row in events.query_map([task], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (id, kind, data) = row?;
-        let Ok(parsed) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        if kind == "file_changes" {
-            event_id = Some(id);
-            reverted_files.clear();
-            if let Some(arr) = parsed.get("reverted_files").and_then(Value::as_array) {
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            }
-            changes = Some(parsed);
-        } else if kind == "files_reverted" {
-            if let Some(arr) = parsed.get("reverted_files").and_then(Value::as_array) {
-                reverted_files.clear();
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            } else if let Some(arr) = parsed.get("reverted").and_then(Value::as_array) {
-                for p in arr.iter().filter_map(Value::as_str) {
-                    reverted_files.insert(p.to_owned());
-                }
-            }
+    let mut last = None;
+    for row in events.query_map([task], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+        let (id, data) = row?;
+        if let Ok(changes) = serde_json::from_str::<Value>(&data) {
+            last = Some((id, changes));
+            break;
         }
     }
-    let Some((event_id, changes)) = event_id.zip(changes) else {
+    let Some((event_id, changes)) = last else {
         return Ok(None);
     };
     if changes["view_only"] == true {
@@ -1098,6 +1133,12 @@ fn read_checkpoint_events(
     if all_paths.is_empty() {
         return Ok(None);
     }
+    let reverted_files = changes["reverted_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
     Ok(Some(TurnCheckpoint {
         task_id: task.to_owned(),
         event_id,
@@ -1334,6 +1375,16 @@ struct PreparedRollback {
     target_thread: String,
 }
 
+/// Whether the Bot that ran `task` has a turn queued or going.
+fn bot_busy(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
+         AND status IN ('queued','running'))",
+        [task],
+        |r| r.get(0),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_turn_rollback(
     a: &App,
@@ -1408,13 +1459,7 @@ fn prepare_turn_rollback(
         }
         if !dry_run {
             // In a group the turn is a member's run: that Bot is the one that must be idle.
-            let busy: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-                 AND status IN ('queued','running'))",
-                [task],
-                |r| r.get(0),
-            )?;
-            if busy {
+            if bot_busy(&c, task)? {
                 return Err(conflict(busy_msg));
             }
         }
@@ -1422,13 +1467,7 @@ fn prepare_turn_rollback(
         let plan = build_rollback_plan(a, &c, headers, target_cp, target_paths, cumulative)?;
         if !dry_run && plan.len() > 1 {
             for (cp, _) in &plan {
-                let busy: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-                     AND status IN ('queued','running'))",
-                    [&cp.task_id],
-                    |r| r.get(0),
-                )?;
-                if busy {
+                if bot_busy(&c, &cp.task_id)? {
                     return Err(conflict(busy_msg));
                 }
             }

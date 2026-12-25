@@ -102,20 +102,7 @@ struct NodeVendor {
 
 impl NodeVendor {
     fn read(entry: &credentials::Entry) -> Option<Self> {
-        let mut node: Self = serde_json::from_str(entry.fields.get("vendor")?).ok()?;
-        // An installed preset owns its engine. Node copies live outside the workbench migrations.
-        if let Some(preset) = PRESETS.iter().find(|p| {
-            p.id == node.vendor.id
-                && p.regions
-                    .iter()
-                    .any(|(url, _)| *url == node.vendor.base_url)
-        }) {
-            if node.vendor.engine != preset.engine {
-                node.vendor.engine = preset.engine.to_owned();
-            }
-        }
-        node.vendor.models = normalize_vendor_models(&node.vendor.id, node.vendor.models);
-        Some(node)
+        serde_json::from_str(entry.fields.get("vendor")?).ok()
     }
 
     fn put(&self, entry: &mut credentials::Entry) -> Result<(), String> {
@@ -542,8 +529,7 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
                 return Err(conflict(&reason));
             }
             let api_key = stored_key(a, id).ok_or_else(|| bad("API Key 无效"))?;
-            let models =
-                normalize_vendor_models(id, serde_json::from_str(&models).unwrap_or_default());
+            let models = serde_json::from_str(&models).unwrap_or_default();
             let mut vendor = SyncVendor {
                 id: id.clone(),
                 name,
@@ -724,7 +710,7 @@ fn api_node_defaults_stay_with_the_selected_source() {
                 "vendor".into(),
                 json!({
                     "vendor":{"id":GOOGLE,"base_url":crate::gemini_bridge::DEFAULT_GOOGLE_BASE_URL,
-                        "name":"Google","engine":"opencode","api_key":"test-key",
+                        "name":"Google","engine":"gemini","api_key":"test-key",
                         "models":[{"id":"gemini-first"},{"id":"gemini-second"}]},
                     "choices":{"hidden":["gemini-first"],"preferred":"gemini-retired"}
                 })
@@ -810,20 +796,4 @@ fn api_node_defaults_stay_with_the_selected_source() {
         node_launch(&a, &target, preset.engine, &mut selected).unwrap();
         assert_eq!(selected.model.as_deref(), Some("current"), "{}", preset.id);
     }
-}
-
-#[test]
-fn node_presets_use_the_current_engine_without_overriding_custom_endpoints() {
-    let preset = PRESETS.iter().find(|p| p.id == GOOGLE).unwrap();
-    let read = |id: &str, url: &str| {
-        let mut entry = credentials::Entry::default();
-        entry.fields.insert("vendor".into(), json!({
-            "vendor": { "id":id,"name":"Example","base_url":url,"engine":"opencode","api_key":"","models":[] },
-            "choices": {}
-        }).to_string());
-        NodeVendor::read(&entry).unwrap().vendor.engine
-    };
-    assert_eq!(read(GOOGLE, preset.regions[0].0), preset.engine);
-    assert_eq!(read(GOOGLE, "https://custom.example"), "opencode");
-    assert_eq!(read("custom", preset.regions[0].0), "opencode");
 }

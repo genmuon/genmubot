@@ -466,20 +466,13 @@ struct ToggleBotSkill {
     enabled: bool,
 }
 
-fn check_central_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
-    if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
-    }
-    Ok(())
-}
-
 async fn set_bot_skill_enabled(
     State(a): State<App>,
     Path((bot, name)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<ToggleBotSkill>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     validate_skill_name(&name)?;
     let c = a.db.lock().unwrap();
     check_bot_visible(&c, &bot)?;
@@ -563,7 +556,7 @@ async fn share_bot_skill(
     Path((bot, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     validate_skill_name(&name)?;
     let skills_dir = {
         let c = a.read_db();
@@ -934,11 +927,23 @@ pub fn parse_markdown_metadata(raw: &str) -> SkillMetadata {
             .iter()
             .position(|l| matches!(l.trim(), "---" | "..."))
         {
-            for line in &lines[1..1 + close_rel] {
+            let mut front = lines[1..1 + close_rel].iter().peekable();
+            while let Some(line) = front.next() {
                 let Some((key, val)) = line.split_once(':') else {
                     continue;
                 };
-                let val = strip_yaml_quotes(val.trim());
+                let mut val = strip_yaml_quotes(val.trim());
+                // `>` or `|`: the value is the indented lines below it.
+                let block;
+                if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                    let more = |l: &&&str| l.trim().is_empty() || l.starts_with([' ', '\t']);
+                    block = std::iter::from_fn(|| front.next_if(more))
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    val = &block;
+                }
                 if val.is_empty() {
                     continue;
                 }
@@ -1014,7 +1019,7 @@ async fn from_github(
     headers: HeaderMap,
     Json(body): Json<FromGithub>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &body.bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &body.bot)?;
     let (raw, stem) = raw_url(&body.url)
         .ok_or_else(|| bad("请粘贴 GitHub 上的 .md 文件或含 SKILL.md 的文件夹链接"))?;
     let file = format!("{stem}.md");
@@ -1167,12 +1172,16 @@ fn raw_url(url: &str) -> Option<(String, String)> {
     };
     let plain = |part: &&str| {
         !part.is_empty()
-            && !part.starts_with('.')
+            && !matches!(*part, "." | "..")
             && part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    if path.is_empty() || ![owner, repo, reference].iter().all(|p| plain(p)) {
+    if path.is_empty()
+        || ![owner, repo, reference]
+            .iter()
+            .all(|p| plain(p) && !p.starts_with('.'))
+    {
         return None;
     }
     if !path.iter().all(plain) {
@@ -1266,11 +1275,22 @@ mod tests {
             raw_url("https://github.com/acme/kit/blob/main/SKILL.md").map(|(_, stem)| stem),
             Some("kit".into())
         );
+        // Where a project keeps its own skills.
+        let hidden = "https://raw.githubusercontent.com/acme/kit/main/.claude/skills/pdf/SKILL.md"
+            .to_owned();
+        for link in [
+            "https://github.com/acme/kit/tree/main/.claude/skills/pdf",
+            "https://github.com/acme/kit/blob/main/.claude/skills/pdf/SKILL.md",
+        ] {
+            assert_eq!(raw_url(link), Some((hidden.clone(), "pdf".into())));
+        }
         for refused in [
             "http://github.com/acme/kit/blob/main/a.md",
             "https://github.com.evil/acme/kit/blob/main/a.md",
             "https://github.com/acme/kit/blob/main/a.txt",
             "https://github.com/acme/kit/blob/main/../a.md",
+            "https://github.com/acme/kit/blob/main/./a.md",
+            "https://github.com/acme/.kit/blob/main/a.md",
             "https://github.com/acme/kit/raw/main/a.md",
             "https://github.com/acme/kit",
         ] {
@@ -1451,6 +1471,14 @@ mod tests {
             ("周报".into(), "每周五汇总本周进展。".into())
         );
         assert_eq!(summary("", "weekly"), ("weekly".into(), String::new()));
+        for mark in [">", "|-"] {
+            let text =
+                format!("---\ndescription: {mark}\n  Fill forms.\n\n  name: no\nname: pdf\n---\n");
+            assert_eq!(
+                summary(&text, "x"),
+                ("pdf".into(), "Fill forms. name: no".into())
+            );
+        }
     }
 
     #[tokio::test]

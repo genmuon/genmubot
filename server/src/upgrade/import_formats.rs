@@ -164,22 +164,7 @@ fn unix_to_utc(ts: f64) -> String {
     let Some(secs) = clamp_unix_secs(ts) else {
         return String::new();
     };
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    crate::time_util::rfc3339(secs)[..16].replace('T', " ")
 }
 
 /// Parses an ISO-8601 / RFC-3339 timestamp prefix (`YYYY-MM-DD[T ]HH:MM[:SS]`) into Unix seconds.
@@ -214,14 +199,7 @@ pub(super) fn iso_to_unix(stamp: &str) -> i64 {
     } else {
         0
     };
-    // Civil date to Unix epoch days (Howard Hinnant's algorithm).
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = crate::time_util::days(year, month, day);
     let mut secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
     // Apply trailing timezone offset (`+HH:MM` / `-HH:MM`) if present.
     if let Some(tail) = stamp.get(16..) {

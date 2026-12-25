@@ -722,12 +722,12 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
     ]);
     // Default/main provider is claude (not installed) -> picks an installed engine instead.
     assert_eq!(
-        choose_provider(Some("claude"), &catalog, false, |_| None).as_deref(),
+        choose_provider(Some("claude"), &catalog, false, "macos", |_| None).as_deref(),
         Some("codex")
     );
     // Prefers a signed-in installed engine when known.
     assert_eq!(
-        choose_provider(Some("claude"), &catalog, false, |id| match id {
+        choose_provider(Some("claude"), &catalog, false, "macos", |id| match id {
             "codex" => Some(false),
             "opencode" => Some(true),
             _ => None,
@@ -737,12 +737,12 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
     );
     // Keeps the preferred provider (returns None for create_cat SQL default) when installed.
     assert_eq!(
-        choose_provider(Some("codex"), &catalog, false, |_| None),
+        choose_provider(Some("codex"), &catalog, false, "macos", |_| None),
         None
     );
     // No preferred provider -> picks an installed engine.
     assert_eq!(
-        choose_provider(None, &catalog, false, |_| None).as_deref(),
+        choose_provider(None, &catalog, false, "macos", |_| None).as_deref(),
         Some("codex")
     );
     // Nothing installed -> returns None to preserve existing fallback.
@@ -751,7 +751,7 @@ fn cat_falls_back_to_an_installed_provider_when_default_is_missing() {
         {"id":"codex","installed":false,"enabled":true}
     ]);
     assert_eq!(
-        choose_provider(Some("claude"), &none_installed, false, |_| None),
+        choose_provider(Some("claude"), &none_installed, false, "macos", |_| None),
         None
     );
 }
@@ -764,7 +764,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
     ]);
     // Cursor is NEVER picked on any OS, even when signed in.
     assert_eq!(
-        choose_provider_for_os(Some("claude"), &cursor_and_agy, false, true, |id| {
+        choose_provider(Some("claude"), &cursor_and_agy, false, "macos", |id| {
             Some(id == "cursor")
         })
         .as_deref(),
@@ -772,7 +772,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
     );
     // Non-macOS excludes both cursor and antigravity.
     assert_eq!(
-        choose_provider_for_os(Some("claude"), &cursor_and_agy, false, false, |_| Some(
+        choose_provider(Some("claude"), &cursor_and_agy, false, "linux", |_| Some(
             true
         )),
         None
@@ -781,7 +781,7 @@ async fn cat_adopt_never_picks_cursor_or_non_macos_antigravity() {
         {"id":"cursor","installed":true,"enabled":true}
     ]);
     assert_eq!(
-        choose_provider_for_os(None, &cursor_only, false, true, |_| Some(true)),
+        choose_provider(None, &cursor_only, false, "macos", |_| Some(true)),
         None
     );
 
@@ -814,27 +814,24 @@ mod provider_selection_properties {
                 .map(|(_, &id)| id)
                 .collect();
             let catalog = test_catalog(&installed);
-            for macos in [false, true] {
+            for os in ["linux", "windows", "macos"] {
                 for team in [false, true] {
                     let eligible: Vec<&str> = installed
                         .iter()
                         .copied()
-                        .filter(|&id| {
-                            !(team && id == "opencode") && supports_workspace_on(id, macos)
-                        })
+                        .filter(|&id| !(team && id == "opencode") && supports_workspace_on(id, os))
                         .collect();
                     for preferred in
                         std::iter::once(None).chain(ALL_ENGINES.iter().copied().map(Some))
                     {
                         for &sign in &signed_patterns {
-                            let picked =
-                                choose_provider_for_os(preferred, &catalog, team, macos, |_| sign);
+                            let picked = choose_provider(preferred, &catalog, team, os, |_| sign);
                             if eligible.is_empty()
                                 || preferred.is_some_and(|p| eligible.contains(&p))
                             {
                                 assert_eq!(
                                     picked, None,
-                                    "mask={mask:b} macos={macos} team={team} preferred={preferred:?}"
+                                    "mask={mask:b} os={os} team={team} preferred={preferred:?}"
                                 );
                             } else {
                                 let chosen = picked.expect("must pick an eligible engine");
@@ -843,10 +840,10 @@ mod provider_selection_properties {
                                     "picked ineligible {chosen:?} from eligible={eligible:?}"
                                 );
                                 assert_ne!(chosen, "cursor");
-                                if !macos {
+                                if os != "macos" {
                                     assert_ne!(chosen, "antigravity");
                                 }
-                                if team {
+                                if team || os == "linux" {
                                     assert_ne!(chosen, "opencode");
                                 }
                             }
@@ -864,7 +861,7 @@ mod provider_selection_properties {
             installed_flags in prop::array::uniform5(any::<bool>()),
             enabled_flags in prop::array::uniform5(any::<bool>()),
             signed_states in prop::array::uniform5(prop::option::of(any::<bool>())),
-            macos in any::<bool>(),
+            os in prop_oneof![Just("linux"), Just("windows"), Just("macos")],
             team in any::<bool>(),
             preferred_idx in prop::option::of(0usize..5),
         ) {
@@ -888,7 +885,7 @@ mod provider_selection_properties {
                     installed_flags[*i]
                         && enabled_flags[*i]
                         && !(team && id == "opencode")
-                        && supports_workspace_on(id, macos)
+                        && supports_workspace_on(id, os)
                 })
                 .map(|(_, &id)| id)
                 .collect();
@@ -900,7 +897,7 @@ mod provider_selection_properties {
                     .and_then(|idx| signed_states[idx])
             };
 
-            let picked = choose_provider_for_os(preferred, &catalog, team, macos, sign_for);
+            let picked = choose_provider(preferred, &catalog, team, os, sign_for);
             if eligible.is_empty() || preferred.is_some_and(|p| eligible.contains(&p)) {
                 prop_assert_eq!(picked, None);
             } else {
@@ -922,7 +919,7 @@ mod provider_selection_properties {
             installed_flags in prop::array::uniform5(any::<bool>()),
             enabled_flags in prop::array::uniform5(any::<bool>()),
             signed_states in prop::array::uniform5(prop::option::of(any::<bool>())),
-            macos in any::<bool>(),
+            os in prop_oneof![Just("linux"), Just("windows"), Just("macos")],
             team in any::<bool>(),
             preferred_idx in prop::option::of(0usize..5),
             vendor_specs in prop::collection::vec(
@@ -958,15 +955,15 @@ mod provider_selection_properties {
             let vendors: Vec<VendorCandidate> = vendor_specs
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (engine, is_console, model))| VendorCandidate {
-                    id: if engine == "opencode" && is_console {
+                .map(|(idx, (engine, is_console, model))| (
+                    if engine == "opencode" && is_console {
                         providers::OPENCODE_CONSOLE.to_owned()
                     } else {
                         format!("vendor-{idx}")
                     },
-                    engine: engine.to_owned(),
+                    engine.to_owned(),
                     model,
-                })
+                ))
                 .collect();
             let default_vendor_owned = default_vendor_pick.map(|idx| format!("vendor-{idx}"));
             let default_vendor = default_vendor_owned.as_deref();
@@ -985,28 +982,28 @@ mod provider_selection_properties {
                     installed_flags[*i]
                         && enabled_flags[*i]
                         && !(team && id == "opencode")
-                        && supports_workspace_on(id, macos)
+                        && supports_workspace_on(id, os)
                 })
                 .map(|(_, &id)| id)
                 .collect();
             let opencode_installed = eligible_clis.contains(&"opencode");
             let eligible_default_vendor = default_vendor.and_then(|dv| {
                 vendors.iter().find(|v| {
-                    v.id == dv
-                        && vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
+                    v.0 == dv
+                        && vendor_supports_workspace(&v.0, &v.1, team, opencode_installed)
                 })
             });
             let first_eligible_vendor = vendors.iter().find(|v| {
-                vendor_supports_workspace(&v.id, &v.engine, team, opencode_installed)
+                vendor_supports_workspace(&v.0, &v.1, team, opencode_installed)
             });
 
-            let picked = choose_target_for_os(
+            let picked = choose_target(
                 preferred,
                 default_vendor,
                 &catalog,
                 &vendors,
                 team,
-                macos,
+                os,
                 sign_for,
             );
 
@@ -1014,9 +1011,9 @@ mod provider_selection_properties {
                 prop_assert_eq!(
                     picked,
                     Some(CatTarget {
-                        engine: dv.engine.clone(),
-                        vendor: Some(dv.id.clone()),
-                        model: dv.model.clone(),
+                        engine: dv.1.clone(),
+                        vendor: Some(dv.0.clone()),
+                        model: dv.2.clone(),
                     })
                 );
             } else if !eligible_clis.is_empty() {
@@ -1042,9 +1039,9 @@ mod provider_selection_properties {
                 prop_assert_eq!(
                     &chosen,
                     &CatTarget {
-                        engine: v.engine.clone(),
-                        vendor: Some(v.id.clone()),
-                        model: v.model.clone(),
+                        engine: v.1.clone(),
+                        vendor: Some(v.0.clone()),
+                        model: v.2.clone(),
                     }
                 );
                 prop_assert_ne!(chosen.engine.as_str(), "cursor");
@@ -1064,6 +1061,15 @@ mod provider_selection_properties {
     }
 }
 
+fn main_runs_on(a: &App, vendor: &str) {
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bot_metadata SET vendor=?1 WHERE is_main=1",
+            [vendor],
+        )
+        .unwrap();
+}
 fn save_test_vendor(
     a: &App,
     id: &str,
@@ -1156,7 +1162,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
     assert_eq!(cat["model"], "deepseek-reasoner");
     assert_eq!(cat["access"], "workspace");
 
-    // 2. Explicit default_vendor selects that configured API vendor during adopt.
+    // 2. The main Bot's vendor is picked before the others during adopt.
     let (mut a2, _d2) = fixture();
     a2.connectors = Arc::new(connectors::Hub::new(credentials::Store::memory()));
     a2.catalog_override = Some(test_catalog(&["codex"]));
@@ -1178,7 +1184,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
         None,
         &["gpt-5-mini"],
     );
-    settings::set(&a2.db.lock().unwrap(), "default_vendor", "openai").unwrap();
+    main_runs_on(&a2, "openai");
     let cat2 = claimed(&a2).await;
     assert_eq!(cat2["provider"], "codex");
     assert_eq!(cat2["vendor"], "openai");
@@ -1242,7 +1248,7 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
     }
 
     // Once Cat has an explicit vendor, refresh_vendor_fallback never overwrites it.
-    settings::set(&a3.db.lock().unwrap(), "default_vendor", "openai").unwrap();
+    main_runs_on(&a3, "openai");
     refresh_vendor_fallback(&a3, &a3.db.lock().unwrap(), &cat3_id).unwrap();
     {
         let c = a3.db.lock().unwrap();
@@ -1252,25 +1258,12 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
         assert_eq!(bot["model"], "deepseek-chat");
     }
 
-    // 4. settings::default_vendor honors explicit default_vendor, falls back to main bot's
-    //    vendor when default_provider is unset, and does not inherit main bot's vendor when
-    //    an explicit CLI default_provider overrides it.
+    // 4. settings::default_vendor is the main Bot's vendor until a default provider is chosen.
     {
         let c = a3.db.lock().unwrap();
         assert_eq!(
             settings::default_vendor(&c).unwrap().as_deref(),
             Some("openai")
-        );
-        c.execute("DELETE FROM app_settings WHERE key='default_vendor'", [])
-            .unwrap();
-        c.execute(
-            "UPDATE bot_metadata SET vendor='deepseek' WHERE bot_id='m'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            settings::default_vendor(&c).unwrap().as_deref(),
-            Some("deepseek")
         );
         settings::set(&c, "default_provider", "codex").unwrap();
         assert_eq!(settings::default_vendor(&c).unwrap(), None);
@@ -1296,6 +1289,73 @@ async fn cat_adopt_and_refresh_vendor_fallback_on_zero_cli_machine() {
     assert_eq!(reclaimed["provider"], "claude");
     assert_eq!(reclaimed["vendor"], "deepseek");
     assert_eq!(reclaimed["model"], "deepseek-chat");
+}
+
+#[tokio::test]
+async fn an_existing_cat_leaves_opencode_on_linux_where_its_workspace_mode_is_refused() {
+    let (mut a, _d) = fixture();
+    a.connectors = Arc::new(connectors::Hub::new(credentials::Store::memory()));
+    let cat = claimed(&a).await["id"].as_str().unwrap().to_owned();
+    // The cat, put on `vendor`, or OpenCode's own models, after a turn on `os`.
+    let after = |a: &App, vendor: Option<&str>, os: &str| {
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE bots SET provider='opencode' WHERE id=?1", [&cat])
+            .unwrap();
+        c.execute(
+            "UPDATE bot_metadata SET vendor=?2,model='old',effort=NULL WHERE bot_id=?1",
+            params![cat, vendor],
+        )
+        .unwrap();
+        refresh_vendor_fallback_on(a, &c, &cat, os).unwrap();
+        let bot = bot_workbench::bot(a, &c, &cat).unwrap();
+        assert_eq!(bot["access"], "workspace");
+        (
+            bot["provider"].as_str().unwrap().to_owned(),
+            bot["vendor"].as_str().map(str::to_owned),
+            bot["model"] == "old",
+        )
+    };
+    let stays = |vendor: Option<&str>| ("opencode".to_owned(), vendor.map(str::to_owned), true);
+
+    // Nothing else can run it.
+    a.catalog_override = Some(test_catalog(&["opencode", "cursor", "antigravity"]));
+    assert_eq!(after(&a, None, "linux"), stays(None));
+
+    // No API vendor: an installed CLI, whether it was on OpenCode itself or on a vendor through it.
+    a.catalog_override = Some(test_catalog(&["opencode", "codex"]));
+    save_test_vendor(
+        &a,
+        "custom-opencode",
+        "opencode",
+        json!([{"id": "custom-oc-model"}]),
+        Some("sk-custom-oc"),
+        None,
+        &[],
+    );
+    for vendor in [None, Some("custom-opencode")] {
+        assert_eq!(
+            after(&a, vendor, "linux"),
+            ("codex".to_owned(), None, false)
+        );
+        assert_eq!(after(&a, vendor, "macos"), stays(vendor));
+    }
+    // OpenCode Console runs on the built-in runner.
+    let console = Some(providers::OPENCODE_CONSOLE);
+    assert_eq!(after(&a, console, "linux"), stays(console));
+
+    save_test_vendor(
+        &a,
+        "deepseek",
+        "claude",
+        json!([{"id": "deepseek-chat"}]),
+        Some("sk-deepseek"),
+        None,
+        &[],
+    );
+    assert_eq!(
+        after(&a, None, "linux"),
+        ("claude".to_owned(), Some("deepseek".to_owned()), false)
+    );
 }
 
 #[tokio::test]
@@ -1429,19 +1489,21 @@ async fn cat_vendor_candidates_skips_errored_and_unrunnable_opencode_vendors() {
     // opencode-console on personal workbenches, and excludes opencode in team mode.
     let empty_catalog = test_catalog(&[]);
     let vendors = vec![
-        VendorCandidate {
-            id: "custom-opencode".into(),
-            engine: "opencode".into(),
-            model: Some("custom-oc-model".into()),
-        },
-        VendorCandidate {
-            id: providers::OPENCODE_CONSOLE.into(),
-            engine: "opencode".into(),
-            model: Some("console-free".into()),
-        },
+        (
+            "custom-opencode".into(),
+            "opencode".into(),
+            Some("custom-oc-model".into()),
+        ),
+        (
+            providers::OPENCODE_CONSOLE.into(),
+            "opencode".into(),
+            Some("console-free".into()),
+        ),
     ];
     assert_eq!(
-        choose_target_for_os(None, None, &empty_catalog, &vendors, false, true, |_| None),
+        choose_target(None, None, &empty_catalog, &vendors, false, "macos", |_| {
+            None
+        }),
         Some(CatTarget {
             engine: "opencode".into(),
             vendor: Some(providers::OPENCODE_CONSOLE.into()),
@@ -1449,8 +1511,28 @@ async fn cat_vendor_candidates_skips_errored_and_unrunnable_opencode_vendors() {
         })
     );
     assert_eq!(
-        choose_target_for_os(None, None, &empty_catalog, &vendors, true, true, |_| None),
+        choose_target(None, None, &empty_catalog, &vendors, true, "macos", |_| {
+            None
+        }),
         None
+    );
+    // On Linux an installed OpenCode is as good as none.
+    let opencode = test_catalog(&["opencode"]);
+    let on = |os| {
+        choose_target(
+            Some("opencode"),
+            None,
+            &opencode,
+            &vendors,
+            false,
+            os,
+            |_| None,
+        )
+    };
+    assert_eq!(on("macos").unwrap().vendor, None);
+    assert_eq!(
+        on("linux").unwrap().vendor.as_deref(),
+        Some(providers::OPENCODE_CONSOLE)
     );
 }
 
@@ -1480,4 +1562,31 @@ async fn cat_adopt_clears_inherited_main_vendor_when_choosing_installed_cli() {
     let cat = claimed(&a).await;
     assert_eq!(cat["provider"], "codex");
     assert!(cat["vendor"].is_null());
+}
+
+#[test]
+fn a_failed_turn_is_named_by_its_real_cause() {
+    let routine = format!("Morning news: {}", crate::runner::LIMITED);
+    for (said, category, telemetry) in [
+        (crate::runner::LIMITED, "额度不足", "api_quota_or_rate"),
+        (&routine, "额度不足", "api_quota_or_rate"),
+        ("HTTP 429", "额度不足", "api_quota_or_rate"),
+        (
+            crate::runner::UPSTREAM_ERROR,
+            "网络超时",
+            "network_or_proxy",
+        ),
+        (crate::runner::KEY_REFUSED, "认证失效", "cli_auth_expired"),
+        ("API Error: 401", "认证失效", "cli_auth_expired"),
+        // Digits inside another number are no status.
+        ("line 14013 column 4290", "其他错误", "network_or_proxy"),
+    ] {
+        let saved = json!({"message": said}).to_string();
+        assert_eq!(failure_category(&saved), category, "{said}");
+        assert_eq!(
+            crate::turn_engine::classify_blocked_error(said),
+            telemetry,
+            "{said}"
+        );
+    }
 }
