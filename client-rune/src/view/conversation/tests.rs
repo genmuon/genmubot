@@ -1658,12 +1658,14 @@ fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        let expected = format!("{}\u{2003}{label}", tr("正在发送"));
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some(expected.as_str()) && e.visible[3] > 0.0)
-        );
+        // The row's words, and what it waits for where its keys would begin.
+        for expected in [label, tr("正在发送").as_str()] {
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(expected) && e.visible[3] > 0.0)
+            );
+        }
         assert!(rt.find("queue-edit-pending-send").is_none());
         assert!(rt.find("queue-cancel-pending-send").is_none());
     };
@@ -2172,4 +2174,49 @@ fn the_toolbar_drops_words_to_fit_and_never_a_key() {
     }
     assert_eq!(said.first(), Some(&[false; 4]));
     assert_eq!(said.last(), Some(&[true; 4]));
+}
+
+/// A queued row says what it waits for beside its keys, which are a reply row's size, and no
+/// line over the list says it again.
+#[test]
+fn a_queued_row_names_its_state_beside_small_keys() {
+    use rune::{Env, Runtime};
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        ..State::default()
+    };
+    crate::fixtures::chat_gallery_page(&mut s, Some("4"));
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            col()
+                .w_full()
+                .children(queued_messages(s, &crate::theme::kit(false), false))
+        },
+        (720.0, 300.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let rect = |key: &str| rt.presented(key).unwrap().0;
+    let (state, promote, edit, cancel) = (
+        rect("queue-state-t4"),
+        rect("queue-promote-t4"),
+        rect("queue-edit-t4"),
+        rect("queue-cancel-t4"),
+    );
+    let queued = tr("已排队");
+    let said: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.text.as_deref() == Some(queued.as_str()))
+        .collect();
+    assert_eq!(said.len(), 1);
+    assert!(state[0] + state[2] <= promote[0] && promote[0] + promote[2] <= edit[0]);
+    for key in [promote, edit, cancel] {
+        assert_eq!(key[3], 24.0);
+    }
+    assert_eq!(rect("queued-t4")[3], 30.0);
 }

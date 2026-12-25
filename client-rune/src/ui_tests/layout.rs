@@ -3512,3 +3512,54 @@ fn reply_card_controls_follow_the_task_not_transient_stream_ids_or_neighboring_a
     rt.frame(0.4); // Let the outgoing bubble's exit transition finish.
     assert!(!rt.shows("Selected"));
 }
+
+/// A table wider than its bubble has a bar along its foot, inside a frame that stays where it
+/// is: pulling the bar brings the last column in.
+#[test]
+fn a_table_wider_than_its_bubble_has_a_bar_to_pull_it_by() {
+    let [first, last] = ["a", "z"].map(|letter| letter.repeat(90));
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 1, "entry": 1, "role": "assistant",
+        "text": format!("| {first} | {last} |\n|:--|:--|\n| 1 | 2 |"),
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let under = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && e.path.contains("wide-table"))
+            .map(|e| e.rect)
+    };
+    let cell = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(last.as_str()))
+            .unwrap()
+            .rect
+    };
+    let frame = under(&rt, "wide-table").unwrap();
+    let (thumb, far) = (under(&rt, "thumb").unwrap(), cell(&rt));
+    assert!(
+        thumb[2] >= 24.0 && thumb[2] < frame[2],
+        "{thumb:?} {frame:?}"
+    );
+    assert!(thumb[1] + thumb[3] <= frame[1] + frame[3], "{thumb:?}");
+    assert!(far[0] + far[2] > frame[0] + frame[2], "{far:?} {frame:?}");
+    let (x, y) = (thumb[0] + thumb[2] / 2.0, thumb[1] + thumb[3] / 2.0);
+    let frames = |rt: &mut Runtime<State>| {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    rt.pointer_move(x, y);
+    frames(&mut rt);
+    rt.pointer_down(x, y);
+    frames(&mut rt);
+    rt.pointer_move(x + frame[2], y);
+    frames(&mut rt);
+    rt.pointer_up(x + frame[2], y);
+    frames(&mut rt);
+    let near = cell(&rt);
+    assert!(near[0] + near[2] <= frame[0] + frame[2] + 0.5, "{near:?}");
+    assert_eq!(under(&rt, "wide-table").unwrap(), frame);
+}

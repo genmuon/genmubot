@@ -2904,7 +2904,8 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
             "composer-cancel-reply",
             tr("取消回复"),
             &icons::X,
-            28.0,
+            // The size of the queue's keys over it, and on their line.
+            if super::quota::PHONE { 28.0 } else { 24.0 },
             k,
             |s| s.remove_source(0),
         ));

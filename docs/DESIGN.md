@@ -181,7 +181,12 @@ every value in it is said, and its keys stand on the card without a grey strip. 
 same list (From, To, Cc, Subject, Message), and the tool names and kinds of content that are
 known are in the reader's language (`tool_name`, `part_kind`). A table keeps
 short cells on one line, wraps the long ones, and scrolls by itself only when a column has no
-room for four characters. A reply's Markdown table looks as a card's does, and a `diff` block as
+room for four characters. Such a table has a bar along its foot, always there, in a lane of its
+own under the last row; its frame stays where it is while the rows move, and since it has to
+be pulled anyway it is as wide as its words ask, up to twice the bubble. A message that waits
+in the queue is one line over the draft: its words, then what it waits for (Queued, Paused),
+then its keys, which are icons 24pt across (an arrow up sends it ahead of the running turn, a
+pencil, a cross) as the cross on the quoted reply under it is. A reply's Markdown table looks as a card's does, and a `diff` block as
 a card's `diff` part does (`diff::render_body`), unless it is longer than that part shows. A quote, an empty state and a source line stand
 on `theme::inset` too: no words lie bare on the bubble. A task list and a state on its own wear
 the marks of the progress list below, not checkboxes or dots. Rows of a list on a card are

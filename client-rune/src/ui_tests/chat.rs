@@ -70,7 +70,7 @@ fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
 
 #[test]
 fn a_queue_keeps_the_empty_composer_and_stop_key_on_one_line() {
-    for (width, key_size) in [(320., 36.), (390., 36.), (1180., 28.)] {
+    for (width, key_size) in [(320., 36.), (390., 36.), (1180., 24.)] {
         let mut s = state();
         s.running = true;
         s.thinking = vec![("active".into(), "alpha".into(), String::new())];
@@ -102,7 +102,7 @@ fn a_queue_keeps_the_empty_composer_and_stop_key_on_one_line() {
         ] {
             let [x, y, w, h] = rect(&rt, key);
             assert!(
-                x >= right + 8. && x + w <= width && y + h <= top,
+                x >= right + 4. && x + w <= width && y + h <= top,
                 "{key} at {width}"
             );
             assert_eq!(h, key_size);
