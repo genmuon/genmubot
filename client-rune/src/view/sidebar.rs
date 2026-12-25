@@ -587,6 +587,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 open_new_bot,
             ))
         } else if narrow && query.is_empty() {
+            // A phone shows no tooltip for the plus above.
             empty.child(button_off(
                 "rooms-create",
                 tr("创建协作"),
@@ -1029,20 +1030,17 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .min_w(if narrow || desktop { 0.0 } else { 230.0 })
         .child(bot_panel);
     if empty {
-        // The empty state with its one action.
-        dock = dock.child(
-            col().w_full().padding(8.0).child(
-                empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true).child(
-                    crate::theme::Button::new(tr("创建新 Bot"))
-                        .on_press(|s: &mut State| {
-                            open_new_bot(s);
-                        })
-                        .build(k)
-                        .key("sidebar-empty-new")
-                        .mt(4.0),
-                ),
-            ),
-        );
+        let mut note = empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true);
+        if narrow {
+            note = note.child(button_off(
+                "sidebar-empty-new",
+                tr("创建新 Bot"),
+                k,
+                s.busy || !s.ready,
+                open_new_bot,
+            ));
+        }
+        dock = dock.child(col().w_full().padding(8.0).child(note));
     }
     dock
 }
@@ -1097,7 +1095,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
                     .max_lines(1),
             )
             .child(
-                panels::small_action(
+                panels::line_action(
                     k,
                     "sidebar-guest-back",
                     "回到自己的工作台",
@@ -2329,7 +2327,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
     let restore_btn = super::icon_button_off(
         format!("sidebar-unhide-{id}"),
         tr("放回侧边栏"),
-        &super::icons::PLUS,
+        &super::icons::UNDO,
         28.0,
         k,
         s.busy || !s.ready,

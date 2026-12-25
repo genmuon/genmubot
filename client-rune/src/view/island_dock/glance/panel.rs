@@ -455,14 +455,16 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .children(remove)
         }),
     );
-    let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
+    let split = compact_off("glance-unstack", tr("拆分书签"), k, false, move |s| {
         toggle_stack(s, &first)
     })
     .tab_index(tab)
     .preserve_focus_on_press(KEEPS_FOCUS)
     .min_w(0.)
     .shrink();
-    let height = members.len() as f32 * 45.0 + 40.0 + 2.0 * inset;
+    // The foot: its gap and the split key, or on a phone the taller close key.
+    let foot = if narrow(s) { 36.0 } else { 32.0 };
+    let height = members.len() as f32 * 45.0 + foot + 2.0 * inset;
     let dismiss = || {
         control(
             "glance-dismiss-stack".into(),

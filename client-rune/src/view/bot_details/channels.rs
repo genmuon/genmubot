@@ -444,6 +444,7 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         && !read_failed
         && (form.open || form.creating.is_some() || has_action_error);
 
+    let mut row_toggle: Option<(String, String, bool)> = None;
     let (status_el, action_el, expanded_body) = if let Some(linked) = linked {
         let status = if !linked["error"].is_null() {
             status_line(tr("令牌失效"), Some(Tone::Danger), k)
@@ -465,28 +466,22 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         };
         let expanded = !form.collapsed;
         let caption = tr(if expanded { "收起" } else { "展开" });
-        let manage = button(
-            k,
+        row_toggle = Some((
             format!("{slug}-manage"),
-            caption.clone(),
-            false,
-            move |s| {
-                let form = s.bot_details.channels.form_mut(channel);
-                form.collapsed = !form.collapsed;
-            },
-        )
-        .label(format!("{caption} {channel_label}"))
-        .expanded(expanded);
+            format!("{caption} {channel_label}"),
+            expanded,
+        ));
+        let chevron = crate::view::disclosure_chevron(k, expanded);
         let detail = expanded.then(|| body(s, k, id, channel, data, Some(linked)));
-        (status, manage, detail)
+        (status, chevron, detail)
     } else if read_failed {
         let waiting = !s.ready || s.bot_details.reading.contains(&path);
         let bot = id.to_owned();
         let status = status_line(tr("加载失败"), Some(Tone::Danger), k);
-        let retry = button(
-            k,
+        let retry = super::super::compact_off(
             format!("{slug}-read-again"),
             tr("重试"),
+            k,
             waiting,
             move |s| read_one(s, &bot, channel),
         );
@@ -509,18 +504,18 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
             status_line(tr("配置中"), None, k)
         };
         let cancel_path = path.clone();
-        let cancel = super::super::panels::quiet_action(
-            k,
-            &format!("{slug}-cancel"),
-            "取消",
-            locked(s),
-            move |s| {
+        let cancel = crate::theme::Button::new(tr("取消"))
+            .compact()
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .disabled(locked(s))
+            .on_press(move |s: &mut State| {
                 if !locked(s) {
                     *s.bot_details.channels.form_mut(channel) = Form::default();
                     s.bot_details.errors.remove(&cancel_path);
                 }
-            },
-        );
+            })
+            .build_wrapped(k)
+            .key(format!("{slug}-cancel"));
         let detail = Some(body(s, k, id, channel, data, None));
         (status, cancel, detail)
     } else if data.is_none() {
@@ -560,6 +555,25 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
                 .child(status_el.shrink().min_w(0.0)),
         )
         .child(action_el);
+    let header = if let Some((toggle_key, toggle_label, expanded)) = row_toggle {
+        crate::view::list_row::states(
+            k,
+            header
+                .key(toggle_key)
+                .role("button")
+                .label(toggle_label)
+                .expanded(expanded)
+                .focusable(true)
+                .radius(crate::theme::radius::MD),
+            false,
+        )
+        .on_press(move |s: &mut State| {
+            let form = s.bot_details.channels.form_mut(channel);
+            form.collapsed = !form.collapsed;
+        })
+    } else {
+        header
+    };
 
     col()
         .key(format!("bot-{slug}"))
@@ -666,18 +680,28 @@ fn pairing(s: &State, k: &Kit, id: &str, channel: Channel, linked: &Value, secti
         buttons = buttons.child(open_link(s, k, id, &format!("{slug}-open"), label, open));
     }
     let (bot, copied) = (id.to_owned(), code.to_owned());
-    buttons = buttons.child(
-        crate::theme::Button::new(tr("复制"))
-            .control_size(ControlSize::Small)
-            .disabled(!current(s, id))
-            .on_press_tx(move |s: &mut State, tx| {
-                if current(s, &bot) {
-                    let _ = tx.copy_secret(copied.clone(), Duration::from_secs(120));
-                }
-            })
-            .build(k)
-            .key(format!("{slug}-copy-code")),
-    );
+    let copy_key = format!("{slug}-copy-code");
+    let copy_mark = if s.copied(&copy_key) {
+        &crate::view::icons::CHECK
+    } else {
+        &crate::view::icons::COPY
+    };
+    let mark_key = copy_key.clone();
+    buttons = buttons.child(crate::view::icon_key::icon_key_tx(
+        copy_key,
+        tr("复制"),
+        copy_mark,
+        crate::view::panels::KEY,
+        k,
+        crate::view::icon_key::Look::secondary().disabled(!current(s, id)),
+        move |s: &mut State, tx| {
+            if current(s, &bot) {
+                let _ = tx.copy_secret(copied.clone(), Duration::from_secs(120));
+                s.mark_copied(&mark_key);
+                tx.wake_after(Duration::from_secs(2));
+            }
+        },
+    ));
     section.child(
         status
             .child(muted(how, k))
@@ -719,19 +743,29 @@ fn telegram_chat(s: &State, k: &Kit, id: &str, linked: &Value, mut section: El) 
                         "打开 Telegram",
                         link,
                     ))
-                    .child(
-                        crate::theme::Button::new(tr("复制"))
-                            .control_size(ControlSize::Small)
-                            .disabled(!current(s, id))
-                            .on_press_tx(move |s: &mut State, tx| {
+                    .child({
+                        let copy_mark = if s.copied("telegram-copy-pairing") {
+                            &crate::view::icons::CHECK
+                        } else {
+                            &crate::view::icons::COPY
+                        };
+                        crate::view::icon_key::icon_key_tx(
+                            "telegram-copy-pairing",
+                            tr("复制"),
+                            copy_mark,
+                            crate::view::panels::KEY,
+                            k,
+                            crate::view::icon_key::Look::secondary().disabled(!current(s, id)),
+                            move |s: &mut State, tx| {
                                 if current(s, &bot) {
                                     let _ =
                                         tx.copy_secret(copy_link.clone(), Duration::from_secs(120));
+                                    s.mark_copied("telegram-copy-pairing");
+                                    tx.wake_after(Duration::from_secs(2));
                                 }
-                            })
-                            .build(k)
-                            .key("telegram-copy-pairing"),
-                    ),
+                            },
+                        )
+                    }),
             );
     } else {
         section = section.child(muted(t("无法读取{0}，请重试。", &[&tr("配对链接")]), k));
@@ -741,7 +775,7 @@ fn telegram_chat(s: &State, k: &Kit, id: &str, linked: &Value, mut section: El) 
         section = section.child(muted(tr("加载中"), k).key("telegram-avatar-rendering"));
     } else if form.photo_failed && form.failure.is_some() {
         section = section.child(
-            button(k, "telegram-retry-avatar", tr("重试"), locked(s), |s| {
+            super::super::compact_off("telegram-retry-avatar", tr("重试"), k, locked(s), |s| {
                 if !locked(s) {
                     s.bot_details.channels.telegram.tried_look = None;
                     s.bot_details.channels.telegram.failure = None;

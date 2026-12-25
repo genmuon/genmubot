@@ -3297,9 +3297,8 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
         }
     };
     let entry = |key, mark: El, name: String, brief: &str, verb: &str, enabled| {
-        let (label, small, ink) = (
+        let (label, ink) = (
             tr(verb),
-            font(k, 12.0, 500.0),
             if enabled {
                 k.c.text_accent
             } else {
@@ -3307,25 +3306,20 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
             },
         );
         let hint = format!("{name}, {label}");
-        let fits = room >= 210.0
-            && measure_width(s, &name, face) + measure_width(s, &label, small) + 48.0 <= room;
-        let trailing = if fits {
-            text(label).font(small).color(ink)
-        } else {
-            rune::icon(
-                match verb {
-                    "添加" => &icons::PLUS,
-                    "去连接" => &icons::CHEVRON_RIGHT,
-                    _ => &icons::CIRCLE_ALERT,
-                },
-                14.0,
-            )
-            .color(ink)
-        };
+        let name_fits = room >= 120.0 && measure_width(s, &name, face) + 48.0 <= room;
+        let trailing = rune::icon(
+            match verb {
+                "添加" => &icons::PLUS,
+                "去连接" => &icons::CHEVRON_RIGHT,
+                _ => &icons::CIRCLE_ALERT,
+            },
+            14.0,
+        )
+        .color(ink);
         action(key, enabled)
             .w_full()
             .label(hint.clone())
-            .help(if fits { tr(brief) } else { hint })
+            .help(if name_fits { tr(brief) } else { hint })
             .child(mark)
             .child(grow_text(name, face, k.c.text_base))
             .child(trailing)
@@ -3876,17 +3870,46 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                 Menu::Ask => (tr("让 AI 改"), 360.0, 220.0),
                 Menu::Clear | Menu::Delete => unreachable!(),
             };
-            let mut body = col().w_full().gap(10.0).children(
-                (!name.is_empty())
-                    .then(|| clipped(name, font(k, 12.0, 400.0), k.c.text_muted).max_lines(1)),
-            );
-            let mut buttons = vec![ghost_off(
-                "island-popup-close",
-                tr("取消"),
-                k,
-                !popup_dismissible(s),
-                close_popup,
-            )];
+            let header_dismiss = matches!(menu, Menu::Icon | Menu::Ask);
+            let mut body = col().w_full().gap(10.0);
+            if header_dismiss {
+                body = body.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(action_title.clone())
+                                .font(theme::title_font(s, k))
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(icon_button_off(
+                            "island-popup-close",
+                            tr("关闭面板"),
+                            &icons::X,
+                            28.0,
+                            k,
+                            !popup_dismissible(s),
+                            close_popup,
+                        )),
+                );
+            }
+            if !name.is_empty() {
+                body = body.child(clipped(name, font(k, 12.0, 400.0), k.c.text_muted).max_lines(1));
+            }
+            let mut buttons = if header_dismiss {
+                Vec::new()
+            } else {
+                vec![ghost_off(
+                    "island-popup-close",
+                    tr("取消"),
+                    k,
+                    !popup_dismissible(s),
+                    close_popup,
+                )]
+            };
             match menu {
                 Menu::Icon => {
                     body = body.child(super::emoji_picker::embedded(

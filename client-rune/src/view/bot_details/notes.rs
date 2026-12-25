@@ -35,10 +35,10 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     let path = crate::view::market::sheet::bot_skills_path(id);
     let skills = if let Some(error) = error(s, &path, k) {
         col().gap(6.).child(error).child(
-            button(
-                k,
+            super::super::compact_off(
                 "bot-skills-retry",
                 tr("重试"),
+                k,
                 !s.ready || s.busy,
                 |s| select_tab(s, Tab::Memory),
             )

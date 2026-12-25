@@ -474,18 +474,18 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             let retry_req = runs_request_path(&rid, &bot_id, is_team_bot);
             runs_body = runs_body
                 .child(copy(err.clone(), k).color(crate::theme::danger(k)))
-                .child(super::super::panels::beside_chat(
-                    s,
-                    k,
-                    rune_kit::ButtonVariant::Neutral,
-                    &format!("{prefix}-runs-retry-{rid}"),
-                    "重试",
-                    disabled,
-                    move |s| {
-                        s.routines.runs_errors.remove(&retry_cache);
-                        s.dispatch(Action::ReadPanel(retry_req.clone()));
-                    },
-                ));
+                .child(
+                    crate::theme::Button::new(tr("重试"))
+                        .compact()
+                        .disabled(disabled)
+                        .on_press(move |s: &mut State| {
+                            s.routines.runs_errors.remove(&retry_cache);
+                            s.dispatch(Action::ReadPanel(retry_req.clone()));
+                        })
+                        .build_beside_chat(s, k)
+                        .key(format!("{prefix}-runs-retry-{rid}"))
+                        .self_start(),
+                );
         } else if let Some(runs) = s
             .panel_cache
             .get(&history_path)
@@ -750,10 +750,10 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         }
         let target = id.to_owned();
         return page.child(
-            button(
-                k,
+            super::super::compact_off(
                 "bot-routines-reload",
                 tr("重新读取"),
+                k,
                 false,
                 move |s| super::read_routines(s, &target),
             )

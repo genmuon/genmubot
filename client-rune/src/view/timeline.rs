@@ -2352,10 +2352,12 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 /// where it is, so the menu it opens hangs from it.
 fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, px: f32, k: &Kit) -> El {
     let anchor = key.clone();
+    let translated = tr(label);
     super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
-        .label(tr(label))
+        .label(translated.clone())
+        .help(translated)
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
         .center()
@@ -2678,25 +2680,23 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         }
         emojis = emojis.child(pill);
     }
-    emojis = emojis.child(
-        icon_button(
-            "message-reaction-more",
-            tr("更多表情"),
-            &icons::PLUS,
-            24.0,
-            k,
-            |s| {
-                if let Some((menu, _)) = tools_target(s) {
-                    let target = super::emoji_picker::Target::Reaction {
-                        scope: menu.scope.clone(),
-                        entry: menu.entry,
-                    };
-                    super::emoji_picker::open(s, target, String::new());
-                }
-            },
-        )
-        .disabled(off),
-    );
+    emojis = emojis.child(icon_button_off(
+        "message-reaction-more",
+        tr("更多表情"),
+        &icons::PLUS,
+        24.0,
+        k,
+        off,
+        |s| {
+            if let Some((menu, _)) = tools_target(s) {
+                let target = super::emoji_picker::Target::Reaction {
+                    scope: menu.scope.clone(),
+                    entry: menu.entry,
+                };
+                super::emoji_picker::open(s, target, String::new());
+            }
+        },
+    ));
     if menu.reactions_only {
         return Some(super::menu::Menu::new(148.0).raw(emojis, 128.0, 32.0));
     }

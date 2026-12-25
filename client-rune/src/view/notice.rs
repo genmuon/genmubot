@@ -279,7 +279,7 @@ pub(super) fn recovery_button(
             .skip_while(|m| m["task_id"] != task)
             .any(|m| m["origin"] == "compact" && m["running"] != true)
     {
-        return Some(super::button_off(
+        return Some(super::compact_off(
             format!("compact-error-{task}"),
             tr("压缩上下文"),
             k,
@@ -299,7 +299,7 @@ pub(super) fn recovery_button(
     ) && setup.is_none();
     // The usage page leaves the conversation and its draft alone, so a room's member offers it too.
     let usage = limit.then(|| {
-        super::button_off(
+        super::compact_off(
             format!("open-usage-error-{task}"),
             tr("用量"),
             k,
@@ -328,7 +328,7 @@ pub(super) fn recovery_button(
     {
         let id = id.to_owned();
         let choose = super::icon_key::keeps_typing(
-            super::button_off(
+            super::compact_off(
                 format!("choose-model-error-{task}"),
                 tr("选择模型"),
                 k,
@@ -375,7 +375,7 @@ pub(super) fn recovery_button(
             .find(|(id, ..)| *id == node)
             .map_or_else(|| tr("执行节点"), |(_, name, _)| name.to_owned())
     });
-    let setup = super::button_off(key, label, k, disabled, move |s| {
+    let setup = super::compact_off(key, label, k, disabled, move |s| {
         open_bot_providers(s, Some((&id, &run)));
     });
     Some(if let Some(name) = device {

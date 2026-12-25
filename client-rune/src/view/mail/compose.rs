@@ -170,19 +170,22 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                     tr("这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。"),
                     k,
                 ))
-                .child(btn(
-                    s,
-                    "mail-adopt-draft-account",
-                    "使用当前发件账号继续",
-                    blocked,
-                    k,
-                    move |s| {
-                        if let Some(d) = s.mail.compose_mut() {
-                            d.account = Some(account.clone());
-                            d.changed();
-                        }
-                    },
-                )),
+                .child(
+                    compact_btn(
+                        s,
+                        "mail-adopt-draft-account",
+                        "使用当前发件账号继续",
+                        blocked,
+                        k,
+                        move |s| {
+                            if let Some(d) = s.mail.compose_mut() {
+                                d.account = Some(account.clone());
+                                d.changed();
+                            }
+                        },
+                    )
+                    .self_start(),
+                ),
         );
     }
     let mut recipients = row().w_full().center_y().gap(8.0).child(
@@ -688,7 +691,7 @@ pub(super) fn foot_row(
         };
         let button = if let Some(tip) = help {
             button.help(tip)
-        } else if active && !open {
+        } else if !open {
             button.help(tr(aloud))
         } else {
             button

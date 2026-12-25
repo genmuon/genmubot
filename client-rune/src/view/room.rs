@@ -358,9 +358,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         )
                         .children(member_model_tag(s, bot, k, show_models, false))
                         .child(
-                            text(tr("添加"))
-                                .font(font(k, 13.0, 500.0))
-                                .color(k.c.text_accent),
+                            rune::icon(&icons::PLUS, 16.0)
+                                .color(k.c.text_accent)
+                                .a11y_hidden(),
                         )
                         .on_press(move |s: &mut State| {
                             if !s.busy
@@ -390,7 +390,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         .color(k.c.text_muted),
                 )
                 .children((!frozen && room.members.len() >= FEWEST).then(|| {
-                    button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
+                    compact_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
                         s.room.previous_members = Some(s.room.members.clone());
                         s.room.choosing_lead = true;
                     })
@@ -492,10 +492,15 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         fields = fields.child(name_card);
         let mut header_end = row().center_y().gap(8.0);
         if editing && available && !full && !frozen {
-            header_end =
-                header_end.child(button_off("room-add", tr("添加成员"), k, s.busy, |s| {
-                    s.room.adding = !s.room.adding
-                }));
+            header_end = header_end.child(icon_button_off(
+                "room-add",
+                tr("添加成员"),
+                &icons::PLUS,
+                super::panels::heading_key(s),
+                k,
+                s.busy,
+                |s| s.room.adding = !s.room.adding,
+            ));
         }
         let mut members_section = col().gap(6.0).child(
             row()
@@ -596,7 +601,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                             .wrap_anywhere()
                             .grow(1.0),
                     )
-                    .child(button_off(
+                    .child(compact_off(
                         "room-unhide",
                         tr("放回侧边栏"),
                         k,

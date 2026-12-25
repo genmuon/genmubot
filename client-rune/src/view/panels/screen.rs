@@ -1774,7 +1774,13 @@ fn failure(s: &State, k: &Kit, failed: &str) -> El {
         .gap(8.0)
         .center_y()
         .child(crate::view::notice::danger(k, failed.to_owned()).grow(1.0))
-        .child(small_action(k, "screen-retry", "重试", !s.ready, retry))
+        .child(super::line_action(
+            k,
+            "screen-retry",
+            "重试",
+            !s.ready,
+            retry,
+        ))
 }
 
 fn can_input(s: &State) -> bool {
@@ -3142,7 +3148,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     let mut head = row()
         .w_full()
         .gap(8.0)
-        .items_start()
+        .center_y()
         .justify_end()
         .flex_wrap()
         .child(devices(s, k).map_or_else(

@@ -61,6 +61,23 @@ fn btn(
         .build_beside_chat(view, k)
         .key(key)
 }
+
+fn compact_btn(
+    view: &View<'_>,
+    key: impl rune::memo::IntoMemoKey,
+    label: &str,
+    disabled: bool,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Button::new(tr(label))
+        .compact()
+        .variant(ButtonVariant::Neutral)
+        .disabled(disabled)
+        .on_press(view.action(action))
+        .build_beside_chat(view, k)
+        .key(key)
+}
 fn action_result(s: &mut State, result: Result<(), String>) {
     if let Err(error) = result {
         s.mail.error = Some(error);
@@ -668,9 +685,12 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
     };
     let Some(status) = b.status.as_ref() else {
         if s.mail.error.is_some() {
-            return body.child(btn(s, "mail-refresh", "刷新", s.mail.busy, k, |s| {
-                s.mail.refresh()
-            }));
+            return body.child(
+                compact_btn(s, "mail-refresh", "刷新", s.mail.busy, k, |s| {
+                    s.mail.refresh()
+                })
+                .self_start(),
+            );
         }
         return body.child(super::loading(k).key("mail-loading"));
     };
@@ -716,7 +736,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
             .map(|e| e.text.clone())
             .filter(|id| !id.is_empty());
         let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-        body.child(row().w_full().child(btn(
+        body.child(row().w_full().child(compact_btn(
             s,
             "mail-letter-retry",
             "重试",

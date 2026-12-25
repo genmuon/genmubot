@@ -713,10 +713,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(buttons.child(button(&p, "retry", t("重试", &[]), true).on_press(start)))
         }
     };
+    let close_label = t("关闭窗口", &[]);
     let close = el()
         .key("close")
         .role("button")
-        .label(t("关闭窗口", &[]))
+        .label(close_label.clone())
+        .help(close_label)
         .focusable(true)
         .size(32.0, 32.0)
         .radius(radius::MD)

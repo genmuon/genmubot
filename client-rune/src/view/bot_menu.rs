@@ -520,7 +520,7 @@ pub fn submenu(s: &State, k: &Kit) -> Option<Menu> {
         let delete_control = if confirming_delete {
             crate::theme::Button::new(tr("删除"))
                 .variant(rune_kit::ButtonVariant::Danger)
-                .control_size(rune_kit::ControlSize::Small)
+                .compact()
                 .disabled(disabled)
                 .on_press(move |s: &mut State| {
                     s.bot_menu.confirm_delete_group = None;

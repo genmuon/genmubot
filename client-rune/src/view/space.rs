@@ -2138,6 +2138,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         if inside.is_none() && !deep {
             header = header.children(super::island_dock::heading_mark(s, k, BOOKMARK));
         }
+        let key_size = super::island_dock::key_size(s, BOOKMARK);
         // Inside a folder the title is the way back; the trash and a folder's permissions are not
         // folders, and keep the arrow.
         if inside.is_some() {
@@ -2145,12 +2146,11 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 "space-back",
                 tr("返回"),
                 &icons::ARROW_LEFT,
-                28.0,
+                key_size,
                 k,
                 back,
             ));
         }
-        let key_size = super::island_dock::key_size(s, BOOKMARK);
         header = header
             .child(if inside.is_none() && deep {
                 crumbs(s, k, name)
@@ -2921,7 +2921,7 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
                 ))
                 .child(
                     crate::theme::Button::new(tr("重试"))
-                        .control_size(rune_kit::ControlSize::Small)
+                        .compact()
                         .on_press(move |s: &mut State| {
                             s.space.remove_listing(&path);
                         })
@@ -4015,7 +4015,7 @@ fn recent(s: &State, k: &Kit) -> El {
             ))
             .child(
                 crate::theme::Button::new(tr("重试"))
-                    .control_size(rune_kit::ControlSize::Small)
+                    .compact()
                     .on_press(|s: &mut State| s.space.recent = None)
                     .build_beside_chat(s, k)
                     .key("space-recent-retry")

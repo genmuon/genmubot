@@ -366,10 +366,12 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
         s.island_dock.pending_prompt.is_some(),
     );
     let ready = available(s) && !trim_js(&input.text).is_empty() && input.preedit().is_none();
+    let send_label = tr("发送");
     let send_key = row()
         .key("island-ask-send")
         .role("button")
-        .label(tr("发送"))
+        .label(send_label.clone())
+        .help(send_label)
         .focusable(ready)
         .focus_halo(k, crate::theme::radius::XS)
         .size(28.0, 28.0)

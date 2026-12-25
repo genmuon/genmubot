@@ -1006,10 +1006,10 @@ fn can_make_main(bot: &Value) -> bool {
 fn profile_actions(k: &Kit, bot: &Value, id: &str, disabled: bool, items: &mut Vec<El>) {
     if can_make_main(bot) {
         let target = id.to_owned();
-        items.push(line("主 Bot", k).child(button(
-            k,
+        items.push(line("主 Bot", k).child(super::compact_off(
             "bot-details-main",
             tr("设为主 Bot"),
+            k,
             disabled,
             move |s| {
                 queue(
@@ -1028,10 +1028,10 @@ fn profile_actions(k: &Kit, bot: &Value, id: &str, disabled: bool, items: &mut V
 
 fn restore_hidden_row(k: &Kit, id: &str, disabled: bool) -> El {
     let target = id.to_owned();
-    line("已从侧边栏隐藏", k).child(button(
-        k,
+    line("已从侧边栏隐藏", k).child(super::compact_off(
         "bot-details-restore",
         tr("放回侧边栏"),
+        k,
         disabled,
         move |s| {
             queue(
@@ -1104,7 +1104,7 @@ fn rename_controls(
         field_state,
     )
     .key("bot-name-input");
-    let save = button(k, "bot-name-save", tr("保存"), disabled, move |s| {
+    let save = super::panels::small_primary(k, "bot-name-save", "保存", disabled, move |s| {
         submit_rename(s, &save_target)
     })
     .default_button();
@@ -1150,7 +1150,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     if s.bot_details.renaming {
         let (input, save, cancel, err) = rename_controls(s, k, &id, disabled, true);
         name_validation_error = err;
-        name = name.child(input.grow(2.0)).child(save).child(cancel);
+        name = name.child(input.grow(2.0)).child(cancel).child(save);
     } else {
         let current_name = bot["name"].as_str().unwrap_or("Bot").to_owned();
         name = name

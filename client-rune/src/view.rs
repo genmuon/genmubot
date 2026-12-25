@@ -2020,17 +2020,6 @@ fn tinted_link(
     link_capsule(k, key, label, ink, None).on_press(press)
 }
 
-/// TextLink with an icon before the words.
-fn link_button(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    glyph: &'static rune::Icon,
-    press: impl Fn(&mut State) + 'static,
-) -> El {
-    link_capsule(k, key, label, k.c.text_accent, Some(glyph)).on_press(press)
-}
-
 /// TextLink, before its action: a 24pt capsule of `ink` words over a 7% wash of it, 12% under
 /// the pointer, with the keyboard's focus ring. Every text link in the app is this one.
 fn link_capsule(

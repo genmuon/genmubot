@@ -866,8 +866,8 @@ fn handoff_button(
     s.motion.mark_mounted_anchor(key);
     Some(
         theme::Button::new(tr(label))
-            .variant(rune_kit::ButtonVariant::Submit)
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
+            .variant(rune_kit::ButtonVariant::Neutral)
             .disabled(!s.ready)
             .on_press(move |s| open_bot_menu(s, key, fix_checks))
             .build_wrapped(k)
@@ -988,8 +988,8 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
         .children((!bot_id.is_empty()).then(|| {
             row().child(
                 theme::Button::new(tr("跳到对话"))
+                    .compact()
                     .variant(rune_kit::ButtonVariant::Neutral)
-                    .control_size(rune_kit::ControlSize::Small)
                     .on_press_tx(move |s, tx| {
                         close_to_chat(s);
                         s.select_bot_and_thread(&bot_id, thread_id.as_deref());
@@ -1174,7 +1174,7 @@ fn thread_body(
         .children(status_badge)
         .children(writable_root.as_ref().map(|(tid, rid)| {
             let (tid_toggle, rid_val) = (tid.clone(), *rid);
-            small_action(
+            panels::line_action(
                 k,
                 &format!("pull-thread-reply-toggle-{rid_val}"),
                 "回复",
@@ -1293,9 +1293,15 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                 json!({}),
             );
         }),
-        small_primary(k, "pull-action-approve", "批准", blocked, move |s| {
-            send_review(s, "APPROVE", false, s1.as_deref())
-        }),
+        if can_merge && pull.confirm_merge {
+            small_action(k, "pull-action-approve", "批准", blocked, move |s| {
+                send_review(s, "APPROVE", false, s1.as_deref())
+            })
+        } else {
+            small_primary(k, "pull-action-approve", "批准", blocked, move |s| {
+                send_review(s, "APPROVE", false, s1.as_deref())
+            })
+        },
         req_changes,
     ];
     if can_merge && !pull.confirm_merge {
@@ -1357,6 +1363,13 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                 )
                 .child(
                     card::h(8.0)
+                        .child(quiet_action(
+                            k,
+                            "pull-action-merge-cancel",
+                            "取消",
+                            blocked,
+                            |s| with_pull(s, |c| c.confirm_merge = false),
+                        ))
                         .child(small_primary(
                             k,
                             "pull-action-merge-confirm",
@@ -1370,13 +1383,6 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                                     json!({"head_sha": merge_sha, "method": method}),
                                 );
                             },
-                        ))
-                        .child(quiet_action(
-                            k,
-                            "pull-action-merge-cancel",
-                            "取消",
-                            blocked,
-                            |s| with_pull(s, |c| c.confirm_merge = false),
                         )),
                 ),
         );
@@ -1777,7 +1783,7 @@ fn diff_block(
 
 fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) -> El {
     let files_err = |retry_path: String, retry_key, err: &str, val: Option<&Value>| {
-        let retry = small_action(k, retry_key, "重试", !s.ready, move |s| {
+        let retry = panels::line_action(k, retry_key, "重试", !s.ready, move |s| {
             s.panel_cache.remove(&retry_path);
             dispatch_read(s, retry_path.clone());
         });
@@ -2069,13 +2075,15 @@ fn header_preview(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> Option<
         "ready" => {
             let head_sha = data.str_nonempty("head_sha")?.to_owned();
             changes::preview_url(&data["preview"])?;
-            Some(small_primary(
-                k,
-                "pull-card-preview-open",
-                "打开预览",
-                !s.ready || pull.pending_preview_open.is_some(),
-                move |s| request_preview_open(s, head_sha.clone()),
-            ))
+            Some(
+                theme::Button::new(tr("打开预览"))
+                    .compact()
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .disabled(!s.ready || pull.pending_preview_open.is_some())
+                    .on_press(move |s| request_preview_open(s, head_sha.clone()))
+                    .build_beside_chat(s, k)
+                    .key("pull-card-preview-open"),
+            )
         }
         "pending" => {
             Some(badge(tr("预览构建中"), Tone::Warning, k).key("pull-card-preview-status"))

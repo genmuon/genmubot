@@ -215,9 +215,11 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
                     url.into(),
                 ));
             }
-            empty_actions = empty_actions.child(button_off(
+            empty_actions = empty_actions.child(super::icon_button_off(
                 "repository-refresh",
                 tr("刷新"),
+                &icons::REFRESH,
+                super::panels::KEY,
                 k,
                 busy || !s.ready,
                 |s| {
@@ -254,7 +256,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
                         "repository-refresh",
                         tr("刷新"),
                         &icons::REFRESH,
-                        28.0,
+                        super::panels::KEY,
                         k,
                         busy || !s.ready,
                         |s| {
@@ -326,17 +328,14 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
             });
         }
     } else if !busy {
-        content = content.child(button_off(
-            "repository-retry",
-            tr("重试"),
-            k,
-            !s.ready,
-            |s| {
+        content = content.child(
+            super::compact_off("repository-retry", tr("重试"), k, !s.ready, |s| {
                 if let Some(scope) = s.repositories.scope.clone() {
                     begin(s, scope);
                 }
-            },
-        ));
+            })
+            .self_start(),
+        );
     }
     let content = super::panels::dialog_sheet(
         s,

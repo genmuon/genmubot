@@ -1499,34 +1499,21 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
     } else {
         None
     };
-    let summarize = super::icon_key::keeps_typing(row(), super::quota::PHONE)
-        .key("chat-side-context-handoff")
-        .role("button")
-        .focusable(true)
+    let summarize = super::icon_key::keeps_typing(
+        crate::theme::Button::new(if summarizing {
+            tr("正在压缩…")
+        } else {
+            tr("压缩上下文")
+        })
+        .compact()
         .disabled(disabled || summarizing)
-        .min_h(24.0)
-        .px(6.0)
-        .center_y()
-        .radius(crate::theme::radius::SM)
-        .hover(crate::theme::hover_fill(k))
-        .focus_halo(k, crate::theme::radius::SM)
-        .child(
-            text(if summarizing {
-                tr("正在压缩…")
-            } else {
-                tr("压缩上下文")
-            })
-            .font(font(k, 12.0, 500.0))
-            .color(if disabled || summarizing {
-                k.c.text_muted
-            } else {
-                k.c.text_accent
-            })
-            .max_lines(1),
-        )
         .on_press(|s: &mut State| {
             s.queue_handoff_thread();
-        });
+        })
+        .build_wrapped(k)
+        .key("chat-side-context-handoff"),
+        super::quota::PHONE,
+    );
     let summarize = match disabled_hint {
         Some(hint) => summarize.help(hint),
         None => summarize,

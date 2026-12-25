@@ -660,7 +660,7 @@ pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
             card = card.child(divider(k)).child(setting_row(
                 "需要辅助功能权限",
                 crate::theme::Button::new(tr("打开系统权限"))
-                    .control_size(ControlSize::Small)
+                    .compact()
                     .on_press(|_: &mut State| crate::desktop::anywhere::ask())
                     .build(k)
                     .key("general-selection-permission"),
@@ -729,7 +729,7 @@ fn other_apps(mut card: El, s: &State, k: &Kit) -> El {
         head = setting_row(
             "不在这些应用里显示",
             crate::theme::Button::new(tr("恢复默认"))
-                .control_size(ControlSize::Small)
+                .compact()
                 .on_press(|s: &mut State| s.selection_rules.skipped = Rules::default().skipped)
                 .build(k)
                 .key("general-selection-skip-reset"),

@@ -168,13 +168,15 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
                 )
-                .child(small_composer_button(
-                    k,
-                    format!("background-stop-{}", run.task_id),
-                    tr("停止"),
-                    rune_kit::ButtonVariant::Ghost,
-                    disabled,
-                    move |s| s.dispatch(Action::Stop(task.clone())),
+                .child(super::icon_key::keeps_typing(
+                    crate::theme::Button::new(tr("停止"))
+                        .compact()
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .disabled(disabled)
+                        .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
+                        .build(k)
+                        .key(format!("background-stop-{}", run.task_id)),
+                    super::quota::PHONE,
                 )),
         );
     }
@@ -894,7 +896,8 @@ fn pill_button(k: &Kit, key: &str, label: String, size: f32, enabled: bool, chil
     row()
         .key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
+        .help(label)
         .focusable(enabled)
         .disabled(!enabled)
         .size(size, size)

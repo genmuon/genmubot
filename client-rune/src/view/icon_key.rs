@@ -59,7 +59,7 @@ pub fn icon_key(
 }
 
 /// The same header key for actions that need the originating window.
-pub(super) fn icon_key_tx(
+pub fn icon_key_tx(
     key: impl Into<String>,
     label: impl Into<String>,
     glyph: &'static Icon,
@@ -296,10 +296,13 @@ fn icon_key_in_radius<S: 'static>(
             false,
         )
     };
+    let label = label.into();
+    let help = label.clone();
     let base = row()
         .key(key)
         .role("button")
         .label(label)
+        .help(help)
         .focusable(!look.disabled)
         .disabled(look.disabled)
         .size(size, size)

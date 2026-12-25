@@ -82,10 +82,10 @@ pub(super) fn toggle(s: &State, k: &Kit, team: bool, repo: &str) -> El {
     let open = is_open(s, team, repo);
     let label = genmubot_client_core::i18n::t("配置 {0} 的预览", &[repo]);
     let repo = repo.to_owned();
-    button(
-        k,
+    super::super::compact_off(
         format!("preview-config-{repo}"),
         tr("预览"),
+        k,
         operations_locked(s),
         move |s| {
             let route = path(team, &repo);
@@ -118,10 +118,10 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
     let Some(provider) = data.get("provider") else {
         return Some(
             body.child(
-                button(
-                    k,
+                super::super::compact_off(
                     format!("{path}-retry"),
                     tr("重试"),
+                    k,
                     !s.ready,
                     move |s| read(s, &path),
                 )
@@ -312,6 +312,7 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
                 .key(format!("{path}-remove")),
         ]
     };
+    let hide_save = provider.is_object() && confirming_remove;
     Some(
         body.child(crate::theme::hairline(k)).child(
             row()
@@ -320,7 +321,7 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
                 .flex_wrap()
                 .justify_end()
                 .children(remove_controls)
-                .child(save),
+                .children((!hide_save).then_some(save)),
         ),
     )
 }

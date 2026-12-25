@@ -382,11 +382,14 @@ fn memory_history_drawer(
             )
             .child(el().grow(1.0))
             .children(writable.then(|| {
-                crate::theme::Button::new(tr("恢复此版本"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .disabled(disabled)
-                    .on_press(move |s: &mut State| {
+                crate::view::icon_button_off(
+                    format!("memory-restore-{id}"),
+                    tr("恢复此版本"),
+                    &crate::view::icons::UNDO,
+                    24.0,
+                    k,
+                    disabled,
+                    move |s: &mut State| {
                         s.error = None;
                         s.space.error = None;
                         if s.fixture {
@@ -404,9 +407,8 @@ fn memory_history_drawer(
                                 &restore_scope,
                             )),
                         });
-                    })
-                    .build_beside_chat(s, k)
-                    .key(format!("memory-restore-{id}"))
+                    },
+                )
             }));
         let mut item = col()
             .key(format!("memory-snapshot-{id}"))
@@ -1487,14 +1489,27 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
                     .child(drop),
             )
         }
-        None => card.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(muted(tr("正在改…")).grow(1.0).role("status"))
-                .child(drop),
-        ),
+        None => {
+            let cancel_path = path.to_owned();
+            let compact_drop = crate::theme::Button::new(tr("取消"))
+                .compact()
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| {
+                    if let Some(ed) = s.pages.get_mut(&cancel_path) {
+                        ed.ask = None;
+                    }
+                })
+                .build_beside_chat(s, k)
+                .key("page-ask-drop");
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(muted(tr("正在改…")).grow(1.0).role("status"))
+                    .child(compact_drop),
+            )
+        }
         Some(Err(error)) => card
             .child(crate::view::notice::danger(
                 k,
@@ -1634,7 +1649,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
         let look_path = path.to_owned();
         line = line.child(
             crate::theme::Button::new(tr("看改了什么"))
-                .control_size(rune_kit::ControlSize::Small)
+                .compact()
                 .variant(rune_kit::ButtonVariant::Ghost)
                 .disabled(!s.ready)
                 .on_press(move |s: &mut State| {
@@ -2352,10 +2367,13 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .child(render_block(h_idx, h_span).grow(1.0).min_w(0.0));
                 if writable && !header_editing {
                     head_row = head_row.child(
-                        crate::theme::Button::new(tr("编辑"))
-                            .control_size(rune_kit::ControlSize::Mini)
-                            .variant(rune_kit::ButtonVariant::Ghost)
-                            .on_press(move |s: &mut State| {
+                        crate::view::icon_button(
+                            format!("memory-section-edit-{sec_idx}"),
+                            tr("编辑"),
+                            &crate::view::panels::icons::PENCIL,
+                            24.0,
+                            k,
+                            move |s: &mut State| {
                                 if s.pages
                                     .get(&edit_path)
                                     .is_some_and(|ed| ed.block.preedit().is_some())
@@ -2372,10 +2390,9 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                                         .unwrap_or(edit_target.1);
                                     enter(ed, target);
                                 }
-                            })
-                            .build(k)
-                            .key(format!("memory-section-edit-{sec_idx}"))
-                            .group_opacity(0.0, 1.0),
+                            },
+                        )
+                        .group_opacity(0.0, 1.0),
                     );
                 }
                 card = card.child(head_row);

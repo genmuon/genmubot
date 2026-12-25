@@ -610,12 +610,11 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                     .wrap_anywhere(),
             );
         if !s.attachments_ready() {
-            banner = banner.child(button_off(
-                "attachment-reload",
-                tr("重试"),
-                k,
-                !s.ready,
-                |s| s.queue_reload_attachments(),
+            banner = banner.child(super::conversation::goes_on_typing(
+                s,
+                compact_off("attachment-reload", tr("重试"), k, !s.ready, |s| {
+                    s.queue_reload_attachments()
+                }),
             ));
         } else {
             let dismiss_key = key.clone();
