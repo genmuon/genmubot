@@ -6409,7 +6409,8 @@ mod etag_tests {
         });
 
         let before = Instant::now();
-        worker.handle_action(1, Action::SetLanguage("en".into()));
+        // The language the other tests read: it is the whole process's, and they run beside this.
+        worker.handle_action(1, Action::SetLanguage("zh".into()));
 
         let cached = worker.cached_lists.as_ref().unwrap();
         assert_eq!(cached.bots_etag, None);
@@ -6437,9 +6438,6 @@ mod etag_tests {
             worker.cache.parked_for("beta", None).unwrap().live_etag,
             None
         );
-
-        // Restore default language so parallel/subsequent tests aren't affected.
-        genmubot_client_core::i18n::set_language("zh-CN");
     }
 
     #[test]
