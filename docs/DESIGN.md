@@ -185,6 +185,9 @@ that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15,
 key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a named constant
 with the reason beside it (an emoji's glyph, the composer's 34pt keys). The first-run pages set
 their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32.
+Running text sets itself (`app_spec::workbench`, `view/markdown.rs`): a sixth of an em stands
+between Chinese or Japanese and Latin letters or digits, a number stays on one line with its unit,
+and a finished paragraph doesn't end on a lone word. Never type a space to get the first.
 Edges line up. Replies, the owner's messages, the date and the composer share one column
 (`conversation::chat_column`); a scrolling list keeps the same inset on both sides, with the
 scrollbar running inside it.

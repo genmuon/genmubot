@@ -147,10 +147,18 @@ fn poll_workbench(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
     crate::view::markdown::poll_formulas() || changed
 }
 
+/// How running text sets itself (docs/DESIGN.md), for the whole process: call it before any text is
+/// laid out.
+pub(crate) fn set_text_rules() {
+    rune::text::set_cjk_latin_gap(true);
+    rune::text::set_pretty_wrap(true);
+}
+
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     if let Ok(mut slot) = WORKBENCH_POLL.lock() {
         *slot = Some(poll);
     }
+    set_text_rules();
     AppSpec {
         setup: Some(|state, wake| {
             register_title_font(&state.language);
