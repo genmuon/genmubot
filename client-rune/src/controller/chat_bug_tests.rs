@@ -1,8 +1,7 @@
 use super::*;
-use crate::composition::{Conversation, References, Scope, SendSnapshot, ShowAnswer};
+use crate::composition::{Conversation, References, Scope, SendSnapshot};
 use crate::model::{
     Action, AttachmentScope, FindHit, PendingUpload, SearchLocation, SendOrigin, State,
-    bookmarks_path, recent_cards_path,
 };
 use rune::{TextEdit, Tx};
 use serde_json::json;
@@ -452,6 +451,8 @@ fn c8_find_read_serial_and_stale_search_page_failure_do_not_abort_new_match() {
 #[cfg(unix)]
 #[test]
 fn c9_show_answer_invalidates_bookmarks_recent_cards_and_dev_context() {
+    use crate::composition::ShowAnswer;
+    use crate::model::{bookmarks_path, recent_cards_path};
     let mut state = ready_state();
     state.developer = true;
     let bookmarks = bookmarks_path("alpha");
