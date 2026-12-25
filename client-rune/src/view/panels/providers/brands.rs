@@ -112,12 +112,12 @@ pub fn mark_at(id: &str, k: &Kit, size: f32) -> El {
         "gemini" | "google" | "vertex" => {
             icon(&GEMINI, size).color(crate::theme::parse("#4285F4").unwrap())
         }
-        "opencode" => icon(&OPENCODE, size).color(k.c.text_base),
+        "opencode" | "opencode-console" => icon(&OPENCODE, size).color(k.c.text_base),
         "anthropic" => icon(&V_ANTHROPIC, size).color(k.c.text_base),
         "xai" => icon(&V_XAI, size).color(k.c.text_base),
         "zhipu" => icon(&V_ZAI, size).color(k.c.text_base),
         "ollama" => icon(&V_OLLAMA, size).color(k.c.text_base),
         "lmstudio" => icon(&V_LMSTUDIO, size).color(k.c.text_base),
-        _ => icon(&crate::view::icons::PLUS, size).color(k.c.icon_base),
+        _ => icon(&crate::view::panels::icons::SERVER, size).color(k.c.icon_base),
     }
 }

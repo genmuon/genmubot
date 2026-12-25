@@ -782,7 +782,7 @@ pub(super) fn offline_trouble(s: &State) -> Option<String> {
     match &s.chat_read_error {
         Some(error) => Some(genmubot_client_core::i18n::t(
             "对话暂时断线，正在重连。{0}",
-            &[error],
+            &[&genmubot_client_core::i18n::t_server(error)],
         )),
         None if !s.ready && s.status.is_empty() => Some(tr("服务未连接")),
         None if !s.ready => Some(format!(

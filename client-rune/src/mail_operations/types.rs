@@ -217,6 +217,9 @@ impl MailState {
         true
     }
     pub fn activate(&mut self, id: Option<String>) {
+        if self.current != id && self.login.failed {
+            self.login.clear_secret();
+        }
         if let Some(ref id) = id {
             self.uis.entry(id.clone()).or_default();
         }

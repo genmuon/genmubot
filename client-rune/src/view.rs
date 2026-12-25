@@ -89,6 +89,9 @@ use conversation::chat;
 pub(crate) use conversation::{
     CLOSE_THREAD_PANEL, dev_context_path, sync_dev_context, sync_side_reads,
 };
+pub(crate) fn sync_composer_mentions(s: &mut State) {
+    conversation::mentions::sync(s);
+}
 use sidebar::{owner_bar, sidebar, tab_bar};
 pub(crate) use timeline::message_search_target;
 
@@ -393,6 +396,7 @@ fn has_active_preedit(s: &State) -> bool {
         })
         || s.bot_details.name.preedit().is_some()
         || s.bot_details.avatar.preedit().is_some()
+        || s.bot_details.avatar_look.has_active_preedit()
         || s.bot_menu.group_name.preedit().is_some()
         || s.local_chats.has_active_preedit()
         || s.repositories.has_active_preedit()
@@ -464,6 +468,16 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if !s.startup_update && s.fatal.is_none() && !s.onboarding.active() && !s.snapshot_preview {
         let command_char = primary_command_char(event);
         match command_char {
+            Some(',') => {
+                if s.panel.as_deref().is_some_and(panels::is_settings_page) {
+                    panels::close(s);
+                    return true;
+                }
+                if s.panel.is_none() && !has_modal_overlay(s) {
+                    open_panel(s, "settings", Some("/settings"));
+                    return true;
+                }
+            }
             Some('k') => {
                 if s.panel.as_deref() == Some("search") {
                     panels::close(s);
@@ -535,6 +549,13 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return true;
     }
     if update::close_news(s) {
+        return true;
+    }
+    if s.usage.budget_editing {
+        if !s.usage.budget_busy {
+            s.usage.budget_editing = false;
+            s.usage.budget_error = None;
+        }
         return true;
     }
     if s.panel.is_none()
@@ -3026,6 +3047,21 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
+    if panels::is_settings_page(panel) {
+        panels::open(s, panel, path);
+        if panel == "settings" {
+            s.edits.remove("settings-mobile-reading");
+            s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "mobile-settings"));
+        }
+        if panel == "providers" && s.panel.as_deref() == Some("providers") && s.moves_bots() {
+            // Opened on the primary's CLIs, with a tab for each of the owner's other computers.
+            panels::providers::clear_node_edits(s);
+            s.providers_computer = None;
+            s.providers_computers_checked = Some(std::time::Instant::now());
+            s.dispatch(Action::ReadPanel("/computers".into()));
+        }
+        return;
+    }
     bot_intro::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
@@ -3039,17 +3075,6 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
         }
     });
     popout::show(s, panel);
-    if panel == "settings" {
-        s.edits.remove("settings-mobile-reading");
-        s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "mobile-settings"));
-    }
-    if panel == "providers" && s.moves_bots() {
-        // Opened on the primary's CLIs, with a tab for each of the owner's other computers.
-        panels::providers::clear_node_edits(s);
-        s.providers_computer = None;
-        s.providers_computers_checked = Some(std::time::Instant::now());
-        s.dispatch(Action::ReadPanel("/computers".into()));
-    }
     if let Some(path) = path {
         s.dispatch(Action::ReadPanel(path.to_owned()));
     }

@@ -2249,6 +2249,12 @@ struct TurnCheckpoints {
     private_before: Option<checkpoints::Snapshot>,
 }
 
+/// Whether the engine may change files this turn. `compact_writes`: `runner::compact_can_write`.
+fn may_change_files(access: runner::Access, turn: &ClaimedTurn, compact_writes: bool) -> bool {
+    runner::effective_access(access, turn.plan_mode) != runner::Access::ReadOnly
+        && (!turn.compact_mode || compact_writes)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(unix), allow(unused_variables))]
 async fn start_turn_checkpoints(
@@ -2259,12 +2265,11 @@ async fn start_turn_checkpoints(
     meta: &WorkerTaskMeta,
     prepared: &ClaimedTurn,
     launch_access: runner::Access,
+    compact_writes: bool,
     team_workspace: bool,
     sandbox: Option<&str>,
 ) -> TurnCheckpoints {
-    if runner::effective_access(launch_access, prepared.plan_mode) == runner::Access::ReadOnly
-        || prepared.compact_mode
-    {
+    if !may_change_files(launch_access, prepared, compact_writes) {
         return TurnCheckpoints::default();
     }
     // A team member's editable files belong to this private conversation,
@@ -2272,7 +2277,7 @@ async fn start_turn_checkpoints(
     #[cfg(unix)]
     let private_work = (team_workspace
         && sandbox.is_some()
-        && prepared.access != runner::Access::ReadOnly
+        && (prepared.access != runner::Access::ReadOnly || compact_writes)
         && !meta.background)
         .then(|| {
             let db = a.read_db();
@@ -3012,6 +3017,7 @@ async fn execute_prepared_turn(
         meta,
         &prepared,
         launch.access,
+        runner::compact_can_write(&launch, &prepared.backup),
         team_workspace,
         sandbox,
     )
@@ -3507,6 +3513,11 @@ mod tests {
             (runner::Access::Full, false, true),
         ] {
             let claimed = make_claimed(launch_access, plan_mode, compact_mode);
+            // Only a compaction its CLI cannot keep to reading is scanned like a turn that writes.
+            assert_eq!(
+                may_change_files(launch_access, &claimed, true),
+                compact_mode
+            );
             let cp = start_turn_checkpoints(
                 &a,
                 "t-skip",
@@ -3515,6 +3526,7 @@ mod tests {
                 &meta,
                 &claimed,
                 launch_access,
+                false,
                 false,
                 None,
             )

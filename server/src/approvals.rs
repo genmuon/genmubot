@@ -1387,15 +1387,31 @@ pub fn bump_created(a: &crate::App, bot: &str, room: Option<&str>, thread: &str)
 }
 // Walk up from actual cards, not down from every past turn of a busy bot.
 // UNION keeps each card unique even when several ancestors share a bot or a room.
-pub(crate) const PENDING_OWNERS: &str = "WITH RECURSIVE ancestors(action_id, task_id) AS (
-    SELECT id, task_id FROM connector_actions WHERE status='pending'
+pub(crate) fn pending_owners() -> String {
+    format!(
+        "WITH RECURSIVE ancestors(action_id, task_id) AS (
+    SELECT id, task_id FROM connector_actions a
+    WHERE a.status='pending' AND NOT {}
     UNION
     SELECT a.action_id, d.parent_task FROM ancestors a JOIN delegations d ON d.task_id=a.task_id
 ), owners(action_id, bot_id) AS (
     SELECT a.action_id, t.bot_id FROM ancestors a JOIN tasks t ON t.id=a.task_id
     UNION
     SELECT a.action_id, r.room_id FROM ancestors a JOIN room_runs r ON r.task_id=a.task_id
-)";
+)",
+        left_with_turn("a")
+    )
+}
+/// Whether the card left the chat with its turn. The turn sent again after a failure is told to
+/// use the first one's card for the same action (`decisions::record`), so only questions leave
+/// with a retried turn.
+fn left_with_turn(card: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM forgotten_turns f LEFT JOIN bot_messages r ON r.task_id=f.task_id
+         WHERE f.task_id={card}.task_id
+           AND ({card}.connector='{QUESTION}' OR json_extract(r.payload,'$.retried') IS NULL))"
+    )
+}
 
 /// The cards of one tab of the bot's chat, chosen before the limit so another tab's can't crowd them out:
 /// everything still waiting, plus recent outcomes so a card keeps its final state.
@@ -1416,13 +1432,15 @@ pub fn in_thread(
          WHERE ((bot_id=?1 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=connector_actions.task_id AND t.bot_id=?1))
                 OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
+           AND NOT {}
            AND NOT EXISTS(
                SELECT 1 FROM events e INDEXED BY events_task_cursor WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=connector_actions.id
            )
          ORDER BY status='pending' DESC,created_at DESC,task_id,status,rowid LIMIT 50",
-        crate::bot_workbench::shown_sql("connector_actions.task_id")
+        crate::bot_workbench::shown_sql("connector_actions.task_id"),
+        left_with_turn("connector_actions")
     ))?;
     let mut rows = q
         .query_map(params![bot, thread], |r| row(a, r))?
@@ -1434,14 +1452,16 @@ pub fn in_thread(
 }
 pub fn pending_count(c: &Connection, bot: &str) -> rusqlite::Result<i64> {
     c.prepare_cached(&format!(
-        "{PENDING_OWNERS} SELECT count(*) FROM owners WHERE bot_id=?1"
+        "{} SELECT count(*) FROM owners WHERE bot_id=?1",
+        pending_owners()
     ))?
     .query_row([bot], |r| r.get(0))
 }
 
 pub fn pending_counts(c: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
     let mut stmt = c.prepare_cached(&format!(
-        "{PENDING_OWNERS} SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id"
+        "{} SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id",
+        pending_owners()
     ))?;
     let mut counts = HashMap::new();
     let mut rows = stmt.query([])?;
@@ -1479,15 +1499,17 @@ pub(crate) fn team_pending_for(
         admin: false,
         head: true,
     };
-    let mut query = c.prepare_cached(
+    let mut query = c.prepare_cached(&format!(
         "SELECT a.bot_id, a.connector, coalesce(json_extract(a.request,'$.path'),''),
                 json_type(a.request,'$.body.production') IS 'true', m.author, coalesce(x.thread_id,'')
          FROM connector_actions a
          LEFT JOIN bot_messages m ON m.task_id=a.task_id
          LEFT JOIN thread_tasks x ON x.task_id=a.task_id
          WHERE a.status='pending' AND a.expires_at>?2
+           AND NOT {}
            AND a.bot_id IN (SELECT key FROM json_each(?1))",
-    )?;
+        left_with_turn("a")
+    ))?;
     let mut rows = query.query(params![
         serde_json::to_string(&mains).unwrap(),
         crate::time_util::now()
@@ -1560,8 +1582,10 @@ fn waiting_cards(a: &crate::App, c: &Connection, questions: bool) -> rusqlite::R
     let mut q = c.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM connector_actions
          WHERE status='pending' AND (connector=?1)=?2 AND expires_at>?3
+           AND NOT {}
            AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
-         ORDER BY created_at,id LIMIT ?4"
+         ORDER BY created_at,id LIMIT ?4",
+        left_with_turn("connector_actions")
     ))?;
     // The shared entry filters by reader after this query.
     let limit = if a.hooks.policy().shared(a) { -1 } else { 20 };
@@ -1613,6 +1637,30 @@ pub fn cancel_task(c: &Connection, task: &str) -> rusqlite::Result<()> {
         cancel_action(c, task, &id)?;
     }
     Ok(())
+}
+
+/// Cancels what still waits on `tasks`, the turns leaving the chat; without `questions` those stay,
+/// for a turn that can come back. Returns whether anything did.
+pub(crate) fn cancel_leaving(
+    c: &Connection,
+    tasks: &[String],
+    questions: bool,
+) -> rusqlite::Result<bool> {
+    let waiting = c
+        .prepare_cached(
+            "SELECT id,task_id FROM connector_actions
+             WHERE task_id IN (SELECT value FROM json_each(?1)) AND status='pending'
+               AND (?2 OR connector<>?3)",
+        )?
+        .query_map(
+            params![json!(tasks).to_string(), questions, QUESTION],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, task) in &waiting {
+        cancel_action(c, task, id)?;
+    }
+    Ok(!waiting.is_empty())
 }
 
 pub(super) fn cancel_action_settling(
@@ -1850,14 +1898,26 @@ fn open_questions(
     let exact_task = replacing.is_some_and(|task| fleet::delegated(c, task));
     let mut q = c.prepare(&format!(
         "SELECT id,task_id FROM connector_actions a
-         WHERE bot_id=?1 AND connector=?2 AND status='pending' AND {}=?3
+         WHERE bot_id=?1 AND connector=?2 AND status='pending'
+           AND (?4 IS NOT NULL OR a.expires_at>?6)
+           AND NOT {}
+           AND {}=?3
            AND ((?5 AND a.task_id=?4) OR (NOT ?5
                 AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=a.task_id AND d.from_bot IS NOT NULL)))",
+        left_with_turn("a"),
         crate::bot_workbench::thread_sql("a.task_id"),
     ))?;
-    let rows = q.query_map(params![bot, QUESTION, thread, replacing, exact_task], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+    let rows = q.query_map(
+        params![
+            bot,
+            QUESTION,
+            thread,
+            replacing,
+            exact_task,
+            crate::time_util::now()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     rows.collect()
 }
 fn close_question(c: &Connection, id: &str, task: &str, status: &str) -> rusqlite::Result<()> {
@@ -2019,5 +2079,7 @@ pub struct Answer {
     #[serde(default)]
     skip: bool,
 }
+#[cfg(test)]
+mod chat_bug_tests;
 #[cfg(test)]
 mod tests;

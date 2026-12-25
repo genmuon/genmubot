@@ -181,6 +181,12 @@ pub(crate) enum Quick {
     Memory,
 }
 
+/// Nobody sends these and nobody watches them, so unlike a compaction the owner asks for they
+/// never run on a CLI's own read-only flags alone. Only Codex has a wall there.
+fn walled_on_windows(provider: &str) -> bool {
+    provider == "codex"
+}
+
 /// One small question outside the conversation, with no session, connectors or vault keys.
 pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Result<String, String> {
     let isolated = kind == Quick::Rewrite;
@@ -213,9 +219,12 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         if isolated && provider != "claude" {
             return Err("请使用自己的 Claude Code Bot 改写".into());
         }
-        // Like context compaction, Windows checks the Bot's actual grant before
-        // compact_mode reduces the effective permission to read-only.
+        // Windows checks the Bot's actual grant before compact_mode reduces the effective
+        // permission to read-only.
         let access = if compact && cfg!(windows) {
+            if !walled_on_windows(&provider) {
+                return Err(runner::UNAVAILABLE.into());
+            }
             bot_config::run_settings(&c, bot).map_err(fail)?.0
         } else {
             Access::ReadOnly
@@ -403,6 +412,14 @@ pub fn note(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unattended_quick_runs_on_windows_need_a_wall() {
+        for provider in ["claude", "opencode", "gemini", "cursor", "antigravity"] {
+            assert!(!walled_on_windows(provider), "{provider}");
+        }
+        assert!(walled_on_windows("codex"));
+    }
 
     #[test]
     fn a_turn_reads_and_consumes_only_its_own_reaction_hints() {
