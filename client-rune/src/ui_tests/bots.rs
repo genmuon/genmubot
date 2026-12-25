@@ -3329,3 +3329,64 @@ fn overview_stays_once_its_own_key_is_pressed() {
         assert_eq!(rt.has("chat-side-context"), !asked);
     }
 }
+
+/// A select's own words and chevron are the same elements open and shut. Were they renumbered by
+/// a layer that comes with the open state, they would fade out beside their new selves.
+#[test]
+fn opening_a_select_leaves_its_words_where_they_are() {
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    let mut rt = runtime(s, (1180.0, 900.0));
+    settle_rt(&mut rt);
+    for key in [
+        "new-bot-template-trigger",
+        "new-bot-group-trigger",
+        "new-bot-approval-select-trigger",
+    ] {
+        let inside = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.path.contains(key) && (e.text.is_some() || e.exiting))
+                .map(|e| (e.path, e.rect, e.exiting))
+                .collect::<Vec<_>>()
+        };
+        let shut = inside(&rt);
+        assert!(!shut.is_empty(), "{key}");
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+            assert_eq!(inside(&rt), shut, "{key}");
+        }
+        assert!(crate::view::select_open(
+            &rt.state,
+            key.trim_end_matches("-trigger")
+        ));
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+    }
+}
+
+/// What a reply remembered and what it changed share one line under it.
+#[test]
+fn a_reply_s_memory_and_changes_stand_on_one_line() {
+    let mut s = state();
+    s.developer = true;
+    s.messages = vec![
+        json!({"id": 1, "entry": 1, "role": "user", "text": "Fix file", "task_id": "t-both"}),
+        json!({"id": 2, "entry": 2, "role": "assistant", "text": "Done.", "task_id": "t-both",
+            "memory_receipt": {"memory_updated": true}}),
+        json!({
+            "id": 3, "role": "changes", "task_id": "t-both",
+            "files": [{"path": "a.rs", "added": 16, "removed": 0, "diff": "+b\n"}]
+        }),
+    ];
+    let rt = runtime(s, (1280.0, 860.0));
+    let (memory, changes) = (
+        rect(&rt, "receipt-memory-2"),
+        rect(&rt, "bubble-changes-t-both-open"),
+    );
+    assert_eq!(memory[1], changes[1], "{memory:?} {changes:?}");
+    assert!((changes[0] - (memory[0] + memory[2]) - 6.0).abs() < 0.5);
+}

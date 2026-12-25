@@ -1507,20 +1507,27 @@ pub(super) fn message_row_indexed(
     let ends_newest = latest.filter(|task| idx.last_shown(s, task) == Some(i));
     let mut answers = ends_newest.and_then(|task| answer_keys(s, task, k));
     let keyed = prose && (!on_the_way || ends_newest.is_some());
-    if role == "assistant"
-        && m["notice"] != true
-        && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
-    {
-        content = content.child(pills);
-    }
+    let receipts = (role == "assistant" && m["notice"] != true)
+        .then(|| memory_receipt_pills(m, i, speaker.or(bot), k))
+        .flatten();
     let changes_strip = idx
         .changes_for_row(s, i, m)
         .and_then(|row| super::changes::bubble_strip(s, row, k));
     if promoted_process && role == "assistant" && changes_strip.is_none() {
         content = content.children(finished_work_note(m, k));
     }
-    if let Some(strip) = changes_strip {
-        content = content.child(strip);
+    // What the turn left behind stands on one line, and wraps only where it runs out of room.
+    if receipts.is_some() || changes_strip.is_some() {
+        content = content.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gaps(6.0, 6.0)
+                .center_y()
+                .flex_wrap()
+                .children(receipts)
+                .children(changes_strip),
+        );
     }
     let mut bubble = col().min_w(0.0).shrink().gap(4.0);
     // Keep room attribution outside the content. A single Bot is identified by the chat header.
@@ -2028,6 +2035,8 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
     Some(
         row()
             .key(format!("memory-receipt-{msg_id}"))
+            // Shares its line with the turn's changes, and still wraps inside the bubble.
+            .max_w_full()
             .min_w(0.0)
             .gap(6.0)
             .flex_wrap()

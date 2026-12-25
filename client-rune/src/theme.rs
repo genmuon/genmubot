@@ -597,10 +597,21 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
             .key("ring-reach")
             .a11y_hidden(),
     );
+    let danger = danger(k);
+    let (ring, halo) = if state.invalid {
+        (danger, danger.alpha(0.12))
+    } else {
+        let ring = accent_line(k, k.c.bg_accent);
+        (ring, ring.alpha(0.14))
+    };
+    // Always there, clear until the field has focus. A layer that came and went with focus would
+    // renumber what a caller adds after it, and those would be drawn afresh beside their old selves.
+    let lit = state.focused && !state.disabled;
+    let field =
+        field.child(halo_layer(8.0).outline(3.5, 1.5, if lit { halo } else { Color::TRANSPARENT }));
     if state.disabled {
         return field.fill(well_fill(k));
     }
-    let danger = danger(k);
     let field = if state.invalid {
         // A well is translucent. Mix the error tint over the opaque sheet
         // so that premultiplied channels do not turn a light field charcoal.
@@ -611,16 +622,8 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
         field.fill(well_fill(k))
     }
     .box_shadow(well_shade(k));
-    let (ring, halo) = if state.invalid {
-        (danger, danger.alpha(0.12))
-    } else {
-        let ring = accent_line(k, k.c.bg_accent);
-        (ring, ring.alpha(0.14))
-    };
     if state.focused {
-        field
-            .outline(1.5, 0.0, ring)
-            .child(halo_layer(8.0).outline(3.5, 1.5, halo))
+        field.outline(1.5, 0.0, ring)
     } else if state.invalid {
         field
             .outline(1.0, 0.0, danger.alpha(0.5))
@@ -728,6 +731,11 @@ const MARK_TILE_BEND: f32 = 0.327;
 /// rim. The rim is sunk into the page and catches light along its lower lip; the face rises out of
 /// it, lit from above.
 pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
+    mark_tile_lit(k, size, mark, false)
+}
+
+/// [`mark_tile`], its face in the theme's colour when `lit`: a chosen answer's number.
+pub fn mark_tile_lit(k: &Kit, size: f32, mark: El, lit: bool) -> El {
     let ink = cast(k);
     let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
         y,
@@ -737,7 +745,11 @@ pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
         inset,
         ..Default::default()
     };
-    let face = face_fill(k).alpha(1.0);
+    let face = if lit {
+        k.c.bg_accent
+    } else {
+        face_fill(k).alpha(1.0)
+    };
     let (seat, faces, lip, cast, light) = if k.dark {
         (
             Color::BLACK.alpha(0.30),
@@ -761,7 +773,14 @@ pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
     } else {
         (
             ink.alpha(0.055),
-            [Color::WHITE, mix_srgb(face, ink, 0.07)],
+            [
+                if lit {
+                    mix_srgb(face, Color::WHITE, 0.14)
+                } else {
+                    Color::WHITE
+                },
+                mix_srgb(face, ink, 0.07),
+            ],
             [
                 sh(0.75, 1.5, 0.0, ink.alpha(0.14), true),
                 sh(0.75, 0.0, 0.0, Color::WHITE.alpha(0.90), false),
