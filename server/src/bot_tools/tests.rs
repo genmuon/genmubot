@@ -931,6 +931,45 @@ async fn a_team_bot_is_not_told_of_an_added_service_it_was_not_given() {
     }
 }
 
+/// A server the owner added can carry a built-in service's name; the one that works is meant.
+#[tokio::test]
+async fn a_name_two_services_share_means_the_connected_one() {
+    let (mut a, _) = fixture(Access::Full, None);
+    let store = credentials::Store::memory();
+    store
+        .update("custom-0123456789ab", |entry| {
+            entry.fields.insert("name".into(), "Notion".into());
+            entry
+                .fields
+                .insert("url".into(), "https://example.invalid/mcp".into());
+            entry.fields.insert("access_token".into(), "fixture".into());
+            entry.verified_at = Some("2026-12-25T00:00:00Z".into());
+        })
+        .unwrap();
+    a.connectors = Arc::new(connectors::Hub::new(store));
+    let list = || {
+        let tools = executor(
+            a.clone(),
+            "b".into(),
+            "t".into(),
+            Access::Full,
+            None,
+            true,
+            None,
+        );
+        tools("connector_list".into(), json!({"connector":"Notion"}))
+    };
+    let named = list().await.unwrap();
+    assert_eq!(named["connectors"][0]["id"], "custom-0123456789ab");
+    // With neither signed in it is the built-in one.
+    a.connectors
+        .store
+        .update("custom-0123456789ab", |entry| entry.verified_at = None)
+        .unwrap();
+    let missing = list().await.unwrap_err();
+    assert!(missing.contains("填 notion"), "{missing}");
+}
+
 fn connect_notion(a: &App) {
     let store = &a.connectors.store;
     store

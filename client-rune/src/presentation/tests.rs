@@ -878,6 +878,52 @@ fn pre_question_report_and_card_stay_visible_when_connector_action_races_ahead_o
 }
 
 #[test]
+fn what_a_bot_says_after_a_refused_question_stays_visible() {
+    let claude = |id: i64| {
+        event(
+            id,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": format!("ask-{id}"), "name": "mcp__genmubot__ask_user", "input": {}}
+            ]}}),
+        )
+    };
+    let codex = |id: i64| {
+        event(
+            id,
+            "t",
+            "output",
+            json!({"type": "item.completed", "item": {"type": "mcp_tool_call", "tool": "ask_user", "failed": true}}),
+        )
+    };
+    let asks: [&dyn Fn(i64) -> Value; 2] = [&claude, &codex];
+    for ask in asks {
+        let mut entries = vec![
+            assistant(1, "t", "Hello, I sort your mail."),
+            ask(2),
+            assistant(3, "t", "Open Mailbox and sign in first."),
+        ];
+        let shown = |entries: &[Value]| serde_json::to_string(&dialogue(entries)).unwrap();
+        assert!(shown(&entries).contains("Open Mailbox and sign in first."));
+        // It asks again, and this time the question is there: only what follows it goes.
+        entries.extend([
+            ask(4),
+            event(
+                5,
+                "t",
+                "connector_action",
+                json!({"action_id": "q", "connector": "question"}),
+            ),
+            assistant(6, "t", "I sent the question."),
+        ]);
+        let all = shown(&entries);
+        assert!(all.contains("Open Mailbox and sign in first."), "{all}");
+        assert!(!all.contains("I sent the question."), "{all}");
+    }
+}
+
+#[test]
 fn terminal_handoff_question_preserves_command_and_cwd() {
     let action = json!({
         "id": "a-term",

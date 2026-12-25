@@ -313,6 +313,8 @@ struct Retell {
     messages: usize,
     last: String,
     asked_user: bool,
+    /// Antigravity's `ask_user` step, and `asked_user` before it: a refused one asked nothing.
+    asking: Option<(u64, bool)>,
     error: Option<String>,
     stopped: bool,
     ended: bool,
@@ -515,6 +517,7 @@ impl Retell {
                     self.tools.push(index);
                     out = self.close();
                     if Self::is_ask_user_tool(&step["tool_name"], &info["parameters"]) {
+                        self.asking = Some((index, self.asked_user));
                         self.asked_user = true;
                     }
                     let tool_event = step["tool_name"]
@@ -536,6 +539,9 @@ impl Retell {
                         out.push(Self::tool_result(&id, &info["output"], false))
                     }
                     Some("ERROR") if self.tools_done.insert(index) => {
+                        if let Some((_, before)) = self.asking.filter(|(step, _)| *step == index) {
+                            self.asked_user = before;
+                        }
                         out.push(Self::tool_result(&id, &info["error"]["message"], true))
                     }
                     _ => {}
@@ -590,7 +596,7 @@ impl Retell {
                 let state = &part["state"];
                 let failed = state["status"] == "error";
                 let call = part.get("callID").unwrap_or(&part["id"]);
-                if Self::is_ask_user_tool(&part["tool"], &state["input"]) {
+                if !failed && Self::is_ask_user_tool(&part["tool"], &state["input"]) {
                     self.asked_user = true;
                 }
                 out.push(Self::tool(call, &part["tool"], &state["input"]));

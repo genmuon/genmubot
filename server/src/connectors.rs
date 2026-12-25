@@ -660,11 +660,13 @@ impl Hub {
     }
     /// The service a Bot means by an ID or a name, as (ID, name); or those with a similar name,
     /// for it to choose from, since a guess would ask the owner to sign in to the wrong one.
-    /// Only those `known` to the asker are named.
+    /// Only those `known` to the asker are named. Of several with that very name, one that is
+    /// `ready` comes first: a server the owner added and signed in to can be called "GitHub" too.
     pub fn find(
         &self,
         said: &str,
         known: impl Fn(&str) -> bool,
+        ready: impl Fn(&str) -> bool,
     ) -> Result<(&'static str, &'static str), Vec<String>> {
         let plain = |words: &str| -> String {
             let letters = words.chars().filter(|c| c.is_alphanumeric());
@@ -673,6 +675,7 @@ impl Hub {
         };
         let said = plain(said);
         let mut near = Vec::new();
+        let mut exact = None;
         let mail = (crate::mail::CONNECTOR, "邮箱");
         for (id, name) in self.all().into_iter().map(|c| (c.id, c.name)).chain([mail]) {
             let names = [plain(id), plain(name)];
@@ -680,7 +683,11 @@ impl Hub {
                 continue;
             }
             if names.contains(&said) {
-                return Ok((id, name));
+                if ready(id) {
+                    return Ok((id, name));
+                }
+                exact = exact.or(Some((id, name)));
+                continue;
             }
             let same_start = |a: &str, b: &str| {
                 a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count() >= 5
@@ -691,7 +698,7 @@ impl Hub {
             }
         }
         near.truncate(8);
-        Err(near)
+        exact.ok_or(near)
     }
     /// Whether it is signed in and last proved to work.
     pub fn is_connected(&self, a: &crate::App, id: &str) -> bool {

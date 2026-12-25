@@ -2167,11 +2167,13 @@ impl Scope {
     ) -> Result<Result<(&'static str, &'static str), Vec<String>>, String> {
         let a = &self.app;
         let allowed = self.allowed_connectors()?;
-        Ok(a.connectors.find(said, |id| {
+        let known = |id: &str| {
             !(a.hooks.policy().shared(a) && crate::connectors::added(id))
                 || (crate::connectors::allowed_by_selection(a, allowed.as_deref(), id)
                     && team_custom_context(a, &self.task, id).is_ok())
-        }))
+        };
+        let ready = |id: &str| a.connectors.is_connected(a, id);
+        Ok(a.connectors.find(said, known, ready))
     }
 
     /// The service a Bot asks to have connected, as (ID, name), when signing in is all it lacks.
