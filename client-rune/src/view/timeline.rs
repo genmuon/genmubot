@@ -3416,6 +3416,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let state = crate::theme::Field::new(answer_focused).disabled(!answer_focused);
                 let mut answer_well = crate::theme::well_state(k, line, state)
                     .key(format!("question-answer-{id}-{index}"))
+                    // A press on its pen or its padding is a press in its field.
+                    .role("textbox")
                     .min_h(super::choice_group::ANSWER_ROW);
                 if has_options {
                     answer_well = answer_well.pl(super::choice_group::ANSWER_SIDE);

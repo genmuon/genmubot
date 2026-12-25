@@ -1056,7 +1056,10 @@ fn an_answer_of_ones_own_is_written_under_the_choices_and_sent_from_its_row() {
     let own = rt.presented("question-answer-q-0").unwrap().0;
     assert_eq!([own[0], own[2], own[3]], [x, w, h]);
     assert!(rt.no("answer-submit-q"));
-    rt.tap_key("question-answer-q-0");
+    // Its pen is part of the field.
+    rt.pointer_down(own[0] + 20.0, own[1] + own[3] / 2.0);
+    rt.pointer_up(own[0] + 20.0, own[1] + own[3] / 2.0);
+    rt.frame(0.0);
     rt.paste("日本語");
     rt.tap_key("answer-submit-q");
     assert!(
