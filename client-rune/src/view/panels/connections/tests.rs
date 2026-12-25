@@ -1088,6 +1088,9 @@ fn connections_github_wait_is_serial_scoped_and_explicitly_cancelled() {
         start + WAIT_TIME * 2
     ));
     assert!(!s.connections.invite);
+    assert!(refreshed(&s));
+    assert_eq!(item(&s).unwrap()["status"], "connected");
+    s.actions.clear();
     request(&mut s, Kind::Connect);
     let reconnect = take_write(&mut s);
     let auth = reconnect.decode(Ok(github_reply())).unwrap();
@@ -1323,14 +1326,14 @@ fn cancelled_or_other_desktop_oauth_results_do_not_end_the_new_wait() {
 
 #[test]
 fn parse_cli_args_and_env_lines_handle_quotes_comments_and_redacted_errors() {
-    assert_eq!(parse_cli_args(""), Vec::<String>::new());
-    assert_eq!(parse_cli_args("   \t\n  "), Vec::<String>::new());
+    assert_eq!(parse_cli_args("").unwrap(), Vec::<String>::new());
+    assert_eq!(parse_cli_args("   \t\n  ").unwrap(), Vec::<String>::new());
     assert_eq!(
-        parse_cli_args("-y @playwright/mcp@latest"),
+        parse_cli_args("-y @playwright/mcp@latest").unwrap(),
         vec!["-y", "@playwright/mcp@latest"]
     );
     assert_eq!(
-        parse_cli_args(r#"--dir "/Users/me/My Docs" --tag 'hello world' --path="/a b/c""#),
+        parse_cli_args(r#"--dir "/Users/me/My Docs" --tag 'hello world' --path="/a b/c""#).unwrap(),
         vec![
             "--dir",
             "/Users/me/My Docs",
@@ -1339,6 +1342,8 @@ fn parse_cli_args_and_env_lines_handle_quotes_comments_and_redacted_errors() {
             "--path=/a b/c"
         ]
     );
+    assert!(parse_cli_args(r#"--dir "/unclosed"#).is_err());
+    assert!(parse_cli_args("--tag 'unclosed").is_err());
     assert_eq!(
         format_cli_args(&["-y", "/Users/me/My Docs"]),
         r#"-y "/Users/me/My Docs""#
@@ -1695,4 +1700,130 @@ fn json_import_validates_client_side_dispatches_import_and_handles_added_and_ski
         rt.state.connections.notice.as_deref(),
         Some(t("已导入 {0} 个 MCP", &["1"]).as_str())
     );
+}
+
+#[test]
+fn late_connector_and_removed_replies_update_catalog_after_closing_detail() {
+    let mut s = state("notion");
+    s.boot["connectors"][1]["status"] = "configured_unverified".into();
+    s.boot["connectors"]
+        .as_array_mut()
+        .unwrap()
+        .push(added("connected"));
+    select(&mut s, Some("notion".into()));
+    request(&mut s, Kind::Verify);
+    let verify = take_write(&mut s);
+    // Navigate away before the reply arrives.
+    select(&mut s, None);
+    crate::view::stage::close(&mut s);
+    let updated = json!({"id":"notion","name":"Notion","category":"效率","auth":"mcp","status":"connected","fields":[]});
+    assert!(finish(
+        &mut s,
+        &verify.scope,
+        Ok(Answer::Connector(updated)),
+        Instant::now()
+    ));
+    assert_eq!(s.boot["connectors"][1]["status"], "connected");
+    assert!(refreshed(&s));
+
+    // Removing a custom connector after closing the detail view still removes it from catalog.
+    s.actions.clear();
+    crate::view::market::sheet::open(&mut s, crate::view::market::sheet::APPS);
+    select(&mut s, Some(ADDED.into()));
+    s.connections.confirm = true;
+    request(&mut s, Kind::Disconnect);
+    let remove = take_write(&mut s);
+    select(&mut s, None);
+    assert!(finish(
+        &mut s,
+        &remove.scope,
+        Ok(Answer::Removed),
+        Instant::now()
+    ));
+    assert!(
+        !s.boot["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == ADDED)
+    );
+    assert!(refreshed(&s));
+}
+
+#[test]
+fn team_redirect_uris_and_https_stdio_validation_match_server_limits() {
+    let mut s = state("notion");
+    s.hooks = std::sync::Arc::new(Admin);
+    s.boot["redirect_uris"] = json!(["https://personal.example/callback"]);
+    s.panel_cache.insert(
+        TEAM.into(),
+        json!({
+            "redirect_uris": ["https://team.example/callback"],
+            "connectors": [{
+                "id": "notion",
+                "name": "Notion",
+                "auth": "google",
+                "needs_setup": true,
+                "status": "disconnected",
+                "fields": []
+            }]
+        }),
+    );
+    s.connections.team = true;
+    select(&mut s, Some("notion".into()));
+    let mut rt = Runtime::new(s, whole, (840.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let texts: Vec<&str> = elements
+        .iter()
+        .filter_map(|el| el.text.as_deref())
+        .collect();
+    assert!(texts.contains(&"https://team.example/callback"));
+    assert!(!texts.contains(&"https://personal.example/callback"));
+
+    // Validation limits: fragment, >2000B URL, >40-char HTTPS name, >128B env key, unclosed quotes.
+    assert!(https("https://mcp.example.com/sse#frag").is_none());
+    let mut s = state("notion");
+    s.developer = true;
+    select(&mut s, None);
+    s.connections.adding = true;
+    s.connections.add_mode = AddMode::Https;
+    s.connections
+        .edits
+        .insert("name".into(), TextEdit::new("a".repeat(41)));
+    s.connections
+        .edits
+        .insert("url".into(), TextEdit::new("https://mcp.example.com"));
+    add(&mut s);
+    assert!(s.actions.is_empty() && s.connections.error.is_some());
+
+    s.connections.error = None;
+    s.connections
+        .edits
+        .insert("name".into(), TextEdit::new("OK"));
+    s.connections.edits.insert(
+        "url".into(),
+        TextEdit::new(format!("https://mcp.example.com/{}", "x".repeat(2000))),
+    );
+    add(&mut s);
+    assert!(s.actions.is_empty() && s.connections.error.is_some());
+
+    assert!(!valid_env_key(&"A".repeat(129)));
+    assert!(valid_env_key(&"A".repeat(128)));
+    assert!(parse_env_lines(&format!("{}=1", "A".repeat(129))).is_err());
+
+    s.connections.error = None;
+    s.connections.add_mode = AddMode::Stdio;
+    s.connections.edits.clear();
+    s.connections
+        .edits
+        .insert("name".into(), TextEdit::new("Local"));
+    s.connections
+        .edits
+        .insert("command".into(), TextEdit::new("npx"));
+    s.connections
+        .edits
+        .insert("args".into(), TextEdit::new(r#"--dir "/unclosed"#));
+    add(&mut s);
+    assert!(s.actions.is_empty() && s.connections.error.is_some());
 }
