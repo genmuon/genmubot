@@ -12,7 +12,7 @@ pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
-/// The context pie in the toolbar.
+/// The context ring in the toolbar.
 pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const READINESS_PANEL: &str = "chat-development-readiness";
 pub(super) const COMPUTER_GRANTS_PANEL: &str = "chat-computer-grants";

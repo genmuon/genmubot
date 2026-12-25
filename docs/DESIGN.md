@@ -49,7 +49,8 @@ screens that differ are brought over as they are next changed.
   toolbar, raised while its tab shows and closing the panel when pressed again. The panel has a title
   and no tabs. The keys stand on one ground, links that lead out on another beside it. Opening the
   panel moves and resizes nothing in the toolbar. With less room it says less and keeps every key.
-- A share of a whole in a key is a pie. A ring that is nearly empty reads as still loading.
+- A share of a whole in a key is a ring: a faint track and a round-ended line over it, in the
+  icons' ink. Never a filled wedge inside an outline, which weighs more than the icons beside it.
 - A form's primary key stays lit while something is still to fill in. Pressing it goes to the
   first missed field and marks it (`view::field::ask_for`). It is disabled only when pressing it
   could not help: no permission, offline, a wrong value already marked.
