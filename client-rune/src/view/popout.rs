@@ -1715,15 +1715,23 @@ mod tests {
 
     #[test]
     fn native_close_leaves_the_connector_open_after_dismissing_a_menu_or_confirmation() {
-        for (fixture, control, overlay) in [
+        for (fixture, control, step, overlay) in [
             (
                 fixtures::apple_connector as fn(&mut State),
                 "connection-field-issuer_id",
+                None,
                 "standard-text-menu",
             ),
             (
                 fixtures::github_connector,
+                "connection-more-trigger",
+                None,
                 "connection-disconnect",
+            ),
+            (
+                fixtures::github_connector,
+                "connection-more-trigger",
+                Some("connection-disconnect"),
                 "connection-disconnect-cancel",
             ),
         ] {
@@ -1744,6 +1752,12 @@ mod tests {
                     w.pointer_up(x, y);
                 }
                 w.frame(0.);
+                if let Some(next) = step {
+                    let (nx, ny) = w.find(next).unwrap();
+                    w.pointer_down(nx, ny);
+                    w.pointer_up(nx, ny);
+                    w.frame(0.);
+                }
             })
             .unwrap();
             rt.frame(0.);

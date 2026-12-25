@@ -462,8 +462,9 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
     .preserve_focus_on_press(KEEPS_FOCUS)
     .min_w(0.)
     .shrink();
-    // The foot: its gap and the split key, or on a phone the taller close key.
-    let foot = if narrow(s) { 36.0 } else { 32.0 };
+    let phone = narrow(s);
+    // The foot: its gap and the split key, plus on a phone the top caption row with its close key.
+    let foot = if phone { 72.0 } else { 32.0 };
     let height = members.len() as f32 * 45.0 + foot + 2.0 * inset;
     let dismiss = || {
         control(
@@ -475,29 +476,37 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         )
         .tab_index(tab)
     };
-    let body = col()
+    let mut body = col()
         .key("glance-rows")
         .w_full()
         .min_h(0.)
         .shrink()
         .padding(inset)
-        .gap(theme::RING)
-        .child(theme::ring_room(list))
-        .child(
+        .gap(theme::RING);
+    if phone {
+        body = body.child(
             row()
+                .w_full()
                 .center_y()
                 .gap(PAD)
-                .child(split)
-                .child(el().grow(1.0))
-                .children(narrow(s).then(dismiss)),
+                .child(grow_text(
+                    members[0].name.clone(),
+                    font(k, 12., 500.),
+                    k.c.text_base,
+                ))
+                .child(dismiss()),
         );
+    }
+    let body = body
+        .child(theme::ring_room(list))
+        .child(row().center_y().gap(PAD).child(split).child(el().grow(1.0)));
     let chooser = col()
         .key("glance-chooser")
         .clip_rounded(theme::glass_radius(s))
         .w_full()
         .min_h(0.)
         .transition(Transition::none());
-    if narrow(s) {
+    if phone {
         return Some((
             theme::surface(chooser.max_h(max).child(body), s, k, 132),
             height.min(max),

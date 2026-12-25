@@ -2,7 +2,7 @@
 use crate::model::JsonExt;
 use crate::model::{Action, State};
 use rune::{El, TextEdit, col, row, text};
-use rune_kit::{ButtonVariant, ControlSize, Kit};
+use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
 use super::{note, tr};
@@ -427,24 +427,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
 }
 
 pub(super) fn avatars(s: &State, k: &Kit) -> El {
-    let owner_avatar = s.boot["owner_avatar"].as_str().unwrap_or("");
-    let mut avatar_actions = row().center_y().gap(4.0);
-    if !owner_avatar.is_empty() {
-        avatar_actions = avatar_actions.child(
-            crate::theme::Button::new(tr("移除"))
-                .control_size(ControlSize::Mini)
-                .variant(ButtonVariant::GhostMuted)
-                .disabled(!s.ready || s.busy)
-                .on_press(|s: &mut State| {
-                    s.dispatch(Action::SaveSettings(json!({"owner_avatar": ""})))
-                })
-                .build(k)
-                .key("general-avatar-remove"),
-        );
-    }
-    avatar_actions = avatar_actions.child(
+    let avatar_actions = row().center_y().gap(4.0).flex_wrap().child(
         crate::theme::Button::new(tr("更改"))
-            .control_size(ControlSize::Mini)
+            .compact()
             .disabled(!s.ready || s.busy)
             .on_press(|s: &mut State| {
                 if is_open(s, "general-avatar-open") {
@@ -525,19 +510,40 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
                 .as_deref()
                 .map(|error| super::super::notice::danger(k, error).key("general-avatar-error")),
         );
+    let has_avatar = !s.boot["owner_avatar"].as_str().unwrap_or("").is_empty();
+    let mut footer_buttons = Vec::new();
+    if has_avatar {
+        footer_buttons.push(
+            row().grow(1.0).min_w(0.0).child(
+                crate::theme::Button::new(tr("移除"))
+                    .danger_ghost()
+                    .disabled(!s.ready || s.busy)
+                    .on_press(|s: &mut State| {
+                        s.dispatch(Action::SaveSettings(json!({"owner_avatar": ""})));
+                    })
+                    .build(k)
+                    .key("general-avatar-remove"),
+            ),
+        );
+    }
+    footer_buttons.push(super::ghost_action(
+        k,
+        "general-avatar-cancel",
+        "取消",
+        s.busy,
+        |s| {
+            clear_avatar_editor(s);
+            s.error = None;
+        },
+    ));
+    footer_buttons.push(save);
     let sheet = super::dialog_sheet(
         s,
         k,
         "general-avatar-dialog",
         &tr("更改我的头像"),
         body,
-        vec![
-            super::ghost_action(k, "general-avatar-cancel", "取消", s.busy, |s| {
-                clear_avatar_editor(s);
-                s.error = None;
-            }),
-            save,
-        ],
+        footer_buttons,
         None,
     );
     Some(super::question(

@@ -720,21 +720,29 @@ pub(super) fn tools(s: &State, k: &Kit, bot: &Value) -> El {
     row()
         .gap(6.0)
         .center_y()
-        .child(super::super::panels::quiet_action(
-            k,
-            "bot-routines-all",
-            "全部",
-            !s.ready,
-            super::super::panels::routines::open,
-        ))
-        .child(super::super::panels::primary_key(
-            k,
-            "bot-routines-new",
-            "新建",
-            &super::super::icons::PLUS,
-            locked(s),
-            move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
-        ))
+        .child(
+            super::super::panels::quiet_action(
+                k,
+                "bot-routines-all",
+                "全部",
+                !s.ready,
+                super::super::panels::routines::open,
+            )
+            .min_h(28.0)
+            .h(28.0),
+        )
+        .child(
+            super::super::icon_key::icon_key(
+                "bot-routines-new",
+                tr("新建"),
+                &super::super::icons::PLUS,
+                28.0,
+                k,
+                super::super::icon_key::Look::accent().disabled(locked(s)),
+                move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
+            )
+            .help(tr("新建")),
+        )
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
@@ -750,9 +758,11 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         }
         let target = id.to_owned();
         return page.child(
-            super::super::compact_off(
+            super::super::icon_button_off(
                 "bot-routines-reload",
                 tr("重新读取"),
+                &super::super::icons::REFRESH,
+                super::super::panels::HEADING_KEY,
                 k,
                 false,
                 move |s| super::read_routines(s, &target),

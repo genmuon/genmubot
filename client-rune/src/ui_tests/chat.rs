@@ -2915,20 +2915,20 @@ fn the_github_widget_shows_bot_status_and_filters_prs_by_state() {
     assert!(rt.no("dev-overview-bot-fixture-work") && rt.has("dev-overview-fold"));
 }
 
-/// Hand off to Bot stands at the end of the PR card's tab row and opens a menu of Bots; the one
-/// chosen gets the PR in its chat.
+/// Hand off to Bot stands in the PR card's top header row as an icon key and opens a menu of Bots;
+/// the one chosen gets the PR in its chat.
 #[test]
 fn a_pr_goes_to_the_bot_chosen_from_the_menu_at_the_end_of_its_tab_row() {
     use crate::view::connector_widget::pull;
     let mut rt = open_rt((1280.0, 860.0), fixtures::pull_card);
     settle_rt(&mut rt);
-    let [_, tabs_y, _, tabs_h] = rect(&rt, "pull-tab-discussion");
+    let [gh_x, gh_y, _, gh_h] = rect(&rt, "pull-card-github");
     let [key_x, key_y, _, key_h] = rect(&rt, "pull-handoff-bot");
     assert!(
-        (key_y + key_h / 2.0 - (tabs_y + tabs_h / 2.0)).abs() < 2.0,
-        "on the tab row"
+        (key_y + key_h / 2.0 - (gh_y + gh_h / 2.0)).abs() < 2.0,
+        "on the card header row"
     );
-    assert!(key_x > rect(&rt, "pull-tab-checks")[0], "at its end");
+    assert!(key_x < gh_x, "beside the GitHub link key");
     assert!(
         rt.no("pull-tracking-bar"),
         "no empty box left under the tabs"
@@ -3981,10 +3981,15 @@ fn the_keys_inside_a_reply_bubble_are_compact() {
     for key in ["retry-t5", "ask-cat-error-t5"] {
         assert_eq!(rect(&rt, key)[3], 24.0, "{key}");
     }
-    // In the recycle bin Restore is a glyph, the size of Delete for good beside it.
+    // In the recycle bin Restore is a glyph, matching the overflow menu key beside it.
     let mut s = state();
     crate::fixtures::space(&mut s, "trash");
-    let rt = runtime(s, (1180.0, 800.0));
-    let (restore, purge) = (rect(&rt, "space-restore-a1"), rect(&rt, "space-purge-a1"));
-    assert_eq!((restore[2], restore[3]), (purge[2], purge[3]));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let (restore, more) = (
+        rect(&rt, "space-restore-a1"),
+        rect(&rt, "space-trash-more-a1"),
+    );
+    assert_eq!((restore[2], restore[3]), (more[2], more[3]));
+    rt.tap_key("space-trash-more-a1");
+    assert!(rt.has("space-purge-a1"));
 }

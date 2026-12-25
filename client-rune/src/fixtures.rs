@@ -5451,6 +5451,14 @@ mod localization_tests {
                 }) {
                     let path = format!("{}/", b.path);
                     let [x, y, w, h] = b.rect;
+                    // Copy and Reset are glyphs, with no words inside to check.
+                    checked += 1;
+                    assert!(
+                        x >= -0.5 && x + w <= 320.5,
+                        "{lang} {} leaves the window: {:?}",
+                        b.path,
+                        b.rect
+                    );
                     for el in elements
                         .iter()
                         .filter(|el| el.path.starts_with(&path) && el.text.is_some())

@@ -1203,6 +1203,7 @@ fn the_trash_puts_back_and_deletes_for_good_after_asking() {
             json!({"id": "a1", "path": "mine/旧.md", "name": "旧.md", "kind": "page", "deleted": 1}),
         ]));
     });
+    tap(&mut rt, "space-trash-more-a1");
     tap(&mut rt, "space-purge-a1");
     assert!(sent(&rt).is_empty(), "nothing goes before the confirmation");
     tap(&mut rt, "space-delete-confirm");

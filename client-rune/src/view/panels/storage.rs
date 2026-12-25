@@ -503,7 +503,7 @@ fn export_confirm_card<H: usage::Host>(s: &State, k: &Kit, id: &str, offline: bo
         .radius(crate::theme::radius::MD)
         .fill(crate::theme::tint(k))
         .child(
-            text(tr("加密导出"))
+            text(tr("下载到这台设备"))
                 .font(font(k, 13.0, 600.0))
                 .color(k.c.text_base),
         )
@@ -571,7 +571,7 @@ fn export_confirm_card<H: usage::Host>(s: &State, k: &Kit, id: &str, offline: bo
                         }),
                 )
                 .child(
-                    crate::theme::Button::new(tr("加密导出"))
+                    crate::theme::Button::new(tr("下载"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(locked)
@@ -612,7 +612,7 @@ fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str, of
             })
         })
         .press_scale(0.96);
-    let confirm_btn = crate::theme::Button::new(tr("确认导入"))
+    let confirm_btn = crate::theme::Button::new(tr("导入"))
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
         .disabled(locked)
@@ -783,7 +783,7 @@ fn backup_row<H: usage::Host>(h: &H, k: &Kit, index: usize, item: &Value, offlin
                 let export_target = id.to_owned();
                 let export_btn = crate::view::icon_key::icon_key_in(
                     format!("backup-export-{id}"),
-                    tr("导出"),
+                    tr("下载"),
                     &crate::view::icons::DOWNLOAD,
                     key_size,
                     k,

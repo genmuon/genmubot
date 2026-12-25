@@ -1144,11 +1144,6 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     .center_y()
     .child(icon_box)
     .child(body)
-    .child(
-        rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-            .color(k.c.icon_base)
-            .a11y_hidden(),
-    )
     .on_press(move |s: &mut State| {
         if shown(s) {
             super::super::stage::close(s);
@@ -1170,22 +1165,16 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
                 reply: TeamReply::Inline(SKILL_CHANGED.into()),
             });
         };
-        // A phone's row keeps its room for the skill's name.
-        if super::super::island_dock::narrow(s) {
-            let glyph = &super::super::panels::icons::USERS_GROUP;
-            super::super::icon_button_off_corner(
-                key,
-                tr("设为共享"),
-                glyph,
-                28.0,
-                crate::theme::radius::XS,
-                k,
-                !can_mutate,
-                press,
-            )
-        } else {
-            super::super::panels::line_action(k, &key, "设为共享", !can_mutate, press)
-        }
+        super::super::icon_button_off_corner(
+            key,
+            tr("设为共享"),
+            &super::super::panels::icons::USERS_GROUP,
+            28.0,
+            crate::theme::radius::XS,
+            k,
+            !can_mutate,
+            press,
+        )
     });
     let (toggle_bot, toggle_stem) = (bot, stem);
     row()
@@ -1287,42 +1276,38 @@ fn template_tools(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let creating = s.edits.contains_key(TEMPLATE_DRAFT);
-    let label = tr(if creating { "取消" } else { "发布模板" });
-    let glyph = if creating {
-        &super::super::icons::X
+    let key_el = if creating {
+        super::super::icon_key::icon_key(
+            "team-template-new",
+            tr("取消"),
+            &super::super::icons::X,
+            super::super::panels::KEY,
+            k,
+            super::super::icon_key::Look::default().disabled(s.busy),
+            clear_template_draft,
+        )
     } else {
-        &super::super::icons::PLUS
+        super::super::panels::primary_key(
+            k,
+            "team-template-new",
+            "发布模板",
+            &super::super::icons::PLUS,
+            s.busy,
+            |s| {
+                s.error = None;
+                s.edits.remove(TEAM_TEMPLATE_DELETE);
+                s.edits
+                    .insert(TEMPLATE_DRAFT.into(), rune::TextEdit::new("1"));
+            },
+        )
     };
-    let look = if creating {
-        super::super::icon_key::Look::default()
-    } else {
-        super::super::icon_key::Look::accent()
-    }
-    .disabled(s.busy);
     Some(
         row()
             .w_full()
             .center_y()
             .justify_end()
             .gap(8.0)
-            .child(super::super::icon_key::icon_key(
-                "team-template-new",
-                label,
-                glyph,
-                super::super::panels::KEY,
-                k,
-                look,
-                move |s| {
-                    if creating {
-                        clear_template_draft(s);
-                    } else {
-                        s.error = None;
-                        s.edits.remove(TEAM_TEMPLATE_DELETE);
-                        s.edits
-                            .insert(TEMPLATE_DRAFT.into(), rune::TextEdit::new("1"));
-                    }
-                },
-            )),
+            .child(key_el),
     )
 }
 
@@ -1462,7 +1447,7 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
             .is_some_and(|e| e.text == id);
     let delete_id = id.clone();
     let confirm_id = id.clone();
-    let mut actions = row().gap(6.0).center_y();
+    let mut actions = row().gap(6.0).flex_wrap().center_y();
     if confirming {
         actions = actions
             .child(super::super::panels::quiet_action(

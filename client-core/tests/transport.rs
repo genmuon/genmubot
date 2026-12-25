@@ -36,20 +36,31 @@ impl Owner {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "Fixture failed".into(),
-        ));
         // Long enough for a machine busy with other builds: 3 seconds failed the release check
         // two times in three.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !matches!(server.state(), State::Ready(_)) {
-            assert!(Instant::now() < deadline, "fixture: {:?}", server.state());
-            thread::sleep(Duration::from_millis(10));
-        }
+        let server = loop {
+            let server = Arc::new(Server::start(
+                script.clone(),
+                port,
+                home.path().to_owned(),
+                home.path().join("backend.log"),
+                "Fixture failed".into(),
+            ));
+            while !matches!(server.state(), State::Ready(_) | State::Failed(_)) {
+                assert!(Instant::now() < deadline, "fixture: {:?}", server.state());
+                thread::sleep(Duration::from_millis(10));
+            }
+            match server.state() {
+                // A process another test is just starting can still hold the script open for writing.
+                State::Failed(why) if why.contains("Text file busy") => {
+                    assert!(Instant::now() < deadline, "fixture: {why}");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                State::Failed(why) => panic!("fixture: {why}"),
+                _ => break server,
+            }
+        };
         Self { server, home }
     }
 

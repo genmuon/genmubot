@@ -258,6 +258,7 @@ pub fn computer_select(s: &State, k: &Kit) -> Option<El> {
                 |_, _| {},
                 None,
             )
+            .h(28.0)
             // A computer's name runs to 100 bytes: the key cuts it short, the list shows it whole.
             .max_w(COMPUTER_KEY)
             .min_w(0.0)
@@ -471,7 +472,8 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
             .filter(|_| console && provider["installed"] == true && provider["enabled"] == true)
             .and_then(|presets| presets.iter().find(|p| p["id"] == vendor::OPENCODE_CONSOLE));
         let saved = preset.and_then(|p| vendors?.iter().find(|v| v["id"] == p["id"]));
-        cli_row(s, k, provider, job(provider), !mobile)
+        let embedded_login = preset.is_some() && !saved.is_some_and(|v| v["has_key"] == true);
+        cli_row(s, k, provider, job(provider), embedded_login, !mobile)
             .children(preset.map(|p| vendor::row(s, k, saved, Some(p), providers, true, !mobile)))
     };
     let local_presets = allows_local_presets(s);
@@ -1296,14 +1298,14 @@ pub(in crate::view) fn start_cli_upgrade(s: &mut State) {
     }
 }
 
-pub(in crate::view) fn cli_upgrade_button(s: &State, k: &Kit) -> Option<El> {
+pub(in crate::view) fn cli_upgrade_button(s: &State, k: &Kit, size: f32) -> Option<El> {
     let (title, ready) = cli_upgrade(s)?;
     Some(
         crate::view::icon_key::icon_key(
             "cli-upgrade",
             title.clone(),
             &crate::view::icons::DOWNLOAD,
-            28.0,
+            size,
             k,
             crate::view::icon_key::Look::default().disabled(!ready),
             start_cli_upgrade,
@@ -1419,6 +1421,8 @@ fn opencode_key_form(s: &State, k: &Kit) -> El {
         .py(12.0)
         .gap(8.0)
         .center_y()
+        .flex_wrap()
+        .justify_end()
         .child(
             field_with(
                 s,
@@ -1433,21 +1437,29 @@ fn opencode_key_form(s: &State, k: &Kit) -> El {
                         .on_submit(on_submit(!disabled, save))
                 },
             )
-            .grow(1.0),
+            .grow(1.0)
+            .flex_basis(180.0)
+            .min_w(0.0),
         )
-        .child(button(
-            s,
-            k,
-            "provider-key-cancel-opencode",
-            "取消",
-            |s| {
-                s.edits.remove(OPENCODE_KEY);
-            },
-        ))
-        .child(settings_default(
-            s,
-            primary(s, k, "provider-key-save-opencode", "保存", save).disabled(disabled),
-        ))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(button(
+                    s,
+                    k,
+                    "provider-key-cancel-opencode",
+                    "取消",
+                    |s| {
+                        s.edits.remove(OPENCODE_KEY);
+                    },
+                ))
+                .child(settings_default(
+                    s,
+                    primary(s, k, "provider-key-save-opencode", "保存", save).disabled(disabled),
+                )),
+        )
 }
 
 fn cli_job<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
@@ -1528,7 +1540,14 @@ fn cli_management<'a>(s: &State, provider: &'a Value, job: Option<&'a Value>) ->
     }
 }
 
-fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool) -> El {
+fn cli_row(
+    s: &State,
+    k: &Kit,
+    provider: &Value,
+    job: Option<&Value>,
+    embedded_login: bool,
+    wide: bool,
+) -> El {
     let id = provider["id"].as_str().unwrap_or("");
     // Whether Bots may run it (`enabled`) is the model menu's to say, not this page's.
     let usable = provider["installed"] == true;
@@ -1580,11 +1599,16 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
                 ));
             }
             if needs_key {
-                actions.push(primary(
+                actions.push(keyed(
                     s,
                     k,
                     "provider-login-opencode",
                     "登录 Console",
+                    if embedded_login || key_open {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Submit
+                    },
                     |s| {
                         s.edits
                             .insert(OPENCODE_KEY.into(), TextEdit::new("").secure());

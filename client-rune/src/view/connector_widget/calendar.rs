@@ -736,6 +736,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
         row()
             .w_full()
             .gap(8.0)
+            .flex_wrap()
             .justify_end()
             .child(quiet_action(
                 k,

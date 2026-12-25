@@ -582,132 +582,85 @@ pub(super) fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: 
     bar
 }
 
-/// A key of a foot: its key, what it is called aloud and the shorter words it opens out to,
-/// its glyph, whether it is off, what it does.
+/// A response action in the letter footer: its key, label, glyph, disabled state, and callback.
 pub(super) struct FootTool {
     pub(super) key: &'static str,
-    pub(super) labels: [&'static str; 2],
+    pub(super) label: &'static str,
     pub(super) glyph: &'static rune::Icon,
     pub(super) disabled: bool,
-    pub(super) help: Option<String>,
     pub(super) action: Box<dyn Fn(&mut State)>,
 }
 
-/// A foot's keys in a row. The one under the pointer opens out into a primary with its words
-/// and the rest close to glyphs; with none under it, `rest` is the open one.
-pub(super) fn foot_row(
-    s: &View<'_>,
-    k: &Kit,
-    width: f32,
-    rest: Option<&'static str>,
-    tools: Vec<FootTool>,
-) -> El {
-    let open = s
-        .mail
-        .foot_hover
-        .filter(|key| tools.iter().any(|t| t.key == *key && !t.disabled))
-        .or(rest);
-    // Reserve the other icons before expanding the active label in this language.
-    let gap = if tools.len() > 3 { 4.0 } else { 8.0 };
-    let count = tools.len() as f32;
-    let icon_width = ((width + gap) / count - gap).min(32.0);
-    let available = (width - (count - 1.0) * (icon_width + gap)).min(190.0);
-    // Clear `foot_hover` only when the pointer leaves the row so crossing the gap between
-    // adjacent keys never snaps the default key back open and oscillates under the pointer.
+/// Steady 32pt neutral response buttons in the letter footer, wrapping cleanly without hover jumps.
+pub(super) fn foot_row(s: &View<'_>, k: &Kit, tools: Vec<FootTool>) -> El {
     let mut row = row()
         .key("mail-letter-footer")
         .w_full()
-        .gap(gap)
+        .gap(8.0)
         .center_y()
-        .justify_end()
-        .on_hover_change(s.hover(|s: &mut State, inside| {
-            if !inside {
-                s.mail.foot_hover = None;
-            }
-        }));
+        .flex_wrap()
+        .justify_end();
     for FootTool {
         key,
-        labels: [aloud, words],
+        label,
         glyph,
         disabled,
-        help,
         action,
     } in tools
     {
-        let active = open == Some(key);
-        // One button open or closed: the glyph slides and the words fade inside it, rather
-        // than a glyph key and a primary cross-fading their two glyphs over each other.
-        let motion = rune::Spring::from_motion(0.42, 0.0);
-        let words = tr(words);
-        let open = active && {
-            let font = crate::theme::font(k, 13.0, 600.0);
-            let label = rune::text::measure(&words, &[], font, None).0;
-            label + 16.0 + 6.0 + 2.0 * 12.0 <= available
-        };
-        let button = crate::theme::Button::new(tr(aloud))
-            .variant(if active {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Ghost
-            })
+        let words = tr(label);
+        let button = crate::theme::Button::new(words.clone())
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Neutral)
             .disabled(disabled)
             .on_press(s.action(action))
             .label_with(move |style, color| {
-                // Closed, the words fold to nothing beside the glyph and fade, so the glyph
-                // stays centred and no word trails a closing key.
-                let words = text(words)
-                    .font(style)
-                    .color(color)
-                    .max_lines(1)
-                    .key(format!("{key}-words"))
-                    .motion(motion)
-                    .opacity(if open { 1.0 } else { 0.0 })
-                    .opacity_motion(if open {
-                        rune::Spring::from_motion(0.3, 0.0)
-                    } else {
-                        rune::Spring::NONE
-                    });
-                let words = if open { words.pl(6.0) } else { words.w(0.0) };
                 rune::row()
                     .key(format!("{key}-label"))
+                    .gap(6.0)
                     .center_y()
                     .child(
                         rune::icon(glyph, 16.0)
                             .color(color)
                             .key(format!("{key}-glyph"))
-                            .motion(motion)
                             .a11y_hidden(),
                     )
-                    .child(words.a11y_hidden())
+                    .child(
+                        text(words)
+                            .font(style)
+                            .color(color)
+                            .max_lines(1)
+                            .key(format!("{key}-words")),
+                    )
             })
             .build_beside_chat(s, k)
-            .key(key)
-            .motion(motion)
-            .clip_rounded(crate::theme::radius::PILL);
-        let button = if open {
-            button.grow(1.0).max_w(190.0)
-        } else {
-            button.px(0.0).w(icon_width)
-        };
-        let button = if let Some(tip) = help {
-            button.help(tip)
-        } else if !open {
-            button.help(tr(aloud))
-        } else {
-            button
-        };
-        let button = if disabled {
-            button
-        } else {
-            button.on_hover_change(s.hover(move |s: &mut State, inside| {
-                if inside {
-                    s.mail.foot_hover = Some(key);
-                }
-            }))
-        };
+            .key(key);
         row = row.child(button);
     }
     row
+}
+
+fn compose_foot_icon(
+    s: &View<'_>,
+    key: &'static str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    disabled: bool,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let words = tr(label);
+    crate::view::icon_key::icon_key_corner(
+        key,
+        words.clone(),
+        glyph,
+        crate::view::panels::KEY,
+        crate::theme::radius::MD,
+        k,
+        crate::view::icon_key::Look::default().disabled(disabled),
+        s.action(action),
+    )
+    .help(words)
 }
 
 pub(super) fn compose_tools(s: &View<'_>, k: &Kit) -> El {
@@ -721,7 +674,7 @@ pub(super) fn compose_tools(s: &View<'_>, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(tool(
+        .child(compose_foot_icon(
             s,
             "mail-compose-discard",
             "放弃草稿",
@@ -738,7 +691,7 @@ pub(super) fn compose_tools(s: &View<'_>, k: &Kit) -> El {
         .mailbox()
         .is_some_and(|b| !b.pop() && b.named("drafts").is_some())
     {
-        tools = tools.child(tool(
+        tools = tools.child(compose_foot_icon(
             s,
             "mail-compose-save",
             "存草稿",
