@@ -53,11 +53,26 @@ pub struct Picker {
     scope: Option<Scope>,
     last_trigger: Option<String>,
     dismissed: Option<String>,
+    requested: Option<(Scope, String)>,
     pub folder: Option<String>,
     pub space: Option<String>,
     pub active: usize,
 }
 impl Picker {
+    pub fn is_requested(&self, scope: &Scope, path: &str) -> bool {
+        self.requested
+            .as_ref()
+            .is_some_and(|(req_scope, req_path)| req_scope == scope && req_path == path)
+    }
+
+    pub fn set_requested(&mut self, scope: Scope, path: String) {
+        self.requested = Some((scope, path));
+    }
+
+    pub fn clear_requested(&mut self) {
+        self.requested = None;
+    }
+
     pub fn current(&self, draft: &str, selection: Selection, scope: &Scope) -> Option<Trigger> {
         let called = trigger(draft, Some(selection), scope)?;
         (self.scope.as_ref() != Some(scope) || self.dismissed.as_ref() != Some(&called.identity()))
@@ -74,6 +89,7 @@ impl Picker {
         if self.scope.as_ref() != Some(scope) {
             self.scope = Some(scope.clone());
             self.dismissed = None;
+            self.requested = None;
             self.folder = None;
             self.space = None;
             self.active = 0;
@@ -81,6 +97,7 @@ impl Picker {
         }
         let Some(trigger) = trigger(draft, selection, scope) else {
             self.dismissed = None;
+            self.requested = None;
             self.folder = None;
             self.space = None;
             self.last_trigger = None;

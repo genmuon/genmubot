@@ -3066,6 +3066,8 @@ mod scale_tests;
 pub(crate) mod tests;
 
 #[cfg(test)]
+mod chat_ui_bug_tests;
+#[cfg(test)]
 #[path = "perf_ime_stress_tests.rs"]
 mod perf_ime_stress_tests;
 

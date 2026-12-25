@@ -119,7 +119,9 @@ impl Carry {
             && self.view == s.chat_view
             && s.ready
             && !super::conversation::archived(s)
-            && target(s).is_some_and(|bot| bot["id"] == self.bot)
+            && target(s).is_some_and(|bot| {
+                bot["id"] == self.bot && !super::conversation::is_legacy_room(bot)
+            })
             && self.item.available(s)
             && (matches!(self.item, Item::Card { .. })
                 || s.selected.is_none()

@@ -394,7 +394,7 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
 
 /// Plain text stays with Rune's native editor, including its Chinese IME state.
 pub(super) fn paste(s: &mut State, content: &rune::ClipboardContent) -> bool {
-    if !s.ready || s.busy || s.selected.is_none() {
+    if !s.ready || s.busy || !super::conversation::accepts_attachments(s) {
         return false;
     }
     if !content.files().is_empty() {

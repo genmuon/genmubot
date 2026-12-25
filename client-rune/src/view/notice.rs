@@ -126,7 +126,15 @@ pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) 
     if !manages_providers(s) {
         return;
     }
-    let Some(bot) = super::panels::extras::model_target(s, target.map(|(id, _)| id)) else {
+    let Some(bot) = (match target {
+        Some((id, _)) => s
+            .bots
+            .iter()
+            .find(|bot| bot["id"].as_str() == Some(id))
+            .filter(|bot| super::bot_details::can_manage_chat(bot))
+            .cloned(),
+        None => super::panels::extras::model_target(s, None),
+    }) else {
         return;
     };
     // Older turns and the composer have no node snapshot. Only those follow the Bot's settings.
@@ -137,14 +145,20 @@ pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) 
         .map(str::to_owned);
     let provider = target
         .and_then(|(_, run)| source(run))
-        .or_else(|| source(&bot));
+        .or_else(|| {
+            super::panels::extras::portrait_model(s, &bot)
+                .map(|(_, src)| src)
+                .and_then(source)
+        })
+        .or_else(|| source(&bot))
+        .map(str::to_owned);
     // A failed turn is newer than the previous settings snapshot. Wait for that
     // computer's listing without dropping other computers' choices.
     if target.is_some() {
         s.panel_cache
             .remove(&crate::model::providers_on(computer.as_deref()));
     }
-    super::panels::providers::open_on(s, computer, provider);
+    super::panels::providers::open_on(s, computer, provider.as_deref());
 }
 
 pub(super) fn recovery_button(
