@@ -1,7 +1,8 @@
 //! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
-//! Only Flow on macOS uses system glass. Rest on it and a line slides out beside each ring: whose
-//! limit it is and when it resets. Drag vertically to reposition or inward to detach. Click
-//! for the report or double-click for the app.
+//! Only Flow on macOS uses system glass. Rest on it and it opens into a card in three moves: the
+//! slab widens, the rings travel left to become their CLI's tile, and each CLI's windows unfold
+//! under it. Drag vertically to reposition or inward to detach. Click for the report or
+//! double-click for the app.
 use crate::model::{State, USAGE_STORAGE};
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
 use serde_json::Value;
@@ -42,21 +43,32 @@ const SINGLE: Duration = Duration::from_millis(250);
 /// A wheel turn this long over the collapsed bar moves it to the next computer's limits.
 const NOTCH: f32 = 40.0;
 const DETACH: f32 = 28.0;
-/// A line's inset from the slab's inner edge, its space before the rings' column, and the least
-/// between a name and its reset.
-const LINE_LEFT: f32 = 16.0;
-const LINE_RIGHT: f32 = 4.0;
-const LINE_GAP: f32 = 12.0;
-/// Begin fading in labels once the sliding strip has room for text.
-const LABEL_START: f32 = 36.0;
-/// The pointer rests on the bar this long before the lines slide out: passing along the
-/// screen's edge, to a scroll bar there, must not open them.
+/// The pointer rests on the bar this long before the card opens: passing along the screen's
+/// edge, to a scroll bar there, must not open it.
 const DWELL: Duration = Duration::from_millis(300);
-/// The most the lines beside the rings add to the resting strip; a longer name is cut short.
-const PREVIEW: f32 = 272.0;
-/// Keep the same native surface while the lines are out. A queued resize can
+/// The card a resting pointer opens, and its inset from the slab's sides and end curves.
+const CARD: f32 = 288.0;
+const CARD_PAD: f32 = 14.0;
+/// In the card: a CLI's tile and name; from them down to its windows; a window (a line of
+/// words, 6, its bar) and the gap to the next; between two CLIs, unfolded and folded.
+const HEAD: f32 = 24.0;
+const HEAD_GAP: f32 = 8.0;
+const WINDOW: f32 = LINE + 12.0;
+const WINDOW_GAP: f32 = 8.0;
+const APART: f32 = 16.0;
+const FOLDED: f32 = 10.0;
+/// The card keeps this much of itself past the resting pointer as it tightens around its lines.
+const KEEP: f32 = 20.0;
+/// How long the card takes to open and to close, and the part of that each move takes. Each
+/// move sets off before the last has settled, so the three read as one gesture.
+const OPEN: Duration = Duration::from_millis(780);
+const CLOSE: Duration = Duration::from_millis(280);
+const WIDEN: (f32, f32) = (0.0, 0.36);
+const TRAVEL: (f32, f32) = (0.26, 0.66);
+const UNFOLD: (f32, f32) = (0.6, 1.0);
+/// Keep the same native surface while the card is out. A queued resize can
 /// otherwise move the mask out of the still-narrow window under a resting pointer.
-const STRIP_WINDOW: f32 = LEFT + WIDTH + PREVIEW;
+const STRIP_WINDOW: f32 = LEFT + CARD;
 /// How long the computer's name shows on the bar after it moved to it.
 const NAMED: Duration = Duration::from_secs(1);
 
@@ -130,11 +142,11 @@ pub(crate) struct Edge {
     geo: Geo,
     /// Whether the pointer is over the bar or card: a press elsewhere folds the card.
     hover: bool,
-    /// Exposed width of the lines beside the rings and the active interpolation, in points.
+    /// How far the card under a resting pointer has opened, 0 to 1, and where it is going.
     reveal: f32,
     slide: Option<(f32, f32, Instant)>,
-    /// How wide the lines are, as the view last measured them: where the slide stops.
-    fit: Cell<f32>,
+    /// How far down the resting bar the pointer last moved: the card tightens around it.
+    rested: f32,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
@@ -671,6 +683,98 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// GENMUBOT_SCENE_EDGE_SLOW=8, in a scene: the card's moves take that many times as long, to
+/// be looked at one frame at a time.
+fn slowed() -> f32 {
+    #[cfg(feature = "fixtures")]
+    if let Some(times) = std::env::var("GENMUBOT_SCENE_EDGE_SLOW")
+        .ok()
+        .and_then(|times| times.parse().ok())
+    {
+        return times;
+    }
+    1.0
+}
+
+/// Gentler than [`ease`] at both ends, for the card's long moves.
+fn glide(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// How far `p` is through the part of the whole from `from` to `to`.
+fn span(p: f32, (from, to): (f32, f32)) -> f32 {
+    ((p - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+/// A CLI in the card: its rings, its name row from the card's top, and how far its windows
+/// have unfolded.
+struct Listed {
+    rings: std::ops::Range<usize>,
+    y: f32,
+    open: f32,
+}
+
+/// The card as far as it has opened: the slab's top from the bar's, its height and width, how
+/// far the rings have travelled to their name rows, and each CLI.
+struct Opened {
+    top: f32,
+    height: f32,
+    width: f32,
+    travel: f32,
+    listed: Vec<Listed>,
+}
+
+fn windows_height(count: usize) -> f32 {
+    count as f32 * WINDOW + count.saturating_sub(1) as f32 * WINDOW_GAP
+}
+
+/// The card at `p` of its opening, with the pointer resting `rested` down the bar. While the
+/// rings travel the slab tightens from the bar's height to the folded list, around the pointer
+/// so it stays inside; then each CLI's windows unfold, one a little after the one above, and
+/// the slab grows down with them, past the bar's foot when the pointer rests low.
+/// `captioned` leaves a line for another computer's name.
+fn opened(rings: &[Ring], captioned: bool, p: f32, rested: f32) -> Opened {
+    let bar = height(rings);
+    let travel = glide(span(p, TRAVEL));
+    let down = span(p, UNFOLD);
+    let mut listed: Vec<Listed> = Vec::new();
+    for (i, ring) in rings.iter().enumerate() {
+        match listed.last_mut() {
+            Some(last) if rings[last.rings.start].provider == ring.provider => {
+                last.rings.end = i + 1;
+            }
+            _ => listed.push(Listed {
+                rings: i..i + 1,
+                y: 0.0,
+                open: 0.0,
+            }),
+        }
+    }
+    let count = listed.len();
+    let lag = 0.35 / count.max(2) as f32;
+    let each = 1.0 - lag * count.saturating_sub(1) as f32;
+    let mut y = FILLET + CARD_PAD + if captioned { LINE + 6.0 } else { 0.0 };
+    let folded =
+        y + count as f32 * HEAD + count.saturating_sub(1) as f32 * FOLDED + CARD_PAD + FILLET;
+    for (i, cli) in listed.iter_mut().enumerate() {
+        let from = i as f32 * lag;
+        cli.open = glide(span(down, (from, from + each)));
+        cli.y = y;
+        y += HEAD + (HEAD_GAP + windows_height(cli.rings.len())) * cli.open;
+        if i + 1 < count {
+            y += lerp(FOLDED, APART, cli.open);
+        }
+    }
+    let lines = y + CARD_PAD + FILLET;
+    Opened {
+        top: (rested + KEEP - folded).clamp(0.0, (bar - folded).max(0.0)) * travel,
+        height: lerp(bar, lines, travel),
+        width: lerp(WIDTH, CARD, glide(span(p, WIDEN))),
+        travel,
+        listed,
+    }
+}
+
 impl crate::view::panels::usage::Host for Edge {
     fn usage_state(&self) -> &State {
         &self.view
@@ -720,7 +824,7 @@ impl Edge {
             hover: false,
             reveal: 0.0,
             slide: None,
-            fit: Cell::new(PREVIEW),
+            rested: 0.0,
             press_watch: PressWatch::default(),
             computer: None,
             primary_name: crate::theme::tr("主服务器"),
@@ -746,33 +850,55 @@ impl Edge {
         }
     }
 
-    /// Where the window and the slab are at `grow`: the bar's top stays put and the card's is
-    /// kept on screen, the slab growing left from the bezel and from one top to the other.
+    /// The card under a resting pointer, as far as it has opened.
+    fn opened(&self) -> Opened {
+        opened(
+            &self.rings,
+            self.computer.is_some(),
+            self.reveal,
+            self.rested,
+        )
+    }
+
+    /// Where the window and the slab are: the bar or the card a resting pointer opens, and at
+    /// `grow` the page, kept on screen, the slab growing left from the bezel and from one top
+    /// to the other.
     fn layout(&self, bottom: impl Fn(f32) -> Option<f32>) -> Geo {
         let bar = height(&self.rings);
         let bar_top = fit_with_limit(self.at, bottom(bar));
-        let rest = WIDTH + self.reveal;
+        let card = self.opened();
+        // The window holds the card fully open wherever the pointer rests, so it never resizes
+        // under it.
+        let low = opened(&self.rings, self.computer.is_some(), 1.0, bar);
+        let reach = (low.top + low.height).max(bar);
+        let window_top = bar_top.min(fit_with_limit(self.at, bottom(reach)));
+        let rest = [
+            STRIP_WINDOW - card.width,
+            (bar_top - window_top + card.top).min(reach - card.height),
+            card.width,
+            card.height,
+        ];
         if self.grow == 0.0 && !self.open {
             return Geo {
-                top: bar_top,
-                size: (STRIP_WINDOW, bar),
-                slab: [STRIP_WINDOW - rest, 0.0, rest, bar],
+                top: window_top,
+                size: (STRIP_WINDOW, reach),
+                slab: rest,
             };
         }
-        let card = self.page(&bottom) + 2.0 * (FILLET + INSET);
-        let card_top = fit_with_limit(self.at, bottom(card));
-        let top = bar_top.min(card_top);
+        let page = self.page(&bottom) + 2.0 * (FILLET + INSET);
+        let page_top = fit_with_limit(self.at, bottom(page));
+        let top = window_top.min(page_top);
         let e = ease(self.grow);
-        let wide = self.card();
-        let width = lerp(rest, wide, e);
+        let wide = self.card().max(CARD);
+        let width = lerp(rest[2], self.card(), e);
         Geo {
             top,
-            size: (LEFT + wide, (bar_top + bar).max(card_top + card) - top),
+            size: (LEFT + wide, (window_top + reach).max(page_top + page) - top),
             slab: [
                 LEFT + wide - width,
-                lerp(bar_top, card_top, e) - top,
+                lerp(window_top + rest[1], page_top, e) - top,
                 width,
-                lerp(bar, card, e),
+                lerp(rest[3], page, e),
             ],
         }
     }
@@ -812,9 +938,9 @@ impl Edge {
         let _ = std::fs::write(&self.place, self.at.round().to_string());
     }
 
-    fn slide_to(&mut self, width: f32) {
-        if self.slide.map_or(self.reveal, |(_, to, _)| to) != width {
-            self.slide = Some((self.reveal, width, Instant::now()));
+    fn slide_to(&mut self, to: f32) {
+        if self.slide.map_or(self.reveal, |(_, to, _)| to) != to {
+            self.slide = Some((self.reveal, to, Instant::now()));
         }
     }
 
@@ -822,16 +948,19 @@ impl Edge {
         let Some((from, to, start)) = self.slide else {
             return false;
         };
-        let t = if self.view.motion.reduced_motion() {
+        // The moves ease themselves, so the card's own clock runs evenly.
+        let whole = if to > from { OPEN } else { CLOSE };
+        let span = whole.as_secs_f32() * (to - from).abs() * slowed();
+        let t = if span == 0.0 || self.view.motion.reduced_motion() {
             1.0
         } else {
-            (start.elapsed().as_secs_f32() / GROW.as_secs_f32()).min(1.0)
+            (start.elapsed().as_secs_f32() / span).min(1.0)
         };
         if t >= 1.0 {
             self.reveal = to;
             self.slide = None;
         } else {
-            self.reveal = lerp(from, to, ease(t));
+            self.reveal = lerp(from, to, t);
         }
         true
     }
@@ -985,7 +1114,8 @@ pub(crate) fn ring_mark(k: &rune_kit::Kit, ring: &Ring, size: f32) -> El {
         ))
 }
 
-fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
+/// Under a ring at rest: what is left, and the window or model it is for.
+fn ring_words(k: &rune_kit::Kit, ring: &Ring) -> El {
     // The usage page's colours: red at 10% or less, amber at 25% or less.
     let ink = match ring.left {
         0..=10 => crate::theme::danger(k),
@@ -1005,13 +1135,7 @@ fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
             .truncate()
             .a11y_hidden()
     });
-    col()
-        .gap(DROP)
-        .items_center()
-        .role("progressbar")
-        .label(ring.tip.clone())
-        .child(ring_mark(k, ring, RING).key(format!("usage-edge-ring-{}", ring.key)))
-        .child(col().items_center().child(share).children(name))
+    col().w(WIDTH).items_center().child(share).children(name)
 }
 
 /// Each frame: opens the card after a lone click, grows or folds the slab, and cuts the
@@ -1366,98 +1490,175 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     if opacity < 0.5 { clip.inert() } else { clip }
 }
 
-/// What a ring's line calls it: the CLI, and the pool or model the ring doesn't name itself.
-fn line_title(ring: &Ring) -> String {
-    if ring.name.is_none() && ring.title != ring.display_label {
-        format!("{}\u{2003}{}", ring.title, ring.display_label)
-    } else {
-        ring.title.clone()
-    }
-}
-
-/// The lines' width: the longest name with its reset, and the other computer's name, up to
-/// [`PREVIEW`].
-fn lines_width(edge: &Edge, k: &rune_kit::Kit) -> f32 {
-    let wide = |words: &str, style| rune::text::measure(words, &[], style, None).0;
-    let name = crate::theme::font(k, 13.0, 500.0);
-    let reset = crate::theme::tnum(crate::theme::font(k, 12.0, 400.0));
-    let lines = edge.rings.iter().map(|ring| {
-        let reset = if ring.reset.is_empty() {
-            0.0
-        } else {
-            LINE_GAP + wide(&ring.reset, reset)
-        };
-        wide(&line_title(ring), name) + reset
-    });
-    let computer = edge
-        .computer
+/// The bar, and the card it opens into: each ring with its share under it; on the way, each
+/// travelling left to its CLI's name row, where the first becomes the CLI's tile and the rest
+/// fade into it; and under each name the CLI's windows, unfolding. The card says only what the
+/// rings already do, so opening it never reads a report or shows a hidden subscription.
+fn face(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
+    let card = edge.opened();
+    let travel = card.travel;
+    let half = lerp(TRAVEL.0, TRAVEL.1, 0.5);
+    // The words under a ring go as it leaves; the names come as it arrives.
+    let under = 1.0 - ease(span(edge.reveal, (TRAVEL.0, half)));
+    let named = ease(span(edge.reveal, (lerp(half, TRAVEL.1, 0.3), TRAVEL.1)));
+    let size = lerp(RING, HEAD, travel);
+    // The slab's top comes down over the first rings as it tightens: they ride under its curve.
+    let inside = FILLET + 2.0 + size / 2.0;
+    let mut face = rune::el()
+        .size(w, edge.geo.slab[3])
+        .absolute(0.0, 0.0)
+        .opacity(opacity);
+    // Each ring's top down the bar's column, which the slab's top may since have left.
+    let rest: Vec<f32> = edge
+        .rings
         .iter()
-        .map(|name| wide(name, crate::theme::font(k, 12.0, 600.0)));
-    let words = lines.chain(computer).fold(0.0, f32::max);
-    (LINE_LEFT + words + LINE_RIGHT)
-        .ceil()
-        .clamp(LABEL_START + 24.0, PREVIEW)
-}
-
-/// A line beside each ring, level with it: whose limit it is and when it resets. The ring
-/// is the meter and the share is under it, so neither is said twice. This uses only the
-/// already filtered snapshot, so hovering never reads a report or exposes a hidden subscription.
-fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
-    let fit = edge.fit.get();
-    let shown = ease(((edge.reveal - LABEL_START) / (fit - LABEL_START)).clamp(0.0, 1.0));
-    let mut lines = col()
-        .w_full()
-        .absolute(0.0, FILLET + PAD)
-        .pl(LINE_LEFT)
-        .pr(LINE_RIGHT)
-        .gap(GAP);
-    for ring in &edge.rings {
-        let height = RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 };
-        let line = row()
-            .key(format!("usage-edge-line-{}", ring.key))
-            .w_full()
-            .h(RING)
-            .min_w(0.0)
-            .center_y()
-            .gap(LINE_GAP)
-            .child(
-                text(line_title(ring))
-                    .font(crate::theme::font(k, 13.0, 500.0))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .truncate(),
-            )
-            .children((!ring.reset.is_empty()).then(|| {
-                text(ring.reset.clone())
-                    .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
-                    .color(k.c.text_muted)
-                    .max_lines(1)
-            }));
-        lines = lines.child(col().w_full().h(height).child(line));
+        .scan(0.0, |next, ring| {
+            let at = *next;
+            *next += RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 } + GAP;
+            Some(at)
+        })
+        .collect();
+    for cli in &card.listed {
+        let first = &edge.rings[cli.rings.start];
+        let name = first.title.split(" · ").next().unwrap_or_default();
+        for i in cli.rings.clone() {
+            let ring = &edge.rings[i];
+            let at = FILLET + PAD + rest[i];
+            if under > 0.0 {
+                face = face.child(
+                    ring_words(k, ring)
+                        .absolute(w - WIDTH, at + RING + DROP - card.top)
+                        .opacity(under),
+                );
+            }
+            let x = lerp(w - WIDTH / 2.0, CARD_PAD + HEAD / 2.0, travel);
+            let y = lerp(at + RING / 2.0 - card.top, cli.y + HEAD / 2.0, travel).max(inside);
+            let mut mark = rune::el()
+                .size(size, size)
+                .absolute(x - size / 2.0, y - size / 2.0);
+            // Opened, the windows below say what the rings did.
+            mark = if travel < 1.0 {
+                mark.role("progressbar").label(ring.tip.clone()).child(
+                    ring_mark(k, ring, size)
+                        .key(format!("usage-edge-ring-{}", ring.key))
+                        .absolute(0.0, 0.0)
+                        .opacity(1.0 - travel),
+                )
+            } else {
+                mark.a11y_hidden()
+            };
+            if travel > 0.0 && i == cli.rings.start {
+                mark = mark.child(
+                    crate::view::panels::providers::brands::tile(&ring.provider, size, k)
+                        .key(format!("usage-edge-tile-{}", ring.provider))
+                        .absolute(0.0, 0.0)
+                        .opacity(travel),
+                );
+            }
+            face = face.child(mark);
+        }
+        if named > 0.0 {
+            // The name rides in beside the CLI's first ring.
+            let at = FILLET + PAD + rest[cli.rings.start];
+            let x = lerp(w - WIDTH / 2.0, CARD_PAD + HEAD / 2.0, travel) + size / 2.0 + 8.0;
+            let y = lerp(at + RING / 2.0 - card.top, cli.y + HEAD / 2.0, travel).max(inside)
+                - HEAD / 2.0;
+            face = face.child(
+                row()
+                    .key(format!("usage-edge-name-{}", first.provider))
+                    .h(HEAD)
+                    .center_y()
+                    .absolute(x, y)
+                    .opacity(named)
+                    .child(
+                        text(name.to_owned())
+                            .font(crate::theme::font(k, 13.0, 600.0))
+                            .color(k.c.text_base)
+                            .max_w(CARD - 2.0 * CARD_PAD - HEAD - 8.0)
+                            .max_lines(1)
+                            .truncate(),
+                    ),
+            );
+        }
+        if cli.open > 0.0 {
+            let color = crate::theme::parse(&first.color).unwrap_or(k.c.bg_accent);
+            let windows = col().w_full().gap(WINDOW_GAP).children(
+                edge.rings[cli.rings.clone()]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ring)| {
+                        // A CLI with one window has nothing to call it but its own name.
+                        let label = if ring.display_label == name {
+                            ""
+                        } else {
+                            &ring.display_label
+                        };
+                        crate::view::panels::usage::limit_window(
+                            k,
+                            i,
+                            name,
+                            label,
+                            &ring.reset,
+                            i64::from(ring.left),
+                            color,
+                        )
+                    }),
+            );
+            let unfolding = col()
+                .key(format!("usage-edge-windows-{}", first.provider))
+                .w(CARD - 2.0 * CARD_PAD)
+                .absolute(CARD_PAD, cli.y + HEAD + HEAD_GAP)
+                .opacity(cli.open)
+                .child(windows);
+            face = face.child(if cli.open < 1.0 {
+                unfolding
+                    .h(windows_height(cli.rings.len()) * cli.open)
+                    .clip_rounded(0.0)
+            } else {
+                unfolding
+            });
+        }
     }
-    // Another computer's limits say whose they are, over the first line.
-    let computer = edge.computer.as_ref().map(|name| {
-        text(name.clone())
-            .key("usage-peek-device")
-            .font(crate::theme::font(k, 12.0, 600.0))
-            .color(k.c.text_muted)
-            .max_w(fit - LINE_LEFT - LINE_RIGHT)
-            .max_lines(1)
-            .truncate()
-            .absolute(LINE_LEFT, 4.0)
-    });
-    // Laid out at its full width and held against the rings, so the slab uncovers the lines as
-    // it slides and no word moves or cuts short on the way.
-    rune::el()
-        .key("usage-edge-peek")
-        .size(fit, height(&edge.rings))
-        .absolute(edge.reveal - fit, 0.0)
-        .opacity(opacity * shown)
-        .a11y_hidden()
-        .child(lines)
-        .children(computer)
+    // Another computer's limits say whose they are, over the first name.
+    if let Some(computer) = edge.computer.as_ref().filter(|_| named > 0.0) {
+        face = face.child(
+            text(computer.clone())
+                .key("usage-peek-device")
+                .font(crate::theme::font(k, 12.0, 600.0))
+                .color(k.c.text_muted)
+                .max_w(CARD - 2.0 * CARD_PAD)
+                .max_lines(1)
+                .truncate()
+                .absolute(CARD_PAD, FILLET + CARD_PAD)
+                .opacity(named),
+        );
+    }
+    // The computer the wheel just moved to, over the top of the rings for a moment.
+    if edge.named.is_some() && edge.reveal == 0.0 {
+        let name = edge
+            .computer
+            .clone()
+            .unwrap_or_else(|| edge.primary_name.clone());
+        face = face.child(
+            row()
+                .key("usage-edge-computer")
+                .w(WIDTH - 6.0)
+                .absolute(w - WIDTH + 3.0, FILLET)
+                .py(2.0)
+                .radius(crate::theme::radius::XS)
+                .fill(k.c.bg_base.alpha(0.9))
+                .center()
+                .child(
+                    text(name)
+                        .font(crate::theme::font(k, 12.0, 600.0))
+                        .color(k.c.text_base)
+                        .max_w(WIDTH - 12.0)
+                        .max_lines(1)
+                        .truncate(),
+                ),
+        );
+    }
+    face
 }
 
 fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
@@ -1466,7 +1667,6 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
     crate::theme::observe(&edge.view, cx);
     let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
-    edge.fit.set(lines_width(edge, &k));
     let Geo {
         size,
         slab: [x, y, w, h],
@@ -1475,53 +1675,12 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
     let e = ease(edge.grow);
     // Crossfade over the middle of the travel so the glass never flashes empty.
     let detail = ease(e);
-    let bar = edge.rings.iter().fold(
-        col()
-            .size(WIDTH, height(&edge.rings))
-            .absolute(w - WIDTH, 0.0)
-            .pt(FILLET + PAD)
-            .pb(FILLET + FOOT)
-            .gap(GAP)
-            .items_center()
-            .opacity((1.0 - 2.0 * detail).max(0.0)),
-        |bar, shown| bar.child(ring(&k, shown)),
-    );
-    // The computer the wheel just moved to, over the top of the rings for a moment.
-    let bar = if edge.named.is_some() && edge.reveal <= LABEL_START {
-        let name = edge
-            .computer
-            .clone()
-            .unwrap_or_else(|| edge.primary_name.clone());
-        bar.child(
-            row()
-                .key("usage-edge-computer")
-                .w(WIDTH - 6.0)
-                .absolute(3.0, FILLET)
-                .py(2.0)
-                .radius(crate::theme::radius::XS)
-                .fill(k.c.bg_base.alpha(0.9))
-                .center()
-                .child(
-                    text(name)
-                        .font(crate::theme::font(&k, 12.0, 600.0))
-                        .color(k.c.text_base)
-                        .max_w(WIDTH - 12.0)
-                        .max_lines(1)
-                        .truncate(),
-                ),
-        )
-    } else {
-        bar
-    };
     let slab = col()
         .key("usage-edge")
         .size(w, h)
         .absolute(x, y)
         .clip_corners([CORNER, 0.0, 0.0, CORNER])
-        .child(bar)
-        .children(
-            (edge.reveal > LABEL_START && detail < 0.5).then(|| peek(edge, &k, 1.0 - 2.0 * detail)),
-        )
+        .child(face(edge, &k, w, (1.0 - 2.0 * detail).max(0.0)))
         .children((edge.open || edge.grow > 0.0).then(|| usage_card(edge, &k, w, detail)))
         .opacity(if edge.axis == Some(Axis::Detach) {
             0.55
@@ -1533,6 +1692,11 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .role("button")
         .label(crate::theme::tr("用量"))
         .on_drag(drag)
+        .on_pointer_move_local(|edge: &mut Edge, at, _| {
+            if edge.reveal == 0.0 && edge.slide.is_none() {
+                edge.rested = at.y;
+            }
+        })
         .on_press(|edge: &mut Edge, tx: &mut rune::Tx| {
             edge.press();
             if edge.pending.is_some() {
@@ -1587,7 +1751,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .on_hover_change(|edge: &mut Edge, inside, tx| {
             if inside && !tx.pressing() && !edge.open && edge.grow == 0.0 && edge.pending.is_none()
             {
-                edge.slide_to(edge.fit.get());
+                edge.slide_to(1.0);
                 tx.wake_after(Duration::ZERO);
             }
         });
