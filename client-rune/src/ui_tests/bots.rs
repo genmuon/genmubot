@@ -3470,6 +3470,23 @@ fn what_a_job_between_bots_leaves_to_the_owner_stays_in_the_chat() {
             "execution_permission":true,"text":"写入被拒绝","exchange":{"bot":"fixture-main","name":"运营主管","job":"job"}}));
     });
     assert!(refused.contains("写入被拒绝"), "{refused}");
+    // The owner's answer to a question goes on with the job, and is still the owner's own words.
+    let answered = shown(&|s| {
+        s.messages.push(
+            json!({"id":"a","role":"user","task_id":"answer","text":"要包含退款",
+            "exchange":{"bot":"fixture-main","name":"运营主管","job":"job"}}),
+        );
+    });
+    assert!(answered.contains("要包含退款"), "{answered}");
+    assert_eq!(answered.matches("派来的活").count(), 2, "{answered}");
+    // A job that waits for its turn is not one that is done.
+    assert!(!shown(&|_| {}).contains("进行中"));
+    let queued = shown(&|s| {
+        for m in s.messages.iter_mut().filter(|m| m["task_id"] == "next") {
+            m["exchange"]["queued"] = true.into();
+        }
+    });
+    assert!(queued.contains("派来的活进行中"), "{queued}");
 }
 
 #[test]

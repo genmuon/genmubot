@@ -1845,6 +1845,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
             {
                 if task["exchange"].is_object() {
                     row["exchange"] = peer(&task["exchange"], &secrets);
+                    if task["status"] == "queued" {
+                        row["exchange"]["queued"] = json!(true);
+                    }
                 }
                 if task["reported"].is_object()
                     && row["role"] == "system"

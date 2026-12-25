@@ -97,7 +97,9 @@ fn earlier(s: &mut State) {
         .exchange
         .path()
         .and_then(|path| s.panel_cache.get(&path).cloned());
-    s.exchange.limit += PAGE;
+    // The server gives more than asked for when the job it was opened for is further back.
+    let given = held.as_ref().and_then(|held| held["limit"].as_u64());
+    s.exchange.limit = s.exchange.limit.max(given.unwrap_or(0) as usize) + PAGE;
     if let (Some(path), Some(mut held)) = (s.exchange.path(), held) {
         // What is here stays while the longer list is read.
         held["older"] = false.into();
@@ -178,7 +180,9 @@ pub(super) fn handed_line<'a>(
     let bot = face(s, &from["bot"], from);
     let (mut live, mut last) = (false, None);
     for row in rows {
-        live |= s.thinking.iter().any(|(task, ..)| row["task_id"] == **task);
+        // One waiting for its turn is not among those thinking.
+        live |= row["exchange"]["queued"] == true
+            || s.thinking.iter().any(|(task, ..)| row["task_id"] == **task);
         if row["role"] == "assistant" {
             last = Some(row);
         }
@@ -765,5 +769,9 @@ mod tests {
         assert!(longer.contains("limit=100") && s.panel_cache[&longer]["older"] == false);
         // The longer list did not come: its key is back.
         assert!(keeps(&mut s, &longer) && s.panel_cache[&longer]["older"] == true);
+        // Opened on an old job, the server went back 120: the next read asks for more than that.
+        s.panel_cache.get_mut(&longer).unwrap()["limit"] = 120.into();
+        earlier(&mut s);
+        assert!(s.exchange.path().unwrap().contains("limit=170"));
     }
 }

@@ -1027,9 +1027,10 @@ pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> 
     message_row_indexed(s, i, k, settings_width, None)
 }
 
-/// The job another Bot handed this one that `m` belongs to, unless `m` waits for the owner.
+/// The job another Bot handed this one that `m` belongs to, unless `m` waits for the owner or is
+/// what the owner said (the answer to a question goes on with the job).
 fn exchange_job(m: &Value) -> Option<&str> {
-    if matches!(m["role"].as_str(), Some("approval" | "question"))
+    if matches!(m["role"].as_str(), Some("approval" | "question" | "user"))
         || m["execution_permission"] == true
         || m["ssh_deployment_setup"] == true
     {
