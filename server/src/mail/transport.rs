@@ -1,5 +1,7 @@
 //! Bounded TLS/TCP streams, IMAP connection pooling, XOAUTH2, and POP3 transport.
 use super::*;
+use async_imap::imap_proto::{MailboxDatum, Response};
+use std::collections::HashSet;
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> Io for T {}
@@ -145,6 +147,52 @@ pub(super) async fn alive(s: &mut Imap) -> bool {
         Ok(Ok(()))
     )
 }
+/// Runs a command that reads, handing each of its answers to `each`. async-imap's own LIST,
+/// SEARCH and FETCH end alike whether the server finished, refused or hung up, so what they
+/// brought cannot be told from everything there is.
+pub(super) async fn ask(
+    s: &mut Imap,
+    command: &str,
+    mut each: impl FnMut(&Response<'_>),
+) -> Result<(), async_imap::error::Error> {
+    use async_imap::{error::Error, imap_proto::Status};
+    let id = s.run_command(command).await?;
+    while let Some(answer) = s.read_response().await? {
+        match answer.parsed() {
+            Response::Done {
+                tag,
+                status,
+                outcome,
+            } if *tag == id => {
+                let said = || format!("info: {:?}", outcome.information);
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No => Err(Error::No(said())),
+                    _ => Err(Error::Bad(said())),
+                };
+            }
+            answer => each(answer),
+        }
+    }
+    Err(Error::ConnectionLost)
+}
+/// The server took the command and would not carry it out; the session is still good.
+pub(super) fn refused(e: &async_imap::error::Error) -> bool {
+    use async_imap::error::Error;
+    matches!(e, Error::No(_) | Error::Bad(_))
+}
+/// The UIDs in the selected folder that `query` finds.
+pub(super) async fn search(s: &mut Imap, query: &str) -> Result<HashSet<u32>, String> {
+    let mut found = HashSet::new();
+    ask(s, &format!("UID SEARCH {query}"), |answer| {
+        if let Response::MailboxData(MailboxDatum::Search(uids)) = answer {
+            found.extend(uids);
+        }
+    })
+    .await
+    .map_err(failed)?;
+    Ok(found)
+}
 /// One left in `folder` that still answers: it has nothing to select. Gmail takes a seventh of a
 /// second over any command, and a letter is opened right after the list or the letter before it.
 pub(super) async fn left_in(a: &Account, folder: &str) -> Option<Imap> {
@@ -288,7 +336,7 @@ impl Pop {
             .into_iter()
             .find(|(_, uid)| uid == id)
             .map(|(n, _)| n)
-            .ok_or_else(|| "没有这封邮件".to_owned())
+            .ok_or_else(|| GONE.to_owned())
     }
     pub(super) async fn quit(mut self) -> Result<(), String> {
         self.say("QUIT").await.map(|_| ())

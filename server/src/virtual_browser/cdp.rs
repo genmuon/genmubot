@@ -339,7 +339,7 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || (a == 100 && (64..128).contains(&b))
-                || (a == 198 && (18..=19).contains(&b))
+                || fake_ip(ip)
                 || a >= 240)
         }
         IpAddr::V6(v6) => {
@@ -372,6 +372,11 @@ pub fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Where proxy apps point every host name in fake-IP mode (198.18.0.0/15). Never public.
+fn fake_ip(ip: IpAddr) -> bool {
+    matches!(ip.to_canonical(), IpAddr::V4(v4) if matches!(v4.octets(), [198, 18..=19, ..]))
+}
+
 /// Resolves `(host, port)` with a bounded timeout and fails closed unless every resolved IP is
 /// publicly routable according to [`public_ip`].
 pub async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
@@ -402,15 +407,19 @@ pub async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAdd
     .await
     .map_err(|_| "DNS lookup timed out".to_string())?
     .map_err(|_| "DNS lookup failed".to_string())?;
-    let mut resolved = Vec::new();
-    for addr in addrs {
-        if !public_ip(addr.ip()) {
-            return Err("local and private network addresses are not allowed".into());
-        }
-        resolved.push(addr);
-    }
+    all_public(addrs.collect())
+}
+
+/// What a host name came to, refused unless every address is public.
+fn all_public(resolved: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
     if resolved.is_empty() {
         return Err("DNS lookup returned no addresses".into());
+    }
+    if resolved.iter().any(|addr| fake_ip(addr.ip())) {
+        return Err("a VPN or proxy app on this computer answers DNS with placeholder (fake-IP) addresses, so the site cannot be checked; exclude Genmubot in that app or turn off its fake-IP DNS".into());
+    }
+    if resolved.iter().any(|addr| !public_ip(addr.ip())) {
+        return Err("local and private network addresses are not allowed".into());
     }
     Ok(resolved)
 }
@@ -876,13 +885,14 @@ fn fail_all_pending(pending: &PendingMap) {
 }
 
 /// Session-scoped CDP handle bound to a single bot's isolated `BrowserContext` and target page.
-#[derive(Clone)]
 pub struct CdpSession {
     client: Arc<CdpClient>,
     browser_context_id: String,
     target_id: String,
     session_id: String,
     viewport: Viewport,
+    /// The button the owner holds down, which every move until its release must name.
+    held: Mutex<Option<SurfaceButton>>,
 }
 
 impl CdpSession {
@@ -899,7 +909,12 @@ impl CdpSession {
             target_id,
             session_id,
             viewport,
+            held: Mutex::default(),
         }
+    }
+
+    fn hold(&self, button: Option<SurfaceButton>) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = button;
     }
 
     #[cfg(test)]
@@ -1220,12 +1235,16 @@ impl CdpSession {
             }
             SurfaceInput::Move { x, y, .. } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
+                let held = *self.held.lock().unwrap_or_else(|e| e.into_inner());
+                let (btn_name, buttons) = held.map_or(("none", 0), cdp_mouse_button);
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseMoved",
                         "x": px,
                         "y": py,
+                        "button": btn_name,
+                        "buttons": buttons,
                     }),
                 )
                 .await?;
@@ -1241,6 +1260,7 @@ impl CdpSession {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, buttons) = cdp_mouse_button(*button);
                 let mods = modifier_mask(modifiers);
+                self.hold(Some(*button));
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -1275,6 +1295,7 @@ impl CdpSession {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, _) = cdp_mouse_button(*button);
                 let mods = modifier_mask(modifiers);
+                self.hold(None);
                 self.send(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -1390,19 +1411,8 @@ impl CdpSession {
     }
 
     async fn dispatch_key_down(&self, spec: &KeySpec) -> Result<(), CdpError> {
-        let mut down = json!({
-            "type": "rawKeyDown",
-            "key": spec.key,
-            "code": spec.code,
-            "modifiers": spec.modifiers,
-            "windowsVirtualKeyCode": spec.vk_code,
-            "nativeVirtualKeyCode": spec.vk_code,
-        });
-        if let Some(ref text) = spec.text {
-            down["text"] = json!(text);
-            down["unmodifiedText"] = json!(text);
-        }
-        self.send("Input.dispatchKeyEvent", down).await?;
+        self.send("Input.dispatchKeyEvent", key_down_event(spec))
+            .await?;
         Ok(())
     }
 
@@ -1561,6 +1571,27 @@ pub struct KeySpec {
     pub text: Option<String>,
 }
 
+fn key_down_event(spec: &KeySpec) -> Value {
+    // Only "keyDown" goes on to the key press that types the text or submits the form.
+    let mut down = json!({
+        "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
+        "key": spec.key,
+        "code": spec.code,
+        "modifiers": spec.modifiers,
+        "windowsVirtualKeyCode": spec.vk_code,
+        "nativeVirtualKeyCode": spec.vk_code,
+    });
+    if let Some(ref text) = spec.text {
+        down["text"] = json!(text);
+        down["unmodifiedText"] = json!(text);
+    }
+    // The system, not the page, turns a real cmd+a into this; a sent key has to name it.
+    if spec.modifiers == 4 && spec.key.eq_ignore_ascii_case("a") {
+        down["commands"] = json!(["selectAll"]);
+    }
+    down
+}
+
 pub fn parse_key_spec(raw: &str) -> KeySpec {
     let mut modifiers: u32 = 0;
     let parts: Vec<&str> = raw
@@ -1597,7 +1628,7 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
             code: "Enter".into(),
             vk_code: 13,
             modifiers,
-            text: Some("\r".into()),
+            text: text_allowed.then(|| "\r".into()),
         },
         "tab" => KeySpec {
             key: "Tab".into(),
@@ -1632,7 +1663,7 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
             code: "Space".into(),
             vk_code: 32,
             modifiers,
-            text: Some(" ".into()),
+            text: text_allowed.then(|| " ".into()),
         },
         "arrowup" | "up" => KeySpec {
             key: "ArrowUp".into(),
@@ -1728,9 +1759,14 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
                 } else {
                     main.to_owned()
                 };
-                let text = text_allowed.then(|| main.to_owned());
+                let key = if modifiers == 8 {
+                    main.to_ascii_uppercase()
+                } else {
+                    main.to_owned()
+                };
+                let text = text_allowed.then(|| key.clone());
                 KeySpec {
-                    key: main.to_owned(),
+                    key,
                     code,
                     vk_code: vk,
                     modifiers,
@@ -1853,6 +1889,21 @@ mod tests {
                 "expected non-public IP to be blocked: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn a_host_name_with_a_placeholder_address_is_refused_with_the_reason() {
+        let said = |ips: &[&str]| {
+            let at = |ip: &&str| SocketAddr::new(ip.parse().unwrap(), 443);
+            all_public(ips.iter().map(at).collect())
+        };
+        assert_eq!(said(&["8.8.8.8", "1.1.1.1"]).unwrap().len(), 2);
+        assert!(said(&["fd00::1", "198.18.0.5"])
+            .unwrap_err()
+            .contains("fake-IP"));
+        assert!(said(&["8.8.8.8", "10.0.0.1"])
+            .unwrap_err()
+            .contains("private"));
     }
 
     #[tokio::test]
@@ -2059,7 +2110,20 @@ mod tests {
             assert_eq!(shifted_spec.text.as_deref(), Some(shifted), "shift+{name}");
         }
 
+        assert_eq!(parse_key_spec("shift+a").text.as_deref(), Some("A"));
+        assert_eq!(parse_key_spec("return").text.as_deref(), Some("\r"));
+
         // Modifiers with chords suppress text insertion.
+        for raw in ["cmd+a", "ctrl+enter", "alt+space"] {
+            assert_eq!(parse_key_spec(raw).text, None, "{raw}");
+        }
+        let commands = |raw: &str| key_down_event(&parse_key_spec(raw))["commands"].clone();
+        for raw in ["cmd+a", "meta+A"] {
+            assert_eq!(commands(raw), json!(["selectAll"]), "{raw}");
+        }
+        for raw in ["a", "ctrl+a", "cmd+shift+a", "cmd+c"] {
+            assert!(commands(raw).is_null(), "{raw}");
+        }
         let chord = parse_key_spec("cmd+shift+leftbracket");
         assert_eq!(chord.code, "BracketLeft");
         assert_eq!(chord.vk_code, 219);

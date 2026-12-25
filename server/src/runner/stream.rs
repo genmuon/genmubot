@@ -170,13 +170,9 @@ pub fn key_refused(text: &str) -> bool {
     KEY_REFUSED_MARKERS.iter().any(|said| text.contains(said))
 }
 
-/// Transient upstream/overload/network/timeout failures eligible for automatic failover.
-/// Strictly excludes auth/client 4xx, key refusal, sandbox restrictions, context limits, and
-/// safety/refusal stops.
-pub(super) fn upstream_error_hit(text: &str) -> bool {
-    if key_refused(text) || rejection(text).is_some() {
-        return false;
-    }
+/// Failures another try cannot mend: auth/client 4xx, key refusal, sandbox restrictions,
+/// context limits, and safety/refusal stops.
+pub(crate) fn permanent_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const PERMANENT_MARKERS: &[&str] = &[
         "invalid_api_key",
@@ -189,13 +185,20 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
         "response refused",
         "safety",
     ];
-    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
+    key_refused(text)
+        || rejection(text).is_some()
+        || PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
         || ["400", "401", "403", "404"]
             .iter()
             .any(|code| crate::has_http_status_indicator(&lower, code))
-    {
+}
+
+/// Transient upstream/overload/network/timeout failures eligible for automatic failover.
+pub(crate) fn upstream_error_hit(text: &str) -> bool {
+    if permanent_failure(text) {
         return false;
     }
+    let lower = text.to_ascii_lowercase();
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",
@@ -203,6 +206,7 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
         "service unavailable",
         "gateway timeout",
         "stream timed out",
+        "insufficient_system_resource",
         "api error: network ",
         // A built-in API runner's stream that broke again on its single replay. The colon
         // keeps out Claude Code's own `is_api_error_message` and `api_error_*` keys.
@@ -315,8 +319,9 @@ struct Retell {
     /// For a resumed Antigravity session the terminal counters may include earlier turns.
     agy_steps: std::collections::BTreeMap<u64, Option<AgyUsage>>,
     agy_steps_incomplete: bool,
-    /// OpenCode's tokens over every step, input then output, told the way Claude tells them.
-    usage: [i64; 2],
+    /// OpenCode's tokens over every step, told the way Claude tells them: input, cache read,
+    /// cache write and output, then the last step's whole prompt.
+    usage: [i64; 5],
 }
 #[derive(Clone, Copy, Default)]
 struct AgyUsage {
@@ -432,13 +437,20 @@ impl Retell {
         } else {
             self.error.clone().unwrap_or_default()
         };
+        let [input, read, write, output, context] = self.usage;
         json!({
             "type":"result",
             "subtype": if success { "success" } else { "error_during_execution" },
             "is_error": !success,
             "result": text,
             "session_id": self.session,
-            "usage": {"input_tokens": self.usage[0], "output_tokens": self.usage[1]},
+            "usage": {
+                "input_tokens": input,
+                "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write,
+                "output_tokens": output,
+                "context_tokens": context,
+            },
         })
     }
     fn begin(&mut self, session: &Value) -> Vec<Value> {
@@ -592,8 +604,20 @@ impl Retell {
             Some("step_finish") => {
                 self.stopped = part["reason"] != "tool-calls";
                 let n = |path: &str| part.pointer(path).and_then(Value::as_i64).unwrap_or(0);
-                self.usage[0] += n("/tokens/input") + n("/tokens/cache/write");
-                self.usage[1] += n("/tokens/output") + n("/tokens/reasoning");
+                let prompt = [
+                    n("/tokens/input"),
+                    n("/tokens/cache/read"),
+                    n("/tokens/cache/write"),
+                ];
+                for (sum, tokens) in self.usage.iter_mut().zip(prompt) {
+                    *sum += tokens;
+                }
+                self.usage[3] += n("/tokens/output") + n("/tokens/reasoning");
+                // A step that reports no tokens leaves the last known prompt size.
+                let context = prompt.iter().sum();
+                if context > 0 {
+                    self.usage[4] = context;
+                }
             }
             Some("error") => {
                 self.error = v
@@ -638,19 +662,6 @@ pub fn final_reply(provider: &str, v: &Value) -> Option<String> {
     text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }
 
-const USAGE_COUNTERS: [&str; 10] = [
-    "input_tokens",
-    "output_tokens",
-    "cached_input_tokens",
-    "cache_write_input_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-    "reported_cache_read_tokens",
-    "thinking_tokens",
-    "context_tokens",
-    "context_window",
-];
-
 const USAGE_KEYS: [&str; 11] = [
     "input_tokens",
     "output_tokens",
@@ -673,8 +684,9 @@ pub fn terminal_usage(value: &Value) -> Option<Value> {
         return None;
     }
     let usage = &value["usage"];
-    let mut counters: serde_json::Map<String, Value> = USAGE_COUNTERS
+    let mut counters: serde_json::Map<String, Value> = USAGE_KEYS
         .into_iter()
+        .filter(|key| *key != "api_bridge")
         .filter_map(|key| Some((key.to_owned(), json!(usage[key].as_i64()?.max(0)))))
         .collect();
     let has_usage = counters.contains_key("reported_cache_read_tokens")
@@ -1189,7 +1201,8 @@ impl Sink {
                 line = value.to_string().into_bytes();
             }
             self.summary.observe(&self.provider, value);
-            if self.summary.terminal_success {
+            // A failed result ends the turn too. An `error` alone may be a reconnect notice.
+            if self.summary.terminal_success || value["type"] == "result" {
                 if let Some(ended) = &self.ended {
                     ended.notify_one();
                 }

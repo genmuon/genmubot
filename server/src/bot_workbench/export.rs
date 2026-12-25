@@ -4,7 +4,6 @@ use crate::attachments::workspace_files as workspace_fs;
 use std::collections::HashSet;
 
 const EXPORT_DIR: &str = "对话导出";
-const MAX_EXPORT_ENTRIES: usize = 2000;
 const MAX_EXPORT_BYTES: usize = 2 * 1024 * 1024;
 const TRUNCATION_NOTE: &str = "\n---\n\n> 内容过长，后续记录已截断。\n";
 
@@ -132,33 +131,30 @@ pub fn render_thread_markdown(
            AND {} = ?2
            AND {}
            AND (e.kind IS NOT 'output' OR json_extract(e.data, '$.type') IS NOT 'stream_event')
-         ORDER BY ce.id ASC
-         LIMIT ?3",
+         ORDER BY ce.id ASC",
         threads::entry_shown("ce.task_id", "ce.bot_id"),
         execution::VISIBLE_USER_ENTRY_SQL
     );
     let mut stmt = c.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![bot_id, thread, (MAX_EXPORT_ENTRIES + 1) as i64],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        },
-    )?;
+    let rows = stmt.query_map(params![bot_id, thread], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
 
     let mut turns = Vec::new();
     let mut tasks_with_spoken = HashSet::new();
     let mut truncated = false;
-    for (scanned, row) in rows.enumerate() {
-        if scanned >= MAX_EXPORT_ENTRIES {
+    let mut collected = 0;
+    for row in rows {
+        if collected > MAX_EXPORT_BYTES {
             truncated = true;
             break;
         }
@@ -167,10 +163,9 @@ pub fn render_thread_markdown(
             let body = execution::user_message_text(payload.as_deref(), content);
             let body = body.trim();
             if !body.is_empty() {
-                turns.push(ExportTurn::User {
-                    ts,
-                    body: crate::upgrade::without_secrets(body),
-                });
+                let body = crate::upgrade::without_secrets(body);
+                collected += body.len();
+                turns.push(ExportTurn::User { ts, body });
             }
         } else if event_kind.as_deref() == Some("output") {
             let Some(data) = event_data.as_deref() else {
@@ -189,18 +184,21 @@ pub fn render_thread_markdown(
             match extracted {
                 execution::OutputText::Spoken(text) => {
                     tasks_with_spoken.insert(task_id);
-                    turns.push(ExportTurn::BotSpoken {
-                        speaker,
-                        ts,
-                        body: crate::upgrade::without_secrets(text.trim()),
-                    });
+                    let body = crate::upgrade::without_secrets(text.trim());
+                    collected += body.len();
+                    turns.push(ExportTurn::BotSpoken { speaker, ts, body });
                 }
+                // Usually repeats the reply already collected.
+                execution::OutputText::ResultFallback(_)
+                    if tasks_with_spoken.contains(&task_id) => {}
                 execution::OutputText::ResultFallback(text) => {
+                    let body = crate::upgrade::without_secrets(text.trim());
+                    collected += body.len();
                     turns.push(ExportTurn::BotResultFallback {
                         task_id,
                         speaker,
                         ts,
-                        body: crate::upgrade::without_secrets(text.trim()),
+                        body,
                     });
                 }
             }
@@ -613,5 +611,37 @@ mod tests {
                 "must never write through symlinked export dir"
             );
         }
+    }
+
+    #[test]
+    fn only_the_size_of_the_text_cuts_an_export_short() {
+        let (a, _dir) = crate::tests::with_bot();
+        let c = a.db();
+        let entry = |task: &str, data: Value| {
+            crate::event(&c, task, "output", data).unwrap();
+        };
+        let task = insert_from(&a, &c, "b", "tools", "First question", "", "{}", "user").unwrap();
+        for _ in 0..2100 {
+            entry(
+                &task,
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}),
+            );
+        }
+        insert_from(&a, &c, "b", "last", "Newest question", "", "{}", "user").unwrap();
+        let (_, markdown) = render_thread_markdown(&a, &c, "b", "").unwrap();
+        assert!(markdown.contains("First question") && markdown.contains("Newest question"));
+        assert!(!markdown.contains(TRUNCATION_NOTE));
+
+        let long = "word ".repeat(200_000);
+        for n in 0..3 {
+            let text = format!("Long {n} {long}");
+            entry(
+                &task,
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}),
+            );
+        }
+        let (_, markdown) = render_thread_markdown(&a, &c, "b", "").unwrap();
+        assert!(markdown.contains("Long 1") && !markdown.contains("Long 2"));
+        assert!(markdown.ends_with(TRUNCATION_NOTE) && markdown.len() <= MAX_EXPORT_BYTES);
     }
 }

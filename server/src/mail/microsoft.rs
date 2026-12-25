@@ -150,6 +150,7 @@ async fn complete(
         params![island, address.chars().take(24).collect::<String>()],
     )
     .map_err(|error| error.to_string())?;
+    a.sync.bump_islands();
     Ok(())
 }
 
@@ -399,7 +400,9 @@ mod tests {
         );
         assert!(f.kept().is_empty());
 
+        let announced = f.a.sync.islands_revision();
         assert_eq!(finish(&f.a, Some("first"), &state, None).await, Some(true));
+        assert!(f.a.sync.islands_revision() > announced);
         {
             let forms = f.forms.lock().unwrap();
             assert_eq!(forms.len(), 1);
@@ -511,6 +514,48 @@ mod tests {
         f.slow.1.notify_one();
         asking.await.unwrap().unwrap();
         assert!(f.kept().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_tab_or_a_stopped_request_loses_no_token_microsoft_has_handed_out() {
+        use tower::ServiceExt;
+        let a = crate::solo_app();
+        let f = fixture(&a).await;
+        let (_, state) = f.begin();
+        let back = axum::http::Request::builder()
+            .uri(format!("/api/oauth/callback?code=slow&state={state}"))
+            .header("host", format!("localhost:{}", crate::port()))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let tab = tokio::spawn(crate::router(f.a.clone()).oneshot(back));
+        f.slow.0.notified().await;
+        tab.abort();
+        assert!(tab.await.unwrap_err().is_cancelled());
+        f.slow.1.notify_one();
+        let checked = async {
+            loop {
+                match f.wait(&state).await {
+                    Ok(reply) if reply == json!({"pending": true}) => {
+                        tokio::task::yield_now().await
+                    }
+                    done => break done,
+                }
+            }
+        };
+        let checked = tokio::time::timeout(Duration::from_secs(20), checked).await;
+        assert!(checked.unwrap().is_ok());
+        assert_eq!(f.kept()["access_token"], "slow");
+
+        f.expire("refresh-slow");
+        let (a, vault) = (f.a.clone(), key(&f.island));
+        let asking = tokio::spawn(async move { a.connectors.microsoft_mail(&vault).await });
+        f.slow.0.notified().await;
+        asking.abort();
+        assert!(asking.await.unwrap_err().is_cancelled());
+        f.slow.1.notify_one();
+        let next = f.a.connectors.microsoft_mail(&key(&f.island)).await;
+        assert_eq!(next.unwrap(), "late");
+        assert_eq!(f.kept()["refresh_token"], "refresh-late");
     }
 
     #[tokio::test]

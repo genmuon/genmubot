@@ -43,7 +43,7 @@ async fn stopping_a_room_stops_pending_routes_and_member_turns() {
         bot_workbench::enqueue(&a, &mut c, &room, "first", "hello", "hello", "user").unwrap();
     let second =
         bot_workbench::enqueue(&a, &mut c, &room, "second", "again", "again", "user").unwrap();
-    let member = bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap();
+    let member = bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap();
     let private =
         bot_workbench::enqueue(&a, &mut c, "b", "private", "private", "private", "user").unwrap();
     let stopped = [
@@ -118,7 +118,7 @@ async fn roster_changes_wait_for_running_and_queued_assignments() {
 async fn a_removed_member_cannot_receive_a_queued_room_brief() {
     let (a, _dir, room) = room_fixture().await;
     let c = a.db.lock().unwrap();
-    let message = bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap();
+    let message = bot_workbench::room_turn(&a, &c, "b", &room, 0, "").unwrap();
     let task_id = task_for(&c, &message);
     c.execute(
         "DELETE FROM room_members WHERE room_id=?1 AND bot_id='b'",
@@ -176,7 +176,7 @@ async fn group_attachment_paths_survive_a_long_message() {
     )
     .unwrap();
     let tx = c.transaction().unwrap();
-    let message = bot_workbench::room_turn(&a, &tx, "a", &room, 0).unwrap();
+    let message = bot_workbench::room_turn(&a, &tx, "a", &room, 0, "").unwrap();
     tx.commit().unwrap();
     let task: String = c
         .query_row(
@@ -210,7 +210,7 @@ async fn room_history_lists_paths_without_copying_files() {
     // The commander hears the message once and is handed the file then.
     let first = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
     );
     brief(&a, &c, &first).unwrap().unwrap();
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&first])
@@ -221,7 +221,7 @@ async fn room_history_lists_paths_without_copying_files() {
     // Starting over, it hears the message again with the file it already has.
     let next = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
     );
     brief(&a, &c, &next).unwrap().unwrap();
     let fresh = bot_workbench::RunPlan::default();
@@ -239,7 +239,7 @@ async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_ot
     let mut c = a.db.lock().unwrap();
     let group = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
     );
     let own = bot_workbench::enqueue(&a, &mut c, "a", "own", "own", "own", "user").unwrap();
     let own = task_for(&c, &own);
@@ -258,7 +258,7 @@ async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_ot
     )
     .unwrap();
     // Writing to the member alone stops only its own chat: the group's round goes on.
-    let (_, halted) = bot_workbench::steer_as(&a, &c, "a", "", "hi", None).unwrap();
+    let (_, halted) = bot_workbench::steer_as(&c, "a", "", "hi", None).unwrap();
     assert_eq!(halted.as_deref(), Some(own.as_str()));
     assert_eq!(task(&c, &group).unwrap()["status"], "running");
     // A new round in the group cuts short only what the member is saying there.
@@ -279,7 +279,7 @@ async fn a_long_group_message_reaches_the_members_whole() {
         .unwrap();
     let turn = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
     );
     let brief = brief(&a, &c, &turn).unwrap().unwrap();
     assert!(brief.contains("结尾"));
@@ -328,7 +328,7 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
         let c = a.db();
         task_for(
             &c,
-            &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+            &bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap(),
         )
     };
     let mut meta = load_worker_task_meta(&a, &next, "a");
@@ -486,7 +486,10 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
     let (a, _dir, room) = room_fixture().await;
     let c = a.db();
     let starts = |c: &Connection| {
-        let turn = task_for(c, &bot_workbench::room_turn(&a, c, "a", &room, 0).unwrap());
+        let turn = task_for(
+            c,
+            &bot_workbench::room_turn(&a, c, "a", &room, 0, "").unwrap(),
+        );
         brief(&a, c, &turn).unwrap().unwrap();
         turn
     };
@@ -639,7 +642,7 @@ async fn a_group_cannot_become_the_main_bot_or_take_an_engine() {
 async fn personal_receipts_for_a_group_reply_belong_to_the_room() {
     let (a, _dir, room) = room_fixture().await;
     let c = a.db();
-    let message = bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap();
+    let message = bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap();
     let task = task_for(&c, &message);
     event(
         &c,
@@ -663,7 +666,7 @@ async fn a_members_group_reply_shows_in_the_rooms_conversation() {
     let (a, _dir, room) = room_fixture().await;
     {
         let c = a.db();
-        let message = bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap();
+        let message = bot_workbench::room_turn(&a, &c, "a", &room, 0, "").unwrap();
         let task = task_for(&c, &message);
         event(
             &c,
@@ -719,7 +722,7 @@ fn speaks(a: &App, room: &str, member: &str) -> String {
     let c = a.db();
     let turn = task_for(
         &c,
-        &bot_workbench::room_turn(a, &c, member, room, 0).unwrap(),
+        &bot_workbench::room_turn(a, &c, member, room, 0, "").unwrap(),
     );
     c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&turn])
         .unwrap();

@@ -5,6 +5,7 @@ use genmubot_widget::{canonical_json, Manifest, Widget};
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 const NAME_LIMIT: usize = 24;
 const ISLAND_SAFETY_LIMIT: usize = 64;
@@ -186,11 +187,23 @@ pub fn asks(manifest: &Value) -> Vec<String> {
         } else if need == "schedule" {
             out.push(format!(
                 "每 {} 分钟在后台运行一次，可能给你发提醒",
-                manifest["schedule"]["every"].as_u64().unwrap_or(0) / 60
+                schedule_seconds(manifest) / 60
             ));
         }
     }
     out
+}
+
+/// How often a widget runs in the background. The interval may be computed and not whole.
+fn schedule_seconds(manifest: &Value) -> u64 {
+    let every = manifest["schedule"]["every"].as_f64().unwrap_or(0.0);
+    every.max(300.0) as u64
+}
+
+/// By the wall clock: a computer asleep in between has not stopped the interval. A last run in
+/// the future means the clock was set back.
+fn schedule_due(last: Option<&SystemTime>, every: u64) -> bool {
+    last.is_none_or(|t| t.elapsed().unwrap_or(Duration::MAX).as_secs() >= every)
 }
 
 pub fn capability_hash(manifest: &Value) -> String {
@@ -869,7 +882,9 @@ async fn fetch_checked(
     let mut req = client(uses_secret, allow_http).request(method, url);
     for (key, value) in hdrs.into_iter().flatten() {
         let mut val = value.as_str().unwrap_or("").to_owned();
-        while let Some(start) = val.find("{secret:") {
+        // Never inside what was filled in: a secret may itself read like a placeholder.
+        let mut from = 0;
+        while let Some(start) = val[from..].find("{secret:").map(|at| from + at) {
             let end = val[start..]
                 .find('}')
                 .map(|e| start + e)
@@ -882,6 +897,7 @@ async fn fetch_checked(
                 .get(name)
                 .ok_or_else(|| forbidden(format!("needs_secret:{name}")))?;
             val.replace_range(start..=end, secret);
+            from = start + secret.len();
         }
         req = req.header(key, val);
     }
@@ -1282,7 +1298,7 @@ pub async fn request(
 
 pub fn spawn_scheduler(a: App) {
     tokio::spawn(async move {
-        let mut last: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut last: HashMap<String, SystemTime> = HashMap::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             if a.shutting_down.load(Ordering::SeqCst) {
@@ -1297,14 +1313,20 @@ pub fn spawn_scheduler(a: App) {
                     .and_then(|mut q| Ok(q.query_map([], |r| Ok((r.get::<_, String>(0)?, Stored::from_row(r, 1)?)))?.filter_map(Result::ok).collect::<Vec<_>>()))
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|(id, s)| s.may_run() && last.get(id).is_none_or(|t| t.elapsed().as_secs() >= s.manifest["schedule"]["every"].as_u64().unwrap_or(0).max(300)))
+                    .filter(|(id, s)| s.may_run() && schedule_due(last.get(id), schedule_seconds(&s.manifest)))
                     .collect()
             };
-            for (id, s) in due {
+            for (id, _) in due {
                 if !a.accepting_work() {
                     break;
                 }
-                run_due(&a, &mut last, id, s).await;
+                // The ones before it took their time: run it on what it holds now.
+                let Ok(s) = stored(&a.read_db(), &id) else {
+                    continue;
+                };
+                if s.may_run() {
+                    run_due(&a, &mut last, id, s).await;
+                }
             }
         }
     });
@@ -1315,8 +1337,8 @@ enum ScheduleOutcome {
     Deferred,
 }
 
-async fn run_due(a: &App, last: &mut HashMap<String, std::time::Instant>, id: String, s: Stored) {
-    let started = std::time::Instant::now();
+async fn run_due(a: &App, last: &mut HashMap<String, SystemTime>, id: String, s: Stored) {
+    let started = SystemTime::now();
     match run_schedule(a, &id, s).await {
         Ok(ScheduleOutcome::Deferred) => return,
         Ok(ScheduleOutcome::Finished) => a.schedule_errors.clear(&id),
@@ -1341,15 +1363,25 @@ async fn run_schedule(a: &App, id: &str, s: Stored) -> Result<ScheduleOutcome, S
         _ = a.hooks.policy().policy_changed(a, policy.clone()) => return Ok(ScheduleOutcome::Deferred),
         effects = schedule_effects(a, id, &s, policy.as_ref()) => effects,
     };
-    let c = a.db.lock().unwrap();
+    let c = a.db();
     a.hooks
         .policy()
         .with_policy(a, policy.as_ref(), || {
             if !bot_config::widgets_enabled(&c, &s.bot) {
                 return Ok(ScheduleOutcome::Deferred);
             }
+            // The owner or the Bot changed the widget meanwhile: that stays, and it runs again.
+            let Ok(now) = stored(&c, id) else {
+                return Ok(ScheduleOutcome::Deferred);
+            };
+            if now.version != s.version {
+                return Ok(ScheduleOutcome::Deferred);
+            }
             let effects = effects?;
             if let Some(kept) = effects.get("keep") {
+                if now.dv() != s.dv() {
+                    return Ok(ScheduleOutcome::Deferred);
+                }
                 update_kept(a, &c, id, None, &kept.to_string()).map_err(|e| e.to_string())?;
             }
             a.reminders

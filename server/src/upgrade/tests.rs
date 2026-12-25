@@ -1143,3 +1143,57 @@ fn upgrade_uses_the_preview_fields_without_changing_the_wire_format() {
         );
     }
 }
+
+#[test]
+fn memory_files_past_the_limits_are_reported_once_and_the_index_is_taken() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/-work-app");
+    let memory = project.join("memory");
+    fs::create_dir_all(&memory).unwrap();
+    let line = json!({"type":"user","cwd":"/work/app","message":{"content":"hello"}});
+    for chat in ["one", "two"] {
+        fs::write(project.join(format!("{chat}.jsonl")), format!("{line}\n")).unwrap();
+    }
+    for n in 0..import_formats::MAX_MEMORY_ITEMS - 1 {
+        fs::write(memory.join(format!("{n:03}.md")), "note").unwrap();
+    }
+    fs::write(memory.join("000-binary.md"), [0xff, 0xfe]).unwrap();
+    fs::write(memory.join("000-large.md"), "x".repeat(MEMORY_LIMIT)).unwrap();
+    fs::write(memory.join("MEMORY.md"), "index").unwrap();
+    fs::write(memory.join("zzz.md"), "one too many").unwrap();
+    let roots = Roots::from_profile(&crate::service::Profile {
+        home: home.path().into(),
+        codex: home.path().join(".codex"),
+        claude: home.path().join(".claude"),
+        history: Some(home.path().into()),
+    })
+    .unwrap();
+    let pick = |id: &str| Pick {
+        provider: "claude".into(),
+        id: id.into(),
+    };
+    let input = MigrationInput {
+        chats: vec![pick("one"), pick("two")],
+        ..MigrationInput::default()
+    };
+    let gathered = gather_migration(Some(&roots), &input).unwrap();
+    assert_eq!(gathered.memory.len(), import_formats::MAX_MEMORY_ITEMS);
+    assert!(gathered
+        .memory
+        .values()
+        .any(|(name, _)| name == "MEMORY.md"));
+    let skipped: Vec<_> = gathered
+        .skipped
+        .iter()
+        .map(|item| (item.source.as_str(), item.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("000-binary.md", "文件内容不是有效 UTF-8"),
+            ("000-large.md", "记忆资料总大小超过 1 MB 上限"),
+            ("zzz.md", "记忆资料条数超过上限"),
+        ]
+    );
+    assert_eq!(gathered.skipped_files, 3);
+}

@@ -453,47 +453,35 @@ const CALENDAR_LIST_TTL: Duration = Duration::from_secs(600);
 const CALENDAR_EVENTS_TTL: Duration = Duration::from_secs(60);
 const CALENDAR_EVENTS_MAX: usize = 16;
 
+/// What was read lately, up to `max` entries for `ttl` each. The one longest unused goes first.
 #[derive(Default)]
-struct AvatarCache {
+struct Recent<K, V> {
     tick: u64,
-    entries: HashMap<String, (Instant, u64, Arc<String>)>,
+    entries: HashMap<K, (Instant, u64, V)>,
 }
 
-impl AvatarCache {
-    fn get(&mut self, url: &str) -> Option<Arc<String>> {
-        let now = Instant::now();
-        let expired = self
-            .entries
-            .get(url)
-            .is_some_and(|(at, ..)| now.duration_since(*at) >= AVATAR_CACHE_TTL);
-        if expired {
-            self.entries.remove(url);
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> Recent<K, V> {
+    fn get(&mut self, key: &K, ttl: Duration) -> Option<V> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.0.elapsed() >= ttl {
+            self.entries.remove(key);
             return None;
         }
-        let tick = self.tick.wrapping_add(1);
-        self.tick = tick;
-        let entry = self.entries.get_mut(url)?;
-        entry.1 = tick;
+        self.tick += 1;
+        entry.1 = self.tick;
         Some(entry.2.clone())
     }
 
-    fn insert(&mut self, url: String, data: String) {
-        let now = Instant::now();
-        self.entries
-            .retain(|_, (at, ..)| now.duration_since(*at) < AVATAR_CACHE_TTL);
-        if self.entries.len() >= AVATAR_CACHE_MAX && !self.entries.contains_key(&url) {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, tick, _))| *tick)
-                .map(|(k, _)| k.clone())
-            {
+    fn insert(&mut self, key: K, value: V, ttl: Duration, max: usize) {
+        self.entries.retain(|_, (at, ..)| at.elapsed() < ttl);
+        if self.entries.len() >= max && !self.entries.contains_key(&key) {
+            let oldest = self.entries.iter().min_by_key(|(_, (_, tick, _))| *tick);
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
                 self.entries.remove(&oldest);
             }
         }
-        let tick = self.tick.wrapping_add(1);
-        self.tick = tick;
-        self.entries.insert(url, (now, tick, Arc::new(data)));
+        self.tick += 1;
+        self.entries.insert(key, (Instant::now(), self.tick, value));
     }
 }
 
@@ -501,9 +489,8 @@ impl AvatarCache {
 struct CalendarCache {
     generation: u64,
     token_hash: u64,
-    tick: u64,
     list: Option<(Instant, Vec<Value>)>,
-    events: HashMap<(String, i32), (Instant, u64, Vec<Value>)>,
+    events: Recent<(String, i32), Vec<Value>>,
 }
 
 impl CalendarCache {
@@ -511,7 +498,7 @@ impl CalendarCache {
         if self.token_hash != token_hash {
             self.token_hash = token_hash;
             self.list = None;
-            self.events.clear();
+            self.events.entries.clear();
         }
     }
 }
@@ -527,9 +514,10 @@ impl Drop for CalendarWrite<'_> {
 }
 
 pub struct Hub {
-    pub store: Store,
+    /// Shared, like `refreshing`, with a refresh that outlives the call that began it.
+    pub store: Arc<Store>,
     // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     /// Local company changes are ordered; remote probes never hold up a later removal.
     reconciling: tokio::sync::Mutex<()>,
     flows: TimedStateMap<Flow>,
@@ -542,7 +530,7 @@ pub struct Hub {
     /// Concurrent widget reads may share one lookup. The hub never keeps a completed grant.
     github_listing: Mutex<std::sync::Weak<requests::GitHubListing>>,
     /// Bounded TTL/LRU cache for public GitHub avatar payloads keyed by exact avatar URL.
-    github_avatars: Mutex<AvatarCache>,
+    github_avatars: Mutex<Recent<String, Arc<String>>>,
     /// Generation-guarded cache for Google Calendar list and recent week events.
     calendar_cache: Mutex<CalendarCache>,
     /// The servers this owner added, from this hub's vault only.
@@ -588,7 +576,7 @@ impl Hub {
             })
             .collect();
         Self {
-            store,
+            store: Arc::new(store),
             refreshing: Default::default(),
             reconciling: Default::default(),
             flows: Default::default(),
@@ -883,11 +871,19 @@ impl Hub {
         self.forget_proof(c)
     }
     pub(crate) fn cached_avatar(&self, url: &str) -> Option<Arc<String>> {
-        self.github_avatars.lock().unwrap().get(url)
+        self.github_avatars
+            .lock()
+            .unwrap()
+            .get(&url.to_owned(), AVATAR_CACHE_TTL)
     }
 
     pub(crate) fn store_avatar(&self, url: String, data: String) {
-        self.github_avatars.lock().unwrap().insert(url, data);
+        self.github_avatars.lock().unwrap().insert(
+            url,
+            Arc::new(data),
+            AVATAR_CACHE_TTL,
+            AVATAR_CACHE_MAX,
+        );
     }
 
     fn calendar_token_hash(&self) -> Option<u64> {
@@ -930,20 +926,9 @@ impl Hub {
     ) -> Option<Vec<Value>> {
         let mut cache = self.calendar_cache.lock().unwrap();
         cache.sync_token(token_hash);
-        let key = (cal_id.to_owned(), week_offset);
-        let expired = cache
+        cache
             .events
-            .get(&key)
-            .is_some_and(|(at, ..)| at.elapsed() >= CALENDAR_EVENTS_TTL);
-        if expired {
-            cache.events.remove(&key);
-            return None;
-        }
-        let tick = cache.tick.wrapping_add(1);
-        cache.tick = tick;
-        let entry = cache.events.get_mut(&key)?;
-        entry.1 = tick;
-        Some(entry.2.clone())
+            .get(&(cal_id.to_owned(), week_offset), CALENDAR_EVENTS_TTL)
     }
 
     pub(crate) fn store_calendar_list(&self, expected_gen: u64, token_hash: u64, list: Vec<Value>) {
@@ -968,37 +953,25 @@ impl Hub {
             return;
         }
         cache.sync_token(token_hash);
-        let now = Instant::now();
-        cache
-            .events
-            .retain(|_, (at, ..)| now.duration_since(*at) < CALENDAR_EVENTS_TTL);
-        let key = (cal_id, week_offset);
-        if cache.events.len() >= CALENDAR_EVENTS_MAX && !cache.events.contains_key(&key) {
-            if let Some(oldest) = cache
-                .events
-                .iter()
-                .min_by_key(|(_, (_, tick, _))| *tick)
-                .map(|(k, _)| k.clone())
-            {
-                cache.events.remove(&oldest);
-            }
-        }
-        let tick = cache.tick.wrapping_add(1);
-        cache.tick = tick;
-        cache.events.insert(key, (now, tick, events));
+        cache.events.insert(
+            (cal_id, week_offset),
+            events,
+            CALENDAR_EVENTS_TTL,
+            CALENDAR_EVENTS_MAX,
+        );
     }
 
     pub(crate) fn clear_calendar_cache(&self) {
         let mut cache = self.calendar_cache.lock().unwrap();
         cache.generation = cache.generation.wrapping_add(1);
         cache.list = None;
-        cache.events.clear();
+        cache.events.entries.clear();
     }
 
     fn clear_calendar_events(&self) {
         let mut cache = self.calendar_cache.lock().unwrap();
         cache.generation = cache.generation.wrapping_add(1);
-        cache.events.clear();
+        cache.events.entries.clear();
     }
 
     fn forget_proof(&self, c: &Connector) -> Result<(), String> {
@@ -1127,10 +1100,11 @@ impl Hub {
     fn mark_import_timeout(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
         let message = format!("{}: verification timed out", c.name);
-        self.store.update(c.id, |e| {
+        self.store.update_existing(c.id, |e| {
             e.account = None;
             e.verified_at = None;
             e.error = Some(message);
+            Ok(true)
         })?;
         Ok(self.entry(a, c))
     }
@@ -1300,11 +1274,12 @@ impl Hub {
         Ok(self.register(id, name, Some(url)))
     }
     fn clear_anonymous(&self, c: &Connector) -> Result<(), String> {
-        self.store.update(c.id, |e| {
+        self.store.update_existing(c.id, |e| {
             e.fields.remove("open");
             e.account = None;
             e.verified_at = None;
             e.error = None;
+            Ok(true)
         })?;
         self.tools.lock().unwrap().remove(c.id);
         Ok(())
@@ -1447,18 +1422,28 @@ impl Hub {
     pub async fn verify(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
         for member in self.all().into_iter().filter(|m| m.vault == c.vault) {
+            // Tools listed earlier prove nothing about now.
+            self.tools.lock().unwrap().remove(member.id);
             let outcome = self.probe(a, member).await;
-            self.store.update(member.id, |e| match outcome {
-                Ok(account) => {
-                    e.account = Some(account).filter(|a| !a.is_empty());
-                    e.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
-                    e.error = None;
+            self.store.update_entries(member.id, |entries| {
+                // Removed while it was still answering: nothing of it comes back.
+                if member.id.starts_with(ADDED) && !entries.contains_key(member.id) {
+                    return Ok(false);
                 }
-                Err(message) => {
-                    e.account = None;
-                    e.verified_at = None;
-                    e.error = Some(message);
+                let e = entries.entry(member.id.to_owned()).or_default();
+                match outcome {
+                    Ok(account) => {
+                        e.account = Some(account).filter(|a| !a.is_empty());
+                        e.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
+                        e.error = None;
+                    }
+                    Err(message) => {
+                        e.account = None;
+                        e.verified_at = None;
+                        e.error = Some(message);
+                    }
                 }
+                Ok(true)
             })?;
         }
         Ok(self.entry(a, c))

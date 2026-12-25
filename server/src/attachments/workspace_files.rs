@@ -22,7 +22,7 @@ pub async fn files(
     headers: HeaderMap,
     Query(query): Query<FileQuery>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     tokio::task::spawn_blocking(move || -> ApiResult {
         let project = workspace(&a, &a.read_db(), &bot)?;
         let dir = inside(&a, &project, &query.path)?;
@@ -88,7 +88,7 @@ pub async fn file_download(
     headers: HeaderMap,
     Query(query): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     tokio::task::spawn_blocking(move || {
         let project = workspace(&a, &a.read_db(), &bot)?;
         let root = inside(&a, &project, "")?;
@@ -123,7 +123,7 @@ pub async fn draft_from_workspace(
     headers: HeaderMap,
     Query(query): Query<WorkspaceAttachment>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     check_central_draft_write(&a, &headers, &query.thread)?;
     tokio::task::spawn_blocking(move || {
         let project = workspace(&a, &a.read_db(), &bot)?;
@@ -397,6 +397,11 @@ pub fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// A socket, pipe or device: opening one to copy it fails or never returns.
+pub fn is_special(kind: std::fs::FileType) -> bool {
+    !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
+}
+
 impl PinnedPath {
     #[cfg(target_os = "linux")]
     fn from_dir(directory: File) -> Self {
@@ -581,7 +586,8 @@ fn write_in(dir: &File, name: &OsStr, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let shared = dir.metadata()?.permissions().mode() & 0o070 != 0;
     let mode = if shared { 0o660 } else { 0o600 };
-    let part = format!(".{}.{}.part", name.to_string_lossy(), uuid::Uuid::new_v4());
+    // Without `name`: one near the length limit has no room for more.
+    let part = format!(".{}.part", uuid::Uuid::new_v4());
     replace_workspace_file_unix(dir, name, &part, bytes, mode, || Ok(()))
 }
 
