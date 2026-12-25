@@ -274,7 +274,7 @@ pub(super) fn diff_interactive(
     path: &str,
     diff_text: &str,
 ) -> El {
-    let rows = super::diff::render_body(k, diff_text, false, |parsed, idx, line, mut shown| {
+    super::diff::render_card(k, diff_text, |parsed, idx, line, mut shown| {
         let first = line.raw.as_bytes().first().copied();
         let line_no = line.new_num.or(line.old_num);
         let annotatable = s.developer && !matches!(first, Some(b'@' | b'\\')) && line_no.is_some();
@@ -363,32 +363,40 @@ pub(super) fn diff_interactive(
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(6.0)
                             .center_y()
                             .flex_wrap()
-                            .child(button_off(
-                                format!("{note_key}-send"),
-                                tr("发给 Bot 修改"),
-                                k,
-                                !can_send,
-                                move |s: &mut State| {
-                                    submit_diff_note(s, &send_key, &send_loc, &excerpt);
-                                },
-                            ))
-                            .child(ghost(
-                                format!("{note_key}-cancel"),
-                                tr("取消"),
-                                k,
-                                move |s: &mut State| {
-                                    s.edits.remove(&cancel_key);
-                                },
-                            )),
+                            .child(
+                                button_off(
+                                    format!("{note_key}-send"),
+                                    tr("发给 Bot 修改"),
+                                    k,
+                                    !can_send,
+                                    move |s: &mut State| {
+                                        submit_diff_note(s, &send_key, &send_loc, &excerpt);
+                                    },
+                                )
+                                .min_w(0.0)
+                                .shrink(),
+                            )
+                            .child(
+                                ghost(
+                                    format!("{note_key}-cancel"),
+                                    tr("取消"),
+                                    k,
+                                    move |s: &mut State| {
+                                        s.edits.remove(&cancel_key);
+                                    },
+                                )
+                                .min_w(0.0)
+                                .shrink(),
+                            ),
                     ),
             );
         }
         (shown, after)
-    });
-    super::diff::wrap_card(k, rows, false)
+    })
 }
 
 /// One changed file, its diff a press away; the only file of a run shows its diff at once.
@@ -907,8 +915,13 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         (&icons::CIRCLE_ALERT, k.c.danger.fg, tr("检查失败"))
     };
     let command = check["command"].as_str().unwrap_or_default();
+    let cmd_style = super::code_block::mono(k);
+    let cmd_min = rune::text::measure(command, &[], cmd_style, None)
+        .0
+        .ceil()
+        .min(96.0);
     let command = text(command)
-        .font(super::code_block::mono(k))
+        .font(cmd_style)
         .color(k.c.text_base)
         .wrap_anywhere();
     let evidence = check["exit_code"].as_i64().map_or_else(
@@ -920,22 +933,37 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
             )
         },
     );
-    // The result keeps its words; a long command wraps beside it.
+    // Keep command readable on narrow side panels by allowing long localized evidence to wrap
+    // underneath instead of crushing command to zero width.
     let detail = row()
         .grow(1.0)
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .child(command.grow(1.0).min_w(0.0))
-        .child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
+        .flex_wrap()
+        .child(command.grow(1.0).min_w(cmd_min))
+        .child(
+            text(evidence)
+                .font(font(k, 12.0, 400.0))
+                .color(color)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere(),
+        );
     row()
         .key(key)
         .w_full()
+        .min_w(0.0)
         .min_h(32.0)
-        .center_y()
+        .items_start()
+        .py(6.0)
         .gap(7.0)
         .px(6.0)
-        .child(rune::icon(icon, 14.0).color(color))
+        .child(
+            el().h(20.0)
+                .center()
+                .child(rune::icon(icon, 14.0).color(color)),
+        )
         .child(detail)
 }
 
@@ -1094,6 +1122,9 @@ fn rollback_preview_card(
             let go_task = task.to_owned();
             card.child(
                 row()
+                    .min_w(0.0)
+                    .shrink()
+                    .flex_wrap()
                     .gap(8.0)
                     .child(button_off(
                         format!("{key}-rollback-confirm"),
@@ -1185,7 +1216,13 @@ fn list_with(
     let off = !s.ready || s.busy;
     let active_preview = s.changes.preview.as_ref().filter(|p| p.key == skey);
     if !files.is_empty() && can_mutate {
-        let mut actions = row().gap(8.0).flex_wrap().center_y();
+        let mut actions = row()
+            .min_w(0.0)
+            .shrink()
+            .justify_end()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y();
         let mut has_actions = false;
         if !revertable_paths.is_empty() {
             has_actions = true;
@@ -1366,7 +1403,7 @@ pub(super) fn total(k: &Kit, m: &Value) -> El {
                     row()
                         .gap(3.0)
                         .center_y()
-                        .child(rune::icon(icon, 13.0).color(k.c.icon_base))
+                        .child(rune::icon(icon, 14.0).color(k.c.icon_base))
                         .child(
                             text(count.to_string())
                                 .font(font(k, 12.0, 500.0))
@@ -1785,3 +1822,82 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod narrow_side_layout_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    #[test]
+    fn narrow_side_panel_check_and_diff_note_never_crush_command_or_overflow() {
+        let mut s = State {
+            ready: true,
+            developer: true,
+            ..State::default()
+        };
+        let note_key = "diff-note-side-changes-t2-src/money.rs-11";
+        s.edits
+            .insert(note_key.into(), rune::TextEdit::new("Bitte runden"));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                // 180pt forces `command` + `evidence` to wrap on narrow/localized side panels.
+                let chk = check(
+                    &k,
+                    "side-changes-t2-check-0".into(),
+                    &json!({"command": "cargo test --workspace", "passed": false, "exit_code": 101}),
+                );
+                let diff = diff_interactive(
+                    s,
+                    &k,
+                    "side-changes-t2-src/money.rs",
+                    "t2",
+                    "src/money.rs",
+                    "@@ -10,3 +10,4 @@\n fn format_currency_with_very_long_signature(amount: i64, precision: usize) -> String {\n-    format!(\"{amount}\")\n+    format!(\"{amount:.2}\")\n }\n",
+                );
+                col()
+                    .w_full()
+                    .child(col().w(180.0).min_w(0.0).gap(8.0).child(chk).child(diff))
+            },
+            (280.0, 600.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        let cmd = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("cargo test --workspace"))
+            .expect("command text rendered");
+        assert!(
+            cmd.rect[2] >= 90.0,
+            "command width collapsed to {:?}",
+            cmd.rect
+        );
+        let check_row = rt.presented("side-changes-t2-check-0").unwrap().0;
+        for e in els
+            .iter()
+            .filter(|e| e.path.contains("side-changes-t2-check-0"))
+        {
+            assert!(
+                e.rect[0] + e.rect[2] <= check_row[0] + check_row[2] + 0.5,
+                "check child overflowed row: {:?} vs {:?}",
+                e.rect,
+                check_row
+            );
+        }
+        let bar = rt.presented(&format!("{note_key}-bar")).unwrap().0;
+        assert!(
+            bar[2] <= 180.5,
+            "diff note bar exceeded visible 180pt card width: {bar:?}"
+        );
+        for suffix in ["input", "send", "cancel"] {
+            let item = rt.presented(&format!("{note_key}-{suffix}")).unwrap().0;
+            assert!(
+                item[0] + item[2] <= 180.5,
+                "{note_key}-{suffix} overflowed card width: {item:?}"
+            );
+        }
+    }
+}

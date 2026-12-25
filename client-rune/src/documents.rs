@@ -5,6 +5,61 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use genmubot_client_core::{api::SandboxedPage, i18n::t, packed};
 use serde_json::json;
 use std::fmt::Write as _;
+use std::sync::Mutex;
+
+static ACTIVE_THEME: Mutex<Option<crate::theme::ThemeFingerprint>> = Mutex::new(None);
+
+pub(crate) fn set_active_theme(s: &crate::model::State) {
+    if let Ok(mut slot) = ACTIVE_THEME.lock() {
+        *slot = Some(crate::theme::ThemeFingerprint::of(s));
+    }
+}
+
+fn active_kit(dark: bool) -> rune_kit::Kit {
+    let mut state = crate::model::State::default();
+    if let Some(fp) = ACTIVE_THEME.lock().ok().and_then(|slot| slot.clone()) {
+        fp.apply(&mut state);
+    }
+    state.dark = dark;
+    state.theme_mode = if dark { "dark".into() } else { "light".into() };
+    crate::theme::for_state(&state)
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let srgb = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn css_color(c: rune::Color) -> String {
+    let r = linear_to_srgb_u8(c.r);
+    let g = linear_to_srgb_u8(c.g);
+    let b = linear_to_srgb_u8(c.b);
+    let a = c.a.clamp(0.0, 1.0);
+    if (a - 1.0).abs() < 0.001 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("rgba({r},{g},{b},{a:.3})")
+    }
+}
+
+fn mermaid_svg_for_preview(source: &str, k: &rune_kit::Kit) -> String {
+    let md_style = rune_kit::markdown::MarkdownStyle::from_kit(k)
+        .diagram(crate::theme::neutral_25(k), k.c.border_base, k.c.text_weak)
+        .diagram_surface(
+            crate::theme::inset_paper(k),
+            rune::Color::TRANSPARENT,
+            crate::theme::well_fill(k),
+        )
+        .diagram_font(rune::TextStyle::new(13.0, 500.0));
+    rune_kit::mermaid::svg_bare(source, &md_style)
+        .map(|raw| sanitize_svg(&raw))
+        .unwrap_or_default()
+}
 
 const MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CODE_PREVIEW_BYTES: usize = 512 * 1024;
@@ -887,16 +942,12 @@ fn build_code_preview(
     let policy = format!(
         "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src {frame_src}; object-src 'none'; base-uri 'none'; form-action 'none'"
     );
-    let kind_str = match kind {
-        CodePreviewKind::Html => "html",
-        CodePreviewKind::Svg => "svg",
-        CodePreviewKind::Mermaid => "mermaid",
-        CodePreviewKind::Latex => "latex",
-    };
-    let sanitized_svg = if kind == CodePreviewKind::Svg {
-        sanitize_svg(source)
-    } else {
-        String::new()
+    let k = active_kit(options.dark);
+    let (kind_str, sanitized_svg) = match kind {
+        CodePreviewKind::Html => ("html", String::new()),
+        CodePreviewKind::Svg => ("svg", sanitize_svg(source)),
+        CodePreviewKind::Mermaid => ("svg", mermaid_svg_for_preview(source, &k)),
+        CodePreviewKind::Latex => ("latex", String::new()),
     };
     let mut payload_obj = json!({
         "kind": kind_str,
@@ -927,25 +978,41 @@ fn build_code_preview(
     } else {
         14.0
     };
-    let palette = if options.dark {
-        "--ui-ink:#f2f2f7;--ui-ink-2:#c5c5ce;--ui-ink-3:#aaaab7;--gm-raised-fill:#25252b;--gm-well-fill:#1e1e24;--gm-separator:#ffffff20;--gm-tint:#ffffff08;--ui-accent-ink:#a7b5ff;"
-    } else {
-        "--ui-ink:#202026;--ui-ink-2:#62626b;--ui-ink-3:#85858e;--gm-raised-fill:#ffffff;--gm-well-fill:#f2f2f6;--gm-separator:#00000018;--gm-tint:#00000004;--ui-accent-ink:#4c5dd6;"
-    };
+    let palette = format!(
+        "--ui-ink:{};--ui-ink-2:{};--ui-ink-3:{};--gm-raised-fill:{};--gm-well-fill:{};--gm-separator:{};--gm-tint:{};--ui-accent-ink:{};",
+        css_color(k.c.text_base),
+        css_color(k.c.text_weak),
+        css_color(k.c.text_muted),
+        css_color(crate::theme::raised_fill(&k)),
+        css_color(crate::theme::well_fill(&k)),
+        css_color(crate::theme::separator(&k)),
+        css_color(k.c.text_base.alpha(if options.dark { 0.035 } else { 0.02 })),
+        css_color(k.c.text_accent),
+    );
     let html_frame = if kind == CodePreviewKind::Html {
         "<iframe id=\"html-frame\" class=\"cp-frame\" sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\"></iframe>"
+    } else {
+        ""
+    };
+    let mermaid_stage_css = if kind == CodePreviewKind::Mermaid {
+        ".cp-stage.cp-bg-light,.cp-stage.cp-bg-dark{background:transparent;color:var(--ui-ink)}"
     } else {
         ""
     };
     let css = code_preview_css();
     let script = code_preview_js();
     let mut html = String::with_capacity(
-        2048 + policy.len() + palette.len() + css.len() + payload.len() + script.len(),
+        2048 + policy.len()
+            + palette.len()
+            + css.len()
+            + mermaid_stage_css.len()
+            + payload.len()
+            + script.len(),
     );
     let corners = corner_vars();
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}{corners}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{css}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{script}</script></body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}{corners}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{css}{mermaid_stage_css}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{script}</script></body></html>"
     );
     Ok(SandboxedPage {
         headers: vec![
@@ -1339,6 +1406,63 @@ mod tests {
         // Oversized code blocks are rejected before synchronous sanitization.
         let huge = "a".repeat(MAX_CODE_PREVIEW_BYTES + 1);
         assert!(code_preview(CodePreviewKind::Svg, &huge, "Huge", Options::default()).is_err());
+    }
+
+    #[test]
+    fn mermaid_code_preview_renders_all_supported_diagram_types_via_sanitized_svg() {
+        let diagrams = [
+            "flowchart TD\nA[Start] --> B[End]",
+            "sequenceDiagram\nAlice->>Bob: Hello",
+            "stateDiagram-v2\n[*] --> Idle\nIdle --> Active",
+            "classDiagram\nclass Order {\n+int id\n}",
+            "erDiagram\nUSER ||--o{ ORDER : places",
+            "gantt\ntitle Plan\ndateFormat YYYY-MM-DD\nsection A\nTask :a1, 2026-01-01, 3d",
+            "pie title Mix\n\"A\" : 60\n\"B\" : 40",
+            "mindmap\n  root((App))\n    Chat\n    Space",
+            "timeline\n  title History\n  2025 : Alpha\n  2026 : Beta",
+            "gitGraph\n  commit\n  branch dev\n  checkout dev\n  commit",
+            "journey\n  title Onboarding\n  section Sign in\n    Open app: 5: Owner",
+            "quadrantChart\n  title Priority\n  x-axis Low --> High\n  y-axis Low --> High\n  Item: [0.7, 0.8]",
+            "sankey-beta\nSource,Target,12",
+            "xychart-beta\n  title \"Trend\"\n  x-axis [Q1, Q2]\n  y-axis \"Count\" 0 --> 20\n  bar [8, 16]",
+            "block-beta\n  columns 2\n  A B",
+            "requirementDiagram\n  requirement test_req {\n  id: 1\n  text: Verify\n  risk: low\n  verifymethod: test\n  }",
+            "C4Context\n  Person(user, \"Owner\")\n  System(app, \"Genmubot\")\n  Rel(user, app, \"Uses\")",
+        ];
+        for dark in [false, true] {
+            for src in diagrams {
+                assert!(
+                    rune_kit::mermaid::supported(src),
+                    "expected supported: {src}"
+                );
+                let built = code_preview(
+                    CodePreviewKind::Mermaid,
+                    src,
+                    "Mermaid",
+                    Options {
+                        dark,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+                let body = String::from_utf8(built.body).unwrap();
+                assert!(
+                    body.contains(
+                        ".cp-stage.cp-bg-light,.cp-stage.cp-bg-dark{background:transparent"
+                    ),
+                    "mermaid stage must keep themed transparent ground"
+                );
+                let marker = "<script id=\"preview-payload\" type=\"application/json\">";
+                let start = body.find(marker).unwrap() + marker.len();
+                let end = start + body[start..].find("</script>").unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&body[start..end]).unwrap();
+                assert_eq!(parsed["kind"].as_str(), Some("svg"));
+                assert_eq!(parsed["source"].as_str(), Some(src));
+                let svg = parsed["sanitizedSvg"].as_str().unwrap();
+                assert!(svg.contains("<svg"), "missing svg for {src}");
+                assert!(!svg.to_ascii_lowercase().contains("<script"));
+            }
+        }
     }
 
     #[test]

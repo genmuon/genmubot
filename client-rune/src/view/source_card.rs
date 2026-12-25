@@ -192,15 +192,29 @@ fn compact(
             detail,
             k.c.text_muted,
         ));
-    crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
-        .min_w(0.0)
-        .w_full()
-        .max_w(width)
-        .shrink()
-        .center_y()
-        .radius(crate::theme::radius::MD)
-        .child(super::list_row::states(k, button, false))
-        .children(trailing.map(|key| key.mr(4.0)))
+    if let Some(key) = trailing {
+        crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
+            .min_w(0.0)
+            .w_full()
+            .max_w(width)
+            .shrink()
+            .center_y()
+            .radius(crate::theme::radius::MD)
+            .child(super::list_row::states(k, button, false))
+            .child(key.mr(4.0))
+    } else {
+        crate::theme::inset(k)
+            .min_w(0.0)
+            .max_w(width)
+            .shrink()
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .child(super::list_row::states(k, button, false)),
+            )
+    }
 }
 
 pub(super) fn mail_title(file: &Value) -> String {
@@ -513,15 +527,17 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
                 continue;
             }
             body = body.child(
-                text(label)
-                    .font(font(
-                        k,
-                        if heading { 15.0 } else { 14.0 },
-                        if heading { 600.0 } else { 400.0 },
-                    ))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .selectable(true),
+                crate::theme::card(k).px(12.0).py(8.0).child(
+                    text(label)
+                        .font(font(
+                            k,
+                            if heading { 15.0 } else { 14.0 },
+                            if heading { 600.0 } else { 400.0 },
+                        ))
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
             );
         }
         first = false;
@@ -580,6 +596,37 @@ mod tests {
         let wire = serde_json::to_string(&card).unwrap();
         for hidden in ["hidden@example", "internal", "private"] {
             assert!(!wire.contains(hidden));
+        }
+    }
+
+    #[test]
+    fn bubble_source_cards_use_inset_and_snapshot_prose_stands_on_cards() {
+        let k = crate::theme::kit(false);
+        let in_bubble = compact(&k, el(), "Report.pdf", "12 KB", 320.0, row(), None);
+        assert_eq!(in_bubble.vis.fill, crate::theme::inset(&k).vis.fill);
+        let in_draft = compact(&k, el(), "Report.pdf", "12 KB", 300.0, row(), Some(el()));
+        assert_eq!(
+            in_draft.vis.fill,
+            crate::theme::raise_on(&k, row(), crate::theme::face_fill(&k))
+                .vis
+                .fill
+        );
+
+        let quote = MessageReply {
+            entry: 0,
+            from: crate::composition::ReplyFrom::Bot,
+            name: Some("Sprint".into()),
+            text: "# Sprint\nSummary note\n- Task A · Open".into(),
+            card: None,
+            sources: Vec::new(),
+        };
+        let snap = read_quote(&quote, &k);
+        assert_eq!(snap.children.len(), 2);
+        for child in &snap.children {
+            assert!(
+                child.vis.fill.a > 0.0,
+                "every section in read_quote must sit on a card ground"
+            );
         }
     }
 }

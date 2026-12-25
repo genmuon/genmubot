@@ -137,21 +137,38 @@ pub(crate) fn desktop_app<S: 'static>(spec: AppSpec<S>) -> rune::App<S> {
     app
 }
 
+type WorkbenchPoll = fn(&mut State, f64, &mut Tx) -> bool;
+
+static WORKBENCH_POLL: std::sync::Mutex<Option<WorkbenchPoll>> = std::sync::Mutex::new(None);
+
+fn poll_workbench(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
+    let poll = WORKBENCH_POLL.lock().ok().and_then(|slot| *slot);
+    let changed = poll.is_some_and(|f| f(state, dt, tx));
+    crate::view::markdown::poll_formulas() || changed
+}
+
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
+    if let Ok(mut slot) = WORKBENCH_POLL.lock() {
+        *slot = Some(poll);
+    }
     AppSpec {
         setup: Some(|state, wake| {
             register_title_font(&state.language);
             // Shared by the process: a test's own window must not take it from the test of it.
             if !cfg!(test) {
                 crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
-                crate::view::markdown::wake_for_formulas(std::sync::Arc::clone(&wake));
+                let formula_wake = std::sync::Arc::clone(&wake);
+                crate::view::markdown::wake_for_formulas(std::sync::Arc::new(move || {
+                    let _ = crate::view::markdown::poll_formulas();
+                    formula_wake();
+                }));
             }
             state.images = Some(rune::ImageCache::new(wake));
         }),
         fonts: fonts(),
         families: (sans("zh"), MONO),
         min_size: Some((380.0, 500.0)),
-        poll: Some(poll),
+        poll: Some(poll_workbench),
         #[cfg(not(any(test, feature = "fixtures")))]
         scenes: &[],
         #[cfg(any(test, feature = "fixtures"))]
