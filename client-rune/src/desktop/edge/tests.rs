@@ -207,7 +207,11 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
     assert!(device[1] + device[3] <= name[1]);
     // The slab ends under the last window, the pointer still inside it.
     let [left, top, w, h] = rt.state.geo.slab;
-    assert_eq!(w, super::CARD);
+    // As wide as its longest line needs and no wider, every window still on one line.
+    let fit = rt.state.fit;
+    assert_eq!(w, fit);
+    assert!((CARD_MIN..super::CARD).contains(&fit), "{fit}");
+    assert_eq!(windows[2], fit - 2.0 * CARD_PAD);
     assert!((windows[1] + windows[3] + CARD_PAD + FILLET - (top + h)).abs() < 0.5);
     assert!(left <= x && x < left + w && top <= y && y < top + h);
     let elements = rt.elements();
@@ -216,7 +220,10 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
         .filter_map(|el| el.text.as_deref())
         .collect();
     assert!(names.contains(&"Studio") && names.contains(&"Codex"));
-    assert!(names.contains(&"剩 5%") && names.contains(&"剩 100%"));
+    // Its limits are a table: the columns named once, then a row a window.
+    for cell in ["额度", "重置", "剩余", "5 小时", "每周", "5%", "100%"] {
+        assert!(names.contains(&cell), "{cell}");
+    }
     assert!(!names.contains(&"Claude"));
     assert!(!rt.state.open && rt.presented("usage-edge-page").is_none());
     rt.pointer_move(-10.0, -10.0);
@@ -226,10 +233,58 @@ fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
 }
 
 #[test]
+fn the_card_keeps_every_reset_whole_and_follows_limits_that_change_while_it_is_open() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let limits = |name: &str, label: &str, reset: &str| {
+        rings(&json!({"groups":[{"id":"antigravity:1","name":name,"rows":[
+            {"label":"5 小时","left":75,"reset":"59 分钟后重置"},
+            {"label":label,"left":100,"reset":reset},
+        ]}]}))
+    };
+    let mut e = edge(&app, 100.0);
+    e.set_rings(
+        limits("Antigravity · Gemini", "每周", "59 分钟后重置"),
+        |_| None,
+    );
+    let mut rt = rune::Runtime::new(e, view, (STRIP_WINDOW, 900.0), rune::Env::new(false, 1.0));
+    rt.update(|edge, _| {
+        (edge.hover, edge.reveal) = (true, 1.0);
+        edge.place(|_| None);
+    });
+    rt.frame(0.0);
+    let before = rt.state.geo.slab[2];
+    let long = "a model whose name is far too long for any card".repeat(3);
+    for (label, reset) in [
+        ("每周", "Réinitialisation dans 6 j 23 h"),
+        (long.as_str(), "Réinitialisation dans 6 j 23 h"),
+    ] {
+        rt.update(|edge, tx| {
+            let shown = limits("Antigravity · Claude / GPT", label, reset);
+            edge.refresh(shown, |_| None, tx);
+        });
+        rt.frame(0.0);
+        // The slab is as wide as the tables on it, at once.
+        let slab = rt.state.geo.slab[2];
+        assert!(slab > before && slab <= super::CARD, "{slab}");
+        let (table, _) = rt.presented("usage-edge-windows-antigravity").unwrap();
+        assert_eq!(table[2], slab - 2.0 * CARD_PAD);
+        let k = crate::theme::with_system_unscaled(&rt.state.view, false);
+        let style = crate::theme::tnum(crate::theme::font(&k, 12.0, 400.0));
+        let need = rune::text::measure(reset, &[], style, None).0;
+        let elements = rt.elements();
+        let cell = elements
+            .iter()
+            .find(|el| el.text.as_deref() == Some(reset))
+            .unwrap();
+        assert!(cell.rect[2] >= need - 0.5, "{:?} < {need}", cell.rect);
+    }
+}
+
+#[test]
 fn the_card_opens_in_three_moves_one_setting_off_before_the_last_settles() {
     let rings: Vec<_> = rings(&board()).into_iter().take(5).collect();
     let bar = height(&rings);
-    let at = |p: f32| opened(&rings, false, p, 0.0);
+    let at = |p: f32| opened(&rings, false, super::CARD, p, 0.0);
     // At rest it is the bar, and the rings have not left.
     let rest = at(0.0);
     assert_eq!((rest.top, rest.height, rest.width), (0.0, bar, WIDTH));
@@ -263,11 +318,11 @@ fn the_card_opens_in_three_moves_one_setting_off_before_the_last_settles() {
     assert_eq!(open.width, super::CARD);
     // A pointer resting low on the bar has the list fold around it, and the windows still
     // unfold downward, past the bar's foot.
-    let low = opened(&rings, false, 1.0, bar - 30.0);
+    let low = opened(&rings, false, super::CARD, 1.0, bar - 30.0);
     assert!(low.top > 0.0 && low.top <= bar - 30.0);
     assert_eq!(low.height, open.height);
     assert!(low.top + low.height > bar);
-    let folded_low = opened(&rings, false, UNFOLD.0, bar - 30.0);
+    let folded_low = opened(&rings, false, super::CARD, UNFOLD.0, bar - 30.0);
     assert!(folded_low.top + folded_low.height <= bar + 0.5);
 }
 
@@ -330,7 +385,7 @@ fn a_stationary_pointer_stays_on_the_card_while_it_opens_and_closes() {
         rt.frame(0.0);
         sweep(&mut rt, 1.0);
         // Cross the card before leaving through the transparent margin.
-        rt.pointer_move(size.0 - super::CARD + 1.0, y);
+        rt.pointer_move(size.0 - rt.state.fit + 1.0, y);
         rt.frame(0.0);
         assert!(rt.state.hover && rt.state.slide.is_none());
         rt.pointer_move(LEFT / 2.0, y);
@@ -541,7 +596,7 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
     edge.body = 300.0;
     let bar = height(&edge.rings);
     // The window also holds the hover card, which one ring's windows make taller than the bar.
-    let low = opened(&edge.rings, false, 1.0, bar);
+    let low = opened(&edge.rings, false, super::CARD, 1.0, bar);
     let reach = low.top + low.height;
     assert!(reach > bar);
     assert_eq!(
