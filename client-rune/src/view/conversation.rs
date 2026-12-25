@@ -1676,7 +1676,7 @@ fn active_seconds(activity: &Value, now: i64) -> Option<u64> {
     let end = activity["waiting_since_ms"].as_i64().unwrap_or(now);
     let elapsed = end.checked_sub(activity["started_ms"].as_i64()?)?;
     let wait = activity["waited_ms"].as_i64().unwrap_or_default().max(0);
-    (elapsed >= 0).then(|| (elapsed.saturating_sub(wait).max(0) / 1000) as u64)
+    (elapsed >= 0).then_some((elapsed.saturating_sub(wait).max(0) / 1000) as u64)
 }
 
 fn thinking_elapsed(s: &State, task: &str) -> Option<u64> {

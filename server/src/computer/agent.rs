@@ -211,10 +211,12 @@ pub fn spawn(a: App) {
 // Move potentially large files and screenshots into the response without reserializing them.
 fn job_reply(id: impl serde::Serialize, done: Result<Value, String>) -> Value {
     let mut reply = json!({"job":id});
-    reply["result"] = done.unwrap_or_else(
-        |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
-    );
+    reply["result"] = done.unwrap_or_else(failed);
     reply
+}
+
+pub(super) fn failed(message: String) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":message}]})
 }
 
 /// A Linux computer's step, run beside the poll: a read waits for the shell, and the keys typed
@@ -245,7 +247,7 @@ fn shell(
         let arguments = job["arguments"].take();
         let done = match job["tool"].as_str() {
             Some("terminal") => terminal::step(arguments).await,
-            Some("files") => files::handle(arguments).await,
+            Some("files") => files::handle(&a, arguments).await,
             _ => Err("这台电脑只有终端。".into()),
         };
         let body = job_reply(&job["id"], done);
@@ -485,69 +487,59 @@ pub(super) async fn serve_with_relay(
             Err(_) => Err("这台电脑还不能传视频。".into()),
         }
     } else if tool == "relay_stream" {
-        #[cfg(any(unix, windows))]
-        {
-            let token = arguments["token"].as_str().unwrap_or_default().to_owned();
-            let valid_token = token.len() >= 32
-                && token.len() <= 64
-                && token.bytes().all(|b| b.is_ascii_hexdigit());
-            let watch: Result<screen::Watch, _> =
-                serde_json::from_value(arguments["watch"].clone());
-            match (valid_token, watch) {
-                (true, Ok(watch_cfg)) => match direct::offers().try_acquire_owned() {
-                    Ok(permit) => {
-                        let watch_val = serde_json::to_value(&watch_cfg).unwrap_or_default();
-                        match a.computers.stream_local(watch_val).await {
-                            Ok(reader) => {
-                                let session = direct::session();
-                                let still = check.clone();
-                                let stream = futures_util::stream::unfold(
-                                    (reader, session, still, permit),
-                                    |(mut reader, session, still, permit)| async move {
-                                        use tokio::io::AsyncReadExt;
-                                        loop {
-                                            if !session() || !still() {
-                                                return None;
-                                            }
-                                            let mut chunk = Vec::with_capacity(1 << 16);
-                                            match tokio::time::timeout(
-                                                Duration::from_secs(1),
-                                                reader.read_buf(&mut chunk),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(0)) | Ok(Err(_)) => return None,
-                                                Ok(Ok(_)) => {
-                                                    return Some((
-                                                        Ok::<_, std::io::Error>(
-                                                            axum::body::Bytes::from(chunk),
-                                                        ),
-                                                        (reader, session, still, permit),
-                                                    ));
-                                                }
-                                                Err(_) => continue,
-                                            }
+        let token = arguments["token"].as_str().unwrap_or_default().to_owned();
+        let valid_token =
+            token.len() >= 32 && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+        let watch: Result<screen::Watch, _> = serde_json::from_value(arguments["watch"].clone());
+        match (valid_token, watch) {
+            (true, Ok(watch_cfg)) => match direct::offers().try_acquire_owned() {
+                Ok(permit) => {
+                    let watch_val = serde_json::to_value(&watch_cfg).unwrap_or_default();
+                    match a.computers.stream_local(watch_val).await {
+                        Ok(reader) => {
+                            let session = direct::session();
+                            let still = check.clone();
+                            let stream = futures_util::stream::unfold(
+                                (reader, session, still, permit),
+                                |(mut reader, session, still, permit)| async move {
+                                    use tokio::io::AsyncReadExt;
+                                    loop {
+                                        if !session() || !still() {
+                                            return None;
                                         }
-                                    },
-                                );
-                                relay(token, axum::body::Body::from_stream(stream));
-                                Ok(json!({"isError":false,"content":[{"type":"text","text":"ok"}]}))
-                            }
-                            Err(err) => Err(err),
+                                        let mut chunk = Vec::with_capacity(1 << 16);
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(1),
+                                            reader.read_buf(&mut chunk),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(0)) | Ok(Err(_)) => return None,
+                                            Ok(Ok(_)) => {
+                                                return Some((
+                                                    Ok::<_, std::io::Error>(
+                                                        axum::body::Bytes::from(chunk),
+                                                    ),
+                                                    (reader, session, still, permit),
+                                                ));
+                                            }
+                                            Err(_) => continue,
+                                        }
+                                    }
+                                },
+                            );
+                            relay(token, axum::body::Body::from_stream(stream));
+                            Ok(json!({"isError":false,"content":[{"type":"text","text":"ok"}]}))
                         }
+                        Err(err) => Err(err),
                     }
-                    Err(_) => Err("busy".into()),
-                },
-                _ => Err("这台电脑还不能传视频。".into()),
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = relay;
-            Err("这台电脑还不能传视频。".into())
+                }
+                Err(_) => Err("busy".into()),
+            },
+            _ => Err("这台电脑还不能传视频。".into()),
         }
     } else if tool == "files" {
-        files::handle(arguments).await
+        files::handle(a, arguments).await
     } else if screen::OWNER.contains(&tool) {
         #[cfg(windows)]
         let windows_busy = tool == "input" && super::windows_bot::busy();

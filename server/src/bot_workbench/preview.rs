@@ -293,29 +293,10 @@ impl ListPreviews {
         }
         drop(rows);
         for (bot_id, before_id) in fallback_bots {
-            let text = self.latest_message_before(c, &bot_id, before_id)?;
+            let text = self.latest_message_before(c, &bot_id, None, None, before_id)?;
             results.insert(bot_id, text);
         }
         Ok(results)
-    }
-
-    fn latest_message_before(
-        &self,
-        c: &Connection,
-        bot: &str,
-        before_id: i64,
-    ) -> rusqlite::Result<String> {
-        let mut query = c.prepare_cached(concat!(
-            "SELECT ",
-            preview_select_cols!(),
-            " ",
-            preview_entry_joins!("ce", "m", "e", "x"),
-            " WHERE ce.bot_id=?1 AND ce.id<?2 AND ",
-            preview_visible_where!("ce", "m", "e", "x", "?3"),
-            " ORDER BY ce.id DESC",
-        ))?;
-        let res = self.first_visible_row(query.query(params![bot, before_id, self.event_ids])?);
-        res
     }
 
     /// Seek from the newest entry for this bot and stop on the first visible message.
@@ -327,6 +308,17 @@ impl ListPreviews {
         tabs: Option<&[&str]>,
         admin: Option<&str>,
     ) -> rusqlite::Result<String> {
+        self.latest_message_before(c, bot, tabs, admin, i64::MAX)
+    }
+
+    fn latest_message_before(
+        &self,
+        c: &Connection,
+        bot: &str,
+        tabs: Option<&[&str]>,
+        admin: Option<&str>,
+        before: i64,
+    ) -> rusqlite::Result<String> {
         if tabs == Some(&[]) && admin.is_none() {
             return Ok(String::new());
         }
@@ -335,7 +327,7 @@ impl ListPreviews {
             preview_select_cols!(),
             " ",
             preview_entry_joins!("ce", "m", "e", "x"),
-            " WHERE ce.bot_id=?1
+            " WHERE ce.bot_id=?1 AND ce.id<?5
                AND (?2 IS NULL OR COALESCE(x.thread_id,'') IN (SELECT value FROM json_each(?2))
                     OR (?3 IS NOT NULL AND x.thread_id IN (
                         SELECT s.tab FROM (
@@ -352,7 +344,8 @@ impl ListPreviews {
             bot,
             tabs.map(|tabs| json!(tabs).to_string()),
             admin,
-            self.event_ids
+            self.event_ids,
+            before
         ])?);
         res
     }

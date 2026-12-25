@@ -596,6 +596,96 @@ async fn routines_are_managed_within_the_bot() {
     );
 }
 #[tokio::test]
+async fn a_delegated_run_makes_no_routine_that_outgrows_the_bot_that_asked() {
+    let ways = [
+        json!({"name":"n","prompt":"p","at":"2099-01-01 09:00"}),
+        json!({"name":"n","prompt":"p","schedule":"0 9 * * *"}),
+        json!({"name":"n","prompt":"p","watch":"notes"}),
+    ];
+    // What the asking Bot may do less than the Bot it asked.
+    for (level, less) in [
+        ("read_only", ""),
+        ("full", "UPDATE task_access SET connectors='[\"gmail\"]'"),
+        (
+            "full",
+            "UPDATE bot_metadata SET computer_use=1 WHERE bot_id='b'",
+        ),
+        (
+            "full",
+            "INSERT INTO bot_github_repos(bot_id,repos) VALUES('root','[\"o/r\"]')",
+        ),
+        ("full", "INSERT INTO bot_approval_modes VALUES('b','never')"),
+        (
+            "full",
+            "INSERT INTO connector_grants VALUES('b','gmail','send','m')",
+        ),
+        (
+            "full",
+            "INSERT INTO computer_grants VALUES('b','mac','app','App',NULL)",
+        ),
+        ("full", "DELETE FROM task_access"),
+    ] {
+        let (a, run) = fixture(Access::Full, None);
+        a.db.lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO bots(id,name,provider,project) VALUES('root','root','codex','/tmp');
+                 INSERT INTO bot_metadata(bot_id,access) VALUES('b','full'),('root','{level}');
+                 INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                     VALUES('source','root','p','completed','source');
+                 INSERT INTO task_access(task_id,access,connectors,computer_use)
+                     VALUES('source','{level}',NULL,0);
+                 INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+                     VALUES('t','source','root',1);
+                 {less}"
+            ))
+            .unwrap();
+        for way in &ways {
+            assert!(
+                run("routine_create".into(), way.clone()).await.is_err(),
+                "{level} {less} {way}"
+            );
+        }
+        assert_eq!(
+            run("routine_list".into(), json!({})).await.unwrap()["routines"],
+            json!([])
+        );
+        // Handed out by the same Bot, the run is its own.
+        a.db.lock()
+            .unwrap()
+            .execute("UPDATE tasks SET bot_id='b' WHERE id='source'", [])
+            .unwrap();
+        run("routine_create".into(), ways[1].clone()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_run_between_equal_bots_can_make_a_routine() {
+    let (a, run) = fixture(Access::Full, None);
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('root','root','codex','/tmp');
+             INSERT INTO bot_metadata(bot_id,access) VALUES('b','full'),('root','full');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('source','root','p','completed','source');
+             INSERT INTO task_access(task_id,access,connectors,computer_use)
+                 VALUES('source','full',NULL,0);
+             INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+                 VALUES('t','source','root',1);
+             -- A yes for one hour, long over, is no wider limit.
+             INSERT INTO computer_grants VALUES('b','mac','app','App',1);",
+        )
+        .unwrap();
+    run(
+        "routine_create".into(),
+        json!({"name":"n","prompt":"p","schedule":"0 9 * * *"}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_task_list_is_taken_whole_and_a_malformed_one_is_refused() {
     let (_a, tools) = fixture(Access::ReadOnly, None);
     let shown = tools(

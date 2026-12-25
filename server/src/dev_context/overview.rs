@@ -49,15 +49,10 @@ pub(super) struct RawCloneData {
 }
 
 pub(super) fn load_bot_clones_db(c: &Connection, bot: &str) -> rusqlite::Result<RawCloneData> {
-    let mut clones = Vec::new();
-    if crate::schema::table_exists(c, "github_clones")? {
-        let mut stmt = c.prepare(
-            "SELECT path, repo, base FROM github_clones WHERE bot_id=?1 ORDER BY rowid DESC",
-        )?;
-        clones = stmt
-            .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-    }
+    let clones = c
+        .prepare("SELECT path, repo, base FROM github_clones WHERE bot_id=?1 ORDER BY rowid DESC")?
+        .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     let fallback_repo =
         crate::bot_config::github_repos(c, bot).and_then(|repos| repos.into_iter().next());
     Ok(RawCloneData {
@@ -90,21 +85,6 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
         chosen_map,
     ) = {
         let c = a.read_db();
-        let mut tables = std::collections::HashSet::new();
-        {
-            let mut stmt = c.prepare_cached(
-                "SELECT name FROM sqlite_schema
-                 WHERE type='table'
-                   AND name IN ('bot_tracked_pulls','connector_actions','github_clones','bot_github_repos')",
-            )?;
-            for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                tables.insert(name?);
-            }
-        }
-        let has_pulls = tables.contains("bot_tracked_pulls");
-        let has_actions = tables.contains("connector_actions");
-        let has_clones = tables.contains("github_clones");
-        let has_github_repos = tables.contains("bot_github_repos");
         let now = crate::time_util::now();
 
         let cat_id = crate::cat::id(&c)?;
@@ -173,101 +153,93 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
         }
 
         let mut actions_by_bot: std::collections::HashMap<String, Vec<String>> = Default::default();
-        if has_actions {
-            for row in c
-                .prepare_cached(
-                    "SELECT ca.bot_id, COALESCE(tt.thread_id, '')
-                     FROM connector_actions ca
-                     LEFT JOIN thread_tasks tt ON tt.task_id = ca.task_id
-                     WHERE ca.bot_id IN (SELECT value FROM json_each(?1))
-                       AND ca.status = 'pending'
-                       AND ca.expires_at > ?2
-                       AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))",
-                )?
-                .query_map(params![&bot_ids_json, now], |r| Ok((r.get(0)?, r.get(1)?)))?
-            {
-                let (bot_id, thread) = row?;
-                actions_by_bot.entry(bot_id).or_default().push(thread);
-            }
+        for row in c
+            .prepare_cached(
+                "SELECT ca.bot_id, COALESCE(tt.thread_id, '')
+                 FROM connector_actions ca
+                 LEFT JOIN thread_tasks tt ON tt.task_id = ca.task_id
+                 WHERE ca.bot_id IN (SELECT value FROM json_each(?1))
+                   AND ca.status = 'pending'
+                   AND ca.expires_at > ?2
+                   AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))",
+            )?
+            .query_map(params![&bot_ids_json, now], |r| Ok((r.get(0)?, r.get(1)?)))?
+        {
+            let (bot_id, thread) = row?;
+            actions_by_bot.entry(bot_id).or_default().push(thread);
         }
 
         let mut pulls_by_bot: std::collections::HashMap<String, Vec<PullRow>> = Default::default();
-        if has_pulls {
-            for row in c
-                .prepare_cached(
-                    "SELECT p.bot_id, p.repo, p.number, p.thread_id, p.head_branch,
-                            f.bot_id IS NOT NULL,
-                            EXISTS(
-                                SELECT 1 FROM tasks t
-                                LEFT JOIN thread_tasks tt ON tt.task_id = t.id
-                                WHERE t.bot_id = p.bot_id
-                                  AND t.status IN ('queued', 'running')
-                                  AND COALESCE(tt.thread_id, '') = p.thread_id
-                            ),
-                            p.updated_at
-                     FROM bot_tracked_pulls p
-                     LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id
-                     WHERE p.bot_id IN (SELECT value FROM json_each(?1))
-                       AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
-                     ORDER BY p.bot_id, p.updated_at DESC, p.rowid DESC",
-                )?
-                .query_map([&bot_ids_json], |r| {
-                    Ok((
-                        r.get(0)?,
-                        PullRow {
-                            repo: r.get(1)?,
-                            number: r.get::<_, i64>(2)? as u64,
-                            thread_id: r.get(3)?,
-                            head_branch: r.get(4)?,
-                            following: r.get(5)?,
-                            working: r.get(6)?,
-                            updated_at: r.get(7)?,
-                        },
-                    ))
-                })?
-            {
-                let (bot_id, pr) = row?;
-                pulls_by_bot.entry(bot_id).or_default().push(pr);
-            }
+        for row in c
+            .prepare_cached(
+                "SELECT p.bot_id, p.repo, p.number, p.thread_id, p.head_branch,
+                        f.bot_id IS NOT NULL,
+                        EXISTS(
+                            SELECT 1 FROM tasks t
+                            LEFT JOIN thread_tasks tt ON tt.task_id = t.id
+                            WHERE t.bot_id = p.bot_id
+                              AND t.status IN ('queued', 'running')
+                              AND COALESCE(tt.thread_id, '') = p.thread_id
+                        ),
+                        p.updated_at
+                 FROM bot_tracked_pulls p
+                 LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id
+                 WHERE p.bot_id IN (SELECT value FROM json_each(?1))
+                   AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
+                 ORDER BY p.bot_id, p.updated_at DESC, p.rowid DESC",
+            )?
+            .query_map([&bot_ids_json], |r| {
+                Ok((
+                    r.get(0)?,
+                    PullRow {
+                        repo: r.get(1)?,
+                        number: r.get::<_, i64>(2)? as u64,
+                        thread_id: r.get(3)?,
+                        head_branch: r.get(4)?,
+                        following: r.get(5)?,
+                        working: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    },
+                ))
+            })?
+        {
+            let (bot_id, pr) = row?;
+            pulls_by_bot.entry(bot_id).or_default().push(pr);
         }
 
         let mut clones_by_bot: std::collections::HashMap<String, Vec<(String, String, String)>> =
             Default::default();
-        if has_clones {
-            for row in c
-                .prepare_cached(
-                    "SELECT bot_id, path, repo, base
-                     FROM github_clones
-                     WHERE bot_id IN (SELECT value FROM json_each(?1))
-                     ORDER BY bot_id, rowid DESC",
-                )?
-                .query_map([&bot_ids_json], |r| {
-                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
-                })?
-            {
-                let (bot_id, item) = row?;
-                clones_by_bot.entry(bot_id).or_default().push(item);
-            }
+        for row in c
+            .prepare_cached(
+                "SELECT bot_id, path, repo, base
+                 FROM github_clones
+                 WHERE bot_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY bot_id, rowid DESC",
+            )?
+            .query_map([&bot_ids_json], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            })?
+        {
+            let (bot_id, item) = row?;
+            clones_by_bot.entry(bot_id).or_default().push(item);
         }
 
         let mut repos_by_bot: std::collections::HashMap<String, Option<String>> =
             Default::default();
-        if has_github_repos {
-            for row in c
-                .prepare_cached(
-                    "SELECT bot_id, repos FROM bot_github_repos
-                     WHERE bot_id IN (SELECT value FROM json_each(?1))",
-                )?
-                .query_map([&bot_ids_json], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-            {
-                let (bot_id, raw_repos) = row?;
-                let first = serde_json::from_str::<Vec<String>>(&raw_repos)
-                    .ok()
-                    .and_then(|repos| repos.into_iter().next());
-                repos_by_bot.insert(bot_id, first);
-            }
+        for row in c
+            .prepare_cached(
+                "SELECT bot_id, repos FROM bot_github_repos
+                 WHERE bot_id IN (SELECT value FROM json_each(?1))",
+            )?
+            .query_map([&bot_ids_json], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+        {
+            let (bot_id, raw_repos) = row?;
+            let first = serde_json::from_str::<Vec<String>>(&raw_repos)
+                .ok()
+                .and_then(|repos| repos.into_iter().next());
+            repos_by_bot.insert(bot_id, first);
         }
 
         (

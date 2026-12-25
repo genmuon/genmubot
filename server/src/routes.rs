@@ -313,8 +313,12 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
 }
 
 /// A standing yes was given with one account signed in. A new key or a new sign-in may be another
-/// account's, so each of them starts from asking again, as a disconnect does.
+/// account's, so each of them starts from asking again, as a disconnect does. All that follows a
+/// changed login is here: Notion's cached pages go too, and every client reads the connectors again.
 pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
+    if connector == "notion" {
+        connector_widgets::clear_notion_cache(a);
+    }
     // Replacing one shared login changes the identity behind all of its services.
     let services = json!(a.connectors.login_services(connector)).to_string();
     let c = a.db();
@@ -354,6 +358,7 @@ pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
             bot_workbench::drain(a, &bot);
         }
     }
+    a.sync.bump_boot();
     Ok(())
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
@@ -363,17 +368,13 @@ async fn save_connector(
     Json(values): Json<Map<String, Value>>,
 ) -> ApiResult {
     a.connectors.save(&id, &values).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if a.connectors.status(&a, &id).map_err(bad)?["status"] == "disconnected" {
         return a.connectors.status(&a, &id).map(Json).map_err(bad);
     }
     let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
     a.sync.bump_boot();
-    if result.is_ok() && a.hooks.telemetry().enabled(&a) {
+    if result.is_ok() {
         let category = if id == "github" {
             "github"
         } else if connectors::added(&id) {
@@ -381,16 +382,24 @@ async fn save_connector(
         } else {
             "oauth_connector"
         };
-        a.hooks.telemetry().track(
-            &a,
-            "connector.connected",
-            json!({"category": category, "provider": id}),
-        );
+        track_connected(&a, category, &id);
     }
     result
 }
+fn track_connected(a: &App, category: &str, provider: &str) {
+    if a.hooks.telemetry().enabled(a) {
+        a.hooks.telemetry().track(
+            a,
+            "connector.connected",
+            json!({"category": category, "provider": provider}),
+        );
+    }
+}
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
-    a.connectors.verify(&a, &id).await.map(Json).map_err(bad)
+    let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
+    // A failure is kept with the connector too.
+    a.sync.bump_boot();
+    result
 }
 async fn install_connector_cli(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors
@@ -458,13 +467,7 @@ async fn add_connector(
             .map_err(bad);
         if result.is_ok() {
             a.sync.bump_boot();
-            if a.hooks.telemetry().enabled(&a) {
-                a.hooks.telemetry().track(
-                    &a,
-                    "connector.connected",
-                    json!({"category": "mcp_custom", "provider": "mcp_stdio"}),
-                );
-            }
+            track_connected(&a, "mcp_custom", "mcp_stdio");
         }
         return result;
     }
@@ -486,20 +489,11 @@ async fn add_connector(
         .map_err(bad);
     if result.is_ok() {
         a.sync.bump_boot();
-        if a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "mcp_custom", "provider": "mcp_http"}),
-            );
-        }
+        track_connected(&a, "mcp_custom", "mcp_http");
     }
     result
 }
 fn extract_import_config_raw(body: &str) -> Result<String, String> {
-    if body.len() > 256 * 1024 + 1024 {
-        return Err("Config JSON exceeds 256 KiB limit".into());
-    }
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body.trim()) {
         if map.len() == 1 {
             for key in ["raw", "json", "config", "content"] {
@@ -536,23 +530,13 @@ async fn import_connectors(
     let result = a.connectors.import_mcp_json(&a, &raw).await.map_err(bad)?;
     if result["added"].as_array().is_some_and(|a| !a.is_empty()) {
         a.sync.bump_boot();
-        if a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "mcp_custom", "provider": "mcp_import"}),
-            );
-        }
+        track_connected(&a, "mcp_custom", "mcp_import");
     }
     Ok(Json(result))
 }
 async fn disconnect_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
     a.connectors.disconnect(&id).map_err(bad)?;
-    if id == "notion" {
-        connector_widgets::clear_notion_cache(&a);
-    }
     forget_grants(&a, &id)?;
-    a.sync.bump_boot();
     if let Ok(status) = a.connectors.status(&a, &id) {
         return Ok(Json(status));
     }
@@ -628,6 +612,18 @@ async fn oauth_callback(
     let language = settings::browser_language(&headers);
     let is_forwarded = forwarded.is_some();
     let scope = hooks::OAuthScope::resolve(&a, forwarded, target);
+    // The code works once, so a closed tab must not stop what it began.
+    tokio::spawn(finish_sign_in(a, back, language, is_forwarded, scope))
+        .await
+        .unwrap_or_else(|_| oauth_html::oauth_receipt(language, false))
+}
+async fn finish_sign_in(
+    a: App,
+    back: OAuthReturn,
+    language: &'static str,
+    is_forwarded: bool,
+    scope: Result<Option<hooks::OAuthScope>, ApiError>,
+) -> Response {
     // A mailbox's Microsoft sign-in comes back here too, under a state of its own.
     let code = back.code.as_deref().filter(|code| {
         !code.is_empty() && code.len() <= 8192 && !code.chars().any(char::is_control)
@@ -637,12 +633,8 @@ async fn oauth_callback(
         Ok(Some(scope)) => {
             if let Some(state) = back.state.as_deref() {
                 if let Some(done) = mail::microsoft::finish(&a, code, state, Some(&scope)).await {
-                    if done && a.hooks.telemetry().enabled(&a) {
-                        a.hooks.telemetry().track(
-                            &a,
-                            "connector.connected",
-                            json!({"category": "mail", "provider": "outlook"}),
-                        );
+                    if done {
+                        track_connected(&a, "mail", "outlook");
                     }
                     return if is_forwarded {
                         Json(json!({"connected": done.then_some(mail::CONNECTOR)})).into_response()
@@ -663,12 +655,7 @@ async fn oauth_callback(
                         })
                         .await
                         .ok()
-                        .filter(|id| {
-                            if *id == "notion" {
-                                connector_widgets::clear_notion_cache(&a);
-                            }
-                            forget_grants(&a, id).is_ok()
-                        })
+                        .filter(|id| forget_grants(&a, id).is_ok())
                 }
                 (_, Some(state)) => {
                     a.connectors
@@ -678,18 +665,12 @@ async fn oauth_callback(
                 _ => None,
             };
             if let Some(id) = connected {
-                if a.hooks.telemetry().enabled(&a) {
-                    let category = if id == "github" {
-                        "github"
-                    } else {
-                        "oauth_connector"
-                    };
-                    a.hooks.telemetry().track(
-                        &a,
-                        "connector.connected",
-                        json!({"category": category, "provider": id}),
-                    );
-                }
+                let category = if id == "github" {
+                    "github"
+                } else {
+                    "oauth_connector"
+                };
+                track_connected(&a, category, id);
             }
             // Desktop callbacks never send vendor errors, codes, state or tokens to a page/log.
             return if is_forwarded {
@@ -733,18 +714,12 @@ async fn github_wait(
         .connectors
         .github_wait(&a, &state, scope, current)
         .await
-        .map(Json)
-        .map_err(bad);
-    if let Ok(Json(ref value)) = reply {
-        if value["status"] == "connected" && a.hooks.telemetry().enabled(&a) {
-            a.hooks.telemetry().track(
-                &a,
-                "connector.connected",
-                json!({"category": "github", "provider": "github"}),
-            );
-        }
+        .map_err(bad)?;
+    // Nothing here while the owner is still at GitHub.
+    if reply["connector"]["status"] == "connected" {
+        track_connected(&a, "github", "github");
     }
-    reply
+    Ok(Json(reply))
 }
 async fn github_installed(State(a): State<App>, headers: HeaderMap) -> Response {
     let language = settings::browser_language(&headers);
@@ -980,7 +955,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route(
             "/api/connector-widgets/notion/page",
-            get(connector_widgets::notion_page).post(connector_widgets::notion_save),
+            get(connector_widgets::notion_page)
+                .post(connector_widgets::notion_save)
+                // A whole page as it was read (`MCP_LIMIT`), with room for the JSON around it.
+                .layer(DefaultBodyLimit::max(2 << 20)),
         )
         .route(
             "/api/connector-widgets/notion/page/delete",
@@ -1045,7 +1023,11 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             })
             .post(add_connector),
         )
-        .route("/api/connectors/import", post(import_connectors))
+        .route(
+            "/api/connectors/import",
+            // The importer takes 256 KiB; the client sends it as a JSON string.
+            post(import_connectors).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/api/connectors/{id}/verify", post(verify_connector))
         .route("/api/connectors/{id}/install", post(install_connector_cli))
         .route("/api/connectors/{id}/connect", post(connect_connector))

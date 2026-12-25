@@ -3,7 +3,6 @@
 use super::*;
 use crate::connectors::{Hub, Request};
 use crate::credentials::Store;
-use futures_util::TryStreamExt;
 use lettre::{
     transport::smtp::authentication::{Credentials, Mechanism},
     AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
@@ -39,8 +38,8 @@ use mailbox::{
 };
 pub(super) use mime::attachment_summary;
 use mime::{
-    html, mark_pop, matches, names, newest, page, plain, pop_reads, summarize_fetched, summary,
-    utc, whole, IMAP_SUMMARY_QUERY,
+    html, mark_pop, matches, names, newest, page, plain, pop_reads, summarize, summarize_fetched,
+    summary, utc, whole, IMAP_SUMMARY_QUERY,
 };
 #[cfg(test)]
 pub use routes::request;
@@ -55,7 +54,9 @@ use routes::{grant_route, status, MAX_MAIL_ISLANDS};
 pub use transport::prune_idle;
 #[cfg(test)]
 use transport::Quiet;
-use transport::{failed, idle_key, imap, left_in, login, park, Imap, Pop, IDLE};
+use transport::{
+    ask, failed, idle_key, imap, left_in, login, park, refused, search, Imap, Pop, IDLE,
+};
 #[cfg(test)]
 use watcher::watch;
 pub use watcher::{client_mail, current_inbox, spawn_watch, ClientMailSource};
@@ -70,6 +71,7 @@ const PAGE: usize = 50;
 const RECENT: usize = 200;
 const TEXT_LIMIT: usize = 64 * 1024;
 const UNREACHABLE: &str = "连不上邮件服务器，检查服务器地址和端口";
+const GONE: &str = "没有这封邮件";
 const REFUSED: &str = "邮箱拒绝了这个账号或密码";
 const OUTGOING: &str = "发信服务器拒绝了这个账号或密码";
 const GOOGLE_REFUSED: &str = "Gmail 拒绝了这次谷歌登录，到「市场」→「应用」里重新连接 Gmail";

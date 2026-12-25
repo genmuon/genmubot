@@ -895,6 +895,15 @@ async fn a_preset_finds_the_region_that_takes_the_key() {
     let (base, found) = find_region(&preset("claude", &[&refused, &refused]), "k").await;
     assert_eq!(base, refused);
     assert_eq!(found.unwrap_err(), "这个 API Key 被拒绝了");
+    // The address out of reach may be the key's own, so the other's refusal is no verdict on it.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let away = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    for regions in [[&away, &refused], [&refused, &away]] {
+        let regions = regions.map(String::as_str);
+        let (_, found) = find_region(&preset("claude", &regions), "k").await;
+        assert_eq!(found.unwrap_err(), "连不上这个地址");
+    }
     let (base, found) = find_region(&preset("codex", &[&refused, &taken]), "k").await;
     assert_eq!((base, found.unwrap().len()), (taken.as_str(), 1));
 }

@@ -255,6 +255,84 @@ fn next_run_is_after_now_and_on_the_minute() {
     assert!(leap > now);
     assert!(next_after("0 0 31 2 *", now).is_err());
 }
+/// Zones are passed in: `TZ` belongs to the whole test process.
+#[test]
+fn a_named_hour_runs_once_a_day_across_clock_changes() {
+    let utc = |text: &str| crate::time_util::unix(text).unwrap();
+    // The offset in January, then each change of 2027, in minutes.
+    let zones = [
+        // New York
+        (
+            -300,
+            ("2027-03-14T07:00:00Z", -240),
+            ("2027-11-07T06:00:00Z", -300),
+        ),
+        // Berlin
+        (
+            60,
+            ("2027-03-28T01:00:00Z", 120),
+            ("2027-10-31T01:00:00Z", 60),
+        ),
+        // Lord Howe, by half an hour
+        (
+            660,
+            ("2027-04-03T15:00:00Z", 630),
+            ("2027-10-02T15:30:00Z", 660),
+        ),
+        // Santiago, at midnight
+        (
+            -180,
+            ("2027-04-04T03:00:00Z", -240),
+            ("2027-09-05T04:00:00Z", -180),
+        ),
+    ];
+    for (january, first, second) in zones {
+        let shift = |t: i64| {
+            60 * if t < utc(first.0) {
+                january
+            } else if t < utc(second.0) {
+                first.1
+            } else {
+                second.1
+            }
+        };
+        let local = |t: i64| cron::utc(t + shift(t));
+        for (hour, minute) in [0, 1, 2, 3, 23].into_iter().flat_map(|h| [(h, 0), (h, 30)]) {
+            let daily = parse(&format!("{minute} {hour} * * *")).unwrap();
+            let mut at = utc("2027-01-01T00:00:00Z") - shift(0);
+            let mut slot = utc("2027-01-01T00:00:00Z") + (hour * 60 + minute) * 60;
+            for _ in 0..364 {
+                at = daily.next_after(at - 1, local).unwrap();
+                let wall = |t: i64| t + shift(t);
+                assert!(
+                    wall(at) >= slot && wall(at - 60) < slot,
+                    "{january}: {hour}:{minute} ran at {} for {}",
+                    crate::time_util::rfc3339(wall(at)),
+                    crate::time_util::rfc3339(slot)
+                );
+                at += 60;
+                slot += 86400;
+            }
+        }
+        let runs = |schedule: &str, from: i64| {
+            let cron = parse(schedule).unwrap();
+            let first = cron.next_after(from, local).unwrap();
+            [first, cron.next_after(first, local).unwrap()]
+        };
+        for (at, _) in [first, second] {
+            // Every hour stays every hour, through a repeated one too.
+            let [a, b] = runs("0 * * * *", utc(at) - 7200);
+            assert!(b - a <= 5400 && b > a);
+        }
+        if january == -300 {
+            let jump = utc(first.0);
+            assert_eq!(runs("0 2,3 * * *", jump - 3600), [jump, jump + 23 * 3600]);
+            assert_eq!(runs("30 2 * * 0", jump - 3600)[0], jump);
+            let back = utc(second.0);
+            assert_eq!(runs("30 * * * *", back - 3600), [back - 1800, back + 1800]);
+        }
+    }
+}
 #[tokio::test]
 async fn missed_slots_fire_once_and_never_stack() {
     let a = fixture();
@@ -557,7 +635,7 @@ async fn only_a_successful_quiet_sentinel_hides_a_run() {
             params![task, status],
         )
         .unwrap();
-        assert_eq!(settle(&c, &task, "codex"), *silent);
+        assert_eq!(settle(&c, &task, "codex").unwrap(), *silent);
         let count: i64 = c
             .query_row(
                 "SELECT count(*) FROM bot_chat_entries WHERE task_id=?1",
@@ -730,6 +808,30 @@ async fn a_watching_routine_wakes_once_for_what_others_change_in_its_folder() {
     let said = asked(&a);
     assert_eq!(said.len(), 3);
     assert!(said[2].contains("- 客户/笔记.md\n"), "{}", said[2]);
+    // Run by hand before the minute is up, it has told the change: no second run for nothing.
+    let done = |a: &App| {
+        a.db.lock()
+            .unwrap()
+            .execute("UPDATE tasks SET status='completed'", [])
+            .unwrap();
+    };
+    done(&a);
+    space::tools::write(&a, "客户/咨询.md", "价格？", None, "小明").unwrap();
+    tick(&a, at + 270).unwrap();
+    assert_eq!(due(&a), at + 330);
+    let _ = run_now(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(due(&a), IDLE);
+    done(&a);
+    tick(&a, at + 330).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 4);
+    assert!(said[3].contains("- 客户/咨询.md（小明）"), "{}", said[3]);
+    // The next change still wakes it.
+    space::tools::write(&a, "客户/咨询.md", "运费？", None, "小明").unwrap();
+    tick(&a, at + 340).unwrap();
+    assert_eq!(due(&a), at + 400);
     // A clock routine still needs its clock.
     assert!(create(&a.db.lock().unwrap(), "b", "x", " ", "p", false).is_err());
 
@@ -2198,7 +2300,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &t1, "codex"));
+        assert!(settle(&c, &t1, "codex").unwrap());
     }
     assert_eq!(
         count(
@@ -2226,7 +2328,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":"Disk usage reached 96%"}}),
         )
         .unwrap();
-        assert!(!settle(&c, &t2, "codex"));
+        assert!(!settle(&c, &t2, "codex").unwrap());
     }
     let t3 = fired(&a, &id, 300);
     assert_eq!(
@@ -2253,7 +2355,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &t3, "codex"));
+        assert!(settle(&c, &t3, "codex").unwrap());
     }
     let t4 = fired(&a, &id, 400);
     let plan4 = plan_of(&a, &t4);
@@ -2275,7 +2377,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             [rooms::PROVIDER],
         )
         .unwrap();
-        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0).unwrap();
+        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0, "").unwrap();
         let room_task: String = c
             .query_row(
                 "SELECT task_id FROM bot_messages WHERE id=?1",
@@ -2295,7 +2397,7 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
             json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
         )
         .unwrap();
-        assert!(settle(&c, &room_task, "codex"));
+        assert!(settle(&c, &room_task, "codex").unwrap());
         let room_forgotten: i64 = c
             .query_row(
                 "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
@@ -2369,7 +2471,7 @@ async fn quiet_routines_with_urls_keep_every_due_slot_even_after_a_silent_run() 
         )
         .unwrap();
         finish_task(&a, &c, &task, Ok(())).unwrap();
-        assert_eq!(settle(&c, &task, "codex"), reply == SILENT);
+        assert_eq!(settle(&c, &task, "codex").unwrap(), reply == SILENT);
         let next = get(&c, id).unwrap()["next_run_at"].as_i64().unwrap();
         assert!(next > at);
         at = next;
