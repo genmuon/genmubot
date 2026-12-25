@@ -418,8 +418,9 @@ impl AsyncJob {
                     true
                 })
             })
-            .with_fail(|s, _| {
+            .with_fail(|s, msg| {
                 s.usage.export_busy = false;
+                s.error = Some(msg.to_owned());
                 true
             })),
             Action::ConnectorWrite(path, body) => Ok(Self::new(session, move |api| {
@@ -704,7 +705,7 @@ impl MutationJob {
     fn panel_mutation(
         action: Action,
         path: &'static str,
-        after: impl FnOnce() -> UiApply + Send + 'static,
+        after: impl FnOnce(Value) -> UiApply + Send + 'static,
     ) -> Self {
         Self::base(
             MutationSlot::Blocking,
@@ -714,9 +715,10 @@ impl MutationJob {
                 if ctx.finish_panel_mutation(path, &result) {
                     return Ok(UiApply::noop());
                 }
-                result.map(|_| after())
+                result.map(after)
             },
         )
+        .surfaces_error()
     }
 
     fn thread_handoff(
@@ -785,6 +787,7 @@ impl MutationJob {
                 )
             },
         )
+        .surfaces_error()
     }
 
     pub(crate) fn rollback(self, state: &mut State, message: &str) -> bool {
@@ -844,6 +847,7 @@ impl MutationJob {
                     move |ctx| ctx.defer(worker::MutationLifecycle::MoveComputer(op)),
                 )
                 .direct()
+                .surfaces_error()
                 .with_fail(bot_fail(fail_op))
             }
             Action::BotOperation(op) => {
@@ -873,6 +877,7 @@ impl MutationJob {
                     },
                 )
                 .direct()
+                .surfaces_error()
                 .with_fail(bot_fail(fail_op))
             }
             Action::Ext(ext) => {
@@ -996,6 +1001,7 @@ impl MutationJob {
                         }
                     },
                 )
+                .surfaces_error()
                 .with_fail(|s, _| {
                     s.leave_after_sign_out = None;
                     false
@@ -1006,28 +1012,32 @@ impl MutationJob {
             }
             Action::SaveSettings(body) => {
                 let avatar = body["owner_avatar"].as_str().map(str::to_owned);
-                Self::panel_mutation(
-                    Action::SaveSettings(body),
-                    "/settings",
-                    move || match avatar {
-                        Some(avatar) => UiApply::for_session(session, move |s| {
-                            s.owner_avatar_saved(avatar);
-                            pictured(s);
-                            true
-                        }),
-                        None => UiApply::noop(),
-                    },
-                )
+                let requested_currency = body
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let requested_stay_online = body.get("stay_online").and_then(Value::as_bool);
+                let requested_keep_awake = body.get("keep_awake").and_then(Value::as_bool);
+                Self::panel_mutation(Action::SaveSettings(body), "/settings", move |value| {
+                    apply_settings_saved(
+                        session,
+                        avatar,
+                        requested_currency,
+                        requested_stay_online,
+                        requested_keep_awake,
+                        &value,
+                    )
+                })
             }
-            Action::OldData(import) => Self::panel_mutation(
-                Action::OldData(import),
-                crate::view::old_data::PATH,
-                UiApply::noop,
-            ),
+            Action::OldData(import) => {
+                Self::panel_mutation(Action::OldData(import), crate::view::old_data::PATH, |_| {
+                    UiApply::noop()
+                })
+            }
             Action::MoveSpace(folder) => Self::panel_mutation(
                 Action::MoveSpace(folder),
                 crate::view::panels::storage::PATH,
-                UiApply::noop,
+                |_| UiApply::noop(),
             ),
             Action::ForgetTurn(forget) => {
                 let (scope, task) = (forget.scope.clone(), forget.task.clone());
@@ -1041,14 +1051,21 @@ impl MutationJob {
                     },
                 )
             }
-            Action::ShowAnswer(show) => Self::base(
-                MutationSlot::Blocking,
-                WorkerRefresh::LISTS_AND_CHAT,
-                move |ctx| {
-                    let _ = ctx.run_mutate(Action::ShowAnswer(show))?;
-                    Ok(UiApply::noop())
-                },
-            ),
+            Action::ShowAnswer(show) => {
+                let scope = show.scope.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::ShowAnswer(show))?;
+                        Ok(UiApply::for_session(scope.session, move |s| {
+                            s.invalidate_chat_shortcuts(&scope.conversation.bot);
+                            s.invalidate_dev_context(&scope.conversation.bot);
+                            true
+                        }))
+                    },
+                )
+            }
             Action::RevertTurn(rev) => {
                 let (dry_run, scope, task) = (rev.dry_run, rev.scope.clone(), rev.task.clone());
                 let (fail_bot, fail_task) = (scope.conversation.bot.clone(), task.clone());
@@ -1124,7 +1141,8 @@ impl MutationJob {
                     }
                     true
                 })
-            }),
+            })
+            .surfaces_error(),
             action @ Action::ClaimCat { .. } => {
                 let Action::ClaimCat { ref question, .. } = action else {
                     unreachable!()
@@ -1167,6 +1185,7 @@ impl MutationJob {
                 Self::mutate_apply(Action::SaveBot { id, body }, move |value| {
                     UiApply::state(move |s| apply_bot_saved(s, session, bot, value, avatar_saved))
                 })
+                .surfaces_error()
             }
             Action::ChooseModel { id, body } => {
                 let bot = id.clone();
@@ -1410,6 +1429,7 @@ impl MutationJob {
                         }))
                     },
                 )
+                .surfaces_error()
             }
             action @ Action::SaveUsageBudget { .. } => Self::base(
                 MutationSlot::Blocking,
@@ -1460,65 +1480,7 @@ impl MutationJob {
                         }
                     }
                     let reply = result.map(|_| ());
-                    Ok(UiApply::for_session(session, move |s| {
-                        s.backup_busy = false;
-                        s.backup_delete_confirm = None;
-                        crate::view::panels::storage::clear_transfer(s);
-                        match reply {
-                            Ok(()) => {
-                                s.backup_error = None;
-                                if imported {
-                                    let had_usage_storage =
-                                        s.panel_cache.contains_key(USAGE_STORAGE);
-                                    let keep_backups =
-                                        s.panel_cache.remove(crate::view::panels::storage::BACKUPS);
-                                    let keep_settings = s.panel_cache.remove("/settings");
-                                    s.panel_cache.clear();
-                                    s.replies.read_again();
-                                    if let Some(v) = keep_backups {
-                                        s.panel_cache.insert(
-                                            crate::view::panels::storage::BACKUPS.into(),
-                                            v,
-                                        );
-                                    }
-                                    if let Some(v) = keep_settings {
-                                        s.panel_cache.insert("/settings".into(), v);
-                                    }
-                                    if had_usage_storage && !s.usage.storage_pending {
-                                        s.usage.storage_pending = true;
-                                        s.usage.storage_error = None;
-                                        s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
-                                    }
-                                    if s.panel.as_deref()
-                                        == Some(crate::view::panels::storage::PAGE)
-                                        && crate::view::panels::storage::personal_desktop(s)
-                                    {
-                                        s.with_hooks(|h, s| {
-                                            h.navigation().on_surface_opened(
-                                                s,
-                                                crate::view::panels::storage::PAGE,
-                                            );
-                                        });
-                                    }
-                                } else if s.panel_cache.contains_key(USAGE_STORAGE)
-                                    && !s.usage.storage_pending
-                                {
-                                    s.usage.storage_pending = true;
-                                    s.usage.storage_error = None;
-                                    s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
-                                }
-                                s.notice = Some(crate::theme::tr(if imported {
-                                    "备份已导入"
-                                } else if created {
-                                    "备份已创建"
-                                } else {
-                                    "备份已删除"
-                                }));
-                            }
-                            Err(error) => s.backup_error = Some(error),
-                        }
-                        true
-                    }))
+                    Ok(apply_backup_mutation(session, imported, created, reply))
                 })
                 .with_fail(|s, msg| {
                     s.backup_busy = false;
@@ -1533,6 +1495,108 @@ impl MutationJob {
             ),
         }
     }
+}
+
+fn apply_settings_saved(
+    session: u32,
+    avatar: Option<String>,
+    requested_currency: Option<String>,
+    requested_stay_online: Option<bool>,
+    requested_keep_awake: Option<bool>,
+    value: &Value,
+) -> UiApply {
+    let currency = value
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(requested_currency);
+    let stay_online = value
+        .get("stay_online")
+        .and_then(Value::as_bool)
+        .or(requested_stay_online);
+    let keep_awake = value
+        .get("keep_awake")
+        .and_then(Value::as_bool)
+        .or(requested_keep_awake);
+    if avatar.is_none() && currency.is_none() && stay_online.is_none() && keep_awake.is_none() {
+        return UiApply::noop();
+    }
+    UiApply::for_session(session, move |s| {
+        if let Some(avatar) = avatar {
+            s.owner_avatar_saved(avatar);
+            pictured(s);
+        }
+        if s.boot.is_object() || s.boot.is_null() {
+            if let Some(currency) = currency {
+                s.boot["currency"] = json!(currency);
+            }
+            if let Some(stay_online) = stay_online {
+                s.boot["stay_online"] = json!(stay_online);
+            }
+            if let Some(keep_awake) = keep_awake {
+                s.boot["keep_awake"] = json!(keep_awake);
+            }
+        }
+        true
+    })
+}
+
+fn apply_backup_mutation(
+    session: u32,
+    imported: bool,
+    created: bool,
+    reply: Result<(), String>,
+) -> UiApply {
+    UiApply::for_session(session, move |s| {
+        s.backup_busy = false;
+        s.backup_delete_confirm = None;
+        match reply {
+            Ok(()) => {
+                crate::view::panels::storage::clear_transfer(s);
+                s.backup_error = None;
+                if imported {
+                    let had_usage_storage = s.panel_cache.contains_key(USAGE_STORAGE);
+                    let keep_backups = s.panel_cache.remove(crate::view::panels::storage::BACKUPS);
+                    let keep_settings = s.panel_cache.remove("/settings");
+                    s.panel_cache.clear();
+                    s.replies.read_again();
+                    if let Some(v) = keep_backups {
+                        s.panel_cache
+                            .insert(crate::view::panels::storage::BACKUPS.into(), v);
+                    }
+                    if let Some(v) = keep_settings {
+                        s.panel_cache.insert("/settings".into(), v);
+                    }
+                    if had_usage_storage && !s.usage.storage_pending {
+                        s.usage.storage_pending = true;
+                        s.usage.storage_error = None;
+                        s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
+                    }
+                    if s.panel.as_deref() == Some(crate::view::panels::storage::PAGE)
+                        && crate::view::panels::storage::personal_desktop(s)
+                    {
+                        s.with_hooks(|h, s| {
+                            h.navigation()
+                                .on_surface_opened(s, crate::view::panels::storage::PAGE);
+                        });
+                    }
+                } else if s.panel_cache.contains_key(USAGE_STORAGE) && !s.usage.storage_pending {
+                    s.usage.storage_pending = true;
+                    s.usage.storage_error = None;
+                    s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
+                }
+                s.notice = Some(crate::theme::tr(if imported {
+                    "备份已导入"
+                } else if created {
+                    "备份已创建"
+                } else {
+                    "备份已删除"
+                }));
+            }
+            Err(error) => s.backup_error = Some(error),
+        }
+        true
+    })
 }
 
 pub(super) enum Command {
@@ -1698,6 +1762,7 @@ pub(crate) enum Event {
     DocumentChanged,
     SearchPage {
         location: SearchLocation,
+        serial: u64,
         reply: Result<Option<Box<PreparedChat>>, String>,
     },
     Panel {
@@ -2402,6 +2467,19 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.folded_groups.hash(&mut h);
     state.island_dock.layout.columns.hash(&mut h);
     state.island_dock.layouts_revision.hash(&mut h);
+    struct HashWriter<'a, H>(&'a mut H);
+    impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let _ = serde_json::to_writer(HashWriter(&mut h), &state.island_dock.glance.saved);
+    0u8.hash(&mut h);
+    let _ = serde_json::to_writer(HashWriter(&mut h), &state.island_dock.windows);
     let side = &state.chat_side_saved;
     (side.open, side.tab, side.size.map(f32::to_bits)).hash(&mut h);
     state.island_dock.panel.left.to_bits().hash(&mut h);
@@ -2699,6 +2777,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .as_object()
                 .is_some_and(|changes| !changes.is_empty())
             {
+                let prev_language = state.language.clone();
                 apply_shared_preferences(state, &changes);
                 let mut snapshot = saved(state);
                 bridge.last_preferences = snapshot.clone();
@@ -2712,6 +2791,17 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     session: *session,
                     value: snapshot,
                 });
+                if state.language != prev_language {
+                    clear_bridge_snapshot(&bridge);
+                    let _ = bridge.commands.send(Command::Action(Action::Scoped {
+                        session: *session,
+                        action: Box::new(Action::SetLanguage(state.language.clone())),
+                    }));
+                    reread_open_panel(state);
+                    if state.usage_shown() {
+                        state.read_usage_panel();
+                    }
+                }
                 changed = true;
             }
             continue;
@@ -2731,6 +2821,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 connection: connection.clone(),
             };
             if bridge.workbench.as_ref() != Some(&workbench) {
+                bridge.last_preferences = Value::Null;
                 let adopt_preview = bridge.workbench.is_none()
                     && state.snapshot_preview
                     && state.snapshot_scope.as_ref() == Some(&workbench.scope);
@@ -2758,9 +2849,19 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if state.replies.revision != 0 {
                     value["replyCards"] = current["replyCards"].clone();
                 }
+                // Same-workbench reconnect: preserve live desktopWidgets and shelfPreferences
+                // directly if still loaded, or from the pre-reset snapshot captured before
+                // SessionReset cleared island_dock.
                 if bridge.preferences_loaded {
                     value["desktopWidgets"] = current["desktopWidgets"].clone();
                     value["shelfPreferences"] = current["shelfPreferences"].clone();
+                } else if bridge.last_preferences.is_object() {
+                    if let Some(widgets) = bridge.last_preferences.get("desktopWidgets") {
+                        value["desktopWidgets"] = widgets.clone();
+                    }
+                    if let Some(shelf) = bridge.last_preferences.get("shelfPreferences") {
+                        value["shelfPreferences"] = shelf.clone();
+                    }
                 }
             }
             bridge.workbench = Some(workbench);
@@ -2846,6 +2947,15 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         if matches!(&event, Event::SessionReset) {
+            let preserved_dock = if bridge.preferences_loaded {
+                let current = saved(state);
+                json!({
+                    "desktopWidgets": current["desktopWidgets"],
+                    "shelfPreferences": current["shelfPreferences"],
+                })
+            } else {
+                bridge.last_preferences.clone()
+            };
             if bridge.preferences_loaded
                 && bridge
                     .workbench
@@ -2862,6 +2972,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.pending_operations.clear();
             interrupt_model_changes(state);
             bridge.reset_prefs_tracking();
+            bridge.last_preferences = preserved_dock;
             crate::view::selection_bar::fail_pending(
                 state,
                 "后台已经重启，请检查当前状态后手动重试。",
@@ -2874,6 +2985,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.chat_read_sent = None;
         }
         if matches!(&event, Event::SignOutFinished(true)) {
+            bridge.workbench = None;
+            bridge.last_preferences = Value::Null;
             clear_bridge_snapshot(&bridge);
         }
         let had_preview = state.snapshot_preview;
@@ -3132,7 +3245,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     state.error = Some(message.into());
                 }
             } else {
-                state.error = Some(message.into());
+                MutationJob::from_action(Some(state), 0, action).fail(state, message, true);
             }
             changed = true;
             continue;
@@ -3377,7 +3490,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             | Action::AttachWorkspaceFile { .. }) => {
                 // These jobs never reserve the global mutation slot: Stop and chat polling
                 // remain available while a bounded file upload is in flight.
-                if bridge.commands.send(Command::Attachment(action)).is_err() {
+                if let Err(mpsc::SendError(Command::Attachment(failed))) =
+                    bridge.commands.send(Command::Attachment(action))
+                {
+                    clear_failed_upload(state, &failed);
                     state.ready = false;
                     state.error = Some("后台连接已结束，附件草稿仍保留在服务器中。".into());
                 }
@@ -3706,6 +3822,54 @@ pub(crate) fn fail_unconnected_mutation(state: &mut State, action: Action) -> bo
     )
 }
 
+fn clear_failed_upload(state: &mut State, action: &Action) -> bool {
+    let mut changed = false;
+    match action {
+        Action::UploadBytes { scope, key, .. } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| file.key != *key);
+                changed |= pending.len() != before;
+            }
+            if state
+                .long_send
+                .get(&scope.key)
+                .is_some_and(|(long, _)| long == key)
+            {
+                state.long_send.remove(&scope.key);
+                changed = true;
+            }
+        }
+        Action::UploadFiles { scope, files } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| !files.iter().any(|(key, _)| key == &file.key));
+                changed |= pending.len() != before;
+            }
+        }
+        Action::AttachWorkspaceFile { scope, key, .. } => {
+            if let Some(pending) = state.uploads.get_mut(&scope.key) {
+                let before = pending.len();
+                pending.retain(|file| file.key != *key);
+                changed |= pending.len() != before;
+            }
+        }
+        Action::RemoveAttachment { scope, id } => {
+            if let Some(removing) = state.removing_attachments.get_mut(&scope.key) {
+                changed |= removing.remove(id);
+            }
+        }
+        Action::LoadMentionFiles { read, .. }
+            if state.mention_read == *read && state.mention_loading =>
+        {
+            state.mention_loading = false;
+            changed = true;
+        }
+        _ => {}
+    }
+    changed
+}
+
 fn rollback_unconnected_action(state: &mut State, action: Action, message: &str) -> bool {
     let inner = match action {
         Action::Scoped { action, .. } => *action,
@@ -3713,10 +3877,11 @@ fn rollback_unconnected_action(state: &mut State, action: Action, message: &str)
     };
     if inner.is_mutation() {
         MutationJob::from_action(Some(state), 0, inner).rollback(state, message)
-    } else if let Ok(mut job) = AsyncJob::try_from_action(0, inner) {
-        job.fail(state, message)
     } else {
-        state.rollback_pending_send(false)
+        match AsyncJob::try_from_action(0, inner) {
+            Ok(mut job) => job.fail(state, message),
+            Err(other) => clear_failed_upload(state, &other) | state.rollback_pending_send(false),
+        }
     }
 }
 
@@ -3736,7 +3901,7 @@ fn fail_stale_or_unconnected_action(
     let mut changed = match AsyncJob::try_from_action(0, inner) {
         Ok(mut job) => job.fail(state, message),
         Err(other) => {
-            let mut handled = false;
+            let mut handled = clear_failed_upload(state, &other);
             if matches!(other.as_ref(), Action::Ext(_)) {
                 handled |=
                     state.with_runtime(|rt, s| rt.on_action_dispatch_error(s, &other, message));
@@ -4121,8 +4286,9 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             true
         }
         Event::Status { ready, message } => {
+            let was_ready = state.ready;
             let changed = state.ready != ready || state.status != message;
-            if !state.ready && ready {
+            if !was_ready && ready {
                 state.chat_model_reads.clear();
                 state.with_runtime(|rt, s| rt.on_reset(s, crate::hooks::ResetKind::Reconnect));
                 if state.usage_shown() {
@@ -4131,6 +4297,13 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             }
             state.ready = ready;
             state.status = message;
+            if !was_ready
+                && ready
+                && state.panel.as_deref() == Some("bot-settings")
+                && let Some(tab) = state.bot_details.tab
+            {
+                crate::view::bot_details::read_tab(state, tab);
+            }
             if ready
                 && state.selected.is_some()
                 && !state.attachment_reads.contains_key(&state.draft_key())
@@ -4214,20 +4387,42 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             true
         }
         Event::DocumentChanged => true,
-        Event::SearchPage { location, reply } => {
+        Event::SearchPage {
+            location,
+            serial,
+            reply,
+        } => {
             // The page belongs to the conversation, whichever match is wanted by now.
             if state.composition_scope().as_ref() != Some(&location.scope) {
                 return false;
             }
-            state.search.reading_history = false;
-            let wanted = state.search.location.is_some();
+            let current_request = state.search.page_serial == serial;
+            if current_request {
+                state.search.reading_history = false;
+            }
+            let same_target = current_request && state.search.location.as_ref() == Some(&location);
             match reply {
                 Ok(Some(prepared)) => {
                     let conv = location.scope.conversation;
                     let tab = (!conv.thread.is_empty()).then_some(conv.thread);
                     apply_prepared_chat(state, state.chat_view, conv.bot, tab, *prepared, tx)
                 }
-                _ if !wanted => false,
+                _ if !same_target => {
+                    if current_request
+                        && let Some(next) = state.search.location.clone()
+                        && state.older.is_some_and(|first| next.entry_id < first)
+                    {
+                        state.search.reading_history = true;
+                        state.search.page_serial = state.search.page_serial.wrapping_add(1);
+                        state.dispatch(Action::FindOlder {
+                            location: next,
+                            serial: state.search.page_serial,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Ok(None) => search::missing(state),
                 Err(error) => {
                     state.search.location = None;
@@ -4309,6 +4504,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 entries,
                 error,
             });
+            crate::view::sync_composer_mentions(state);
             true
         }
         Event::Unsent {
@@ -4463,10 +4659,7 @@ fn apply_bot_operation(
                     {
                         state.select_bot(next);
                     } else {
-                        state.selected = None;
-                        state.thread = None;
-                        state.clear_messages();
-                        state.composer = TextEdit::new("");
+                        state.deselect_bot();
                     }
                 }
                 state
@@ -4494,6 +4687,60 @@ fn apply_bot_operation(
     true
 }
 
+fn reread_open_panel(state: &mut State) {
+    match state.panel.as_deref() {
+        Some("settings" | "about") => {
+            state.dispatch(Action::ReadPanel("/settings".into()));
+        }
+        Some(crate::view::vault::PERSONAL_PAGE) => {
+            state.dispatch(Action::ReadPanel(crate::view::vault::PERSONAL_PATH.into()));
+        }
+        Some("providers") => {
+            let path = state.providers_page();
+            state.dispatch(Action::ReadPanel(path));
+            if state.moves_bots() {
+                state.providers_computers_checked = Some(Instant::now());
+                state.dispatch(Action::ReadPanel("/computers".into()));
+            }
+        }
+        Some(crate::view::panels::OWNED_TEAMS_PAGE) => {
+            let path = crate::view::panels::OWNED_TEAMS.to_owned();
+            state.dispatch(Action::ReadPanel(path));
+            if let Some(id) = state.hooks.navigation().owned_team_settings(state) {
+                let nodes = crate::view::panels::owned_team_nodes_path(id);
+                state.dispatch(Action::ReadPanel(nodes));
+            }
+        }
+        Some("bot-settings") => {
+            if let Some(tab) = state.bot_details.tab {
+                crate::view::bot_details::read_tab(state, tab);
+            }
+        }
+        // Started again after a move, the space is somewhere else now.
+        Some(crate::view::panels::storage::PAGE) => {
+            state.panel_cache.remove(crate::view::panels::storage::PATH);
+            state.dispatch(Action::ReadPanel("/settings".into()));
+            if state.team().is_none() {
+                state.dispatch(Action::ReadPanel(
+                    crate::view::panels::storage::BACKUPS.into(),
+                ));
+            }
+            if crate::view::panels::storage::personal_desktop(state) {
+                state.with_hooks(|h, s| {
+                    h.navigation()
+                        .on_surface_opened(s, crate::view::panels::storage::PAGE);
+                });
+            }
+        }
+        Some(crate::view::panels::routines::PAGE) => {
+            state.dispatch(Action::ReadPanel(
+                crate::view::panels::routines::PATH.into(),
+            ));
+        }
+        _ => {}
+    }
+}
+
 fn apply_connected(state: &mut State, session: u32) -> bool {
     state.backend_session = Some(session);
     // The reset emptied a page that may still be showing: it reads again.
@@ -4504,27 +4751,7 @@ fn apply_connected(state: &mut State, session: u32) -> bool {
     } else if crate::view::panels::screen::browser_active(state) {
         crate::view::panels::screen::reconnect_virtual_browser_docked(state);
     }
-    // Started again after a move, the space is somewhere else now.
-    if state.panel.as_deref() == Some(crate::view::panels::storage::PAGE) {
-        state.panel_cache.remove(crate::view::panels::storage::PATH);
-        state.dispatch(Action::ReadPanel("/settings".into()));
-        if state.team().is_none() {
-            state.dispatch(Action::ReadPanel(
-                crate::view::panels::storage::BACKUPS.into(),
-            ));
-        }
-        if crate::view::panels::storage::personal_desktop(state) {
-            state.with_hooks(|h, s| {
-                h.navigation()
-                    .on_surface_opened(s, crate::view::panels::storage::PAGE);
-            });
-        }
-    }
-    if state.panel.as_deref() == Some(crate::view::panels::routines::PAGE) {
-        state.dispatch(Action::ReadPanel(
-            crate::view::panels::routines::PATH.into(),
-        ));
-    }
+    reread_open_panel(state);
     true
 }
 
@@ -4566,8 +4793,24 @@ fn apply_sign_out_finished(state: &mut State, success: bool) -> bool {
 fn apply_session_reset(state: &mut State) -> bool {
     // Its upload is gone with the session; the words are still in the composer.
     state.long_send.clear();
-    state.rollback_pending_send(false);
-    state.editing_turn = None;
+    state.rollback_pending_send(true);
+    // So are those of a message being edited, ahead of the draft it had put aside.
+    if state.editing_current_turn()
+        && let Some(edit) = &mut state.editing_turn
+        && !state.composer.text.trim().is_empty()
+        && state
+            .retry_sources
+            .get(&edit.task)
+            .is_none_or(|sent| sent.original_text != state.composer.text)
+    {
+        let edited = state.composer.text.trim_end();
+        edit.saved_text = if edit.saved_text.trim().is_empty() {
+            edited.to_owned()
+        } else {
+            format!("{edited}\n\n{}", edit.saved_text)
+        };
+    }
+    state.cancel_edit_turn();
     quick_action::reset(state);
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
     retire_dictation(state);
@@ -6640,6 +6883,7 @@ pub(crate) fn apply_thread_closed(
     state.pending_composer_speeds.remove(&model_target);
     state.draft_attachments.remove(&key);
     state.uploads.remove(&key);
+    state.long_send.remove(&key);
     state.attachment_ready.remove(&key);
     state.attachment_errors.remove(&key);
     state.removing_attachments.remove(&key);
@@ -6807,6 +7051,10 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
 /// Clears cross-workbench business state and invalidates cached download handles when switching
 /// between owned teams or workbenches.
 pub fn reset_for_workbench_switch(state: &mut State) {
+    if let Some(bridge) = state.bridge.as_mut() {
+        bridge.workbench = None;
+        bridge.last_preferences = Value::Null;
+    }
     reset_business_state(state);
     crate::desktop::downloads::invalidate();
 }
@@ -7078,8 +7326,14 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
         state.theme_mode = value.as_str().unwrap_or("system").into();
     }
     if let Some(language) = value.get("language").and_then(Value::as_str) {
-        state.language = language.into();
-        genmubot_client_core::i18n::set_language(language);
+        let next = genmubot_client_core::i18n::language(language);
+        let language_changed = state.language != next;
+        state.language = next.into();
+        genmubot_client_core::i18n::set_language(&state.language);
+        if language_changed {
+            state.panel_cache.clear();
+            crate::view::connector_widget::reread(state);
+        }
     }
 }
 
@@ -7116,7 +7370,11 @@ fn panel_accepts(state: &State, panel: Option<&str>, path: &str) -> bool {
 #[cfg(test)]
 mod attachment_state_tests;
 #[cfg(test)]
+mod chat_bug_tests;
+#[cfg(test)]
 mod composition_state_tests;
+#[cfg(test)]
+mod settings_bug_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

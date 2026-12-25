@@ -11,6 +11,7 @@ const FIELDS: [(&str, &str); 3] = [
     ("creator_id", "GitHub 部署者 ID"),
 ];
 const ALLOW_PRIVATE: &str = "allow_private";
+const CONFIRM_REMOVE: &str = "confirm-remove";
 
 pub(crate) fn reads(path: &str) -> bool {
     [TEAM_PATH, PERSONAL_PATH].into_iter().any(|prefix| {
@@ -53,6 +54,7 @@ pub(crate) fn answered(s: &mut State, path: String, value: Result<Value, String>
                     s.edits.remove(&format!("{path}-{name}"));
                 }
                 s.edits.remove(&format!("{path}-{ALLOW_PRIVATE}"));
+                s.edits.remove(&format!("{path}-{CONFIRM_REMOVE}"));
             }
             s.panel_cache.insert(path, data);
         }
@@ -129,33 +131,43 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
     };
     let disabled = disabled || operations_locked(s);
     let mut values = [String::new(), String::new(), String::new()];
+    let mut initials = [String::new(), String::new(), String::new()];
     for (index, (name, label)) in FIELDS.into_iter().enumerate() {
         let key = format!("{path}-{name}");
-        let edit = s.edits.get(&key).cloned().unwrap_or_else(|| {
-            let mut edit = TextEdit::default();
-            edit.text = provider[name]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| provider[name].as_u64().map(|id| id.to_string()))
-                .unwrap_or_default();
-            edit
-        });
+        let initial_text = provider[name]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| provider[name].as_u64().map(|id| id.to_string()))
+            .unwrap_or_default();
+        initials[index] = initial_text.clone();
+        let edit = s
+            .edits
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| TextEdit::new(&initial_text));
         values[index] = edit.text.trim().to_owned();
-        let input = TextInput::new(&edit)
-            .label(tr(label))
-            .disabled(disabled)
-            .width(None)
-            .on_edit({
-                let key = key.clone();
-                let initial = edit.clone();
-                move |s: &mut State| {
-                    s.edits
-                        .entry(key.clone())
-                        .or_insert_with(|| initial.clone())
-                }
-            })
-            .build(k)
-            .key(key);
+        let field_state = crate::view::field::state(s, &key, &edit);
+        let input = crate::theme::well_state(
+            k,
+            TextInput::new(&edit)
+                .label(tr(label))
+                .disabled(disabled)
+                .invalid(field_state.invalid)
+                .width(None)
+                .on_edit({
+                    let key = key.clone();
+                    let initial = edit.clone();
+                    move |s: &mut State| {
+                        s.edits
+                            .entry(key.clone())
+                            .or_insert_with(|| initial.clone())
+                    }
+                })
+                .plain()
+                .build(k),
+            field_state.disabled(disabled),
+        )
+        .key(key);
         body = body
             .children((index > 0).then(|| crate::theme::hairline(k)))
             .child(crate::view::field::field(k, tr(label), false, input));
@@ -191,11 +203,10 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
     });
     let creator_id = creator.parse::<u64>().ok().filter(|id| *id > 0);
     let valid = creator_id.is_some() && !environment.is_empty() && valid_host;
+    let invalid_filled =
+        (!host.is_empty() && !valid_host) || (!creator.is_empty() && creator_id.is_none());
     let partial_empty_env = environment.is_empty() && (!host.is_empty() || !creator.is_empty());
-    if (!host.is_empty() && !valid_host)
-        || (!creator.is_empty() && creator_id.is_none())
-        || partial_empty_env
-    {
+    if invalid_filled || partial_empty_env {
         body = body.child(crate::view::field::field_error(
             k,
             tr("填写预览环境、HTTPS 主机名（如 preview.example.com）和正整数 GitHub 部署者 ID。"),
@@ -205,17 +216,51 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
         || provider["host"] != host
         || provider["creator_id"].as_u64() != creator_id
         || provider[ALLOW_PRIVATE].as_bool().unwrap_or(false) != allow_private;
-    if s.busy {
-        body = body.child(crate::view::copy(tr("正在处理"), k).role("status"));
-    }
-    let save = crate::view::panels::small_primary(
-        k,
-        &format!("{path}-save"),
-        "保存",
-        disabled || !valid || !changed,
-        {
+    let missing_any = environment.is_empty() || host.is_empty() || creator.is_empty();
+    let save_disabled = disabled || invalid_filled || (!missing_any && !changed);
+    let confirm_key = format!("{path}-{CONFIRM_REMOVE}");
+    let confirming_remove = s.edits.contains_key(&confirm_key);
+    let save = crate::theme::Button::new(tr("保存"))
+        .variant(rune_kit::ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .loading(s.busy)
+        .disabled(save_disabled)
+        .on_press({
             let path = path.clone();
+            let confirm_key = confirm_key.clone();
+            let [init_env, init_host, init_creator] = initials;
             move |s: &mut State| {
+                s.edits.remove(&confirm_key);
+                if environment.is_empty() {
+                    let key = format!("{path}-environment");
+                    crate::view::field::ask_for(s, &key, |s| {
+                        s.edits
+                            .entry(key.clone())
+                            .or_insert_with(|| TextEdit::new(&init_env))
+                    });
+                    return;
+                }
+                if host.is_empty() {
+                    let key = format!("{path}-host");
+                    crate::view::field::ask_for(s, &key, |s| {
+                        s.edits
+                            .entry(key.clone())
+                            .or_insert_with(|| TextEdit::new(&init_host))
+                    });
+                    return;
+                }
+                if creator.is_empty() {
+                    let key = format!("{path}-creator_id");
+                    crate::view::field::ask_for(s, &key, |s| {
+                        s.edits
+                            .entry(key.clone())
+                            .or_insert_with(|| TextEdit::new(&init_creator))
+                    });
+                    return;
+                }
+                if !valid || !changed {
+                    return;
+                }
                 let payload = json!({
                     "environment": environment,
                     "host": host,
@@ -224,17 +269,49 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
                 });
                 change(s, &path, TeamChange::Put(payload));
             }
-        },
-    );
-    let remove = provider.is_object().then(|| {
-        button(
-            k,
-            format!("{path}-remove"),
-            tr("移除"),
-            disabled,
-            move |s| change(s, &path, TeamChange::Delete),
-        )
-    });
+        })
+        .build(k)
+        .key(format!("{path}-save"));
+    let remove_controls: Vec<El> = if !provider.is_object() {
+        Vec::new()
+    } else if confirming_remove {
+        let cancel_key = confirm_key.clone();
+        let delete_key = confirm_key.clone();
+        let delete_path = path.clone();
+        vec![
+            crate::view::panels::quiet_action(
+                k,
+                &format!("{path}-remove-cancel"),
+                "取消",
+                disabled,
+                move |s| {
+                    s.edits.remove(&cancel_key);
+                },
+            ),
+            crate::theme::Button::new(tr("确认删除"))
+                .variant(rune_kit::ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press(move |s| {
+                    s.edits.remove(&delete_key);
+                    change(s, &delete_path, TeamChange::Delete);
+                })
+                .build(k)
+                .key(format!("{path}-remove-confirm")),
+        ]
+    } else {
+        vec![
+            crate::theme::Button::new(tr("移除"))
+                .danger_ghost()
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .on_press(move |s| {
+                    s.edits.insert(confirm_key.clone(), TextEdit::new("on"));
+                })
+                .build(k)
+                .key(format!("{path}-remove")),
+        ]
+    };
     Some(
         body.child(crate::theme::hairline(k)).child(
             row()
@@ -242,7 +319,7 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
                 .gap(8.0)
                 .flex_wrap()
                 .justify_end()
-                .children(remove)
+                .children(remove_controls)
                 .child(save),
         ),
     )
@@ -366,6 +443,70 @@ mod tests {
                 && body["host"] == "preview.example.com"
                 && body["creator_id"] == 42
                 && body["allow_private"] == true
+        ));
+    }
+
+    #[test]
+    fn preview_form_keeps_save_lit_for_blank_fields_and_requires_two_step_remove() {
+        let personal = path(false, "me/web");
+        let mut state = State {
+            fixture: true,
+            ready: true,
+            developer: true,
+            ..State::default()
+        };
+        state.edits.insert(OPEN.into(), TextEdit::new(&personal));
+        state.panel_cache.insert(
+            personal.clone(),
+            json!({
+                "provider": {
+                    "environment": "",
+                    "host": "",
+                    "creator_id": null,
+                    "allow_private": false,
+                }
+            }),
+        );
+        let mut rt = Runtime::new(
+            state,
+            |s, _| form(s, &crate::theme::kit(false), false, "me/web", false).unwrap_or_else(col),
+            (460.0, 420.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Save stays lit when fields are blank and focuses the first missing field.
+        let save_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("{personal}-save")))
+            .unwrap();
+        assert!(!save_el.disabled);
+        let (sx, sy) = rt.find(&format!("{personal}-save")).unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(rt.state.actions.is_empty());
+        assert!(rt.state.edits[&format!("{personal}-environment")].focused);
+
+        // First click on Remove reveals inline confirmation without dispatching Delete.
+        let (rx, ry) = rt.find(&format!("{personal}-remove")).unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.actions.is_empty());
+        assert!(rt.find(&format!("{personal}-remove-cancel")).is_some());
+        let (cx, cy) = rt.find(&format!("{personal}-remove-confirm")).unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.actions.as_slice(),
+            [Action::Team {
+                path: asked,
+                change: TeamChange::Delete,
+                ..
+            }] if asked == &personal
         ));
     }
 }

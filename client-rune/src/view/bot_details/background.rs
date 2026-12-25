@@ -233,7 +233,7 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let key = Key::from_bot(bot);
     let shown = key.as_ref().and_then(|key| image(s, key));
     let disabled = locked(s) || s.file_picker.is_some();
-    let mut line = row().w_full().gap(8.0).center_y();
+    let mut line = row().w_full().gap(8.0).center_y().flex_wrap();
     if let Some(Ok(pixels)) = shown {
         line = line.child(preview_thumb(pixels, 30.0));
     }

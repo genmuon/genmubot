@@ -182,8 +182,6 @@ fn link(k: &Kit, key: String, caption: String, url: String) -> El {
         s.dispatch(Action::OpenUrl(url.clone()))
     })
     .role("link")
-    .justify_start()
-    .w_full()
 }
 
 pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
@@ -198,7 +196,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
     if let Some(repos) = &state.repositories {
         if repos.is_empty() {
             content = content.child(super::empty_note(k, "还没有已授权的 GitHub 仓库。"));
-            let mut empty_actions = row().gap(8.0).center_y();
+            let mut empty_actions = row().gap(8.0).center_y().flex_wrap();
             if let Some(url) = github(s)
                 .and_then(|item| item["repositories"].as_str())
                 .and_then(|url| url::Url::parse(url).ok())
@@ -375,5 +373,44 @@ mod tests {
         assert_eq!(restored.len(), 8);
         assert_eq!(restored[0], "org/r1");
         assert_eq!(restored[7], "org/r8");
+    }
+
+    #[test]
+    fn empty_repository_picker_fits_manage_and_refresh_within_menu_width() {
+        let mut s = State {
+            ready: true,
+            developer: true,
+            boot: serde_json::json!({
+                "connectors": [{
+                    "id": "github",
+                    "status": "connected",
+                    "repositories": "https://github.com/settings/installations/1"
+                }]
+            }),
+            ..State::default()
+        };
+        s.repositories.repositories = Some(Vec::new());
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                picker(s, &k).build(&k)
+            },
+            (280.0, 420.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        for key in ["github-manage-repositories", "repository-refresh"] {
+            let elem = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                elem.rect[0] + elem.rect[2] <= 280.0,
+                "{key} {:?} clips past 280pt repository picker menu",
+                elem.rect
+            );
+        }
     }
 }
