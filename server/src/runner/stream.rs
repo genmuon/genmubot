@@ -20,12 +20,16 @@ pub(super) struct StreamSummary {
     /// A transient upstream/network/overload failure eligible for auto-failover.
     pub(super) upstream_error: bool,
     pub(super) restriction: Option<&'static str>,
+    /// Claude Code's first line says it skips its own permission checks, as it does at Full.
+    pub(super) unprompted: bool,
 }
 const SANDBOX_UNAVAILABLE: &str = "执行节点无法启动沙盒，请检查沙盒依赖和系统配置。";
 const FILE_READ_ONLY: &str = "命令尝试写入只读位置，写入已被拒绝。";
 const NETWORK_DENIED: &str = "执行节点的网络规则拒绝了此连接。";
 const CLAUDE_CLI_OUTDATED: &str = "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。";
 const TOOL_DENIED: &str = "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。";
+/// Claude Code was told to skip its permission checks and still refused: its own rules did it.
+const CLAUDE_DENIED: &str = "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。";
 
 const RESTRICTION_MARKERS: [(&str, &str); 7] = [
     ("sandbox is required", SANDBOX_UNAVAILABLE),
@@ -79,13 +83,16 @@ fn denied_tool(name: &Value) -> Option<&'static str> {
 }
 
 /// A native tool can be denied even when its turn goes on to finish normally.
-fn tool_rejections(value: &Value) -> Vec<(Option<&'static str>, &'static str)> {
+fn tool_rejections(
+    value: &Value,
+    denied: &'static str,
+) -> Vec<(Option<&'static str>, &'static str)> {
     match value["type"].as_str() {
         Some("result") => value["permission_denials"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|denial| (denied_tool(&denial["tool_name"]), TOOL_DENIED))
+            .map(|denial| (denied_tool(&denial["tool_name"]), denied))
             .collect(),
         Some("item.completed")
             if value["item"]["type"] == "command_execution"
@@ -249,7 +256,19 @@ impl StreamSummary {
         self.restriction = self.restriction.or_else(|| rejection(detail));
     }
 
+    /// Why a step this run's engine refused was refused.
+    fn denied(&self) -> &'static str {
+        if self.unprompted {
+            CLAUDE_DENIED
+        } else {
+            TOOL_DENIED
+        }
+    }
+
     pub(super) fn observe(&mut self, provider: &str, v: &Value) {
+        if v["type"] == "system" && v["subtype"] == "init" {
+            self.unprompted = v["permissionMode"] == "bypassPermissions";
+        }
         let failure = v["is_error"] == true
             || !v["error"].is_null()
             || ["error", "turn.failed"].contains(&v["type"].as_str().unwrap_or(""))
@@ -261,7 +280,8 @@ impl StreamSummary {
                 .as_array()
                 .is_some_and(|denials| !denials.is_empty())
             {
-                self.restriction.get_or_insert(TOOL_DENIED);
+                let denied = self.denied();
+                self.restriction.get_or_insert(denied);
             }
         }
         match provider {
@@ -1459,8 +1479,10 @@ impl Sink {
         let usage = (!allowed || cut)
             .then(|| value.as_ref().and_then(terminal_usage))
             .flatten();
-        let notices: Vec<(Option<&'static str>, &'static str)> =
-            value.as_ref().map(tool_rejections).unwrap_or_default();
+        let notices: Vec<(Option<&'static str>, &'static str)> = value
+            .as_ref()
+            .map(|value| tool_rejections(value, self.summary.denied()))
+            .unwrap_or_default();
         if let Some(usage) = usage {
             self.send(("output".into(), usage)).await;
         } else if allowed {
@@ -1933,7 +1955,10 @@ async fn claude_reports_distinct_denied_tools_without_their_inputs() {
         let journal = redact_journal_line(input.as_bytes(), false, true, &tokens).unwrap();
         assert!(!journal.contains("private"));
         let replay: Value = serde_json::from_str(&journal).unwrap();
-        assert_eq!(tool_rejections(&result), tool_rejections(&replay));
+        assert_eq!(
+            tool_rejections(&result, TOOL_DENIED),
+            tool_rejections(&replay, TOOL_DENIED)
+        );
     }
     let (send, mut events) = mpsc::channel(16);
     let result = pump(
@@ -1962,6 +1987,38 @@ async fn claude_reports_distinct_denied_tools_without_their_inputs() {
         .iter()
         .all(|notice| notice["message"] == TOOL_DENIED));
     assert!(!json!(notices).to_string().contains("private"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_refusal_at_full_access_names_claude_code_and_not_the_bots_files() {
+    for (mode, message) in [
+        ("bypassPermissions", CLAUDE_DENIED),
+        ("acceptEdits", TOOL_DENIED),
+    ] {
+        let init = json!({"type":"system","subtype":"init","permissionMode":mode});
+        let result = json!({"type":"result","subtype":"success",
+            "permission_denials":[{"tool_name":"Bash"}]});
+        let input = format!("{init}\n{result}\n");
+        let (send, mut events) = mpsc::channel(8);
+        pump(
+            input.as_bytes(),
+            "output",
+            send,
+            "claude".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        let mut notices = Vec::new();
+        while let Some((kind, data)) = events.recv().await {
+            if kind == "runner_notice" {
+                notices.push(data["message"].clone());
+            }
+        }
+        assert_eq!(notices, [message]);
+    }
 }
 
 #[cfg(test)]

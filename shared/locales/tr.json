@@ -3486,6 +3486,7 @@
     "CSRF 令牌缺失或无效": "CSRF jetonu eksik veya geçersiz",
     "CSV 不能存格式": "CSV dosyası biçimlendirme saklayamaz",
     "CSV 文件是空的": "CSV dosyası boş",
+    "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。": "Bu adımı Claude Code’un kendisi engelledi; Bot’un izinleriyle ilgisi yok. Nedeni Claude Code ayarlarındaki bir reddetme veya sorma kuralı, bir hook ya da tehlikeli komutlara karşı kendi koruması olabilir.",
     "Discord 没有接受这个令牌": "Discord bu erişim belirtecini kabul etmedi",
     "Genmu Account 登录未接入": "Genmu Hesabı ile oturum açma henüz bağlı değil",
     "Genmu 账号服务暂时不可用（{0}）": "Genmu hesap hizmeti geçici olarak kullanılamıyor ({0})",

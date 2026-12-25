@@ -3486,6 +3486,7 @@
     "CSRF 令牌缺失或无效": "CSRF 權杖缺失或無效",
     "CSV 不能存格式": "CSV 不能儲存格式",
     "CSV 文件是空的": "CSV 檔案沒有內容",
+    "Claude Code 自己拦下了这一步，和这个 Bot 的权限无关。可能是 Claude Code 设置里的拒绝、询问规则或 hook，也可能是它对高危命令的保护。": "Claude Code 自己攔下了這一步，和這個 Bot 的權限無關。可能是 Claude Code 設定裡的拒絕、詢問規則或 hook，也可能是它對高危指令的保護。",
     "Discord 没有接受这个令牌": "Discord 拒絕接受這個權杖",
     "Genmu Account 登录未接入": "Genmu Account 登入未接入",
     "Genmu 账号服务暂时不可用（{0}）": "Genmu 帳號服務暫時無法使用（{0}）",
